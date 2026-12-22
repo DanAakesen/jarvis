@@ -48,6 +48,38 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(sent.last?["delivery"], .string("inbox"))
     }
 
+    func testXWatchPrioritiesAreOptedInAndNeverSentUnranked() async throws {
+        var watch = JarvisXWatch(id: "fixture", interest: "Release dates")
+        watch.priority = .critical
+        let watchJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(watch))
+        let ranked = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": [watchJSON]]], "options": [:], "credentials": [], "watchPriorities": 1
+        ] as [String: Any])
+        let legacy = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": [["id": "fixture", "interest": "Release dates", "delivery": "inbox", "enabled": true]]]],
+            "options": [:], "credentials": []
+        ] as [String: Any])
+        let transport = FakeHTTPTransport([.response(ranked), .response(legacy), .response(ranked)])
+        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let rankedRead = try await api.loadRankedXWatchSettings()
+        XCTAssertTrue(rankedRead.ranksXWatches)
+        XCTAssertEqual(try rankedRead.xWatchlist().watches.first?.priority, .critical)
+        let legacyRead = try await api.loadSettings()
+        XCTAssertFalse(legacyRead.ranksXWatches)
+        var unranked = watch
+        unranked.priority = nil
+        do {
+            _ = try await api.saveXWatches([unranked], expected: [watch], ranked: true)
+            XCTFail("A ranked save without a priority must be refused")
+        } catch JarvisSettingsClientError.invalidRequest {}
+        _ = try await api.saveXWatches([watch], expected: [watch], ranked: true)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests[0].url.absoluteString.contains("watchPriorities=1"))
+        XCTAssertFalse(requests[1].url.absoluteString.contains("watchPriorities"))
+        XCTAssertTrue(requests[2].url.absoluteString.contains("watchPriorities=1"))
+    }
+
     func testXWatchValidationAndRebasePreserveChangesFromOtherDevices() {
         XCTAssertEqual(JarvisXWatch.normalizedHandle(" @Demo_ACCOUNT "), "demo_account")
         XCTAssertNil(JarvisXWatch.normalizedHandle("user name"))
@@ -136,6 +168,42 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), ["/api/inbox/items", "/api/inbox/items"])
         XCTAssertEqual(requests[0].url.query, "limit=200")
         XCTAssertEqual(requests[1].url.query, "limit=200&scope=personal")
+        XCTAssertFalse(requests.contains { $0.url.query?.contains("includeClosed") == true }, "closed notes are asked for only when wanted")
+    }
+
+    func testInboxPageKeepsTheServersCutFlagAndSaysItsOwnCut() async throws {
+        let valid: [String: Any] = ["id": "11111111", "path": "Inbox/Ok.md", "title": "Ok", "excerpt": "", "closed": false]
+        let bad: [String: Any] = ["id": "not-hex", "path": "Inbox/Bad.md", "title": "Bad", "excerpt": "", "closed": false]
+        let many: [[String: Any]] = (0..<201).map { (index: Int) -> [String: Any] in
+            ["id": String(format: "%08x", index), "path": "Inbox/N\(index).md", "title": "N\(index)", "excerpt": "", "closed": false]
+        }
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["items": [valid, bad], "truncated": true])),
+            .response(jsonResponse(status: 200, body: ["items": many, "truncated": false])),
+        ])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let cut = try await notes.inboxPage()
+        XCTAssertEqual(cut.items.map(\.id), ["11111111"], "the malformed note is left out")
+        XCTAssertTrue(cut.truncated, "a malformed note does not hide the server's cut")
+        let over = try await notes.inboxPage()
+        XCTAssertEqual(over.items.count, 200)
+        XCTAssertTrue(over.truncated, "notes dropped by the app's own limit are said as a cut")
+    }
+
+    func testInboxClosedReadAsksForClosedNotesAndKeepsTheirClosedFlag() async throws {
+        let body: [String: Any] = [
+            "items": [
+                ["id": "11111111", "path": "Inbox/Open.md", "title": "Open", "excerpt": "", "closed": false],
+                ["id": "22222222", "path": "Inbox/Closed/Done.md", "title": "Done", "excerpt": "", "closed": true],
+            ],
+            "truncated": false,
+        ]
+        let transport = FakeHTTPTransport([.response(jsonResponse(status: 200, body: body))])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let items = try await notes.inboxItems(scope: .work, includeClosed: true)
+        XCTAssertEqual(items.map(\.closed), [false, true])
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.first?.url.query, "limit=200&scope=work&includeClosed=true")
     }
 
     func testInboxItemsKeepTheListWhenOneItemIsMalformedOrHasDotsInItsName() async throws {
@@ -152,6 +220,139 @@ final class JarvisClientTransportTests: XCTestCase {
         let notes = JarvisNotesClient(client: try makeClient(transport: transport))
         let items = try await notes.inboxItems()
         XCTAssertEqual(items.map(\.id), ["11111111"])
+        XCTAssertNil(items[0].createdAt)
+        XCTAssertNil(items[0].lastNudgedAt)
+        XCTAssertNil(items[0].lastFeedback)
+        XCTAssertNil(items[0].lastFeedbackAt)
+    }
+
+    func testInboxItemDatesDetailFeedbackCloseAndErrors() async throws {
+        let sha1 = String(repeating: "a", count: 40)
+        let sha2 = String(repeating: "b", count: 40)
+        let listBody: [String: Any] = [
+            "items": [
+                [
+                    "id": "abcdef01",
+                    "path": "Inbox/Follow up.md",
+                    "title": "Follow up",
+                    "excerpt": "Short note",
+                    "closed": false,
+                    "scope": "work",
+                    "date": "2026-11-16",
+                    "createdAt": "2026-11-16T08:00:00.000Z",
+                    "lastNudgedAt": "2026-11-16T10:30:00.000Z",
+                    "lastFeedback": "up",
+                    "lastFeedbackAt": "2026-11-16T11:00:00.000Z",
+                ],
+            ],
+            "truncated": false,
+        ]
+        let detailBody: [String: Any] = [
+            "item": [
+                "id": "abcdef01",
+                "path": "Inbox/Follow up.md",
+                "title": "Follow up",
+                "excerpt": "Short note",
+                "closed": false,
+                "scope": "work",
+                "date": "2026-11-16",
+                "createdAt": "2026-11-16T08:00:00.000Z",
+                "sha": sha1,
+                "content": "# Follow up\nFull body text.",
+            ],
+        ]
+        let feedbackBody: [String: Any] = [
+            "item": [
+                "id": "abcdef01",
+                "path": "Inbox/Follow up.md",
+                "title": "Follow up",
+                "excerpt": "Short note",
+                "closed": false,
+                "scope": "work",
+                "date": "2026-11-16",
+                "createdAt": "2026-11-16T08:00:00.000Z",
+                "lastFeedback": "down",
+                "lastFeedbackAt": "2026-11-16T12:00:00.000Z",
+                "sha": sha2,
+                "content": "# Follow up\nFull body text.",
+            ],
+        ]
+        let closeBody: [String: Any] = [
+            "item": [
+                "id": "abcdef01",
+                "path": "Inbox/Closed/Follow up.md",
+                "title": "Follow up",
+                "excerpt": "Short note",
+                "closed": true,
+                "scope": "work",
+            ],
+        ]
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: listBody)),
+            .response(jsonResponse(status: 200, body: detailBody)),
+            .response(jsonResponse(status: 200, body: feedbackBody)),
+            .response(jsonResponse(status: 200, body: closeBody)),
+            .response(jsonResponse(status: 404, body: ["error": "not_found"])),
+            .response(jsonResponse(status: 409, body: ["error": "conflict"])),
+        ])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+
+        let listed = try await notes.inboxItems()
+        XCTAssertEqual(listed.count, 1)
+        XCTAssertEqual(listed[0].createdAt, "2026-11-16T08:00:00.000Z")
+        XCTAssertEqual(listed[0].lastNudgedAt, "2026-11-16T10:30:00.000Z")
+        XCTAssertEqual(listed[0].lastFeedback, .up)
+        XCTAssertEqual(listed[0].lastFeedbackAt, "2026-11-16T11:00:00.000Z")
+
+        let detail = try await notes.inboxItem(id: "abcdef01")
+        XCTAssertEqual(detail.sha, sha1)
+        XCTAssertEqual(detail.content, "# Follow up\nFull body text.")
+
+        let feedback = try await notes.sendInboxFeedback(id: "abcdef01", rating: .down, expectedSha: sha1)
+        XCTAssertEqual(feedback.item.lastFeedback, .down)
+        XCTAssertEqual(feedback.sha, sha2)
+
+        let closed = try await notes.closeInboxItem(id: "abcdef01", expectedSha: sha2)
+        XCTAssertTrue(closed.item.closed)
+        XCTAssertEqual(closed.item.path, "Inbox/Closed/Follow up.md")
+
+        do {
+            _ = try await notes.inboxItem(id: "abcdef01")
+            XCTFail("Expected 404 to map to inboxNotFound")
+        } catch let error as JarvisNotesClientError {
+            XCTAssertEqual(error, .inboxNotFound)
+        }
+
+        do {
+            _ = try await notes.closeInboxItem(id: "abcdef01", expectedSha: sha2)
+            XCTFail("Expected 409 to map to inboxConflict")
+        } catch let error as JarvisNotesClientError {
+            XCTAssertEqual(error, .inboxConflict)
+        }
+
+        do {
+            _ = try await notes.inboxItem(id: "BAD-ID")
+            XCTFail("Expected invalid ID to be rejected before network")
+        } catch let error as JarvisNotesClientError {
+            XCTAssertEqual(error, .invalidRequest)
+        }
+
+        do {
+            _ = try await notes.closeInboxItem(id: "abcdef01", expectedSha: "UPPER" + String(repeating: "a", count: 35))
+            XCTFail("Expected invalid SHA to be rejected before network")
+        } catch let error as JarvisNotesClientError {
+            XCTAssertEqual(error, .invalidRequest)
+        }
+
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), [
+            "/api/inbox/items",
+            "/api/inbox/items/abcdef01",
+            "/api/inbox/items/abcdef01/feedback",
+            "/api/inbox/items/abcdef01/close",
+            "/api/inbox/items/abcdef01",
+            "/api/inbox/items/abcdef01/close",
+        ])
     }
 
     func testTodayBudgetKeepsVisibleTargetsWhenActiveEnergyIsUnknown() throws {
@@ -213,6 +414,125 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: body), valid)
     }
 
+    func testBackdropPictureUploadSendsOneMultipartFileAndReadsTheStoredRevision() async throws {
+        let revision = String(repeating: "ab", count: 16)
+        let reply = jsonResponse(status: 201, body: ["revision": revision, "width": 1200, "height": 800, "size": 90_000])
+        let transport = FakeHTTPTransport([.response(reply)])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0])
+
+        let upload = try await settings.uploadBackdropPicture(png)
+
+        XCTAssertEqual(upload, JarvisBackdropUpload(revision: revision, width: 1200, height: 800, size: 90_000))
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.method, .post)
+        XCTAssertEqual(request.url.path, "/api/settings/appearance/backdrop")
+        XCTAssertEqual(request.headers["Authorization"], authorization("js.fixture"))
+        XCTAssertTrue(try XCTUnwrap(request.headers["Content-Type"]).hasPrefix("multipart/form-data; boundary=jarvis-"))
+        let body = try XCTUnwrap(request.body)
+        XCTAssertNotNil(body.range(of: Data(#"name="file"; filename="backdrop.png""#.utf8)))
+        XCTAssertNotNil(body.range(of: Data("Content-Type: image/png".utf8)))
+    }
+
+    func testBackdropPictureUploadKeepsTheServersSentenceAndNeverSendsAnUnreadableFile() async throws {
+        let sentence = "That picture is too large. Choose one under 10 MB."
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 413, body: ["error": sentence])),
+            .response(HTTPResponse(statusCode: 503)),
+        ])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0, 0])
+
+        do {
+            _ = try await settings.uploadBackdropPicture(jpeg)
+            XCTFail("A refused picture was accepted")
+        } catch JarvisBackdropError.refused(let text) {
+            XCTAssertEqual(text, sentence)
+        }
+        do {
+            _ = try await settings.uploadBackdropPicture(jpeg)
+            XCTFail("An unavailable store was accepted")
+        } catch JarvisSettingsClientError.unavailable {}
+        for data in [Data(), Data("not a picture".utf8), Data(repeating: 0xFF, count: 4)] {
+            do {
+                _ = try await settings.uploadBackdropPicture(data)
+                XCTFail("A file that is not a picture reached the transport")
+            } catch JarvisBackdropError.refused {}
+        }
+        let tooLarge = Data([0xFF, 0xD8, 0xFF]) + Data(count: JarvisBackdropRules.uploadLimit)
+        do {
+            _ = try await settings.uploadBackdropPicture(tooLarge)
+            XCTFail("An oversized picture reached the transport")
+        } catch JarvisBackdropError.refused {}
+        let sent = await transport.recordedRequests().count
+        XCTAssertEqual(sent, 2)
+    }
+
+    func testBackdropPictureDownloadAcceptsOnlyAStoredJpegOfThatRevision() async throws {
+        let revision = String(repeating: "0f", count: 16)
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3])
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 200, headers: ["content-type": "image/jpeg"], body: jpeg)),
+            .response(HTTPResponse(statusCode: 200, headers: ["content-type": "text/html"], body: Data("<!doctype html>".utf8))),
+            .response(HTTPResponse(statusCode: 404)),
+        ])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+
+        let loaded = try await settings.loadBackdropPicture(revision: revision)
+        XCTAssertEqual(loaded, jpeg)
+        for expected: JarvisSettingsClientError in [.invalidResponse, .notFound] {
+            do {
+                _ = try await settings.loadBackdropPicture(revision: revision)
+                XCTFail("An unreadable answer was accepted")
+            } catch {
+                XCTAssertEqual(error as? JarvisSettingsClientError, expected)
+            }
+        }
+        do {
+            _ = try await settings.loadBackdropPicture(revision: "../../settings")
+            XCTFail("A path was accepted as a revision")
+        } catch JarvisSettingsClientError.invalidRequest {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), Array(repeating: "/api/settings/appearance/backdrop/\(revision)", count: 3))
+        XCTAssertEqual(requests.first?.headers["Accept"], "image/jpeg")
+    }
+
+    func testBackdropFieldsValidateAgainstTheSyncedRegistryBeforeSaving() async throws {
+        let registry = try JSONDecoder().decode(JarvisSettingsValue.self, from: Data(#"""
+        {
+            "backdrop": {"schema": {"type": "string", "enum": ["dots", "color", "image"]}},
+            "backdrop-color": {"schema": {"type": ["string", "null"], "pattern": "^#[0-9a-fA-F]{6}$", "maxLength": 7}},
+            "backdrop-image": {"schema": {"type": ["string", "null"], "pattern": "^[0-9a-f]{32}$", "minLength": 32, "maxLength": 32}}
+        }
+        """#.utf8))
+        let revision = String(repeating: "c3", count: 16)
+        let response = jsonResponse(status: 200, body: ["settings": [:], "options": [:], "credentials": []])
+        let transport = FakeHTTPTransport([.response(response), .response(response)])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+
+        let invalid: [[String: JarvisSettingsValue]] = [
+            ["backdrop": .string("video")], ["backdrop-image": .string("#FFAA00")], ["backdrop-image": .string(String(repeating: "A", count: 32))],
+            ["backdrop-image": .string("abc")], ["backdrop-color": .string(revision)], ["backdrop-color": .integer(1)],
+        ]
+        for fields in invalid {
+            do {
+                _ = try await settings.saveSettings(.init(areas: ["appearance": fields]), appearanceRegistry: registry)
+                XCTFail("An invalid backdrop field reached the transport")
+            } catch JarvisSettingsClientError.invalidRequest {}
+        }
+        let valid = JarvisSettingsPatch(areas: ["appearance": [
+            "backdrop": .string("image"), "backdrop-image": .string(revision), "backdrop-color": .string("#2A2523"),
+        ]])
+        _ = try await settings.saveSettings(valid, appearanceRegistry: registry)
+        let reverted = JarvisSettingsPatch(areas: ["appearance": [
+            "backdrop": .string("dots"), "backdrop-image": .null, "backdrop-color": .null,
+        ]])
+        _ = try await settings.saveSettings(reverted, appearanceRegistry: registry)
+        let sent = await transport.recordedRequests().count
+        XCTAssertEqual(sent, 2)
+    }
+
     func testOnlyThePresentStandingInstructionIsAcceptedAsAModeInstruction() throws {
         func patch(_ mode: String) -> JarvisSettingsPatch {
             .init(areas: ["personality": ["modeInstructions": .object([mode: .string("Be brief.")])]])
@@ -221,6 +541,31 @@ final class JarvisClientTransportTests: XCTestCase {
         for retired in ["away", "on_the_move"] {
             XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(patch(retired)))
         }
+    }
+
+    func testSharedViewInstructionIsAnOrdinarySettingThatKeepsABlankAndNeverTouchesTheDeviceVoiceRoute() async throws {
+        func patch(_ text: String) -> JarvisSettingsPatch {
+            .init(areas: ["voice": ["sharedViewInstruction": .string(text)]])
+        }
+        XCTAssertEqual(JarvisSettingsSaveModel.patch("voice.sharedViewInstruction", .string("")), patch(""))
+        for accepted in ["", "Watch for errors.\nTell me.\t", String(repeating: "a", count: 2_000)] {
+            try JarvisSettingsLogic.validateSettingsPatch(patch(accepted))
+        }
+        for refused in [String(repeating: "a", count: 2_001), "bad\u{0007}bell"] {
+            XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(patch(refused)))
+        }
+        XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(.init(areas: ["voice": ["sharedViewInstruction": .null]])))
+
+        let kept = jsonResponse(status: 200, body: ["settings": ["voice": ["sharedViewInstruction": ""]], "options": [:], "credentials": []])
+        let transport = FakeHTTPTransport([.response(kept)])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let saved = try await settings.saveSettings(patch(""))
+        XCTAssertEqual(saved.settings, .object(["voice": .object(["sharedViewInstruction": .string("")])]), "the server's blank stays blank")
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.method, .patch)
+        XCTAssertEqual(request.url.path, "/api/settings")
+        XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: XCTUnwrap(request.body)), patch(""))
     }
 
     func testNowFeedDecodesWithAndWithoutTheRetiredAwayModeField() throws {
@@ -1161,6 +1506,515 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.map(\.url.path), Array(repeating: "/api/factory/workspace-artifacts/images/\(id)", count: 3))
     }
 
+    func testHTMLArtifactReadOptsInToTheVersionNeverTakesAnotherForAPinnedOneAndKeepsLegacyServersWorking() async throws {
+        let id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+        func body(version: Int?) -> [String: Any] {
+            var artifact: [String: Any] = [
+                "id": id, "kind": "html", "title": "Planner", "html": "<p>x</p>", "sources": [],
+                "createdAt": "2026-11-16T16:02:00.000Z", "pinned": false,
+            ]
+            if let version { artifact["version"] = version }
+            return artifact
+        }
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: body(version: 5))),
+            .response(jsonResponse(status: 200, body: body(version: 2))),
+            .response(jsonResponse(status: 200, body: body(version: 5))),
+            .response(jsonResponse(status: 400, body: ["error": "Bad request"])),
+            .response(jsonResponse(status: 200, body: body(version: nil))),
+        ])
+        let client = JarvisWorkspaceClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "session.fixture.token")))
+
+        let latest = try await client.htmlArtifact(id: id)
+        XCTAssertEqual(latest.version, 5)
+        let pinned = try await client.htmlArtifact(id: id, version: 2)
+        XCTAssertEqual(pinned.version, 2)
+        do {
+            _ = try await client.htmlArtifact(id: id, version: 2)
+            XCTFail("Showed the latest version for a pinned one")
+        } catch JarvisWorkspaceClientError.invalidResponse {}
+        let legacy = try await client.htmlArtifact(id: id, version: 2)
+        XCTAssertNil(legacy.version)
+
+        let queries = await transport.recordedRequests().map { $0.url.query }
+        XCTAssertEqual(queries, [
+            "includeVersion=1", "version=2&includeVersion=1", "version=2&includeVersion=1",
+            "version=2&includeVersion=1", "version=2",
+        ])
+    }
+
+    func testWorkspaceEventsAskForHTMLDeliveryAndSurfaceItOnlyForAnAnnouncedVoiceVisual() async throws {
+        let session = "11111111-1111-1111-1111-111111111111"
+        func command(_ id: String, _ operation: String, delivery: String?) -> String {
+            let envelope = delivery.map { ",\"delivery\":\($0)" } ?? ""
+            return "event: workspace-command\ndata: {\"command\":{\"commandId\":\"\(id)\",\"operation\":\"\(operation)\",\"viewId\":\"v1\"},\"expiresAt\":1060000\(envelope)}\n\n"
+        }
+        let transport = HTMLDeliveryStreamTransport(frames: [
+            "event: workspace-ready\ndata: {\"sessionId\":\"\(session)\",\"htmlDelivery\":true}\n\n",
+            command("c1", "create", delivery: #"{"id":"w_1","artifactVersion":3}"#),
+            command("c2", "update", delivery: #"{"id":"w_1","artifactVersion":4}"#),
+            command("c3", "dismiss", delivery: #"{"id":"w_1","artifactVersion":4}"#),
+            command("c4", "create", delivery: #"{"id":"w_1"}"#),
+            command("c5", "create", delivery: #"{"id":"w_1","artifactVersion":0}"#),
+            command("c6", "create", delivery: #"{"id":"w_1","artifactVersion":"4"}"#),
+            command("c7", "create", delivery: nil),
+        ])
+        var iterator = try workspaceClient(transport).events().makeAsyncIterator()
+
+        guard case .workspaceReady? = try await iterator.next() else { return XCTFail("Expected workspaceReady") }
+        var deliveries: [HTMLDeliveryIdentity?] = []
+        for _ in 0..<7 {
+            guard case .workspaceCommand(_, _, _, _, let delivery)? = try await iterator.next() else {
+                return XCTFail("A command with a missing or malformed delivery stays a valid command")
+            }
+            deliveries.append(delivery)
+        }
+
+        XCTAssertEqual(deliveries, [
+            HTMLDeliveryIdentity(id: "w_1", artifactVersion: 3), HTMLDeliveryIdentity(id: "w_1", artifactVersion: 4),
+            nil, nil, nil, nil, nil,
+        ])
+        let headers = await transport.requestHeaders()
+        XCTAssertEqual(headers.count, 1)
+        XCTAssertEqual(headers.first?["x-jarvis-html-delivery"], "1")
+    }
+
+    func testWorkspaceEventsIgnoreADeliveryUntilTheBackendAnnouncesIt() async throws {
+        let transport = HTMLDeliveryStreamTransport(frames: [
+            "event: workspace-ready\ndata: {\"sessionId\":\"11111111-1111-1111-1111-111111111111\"}\n\n",
+            "event: workspace-command\ndata: {\"command\":{\"commandId\":\"c1\",\"operation\":\"create\"},\"expiresAt\":1060000,\"delivery\":{\"id\":\"w_1\",\"artifactVersion\":3}}\n\n",
+        ])
+        var iterator = try workspaceClient(transport).events().makeAsyncIterator()
+
+        guard case .workspaceReady? = try await iterator.next() else { return XCTFail("Expected workspaceReady") }
+        guard case .workspaceCommand(_, _, _, _, let delivery)? = try await iterator.next() else {
+            return XCTFail("Expected workspaceCommand")
+        }
+        XCTAssertNil(delivery, "An older backend never announced delivery, so its commands carry no identity")
+    }
+
+    // Resources/html-delivery.json uses the unchanged event and history payloads from packages/contracts/src/html-delivery.fixtures.json at backend
+    // commit 8bbeaf7a3 (blob 11b9623), the fixture the backend generates and its own tests pin. Every payload below goes
+    // through the real SSE decoder, command interpreter, ChatBlock decoding and delivery tracker; nothing is re-derived.
+    func testSharedBackendFixtureDrivesExactReplayThroughTheRealDecoderAndTracker() async throws {
+        let fixture = try Self.htmlDeliveryFixture()
+        let ready = try XCTUnwrap(fixture["ready"] as? [String: Any])
+        let deliveries = try XCTUnwrap(fixture["deliveries"] as? [[String: Any]])
+        XCTAssertEqual(deliveries.count, 4)
+
+        func sse(_ event: String, _ payload: Any) throws -> String {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return "event: \(event)\ndata: \(String(decoding: data, as: UTF8.self))\n\n"
+        }
+        func block(_ raw: Any) throws -> ChatBlock {
+            try JSONDecoder().decode(ChatBlock.self, from: JSONSerialization.data(withJSONObject: raw))
+        }
+        func frames(_ ready: Any, _ commands: [Any]) throws -> [String] {
+            [try sse("workspace-ready", ready)] + (try commands.map { try sse("workspace-command", $0) })
+        }
+        func present(
+            _ event: WorkspaceEvent?
+        ) throws -> (viewId: String, view: GeneratedView, delivery: HTMLDeliveryIdentity?) {
+            guard case .workspaceCommand(let command, _, let host, _, let delivery)? = event,
+                  case .supported(.present(let viewId, let view)) = WorkspaceCommandInterpreter.interpret(
+                      command, trustedBlobHost: host
+                  ) else {
+                XCTFail("Expected a presentable workspace command")
+                throw CancellationError()
+            }
+            return (viewId, view, delivery)
+        }
+
+        // Negotiated stream: each live frame carries the identity of the saved block that replays it.
+        let negotiated = HTMLDeliveryStreamTransport(
+            frames: try frames(try XCTUnwrap(ready["negotiated"]), deliveries.map { $0["negotiatedFrame"]! })
+        )
+        var stream = try workspaceClient(negotiated).events().makeAsyncIterator()
+        guard case .workspaceReady(let sessionId, _)? = try await stream.next() else {
+            return XCTFail("Expected workspaceReady")
+        }
+        var live: [(viewId: String, view: GeneratedView, delivery: HTMLDeliveryIdentity)] = []
+        var history: [ChatBlock] = []
+        for expected in deliveries {
+            let frame = try present(try await stream.next())
+            let identity = try XCTUnwrap(frame.delivery, expected["name"] as? String ?? "")
+            let saved = try block(try XCTUnwrap(expected["historyBlock"]))
+            XCTAssertEqual(identity.id, expected["deliveryId"] as? String)
+            XCTAssertEqual(identity.artifactVersion, expected["artifactVersion"] as? Int)
+            XCTAssertEqual(saved.id, identity.id, "negotiatedFrame.delivery.id == historyBlock.id")
+            XCTAssertEqual(saved.artifactVersion, identity.artifactVersion, "The saved block carries its version at top level")
+            guard case .htmlApp(let envelope) = frame.view else { return XCTFail("Expected an html-app view") }
+            XCTAssertEqual(saved.htmlAppIdentity, "\(envelope.data.artifactId.lowercased())#\(identity.artifactVersion)")
+            live.append((frame.viewId, frame.view, identity))
+            history.append(saved)
+        }
+        let archived = history + [try block(try XCTUnwrap(fixture["legacyHistoryBlock"]))]
+        XCTAssertNil(archived[4].artifactVersion)
+        XCTAssertNil(archived[4].htmlAppIdentity, "An older saved row has no identity of its own")
+        XCTAssertEqual(Set(history.map(\.id)).count, 4)
+
+        func apply(_ index: Int, to tracker: inout HTMLDeliveryTracker) {
+            tracker.record(viewId: live[index].viewId, view: live[index].view, delivery: live[index].delivery, sessionId: sessionId)
+        }
+        func artifactId(_ index: Int) -> String {
+            guard case .htmlApp(let envelope) = live[index].view else { return "" }
+            return envelope.data.artifactId
+        }
+        func remaining(_ tracker: HTMLDeliveryTracker) -> [String] {
+            archived.excluding(tracker.hidden(presentedViewId: live[0].viewId)).map(\.id)
+        }
+        let ids = archived.map(\.id)
+        let viewId = live[0].viewId
+
+        var tracker = HTMLDeliveryTracker()
+        tracker.setActiveSession(sessionId)
+
+        // First turn: pinned at once, replayed only once the page answered exactly that version.
+        apply(0, to: &tracker)
+        XCTAssertEqual(tracker.pinnedVersion(viewId: viewId), 1)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(0), version: 1)
+        XCTAssertEqual(remaining(tracker), Array(ids[1...]))
+
+        // Same turn, revised: the older version returns to Chat until the new one is verified, then only it goes.
+        apply(1, to: &tracker)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(1), version: 2)
+        XCTAssertEqual(remaining(tracker), [ids[0]] + ids[2...])
+
+        // Later turn, same artifact and version: the verified page stays and only its own replay moves.
+        apply(2, to: &tracker)
+        XCTAssertEqual(remaining(tracker), [ids[0], ids[1], ids[3], ids[4]])
+
+        // Same window, other artifact: nothing is hidden until that artifact's page reports; a late report is ignored.
+        apply(3, to: &tracker)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(2), version: 2)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(3), version: 1)
+        XCTAssertEqual(remaining(tracker), [ids[0], ids[1], ids[2], ids[4]])
+        tracker.gone(viewId: viewId, artifactId: artifactId(0), version: 1)
+        XCTAssertEqual(
+            remaining(tracker), [ids[0], ids[1], ids[2], ids[4]],
+            "The first artifact's late report must not end the replacement that has the same version number"
+        )
+
+        // Close: a dismiss command carrying an identity is no delivery, and closing restores every replay.
+        let expiresAt = try XCTUnwrap((deliveries[0]["negotiatedFrame"] as? [String: Any])?["expiresAt"])
+        let closeFrame: [String: Any] = [
+            "command": ["commandId": "close-1", "operation": "close", "viewId": viewId],
+            "expiresAt": expiresAt,
+            "delivery": ["id": live[3].delivery.id, "artifactVersion": live[3].delivery.artifactVersion],
+        ]
+        let closing = HTMLDeliveryStreamTransport(frames: try frames(try XCTUnwrap(ready["negotiated"]), [closeFrame]))
+        var closeStream = try workspaceClient(closing).events().makeAsyncIterator()
+        _ = try await closeStream.next()
+        guard case .workspaceCommand(let close, _, _, _, let closeDelivery)? = try await closeStream.next() else {
+            return XCTFail("Expected the close command")
+        }
+        XCTAssertNil(closeDelivery)
+        guard case .supported(.dismiss(let closedView)) = WorkspaceCommandInterpreter.interpret(close) else {
+            return XCTFail("Expected a dismiss")
+        }
+        tracker.close(viewId: closedView)
+        XCTAssertNil(tracker.pinnedVersion(viewId: viewId))
+        XCTAssertEqual(remaining(tracker), ids)
+
+        // Reopen: replay stays in Chat until the reopened page is verified again.
+        apply(0, to: &tracker)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(0), version: 1)
+        XCTAssertEqual(remaining(tracker), Array(ids[1...]))
+
+        // Legacy: without the negotiation, or from a frame without an identity, nothing is pinned or hidden.
+        for (readyKey, key) in [("legacy", "legacyFrame"), ("legacy", "negotiatedFrame"), ("negotiated", "legacyFrame")] {
+            let transport = HTMLDeliveryStreamTransport(
+                frames: try frames(try XCTUnwrap(ready[readyKey]), [try XCTUnwrap(deliveries[0][key])])
+            )
+            var legacyStream = try workspaceClient(transport).events().makeAsyncIterator()
+            guard case .workspaceReady(let legacySession, _)? = try await legacyStream.next() else {
+                return XCTFail("Expected workspaceReady")
+            }
+            let frame = try present(try await legacyStream.next())
+            XCTAssertNil(frame.delivery, "\(readyKey) ready with \(key)")
+            var legacyTracker = HTMLDeliveryTracker()
+            legacyTracker.setActiveSession(legacySession)
+            legacyTracker.record(viewId: frame.viewId, view: frame.view, delivery: frame.delivery, sessionId: legacySession)
+            legacyTracker.shown(viewId: frame.viewId, artifactId: artifactId(0), version: 1)
+            XCTAssertNil(legacyTracker.pinnedVersion(viewId: frame.viewId))
+            XCTAssertEqual(archived.excluding(legacyTracker.hidden(presentedViewId: frame.viewId)).map(\.id), ids)
+        }
+    }
+
+    private static func htmlDeliveryFixture() throws -> [String: Any] {
+        let url = try XCTUnwrap(Bundle.module.url(
+            forResource: "html-delivery", withExtension: "json", subdirectory: "Resources"
+        ))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    private func workspaceClient(_ transport: any HTTPTransport) throws -> JarvisWorkspaceClient {
+        JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+                transport: transport,
+                tokenStore: FakeTokenStore(token: "session.fixture.token"),
+                accessTokenProvider: FakeAccessTokenProvider(token: "entra.fixture.token")
+            ),
+            clock: FixedWorkspaceClock(now: Date(timeIntervalSince1970: 1_000))
+        )
+    }
+    func testWorkspaceClientStaleStreamTeardownAndStaleAckDoNotClearReconnectedSession() async throws {
+        let s1 = "11111111-1111-1111-1111-111111111111"
+        let s2 = "22222222-2222-2222-2222-222222222222"
+        let transport = WorkspaceReconnectTransport(streamSessions: [s1, s2])
+        let fixedNow = Date(timeIntervalSince1970: 1_000)
+        let expiresAt: Int64 = 1_060_000
+        let client = JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+                transport: transport,
+                tokenStore: FakeTokenStore(token: "session.fixture.token"),
+                accessTokenProvider: FakeAccessTokenProvider(token: "entra.fixture.token")
+            ),
+            clock: FixedWorkspaceClock(now: fixedNow)
+        )
+
+        var stream1Iterator = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready1, _) = try await stream1Iterator.next() else {
+            return XCTFail("Expected workspaceReady on stream 1")
+        }
+        XCTAssertEqual(ready1, s1)
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session, _) = try await stream1Iterator.next() else {
+            return XCTFail("Expected workspaceCommand on stream 1")
+        }
+        XCTAssertEqual(cmd1Session, s1)
+
+        // Start a second stream on the same JarvisWorkspaceClient before stream 1 terminates.
+        var stream2Iterator = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready2, _) = try await stream2Iterator.next() else {
+            return XCTFail("Expected workspaceReady on stream 2")
+        }
+        XCTAssertEqual(ready2, s2)
+
+        // Trigger late stream 1 teardown after stream 2 is active and drain until S1 terminates completely.
+        await transport.finishStream(index: 0)
+        while (try? await stream1Iterator.next()) != nil {}
+
+        // Stream 1's late teardown must NOT clear stream 2's active session.
+        try await client.register(
+            WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
+            sessionId: s2
+        )
+
+        // Acknowledging stream 1's command must reject as stale WITHOUT hitting the server or clearing stream 2.
+        do {
+            try await client.acknowledge(
+                commandId: cmd1.commandId,
+                expiresAtMilliseconds: expiresAt,
+                applied: false,
+                outcome: .refused,
+                reason: "Open Jarvis on the iPhone to get your current location.",
+                sessionId: cmd1Session
+            )
+            XCTFail("Expected staleConnection for stream 1 ack after stream 2 reconnected")
+        } catch JarvisWorkspaceClientError.staleConnection {}
+
+        // Stream 2 remains usable and receives its own ack with sessionId = s2.
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session, _) = try await stream2Iterator.next() else {
+            return XCTFail("Expected workspaceCommand on stream 2")
+        }
+        XCTAssertEqual(cmd2Session, s2)
+        try await client.acknowledge(
+            commandId: cmd2.commandId,
+            expiresAtMilliseconds: expiresAt,
+            applied: true,
+            sessionId: cmd2Session
+        )
+
+        let recorded = await transport.recordedAckSessionIDs()
+        XCTAssertEqual(recorded, [s2], "Stale stream 1 ack must never be posted against stream 2")
+        await transport.finishStream(index: 1)
+    }
+
+    func testWorkspaceClientStale409FromOlderSessionDoesNotClearNewerSession() async throws {
+        let s1 = "11111111-1111-1111-1111-111111111111"
+        let s2 = "22222222-2222-2222-2222-222222222222"
+        let transport = WorkspaceReconnectTransport(streamSessions: [s1, s2], holdFirstAckFor409: true)
+        let fixedNow = Date(timeIntervalSince1970: 1_000)
+        let expiresAt: Int64 = 1_060_000
+        let client = JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+                transport: transport,
+                tokenStore: FakeTokenStore(token: "session.fixture.token"),
+                accessTokenProvider: FakeAccessTokenProvider(token: "entra.fixture.token")
+            ),
+            clock: FixedWorkspaceClock(now: fixedNow)
+        )
+
+        var stream1 = client.events().makeAsyncIterator()
+        _ = try await stream1.next()
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session, _) = try await stream1.next() else {
+            return XCTFail("Expected command on stream 1")
+        }
+
+        // Dispatch ack for S1 while S1 is active; transport holds the HTTP response until S2 connects.
+        let s1AckTask = Task {
+            try await client.acknowledge(
+                commandId: cmd1.commandId,
+                expiresAtMilliseconds: expiresAt,
+                applied: false,
+                outcome: .refused,
+                reason: "Open Jarvis on the iPhone to get your current location.",
+                sessionId: cmd1Session
+            )
+        }
+        await transport.waitForHeldAck()
+
+        // Reconnect stream 2 and establish S2.
+        var stream2 = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready2, _) = try await stream2.next() else {
+            return XCTFail("Expected workspaceReady on stream 2")
+        }
+        XCTAssertEqual(ready2, s2)
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session, _) = try await stream2.next() else {
+            return XCTFail("Expected command on stream 2")
+        }
+        XCTAssertEqual(cmd2Session, s2)
+        await transport.finishStream(index: 0)
+        while (try? await stream1.next()) != nil {}
+
+        // Release the held S1 ack with HTTP 409; it must throw staleConnection without clearing S2.
+        await transport.releaseHeldAckWith409()
+        do {
+            try await s1AckTask.value
+            XCTFail("Expected staleConnection on 409")
+        } catch JarvisWorkspaceClientError.staleConnection {}
+
+        // S2 must remain intact and accept both a register call on POST /api/now/workspace/state
+        // and an acknowledgement for stream 2's command on POST /api/now/workspace/commands/{id}/ack.
+        try await client.register(
+            WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
+            sessionId: s2
+        )
+        try await client.acknowledge(
+            commandId: cmd2.commandId,
+            expiresAtMilliseconds: expiresAt,
+            applied: true,
+            sessionId: cmd2Session
+        )
+        let registerSessions = await transport.recordedRegisterSessionIDs()
+        XCTAssertEqual(registerSessions, [s2])
+        let ackSessions = await transport.recordedAckSessionIDs()
+        XCTAssertEqual(ackSessions, [s1, s2])
+        await transport.finishStream(index: 1)
+    }
+
+    func testWorkspaceClientSupersededStreamStopsReconnectLoopAndIsolatesConcurrentRegisterAndAck() async throws {
+        let s1 = "11111111-1111-1111-1111-111111111111"
+        let s2 = "22222222-2222-2222-2222-222222222222"
+        let transport = WorkspaceReconnectTransport(streamSessions: [s1, s2])
+        let sleepClock = GatedWorkspaceClock(now: Date(timeIntervalSince1970: 1_000))
+        let expiresAt: Int64 = 1_060_000
+        let client = JarvisWorkspaceClient(
+            client: try JarvisClient(
+                configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+                transport: transport,
+                tokenStore: FakeTokenStore(token: "session.fixture.token"),
+                accessTokenProvider: FakeAccessTokenProvider(token: "entra.fixture.token")
+            ),
+            clock: sleepClock
+        )
+
+        var stream1 = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready1, _) = try await stream1.next() else {
+            return XCTFail("Expected workspaceReady on stream 1")
+        }
+        XCTAssertEqual(ready1, s1)
+        guard case .workspaceCommand(let cmd1, _, _, let cmd1Session, _) = try await stream1.next() else {
+            return XCTFail("Expected command on stream 1")
+        }
+
+        // Drop stream 1 with a network error so it enters reconnect backoff sleep.
+        await transport.failStream(index: 0, error: HTTPTransportFailure.network)
+        guard case .connectionInterrupted = try await stream1.next() else {
+            return XCTFail("Expected initial connectionInterrupted before superseding stream 2 starts")
+        }
+        await sleepClock.waitUntilSleeping()
+
+        // Start stream 2 while stream 1 is sleeping in its reconnect loop.
+        var stream2 = client.events().makeAsyncIterator()
+        guard case .workspaceReady(let ready2, _) = try await stream2.next() else {
+            return XCTFail("Expected workspaceReady on stream 2")
+        }
+        XCTAssertEqual(ready2, s2)
+        guard case .workspaceCommand(let cmd2, _, _, let cmd2Session, _) = try await stream2.next() else {
+            return XCTFail("Expected command on stream 2")
+        }
+
+        // Superseded stream 1 must terminate immediately without another connectionInterrupted or a 3rd /now/events open.
+        let trailingEvent = try await stream1.next()
+        XCTAssertNil(trailingEvent, "Superseded stream 1 must terminate cleanly without reconnecting or yielding connectionInterrupted")
+        let openedStreams = await transport.openedStreamCount()
+        XCTAssertEqual(openedStreams, 2, "Superseded stream 1 must not open another /now/events connection")
+
+        // Concurrent register + ack for S1 and S2: S1 rejects locally as stale without touching S2; S2 succeeds.
+        func attempt(_ work: @Sendable () async throws -> Void) async -> Result<Void, any Error> {
+            do {
+                try await work()
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }
+        async let staleRegister = attempt {
+            try await client.register(
+                WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
+                sessionId: s1
+            )
+        }
+        async let staleAck = attempt {
+            try await client.acknowledge(
+                commandId: cmd1.commandId,
+                expiresAtMilliseconds: expiresAt,
+                applied: false,
+                outcome: .refused,
+                reason: "Stale session refusal.",
+                sessionId: cmd1Session
+            )
+        }
+        async let liveRegister: Void = client.register(
+            WorkspaceSnapshot(windows: [], contextPanelOpen: false, device: WorkspaceDevice(kind: .phone, label: "iPhone")),
+            sessionId: s2
+        )
+        async let liveAck: Void = client.acknowledge(
+            commandId: cmd2.commandId,
+            expiresAtMilliseconds: expiresAt,
+            applied: true,
+            sessionId: cmd2Session
+        )
+
+        if case .failure(let error) = await staleRegister {
+            XCTAssertEqual(error as? JarvisWorkspaceClientError, .staleConnection)
+        } else {
+            XCTFail("Expected staleConnection for S1 register")
+        }
+        if case .failure(let error) = await staleAck {
+            XCTAssertEqual(error as? JarvisWorkspaceClientError, .staleConnection)
+        } else {
+            XCTFail("Expected staleConnection for S1 ack")
+        }
+        try await liveRegister
+        try await liveAck
+
+        let ackSessions = await transport.recordedAckSessionIDs()
+        let registerSessions = await transport.recordedRegisterSessionIDs()
+        XCTAssertEqual(ackSessions, [s2])
+        XCTAssertEqual(registerSessions, [s2])
+        await transport.finishStream(index: 1)
+    }
+
     private func makeClient(
         transport: FakeHTTPTransport,
         tokenStore: FakeTokenStore = FakeTokenStore(),
@@ -1282,5 +2136,154 @@ private actor FakeAccessTokenProvider: AccessTokenProvider {
 
     func signInRequests() -> Int {
         signInsRequested
+    }
+}
+
+private struct FixedWorkspaceClock: WorkspaceClock {
+    let now: Date
+
+    func now() async -> Date { now }
+
+    func sleep(for duration: Duration) async throws {
+        throw CancellationError()
+    }
+}
+
+private actor GatedWorkspaceClock: WorkspaceClock {
+    private let fixedNow: Date
+    private var sleeping = false
+    private var sleepWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(now: Date) {
+        self.fixedNow = now
+    }
+
+    func now() async -> Date { fixedNow }
+
+    func sleep(for duration: Duration) async throws {
+        sleeping = true
+        sleepWaiters.forEach { $0.resume() }
+        sleepWaiters.removeAll()
+        try await Task.sleep(for: .seconds(60))
+    }
+
+    func waitUntilSleeping() async {
+        if sleeping { return }
+        await withCheckedContinuation { sleepWaiters.append($0) }
+    }
+}
+
+private actor HTMLDeliveryStreamTransport: HTTPTransport {
+    private let frames: [String]
+    private var headers: [[String: String]] = []
+    private var continuation: AsyncThrowingStream<Data, any Error>.Continuation?
+
+    init(frames: [String]) { self.frames = frames }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        HTTPResponse(statusCode: 404, body: Data())
+    }
+
+    func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+        headers.append(request.headers)
+        let (body, continuation) = AsyncThrowingStream.makeStream(of: Data.self, throwing: (any Error).self)
+        frames.forEach { continuation.yield(Data($0.utf8)) }
+        self.continuation = continuation
+        return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+    }
+
+    func requestHeaders() -> [[String: String]] { headers }
+}
+private actor WorkspaceReconnectTransport: HTTPTransport {
+    private let streamSessions: [String]
+    private let holdFirstAckFor409: Bool
+    private var nextStreamIndex = 0
+    private var continuations: [Int: AsyncThrowingStream<Data, any Error>.Continuation] = [:]
+    private var ackSessionIDs: [String] = []
+    private var registerSessionIDs: [String] = []
+    private var didHoldFirstAck = false
+    private var heldAckStarted = false
+    private var heldAckStartWaiters: [CheckedContinuation<Void, Never>] = []
+    private var heldAckReleaseContinuation: CheckedContinuation<HTTPResponse, Never>?
+
+    init(streamSessions: [String], holdFirstAckFor409: Bool = false) {
+        self.streamSessions = streamSessions
+        self.holdFirstAckFor409 = holdFirstAckFor409
+    }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.method == .post && request.url.path == "/api/now/workspace/state" {
+            if let body = request.body,
+               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let sessionId = object["sessionId"] as? String {
+                registerSessionIDs.append(sessionId)
+            }
+            return HTTPResponse(statusCode: 204, body: Data())
+        }
+        if request.method == .post &&
+            request.url.path.hasPrefix("/api/now/workspace/commands/") &&
+            request.url.path.hasSuffix("/ack") {
+            if let body = request.body,
+               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let sessionId = object["sessionId"] as? String {
+                ackSessionIDs.append(sessionId)
+            }
+            if holdFirstAckFor409 && !didHoldFirstAck {
+                didHoldFirstAck = true
+                heldAckStarted = true
+                heldAckStartWaiters.forEach { $0.resume() }
+                heldAckStartWaiters.removeAll()
+                return await withCheckedContinuation { continuation in
+                    heldAckReleaseContinuation = continuation
+                }
+            }
+            return HTTPResponse(statusCode: 204, body: Data())
+        }
+        return HTTPResponse(statusCode: 404, body: Data())
+    }
+
+    func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+        let index = nextStreamIndex
+        nextStreamIndex += 1
+        let sessionId = index < streamSessions.count ? streamSessions[index] : streamSessions[streamSessions.count - 1]
+        let readyFrame = Data("event: workspace-ready\ndata: {\"sessionId\":\"\(sessionId)\"}\n\n".utf8)
+        let commandFrame = Data(
+            "event: workspace-command\ndata: {\"command\":{\"commandId\":\"cmd-\(index + 1)\",\"operation\":\"current-location\",\"target\":\"phone\"},\"expiresAt\":1060000}\n\n".utf8
+        )
+        let (body, continuation) = AsyncThrowingStream.makeStream(of: Data.self, throwing: (any Error).self)
+        continuation.yield(readyFrame)
+        continuation.yield(commandFrame)
+        continuations[index] = continuation
+        return HTTPStreamResponse(statusCode: 200, headers: ["content-type": "text/event-stream"], body: body)
+    }
+
+    func finishStream(index: Int) {
+        continuations.removeValue(forKey: index)?.finish()
+    }
+
+    func failStream(index: Int, error: any Error) {
+        continuations.removeValue(forKey: index)?.finish(throwing: error)
+    }
+
+    func openedStreamCount() -> Int {
+        nextStreamIndex
+    }
+
+    func recordedAckSessionIDs() -> [String] {
+        ackSessionIDs
+    }
+
+    func recordedRegisterSessionIDs() -> [String] {
+        registerSessionIDs
+    }
+
+    func waitForHeldAck() async {
+        if heldAckStarted { return }
+        await withCheckedContinuation { heldAckStartWaiters.append($0) }
+    }
+
+    func releaseHeldAckWith409() {
+        heldAckReleaseContinuation?.resume(returning: HTTPResponse(statusCode: 409, body: Data()))
+        heldAckReleaseContinuation = nil
     }
 }

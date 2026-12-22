@@ -1,10 +1,13 @@
 import JarvisCore
 import SwiftUI
 
-/// The one composer of Home and Chat: the editor and its controls fold into one row between edits, and two lights
-/// run on its edge (`JarvisComposerLights`). While a voice call is minimised its bar takes the composer's place; the
-/// two are never shown together and there is no typing during a call. The composer comes back when the call ends.
-struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAccessory: View>: View {
+/// The one composer of Home and Chat, and of a live call once the relay offers typing: the editor and its controls
+/// fold into one row between edits, and two lights run on its edge (`JarvisComposerLights`). While a voice call is
+/// minimised its bar takes the composer's place on Home and Chat; the two are never shown together and a minimised
+/// call takes no typing. The composer comes back when the call ends.
+/// Rows above it (`notices`, the stopped-voice notice, the Live usage check) end where the composer field ends while
+/// the folded composer shows its accessory, so whatever floats above that accessory (Home's +) never covers them.
+struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAccessory: View, Notices: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
     let placeholder: String
@@ -22,12 +25,17 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
     let onRestoreVoice: () -> Void
     /// Counts the screen's real sends; only these give the lights and the ring their send moment.
     let sends: Int
+    /// Chat only: takes the picture Dan pastes into the field. Nil keeps the field text-only, as on Home and in a call.
+    let onPasteImage: (([NSItemProvider]) -> Void)?
     let onSubmit: () -> Void
     let header: Header
     let leading: Leading
     let actions: Actions
     let compactAccessory: CompactAccessory
+    let notices: Notices
     @State private var lights = JarvisComposerLightsDriver()
+    /// The folded composer's accessory column, measured so it follows the text size.
+    @State private var accessoryWidth: CGFloat = 0
 
     init(
         placeholder: String,
@@ -44,11 +52,13 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         announcesVoiceStatus: Bool = false,
         onRestoreVoice: @escaping () -> Void = {},
         sends: Int = 0,
+        onPasteImage: (([NSItemProvider]) -> Void)? = nil,
         onSubmit: @escaping () -> Void,
         @ViewBuilder header: () -> Header,
         @ViewBuilder leading: () -> Leading,
         @ViewBuilder actions: () -> Actions,
-        @ViewBuilder compactAccessory: () -> CompactAccessory = { EmptyView() }
+        @ViewBuilder compactAccessory: () -> CompactAccessory = { EmptyView() },
+        @ViewBuilder notices: () -> Notices = { EmptyView() }
     ) {
         self.placeholder = placeholder
         _draft = draft
@@ -64,39 +74,51 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         self.announcesVoiceStatus = announcesVoiceStatus
         self.onRestoreVoice = onRestoreVoice
         self.sends = sends
+        self.onPasteImage = onPasteImage
         self.onSubmit = onSubmit
         self.header = header()
         self.leading = leading()
         self.actions = actions()
         self.compactAccessory = compactAccessory()
+        self.notices = notices()
     }
 
     var body: some View {
         let inCall = voice?.isMinimized == true
-        Group {
-            if let voice, inCall {
-                VoiceMiniBar(model: voice, announcesStatus: announcesVoiceStatus, onRestore: onRestoreVoice)
-                    .transition(.opacity)
-            } else {
-                let compact = collapsesWhenUnfocused && !isFocused.wrappedValue && waveformLevels == nil
-                VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
-                    if let voice {
-                        VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
-                    }
-                    HStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+        let compact = collapsesWhenUnfocused && !isFocused.wrappedValue && waveformLevels == nil
+        let spacing = JarvisChatScreenMetrics.chatComposerSpacing
+        let clearance = compact && !inCall && accessoryWidth > 0 ? accessoryWidth + spacing : 0
+        VStack(spacing: spacing) {
+            Group {
+                notices
+                if let voice, !inCall {
+                    VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
+                    LiveUsageNotice(model: voice)
+                }
+            }
+            .padding(.trailing, clearance)
+            Group {
+                if let voice, inCall {
+                    VoiceMiniBar(model: voice, announcesStatus: announcesVoiceStatus, onRestore: onRestoreVoice)
+                        .transition(.opacity)
+                } else {
+                    HStack(spacing: spacing) {
                         composer(compact: compact)
-                        if compact { compactAccessory }
+                        if compact {
+                            compactAccessory
+                                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { accessoryWidth = $0 }
+                        }
                     }
                     .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
+                    .transition(.opacity)
                 }
-                .transition(.opacity)
             }
+            .jarvisMotion(.base, value: inCall)
         }
-        .jarvisMotion(.base, value: inCall)
         .jarvisPadding(.horizontal, .large)
         .jarvisPadding(.bottom, .medium)
         .onChange(of: inCall) { _, calling in
-            // No typing during a call: the keyboard goes with the composer.
+            // A minimised call takes no typing: the keyboard goes with the composer.
             if calling { isFocused.wrappedValue = false }
         }
     }
@@ -120,6 +142,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                         isDisabled: isInputDisabled,
                         isCompact: compact,
                         onSubmit: onSubmit,
+                        onPasteImage: onPasteImage,
                         onCaret: { x, line, typed in
                             driver.caret(windowX: x, line: line, typed: typed, isFocused: focus.wrappedValue)
                         }

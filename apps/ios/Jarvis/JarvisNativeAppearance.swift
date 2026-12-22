@@ -37,6 +37,15 @@ struct JarvisAppearanceRefusal: Error, Equatable {
         return fields
     }
 
+    /// The personal backdrop as shared with the Windows app: the dotted page, a colour or a private picture. It is not
+    /// part of `themeProfile`, which the widgets and the Watch also read; only the app's own pages draw it.
+    var backdrop: JarvisBackdropChoice { JarvisBackdropChoice(values: state.rendered) }
+
+    /// The picture revision the shared Appearance holds, whichever backdrop is chosen.
+    var savedBackdropPicture: String? {
+        state.rendered["backdrop-image"]?.stringValue.flatMap { JarvisBackdropRules.isRevision($0) ? $0 : nil }
+    }
+
     var themeProfile: JarvisThemeProfile {
         let values = state.rendered
         // The approved design's defaults: Motion 1.1 and Cosy density when the owner has not picked one. Reduced
@@ -161,12 +170,19 @@ struct JarvisAppearanceRefusal: Error, Equatable {
         try await task.value
     }
 
+    /// Gives this phone the picture of the saved backdrop when it does not have it yet, and drops one that was
+    /// removed or replaced. Apart from `sync`, so a slow download never holds back a save.
+    func syncBackdropPicture(_ client: JarvisSettingsClient) async {
+        await JarvisBackdropPictures.shared.refresh(client: client, choice: backdrop, saved: savedBackdropPicture)
+    }
+
     func resetSession() {
         syncing?.cancel()
         syncing = nil
         validator = nil
         state = JarvisAppearanceState()
         JarvisSharedThemeProfile.clear()
+        JarvisBackdropPictures.shared.clear()
         UserDefaults.standard.removeObject(forKey: Self.stateKey)
     }
 

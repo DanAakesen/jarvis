@@ -20,7 +20,7 @@ struct JarvisWatchApp: App {
 }
 
 enum WatchRoute: String, Hashable {
-    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, nutrition, logLift
+    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, homeMessage, nutrition, logLift, logSession
     #if DEBUG
     case complications, logLiftComplication, taskDetail, taskEdit, personalNewTask, project, factoryNewTask, newLift
     #endif
@@ -29,9 +29,15 @@ struct WatchRoot: View {
     @EnvironmentObject private var model: WatchModel
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isLuminanceReduced) private var isDimmed
     @State private var path: [WatchRoute] = []
     @State private var pendingDictation = false
     @State private var heldLink = JarvisHeldLink<WatchAppLink>()
+    // The idle return: see `WatchGlanceReturn`. The marker is the last chat message when the person looked away, so
+    // a reply that came in meanwhile is not hidden by the return.
+    @State private var glanceReturn = WatchGlanceReturn()
+    @State private var messageAtLeave: String?
+    @State private var glanceToTop = 0
     init() {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
@@ -51,6 +57,7 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=body-fat") { path = [.bodyFat] }
         if arguments.contains("--watch-screen=notes") { path = [.notes] }
         if arguments.contains("--watch-screen=home") { path = [.home] }
+        if arguments.contains("--watch-screen=home-message") { path = [.homeMessage] }
         if arguments.contains("--watch-screen=nutrition") { path = [.nutrition] }
         if arguments.contains("--watch-screen=complications") { path = [.complications] }
         if arguments.contains("--watch-screen=lifts") { path = [.lifts] }
@@ -59,6 +66,7 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=new-task") { path = [.factoryNewTask] }
         if arguments.contains("--watch-screen=project") { path = [.project] }
         if arguments.contains("--watch-screen=log-lift") { path = [.logLift] }
+        if arguments.contains("--watch-screen=log-session") { path = [.logSession] }
         if arguments.contains("--watch-screen=log-lift-complication") { path = [.logLiftComplication] }
         _path = State(initialValue: path)
         #endif
@@ -66,7 +74,7 @@ struct WatchRoot: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            WatchHomeView(voiceActive: model.voiceID != nil)
+            WatchHomeView(voiceActive: model.voiceID != nil, returnToGlance: glanceToTop)
             .navigationDestination(for: WatchRoute.self) { route in
                 switch route {
                 case .chat: WatchChatView(dictate: dictate, pendingDictation: $pendingDictation).watchCaptureReady("chat")
@@ -74,7 +82,7 @@ struct WatchRoot: View {
                     WatchStartChatView(
                         talk: { path = [.chat]; Task { await model.startVoice() } },
                         dictate: { path = [.chat]; pendingDictation = true },
-                        write: { path = [.chat] }
+                        openChat: { path = [.chat] }
                     )
                     .watchCaptureReady("start-chat")
                 case .menu:
@@ -89,11 +97,13 @@ struct WatchRoot: View {
                 case .bodyFat: WatchBodyFatView().watchCaptureReady("body-fat")
                 case .notes: WatchNotesView().watchCaptureReady("notes")
                 case .home: WatchHomeBriefView().watchCaptureReady("home")
+                case .homeMessage: WatchHomeMessageView().watchCaptureReady("home-message")
                 case .nutrition: WatchNutritionView().watchCaptureReady("nutrition")
                 case .logLift:
                     WatchLiftCaptureView {
                         path.append(.chat); Task { await model.startVoice() }
                     }.watchCaptureReady("log-lift")
+                case .logSession: WatchSessionLogView().watchCaptureReady("log-session")
                 #if DEBUG
                 case .complications: WatchComplicationPreviewView().watchCaptureReady("complications")
                 case .logLiftComplication:
@@ -126,7 +136,10 @@ struct WatchRoot: View {
             #if DEBUG
             WatchPreview.openedURL(url)
             #endif
+            // A link that shows something chose the destination, so this wake does not also return to the glance,
+            // whichever of the two came first.
             guard WatchLinkGate.needsGate(link) else { open(link); return }
+            glanceReturn.receivedDestination()
             applyHeld(heldLink.receive(link, access: linkAccess, now: Date()))
             if heldLink.link != nil {
                 Task {
@@ -141,11 +154,17 @@ struct WatchRoot: View {
             applyHeld(heldLink.movedToBackground())
             connection.sessionNeedsRecheck()
         }
+        // Looking away is leaving the foreground or dimming; looking again is being active and lit.
+        .onChange(of: scenePhase == .active && !isDimmed) { _, attending in
+            attending ? attentionRegained() : attentionLost()
+        }
         .onAppear { openPendingReplyNotification() }
         .onChange(of: connection.signOutGeneration) { _, _ in
             path = []
             pendingDictation = false
             WatchLiftCaptureModel.shared.reset()
+            WatchSessionLogModel.shared.reset()
+            WatchActiveWork.shared.reset()
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in
             openPendingReplyNotification()
@@ -215,12 +234,40 @@ struct WatchRoot: View {
         case .notes: path = [.notes]
         case .home: path = [.home]
         case .nutrition: path = [.nutrition]
-        case .dashboard: path = []
+        // The Jarvis orb complication: the glance at its top. Nothing starts. It is held to the same rule as the
+        // return after an idle pause: a page with work in progress (an open form, a draft, Voice, a reply on its way)
+        // stays exactly as it is, so a tap on the way past costs nothing.
+        case .dashboard:
+            guard WatchGlanceReturn.glanceLink(blockers: glanceBlockers(), isOnHome: path.isEmpty) == .returnToGlance else { return }
+            path = []; glanceToTop += 1
         case .logLift: path = [.logLift]
         case .chat: path = [.chat]
         case .menu: path = [.menu]
         case .endVoice: Task { await model.endVoice() }
         }
+    }
+
+    /// What is going on that a jump back to the glance would cut off, read from the model and the open pages.
+    private func glanceBlockers(conversationMoved: Bool = false) -> WatchGlanceReturn.Blockers {
+        WatchGlanceReturn.Blockers(
+            voiceActive: model.voiceID != nil, startingVoice: model.startingVoice,
+            dictating: model.dictationState != .idle, replyInFlight: model.busy, conversationMoved: conversationMoved,
+            draft: model.draft, hasUnsentMessage: !model.unsentTurns.isEmpty,
+            isEditing: WatchActiveWork.shared.isEditing, isCapturing: WatchActiveWork.shared.isCapturing)
+    }
+
+    private func attentionLost() {
+        if !glanceReturn.isAway { messageAtLeave = model.messages.last?.id }
+        glanceReturn.attentionLost(at: Date())
+    }
+
+    /// The person looks again. After a long enough pause the glance replaces whatever page was left open, unless
+    /// something is going on there that the return would cut off.
+    private func attentionRegained() {
+        let moved = path.last == .chat && model.messages.last?.id != messageAtLeave
+        guard glanceReturn.attentionRegained(at: Date(), blockers: glanceBlockers(conversationMoved: moved)) == .returnToGlance else { return }
+        path = []
+        glanceToTop += 1
     }
     private var audioRouteChanges: some Publisher<Notification, Never> {
         NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
@@ -241,6 +288,7 @@ struct WatchRoot: View {
             ?? JarvisReplyNotificationTarget.active() else {
             return
         }
+        glanceReturn.receivedDestination()
         path = [.chat]
         Task { await model.openReplyTarget(target) }
     }

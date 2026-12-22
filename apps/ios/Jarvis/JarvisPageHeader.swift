@@ -49,6 +49,7 @@ struct JarvisPageHeader<Actions: View>: View {
     let language: JarvisAppLanguage
     let leading: AnyView?
     let info: AnyView?
+    let topAction: AnyView?
     let actions: Actions
 
     init(
@@ -56,12 +57,14 @@ struct JarvisPageHeader<Actions: View>: View {
         language: JarvisAppLanguage,
         leading: AnyView? = nil,
         info: AnyView? = nil,
+        topAction: AnyView? = nil,
         @ViewBuilder actions: () -> Actions
     ) {
         self.title = title
         self.language = language
         self.leading = leading
         self.info = info
+        self.topAction = topAction
         self.actions = actions()
     }
 
@@ -70,11 +73,13 @@ struct JarvisPageHeader<Actions: View>: View {
     var body: some View {
         switch slot {
         case .top:
-            // Home and Chat keep one magnifier beside the title; nothing else to press sits at the top.
+            // Home and Chat keep one magnifier beside the title. Home adds one Edit button beside it (#2689);
+            // nothing else to press sits at the top.
             if !title.isEmpty || info != nil || searchPlacement == .header {
                 HStack(alignment: .center, spacing: theme.spacing.small) {
                     if title.isEmpty { Spacer(minLength: 0) } else { titleView }
                     if let info { info }
+                    if let topAction { topAction }
                     if searchPlacement == .header { JarvisHeaderSearchButton() }
                 }
                 .padding(.horizontal, theme.spacing.large)
@@ -95,6 +100,7 @@ struct JarvisPageHeader<Actions: View>: View {
                 if let leading { leading }
                 if title.isEmpty { Spacer(minLength: 0) } else { titleView }
                 if let info { info }
+                if let topAction { topAction }
                 actions
             }
             .padding(.horizontal, theme.spacing.large)
@@ -144,7 +150,12 @@ private struct JarvisPageHeaderModifier: ViewModifier {
 extension View {
     /// Transparent floating header; content scrolls underneath with resting safe-area clearance.
     func jarvisPageHeader<Header: View>(@ViewBuilder _ header: () -> Header) -> some View {
-        modifier(JarvisPageHeaderModifier(header: header().jarvisTypeBoundary()))
+        jarvisPageHeader(erased: header().jarvisTypeBoundary())
+    }
+
+    /// Attaches an already type-erased floating header without introducing a second `AnyView` boundary (#2454).
+    func jarvisPageHeader(erased header: AnyView) -> some View {
+        modifier(JarvisPageHeaderModifier(header: header))
     }
 
     /// The common top-level page chrome. Apply before footer insets so the screen keeps ownership of footer order.
@@ -549,7 +560,8 @@ struct JarvisPageStatGrid: View {
                                 .minimumScaleFactor(0.7)
                                 .monospacedDigit()
                         } else if stat.isLoading {
-                            JarvisLoadingView(title: jarvisInsightsText(.loading, language), size: .inline)
+                            // The loading rule (#2424): a stat tile's value is a shaped placeholder, not dots.
+                            JarvisSkeletonLine(width: theme.size.statMinimumWidth * 0.6, height: theme.size.skeletonLineHeight * 1.6)
                         } else {
                             Text("—").jarvisType(.numLG)
                         }
@@ -726,37 +738,17 @@ struct JarvisPageLoadingView: View {
     }
 }
 
-/// A quiet travelling highlight confined to each text placeholder. Never apply to a card or page surface.
+/// The loading rule's quiet pulse (#2424) on each text placeholder. Never apply to a card or page surface.
 private struct JarvisLoadingShimmer: ViewModifier {
     @Environment(\.jarvisTheme) private var theme
     var forceReducedMotion = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.layoutDirection) private var layoutDirection
-    @State private var visible = false
+    /// Scrolled out of sight pauses the pulse; `JarvisBreathing` pauses it offscreen, in the background and with
+    /// Reduce Motion.
+    @State private var visible = true
 
     func body(content: Content) -> some View {
-        content.overlay {
-                if visible && scenePhase == .active && !reduceMotion && theme.motion.scale > 0 && !forceReducedMotion {
-                TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
-                    GeometryReader { geometry in
-                        let duration = 1.4 / theme.motion.scale
-                        let phase = timeline.date.timeIntervalSinceReferenceDate
-                            .truncatingRemainder(dividingBy: duration) / duration
-                        let travel = layoutDirection == .rightToLeft ? 1 - phase : phase
-                        LinearGradient(colors: [.clear, JarvisDesignPalette.current.fillSelected, .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(width: geometry.size.width * 0.35)
-                            .offset(x: geometry.size.width * (travel * 1.35 - 0.35))
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: theme.radius.tiny))
-                .accessibilityHidden(true)
-            }
-        }
-        .onAppear { visible = true }
-        .onDisappear { visible = false }
-        .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+        content.jarvisBreathing(forceStill: forceReducedMotion || !visible)
+            .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
     }
 }
 

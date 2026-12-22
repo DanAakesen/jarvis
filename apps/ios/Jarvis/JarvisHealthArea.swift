@@ -156,6 +156,8 @@ struct JarvisHealthArea: View {
     @State private var refreshVersion = 0
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
+    /// A quick action from Home (#2523) waiting for this page; cleared once acted on or when the page is left.
+    @Binding private var quickAction: JarvisQuickAction?
     @State private var mealScan = JarvisMealScan()
     @State private var mealReceipt: Double?
     @State private var todayMeals: [JarvisMealLogPage.Meal] = []
@@ -205,8 +207,10 @@ struct JarvisHealthArea: View {
         gymModel: JarvisTodayModel? = nil,
         onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil,
         onSyncScale: ((JarvisHealthClient) async throws -> Bool)? = nil,
-        onMealPhoto: ((Data) -> Void)? = nil
+        onMealPhoto: ((Data) -> Void)? = nil,
+        quickAction: Binding<JarvisQuickAction?> = .constant(nil)
     ) {
+        _quickAction = quickAction
         self.client = client
         self.language = language
         self.observeRefreshEvents = observeRefreshEvents
@@ -238,6 +242,20 @@ struct JarvisHealthArea: View {
         page
         .tint(JarvisPalette.shared.primaryColor)
         .onAppear { goals = JarvisHealthGoals.load() }
+        // Log meal and Log workout from Home open the same sheets as this page's buttons (#2523).
+        .task(id: quickAction) {
+            switch quickAction {
+            case .logMeal?:
+                quickAction = nil
+                if client != nil { mealSheetPresented = true }
+            case .logWorkout?:
+                quickAction = nil
+                if gymModel != nil { newWorkoutPresented = true }
+            default:
+                break
+            }
+        }
+        .onDisappear { if quickAction == .scanMeal { quickAction = nil } }
         .environment(\.locale, language.locale)
         .task(id: "\(periodPreset.rawValue)-\(refreshVersion)") {
             await loadDashboard(force: refreshVersion > 0)
@@ -357,8 +375,9 @@ struct JarvisHealthArea: View {
         _ = await (dashboard, pending, lifts, workouts, steps, activity, meals)
     }
 
+    /// Scan meal from Home starts on the Nutrition tab, where its button is.
     private var page: some View {
-        JarvisHealthPage(snapshot: snapshot, actions: actions)
+        JarvisHealthPage(snapshot: snapshot, actions: actions, tab: quickAction == .scanMeal ? .nutrition : .overview)
     }
 
     private var snapshot: JarvisHealthSnapshot {
@@ -385,6 +404,7 @@ struct JarvisHealthArea: View {
         value.mealsFailed = mealsFailed
         value.mealReceipt = mealReceipt
         value.mealScan = client == nil ? nil : mealScan
+        value.scanRequested = quickAction == .scanMeal
         value.syncState = healthSyncState
         value.scaleRefreshFailed = scaleRefreshFailed
         value.liftWriteFailed = liftWriteFailed
@@ -433,6 +453,7 @@ struct JarvisHealthArea: View {
         }
         value.loadAllBody = { await loadAllBody() }
         value.photo = onMealPhoto
+        value.scanRequestHandled = { if quickAction == .scanMeal { quickAction = nil } }
         return value
     }
 
@@ -670,14 +691,40 @@ struct JarvisHealthArea: View {
         }
         var identities = data.workouts.items.map { row -> JarvisHealthWorkoutIdentity? in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
-            return JarvisHealthWorkoutIdentity(id: row["id"]?.stringValue, start: start,
-                kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue))
+            let kind = JarvisHealthLogic.workoutKind(row: row)
+            return JarvisHealthWorkoutIdentity(
+                id: row["id"]?.stringValue,
+                start: start,
+                kind: kind,
+                source: row["manual_workout_id"] == nil ? .healthKit : .manual,
+                healthKitID: row["healthkit_id"]?.stringValue ?? (row["manual_workout_id"] == nil ? row["id"]?.stringValue : nil)
+            )
         }
         for entry in workouts {
             let raw = entry.workoutType
-            let identity = JarvisHealthWorkoutIdentity(id: entry.healthKitID ?? entry.manualWorkoutID, start: entry.performedAt,
-                kind: JarvisHealthLogic.workoutKind(raw), source: entry.manualWorkoutID == nil ? .healthKit : .manual)
-            if let index = identities.firstIndex(where: { $0?.matches(identity) == true }) {
+            let identity = JarvisHealthWorkoutIdentity(
+                id: entry.healthKitID ?? entry.manualWorkoutID,
+                start: entry.performedAt,
+                kind: entry.workoutKind,
+                source: entry.manualWorkoutID == nil ? .healthKit : .manual,
+                healthKitID: entry.healthKitID
+            )
+            let matchedIndex: Int?
+            if let hkID = entry.healthKitID?.lowercased(),
+               let exact = identities.indices.first(where: { identities[$0]?.healthKitID?.lowercased() == hkID }) {
+                matchedIndex = exact
+            } else {
+                let candidates = identities.indices.filter { index in
+                    guard let existing = identities[index], existing.matches(identity) else { return false }
+                    if entry.manualWorkoutID != nil, data.workouts.items[index]["manual_workout_id"] != nil { return false }
+                    return true
+                }
+                matchedIndex = candidates.min {
+                    abs((identities[$0]?.start ?? .distantPast).timeIntervalSince(entry.performedAt))
+                        < abs((identities[$1]?.start ?? .distantPast).timeIntervalSince(entry.performedAt))
+                }
+            }
+            if let index = matchedIndex {
                 if let id = entry.healthKitID { data.workouts.items[index]["healthkit_id"] = .string(id) }
                 if data.workouts.items[index]["duration_seconds"]?.numberValue == nil, entry.durationMinutes > 0 {
                     data.workouts.items[index]["duration_seconds"] = .number(entry.durationMinutes * 60)
@@ -689,6 +736,10 @@ struct JarvisHealthArea: View {
                 if entry.session != .other, data.workouts.items[index]["session"] == nil {
                     data.workouts.items[index]["session"] = .string(entry.session.rawValue.capitalized)
                 }
+                if let identifier = entry.healthActivityIdentifier,
+                   data.workouts.items[index]["activity_identifier"] == nil {
+                    data.workouts.items[index]["activity_identifier"] = .string(identifier)
+                }
                 Self.attachManualDetails(entry, to: &data.workouts.items[index])
                 continue
             }
@@ -699,6 +750,7 @@ struct JarvisHealthArea: View {
             if let id = entry.healthKitID ?? entry.manualWorkoutID { row["id"] = .string(id) }
             row["session"] = .string(entry.session.rawValue.capitalized)
             if let id = entry.healthKitID { row["healthkit_id"] = .string(id) }
+            if let identifier = entry.healthActivityIdentifier { row["activity_identifier"] = .string(identifier) }
             if entry.activeKilocalories > 0 {
                 row["active_energy_value"] = .number(entry.activeKilocalories)
                 row["active_energy_unit"] = .string("kcal")
@@ -718,6 +770,10 @@ struct JarvisHealthArea: View {
         guard let manualID = entry.manualWorkoutID else { return }
         row["manual_workout_id"] = .string(manualID)
         row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
+        if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+           row["title"] == nil {
+            row["title"] = .string(title)
+        }
         // The row's own saved minutes, which differ from the device's when the two workouts were merged.
         if let minutes = entry.manualDurationMinutes { row["manual_workout_minutes"] = .number(Double(minutes)) }
     }

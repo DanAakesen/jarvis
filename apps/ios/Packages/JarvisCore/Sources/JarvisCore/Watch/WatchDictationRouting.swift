@@ -12,8 +12,8 @@ public enum WatchDictationError: Error, Equatable, Sendable {
 
     public var message: String {
         switch self {
-        case .timedOut: "Transcription timed out. Try again, or tap Message to type."
-        case .noSpeech: "No words were recognised. Speak clearly and try again, or tap Message to type."
+        case .timedOut: "Transcription timed out. Try again, or tap Write to type."
+        case .noSpeech: "No words were recognised. Speak clearly and try again, or tap Write to type."
         }
     }
 }

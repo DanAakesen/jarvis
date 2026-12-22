@@ -21,6 +21,13 @@ extension JarvisNotePageView {
             saveState = .failed
             return
         }
+        // The server refused exactly this text: it is not sent again until it changes or the owner asks (#2530).
+        let textAtSubmit = heldText
+        if let held, held.holdsBack(textAtSubmit, ownerRetry: retryingRefused) {
+            saveState = .refused
+            return
+        }
+        retryingRefused = false
         // Write-ahead: the text is on disk before the request leaves, so a crash or a lost answer cannot lose it.
         storeDraft(createPath: baseline == nil ? target.path : nil)
         saving = true
@@ -28,6 +35,7 @@ extension JarvisNotePageView {
         let titleAtSubmit = draftTitle
         let bodyAtSubmit = bodyText
         await write(path: target.path, submitted: target.content, title: titleAtSubmit, body: bodyAtSubmit, explicit: explicit)
+        if saveState == .refused { held = textAtSubmit }
         followDraftKey()
         if !storeDraft() { showToast(copy.draftNotKept) }
         saving = false
@@ -67,6 +75,7 @@ extension JarvisNotePageView {
             baseline = fresh
             unconfirmedCreate = nil
             heldConflictSha = nil
+            held = nil
             saveState = .saved(Date())
         } catch {
             saveState = .failed
@@ -91,9 +100,21 @@ extension JarvisNotePageView {
         case .notFound:
             if !retriedCreate { unconfirmedCreate = nil }
             fail(copy.noteMissing)
+        case .refused:
+            // Nothing was written, so a create may pick its name again; the text stays on the page and the phone.
+            if !retriedCreate { unconfirmedCreate = nil }
+            saveState = .refused
+            showToast(copy.saveRefused, actionTitle: copy.saveAgain) { retryRefused() }
         case .outcomeUnknown, .other:
             fail(copy.saveFailed(noteTitle), retry: true)
         }
+    }
+
+    /// The owner's Try again, from the toast or the More menu: the refused text is sent once more, now. Refused again,
+    /// it is held again.
+    func retryRefused() {
+        retryingRefused = true
+        Task { await save() }
     }
 
     private func fail(_ message: String, retry: Bool = false) {
@@ -253,84 +274,70 @@ extension JarvisNotePageView {
     // MARK: Keyboard tools
 
     var activeIndex: Int {
-        blocks.firstIndex(where: { $0.id == activeBlock && $0.table == nil })
-            ?? blocks.lastIndex(where: { $0.table == nil }) ?? 0
+        JarvisNoteEditingSupport.activeIndex(in: blocks, activeBlock: activeBlock)
     }
 
     func editRange(_ index: Int) -> Range<String.Index> {
-        let text = blocks[index].text
-        if let selection = selections[blocks[index].id], let range = Range(selection, in: text) { return range }
-        return text.endIndex..<text.endIndex
+        JarvisNoteEditingSupport.editRange(in: blocks, index: index, selections: selections)
     }
 
     func replace(_ range: Range<String.Index>, with value: String, caret: Int? = nil) {
-        let index = activeIndex
-        var text = blocks[index].text
-        let offset = text.distance(from: text.startIndex, to: range.lowerBound) + (caret ?? value.count)
-        text.replaceSubrange(range, with: value)
-        blocks[index].text = text
-        let insertion = text.index(text.startIndex, offsetBy: offset)
-        selections[blocks[index].id] = NSRange(insertion..<insertion, in: text)
-        focus = .body(blocks[index].id)
+        let blockID = JarvisNoteEditingSupport.replace(
+            range, with: value, caret: caret, blocks: &blocks, activeBlock: activeBlock, selections: &selections
+        )
+        focus = .body(blockID)
     }
 
     func wrap(_ start: String, _ end: String? = nil) {
-        let selected = editRange(activeIndex)
-        let value = String(blocks[activeIndex].text[selected])
-        replace(selected, with: start + value + (end ?? start), caret: start.count + value.count)
-    }
-
-    private func lineStart(_ index: Int) -> String.Index {
-        let text = blocks[index].text
-        let caret = editRange(index).lowerBound
-        return text[..<caret].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
-    }
-
-    private func currentLine(_ index: Int) -> String {
-        let text = blocks[index].text
-        let start = lineStart(index)
-        let end = text[start...].firstIndex(of: "\n") ?? text.endIndex
-        return String(text[start..<end])
+        let blockID = JarvisNoteEditingSupport.wrap(
+            start, end, blocks: &blocks, activeBlock: activeBlock, selections: &selections
+        )
+        focus = .body(blockID)
     }
 
     /// Puts the prefix at the start of the caret's line, or takes it away again when the line already has it.
     func prefixLine(_ prefix: String) {
-        let index = activeIndex
-        let start = lineStart(index)
-        if currentLine(index).hasPrefix(prefix) {
-            let end = blocks[index].text.index(start, offsetBy: prefix.count)
-            replace(start..<end, with: "")
-        } else {
-            replace(start..<start, with: prefix)
-        }
+        let blockID = JarvisNoteEditingSupport.prefixLine(
+            prefix, blocks: &blocks, activeBlock: activeBlock, selections: &selections
+        )
+        focus = .body(blockID)
     }
 
     private func outdentLine() {
-        let index = activeIndex
-        let start = lineStart(index)
-        let line = currentLine(index)
-        let spaces = line.prefix(while: { $0 == " " }).count
-        if spaces > 0 {
-            replace(start..<blocks[index].text.index(start, offsetBy: min(2, spaces)), with: "")
-        } else if line.hasPrefix("\t") {
-            replace(start..<blocks[index].text.index(after: start), with: "")
+        if let blockID = JarvisNoteEditingSupport.outdentLine(
+            blocks: &blocks, activeBlock: activeBlock, selections: &selections
+        ) {
+            focus = .body(blockID)
         }
     }
 
     func insertAtCursor(_ value: String) { replace(editRange(activeIndex), with: value) }
 
-    private func insertTable() {
+    /// An attached file's embed. A picture goes on a line of its own and shows as a picture at once (#2530); a PDF
+    /// stays a line of text.
+    func insertPicture(_ embed: String) {
+        // While a newer version is waiting to be merged the note is not changed, as for removing a picture.
+        guard conflict == nil else { return }
         let index = activeIndex
-        let text = blocks[index].text
-        let caret = editRange(index).lowerBound
-        let before = String(text[..<caret])
-        let after = String(text[caret...])
-        blocks[index].text = before + (before.isEmpty || before.hasSuffix("\n") ? "" : "\n")
-        let table = JarvisMarkdownTable()
-        let tail = JarvisMarkdownBlock(text: (after.hasPrefix("\n") ? "" : "\n") + after)
-        blocks.insert(contentsOf: [.init(text: table.markdown, table: table), tail], at: index + 1)
-        activeBlock = tail.id
+        guard blocks.indices.contains(index) else { return insertAtCursor(embed) }
+        let result = JarvisMarkdownBlock.insertingPicture(embed, into: blocks, at: index, replacing: editRange(index))
+        guard let picture = result.picture else { return insertAtCursor(embed) }
+        blocks = result.blocks
         selections = [:]
+        activeBlock = blocks.indices.contains(picture + 1) ? blocks[picture + 1].id : nil
+        focus = nil
+    }
+
+    func removePicture(_ id: UUID) {
+        // While a newer version is waiting to be merged the note is not changed.
+        guard conflict == nil else { return }
+        blocks = JarvisMarkdownBlock.removingPicture(id, from: blocks)
+        selections = [:]
+        if let activeBlock, !blocks.contains(where: { $0.id == activeBlock }) { self.activeBlock = nil }
+    }
+
+    private func insertTable() {
+        JarvisNoteEditingSupport.insertTable(blocks: &blocks, activeBlock: &activeBlock, selections: &selections)
         focus = nil
     }
 
@@ -362,15 +369,7 @@ extension JarvisNotePageView {
 
     /// The tools that match the line the caret is on, lit in the bar.
     var litTools: Set<JarvisNoteTool> {
-        guard focus != nil, blocks.indices.contains(activeIndex), blocks[activeIndex].table == nil else { return [] }
-        let line = currentLine(activeIndex).drop(while: { $0 == " " })
-        if line.hasPrefix("#") { return [.heading] }
-        if line.hasPrefix("> ") { return [.quote] }
-        if line.hasPrefix("- [ ] ") || line.hasPrefix("- [x] ") { return [.task] }
-        if line.hasPrefix("- ") { return [.bulletList] }
-        if let dot = line.firstIndex(of: "."), dot != line.startIndex, line[..<dot].allSatisfy(\.isNumber),
-           line[line.index(after: dot)...].hasPrefix(" ") { return [.numberedList] }
-        return []
+        JarvisNoteEditingSupport.litTools(focus: focus, blocks: blocks, activeBlock: activeBlock, selections: selections)
     }
 
     // MARK: Find in note
@@ -386,37 +385,15 @@ extension JarvisNotePageView {
     }
 
     var findMatches: [JarvisNoteFindMatch] {
-        guard let query = find?.query, !query.isEmpty else { return [] }
-        var found: [JarvisNoteFindMatch] = []
-        for block in blocks where block.table == nil {
-            let text = block.text as NSString
-            var from = 0
-            while from < text.length {
-                let range = text.range(
-                    of: query, options: [.caseInsensitive, .diacriticInsensitive],
-                    range: NSRange(location: from, length: text.length - from)
-                )
-                if range.location == NSNotFound { break }
-                found.append(JarvisNoteFindMatch(block: block.id, range: range))
-                from = range.location + max(range.length, 1)
-            }
-        }
-        return found
+        JarvisNoteEditingSupport.findMatches(query: find?.query, in: blocks)
     }
 
     var currentMatch: JarvisNoteFindMatch? {
-        let all = findMatches
-        guard !all.isEmpty else { return nil }
-        return all[min(find?.index ?? 0, all.count - 1)]
+        JarvisNoteEditingSupport.currentMatch(find: find, matches: findMatches)
     }
 
     func marks(for block: UUID) -> JarvisNoteFindMarks {
-        guard find != nil else { return JarvisNoteFindMarks() }
-        let current = currentMatch
-        return JarvisNoteFindMarks(
-            ranges: findMatches.filter { $0.block == block }.map(\.range),
-            current: current?.block == block ? current?.range : nil
-        )
+        JarvisNoteEditingSupport.marks(for: block, find: find, matches: findMatches)
     }
 
     func stepFind(_ step: Int) {
@@ -426,30 +403,52 @@ extension JarvisNotePageView {
         find = next
     }
 
-    var findBar: some View {
+    // MARK: Properties
+
+    var propertiesInfo: JarvisNotePropertiesInfo {
+        JarvisNoteEditingSupport.propertiesInfo(
+            baseline: baseline, folder: folder, parts: parts, bodyText: bodyText, graph: activeGraph, copy: copy
+        )
+    }
+
+    /// "2 Dec 2026, 14:05": when the note was made, in full.
+    static func createdText(_ date: Date) -> String {
+        JarvisNoteEditingSupport.createdText(date)
+    }
+}
+
+/// Find-in-note floating bar shown in the open-note footer while searching.
+struct JarvisNoteFindBar: View {
+    let copy: JarvisNotesCopy
+    @Binding var query: String
+    let position: Int
+    let total: Int
+    var focus: FocusState<JarvisNoteEditorField?>.Binding
+    let onStep: (Int) -> Void
+    let onClose: () -> Void
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
         let palette = design.palette
-        let total = findMatches.count
-        let position = min(find?.index ?? 0, max(total - 1, 0)) + 1
-        let query = Binding(get: { find?.query ?? "" }, set: { find = JarvisNoteFind(query: $0, index: 0) })
-        return HStack(spacing: 4) {
+        HStack(spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: JarvisNoteGlyph.search)
                     .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.inkMuted)
                     .accessibilityHidden(true)
-                TextField(copy.findInNote, text: query, prompt: Text(copy.findInNote).foregroundColor(palette.inkFaint))
+                TextField(copy.findInNote, text: $query, prompt: Text(copy.findInNote).foregroundColor(palette.inkFaint))
                     .font(JarvisFont.font(size: 15)).foregroundStyle(palette.ink).tint(palette.accent)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.next)
-                    .focused($focus, equals: .find)
-                    .onSubmit { stepFind(1); focus = .find }
+                    .focused(focus, equals: .find)
+                    .onSubmit { onStep(1); focus.wrappedValue = .find }
                     .accessibilityIdentifier("note.find.field")
-                if !query.wrappedValue.isEmpty {
+                if !query.isEmpty {
                     Text(copy.matchCount(position, of: total))
                         .font(JarvisFont.font(size: 12.5)).foregroundStyle(palette.inkMuted).lineLimit(1)
                         .accessibilityIdentifier("note.find.count")
                 }
-                findStepButton("chevron.up", title: "Previous match", total: total) { stepFind(-1) }
-                findStepButton("chevron.down", title: "Next match", total: total) { stepFind(1) }
+                JarvisNoteFindStepButton(systemImage: "chevron.up", title: "Previous match", total: total) { onStep(-1) }
+                JarvisNoteFindStepButton(systemImage: "chevron.down", title: "Next match", total: total) { onStep(1) }
             }
             .padding(.leading, NoteSpace.s4)
             .frame(height: NoteSize.touch)
@@ -457,7 +456,7 @@ extension JarvisNotePageView {
                 Capsule().fill(palette.fillField)
                     .overlay { Capsule().strokeBorder(palette.accent, lineWidth: 1.5) }
             }
-            Button(action: endFind) {
+            Button(action: onClose) {
                 Image(systemName: JarvisNoteGlyph.close)
                     .font(JarvisFont.font(size: 14, weight: .semibold)).foregroundStyle(palette.accentInk)
                     .frame(minWidth: JarvisShellMetrics.touch, minHeight: JarvisShellMetrics.touch)
@@ -473,8 +472,17 @@ extension JarvisNotePageView {
         .padding(.horizontal, NoteSpace.s3)
         .padding(.bottom, NoteSpace.s2)
     }
+}
 
-    private func findStepButton(_ systemImage: String, title: String, total: Int, action: @escaping () -> Void) -> some View {
+/// Previous/next match button inside `JarvisNoteFindBar`.
+struct JarvisNoteFindStepButton: View {
+    let systemImage: String
+    let title: String
+    let total: Int
+    let action: () -> Void
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
                 .font(JarvisFont.font(size: 13, weight: .semibold))
@@ -485,33 +493,6 @@ extension JarvisNotePageView {
         .buttonStyle(.plain)
         .disabled(total < 2)
         .accessibilityLabel(title)
-    }
-
-    // MARK: Properties
-
-    var propertiesInfo: JarvisNotePropertiesInfo {
-        let connections = baseline.flatMap { note in graph.map { JarvisNoteLinks.connections(of: note.path, in: $0) } }
-        let words = bodyText.split(whereSeparator: \.isWhitespace).count
-        let edited = baseline?.updatedAt
-            ?? baseline.flatMap { note in graph?.nodes.first(where: { $0.path == note.path })?.updatedAt }
-        let bytes = baseline?.size.map { " \u{00B7} " + ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? ""
-        return JarvisNotePropertiesInfo(
-            folder: folder.isEmpty ? copy.vaultRoot : folder.replacingOccurrences(of: "/", with: " / "),
-            file: baseline?.path.split(separator: "/").last.map(String.init),
-            created: baseline?.createdAt.flatMap(JarvisNotesGrouping.date).map(Self.createdText),
-            edited: edited.map { JarvisNotesGrouping.stamp($0) },
-            size: "\(words) words \u{00B7} \(bodyText.count) characters" + bytes,
-            tags: JarvisNoteTags.tags(in: parts.head + "\n" + bodyText),
-            linksTo: connections?.outgoing.map(\.title) ?? [],
-            linkedFrom: connections?.incoming.map(\.title) ?? [],
-            graphKnown: graph != nil
-        )
-    }
-
-    /// "2 Dec 2026, 14:05": when the note was made, in full.
-    static func createdText(_ date: Date) -> String {
-        date.formatted(.dateTime.day().month(.abbreviated).year().hour(.twoDigits(amPM: .omitted)).minute()
-            .locale(Locale(identifier: "en_GB")))
     }
 }
 

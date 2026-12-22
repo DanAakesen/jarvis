@@ -208,9 +208,12 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertEqual(retry.backgroundTurnsPerDay, 15)
     }
 
-    func testVoiceEndpointAlwaysUsesTheSinglePiRoute() throws {
+    func testVoiceEndpointAlwaysUsesTheSinglePiRouteAndNamesTheIphoneScope() throws {
         let base = try XCTUnwrap(URL(string: "https://example.invalid/api"))
-        XCTAssertEqual(try VoiceEndpoint.url(baseURL: base).absoluteString, "wss://example.invalid/api/voice")
+        // The scope is declared so a renamed phone is still the iPhone; it is the only query the server accepts.
+        XCTAssertEqual(try VoiceEndpoint.url(baseURL: base).absoluteString, "wss://example.invalid/api/voice?scope=iphone")
+        let withQuery = try XCTUnwrap(URL(string: "https://example.invalid/api?scope=windows"))
+        XCTAssertThrowsError(try VoiceEndpoint.url(baseURL: withQuery))
     }
 
     func testVoiceSessionConnectsOnlyToThePiRoute() async throws {
@@ -218,7 +221,7 @@ final class PiRuntimeTests: XCTestCase {
         let socket = VoiceRecordingSocket()
         try await VoiceSessionClient(baseURL: base, transport: socket).start(accessToken: "a.b.c")
         let urls = await socket.connectedURLs()
-        XCTAssertEqual(urls.map(\.absoluteString), ["wss://example.invalid/api/voice"])
+        XCTAssertEqual(urls.map(\.absoluteString), ["wss://example.invalid/api/voice?scope=iphone"])
     }
 
     func testVoiceTerminalStateTableNeverResurrectsAFailedSession() {
@@ -402,7 +405,7 @@ final class PiRuntimeTests: XCTestCase {
         )
         try await client.start(accessToken: "a.b.c")
         await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"42"}"#)
-        let ending = Task { try await client.end() }
+        let ending = Task { try await VoiceCallEnd.end(client) }
         let sentEnd = await socket.waitForText(
             #"{"type":"jarvis.session.end"}"#,
             timeout: .seconds(1)
@@ -412,9 +415,14 @@ final class PiRuntimeTests: XCTestCase {
         let stateBeforeAcknowledgement = await client.state()
         XCTAssertFalse(closedBeforeAcknowledgement)
         XCTAssertNotEqual(stateBeforeAcknowledgement, .ended)
+        // Dan's End and a lost-access stop can both reach one call: it hangs up once.
+        let endingAgain = Task { try await VoiceCallEnd.end(client) }
 
         await socket.emit(#"{"type":"jarvis.session.ended"}"#)
         try await ending.value
+        try await endingAgain.value
+        let hangUps = await socket.sentTexts().filter { $0 == #"{"type":"jarvis.session.end"}"# }
+        XCTAssertEqual(hangUps.count, 1)
         let endedState = await client.state()
         let closedAfterAcknowledgement = await socket.wasClosed()
         XCTAssertEqual(endedState, .ended)
@@ -467,6 +475,15 @@ final class PiRuntimeTests: XCTestCase {
         let closeCodes = await socket.closeCodes()
         XCTAssertEqual(state, .failed)
         XCTAssertEqual(closeCodes, [1011])
+        // Access can be lost before the pending start reaches the socket: it then never connects.
+        do {
+            try await client.start(accessToken: "a.b.c")
+            XCTFail("Expected a stopped client to refuse to start")
+        } catch {
+            XCTAssertEqual(error as? VoiceProtocolError, .invalidState)
+        }
+        let connected = await socket.wasConnected()
+        XCTAssertFalse(connected)
     }
 
     func testVoiceEndSendFailureCannotClaimSuccessOrCloseCleanly() async throws {
@@ -477,7 +494,7 @@ final class PiRuntimeTests: XCTestCase {
         )
         try await client.start(accessToken: "a.b.c")
         do {
-            try await client.end()
+            try await VoiceCallEnd.end(client)
             XCTFail("Expected the End send to fail")
         } catch {
             XCTAssertEqual(error as? VoiceProtocolError, .endFailed)
@@ -498,7 +515,7 @@ final class PiRuntimeTests: XCTestCase {
         await socket.waitUntilConnecting()
 
         do {
-            try await client.end()
+            try await VoiceCallEnd.end(client)
             XCTFail("Expected End during connection to fail")
         } catch {
             XCTAssertEqual(error as? VoiceProtocolError, .endFailed)
@@ -514,6 +531,12 @@ final class PiRuntimeTests: XCTestCase {
         let closeCodes = await socket.closeCodes()
         XCTAssertEqual(state, .failed)
         XCTAssertEqual(closeCodes, [1011, 1011])
+    }
+
+    /// The idle screen after a sign-in, and the screen after a failed start or a failed End, hold no call. End there
+    /// reported `endFailed` every time, so Dan could not leave Voice.
+    func testVoiceEndWithNoCallLeavesInsteadOfFailing() async throws {
+        try await VoiceCallEnd.end(nil)
     }
 
     func testWarmThrottleAllowsOneAttemptPerInterval() {
@@ -724,7 +747,7 @@ final class PiRuntimeTests: XCTestCase {
             (brainResponse(enabled: false), JarvisProactiveStatusLine.off),
             (brainResponse(enabled: true, paused: true), .off),
             (brainResponse(enabled: false, available: false), .unavailable),
-            (brainResponse(enabled: true), .quietHours(next: nil)),
+            (brainResponse(enabled: true), .none),
         ]
         for (response, expected) in fixtures {
             let background = try JSONDecoder().decode(PiBrainStatus.self, from: response.body)
@@ -740,6 +763,51 @@ final class PiRuntimeTests: XCTestCase {
                 XCTAssertEqual(phrase.plainText, "Dan, proactive suggestions are off.")
             }
         }
+        let omittedQuietNowJSON = Data(#"{"paused":false,"nextSlotAt":null,"lastRun":null,"budget":{"month":"2026-11","monthlyLimitDkk":250,"estimatedSpendDkk":10,"state":"ok"},"sources":[]}"#.utf8)
+        let decodedStatus = try JSONDecoder().decode(JarvisProactiveStatus.self, from: omittedQuietNowJSON)
+        XCTAssertFalse(decodedStatus.quietNow)
+        XCTAssertEqual(JarvisProactiveLogic.statusLine(decodedStatus), .unavailable)
+    }
+
+    func testProactiveMonthlyBudgetRespectsServerMaximumAndLegacyFallback() throws {
+        let legacyBody = try proactiveConfigResponse(paused: false).body
+        let legacyConfig = try JSONDecoder().decode(JarvisProactiveConfig.self, from: legacyBody)
+        XCTAssertEqual(legacyConfig.monthlyBudgetMaxDkk, 100)
+        XCTAssertEqual(legacyConfig.monthlyBudgetDkk, 50)
+        XCTAssertTrue(legacyConfig.isValid)
+        var legacyDraft = JarvisProactiveSettingsDraft(legacyConfig)
+        legacyDraft.budgetText = "101"
+        XCTAssertNil(legacyDraft.budget)
+
+        let raisedPayload: [String: Any] = [
+            "paused": false,
+            "monthlyBudgetDkk": 50,
+            "monthlyBudgetMaxDkk": 1000,
+            "backgroundTurnsPerDay": 12,
+            "sources": JarvisProactiveSourceID.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
+            "categories": JarvisProactiveCategory.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
+            "suggestionScope": "all",
+            "newsFeeds": [],
+            "preferences": [],
+            "revision": String(repeating: "b", count: 64),
+        ]
+        let raisedData = try JSONSerialization.data(withJSONObject: raisedPayload)
+        let raisedConfig = try JSONDecoder().decode(JarvisProactiveConfig.self, from: raisedData)
+        XCTAssertEqual(raisedConfig.monthlyBudgetMaxDkk, 1000)
+        XCTAssertEqual(raisedConfig.monthlyBudgetDkk, 50)
+        XCTAssertTrue(raisedConfig.isValid)
+
+        var editor = JarvisProactiveSettingsEditor(settings: raisedConfig)
+        XCTAssertNil(editor.beginSave())
+        editor.draft.budgetText = "1001"
+        XCTAssertNil(editor.draft.budget)
+        XCTAssertFalse(editor.canConfirm)
+
+        editor.draft.budgetText = "250"
+        XCTAssertEqual(editor.draft.budget, 250)
+        let patch = try XCTUnwrap(editor.beginSave())
+        XCTAssertEqual(patch.monthlyBudgetDkk, 250)
+        XCTAssertEqual(patch.expectedRevision, raisedConfig.revision)
     }
 
     func testPiBrainStatusAndMemoryReadsRemainRetryableAfterUnavailableResponses() async throws {
@@ -845,12 +913,14 @@ final class PiRuntimeTests: XCTestCase {
             all: [olderDismissed, todayOpen, yesterdaySnoozed]
         )
         XCTAssertEqual(items.map(\.id), ["i1", "i2", "i4", "i3"])
-        XCTAssertEqual(JarvisProactiveLogic.todayCount(items, now: now), 1)
+        XCTAssertEqual(JarvisProactiveLogic.todayCount(items, now: now, calendar: JarvisInsightsDates.calendar), 1)
         XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .open, now: now).map(\.id), ["i1", "i4"])
         XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .snoozed, now: now).map(\.id), ["i2"])
         XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .dismissed, now: now).map(\.id), ["i3"])
 
-        let groups = JarvisProactiveLogic.dayGroups([olderDismissed, todayOpen, yesterdaySnoozed], now: now, language: .en)
+        let groups = JarvisProactiveLogic.dayGroups(
+            [olderDismissed, todayOpen, yesterdaySnoozed], now: now, language: .en, calendar: JarvisInsightsDates.calendar
+        )
         XCTAssertEqual(groups.map(\.id), ["2026-11-16", "2026-11-15", "2026-11-10"])
         XCTAssertEqual(groups.prefix(2).map(\.title), ["Today", "Yesterday"])
         XCTAssertTrue(groups[2].title.contains("10") && groups[2].title.contains("Nov"), "Unexpected date title: \(groups[2].title)")
@@ -929,12 +999,14 @@ private actor VoiceEndSocket: WebSocketTransport {
     private var pending: [String] = []
     private var sent: [String] = []
     private var closes: [UInt16] = []
+    private var connected = false
 
     init(failSessionEnd: Bool = false) {
         self.failSessionEnd = failSessionEnd
     }
 
-    func connect(url: URL, subprotocols: [String]) async throws {}
+    func connect(url: URL, subprotocols: [String]) async throws { connected = true }
+    func wasConnected() -> Bool { connected }
 
     func send(text: String) async throws {
         if failSessionEnd && text == #"{"type":"jarvis.session.end"}"# {

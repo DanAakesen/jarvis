@@ -13,6 +13,9 @@ public struct WatchDashboardSnapshot: Codable, Equatable, Sendable {
     public var notes: [VaultNoteSummary]?
     public var nutrition: WatchNutritionSnapshot?
     public var brief: WatchBriefSummary?
+    /// The iPhone's Home briefing (`/home/briefing`, via its briefing store), which the glance shows. Separate from
+    /// `brief`, the Daily brief. Nil in a snapshot from an iPhone that does not send it.
+    public var homeBriefing: WatchHomeBriefing?
     /// Actual source timestamps when provided; generatedAt only describes this companion read.
     public var sourceUpdatedAt: [String: Date] = [:]
 
@@ -43,6 +46,7 @@ public struct WatchDashboardSnapshot: Codable, Equatable, Sendable {
         value.upcomingTasks = upcomingTasks.map { .init(tasks: Array($0.tasks.prefix(3)), totalCount: $0.totalCount) }
         value.notes = notes.map { Array($0.prefix(3)) }
         while try JSONEncoder().encode(value).count > WatchLimits.payloadBytes {
+            if value.homeBriefing?.dropLastMessage() == true { continue }
             if value.upcomingTasks?.tasks.isEmpty == false { value.upcomingTasks?.tasks.removeLast() }
             else if value.todayTasks?.tasks.isEmpty == false { value.todayTasks?.tasks.removeLast() }
             else if value.notes?.isEmpty == false { value.notes?.removeLast() }

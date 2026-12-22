@@ -21,6 +21,6 @@
 "Transcribing…" = "Transcribing…";
 "Stop" = "Stop";
 "Cancel" = "Cancel";
-"Dictation unavailable. Connect your iPhone and check the network, or tap Message to type." = "Dictation unavailable. Connect your iPhone and check the network, or tap Message to type.";
-"Allow microphone access in Settings, or tap Message to type." = "Allow microphone access in Settings, or tap Message to type.";
+"Dictation unavailable. Connect your iPhone and check the network, or tap Write to type." = "Dictation unavailable. Connect your iPhone and check the network, or tap Write to type.";
+"Allow microphone access in Settings, or tap Write to type." = "Allow microphone access in Settings, or tap Write to type.";
 "Retry" = "Retry";
