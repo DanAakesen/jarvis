@@ -6,7 +6,7 @@ import { useSyncExternalStore, useEffect, useMemo, useState, type FormEvent } fr
 import { ArrowClockwise, ArrowsClockwise, Check, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 import type { AppearanceController } from "./useAppearance";
-import { checkModelChanges, providerInfo, fieldsFor, getPath, optionsFor, settingsPatch, type Field, type ObjectTree, type Scalar, type SettingsReport } from "./settings-fields";
+import { checkModelChanges, homeRules, providerInfo, fieldsFor, getPath, optionsFor, settingsPatch, type Field, type ObjectTree, type Scalar, type SettingsReport } from "./settings-fields";
 import { AccountAccess, HealthUploads, SignOut } from "./AccountAccess";
 import { ModelDeployments } from "./ModelDeployments";
 import { ModelAssignments } from "./ModelAssignments";
@@ -20,13 +20,13 @@ import { WindowsSettings } from "./WindowsSettings";
 import { SavedKnowledge } from "./SavedKnowledge";
 import { HealthTargets } from "./HealthTargets";
 import { categories, help, layout, monospace, sections, sliders, units } from "../settings/categories";
-import { count, Pane, PaneHead, Range, rangeText, Row, Section, Toggle } from "../settings/parts";
+import { count, Pane, PaneHead, Range, rangeText, Row, Rules, Section, Toggle } from "../settings/parts";
 import "../design/settings.css";
 
 const modelSections=["Models","Model deployments"];
 const modelTabs=["Assignments","Foundry"];
 const demo:SettingsReport={
-  settings:{identity:{description:""},aboutMe:{text:""},personality:{responseStyle:"concise"},homeBrief:{instruction:"",maxVisibleLines:3},presentation:{showWork:true},voice:{minimizeWindowsOnVoiceStart:false,sharedViewInstruction:""},memory:{automaticCapture:true,searchTopK:6,similarityThreshold:0.7,graphTextSimilarityThreshold:0.8},decisions:{provider:"jev"},global:{maxParallelTasks:1,maxCheckAttempts:3,screenShareDailyFrameCap:300,visionDailyBudgetUsd:1,conversationSummaryDailyLimit:24},newProjects:{owner:"",defaultBranch:"main",visibility:"private",templatesRepository:"",defaultAgent:"codex",policy:"deliver_pr",maxParallelTasks:1}},
+  settings:{identity:{description:""},aboutMe:{text:""},personality:{responseStyle:"concise"},homeBrief:{instruction:"",maxVisibleLines:3},homeBriefing:{instruction:""},presentation:{showWork:true},voice:{minimizeWindowsOnVoiceStart:false,sharedViewInstruction:""},memory:{automaticCapture:true,searchTopK:6,similarityThreshold:0.7,graphTextSimilarityThreshold:0.8},decisions:{provider:"jev"},global:{maxParallelTasks:1,maxCheckAttempts:3,screenShareDailyFrameCap:300,visionDailyBudgetUsd:1,conversationSummaryDailyLimit:24},newProjects:{owner:"",defaultBranch:"main",visibility:"private",templatesRepository:"",defaultAgent:"codex",policy:"deliver_pr",maxParallelTasks:1}},
   options:{personalityResponseStyles:["concise","balanced","detailed"],decisionProviders:["jev","microsoft"],projectVisibilities:["private","public"],projectAgents:["codex","copilot"],projectPolicies:["deliver_pr","complete_without_deployment"]},credentials:[]
 };
 let preview=structuredClone(demo);
@@ -185,6 +185,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
     </div>
   </div>;
   const visibleFields=(groups[visible]??[]).filter(f=>getPath(report.settings,f.path)!==undefined && (!search||active==="Models"||visible.toLowerCase().includes(search)||matches(f)));
+  const homeFixed=visible==="Instructions"&&visibleFields.some(f=>f.path==="homeBriefing.instruction")?homeRules(report):undefined;
   async function renew(){
     setBusy(true);setError("");
     try{
@@ -296,7 +297,9 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
     const parts=sections[visible]??[], placed=new Set(parts.flatMap(part=>part.paths));
     const rest=visibleFields.filter(f=>!placed.has(f.path));
     return [...parts.map(part=>({title:part.title,note:part.note,fields:part.paths.flatMap(path=>visibleFields.filter(f=>f.path===path))})),{title:undefined,note:undefined,fields:rest}]
-      .filter(part=>part.fields.length).map((part,i)=><Section key={part.title??i} title={part.title} note={part.note}>{part.fields.map(fieldControl)}</Section>);
+      .filter(part=>part.fields.length).map((part,i)=><Section key={part.title??i} title={part.title} note={part.note}>{part.fields.flatMap(f=>f.path==="homeBriefing.instruction"&&homeFixed?.notice.length
+        ?[fieldControl(f),<Row plain key={f.path+".notice"} label="Instruction not sent" help={<span role="status">{homeFixed.notice.join(" ")}</span>}/>]
+        :[fieldControl(f)])}</Section>);
   }
   const saveBar=<>
     {dirty?<span className="jv-status jv-status--caution"><i className="jv-dot"/>{dirty} unsaved {dirty===1?"change":"changes"}</span>
@@ -350,6 +353,10 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
       {visible==="Models"&&matchesPi&&<PiModelSettings account={account} draft={piDraft} refreshToken={piRefresh}/>}
       {visible==="Voice"&&<VoiceServerSettings account={account} draft={voiceDraft} refreshToken={voiceRefresh}/>}
       <fieldset className="jv-setfields settings-fields" disabled={busy}>{fieldLists()}</fieldset>
+      {homeFixed?.format.length?<Rules title="Home format rules" note="Fixed text included in the relevant briefing prompt." lines={homeFixed.format}/>:null}
+      {homeFixed?.privacy.length?<Rules title="Home privacy rules" note="Fixed text included in the relevant briefing prompt." lines={homeFixed.privacy}/>:null}
+      {homeFixed?.checks.length?<Rules title="Home checks" note="Fixed. What the server verifies before an item shows." lines={homeFixed.checks}/>:null}
+      {homeFixed?.instruction.length?<Rules title="Home instruction" note="Fixed. What happens to the text you save." lines={homeFixed.instruction}/>:null}
       {visible==="Voice"&&<VoiceLocalSettings/>}
       {visible==="Instructions"&&<ProfileHistory entries={history.data?.entries??[]} error={history.error??null}
         busy={busy||!!dirty} onRetry={history.refresh} onRestore={entry=>void restoreProfile(entry)}/>}

@@ -819,7 +819,16 @@ test("a follow-up needs a live, current message and keeps exactly the message th
   assert.equal(handoff.get().id, "b");
   handoff.clear(handoff.selection());
   assert.equal(handoff.get(), null);
-  assert.equal(wire.briefingStreamRefusal({ error: "The selected Home item is no longer available.", code: "stale_briefing" }), wire.briefingChatRefusals.stale);
+  // A call that lost its Home message (stale or unavailable) lets go of that message whichever revision it holds, and never of another message.
+  handoff.begin(item("a", { revision: "r4" }));
+  handoff.clearMessage("b");
+  assert.equal(handoff.get().id, "a");
+  handoff.clearMessage("a");
+  assert.equal(handoff.get(), null);
+  handoff.clearMessage("a");
+  assert.equal(handoff.get(), null);
+  for (const sentence of [wire.briefingCallRefusals.stale, wire.briefingCallRefusals.unavailable, wire.briefingCallNotices.stale, wire.briefingCallNotices.unavailable]) assert.equal(wire.isBriefingCallLoss(sentence), true, sentence);
+  for (const sentence of [wire.briefingChatRefusals.stale, wire.briefingChatRefusals.unavailable, "Could not play Jarvis's voice.", "", null, undefined]) assert.equal(wire.isBriefingCallLoss(sentence), false, String(sentence));
   assert.equal(wire.briefingStreamRefusal({ error: "x", code: "briefing_unavailable" }), wire.briefingChatRefusals.unavailable);
   for (const value of [{ error: "x", code: "other" }, { error: "x" }, null, "stale_briefing"]) assert.equal(wire.briefingStreamRefusal(value), null);
 });

@@ -13,8 +13,8 @@ import { localDate, type Task } from "../library/useLibrary";
 import { mergeActivity, type ToolCall } from "./ToolActivity";
 import { mailToolFinished, mailTurnSubmitted } from "../mail/useMailBackground";
 import { getMailSelection } from "../mail/assist";
-import { followUpRef, followUpSelection, forgetFollowUp } from "../home/briefing-store.mjs";
-import { briefingStreamRefusal, isBriefingChatRefusal } from "../../shared/home-briefing-wire.mjs";
+import { followUpRef, followUpSelection, forgetFollowUp, forgetFollowUpOf } from "../home/briefing-store.mjs";
+import { briefingStreamRefusal, isBriefingCallLoss, isBriefingChatRefusal } from "../../shared/home-briefing-wire.mjs";
 import {
   completeInsightTurn,
   emptyInsightsStore,
@@ -418,9 +418,12 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // The typed Voice messages whose outcome is unknown, one entry per press (shared/voice-presses.mjs). They are kept apart from the Chat presses above and from the shared draft: each is bound to the
   // signed-in owner, the conversation the call confirmed, its own id and the box as it left it, so a receipt or a stored row settles that press only and never another press with the same words.
   const voiceSending=useRef(false),[presses]=useState(()=>voiceKeeper());
+  // The Home message the open call named. A changed or unusable message, told at the offer, at the first question or on a call that is already bound, ends its selection once: it is never carried by a later turn or call.
+  const callBrief=useRef<string|null>(null);
+  const voiceError=(text:string)=>{setError(text);if(text&&isBriefingCallLoss(text)&&callBrief.current){forgetFollowUpOf(callBrief.current);callBrief.current=null;}};
   const voiceCallbacks={
     patch:(patch:Record<string,unknown>)=>reduce({type:"native-patch",patch}),
-    status:setActivity, error:setError, ended:()=>{callEnded();void history();},
+    status:setActivity, error:voiceError, ended:()=>{callEnded();void history();},
     late:(receipt:LateReceipt)=>lateVoiceText(receipt),
     unavailable:(notice:ReplyUnavailable)=>reduce({type:"native-unavailable",...notice}),
     began:()=>reduce({type:"native-unavailable-clear"}),
@@ -725,7 +728,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       void api.stopChat().then(()=>{if(runningRef.current?.id===stopped)setStopping(true);}).catch(e=>setError(e.message));return;
     }
     if(event.type==="retry"){void api.resumeChat().then(found=>{if(!found)void history();}).catch(e=>setError(e.message));return;}
-    if(event.type==="voice"){if(event.active)void voice.start(event.homeBriefingRef as {id:string;revision:string}|undefined);else voice.stop();return;}
+    if(event.type==="voice"){const named=event.active?event.homeBriefingRef as {id:string;revision:string}|undefined:undefined;callBrief.current=named?.id??null;if(event.active)void voice.start(named);else voice.stop();return;}
     if(event.type==="capture"&&event.input==="voice")return;
     if(event.type==="mute"&&state.voice){voice.mute(!state.muted);return;}
     if(event.type==="capture"&&event.input==="dictation"){
