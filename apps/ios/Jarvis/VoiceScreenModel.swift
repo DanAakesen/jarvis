@@ -65,8 +65,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
     /// True while Jarvis runs a tool for the current turn, so the orb acts (#2323) and the state line says Working
-    /// (#2498): from the relay's `jarvis.voice.tool.started` and `.finished` through `VoiceToolActivity`, which also
-    /// lets a lost finish lapse and keeps a quick tool on screen for a moment.
+    /// (#2498): from the relay's `jarvis.voice.tool.started` and `.finished`, or a Live call's running work, through
+    /// `VoiceToolActivity`, which also lets a lost finish lapse and keeps a quick tool on screen for a moment.
     private(set) var isRunningTool = false
     /// True only while a tool is actually running (without `VoiceToolActivity.minimumShown`'s 1 s visual floor), so
     /// follow-up "Previous result" tracking starts and ends with real tool work and catches back-to-back runs.
@@ -126,6 +126,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// One Voice start at a time reads this device's setting. It is the gate between the tap and the microphone, so a
     /// second tap, End, or an answer that arrives late opens nothing.
     @ObservationIgnored private let startResolver = VoiceStartResolver()
+    /// Awaited before that read, so a choice still being saved in Settings is the one the call uses.
+    @ObservationIgnored var beforeVoiceRead: (@MainActor () async throws -> Void)?
     /// True after a start was refused (Live 1.2 chosen but not available, or the setting could not be read). Coming back
     /// to the app never retries it: a start is only ever Dan's tap, with a fresh read.
     private var startRefused = false
@@ -513,14 +515,17 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
         ownerActions += 1
         closeUnconfirmed = false
-        // A Voice start reads this device's setting from the server once, here, at the moment of the call: Realtime 2.1
+        // A Voice start reads the voice model from the server once, here, at the moment of the call: Realtime 2.1
         // by default, Live 1.2 only when it is chosen and available. The Watch and CarPlay have no Live path, so they
-        // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal or a
-        // failed read starts no call at all: nothing falls back to the other voice.
+        // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal, a
+        // failed read or an unsaved change starts no call at all: nothing falls back to the other voice or an old value.
         startRefused = false
         refusedStartDroppedHomeMessage = false
         if !fromCarPlay && resolvingModel {
-            let route = await startResolver.resolve(read: { try await Self.readVoiceSettings() })
+            let route = await startResolver.resolve(read: {
+                try await self.beforeVoiceRead?()
+                return try await Self.readVoiceSettings()
+            })
             // nil: another tap is already waiting for the answer, or End came first. The answer belongs to no start.
             guard let route, canBeginStart else { return }
             switch route {
@@ -683,6 +688,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         errorMessage = switch reason {
         case .liveUnavailable: VoiceModelCopy.startLiveUnavailable
         case .settingsUnreadable: VoiceModelCopy.startSettingsUnreadable
+        case .changeNotSaved: VoiceModelCopy.startChangeNotSaved
         }
         microphoneDenied = false
         signInRequired = false
@@ -785,6 +791,15 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if voiceState != next { voiceState = next }
         if isAudioReady != live.isLive { isAudioReady = live.isLive }
         if isMuted != live.isMuted { isMuted = live.isMuted }
+        // Working, as for a Realtime tool. A reconnect has cleared it above and it returns with the call.
+        if next == .listening {
+            var activity = toolActivity
+            activity.runs(live.runningWork, at: Date())
+            if activity != toolActivity {
+                toolActivity = activity
+                refreshToolActivity()
+            }
+        }
         if live.isTypingAvailable, !typedOffered { typedOffered = true }
         // The call's own draft is the one that is sent and handed to Chat; Voice follows it while the call is up.
         if live.isLive, typedDraft.text != live.draft {

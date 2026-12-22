@@ -1,0 +1,995 @@
+{
+ "reselect": {
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/settings/voice",
+    "request": null,
+    "status": 200,
+    "body": {
+     "revision": "9ebc8ec75bc2a0219c969e475248e369388eacb064190f1fcf3f94fa51e1cc1e",
+     "scope": "iphone",
+     "voice": "marin",
+     "turnDetectionEagerness": "auto",
+     "startupGreetingEnabled": false,
+     "noiseReduction": "near_field",
+     "interruptResponse": true,
+     "speed": 1,
+     "options": {
+      "voices": [
+       "cedar",
+       "marin",
+       "alloy",
+       "ash",
+       "ballad",
+       "coral",
+       "echo",
+       "sage",
+       "shimmer",
+       "verse"
+      ],
+      "turnDetectionEagerness": [
+       "auto",
+       "low",
+       "medium",
+       "high"
+      ],
+      "noiseReduction": [
+       "near_field",
+       "far_field",
+       "off"
+      ],
+      "speed": {
+       "min": 0.25,
+       "max": 1.5,
+       "step": 0.05
+      },
+      "interruptResponse": true,
+      "voiceModels": [
+       {
+        "id": "realtime",
+        "available": true
+       },
+       {
+        "id": "live",
+        "available": true
+       }
+      ],
+      "live": {
+       "voices": [
+        {
+         "id": "marin",
+         "label": "Marin",
+         "detail": null
+        }
+       ],
+       "reasoningEfforts": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "verbosities": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "startupGreeting": false
+      }
+     },
+     "appliesTo": "next_session",
+     "voiceModel": "realtime",
+     "voiceModelShared": false,
+     "live": {
+      "voice": "marin",
+      "startupGreetingEnabled": false,
+      "reasoningEffort": null,
+      "verbosity": null
+     }
+    }
+   },
+   {
+    "method": "PATCH",
+    "path": "/settings/voice",
+    "request": {
+     "scope": "iphone",
+     "expectedRevision": "9ebc8ec75bc2a0219c969e475248e369388eacb064190f1fcf3f94fa51e1cc1e",
+     "voice": "marin"
+    },
+    "status": 200,
+    "body": {
+     "revision": "ef3f1e44d7a501be85c7c38e4abb58ab58045c5c18520c0fad54821a8614e20b",
+     "scope": "iphone",
+     "voice": "marin",
+     "turnDetectionEagerness": "auto",
+     "startupGreetingEnabled": false,
+     "noiseReduction": "near_field",
+     "interruptResponse": true,
+     "speed": 1,
+     "options": {
+      "voices": [
+       "cedar",
+       "marin",
+       "alloy",
+       "ash",
+       "ballad",
+       "coral",
+       "echo",
+       "sage",
+       "shimmer",
+       "verse"
+      ],
+      "turnDetectionEagerness": [
+       "auto",
+       "low",
+       "medium",
+       "high"
+      ],
+      "noiseReduction": [
+       "near_field",
+       "far_field",
+       "off"
+      ],
+      "speed": {
+       "min": 0.25,
+       "max": 1.5,
+       "step": 0.05
+      },
+      "interruptResponse": true,
+      "voiceModels": [
+       {
+        "id": "realtime",
+        "available": true
+       },
+       {
+        "id": "live",
+        "available": true
+       }
+      ],
+      "live": {
+       "voices": [
+        {
+         "id": "marin",
+         "label": "Marin",
+         "detail": null
+        }
+       ],
+       "reasoningEfforts": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "verbosities": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "startupGreeting": false
+      }
+     },
+     "appliesTo": "next_session",
+     "voiceModel": "realtime",
+     "voiceModelShared": false,
+     "live": {
+      "voice": "marin",
+      "startupGreetingEnabled": false,
+      "reasoningEffort": null,
+      "verbosity": null
+     }
+    }
+   },
+   {
+    "method": "PATCH",
+    "path": "/settings/voice",
+    "request": {
+     "scope": "iphone",
+     "expectedRevision": "ef3f1e44d7a501be85c7c38e4abb58ab58045c5c18520c0fad54821a8614e20b",
+     "voiceModel": "realtime"
+    },
+    "status": 200,
+    "body": {
+     "revision": "917dbdb973226dc83d2822247841354afe905f76738c10919b58720394e69e2f",
+     "scope": "iphone",
+     "voice": "marin",
+     "turnDetectionEagerness": "auto",
+     "startupGreetingEnabled": false,
+     "noiseReduction": "near_field",
+     "interruptResponse": true,
+     "speed": 1,
+     "options": {
+      "voices": [
+       "cedar",
+       "marin",
+       "alloy",
+       "ash",
+       "ballad",
+       "coral",
+       "echo",
+       "sage",
+       "shimmer",
+       "verse"
+      ],
+      "turnDetectionEagerness": [
+       "auto",
+       "low",
+       "medium",
+       "high"
+      ],
+      "noiseReduction": [
+       "near_field",
+       "far_field",
+       "off"
+      ],
+      "speed": {
+       "min": 0.25,
+       "max": 1.5,
+       "step": 0.05
+      },
+      "interruptResponse": true,
+      "voiceModels": [
+       {
+        "id": "realtime",
+        "available": true
+       },
+       {
+        "id": "live",
+        "available": true
+       }
+      ],
+      "live": {
+       "voices": [
+        {
+         "id": "marin",
+         "label": "Marin",
+         "detail": null
+        }
+       ],
+       "reasoningEfforts": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "verbosities": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "startupGreeting": false
+      }
+     },
+     "appliesTo": "next_session",
+     "voiceModel": "realtime",
+     "voiceModelShared": true,
+     "live": {
+      "voice": "marin",
+      "startupGreetingEnabled": false,
+      "reasoningEffort": null,
+      "verbosity": null
+     }
+    }
+   }
+  ],
+  "windows": {
+   "revision": "917dbdb973226dc83d2822247841354afe905f76738c10919b58720394e69e2f",
+   "scope": "windows",
+   "voice": "marin",
+   "turnDetectionEagerness": "auto",
+   "startupGreetingEnabled": false,
+   "noiseReduction": "near_field",
+   "interruptResponse": true,
+   "speed": 1.2,
+   "options": {
+    "voices": [
+     "cedar",
+     "marin",
+     "alloy",
+     "ash",
+     "ballad",
+     "coral",
+     "echo",
+     "sage",
+     "shimmer",
+     "verse"
+    ],
+    "turnDetectionEagerness": [
+     "auto",
+     "low",
+     "medium",
+     "high"
+    ],
+    "noiseReduction": [
+     "near_field",
+     "far_field",
+     "off"
+    ],
+    "speed": {
+     "min": 0.25,
+     "max": 1.5,
+     "step": 0.05
+    },
+    "interruptResponse": true,
+    "englishStyle": [
+     "natural",
+     "british_masculine"
+    ],
+    "voiceModels": [
+     {
+      "id": "realtime",
+      "available": true
+     },
+     {
+      "id": "live",
+      "available": true
+     }
+    ],
+    "live": {
+     "voices": [
+      {
+       "id": "marin",
+       "label": "Marin",
+       "detail": null
+      }
+     ],
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "verbosities": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "startupGreeting": false
+    }
+   },
+   "appliesTo": "next_session",
+   "voiceModel": "realtime",
+   "voiceModelShared": true,
+   "englishStyle": "british_masculine",
+   "live": {
+    "voice": "marin",
+    "startupGreetingEnabled": false,
+    "reasoningEffort": null,
+    "verbosity": null
+   }
+  }
+ },
+ "unrelatedEdit": {
+  "windowsSent": {
+   "scope": "windows",
+   "expectedRevision": "9ebc8ec75bc2a0219c969e475248e369388eacb064190f1fcf3f94fa51e1cc1e",
+   "speed": 0.8
+  },
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/settings/voice",
+    "request": null,
+    "status": 200,
+    "body": {
+     "revision": "9ebc8ec75bc2a0219c969e475248e369388eacb064190f1fcf3f94fa51e1cc1e",
+     "scope": "iphone",
+     "voice": "marin",
+     "turnDetectionEagerness": "auto",
+     "startupGreetingEnabled": false,
+     "noiseReduction": "near_field",
+     "interruptResponse": true,
+     "speed": 1,
+     "options": {
+      "voices": [
+       "cedar",
+       "marin",
+       "alloy",
+       "ash",
+       "ballad",
+       "coral",
+       "echo",
+       "sage",
+       "shimmer",
+       "verse"
+      ],
+      "turnDetectionEagerness": [
+       "auto",
+       "low",
+       "medium",
+       "high"
+      ],
+      "noiseReduction": [
+       "near_field",
+       "far_field",
+       "off"
+      ],
+      "speed": {
+       "min": 0.25,
+       "max": 1.5,
+       "step": 0.05
+      },
+      "interruptResponse": true,
+      "voiceModels": [
+       {
+        "id": "realtime",
+        "available": true
+       },
+       {
+        "id": "live",
+        "available": true
+       }
+      ],
+      "live": {
+       "voices": [
+        {
+         "id": "marin",
+         "label": "Marin",
+         "detail": null
+        }
+       ],
+       "reasoningEfforts": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "verbosities": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "startupGreeting": false
+      }
+     },
+     "appliesTo": "next_session",
+     "voiceModel": "realtime",
+     "voiceModelShared": false,
+     "live": {
+      "voice": "marin",
+      "startupGreetingEnabled": false,
+      "reasoningEffort": null,
+      "verbosity": null
+     }
+    }
+   },
+   {
+    "method": "PATCH",
+    "path": "/settings/voice",
+    "request": {
+     "scope": "iphone",
+     "expectedRevision": "9ebc8ec75bc2a0219c969e475248e369388eacb064190f1fcf3f94fa51e1cc1e",
+     "voice": "marin"
+    },
+    "status": 409,
+    "body": {
+     "error": "voice_settings_changed",
+     "message": "Voice settings changed since you loaded them. Refresh and try again.",
+     "current": {
+      "revision": "255e3afc2fa6b1053aad4be5218db0af514bd876f7b9790fba8979e566e512f3",
+      "scope": "iphone",
+      "voice": "marin",
+      "turnDetectionEagerness": "auto",
+      "startupGreetingEnabled": false,
+      "noiseReduction": "near_field",
+      "interruptResponse": true,
+      "speed": 0.8,
+      "options": {
+       "voices": [
+        "cedar",
+        "marin",
+        "alloy",
+        "ash",
+        "ballad",
+        "coral",
+        "echo",
+        "sage",
+        "shimmer",
+        "verse"
+       ],
+       "turnDetectionEagerness": [
+        "auto",
+        "low",
+        "medium",
+        "high"
+       ],
+       "noiseReduction": [
+        "near_field",
+        "far_field",
+        "off"
+       ],
+       "speed": {
+        "min": 0.25,
+        "max": 1.5,
+        "step": 0.05
+       },
+       "interruptResponse": true,
+       "voiceModels": [
+        {
+         "id": "realtime",
+         "available": true
+        },
+        {
+         "id": "live",
+         "available": true
+        }
+       ],
+       "live": {
+        "voices": [
+         {
+          "id": "marin",
+          "label": "Marin",
+          "detail": null
+         }
+        ],
+        "reasoningEfforts": [
+         "low",
+         "medium",
+         "high"
+        ],
+        "verbosities": [
+         "low",
+         "medium",
+         "high"
+        ],
+        "startupGreeting": false
+       }
+      },
+      "appliesTo": "next_session",
+      "voiceModel": "realtime",
+      "voiceModelShared": false,
+      "live": {
+       "voice": "marin",
+       "startupGreetingEnabled": false,
+       "reasoningEffort": null,
+       "verbosity": null
+      }
+     }
+    }
+   },
+   {
+    "method": "PATCH",
+    "path": "/settings/voice",
+    "request": {
+     "scope": "iphone",
+     "expectedRevision": "255e3afc2fa6b1053aad4be5218db0af514bd876f7b9790fba8979e566e512f3",
+     "voice": "marin"
+    },
+    "status": 200,
+    "body": {
+     "revision": "77e9e33b66f844f0b48520393a2580eee44cae95da4ede8cae074a9fde9fa4e6",
+     "scope": "iphone",
+     "voice": "marin",
+     "turnDetectionEagerness": "auto",
+     "startupGreetingEnabled": false,
+     "noiseReduction": "near_field",
+     "interruptResponse": true,
+     "speed": 0.8,
+     "options": {
+      "voices": [
+       "cedar",
+       "marin",
+       "alloy",
+       "ash",
+       "ballad",
+       "coral",
+       "echo",
+       "sage",
+       "shimmer",
+       "verse"
+      ],
+      "turnDetectionEagerness": [
+       "auto",
+       "low",
+       "medium",
+       "high"
+      ],
+      "noiseReduction": [
+       "near_field",
+       "far_field",
+       "off"
+      ],
+      "speed": {
+       "min": 0.25,
+       "max": 1.5,
+       "step": 0.05
+      },
+      "interruptResponse": true,
+      "voiceModels": [
+       {
+        "id": "realtime",
+        "available": true
+       },
+       {
+        "id": "live",
+        "available": true
+       }
+      ],
+      "live": {
+       "voices": [
+        {
+         "id": "marin",
+         "label": "Marin",
+         "detail": null
+        }
+       ],
+       "reasoningEfforts": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "verbosities": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "startupGreeting": false
+      }
+     },
+     "appliesTo": "next_session",
+     "voiceModel": "realtime",
+     "voiceModelShared": false,
+     "live": {
+      "voice": "marin",
+      "startupGreetingEnabled": false,
+      "reasoningEffort": null,
+      "verbosity": null
+     }
+    }
+   }
+  ],
+  "windows": {
+   "revision": "77e9e33b66f844f0b48520393a2580eee44cae95da4ede8cae074a9fde9fa4e6",
+   "scope": "windows",
+   "voice": "marin",
+   "turnDetectionEagerness": "auto",
+   "startupGreetingEnabled": false,
+   "noiseReduction": "near_field",
+   "interruptResponse": true,
+   "speed": 0.8,
+   "options": {
+    "voices": [
+     "cedar",
+     "marin",
+     "alloy",
+     "ash",
+     "ballad",
+     "coral",
+     "echo",
+     "sage",
+     "shimmer",
+     "verse"
+    ],
+    "turnDetectionEagerness": [
+     "auto",
+     "low",
+     "medium",
+     "high"
+    ],
+    "noiseReduction": [
+     "near_field",
+     "far_field",
+     "off"
+    ],
+    "speed": {
+     "min": 0.25,
+     "max": 1.5,
+     "step": 0.05
+    },
+    "interruptResponse": true,
+    "englishStyle": [
+     "natural",
+     "british_masculine"
+    ],
+    "voiceModels": [
+     {
+      "id": "realtime",
+      "available": true
+     },
+     {
+      "id": "live",
+      "available": true
+     }
+    ],
+    "live": {
+     "voices": [
+      {
+       "id": "marin",
+       "label": "Marin",
+       "detail": null
+      }
+     ],
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "verbosities": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "startupGreeting": false
+    }
+   },
+   "appliesTo": "next_session",
+   "voiceModel": "live",
+   "voiceModelShared": false,
+   "englishStyle": "british_masculine",
+   "live": {
+    "voice": "marin",
+    "startupGreetingEnabled": false,
+    "reasoningEffort": null,
+    "verbosity": null
+   }
+  }
+ },
+ "sameFieldEdit": {
+  "windowsSent": {
+   "scope": "windows",
+   "expectedRevision": "9ebc8ec75bc2a0219c969e475248e369388eacb064190f1fcf3f94fa51e1cc1e",
+   "voice": "coral"
+  },
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/settings/voice",
+    "request": null,
+    "status": 200,
+    "body": {
+     "revision": "9ebc8ec75bc2a0219c969e475248e369388eacb064190f1fcf3f94fa51e1cc1e",
+     "scope": "iphone",
+     "voice": "marin",
+     "turnDetectionEagerness": "auto",
+     "startupGreetingEnabled": false,
+     "noiseReduction": "near_field",
+     "interruptResponse": true,
+     "speed": 1,
+     "options": {
+      "voices": [
+       "cedar",
+       "marin",
+       "alloy",
+       "ash",
+       "ballad",
+       "coral",
+       "echo",
+       "sage",
+       "shimmer",
+       "verse"
+      ],
+      "turnDetectionEagerness": [
+       "auto",
+       "low",
+       "medium",
+       "high"
+      ],
+      "noiseReduction": [
+       "near_field",
+       "far_field",
+       "off"
+      ],
+      "speed": {
+       "min": 0.25,
+       "max": 1.5,
+       "step": 0.05
+      },
+      "interruptResponse": true,
+      "voiceModels": [
+       {
+        "id": "realtime",
+        "available": true
+       },
+       {
+        "id": "live",
+        "available": true
+       }
+      ],
+      "live": {
+       "voices": [
+        {
+         "id": "marin",
+         "label": "Marin",
+         "detail": null
+        }
+       ],
+       "reasoningEfforts": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "verbosities": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "startupGreeting": false
+      }
+     },
+     "appliesTo": "next_session",
+     "voiceModel": "realtime",
+     "voiceModelShared": false,
+     "live": {
+      "voice": "marin",
+      "startupGreetingEnabled": false,
+      "reasoningEffort": null,
+      "verbosity": null
+     }
+    }
+   },
+   {
+    "method": "PATCH",
+    "path": "/settings/voice",
+    "request": {
+     "scope": "iphone",
+     "expectedRevision": "9ebc8ec75bc2a0219c969e475248e369388eacb064190f1fcf3f94fa51e1cc1e",
+     "voice": "marin"
+    },
+    "status": 409,
+    "body": {
+     "error": "voice_settings_changed",
+     "message": "Voice settings changed since you loaded them. Refresh and try again.",
+     "current": {
+      "revision": "0540fc70603791bf67d2631cd29d02a74245c7b986dfb7529f3cc8d2c9cee10f",
+      "scope": "iphone",
+      "voice": "coral",
+      "turnDetectionEagerness": "auto",
+      "startupGreetingEnabled": false,
+      "noiseReduction": "near_field",
+      "interruptResponse": true,
+      "speed": 1,
+      "options": {
+       "voices": [
+        "cedar",
+        "marin",
+        "alloy",
+        "ash",
+        "ballad",
+        "coral",
+        "echo",
+        "sage",
+        "shimmer",
+        "verse"
+       ],
+       "turnDetectionEagerness": [
+        "auto",
+        "low",
+        "medium",
+        "high"
+       ],
+       "noiseReduction": [
+        "near_field",
+        "far_field",
+        "off"
+       ],
+       "speed": {
+        "min": 0.25,
+        "max": 1.5,
+        "step": 0.05
+       },
+       "interruptResponse": true,
+       "voiceModels": [
+        {
+         "id": "realtime",
+         "available": true
+        },
+        {
+         "id": "live",
+         "available": true
+        }
+       ],
+       "live": {
+        "voices": [
+         {
+          "id": "marin",
+          "label": "Marin",
+          "detail": null
+         }
+        ],
+        "reasoningEfforts": [
+         "low",
+         "medium",
+         "high"
+        ],
+        "verbosities": [
+         "low",
+         "medium",
+         "high"
+        ],
+        "startupGreeting": false
+       }
+      },
+      "appliesTo": "next_session",
+      "voiceModel": "realtime",
+      "voiceModelShared": false,
+      "live": {
+       "voice": "marin",
+       "startupGreetingEnabled": false,
+       "reasoningEffort": null,
+       "verbosity": null
+      }
+     }
+    }
+   }
+  ],
+  "windows": {
+   "revision": "0540fc70603791bf67d2631cd29d02a74245c7b986dfb7529f3cc8d2c9cee10f",
+   "scope": "windows",
+   "voice": "coral",
+   "turnDetectionEagerness": "auto",
+   "startupGreetingEnabled": false,
+   "noiseReduction": "near_field",
+   "interruptResponse": true,
+   "speed": 1.2,
+   "options": {
+    "voices": [
+     "cedar",
+     "marin",
+     "alloy",
+     "ash",
+     "ballad",
+     "coral",
+     "echo",
+     "sage",
+     "shimmer",
+     "verse"
+    ],
+    "turnDetectionEagerness": [
+     "auto",
+     "low",
+     "medium",
+     "high"
+    ],
+    "noiseReduction": [
+     "near_field",
+     "far_field",
+     "off"
+    ],
+    "speed": {
+     "min": 0.25,
+     "max": 1.5,
+     "step": 0.05
+    },
+    "interruptResponse": true,
+    "englishStyle": [
+     "natural",
+     "british_masculine"
+    ],
+    "voiceModels": [
+     {
+      "id": "realtime",
+      "available": true
+     },
+     {
+      "id": "live",
+      "available": true
+     }
+    ],
+    "live": {
+     "voices": [
+      {
+       "id": "marin",
+       "label": "Marin",
+       "detail": null
+      }
+     ],
+     "reasoningEfforts": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "verbosities": [
+      "low",
+      "medium",
+      "high"
+     ],
+     "startupGreeting": false
+    }
+   },
+   "appliesTo": "next_session",
+   "voiceModel": "live",
+   "voiceModelShared": false,
+   "englishStyle": "british_masculine",
+   "live": {
+    "voice": "marin",
+    "startupGreetingEnabled": false,
+    "reasoningEffort": null,
+    "verbosity": null
+   }
+  }
+ }
+}

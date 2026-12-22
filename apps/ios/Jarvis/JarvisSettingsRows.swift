@@ -229,6 +229,8 @@ struct JarvisSettingsDropdownRow: View {
     var isDisabled = false
     var showsDivider = true
     var identifier = ""
+    /// Also reports a tap on the value already shown.
+    var reportsReselection = false
     let onSelect: (String) -> Void
 
     private var selectedTitle: String {
@@ -272,7 +274,7 @@ struct JarvisSettingsDropdownRow: View {
                     ForEach(options) { option in
                         Button {
                             isOpen = false
-                            if option.id != selection { onSelect(option.id) }
+                            if reportsReselection || option.id != selection { onSelect(option.id) }
                         } label: {
                             HStack(spacing: theme.spacing.small) {
                                 JarvisIcon(.checkmark)
