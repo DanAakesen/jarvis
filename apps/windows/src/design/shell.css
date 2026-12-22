@@ -72,7 +72,8 @@ html[data-background] .jv-window-backdrop[data-backdrop=image] { background: var
 .jv-window-backdrop__cover { position: absolute; left: 50%; top: 50%; width: max(100cqw, calc(100cqh * var(--ar))); height: max(100cqh, calc(100cqw / var(--ar))); transform: translate(-50%, -50%); animation: jv-backdrop-in .45s ease-out both; }
 /* The grey is what the app flattens a transparent picture onto, so a picture with transparency looks as it will once it is stored. */
 .jv-window-backdrop__picture { position: absolute; inset: 0; display: block; width: 100%; height: 100%; background: #808080; }
-.jv-window-backdrop__veil { position: absolute; inset: 0; opacity: var(--jv-backdrop-scrim, 1); background: var(--page); }
+/* The veil reaches 1 px past the picture so that a picture box at a fractional position never leaves an edge column of the picture less covered than its text needs. */
+.jv-window-backdrop__veil { position: absolute; inset: -1px; opacity: var(--jv-backdrop-scrim, 1); background: var(--page); }
 /* The measured veil is a small mask scaled smoothly to the box; without it, the uniform cover that is safe for any picture stays. */
 .jv-window-backdrop__veil[data-measured=yes] { opacity: 1; -webkit-mask: var(--jv-backdrop-mask) 0 0 / 100% 100% no-repeat; mask: var(--jv-backdrop-mask) 0 0 / 100% 100% no-repeat; }
 @keyframes jv-backdrop-in { from { opacity: 0; } }

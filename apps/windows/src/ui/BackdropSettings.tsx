@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useRef, useState, type CSSProperties } from "react";
 import { Trash, WarningCircle } from "@phosphor-icons/react";
 import { backdropImageLimits, isBackdropRevision } from "@jarvis/contracts";
 import { adjustedBackdropColor, pictureLook } from "../design/backdrop.mjs";
@@ -10,6 +10,14 @@ const choices = [["dots", "Dots"], ["color", "Colour"], ["image", "Picture"]] as
 // Starting colours when nothing was chosen before: a warm neutral for each display mode, close to the page.
 const start = { dark: "#2A2523", light: "#EAE4DF" };
 const hex6 = /^#[0-9a-f]{6}$/i;
+// The page may load images only from itself and from data: URLs (index.html), so a picked file is shown as a data URL. A blob: URL would be refused.
+const dataUrl = (file: File) => new Promise<string>((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Not readable."));
+  reader.onerror = () => reject(reader.error ?? new Error("Not readable."));
+  reader.readAsDataURL(file);
+});
+let candidates = 0;
 
 /** The page backdrop: the dotted page of the design, a colour or a private picture. It is saved to the account like any other
  *  Appearance value, so the same backdrop is there on the iPhone. `values` carries the display mode that is on the page now.
@@ -19,19 +27,18 @@ export function BackdropSettings({values, saved, changes, edit}: {values: Appear
   const picker = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
-  const [candidate, setCandidate] = useState<{file: File; url: string} | null>(null);
+  const [candidate, setCandidate] = useState<{file: File; url: string; id: string} | null>(null);
   const chosen = values.backdrop === "color" || values.backdrop === "image" ? values.backdrop : "dots";
   const colour = typeof values["backdrop-color"] === "string" && hex6.test(values["backdrop-color"]) ? values["backdrop-color"].toUpperCase() : null;
   const revision = isBackdropRevision(values["backdrop-image"]) ? values["backdrop-image"] : null;
   const savedRevision = isBackdropRevision(saved["backdrop-image"]) ? saved["backdrop-image"] : null;
   const preview = useBackdrop(values, savedRevision);
-  const trial = useBackdropVeil(candidate?.url ?? null, candidate?.url ?? null, preview.mode);
+  const trial = useBackdropVeil(candidate?.id ?? null, candidate?.url ?? null, preview.mode);
   const unreadable = candidate !== null && trial.state === "failed";
   const adjusted = colour ? adjustedBackdropColor(colour, preview.mode) : null;
   const dirty = Object.keys(changes).some(key => key.startsWith("backdrop"));
   // The saved choice is unset until it is first changed, so choosing the default again is no change.
   const toDots = saved.backdrop == null ? null : "dots";
-  useEffect(() => () => { if (candidate) URL.revokeObjectURL(candidate.url); }, [candidate]);
 
   function choose(kind: "dots" | "color" | "image") {
     setProblem("");
@@ -41,10 +48,11 @@ export function BackdropSettings({values, saved, changes, edit}: {values: Appear
     else if (revision) edit({backdrop: "image"});
     else picker.current?.click();
   }
-  function pick(file: File) {
+  async function pick(file: File) {
     setProblem("");
     if (file.size > backdropImageLimits.uploadBytes) { setProblem("That picture is over 10 MB. Choose a smaller one."); return; }
-    setCandidate({file, url: URL.createObjectURL(file)});
+    try { setCandidate({file, url: await dataUrl(file), id: "file:" + ++candidates}); }
+    catch { setProblem("That file could not be read. Choose another one."); }
   }
   async function use() {
     if (!native || !candidate) return;
@@ -69,7 +77,7 @@ export function BackdropSettings({values, saved, changes, edit}: {values: Appear
       </div>
     </Row>
     <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp" aria-label="Choose a backdrop picture"
-      onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; if (file) pick(file); }}/>
+      onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void pick(file); }}/>
     {chosen === "color" && !candidate && <Row plain label="Colour" help={adjusted ? `Shown as ${adjusted} so text stays readable.` : "Text stays readable on it. A colour that is too strong is softened."} dirty={"backdrop-color" in changes}>
       <span className="jv-sub jv-mono">{colour ?? start[preview.mode]}</span>
       <span className="jv-colour" style={{"--swatch": adjusted ?? colour ?? start[preview.mode]} as CSSProperties}>
