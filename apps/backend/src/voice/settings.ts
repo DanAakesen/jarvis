@@ -42,6 +42,7 @@ import {
   type VoiceSettingsScope,
   type VoiceSupportedVoice,
   type VoiceTurnDetectionEagerness,
+  type VoiceUnsharedSetting,
 } from '@jarvis/contracts';
 import type { SettingsStore } from '../core/settings.js';
 import {
@@ -113,6 +114,8 @@ export interface ResolvedVoiceSettings {
   readonly voiceModelShared: boolean;
   /** The effective GPT-Live preferences. */
   readonly live: VoiceLivePreferences;
+  /** Preferences Windows and iPhone currently read differently. */
+  readonly unsharedSettings: readonly VoiceUnsharedSetting[];
   /** Strict six-field Voice v1 response. */
   readonly response: VoiceSettingsResponse;
 }
@@ -232,23 +235,36 @@ function defaultVoiceFor(scope: VoiceSettingsScope): VoiceSupportedVoice {
   return scope === 'windows' ? WINDOWS_DEFAULT_VOICE : DEFAULT_VOICE;
 }
 
+/** Preferences Windows and iPhone share. Microphone noise reduction and the Windows delivery style stay per device. */
+const SHARED_KEYS = [
+  'voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse',
+] as const satisfies readonly VoiceUnsharedSetting[];
+
+function resolvePreferences(
+  stored: StoredVoiceSettings,
+  scope: VoiceSettingsScope,
+  runtimeStartupGreetingDefault: boolean,
+) {
+  return {
+    voice: resolveField(scope, stored, 'voice', defaultVoiceFor(scope)),
+    speed: resolveField(scope, stored, 'speed', DEFAULT_VOICE_SPEED),
+    turnDetectionEagerness: resolveField(scope, stored, 'turnDetectionEagerness', DEFAULT_VOICE_EAGERNESS),
+    startupGreetingEnabled: resolveField(scope, stored, 'startupGreetingEnabled', runtimeStartupGreetingDefault),
+    interruptResponse: resolveField(scope, stored, 'interruptResponse', DEFAULT_VOICE_INTERRUPT_RESPONSE),
+  };
+}
+
 export function resolveVoiceSettings(
   stored: StoredVoiceSettings,
   scope: VoiceSettingsScope,
   runtimeStartupGreetingDefault: boolean,
 ): ResolvedVoiceSettings {
-  const voice = resolveField(scope, stored, 'voice', defaultVoiceFor(scope));
-  const speed = resolveField(scope, stored, 'speed', DEFAULT_VOICE_SPEED);
-  const turnDetectionEagerness = resolveField(
-    scope, stored, 'turnDetectionEagerness', DEFAULT_VOICE_EAGERNESS,
-  );
-  const startupGreetingEnabled = resolveField(
-    scope, stored, 'startupGreetingEnabled', runtimeStartupGreetingDefault,
-  );
+  const { voice, speed, turnDetectionEagerness, startupGreetingEnabled, interruptResponse } =
+    resolvePreferences(stored, scope, runtimeStartupGreetingDefault);
   const noiseReduction = resolveField(scope, stored, 'noiseReduction', DEFAULT_VOICE_NOISE_REDUCTION);
-  const interruptResponse = resolveField(
-    scope, stored, 'interruptResponse', DEFAULT_VOICE_INTERRUPT_RESPONSE,
-  );
+  const windowsReads = resolvePreferences(stored, 'windows', runtimeStartupGreetingDefault);
+  const iphoneReads = resolvePreferences(stored, 'iphone', runtimeStartupGreetingDefault);
+  const unsharedSettings = SHARED_KEYS.filter((key) => windowsReads[key] !== iphoneReads[key]);
   const revision = voiceSettingsRevision(stored, runtimeStartupGreetingDefault);
   // The delivery style is a Windows-only preference; shared and iPhone sessions never carry it.
   const englishStyle: VoiceEnglishStyle = scope === 'windows'
@@ -297,7 +313,7 @@ export function resolveVoiceSettings(
     },
     appliesTo: 'next_session',
   };
-  return { scope, revision, effective, voiceModel, voiceModelShared, live, response };
+  return { scope, revision, effective, voiceModel, voiceModelShared, live, unsharedSettings, response };
 }
 
 export function toVoiceSettingsResponseV2(resolved: ResolvedVoiceSettings): VoiceSettingsResponseV2 {
@@ -323,6 +339,7 @@ export function toVoiceSettingsResponseV3(
     scope: resolved.scope,
     voiceModel: resolved.voiceModel,
     voiceModelShared: resolved.voiceModelShared,
+    ...(resolved.unsharedSettings.length > 0 ? { unsharedSettings: [...resolved.unsharedSettings] } : {}),
     ...(withEnglishStyle ? { englishStyle: resolved.effective.englishStyle } : {}),
     options: {
       ...resolved.response.options,
@@ -479,10 +496,6 @@ function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatch
   }
   return next;
 }
-
-const SHARED_KEYS = [
-  'voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse',
-] as const;
 
 /**
  * A change writes the shared profile and drops both devices' earlier copies of only the settings it names.

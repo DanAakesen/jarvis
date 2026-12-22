@@ -212,6 +212,12 @@ describe('voice settings contracts', () => {
     assert.equal(isVoiceSettingsResponseV3({ ...iphone, voiceModelShared: false }), true);
     assert.equal(isVoiceSettingsResponseV3({ ...windows, voiceModelShared: 'yes' }), false);
     assert.equal(isVoiceSettingsResponse({ ...base, scope: 'iphone', voiceModelShared: true }), false);
+    // Preferences the devices read differently are named only in the opt-in shapes.
+    assert.equal(isVoiceSettingsResponseV3({ ...iphone, unsharedSettings: ['voice', 'interruptResponse'] }), true);
+    for (const unsharedSettings of [[], ['voice', 'voice'], ['noiseReduction'], 'voice']) {
+      assert.equal(isVoiceSettingsResponseV3({ ...iphone, unsharedSettings }), false, JSON.stringify(unsharedSettings));
+    }
+    assert.equal(isVoiceSettingsResponse({ ...base, unsharedSettings: ['voice'] }), false);
     // englishStyle belongs to the windows scope alone, and older decoders keep rejecting the new fields.
     assert.equal(isVoiceSettingsResponseV3({ ...iphone, englishStyle: 'natural', options: { ...iphone.options, englishStyle: [...voiceEnglishStyleOptions] } }), false);
     const windowsWithoutStyle = { ...windows };

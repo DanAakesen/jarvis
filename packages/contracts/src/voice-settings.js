@@ -115,6 +115,9 @@ const voiceOptionsAllowedKeysV2 = new Set([...voiceOptionsAllowedKeys, 'englishS
 const voiceOptionsAllowedKeysV3 = new Set([...voiceOptionsAllowedKeys, 'voiceModels']);
 const voiceOptionsAllowedKeysV3Windows = new Set([...voiceOptionsAllowedKeysV3, 'englishStyle']);
 const voiceLiveOptionsKeys = Object.freeze(['voices', 'reasoningEfforts', 'verbosities', 'startupGreeting']);
+const voiceUnsharedSettingKeys = Object.freeze([
+  'voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse',
+]);
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -294,6 +297,7 @@ export function isVoiceSettingsResponseV2(value) {
  * Opt-in v3 response (`?scope=windows|iphone&version=3`): v1 plus `voiceModel` and `options.voiceModels`, and for the
  * `windows` scope also the v2 `englishStyle` and `options.englishStyle`. `shared` never answers v3.
  * `voiceModelShared` is absent from servers that still keep one model choice per device.
+ * `unsharedSettings` names the preferences the two devices currently read differently, and is absent when none do.
  */
 export function isVoiceSettingsResponseV3(value) {
   return isVoiceSettingsResponseShape(value, 3);
@@ -326,7 +330,15 @@ function isVoiceSettingsResponseShape(value, version) {
   const carriesEnglishStyle = version === 2 || (isV3 && value.scope === 'windows');
   const hasShared = isV3 && Object.hasOwn(value, 'voiceModelShared');
   if (hasShared && typeof value.voiceModelShared !== 'boolean') return false;
-  const keys = Object.keys(value).filter((key) => !(hasShared && key === 'voiceModelShared'));
+  const hasUnshared = isV3 && Object.hasOwn(value, 'unsharedSettings');
+  if (hasUnshared) {
+    const names = value.unsharedSettings;
+    if (!Array.isArray(names) || names.length === 0 || new Set(names).size !== names.length
+      || !names.every((name) => voiceUnsharedSettingKeys.includes(name))) return false;
+  }
+  const keys = Object.keys(value).filter(
+    (key) => !(hasShared && key === 'voiceModelShared') && !(hasUnshared && key === 'unsharedSettings'),
+  );
   const allowedKeys = isV3
     ? (carriesEnglishStyle ? voiceResponseAllowedKeysV3Windows : voiceResponseAllowedKeysV3)
     : version === 2 ? voiceResponseAllowedKeysV2 : voiceResponseAllowedKeys;

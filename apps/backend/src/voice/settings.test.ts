@@ -829,6 +829,47 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
     }
   });
 
+  it.each([['windows', 'iphone'], ['iphone', 'windows']] as const)(
+    'shares what %s re-picks unchanged with %s, one field at a time, and refuses a concurrent re-pick',
+    async (from, to) => {
+      const earlier = {
+        windows: { voiceModel: 'live', voice: 'echo', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: false, interruptResponse: false },
+        iphone: { voiceModel: 'realtime', voice: 'ash', speed: 0.8, turnDetectionEagerness: 'high', startupGreetingEnabled: true, interruptResponse: true },
+      };
+      const { store, writeSpy } = createMemorySettingsStore({
+        [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({ shared: {}, ...earlier, updatedAt: '2026-01-01T00:00:00.000Z' }),
+      });
+      const app = buildSettingsApp(store, true);
+      const pick = async (device: typeof from, field: keyof typeof earlier.windows, expectedRevision?: string) => {
+        const shown = await read(app, v4(device));
+        return patch(app, v4(device), { expectedRevision: expectedRevision ?? shown.revision, [field]: shown[field] });
+      };
+      const expected = { windows: { ...earlier.windows }, iphone: { ...earlier.iphone } };
+      const heldRevision = (await read(app, v4(to))).revision;
+      // Both clients learn which settings a re-pick would still share; a switch cannot otherwise offer one.
+      let unshared = ['voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse'];
+      expect((await read(app, v4(to))).unsharedSettings).toEqual(unshared);
+      expect(writeSpy).not.toHaveBeenCalled();
+
+      for (const field of Object.keys(earlier[from]) as (keyof typeof earlier.windows)[]) {
+        expect((await pick(from, field)).statusCode).toBe(200);
+        Object.assign(expected[to], { [field]: earlier[from][field] });
+        unshared = unshared.filter(name => name !== field);
+        expect(await read(app, v4('windows'))).toMatchObject(expected.windows);
+        expect(await read(app, v4('iphone'))).toMatchObject(expected.iphone);
+        expect((await read(app, v4(to))).unsharedSettings ?? []).toEqual(unshared);
+      }
+
+      // The other device picked from the screen it loaded before those saves.
+      const stale = await patch(app, v4(to), { expectedRevision: heldRevision, voice: earlier[to].voice });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().current).toMatchObject({ voice: earlier[from].voice });
+
+      // Picking an already shared value again moves no revision, so it cannot make the other device stale.
+      const shared = (await read(app, v4(to))).revision;
+      expect((await pick(from, 'voice')).json().revision).toBe(shared);
+    });
+
   it('refuses to read or overwrite saved settings it cannot parse', async () => {
     const { store, map, writeSpy } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: '{"shared":' });
     const app = buildSettingsApp(store, true);

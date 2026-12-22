@@ -932,6 +932,10 @@ export interface VoiceModelOption {
   readonly available: boolean;
 }
 
+/** A shared preference that Windows and iPhone currently read differently. Live preferences are always one profile. */
+export type VoiceUnsharedSetting =
+  'voice' | 'speed' | 'turnDetectionEagerness' | 'startupGreetingEnabled' | 'interruptResponse';
+
 /**
  * `?scope=windows|iphone&version=3`: `englishStyle` and `options.englishStyle` appear for `windows` only.
  * `voiceModel` is one choice for both devices; `voiceModelShared` is false only while earlier separate choices differ,
@@ -941,6 +945,8 @@ export interface VoiceSettingsResponseV3 extends VoiceSettingsResponse {
   readonly scope: 'windows' | 'iphone';
   readonly voiceModel: VoiceModel;
   readonly voiceModelShared?: boolean;
+  /** Absent when nothing differs. A `PATCH` that names one, even with the value shown, saves it for both devices. */
+  readonly unsharedSettings?: readonly VoiceUnsharedSetting[];
   readonly englishStyle?: VoiceEnglishStyle;
   readonly options: VoiceSettingsOptions & {
     readonly voiceModels: readonly VoiceModelOption[];
