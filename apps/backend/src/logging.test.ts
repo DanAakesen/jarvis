@@ -890,8 +890,9 @@ describe('structured log export', () => {
     ['voice.live_entry.orphan_closed', { outcome: 'closed', reason: 'close_requested', seconds: 46.2, attempts: 2 }],
     ['voice.live_entry.orphan_unconfirmed', { outcome: 'unconfirmed', why: 'no_confirmation' }],
     ['voice.live_entry.orphan_unconfirmed', { outcome: 'unconfirmed', why: 'attach_rejected', httpStatus: 503, attempts: 4 }],
-    ['voice.live_entry.orphan_attempt', { outcome: 'unconfirmed', attempt: 2, why: 'attach_timeout' }],
+    ['voice.live_entry.orphan_attempt', { outcome: 'unconfirmed', attempt: 2, why: 'attach_timeout', stage: 'upgrade', tokenMs: 12 }],
     ['voice.live_entry.sideband', { outcome: 'dropped', epoch: 1, closeCode: 1006 }],
+    ['voice.live_entry.sideband', { outcome: 'reattach_failed', epoch: 1, attempt: 3, why: 'attach_rejected', httpStatus: 503, stage: 'upgrade', tokenMs: 0 }],
     ['voice.live_entry.epoch_ended', { reason: 'hangup', epoch: 1, closeSent: true, callSeconds: 216.4 }],
     ['voice.live_entry.session_usage', { epoch: 1, seconds: 120 }],
     ['voice.live_entry.session_closed', { reason: 'remote_hangup', epoch: 1, seconds: 41.5, callSeconds: 41.2 }],
@@ -957,7 +958,7 @@ describe('structured log export', () => {
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
     logger.warn({
-      attempt: 0, attempts: 11, httpStatus: 99, closeCode: 5000, seconds: -1, callSeconds: 86_401, closeSent: 'yes', reason: 'Session fs_abc123', why: 'attach rejected',
+      attempt: 0, attempts: 11, httpStatus: 99, closeCode: 5000, seconds: -1, callSeconds: 86_401, closeSent: 'yes', reason: 'Session fs_abc123', why: 'attach rejected', tokenMs: 1.5,
     }, 'voice.live_entry.orphan_attempt');
     logger.warn({ attempt: 10, attempts: 10, httpStatus: 599, closeCode: 4999, seconds: 12.34, callSeconds: 86_400, closeSent: false }, 'voice.live_entry.session_closed');
     expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.live_entry.orphan_attempt' });

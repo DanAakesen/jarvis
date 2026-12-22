@@ -1,6 +1,6 @@
 import { WebSocket } from 'ws';
 import type { LiveFrame } from './live-delegation.js';
-import type { LiveClock, LiveSessionPort, LiveSidebandHandlers, LiveSidebandLink, LiveSidebandPort } from './live-webrtc.js';
+import { watchAttach, type LiveAttachFailure, type LiveClock, type LiveSessionPort, type LiveSidebandHandlers, type LiveSidebandLink, type LiveSidebandPort } from './live-webrtc.js';
 
 /*
  * TRIAL ONLY: the two ports of the Foundry Live transport broker (live-webrtc.ts) over real HTTP and WebSocket, so both clients
@@ -113,12 +113,24 @@ export function createLiveFoundryTrialPorts(options: LiveFoundryTrialOptions): L
   const sideband: LiveSidebandPort = {
     async attach(sessionId, handlers: LiveSidebandHandlers, signal) {
       if (!SESSION_ID_PATTERN.test(sessionId)) throw new Error('live_sideband_session_invalid');
+      handlers.stage?.('token');
       const headers = await options.credential();
       if (signal.aborted) throw new Error('live_sideband_aborted');
       const url = new URL(`${SESSIONS_PATH}/${sessionId}/attach`, base);
       url.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+      handlers.stage?.('connect');
       return new Promise<LiveSidebandLink>((resolve, reject) => {
-        const socket = new WebSocket(url, { headers: { ...headers }, maxPayload: maxFrameBytes, followRedirects: false });
+        const socket = new WebSocket(url, {
+          headers: { ...headers },
+          maxPayload: maxFrameBytes,
+          followRedirects: false,
+          finishRequest: request => {
+            request.once('socket', transport => {
+              transport.once(url.protocol === 'wss:' ? 'secureConnect' : 'connect', () => handlers.stage?.('upgrade'));
+            });
+            request.end();
+          },
+        });
         let open = false;
         let closedByUs = false;
         const fail = (reason: string) => {
@@ -168,23 +180,14 @@ export function createLiveFoundryTrialPorts(options: LiveFoundryTrialOptions): L
   return { session, sideband };
 }
 
-export type LiveSessionCloseWhy = 'attach_timeout' | 'attach_rejected' | 'attach_error' | 'send_failed' | 'link_lost' | 'no_confirmation';
+export type LiveSessionCloseWhy = LiveAttachFailure['why'] | 'send_failed' | 'link_lost' | 'no_confirmation';
 
 /** One attach, `session.close` and wait. `closed` is only ever Foundry's `session.closed`. */
 export type LiveSessionCloseAttempt =
   | { readonly status: 'closed'; readonly reason?: string; readonly usage?: Readonly<Record<string, unknown>> }
-  | { readonly status: 'unconfirmed'; readonly why: LiveSessionCloseWhy; readonly httpStatus?: number };
+  | (Omit<LiveAttachFailure, 'why'> & { readonly status: 'unconfirmed'; readonly why: LiveSessionCloseWhy });
 
 export type LiveSessionCloseResult = LiveSessionCloseAttempt & { readonly attempts: number };
-
-const ATTACH_HTTP = /^live_sideband_http_(\d{3})$/;
-
-const attachFailure = (error: unknown): LiveSessionCloseAttempt => {
-  const status = error instanceof Error ? ATTACH_HTTP.exec(error.message)?.[1] : undefined;
-  return status === undefined
-    ? { status: 'unconfirmed', why: 'attach_error' }
-    : { status: 'unconfirmed', why: 'attach_rejected', httpStatus: Number(status) };
-};
 
 function closeLiveSessionOnce(
   sideband: LiveSidebandPort,
@@ -211,8 +214,10 @@ function closeLiveSessionOnce(
         finish({ status: 'closed', ...(typeof event.reason === 'string' ? { reason: event.reason } : {}), ...(usage ? { usage } : {}) });
       },
       dropped: () => finish({ status: 'unconfirmed', why: 'link_lost' }),
+      stage: stage => watch.stage(stage),
     };
-    cancelTimer = bounds.clock.after(bounds.attachMs, () => finish({ status: 'unconfirmed', why: 'attach_timeout' }));
+    const watch = watchAttach(bounds.clock);
+    cancelTimer = bounds.clock.after(bounds.attachMs, () => finish({ status: 'unconfirmed', ...watch.failure() }));
     sideband.attach(sessionId, handlers, abort.signal).then(
       attached => {
         if (settled) {
@@ -224,7 +229,7 @@ function closeLiveSessionOnce(
         cancelTimer = bounds.clock.after(bounds.closeMs, () => finish({ status: 'unconfirmed', why: 'no_confirmation' }));
         try { attached.send({ type: 'session.close' }); } catch { finish({ status: 'unconfirmed', why: 'send_failed' }); }
       },
-      error => finish(attachFailure(error)),
+      error => finish({ status: 'unconfirmed', ...watch.failure({ error }) }),
     );
   });
 }
