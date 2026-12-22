@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, windowsOwnerRequestForMessage, withVoiceTab } from '../core/windows-origin.js';
+import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, windowsOwnerRequestForMessage, windowsScrollCueForMessage, withVoiceTab } from '../core/windows-origin.js';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { phoneOriginForMessage } from '../core/phone-origin.js';
 import { describe, expect, it } from 'vitest';
@@ -70,6 +70,21 @@ describe('PI voice turns', () => {
     expect(originWhileBlocked).toBeUndefined();
     expect(isWindowsActionsBlockedForMessage('owner', '43')).toBeUndefined();
   });
+  it('keeps the scroll Dan named at the cue on the PI turn\'s own message, and releases it with the turn', async () => {
+    const origin = { surface: 'desktop' as const, clientId: randomUUID(), ownerId: 'owner' };
+    const cue = { workspaceSessionId: 'ws-1', tabId: 'web-1', motionId: 'm1' };
+    let during: unknown;
+    const { turns, settled } = setup({ async *stream(input) {
+      during = windowsScrollCueForMessage(input.messageId);
+      yield 'Stopped.';
+    } });
+    turns.start({ ...turn, windowsOrigin: origin, expectedMotion: cue });
+    await settled();
+
+    expect(during).toEqual(cue);
+    expect(windowsScrollCueForMessage(turn.messageId)).toBeUndefined();
+  });
+
   it('binds the authenticated Voice request to the PI turn so control_windows is authorised, scoped to the owner and message, and released after the turn', async () => {
     const origin = { surface: 'desktop' as const, clientId: randomUUID(), ownerId: 'owner' };
     const request = { id: 'upgrade-request' } as unknown as FastifyRequest;

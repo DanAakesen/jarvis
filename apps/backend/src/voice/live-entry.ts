@@ -229,6 +229,20 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * receives a frame, and an `ask_jarvis` call with no spoken request stays `uncorrelated` ("please repeat"), never a stop, whatever is
  * shared. The shared-view tool `report_observation` needs no spoken words, and a call it makes still carries no authority.
  *
+ * Ending a share in mid-call. `jarvis.live.windows.unshare {requestId?}` on the entry socket (the owner's authenticated session; it is
+ * not a control, so it names no grant or epoch and is never ignored as stale) revokes the ONE shared tab the host verified for this
+ * call, on the app's own channel (`LiveWindowsOriginPort.revoke`): reads and actions waiting under it stop as "sharing ended", a later
+ * request that still carries it is refused, and the next spoken ask carries the origin without the grant (`windowsOriginNow`). The
+ * host answers `jarvis.live.windows.unshared {requestId?, status}`: `ended` (the share is revoked, confirmed on the channel before the
+ * word is sent) or `none` (the call carries no shared tab: never shared, origin only, already ended, or no offer yet). Both mean there
+ * is no tab grant on this call from now on, and it never echoes the grant. A port that does not confirm the revocation fails the call
+ * (`failed`, the grant ends with it); success is never reported unverified. It only ever ends a share: it never adds, changes or
+ * revives one, a reconnect that repeats the first offer's context keeps the share ended, and a new share is a new call (a return to the
+ * conversation included) with a fresh grant. A typed press never carries a grant (it has no origin at all), so a muted or typed turn
+ * cannot use a share either way. The frame is for the Windows scope only and is advertised by `windowsUnshare: true` on the entry
+ * frame; an older host ends the entry as `invalid` for it, so a client sends it, and offers a `windowsTabGrant`, only after seeing
+ * that flag.
+ *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before
  * `ready` has nothing to return to); L3 a client sends the next offer only after the previous one answered or refused.
@@ -328,8 +342,11 @@ export interface LiveWindowsOriginPort {
 export interface LiveEntryHostOptions {
   /** Provider ports. Loopback only unless the host that built them opted out; this module never builds them. */
   readonly ports: LiveFoundryTrialPorts;
-  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. Read once per call. */
-  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
+  /**
+   * Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. `windows` says the first offer named a
+   * Windows origin this host verified. It may read a saved setting first. Read once per call.
+   */
+  readonly sessionConfig: (grant: LiveCallGrant, call: { readonly windows: boolean }) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
   /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
   readonly bindContext?: (context: LiveTypedContext) => string | undefined;
@@ -440,7 +457,8 @@ const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
 };
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const TYPED = 'jarvis.voice.input_text';
-
+const UNSHARE = 'jarvis.live.windows.unshare';
+const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const hasOnlyKeys = (frame: Readonly<Record<string, unknown>>, allowed: readonly string[]) =>
   Object.keys(frame).every(key => allowed.includes(key));
 
@@ -647,6 +665,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
     // offer can only repeat them. Set once, when the grant is minted; no later frame rebinds it, and the client's words are never a stamp.
     let windowsContext: VerifiedOfferContext | undefined;
+    // The shared-tab grants the host verified for this entry's offers (one, or more when an offer was refused after it checked out), kept
+    // only so `unshare` can end them. Never a client's word and never sent back.
+    const sharedTabs = new Set<string>();
     let openingContext: string | undefined;
     // The Home briefing this call's first offer named, by the offer's own words, so a reconnect offer can only repeat them. It is only
     // a record of what was named: nothing is bound from it after the call begins, and `begin` has already found it current.
@@ -1227,7 +1248,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           sideband,
           clock,
           bounds,
-          sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant),
+          sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant, { windows: windowsContext !== undefined }),
           client: frame => { hold(() => { send(frame); }); },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
           onLifecycle: event => {
@@ -1408,7 +1429,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         }
         const tabGrant = origin.grant;
         // A shared tab lasts as long as the call that carried it, however the call ends: the same rule as a Realtime connection's close.
-        if (tabGrant) abort.signal.addEventListener('abort', () => { port.revoke(tabGrant); }, { once: true });
+        if (tabGrant) {
+          abort.signal.addEventListener('abort', () => { port.revoke(tabGrant); }, { once: true });
+          sharedTabs.add(tabGrant);
+        }
         verified = { origin, key: named.key };
       }
       opening = true;
@@ -1468,6 +1492,35 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       send({ type: `${TYPED}.receipt`, clientMessageId: frame.clientMessageId, status: 'rejected', reason: 'not_ready' });
     };
 
+    // Dan stops sharing a tab in mid-call. It ends every shared-tab grant this entry verified, on the app's own channel, and answers only
+    // after the channel confirms each one is revoked: a port that does not fails the call (its grants end with it) instead of reporting
+    // an unverified success. It answers over the entry socket's own authority, names nothing and echoes nothing, and it never shares.
+    const unshare = (frame: Readonly<Record<string, unknown>>) => {
+      const requestId = frame.requestId;
+      if (scope !== 'windows' || !hasOnlyKeys(frame, ['type', 'requestId']) || (requestId !== undefined && (typeof requestId !== 'string' || !REQUEST_ID.test(requestId)))) {
+        finish('invalid');
+        return;
+      }
+      const port = options.windowsOrigin;
+      const ending = [...sharedTabs];
+      let confirmed: boolean;
+      try {
+        for (const grant of ending) port?.revoke(grant);
+        confirmed = ending.every(grant => port?.isRevoked(grant) === true);
+      } catch {
+        confirmed = false;
+      }
+      if (!confirmed) {
+        log.warn({ scope, outcome: 'unconfirmed' }, 'voice.live_entry.windows_context');
+        finish('failed');
+        return;
+      }
+      sharedTabs.clear();
+      const status = ending.length > 0 ? 'ended' : 'none';
+      log.info({ scope, outcome: 'unshared', why: status }, 'voice.live_entry.windows_context');
+      send({ type: 'jarvis.live.windows.unshared', ...(requestId === undefined ? {} : { requestId }), status });
+    };
+
     const entry: LiveEntry & ActiveCall = {
       receive(frame) {
         if (finished) return;
@@ -1478,6 +1531,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           else finish('end');
         } else if (typeof type === 'string' && CONTROL_TYPES.has(type)) control(frame);
         else if (type === TYPED) typedInput(frame);
+        else if (type === UNSHARE) unshare(frame);
         else finish('invalid');
       },
       socketClosed() {
@@ -1519,7 +1573,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       experimental: true,
       scope,
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
-      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
+      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true, windowsUnshare: true } : {}),
       ...(options.homeBriefing?.() ? { homeBriefingVersion: 1 } : {}),
       shares: ['camera', 'screen'],
       reserveVideo: true,

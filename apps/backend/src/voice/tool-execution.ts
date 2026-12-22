@@ -319,6 +319,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(run.progress ? { onAcknowledgment: (note: string) => run.progress?.(note) } : {}),
         ...turnOrigin,
         ...(dispatchOrigin ? { windowsOwnerRequest: ownerRequest } : {}),
+        ...(dispatchOrigin && request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
         ...(homeBriefing ? { homeBriefing } : {}),
         ...(request.mail ? { mail: request.mail } : {}),
         ...(screenNote ? { windowsScreen: screenNote } : {}),

@@ -58,6 +58,8 @@ export interface PiVoiceTurn {
    * so implicit workspace commands are refused for this message; explicit devices still work.
    */
   readonly windowsScopeUnbound?: { readonly ownerId: string };
+  /** The shared-tab scroll Dan saw when he said this (`scrollMotionAtCue`), so a PI stop never ends a newer one. */
+  readonly expectedMotion?: import('../core/work-context.js').StopMotion | null;
   /** The iPhone this Voice turn came from; its tools answer on that phone only, bound for this message and released when the turn ends. */
   readonly phoneOrigin?: PhoneTurnOrigin;
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
@@ -553,6 +555,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
         turn.mail ? { ...turn.windowsOrigin,mail:{...turn.mail,sessionId:turn.sessionId,
           active:()=>!controller.signal.aborted && !!turn.mail?.active()} } : turn.windowsOrigin,
         turn.windowsOwnerRequest ? windowsTurnRequest(turn.windowsOwnerRequest, turn.windowsOrigin) : undefined,
+        turn.expectedMotion,
       );
     } else if (turn.windowsScopeUnbound) {
       markWindowsScopeUnbound(turn.messageId, turn.windowsScopeUnbound.ownerId);

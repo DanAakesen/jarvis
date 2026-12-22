@@ -206,6 +206,15 @@ describe('Voice tool execution boundary', () => {
     expect(options.expectedMotion).toEqual(cue);
   });
 
+  it('carries the scroll Dan named at the cue into PI\'s own Windows turn, so PI cannot stop a newer one', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const cue = { workspaceSessionId: 'ws-1', tabId: 'tab-1', motionId: 'm1' };
+
+    await createVoiceToolExecutor(fx.host).execute(run(fx, request({ windowsOrigin, expectedMotion: cue })).run);
+
+    expect(fx.piRuns[0]!.expectedMotion).toEqual(cue);
+  });
+
   it('adds no expected scroll of its own when the relay could not tell what scrolled at the cue', async () => {
     vi.mocked(startWindowsVoiceFastPath).mockResolvedValue({ terminalStatus: 'unverified' } as never);
     const fx = fixture({ voiceScope: 'windows' });

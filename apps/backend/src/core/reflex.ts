@@ -4198,6 +4198,7 @@ export async function runWindowsChatControl(
   messageId: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
+  options: { readonly expectedMotion?: StopMotion | null } = {},
 ): Promise<{
   readonly action: ReflexActionResult | null;
   readonly outcome: WindowsFastPathOutcome;
@@ -4214,14 +4215,15 @@ export async function runWindowsChatControl(
   }
   const finish = registerChatReflex(messageId, text);
   let dispatchStarted = false;
-  const run = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, messageId, signal, {
+  const cue = options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion };
+  const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(request, classifier, text, messageId, signal, {
     source: 'chat',
     budgetMs: windowsReflexBudgetMs,
     rawText: text,
     turnId: messageId,
     turnLedger: request.server.windowsAppTurnLedger,
     onDispatchStart: () => { dispatchStarted = true; },
-  }));
+  })));
   try {
     const action = await run;
     if (action === null && dispatchStarted) {
@@ -4411,7 +4413,7 @@ export async function tryStopActiveWindowsContinuousScroll(
   text: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
-  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks },
+  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks; readonly expectedMotion?: StopMotion | null },
 ): Promise<ActiveScrollStopOutcome | null> {
   const result = await resolveActiveScrollStop(request, classifier, text, origin, signal, options);
   return result.status === 'not_stopped' ? null : result.outcome;

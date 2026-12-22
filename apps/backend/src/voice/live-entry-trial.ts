@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
 import { voiceLiveReasoningEffortOptions, voiceLiveVerbosityOptions } from '@jarvis/contracts';
+import { scrollMotionAtCue } from '../core/reflex.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
 import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, systemLiveClock, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveMotionCues } from './live-motion-cues.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenReplies, type LiveSpeech } from './live-spoken-replies.js';
@@ -44,9 +46,10 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *  - A correction of a running Live lookup: Live joins are off, so none reaches `PiVoiceTurns.correct`, and the Live turn carries no
  *    Live grant identity (`PiVoiceTurn.live`) either. A correction that is ever wired must compute its origin with the executor's own
  *    `voiceTurnOrigin` plus that identity, never a second rule; until then Dan's words are kept for him.
- *  - `control_windows` and `navigate_jarvis_ui`: the session offers `ask_jarvis` and the two shared-view tools (`live-shared-view.ts`:
- *    `watch_for_change`, `report_observation`), as `buildRealtimeTools({})` does without its
- *    Windows and navigation flags. The Live wire has no frame that carries a UI-navigation session, a screen capture or iPhone
+ *  - `navigate_jarvis_ui`: the session offers `ask_jarvis`, the two shared-view tools (`live-shared-view.ts`: `watch_for_change`,
+ *    `report_observation`) and, only for a call whose first offer named a verified Windows origin, `control_windows`, built by the same
+ *    `buildRealtimeTools`/`buildRealtimeInstructions` flags Realtime uses (`control_windows` also covers Jarvis's own screens). The Live
+ *    wire has no frame that carries a UI-navigation session, a screen capture or iPhone
  *    vision to the backend (the camera and screen share is WebRTC video sent to Foundry, which the documented contract describes
  *    only as audio input, so what the model perceives is unproven), so those inputs are no-ops
  *    here. The iPhone's origin needs no frame: the executor derives it on the server (`phoneVoiceOrigin`).
@@ -296,6 +299,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
   };
   const transcript = createLiveSpokenWords();
+  const motionCues = createLiveMotionCues(transcript, () => {
+    const origin = context.windowsOrigin?.();
+    return origin ? scrollMotionAtCue(request, origin) : undefined;
+  });
   // Messages, Dan's and Jarvis's, are written one after another and never on the audio path: the model gets a result as soon as the
   // executor settles. A delegated request the call has not stored yet waits for them, so History keeps the order of the call.
   let writes: Promise<unknown> = Promise.resolve();
@@ -456,7 +463,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
       if (tool === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(identity.delegationId ?? identity.callId);
     },
-    observeProvider: event => { transcript.observe(event); replies.observe(event); diagnostics.provider(event); },
+    observeProvider: event => { transcript.observe(event); motionCues.observe(event); replies.observe(event); diagnostics.provider(event); },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
@@ -474,11 +481,13 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       // The origin is the one the host verified at the first offer (`windowsOrigin` getter), re-read per request so a revoked tab grant
       // is gone; none when the offer named none, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
       const windowsOrigin = context.windowsOrigin?.();
+      const expectedMotion = windowsOrigin ? motionCues.at(delegationId) : undefined;
       return {
         kind: 'final',
         words: {
           turnId: `live-turn:${delegationId}`, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
           ...(windowsOrigin ? { windowsOrigin } : {}),
+          ...(expectedMotion !== undefined ? { expectedMotion } : {}),
         },
       };
     },
@@ -495,9 +504,15 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         app.log.warn({ failure: 'pi_unavailable' }, 'voice.live_entry.failed');
         return;
       }
-      const instructions = buildRealtimeInstructions({ language: 'en' });
-      const tools = [...(buildRealtimeTools({}) as unknown as readonly LiveTrialFunctionTool[]), ...LIVE_SHARED_VIEW_TOOLS];
-      const configFor = (text: string, live: VoiceLiveOverrides = {}) => createLiveTrialSessionConfig({
+      // The same Voice instructions and tools Realtime builds: `control_windows` only for a call whose first offer named a verified Windows
+      // origin, and the model is told either way what this surface can control.
+      const work = (windows: boolean) => ({
+        instructions: buildRealtimeInstructions({ language: 'en', windowsControlAvailable: windows }),
+        tools: [...(buildRealtimeTools({ windowsControlAvailable: windows }) as unknown as readonly LiveTrialFunctionTool[]), ...LIVE_SHARED_VIEW_TOOLS],
+      });
+      const withoutWindows = work(false);
+      const withWindows = work(true);
+      const configFor = ({ tools }: ReturnType<typeof work>, text: string, live: VoiceLiveOverrides = {}) => createLiveTrialSessionConfig({
         liveDeployment: options.trial.deployment,
         instructions: text,
         ...(live.voice === undefined ? {} : { voice: live.voice }),
@@ -510,10 +525,10 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         },
       });
       // Built once here as well, so a wrong deployment name or tool still fails at start-up, as it did before the body was read per call.
-      configFor(instructions);
+      for (const variant of [withoutWindows, withWindows]) configFor(variant, variant.instructions);
       // One session body per call, read when Dan's first offer arrives, so an edit to his shared-view Instructions applies to the next call. A blank
       // one (he removed it) drops only the text: the two tools stay, because a share can still be reported on and a watch still registered.
-      const sessionBody = async () => {
+      const sessionBody = async (_grant: unknown, call: { readonly windows: boolean }) => {
         let shared: string = defaultSettings.voice.sharedViewInstruction;
         if (app.settingsStore) {
           try { shared = (await readSettings(app.settingsStore)).voice.sharedViewInstruction; } catch {
@@ -521,7 +536,8 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
           }
         }
         const live = await readLivePreferences(app);
-        return configFor(shared.trim().length > 0 ? `${instructions}\n\n${shared.trim()}` : instructions, live)();
+        const variant = call.windows ? withWindows : withoutWindows;
+        return configFor(variant, shared.trim().length > 0 ? `${variant.instructions}\n\n${shared.trim()}` : variant.instructions, live)();
       };
       const entry = createLiveEntryModule({
         enabled: true,

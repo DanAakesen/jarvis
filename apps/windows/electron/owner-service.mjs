@@ -175,9 +175,9 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   handle("pc-settings-change",patch=>pcHost.change(patch));
   const voice=createVoiceTransport({origin,owner:current,request:ownerRequest,origins:feed,revokeShare:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},emit:event=>send("owner:voice-event",event)});
   // The optional Live trial (electron/live-trial-main.mjs) exists only when main injects it; it gets the session, the one-shot media intent and the shipped Voice path
-  // as ports, so its token, account key and grant stay in this process. `windows` is the Windows context of the press and is only for a tab Dan explicitly shared: `shared` names that tab, and
-  // `resolve` returns the same origin and the same explicitly shared tab grant that Realtime resolves for its own call (`voice-transport.mjs` `contextOf`), released the same way when the call ends.
-  // The trial names it on the first offer only when the host's entry frame advertised `windowsContext` and `windowsUnshare` (live-trial.mjs). `holds` is how the trial learns that Dan took the tab back: the panel
+  // as ports, so its token, account key and grant stay in this process. `windows` is the Windows context of the press: `shared` names a tab Dan explicitly shared, and
+  // `resolve` returns the same origin and, for a share, the same tab grant that Realtime resolves for its own call (`voice-transport.mjs` `contextOf`), released the same way when the call ends.
+  // The trial names it on the first offer only when the host's entry frame advertised `windowsContext`, and a grant only with `windowsUnshare` too (live-trial.mjs). `holds` is how the trial learns that Dan took the tab back: the panel
   // no longer shares that tab under that grant (its Share was turned off or started again, or the tab closed), which `voiceContextChanged` below reports to the open call.
   const live=liveTrial?.({
     ipcMain,owns,send,origin,

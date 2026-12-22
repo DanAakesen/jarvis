@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FastifyRequest } from 'fastify';
 import { ToolRefusal } from './tool-registry.js';
+import type { StopMotion } from './work-context.js';
 
 export type WindowsSurface = 'widget' | 'desktop' | 'browser';
 export interface WindowsOriginInput {
@@ -53,6 +54,8 @@ export const windowsOriginSchema = {
 // Separate PI tool requests inherit only the origin (and live owner Chat request) bound by the authenticated turn handler.
 const turns = new Map<string, WindowsTurnOrigin>();
 const turnOwnerRequests = new Map<string, FastifyRequest>();
+// The shared-tab scroll Dan saw when the message of this turn was accepted (`scrollMotionAtCue`), so a later PI stop never ends a newer one.
+const turnScrollCues = new Map<string, StopMotion | null>();
 // Turns that fell back to PI for safe conversation only (unclassified pre-dispatch failure or close noncommand):
 // PI may answer conversationally, but Windows app, browser, and PC action tools are refused server-side for that turn.
 const blockedActionTurns = new Map<string, { readonly ownerId: string; readonly reason: string }>();
@@ -122,7 +125,8 @@ export function windowsActionsBlockedToolRefusal(
   }
   return undefined;
 }
-export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin, ownerRequest?: FastifyRequest) {
+export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin, ownerRequest?: FastifyRequest,
+  expectedMotion?: StopMotion | null) {
   blockedActionTurns.delete(messageId);
   turns.set(messageId, origin);
   if (ownerRequest) {
@@ -130,15 +134,22 @@ export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin, ow
   } else {
     turnOwnerRequests.delete(messageId);
   }
+  if (expectedMotion === undefined) turnScrollCues.delete(messageId);
+  else turnScrollCues.set(messageId, expectedMotion);
+}
+export function windowsScrollCueForMessage(messageId: string): StopMotion | null | undefined {
+  return turnScrollCues.get(messageId);
 }
 export function blockWindowsActionsForTurn(messageId: string, ownerId: string, reason: string) {
   turns.delete(messageId);
   turnOwnerRequests.delete(messageId);
+  turnScrollCues.delete(messageId);
   blockedActionTurns.set(messageId, { ownerId, reason });
 }
 export function releaseWindowsTurn(messageId: string) {
   turns.delete(messageId);
   turnOwnerRequests.delete(messageId);
+  turnScrollCues.delete(messageId);
   blockedActionTurns.delete(messageId);
   unboundScopeTurns.delete(messageId);
 }

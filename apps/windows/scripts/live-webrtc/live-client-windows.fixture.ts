@@ -60,9 +60,9 @@
 // never appended, so it is not read aloud. That the live model SPEAKS the appended answer is the host's unverified assumption (W13): this rig sees the frame at the fake Foundry, never audio.
 // The shared tab (the last describes): Dan can refer to the browser tab he explicitly shared in a Live call without losing the conversation, and can stop sharing it without losing the call. The FIRST offer may carry `windowsOrigin {sessionId, surface, tabId?}` and
 // `windowsTabGrant`, and only when the host's own entry frame said it takes the origin (`windowsContext: true`, b871710ab) AND lets Dan take the tab back (`windowsUnshare: true`, d6ba0e83d; the runner sets LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1 for those hosts only)
-// AND Dan shared a tab for this press. A video share (`screen` included) is no grant of the browser and never names a tab on its own. Everything else is exactly `{type, sdp}` (plus `share` on a video offer): no share names nothing (where Dan is, and a typed turn, never travel without a share), and a share on a host that did not advertise that is an ordinary call that says
+// AND Dan shared a tab for this press. A video share (`screen` included) is no grant of the browser and never names a tab on its own. A press that shared nothing names at most where Dan is (`windowsOrigin`, never a grant), and only to a host that says `windowsContext`, so Live can move the app; an unshared origin the host denies is offered once more without it. Everything else is exactly `{type, sdp}` (plus `share` on a video offer): a share on a host that did not advertise that is an ordinary call that says
 // `sharing: "unavailable"` (cb339f209 ends the call for any extra key, LIVE_CLIENT_STRICT=1; 1247e32a5 takes the fields but never says so; b871710ab takes the origin but cannot end the share, so a grant is never given to it). The grant is the browser panel's own for Dan's
-// Share, fresh per call (releasing it mints the tab's next), released once at every exit of the call. A reconnect repeats the same context or names none and never another (refused before the wire); a context the host cannot verify is its own `denied`
+// Share, fresh per call (releasing it mints the tab's next), released once at every exit of the call. A reconnect repeats the same context or names none and never another (refused before the wire); a shared context the host cannot verify is its own `denied`
 // (`windows_context_unavailable`), never retried without it.
 // Stopping the share: the panel's own Share off (or closing the tab) is heard by the app (`onShareChange`, wired to owner-service `voiceContextChanged`), the local access ends in that same turn, and only then `jarvis.live.windows.unshare {requestId}` is sent once;
 // `jarvis.live.windows.unshared {requestId, status: 'ended' | 'none'}` is believed only for that request, and the call goes on. No answer, a lost socket or the host's 1011 ends the call visibly (`unshare_failed`); nothing is resent. A share is not started again
@@ -3015,14 +3015,15 @@ async function spokenOrigin(w: World, sessionId: string, n: number) {
   return w.harness.started[n - 1]!.request.windowsOrigin;
 }
 
-describe('Windows Live client: the shared tab on the first offer is the host\'s exact shape, and nothing new is sent unless Dan shared a tab and the host said it takes one', () => {
-  it('a call that shares nothing sends exactly {type, sdp}, never asks for a context, and a context offered later on that call is refused before the wire', async () => {
+describe('Windows Live client: the shared tab on the first offer is the host\'s exact shape, and a press that shared nothing never sends a grant', () => {
+  it('a call that shares nothing never sends a grant, even one its port answers with: the offer is exactly {type, sdp}, and a context offered later on that call is refused before the wire', async () => {
     const resolve = vi.fn(async (): Promise<Frame | undefined> => originNamed(windowsClient, tabOne, tabGrant));
     const w = await world({}, undefined, { shared: () => undefined, resolve, revoke() {} });
     await enterLive(w);
     expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
     expect(Object.keys(w.tap.sent[0]!)).toEqual(['type', 'sdp']);
-    expect(resolve).not.toHaveBeenCalled();
+    // Where the host takes an origin, the port is asked where Dan is; its answer carries a grant he never gave, so nothing of it is sent.
+    expect(resolve).toHaveBeenCalledTimes(hostAdvertises ? 1 : 0);
 
     // A call that began with no context is never given one (a host that does not take it would end the call), and a host that did not say it takes one is never sent one.
     const sent = w.tap.sent.length;
@@ -3878,14 +3879,26 @@ describe.skipIf(!hostStrict)('Windows Live client: a host that does not know the
 });
 
 describe.skipIf(!hostShares)('Windows Live client: the shared tab against a host that takes it and takes it back', () => {
-  it('a press that shared nothing is the ordinary call on this host too: the offer is exactly {type, sdp}, no context is asked for, the words carry no origin and the host logs none', async () => {
+  it('a press that shared nothing names only where Dan is: no grant is sent or held, and the host hands that origin to the spoken work', async () => {
+    const { w, press, app } = await originWorld();
+    press.shared = undefined;
+    press.resolve = async () => originNamed(app.sessionId);
+    const { sid, grant } = await enterLive(w);
+    expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.any(String), ...desktopOf(app.sessionId) }]);
+    expect(press.asked).toBe(1);
+    expect(await spokenOrigin(w, sid, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'desktop', liveWork: { liveGrantId: grant.grantId, epoch: 1, callId: 'call-1' } });
+    await w.trial.stop();
+    expect(press.revoked).toEqual([]);
+  }, TEST_MS);
+
+  it('an unshared origin the host cannot verify never costs Dan the call: the host is offered once more without it', async () => {
     const { w, press } = await originWorld();
     press.shared = undefined;
-    const { sid } = await enterLive(w);
-    expect(Object.keys(w.tap.sent[0]!)).toEqual(['type', 'sdp']);
-    expect(press.asked).toBe(0);
-    expect(await spokenOrigin(w, sid, 1)).toBeUndefined();
-    expect(loggedAll(w, 'voice.live_entry.windows_context')).toBe(0);
+    press.resolve = async () => originNamed('2e6b0b64-8f1d-4c53-a7e9-4d0a6c1b9e32');
+    await enterLive(w);
+    expect(offersSent(w).map(frame => Object.keys(frame))).toEqual([['type', 'sdp', 'windowsOrigin'], ['type', 'sdp']]);
+    expect(w.tap.received.filter(frame => frame.type === 'jarvis.live.refused')).toHaveLength(1);
+    expect(nothingMade(w)).toEqual([1, 1, 1]);
     await w.trial.stop();
     expect(press.revoked).toEqual([]);
   }, TEST_MS);
