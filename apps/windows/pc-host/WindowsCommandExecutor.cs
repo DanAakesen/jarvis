@@ -204,7 +204,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         };
         return new WindowCaptureFrame(
             app, handle.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture),
-            rect.Left, rect.Top, width, height, targetWidth, targetHeight, png);
+            rect.Left, rect.Top, width, height, targetWidth, targetHeight, png, Identify(handle) ?? default);
     }
 
     public void ActAt(
@@ -219,13 +219,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 System.Globalization.CultureInfo.InvariantCulture, out var windowId))
             throw new WindowCaptureRefusedException("stale");
         var handle = new IntPtr(windowId);
-        if (GetForegroundWindow() != handle || IsIconic(handle) ||
+        if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
+            throw new WindowCaptureRefusedException("blocked");
+        // The sensitive-field check is slow, so the window is checked after it, right before the input.
+        if (GetForegroundWindow() != handle || Identify(handle) != frame.Identity || IsIconic(handle) ||
             !GetWindowRect(handle, out var rect) ||
             rect.Left != frame.Left || rect.Top != frame.Top ||
             rect.Right - rect.Left != frame.WindowWidth || rect.Bottom - rect.Top != frame.WindowHeight)
             throw new WindowCaptureRefusedException("stale");
-        if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
-            throw new WindowCaptureRefusedException("blocked");
 
         var screenX = rect.Left + Math.Min(frame.WindowWidth - 1,
             (int)((x + 0.5) * frame.WindowWidth / frame.Width));
@@ -284,8 +285,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var actionName = arguments.GetProperty("action").GetString()!;
         if (actionName is "keys" or "type_focused")
         {
-            _uiAutomation.EnsureCurrentWindow(arguments.GetProperty("snapshotId").GetString()!, cancellationToken);
-            return _keyboard.Execute(actionName, arguments, cancellationToken);
+            var window = _uiAutomation.EnsureCurrentWindow(
+                arguments.GetProperty("snapshotId").GetString()!, cancellationToken);
+            return _keyboard.Execute(actionName, arguments, window, cancellationToken);
         }
         var action = actionName switch
         {
@@ -439,6 +441,16 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         BringToFront(found);
         return true;
     }
+
+    // Unlike Describe this needs no title, so an untitled window can still be told apart.
+    internal static WindowIdentity? Identify(IntPtr handle)
+    {
+        if (!IsWindow(handle)) return null;
+        _ = GetWindowThreadProcessId(handle, out var processId);
+        return new WindowIdentity(handle, processId, ReadProcess(processId).Started);
+    }
+
+    internal static WindowIdentity? IdentifyForeground() => Identify(GetForegroundWindow());
 
     long IWindowSystem.Now => Environment.TickCount64;
 
@@ -708,7 +720,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         start.ArgumentList.Add(fullPath);
         InvalidateSnapshots();
         var (wanted, running) = CodeWindowNaming(Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath)));
-        var result = await _switcher.OpenAsync(wanted, running, () =>
+        // The title carries only the leaf name, so a window already showing it may be a namesake.
+        var result = await _switcher.OpenNewMatchAsync(wanted, running, () =>
         {
             using var process = Process.Start(start);
             // Best-effort as for open_app; the confirmed window decides the result.

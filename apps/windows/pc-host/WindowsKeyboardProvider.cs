@@ -10,9 +10,32 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
     private const uint KeyEventKeyUp = 0x0002;
     private const uint KeyEventUnicode = 0x0004;
 
+    private readonly Func<IntPtr> _foreground;
+    private readonly Func<IntPtr, WindowIdentity?> _identify;
+    private readonly Func<bool> _sensitive;
+    private readonly Func<NativeInput[], uint> _send;
+
+    public WindowsKeyboardProvider()
+        : this(GetForegroundWindow, WindowsCommandExecutor.Identify, FocusedFieldIsSensitive,
+            events => SendInput((uint)events.Length, events, Marshal.SizeOf<NativeInput>()))
+    {
+    }
+
+    internal WindowsKeyboardProvider(
+        Func<IntPtr> foreground,
+        Func<IntPtr, WindowIdentity?> identify,
+        Func<bool> sensitive,
+        Func<NativeInput[], uint> send) =>
+        (_foreground, _identify, _sensitive, _send) = (foreground, identify, sensitive, send);
+
     public bool IsSensitiveFieldFocused(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        return _sensitive();
+    }
+
+    private static bool FocusedFieldIsSensitive()
+    {
         try
         {
             if (GetForegroundWindow() == IntPtr.Zero) return true;
@@ -28,13 +51,8 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
         }
     }
 
-    public void SendKeys(IReadOnlyList<string> sequence, CancellationToken cancellationToken)
+    public void SendKeys(IReadOnlyList<string> sequence, WindowIdentity target, CancellationToken cancellationToken)
     {
-        var foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero || IsSensitiveFieldFocused(cancellationToken) ||
-            GetForegroundWindow() != foreground)
-            throw new UiAutomationRefusedException("blocked");
-
         var events = new List<NativeInput>();
         foreach (var chord in sequence)
         {
@@ -50,16 +68,11 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
             events.Add(KeyEvent(keyCode, KeyEventKeyUp));
             foreach (var modifier in down.AsEnumerable().Reverse()) events.Add(KeyEvent(modifier, KeyEventKeyUp));
         }
-        SendEvents(events, cancellationToken);
+        SendEvents(events, target, cancellationToken);
     }
 
-    public void TypeFocused(string text, CancellationToken cancellationToken)
+    public void TypeFocused(string text, WindowIdentity target, CancellationToken cancellationToken)
     {
-        var foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero || IsSensitiveFieldFocused(cancellationToken) ||
-            GetForegroundWindow() != foreground)
-            throw new UiAutomationRefusedException("blocked");
-
         var events = new List<NativeInput>(text.Length * 2);
         foreach (var character in text)
         {
@@ -67,18 +80,18 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
             events.Add(UnicodeEvent(character, 0));
             events.Add(UnicodeEvent(character, KeyEventKeyUp));
         }
-        SendEvents(events, cancellationToken);
+        SendEvents(events, target, cancellationToken);
     }
 
-    private void SendEvents(IReadOnlyList<NativeInput> events, CancellationToken cancellationToken)
+    private void SendEvents(IReadOnlyList<NativeInput> events, WindowIdentity target, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero || IsSensitiveFieldFocused(cancellationToken) ||
-            GetForegroundWindow() != foreground)
+        if (IsSensitiveFieldFocused(cancellationToken)) throw new UiAutomationRefusedException("blocked");
+        // The sensitive-field check is slow, so the window is checked after it, right before the input.
+        if (_foreground() != target.Handle || _identify(target.Handle) != target)
             throw new UiAutomationRefusedException("stale");
+        cancellationToken.ThrowIfCancellationRequested();
 
-        var sent = SendInput((uint)events.Count, events.ToArray(), Marshal.SizeOf<NativeInput>());
+        var sent = _send(events.ToArray());
         if (sent == (uint)events.Count) return;
 
         var heldKeys = new HashSet<ushort>();
@@ -90,9 +103,7 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
             else heldKeys.Add(keyboard.VirtualKey);
         }
         if (heldKeys.Count > 0)
-            _ = SendInput((uint)heldKeys.Count,
-                heldKeys.Select(key => KeyEvent(key, KeyEventKeyUp)).ToArray(),
-                Marshal.SizeOf<NativeInput>());
+            _ = _send(heldKeys.Select(key => KeyEvent(key, KeyEventKeyUp)).ToArray());
         throw new UiAutomationRefusedException("failed");
     }
 
@@ -159,14 +170,14 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
     };
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativeInput
+    internal struct NativeInput
     {
         public uint Type;
         public InputUnion Data;
     }
 
     [StructLayout(LayoutKind.Explicit)]
-    private struct InputUnion
+    internal struct InputUnion
     {
         [FieldOffset(0)]
         public KeyboardInput Keyboard;
@@ -175,7 +186,7 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct MouseInput
+    internal struct MouseInput
     {
         public int X;
         public int Y;
@@ -186,7 +197,7 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct KeyboardInput
+    internal struct KeyboardInput
     {
         public ushort VirtualKey;
         public ushort ScanCode;

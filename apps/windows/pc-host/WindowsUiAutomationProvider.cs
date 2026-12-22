@@ -72,7 +72,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             }
         }
 
-        return new UiAutomationView(application, handle.ToInt64().ToString(), controls);
+        return new UiAutomationView(application, handle.ToInt64().ToString(), controls,
+            WindowsCommandExecutor.Identify(handle) ?? default);
     }
 
     public void Act(

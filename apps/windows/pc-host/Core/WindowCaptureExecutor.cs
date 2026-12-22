@@ -21,7 +21,8 @@ public sealed record WindowCaptureFrame(
     int WindowHeight,
     int Width,
     int Height,
-    byte[] Png);
+    byte[] Png,
+    WindowIdentity Identity = default);
 
 public sealed record WindowCaptureResult(
     string SnapshotId,

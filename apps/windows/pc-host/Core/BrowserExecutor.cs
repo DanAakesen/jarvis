@@ -39,6 +39,7 @@ public sealed class BrowserExecutor : IDisposable
     private readonly Uri _targetsUri;
     private readonly IExtensionBrowserPort? _extensionPort;
     private readonly KeyboardExecutor? _keyboardExecutor;
+    private readonly Func<WindowIdentity?>? _focusedWindow;
     private readonly ConcurrentDictionary<string, TargetSession> _sessions = new(StringComparer.Ordinal);
 
     public BrowserExecutor(
@@ -47,10 +48,12 @@ public sealed class BrowserExecutor : IDisposable
         HttpClient? httpClient = null,
         Uri? targetsUri = null,
         IExtensionBrowserPort? extensionPort = null,
-        KeyboardExecutor? keyboardExecutor = null)
+        KeyboardExecutor? keyboardExecutor = null,
+        Func<WindowIdentity?>? focusedWindow = null)
     {
         _isEnabled = isEnabled;
         _focusedWindowTitle = focusedWindowTitle;
+        _focusedWindow = focusedWindow;
         _extensionPort = extensionPort;
         _keyboardExecutor = keyboardExecutor;
         if (_extensionPort is not null) _extensionPort.TabRemoved += OnExtensionTabRemoved;
@@ -253,10 +256,12 @@ public sealed class BrowserExecutor : IDisposable
             {
                 if (!_isEnabled()) throw new BrowserActionRefusedException("browser_off");
                 if (_keyboardExecutor is null) throw new BrowserActionRefusedException("not_allowed");
-                if (!IsFocused(target.Title, _focusedWindowTitle()) ||
+                // Read before the title check, so input can only reach the window that passed it.
+                if (_focusedWindow?.Invoke() is not { } window ||
+                    !IsFocused(target.Title, _focusedWindowTitle()) ||
                     await IsSensitiveFocusedAsync(session, cancellationToken).ConfigureAwait(false))
                     throw new BrowserActionRefusedException("blocked");
-                return _keyboardExecutor.Execute(action, arguments, cancellationToken);
+                return _keyboardExecutor.Execute(action, arguments, window, cancellationToken);
             }
 
             var observed = snapshot.Elements[index];

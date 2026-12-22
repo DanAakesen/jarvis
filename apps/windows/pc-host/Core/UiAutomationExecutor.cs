@@ -38,7 +38,8 @@ public sealed record UiAutomationControl(
 public sealed record UiAutomationView(
     string Application,
     string WindowId,
-    IReadOnlyList<UiAutomationControl> Controls);
+    IReadOnlyList<UiAutomationControl> Controls,
+    WindowIdentity Identity = default);
 
 public interface IUiAutomationProvider
 {
@@ -133,7 +134,7 @@ public sealed class UiAutomationExecutor
 
         var current = _provider.Observe(cancellationToken);
         if (current is null || current.Application != snapshot.View.Application ||
-            current.WindowId != snapshot.View.WindowId)
+            current.WindowId != snapshot.View.WindowId || current.Identity != snapshot.View.Identity)
         {
             return UiAutomationFreshness.WindowChanged;
         }
@@ -203,10 +204,13 @@ public sealed class UiAutomationExecutor
             .ToArray());
     }
 
-    public void EnsureCurrentWindow(string snapshotId, CancellationToken cancellationToken)
+    /// <summary>The snapshot's window, for input that has to re-check it at the last moment.</summary>
+    public WindowIdentity EnsureCurrentWindow(string snapshotId, CancellationToken cancellationToken)
     {
-        if (TryVerifyWindow(snapshotId, cancellationToken, out _) != UiAutomationFreshness.Current)
+        if (TryVerifyWindow(snapshotId, cancellationToken, out var view) != UiAutomationFreshness.Current ||
+            view is null)
             throw new UiAutomationRefusedException("stale");
+        return view.Identity;
     }
 
     public bool Act(

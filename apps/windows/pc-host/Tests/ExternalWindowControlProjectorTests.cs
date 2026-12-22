@@ -500,6 +500,21 @@ public sealed class ExternalWindowControlProjectorTests
         Assert.Equal("stale", stale.Code);
     }
 
+    [Fact]
+    public void LegacyUiAutomationExecutor_HandsOverTheSnapshotWindowAndRefusesAReusedHandle()
+    {
+        var view = View("vscode", "9009", Control("1", "edit", "Draft", canClick: false, canType: true))
+            with { Identity = new WindowIdentity(9009, 7, 1) };
+        var provider = new SyntheticUiAutomationProvider(view);
+        var executor = new UiAutomationExecutor(provider);
+        var snapshot = executor.Observe(CancellationToken.None);
+
+        Assert.Equal(view.Identity, executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None));
+        provider.CurrentView = view with { Identity = view.Identity with { ProcessId = 8 } };
+        Assert.Equal("stale", Assert.Throws<UiAutomationRefusedException>(() =>
+            executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None)).Code);
+    }
+
     private static UiAutomationView View(string application, string windowId, params UiAutomationControl[] controls) =>
         new(application, windowId, controls);
 

@@ -5,13 +5,15 @@ namespace Jarvis.PcHost.Core;
 public interface IKeyboardProvider
 {
     bool IsSensitiveFieldFocused(CancellationToken cancellationToken);
-    void SendKeys(IReadOnlyList<string> sequence, CancellationToken cancellationToken);
-    void TypeFocused(string text, CancellationToken cancellationToken);
+    // Both send only while the target is in front; they never switch to it.
+    void SendKeys(IReadOnlyList<string> sequence, WindowIdentity target, CancellationToken cancellationToken);
+    void TypeFocused(string text, WindowIdentity target, CancellationToken cancellationToken);
 }
 
 public sealed class KeyboardExecutor(IKeyboardProvider provider)
 {
-    public object Execute(string action, JsonElement arguments, CancellationToken cancellationToken)
+    public object Execute(
+        string action, JsonElement arguments, WindowIdentity target, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (action == "keys")
@@ -39,7 +41,7 @@ public sealed class KeyboardExecutor(IKeyboardProvider provider)
         if (action == "type_focused")
         {
             var text = arguments.GetProperty("text").GetString()!;
-            provider.TypeFocused(text, cancellationToken);
+            provider.TypeFocused(text, target, cancellationToken);
             return new { acted = true, action };
         }
 
@@ -57,7 +59,7 @@ public sealed class KeyboardExecutor(IKeyboardProvider provider)
             };
         }
 
-        provider.SendKeys(keys, cancellationToken);
+        provider.SendKeys(keys, target, cancellationToken);
         return new { acted = true, action };
     }
 }

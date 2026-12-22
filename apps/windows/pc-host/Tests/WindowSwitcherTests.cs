@@ -240,19 +240,94 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
-    public async Task OpenFolder_ConfirmsOnlyTheNamedEditorWindow()
+    public async Task Open_WithTwoNewTitleMatches_ConfirmsOnlyOneThatTakesTheFront()
     {
-        var other = _desktop.Add(2, "a.cs - jarvis-old - Visual Studio Code", "code");
-        _desktop.Foreground = other;
-        var (wanted, running) = WindowsCommandExecutor.CodeWindowNaming("jarvis");
-        Task<SwitchResult> Run(Action launch) => _switcher.OpenAsync(wanted, running, () =>
+        var (wanted, running) = WindowsCommandExecutor.WindowsOf(new InstalledApp("Teams", @"C:\Apps\launcher.exe"));
+        Task<SwitchResult> Run(int first, bool secondComesForward) => _switcher.OpenAsync(wanted, running, () =>
+        {
+            _desktop.Add(first, "Chat | Teams", "other-process");
+            var second = _desktop.Add(first + 1, "Meeting | Teams", "other-process");
+            if (secondComesForward) _desktop.After(1000, () => _desktop.Foreground = second);
+            return Task.CompletedTask;
+        }, TimeSpan.FromSeconds(8), TimeSpan.FromMilliseconds(600), CancellationToken.None);
+
+        Assert.False((await Run(2, false)).InFront);
+        var opened = await Run(4, true);
+
+        Assert.True(opened.InFront);
+        Assert.Equal((IntPtr)5, _switcher.FindById(opened.WindowId!));
+        Assert.Empty(_desktop.Activations);
+    }
+
+    [Fact]
+    public async Task OpenInEditor_NeverTakesANamesakeThatWasAlreadyOpen()
+    {
+        // The title shows only "README.md", whichever folder the file is in.
+        var namesake = _desktop.Add(2, "README.md - jarvis - Visual Studio Code", "code");
+        var (wanted, running) = WindowsCommandExecutor.CodeWindowNaming("README.md");
+        Task<SwitchResult> Run(Action launch) => _switcher.OpenNewMatchAsync(wanted, running, () =>
         {
             launch();
             return Task.CompletedTask;
         }, TimeSpan.FromSeconds(8), TimeSpan.FromMilliseconds(600), CancellationToken.None);
 
+        // The editor comes forward before it has opened anything.
+        Assert.False((await Run(() => _desktop.Foreground = namesake)).InFront);
         Assert.False((await Run(() => { })).InFront);
-        Assert.True((await Run(() => _desktop.Rename(other, "● a.cs - jarvis - Visual Studio Code"))).InFront);
+        var editor = _desktop.Add(3, "a.cs - jarvis-old - Visual Studio Code", "code");
+        Assert.False(WindowsCommandExecutor.CodeWindowNaming("jarvis").Wanted(_desktop.Describe(editor)!));
+        Assert.True((await Run(() => _desktop.Rename(editor, "● README.md - jarvis-old - Visual Studio Code"))).InFront);
+        Assert.Equal(editor, _desktop.Foreground);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancel_DuringEnumeration_NeitherLaunchesNorActivates(bool afterLaunch)
+    {
+        using var stop = new CancellationTokenSource();
+        var launches = 0;
+        if (!afterLaunch) _desktop.Enumerated = stop.Cancel;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _switcher.OpenAsync(Notepad, TopMost, () =>
+        {
+            launches++;
+            _desktop.Add(2, "Untitled - Notepad", "notepad");
+            _desktop.Enumerated = stop.Cancel;
+            return Task.CompletedTask;
+        }, TimeSpan.FromSeconds(8), TimeSpan.FromMilliseconds(600), stop.Token));
+
+        Assert.Equal(afterLaunch ? 1 : 0, launches);
+        Assert.Empty(_desktop.Activations);
+    }
+
+    [Fact]
+    public void Keyboard_SendsOnlyWhileTheSnapshotWindowIsStillInFront()
+    {
+        var editor = _desktop.Add(2, "Draft - Editor", "editor");
+        var target = _desktop.Describe(editor)!.Identity;
+        var sent = 0;
+        var duringCheck = () => { };
+        var keyboard = new WindowsKeyboardProvider(
+            () => _desktop.Foreground,
+            handle => _desktop.Describe(handle)?.Identity,
+            () => { duringCheck(); return false; },
+            inputs => { sent++; return (uint)inputs.Length; });
+        static string Refusal(Action send) => Assert.Throws<UiAutomationRefusedException>(send).Code;
+
+        _desktop.Foreground = editor;
+        keyboard.TypeFocused("hi", target, CancellationToken.None);
+        Assert.Equal(1, sent);
+
+        duringCheck = () => _desktop.Foreground = _chat;
+        Assert.Equal("stale", Refusal(() => keyboard.TypeFocused("hi", target, CancellationToken.None)));
+        Assert.Equal(_chat, _desktop.Foreground);
+
+        _desktop.Foreground = editor;
+        duringCheck = () => _desktop.Add(2, "Password manager", "vault", processId: 99);
+        Assert.Equal("stale", Refusal(() => keyboard.SendKeys(["Enter"], target, CancellationToken.None)));
+        Assert.Equal(1, sent);
+        Assert.Empty(_desktop.Activations);
     }
 
     [Fact]
@@ -286,6 +361,7 @@ public sealed class WindowSwitcherTests
         public long Now { get; private set; }
         public IntPtr Foreground { get; set; }
         public Action<IntPtr>? Activated { get; set; }
+        public Action? Enumerated { get; set; }
         public List<IntPtr> Activations { get; } = [];
 
         public IntPtr Add(int number, string title, string process, uint? processId = null)
@@ -308,7 +384,11 @@ public sealed class WindowSwitcherTests
 
         public IntPtr RootOwner(IntPtr handle) => handle;
 
-        public IReadOnlyList<IntPtr> Windows() => _order.ToArray();
+        public IReadOnlyList<IntPtr> Windows()
+        {
+            Enumerated?.Invoke();
+            return _order.ToArray();
+        }
 
         public DesktopWindow? Describe(IntPtr handle) => _windows.GetValueOrDefault(handle);
 

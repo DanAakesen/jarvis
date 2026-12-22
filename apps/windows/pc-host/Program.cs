@@ -67,7 +67,8 @@ sealed class HostContext : ApplicationContext
         _ = _dispatcher.Handle;
         var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider());
         _browser = new BrowserExecutor(() => _chrome, WindowsCommandExecutor.ReadActiveWindowTitle,
-            extensionPort: _extension, keyboardExecutor: keyboard);
+            extensionPort: _extension, keyboardExecutor: keyboard,
+            focusedWindow: WindowsCommandExecutor.IdentifyForeground);
         _commands = new WindowsCommandExecutor(keyboard, _dispatcher);
         _ = Task.Run(ReadAsync);
         _ = Task.Run(WorkAsync);

@@ -89,6 +89,7 @@ public sealed class WindowSwitcher(IWindowSystem system)
         var previous = system.Foreground;
         var previousTitle = system.Describe(previous)?.Title;
         var before = Matching(wanted).Select(window => window.Identity).ToHashSet();
+        cancellationToken.ThrowIfCancellationRequested();
         await launch().ConfigureAwait(false);
         var settled = system.Now + (long)Math.Min(settle.TotalMilliseconds, timeout.TotalMilliseconds * 0.8);
 
@@ -100,13 +101,31 @@ public sealed class WindowSwitcher(IWindowSystem system)
             if (current is not null &&
                 (front != previous || !before.Contains(current.Identity) || current.Title != previousTitle))
                 return current.Identity;
-            var added = matches.FirstOrDefault(window => !before.Contains(window.Identity));
-            if (added is not null) return added.Identity;
+            var added = matches.Where(window => !before.Contains(window.Identity)).ToArray();
+            // Several new windows and none preferred: wait for one to take the front instead of guessing.
+            if (added.Length > 0) return running(added)?.Identity;
             // With several possible windows and none preferred, only the one already in front is unambiguous.
             return system.Now < settled ? null : (running(matches) ?? current)?.Identity;
         }
 
         return await SwitchAsync(Pick, timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// <see cref="OpenAsync"/> for a destination whose title a namesake shares: a window that already matched
+    /// proves nothing, so only one that starts matching after the launch counts.
+    /// </summary>
+    public Task<SwitchResult> OpenNewMatchAsync(
+        Func<DesktopWindow, bool> wanted,
+        Func<IReadOnlyList<DesktopWindow>, DesktopWindow?> running,
+        Func<Task> launch,
+        TimeSpan timeout,
+        TimeSpan settle,
+        CancellationToken cancellationToken)
+    {
+        var already = Matching(wanted).Select(window => window.Identity).ToHashSet();
+        return OpenAsync(window => wanted(window) && !already.Contains(window.Identity),
+            running, launch, timeout, settle, cancellationToken);
     }
 
     private async Task<SwitchResult> SwitchAsync(
@@ -136,6 +155,7 @@ public sealed class WindowSwitcher(IWindowSystem system)
                     {
                         // Refused every time: say so now so it can be corrected, without waiting out the timeout.
                         if (activations == MaxActivations) break;
+                        cancellationToken.ThrowIfCancellationRequested();
                         system.Activate(window.Handle);
                         activations++;
                         nextActivation = poll + PollsPerActivation;
