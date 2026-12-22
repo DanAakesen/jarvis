@@ -3,7 +3,7 @@ import { allTasks, copyIssues, copyTasks, IssueLabels, useFactoryBoard, useTaskL
 import { usePageState, usePageTopic } from "../design/PageMemory";
 import { LayoutTools, PanelGrid, PanelSlot, usePageLayout, type PageLayout } from "../design/PanelLayout";
 import { Columns } from "../design/Columns";
-import type { FactoryLocation } from "./factory-navigation";
+import { factoryLanding, type FactoryLocation } from "./factory-navigation";
 import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { ArrowClockwise, ArrowUpRight, CaretLeft, GitBranch, GitPullRequest, Kanban, MagnifyingGlass, Plus, Warning, X } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
@@ -42,6 +42,8 @@ function GitHubLink({ repo, kind, id, children }: { repo: string; kind: "issues"
   {failed && <small className="jv-fac-note is-bad" role="alert">Could not open GitHub.</small>}</>;
 }
 const Status = ({ state, live, children }: { state: string; live?: boolean; children: ReactNode }) => <span className={"jv-status jv-status--" + state + (live ? " jv-status--live" : "")}><i className="jv-led" />{children}</span>;
+/** A failing check on work that is not waiting for a decision is the Factory's to fix, so it is not red. */
+const calm = (state: string) => state === "critical" ? "idle" : state;
 
 function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
   const read = useFactoryBoard(account, project.id, tick);
@@ -60,14 +62,13 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
           <CopyAction label={name + " issues"} disabled={!cards.length} value={() => copyIssues(cards.map(card => ({ card, lane: id })))} /></header>
         <div className="jv-kb__list jv-scroll">
           {cards.map(({ issue, pr, task }) => {
-            const failing = tone(pr?.checks) === "critical";
-            return <article key={issue.number} className={"jv-kb__card" + (failing ? " is-bad" : id === "needs_dan" ? " is-you" : task?.state === "Running" ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
+            return <article key={issue.number} className={"jv-kb__card" + (id === "needs_dan" ? " is-you" : task?.state === "Running" ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
               <div className="jv-row"><em>#{issue.number}</em>{task && <span className="jv-fac-tag">{titleCase(task.agent)}</span>}<span className="jv-grow" />
                 <GitHubLink repo={project.repo} kind="issues" id={issue.number} />{pr && <GitHubLink repo={project.repo} kind="pull" id={pr.number} />}</div>
               {task ? <button type="button" className="jv-link" aria-label={"Open task " + issue.title} onClick={() => onOpen(task.id)}><b>{issue.title}</b></button> : <b>{issue.title}</b>}
               {task?.activity && <small className={task.state === "Running" ? "jv-wait" : undefined}>{task.activity}</small>}
-              {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={tone(pr.checks)}>{pr.checks}</Status></small>}
-              {issue.blockedBy.length > 0 && <small className="is-bad"><Warning size={12} aria-hidden="true" />Blocked by {issue.blockedBy.map(n => "#" + n).join(", ")}</small>}
+              {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={id === "needs_dan" ? tone(pr.checks) : calm(tone(pr.checks))}>{pr.checks}</Status></small>}
+              {issue.blockedBy.length > 0 && <small><Warning size={12} aria-hidden="true" />Blocked by {issue.blockedBy.map(n => "#" + n).join(", ")}</small>}
               {issue.labels.length > 0 && <IssueLabels labels={issue.labels} />}
             </article>;
           })}
@@ -106,7 +107,7 @@ function TaskList({ account, project, tick, onOpen }: ViewProps) {
           <td className="jv-mono jv-tasktable__text" title={t.branch ?? undefined}>{t.branch || "–"}</td>
           <td className="is-num">{t.attemptCount}</td>
           <td>{t.pullRequest ? "#" + t.pullRequest.number + (t.pullRequest.state ? " " + t.pullRequest.state : "") : "–"}</td>
-          <td>{t.checks ? <Status state={tone(t.checks)}>{t.checks}</Status> : "–"}</td>
+          <td>{t.checks ? <Status state={calm(tone(t.checks))}>{t.checks}</Status> : "–"}</td>
           <td className="is-dim" title={full(t.createdAt)}>{when(t.createdAt)}</td>
         </tr>)}</tbody></table></Columns> : <div className="jv-empty"><Kanban aria-hidden="true" /><strong>No tasks match these filters</strong></div>}</div>}
     <footer className="jv-panel__foot"><span>{tasks?.length ? "Rows " + (offset + 1) + " – " + (offset + tasks.length) + " · " : ""}newest first · 50 per page</span><span className="jv-grow" />
@@ -197,17 +198,18 @@ export function DesktopFactory({ account, incoming, consume }: { account: string
     const open = (event: Event) => {
       const next = (event as CustomEvent<FactoryLocation>).detail;
       if (creating || !projects.data?.some(p => p.id === next.projectId)) return;
+      const landing = factoryLanding(next);
       setTarget(next); setSelected(next.projectId);
-      setView(next.taskId ? "Tasks" : "Board"); setDetail(next.taskId ?? "");
-      setQuery(!next.taskId && next.issueNumber ? "#" + next.issueNumber : "");
+      setView(landing.view); setDetail(landing.detail); setQuery(landing.query);
     };
     window.addEventListener("jarvis-factory-target", open);
     return () => window.removeEventListener("jarvis-factory-target", open);
   }, [projects.data, creating]);
   useLayoutEffect(() => {
     if (!incoming || creating || !projects.data?.some(p => p.id === incoming.projectId)) return;
+    const landing = factoryLanding(incoming);
     setTarget(incoming); setSelected(incoming.projectId);
-    setView("Tasks"); setDetail(incoming.taskId ?? ""); setQuery(""); consume?.(undefined);
+    setView(landing.view); setDetail(landing.detail); setQuery(landing.query); consume?.(undefined);
   }, [incoming, projects.data, creating, consume]);
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [detail, view, creating, selected]);
   const layout = usePageLayout("Factory", view);

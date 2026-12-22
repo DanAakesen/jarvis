@@ -64,7 +64,8 @@ function useFloor(account: string | null, projectId: string) {
 }
 
 const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-const ballNames = { run: "Agent working", wait: "Waiting", you: "Needs you", bad: "Blocked", ok: "Merged" };
+// Only an issue with a decision open is Dan's, and only the overview knows that: a stopped or paused task is not.
+const ballNames = { run: "Agent working", wait: "Waiting", you: "Ready or paused", bad: "Stopped", ok: "Merged" };
 
 function Track({ row, index }: { row: FloorRow; index: number }) {
   const stages = row.status?.flowStages?.length ? row.status.flowStages : fallbackStages(row.step);
@@ -87,7 +88,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
   useFactoryRefresh(shipped.refresh);
   useEffect(() => { if (tick) { floor.reload(); shipped.refresh(); overview.refresh(); } }, [tick]);
   useEffect(() => {
-    const changed = () => floor.reload();
+    const changed = () => { floor.reload(); overview.refresh(); };
     window.addEventListener("jarvis-factory-changed", changed);
     return () => window.removeEventListener("jarvis-factory-changed", changed);
   }, []);
@@ -110,7 +111,8 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
   const count = (test: (row: FloorRow) => boolean) => rows.filter(test).length;
   const working = rows.filter(row => row.ball === "run");
   const agents = [...new Set(working.map(row => row.task.agent))].map(agent => working.filter(row => row.task.agent === agent).length + " " + agent).join(" · ");
-  const you = count(row => row.ball === "you"), blocked = count(row => row.ball === "bad");
+  const decisions = overview.data?.counts.needsDan;
+  const asks = overview.data?.items.filter(item => item.tone === "needs_dan").map(item => "#" + item.issue.number).join(" · ");
   const costs = rows.map(row => row.task.usageSummary?.costDkk).filter((cost): cost is number => typeof cost === "number");
   const more = floor.capped ? "+" : "";
   const merged = shipped.data?.pullRequests.filter(pull => pull.state === "merged").slice(0, 30) ?? [];
@@ -124,8 +126,8 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{working.length}</Roll> : "–"}</span><span className="jv-unit">running</span></div>
         <div className="jv-kpi__foot"><span>{agents || "No agent is running"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Warning aria-hidden="true" />Needs you</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{you + blocked}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
-        <div className="jv-kpi__foot"><span>{you} to merge or resume · {blocked} blocked</span></div></div>
+        <div className="jv-kpi__value"><span className="num-lg">{decisions === undefined ? "–" : <Roll>{decisions}</Roll>}</span><span className="jv-unit">{decisions === 1 ? "issue" : "issues"}</span></div>
+        <div className="jv-kpi__foot"><span className="jv-trunc">{asks === undefined ? "–" : asks || "No decision open"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Timer aria-hidden="true" />Waiting on GitHub</div>
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{count(row => row.ball === "wait" && row.step !== "queued")}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>Checks, review or merge queue</span></div></div>
@@ -184,7 +186,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
           {merged.map(pull => {
             const release = shipped.data!.releases.find(item => item.sha === pull.headSha);
             const line = <><span className="jv-sub jv-num">#{pull.number}</span><span className="jv-mono jv-trunc jv-grow">{pull.branch}</span>
-              <span className={"jv-status jv-status--" + (release ? tone(release.status) : "positive")}><i className="jv-led" />{release ? release.version + " " + release.status : "merged"}</span></>;
+              <span className={"jv-status jv-status--" + (release ? tone(release.status) : "idle")}><i className="jv-led" />{release ? release.version + " " + release.status : "merged"}</span></>;
             return pull.taskId ? <button type="button" key={pull.id} className="jv-shiprow" aria-label={"Open the task of pull request " + pull.number} onClick={() => onOpen(pull.taskId!)}>{line}</button> : <div key={pull.id} className="jv-shiprow">{line}</div>;
           })}
           {!merged.length && <div className="jv-empty"><GitMerge aria-hidden="true" /><strong>Nothing merged yet</strong></div>}

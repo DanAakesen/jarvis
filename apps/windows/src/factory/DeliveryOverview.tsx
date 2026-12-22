@@ -1,14 +1,10 @@
 import { useCallback, useId, useState } from "react";
 import { ArrowSquareOut, CaretDown, CaretRight, Kanban } from "@phosphor-icons/react";
 import { FactoryState, useFactoryRefresh } from "../chat/FactoryReadStatus";
-import { sampleProjects, type Project } from "../chat/factory-data";
-import type { FactoryLocation } from "../chat/factory-navigation";
-import { Empty, Failed, Fresh, Loading, Widget } from "../design/Widget";
 import { refreshDim, refreshLine } from "../design/Loading";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { useHomeRead } from "../home/useHomeRead";
 import {
-  ago, areaSourceNames, checkNames, clockTime, doneWindow, facts, nowLine, openItems, priorityNames, progress, rolloutNames, sampleOverview, stepNames, stepStateNames,
+  areaSourceNames, checkNames, clockTime, doneWindow, evidenceAge, facts, freshLabel, freshness, nowLine, priorityNames, progress, rolloutNames, sampleOverview, stepName, stepStateName,
   toneCounts, toneNames, validOverview, type Overview, type OverviewItem, type OverviewTone,
 } from "./overview";
 
@@ -30,7 +26,7 @@ const Tone = ({ tone }: { tone: OverviewTone }) => <span className={"jv-status j
 function Track({ item }: { item: OverviewItem }) {
   if (!item.steps.length) return <span className="jv-dlv__track is-none" aria-hidden="true" />;
   return <span className={"jv-dlv__track is-" + item.tone} role="img" aria-label={progress(item) ?? toneNames[item.tone]}>
-    {item.steps.map(step => <i key={step.id} className={"is-" + step.state} title={stepNames[step.id] + ": " + stepStateNames[step.state] + (step.detail ? ". " + step.detail : "")} />)}
+    {item.steps.map(step => <i key={step.id} className={"is-" + step.state} title={stepName(step) + ": " + stepStateName(step, item.tone) + (step.detail ? ". " + step.detail : "")} />)}
   </span>;
 }
 
@@ -44,7 +40,7 @@ function Facts({ item }: { item: OverviewItem }) {
     <span>Pull request</span><b>{pr ? "#" + pr.number + (pr.draft ? " · draft" : "") + " · " + checkNames[pr.checks].toLowerCase() : "None yet"}</b>
     <span>Release</span><b>{rollout ? rolloutNames[rollout.status] + (rollout.sha ? " · " + rollout.sha.slice(0, 7) : "") : "Not reached"}</b>
     {rollout && <small>{rollout.detail}</small>}
-    <span>Evidence</span><b>{ago(item.evidenceAt)} ago{item.stale ? " · stale" : ""}</b>
+    <span>Evidence</span><b>{evidenceAge(item)}</b>
     {item.stale && <small>GitHub could not be read again for this item, so this is the last evidence available.</small>}
   </div>;
 }
@@ -53,7 +49,7 @@ function Detail({ item, id, onOpen, link }: { item: OverviewItem; id: string; on
   const canLink = !!window.jarvisWindow;
   return <div className="jv-dlv__detail" id={id} role="region" aria-label={"Details of issue " + item.issue.number}>
     {item.steps.length > 0 && <ol className="jv-dlv__steps">{item.steps.map(step => <li key={step.id} className={"is-" + step.state}>
-      <i className={"is-" + step.state} aria-hidden="true" /><b>{stepNames[step.id]}</b><span>{stepStateNames[step.state]}</span>{step.detail && <small>{step.detail}</small>}</li>)}</ol>}
+      <i className={"is-" + step.state} aria-hidden="true" /><b>{stepName(step)}</b><span>{stepStateName(step, item.tone)}</span>{step.detail && <small>{step.detail}</small>}</li>)}</ol>}
     <Facts item={item} />
     <div className="jv-dlv__acts">
       {item.taskId && <button type="button" className="jv-btn jv-btn--sm" onClick={() => onOpen(item.taskId!)}>Open task</button>}
@@ -84,12 +80,11 @@ export function DeliveryPanel({ read, onOpen }: { read: OverviewRead; onOpen: (t
   const overview = read.data, sample = !window.jarvisWindow;
   const link = (url: string) => { setLinkError(""); void window.jarvisWindow?.openWebLink(url).catch(() => setLinkError("Could not open GitHub.")); };
   const shown = overview ? overview.items.filter(item => !filter || item.tone === filter) : [];
-  const stale = !!overview && (overview.stale || !!read.error);
   return <section className="jv-panel jv-dlvpanel" aria-label="Delivery">
     <header className={"jv-panel__head" + (read.loading && overview ? refreshLine : "")}><h3>Delivery</h3>
       {overview && <span className="jv-sub">{overview.counts.total} issues · finished work stays for {doneWindow(overview.doneWindowHours)}</span>}<span className="jv-grow" />
-      {overview && <span className={"jv-fresh" + (stale ? " is-stale" : "")} title={overview.reconciledAt ? "Checked against GitHub at " + clockTime(overview.reconciledAt) : "Not checked against GitHub yet"}>
-        {sample ? "Sample data" : (stale ? "Last available · " : "GitHub ") + clockTime(overview.generatedAt)}</span>}</header>
+      {overview && <span className={"jv-fresh" + (freshness(overview, !!read.error) ? " is-stale" : "")} title={overview.reconciledAt ? "Checked against GitHub at " + clockTime(overview.reconciledAt) : "Not checked against GitHub yet"}>
+        {freshLabel(overview, !!read.error, sample)}</span>}</header>
     {!overview ? <FactoryState read={read} what="the delivery overview" /> : <>
       {read.error && <FactoryState read={read} what="the delivery overview" />}
       <div className="jv-dlv__counts" role="group" aria-label="Show">
@@ -108,36 +103,4 @@ export function DeliveryPanel({ read, onOpen }: { read: OverviewRead; onOpen: (t
       </footer>}
     </>}
   </section>;
-}
-
-const validProjects = (value: Project[]) => Array.isArray(value) && value.every(project => typeof project?.id === "string");
-
-/** The compact Home widget of the delivery overview: counts and the issues that are not done, a click opens the task or the issue in Factory.
- *  Entry point for the Home layout; it needs the widget frame (WidgetContext) that Home provides. */
-export function FactoryDeliveryWidget({ account, open }: { account: string | null; open: (location?: FactoryLocation) => void }) {
-  const [chosen, setChosen] = useState("");
-  const projects = useHomeRead<Project[]>(account, "factoryProjects", {}, sampleProjects, validProjects);
-  const project = projects.data?.find(p => p.id === chosen) ?? projects.data?.[0];
-  const read = useFactoryOverview(account, project?.id ?? "0", !!project);
-  const overview = read.data, error = projects.error ?? (project ? read.error : undefined);
-  const rows = overview ? openItems(overview).slice(0, 6) : [];
-  const more = overview ? openItems(overview).length - rows.length : 0;
-  const go = (item?: OverviewItem) => open(project && item ? { projectId: project.id, commandId: crypto.randomUUID(), ...(item.taskId ? { taskId: item.taskId } : { issueNumber: item.issue.number }) } : undefined);
-  return <Widget flush busy={read.loading && !!overview} sub={overview ? overview.counts.total - overview.counts.done + " open" + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
-    fresh={overview ? <Fresh state={overview.stale || read.error ? "stale" : undefined}>{(overview.stale || read.error ? "Last available · " : "GitHub ") + clockTime(overview.generatedAt)}</Fresh> : undefined}
-    controls={projects.data && projects.data.length > 1 ? <select className="jv-select" aria-label="Project" value={project?.id} onChange={e => setChosen(e.target.value)}>{projects.data.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select> : undefined}>
-    {error && !overview ? <Failed what="the delivery overview" error={error} retry={() => { projects.refresh(); read.refresh(); }} />
-      : projects.data && !project ? <Empty icon={<Kanban size={24} aria-hidden="true" />} title="No Factory project yet" action={<button type="button" className="jv-btn jv-btn--sm" onClick={() => go()}>Open Factory</button>} />
-      : !overview ? <Loading rows={4} />
-      : <>
-        <div className="jv-legend jv-dlv__legend">{toneCounts(overview).map(({ tone, name, count }) => <span key={tone}>{dot(tone)}{name} <b>{count}</b></span>)}</div>
-        {rows.length > 0 ? <div className="jv-scroll jv-dlv__mini">
-          {rows.map(item => <button type="button" key={item.issue.number} className={"jv-dlv__minirow is-" + item.tone} onClick={() => go(item)}
-            aria-label={"#" + item.issue.number + " " + item.issue.title + ", " + toneNames[item.tone] + ", " + nowLine(item)}>
-            <span className="jv-dlv__t"><b><em>#{item.issue.number}</em> {item.issue.title}</b><small title={nowLine(item)}>{item.priority ? priorityNames[item.priority] + " · " : ""}{item.area ? item.area.name + " · " : ""}{nowLine(item)}</small></span>
-            <Track item={item} /><Tone tone={item.tone} /></button>)}
-          {more > 0 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost jv-dlv__more" onClick={() => go()}>{more} more in Factory</button>}
-        </div> : <Empty icon={<Kanban size={24} aria-hidden="true" />} title="Nothing open" action={<button type="button" className="jv-btn jv-btn--sm" onClick={() => go()}>Open Factory</button>}>Every issue is done.</Empty>}
-      </>}
-  </Widget>;
 }
