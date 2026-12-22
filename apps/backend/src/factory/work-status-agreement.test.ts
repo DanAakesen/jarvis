@@ -615,7 +615,7 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
   /** One GitHub and one app, read by both the real Factory service and the real get_work_status. */
   function sharedWorld(status: 'in_progress' | 'completed', conclusion: string | null) {
     const mergedAt = now - minutes(40);
-    const github = { actions: { status, conclusion } as { status: string; conclusion: string | null }, down: false };
+    const github = { actions: { status, conclusion } as { status: string; conclusion: string | null }, down: false, boardDown: false };
     vi.stubGlobal('fetch', vi.fn(async () => github.down ? new Response('unavailable', { status: 503 })
       : new Response(JSON.stringify({ total_count: 1, workflow_runs: [{ ...actionsRun('success'), ...github.actions }] }),
         { status: 200, headers: { 'content-type': 'application/json' } })));
@@ -629,13 +629,16 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     };
     reader.issuePullRequests = whileUp(reader.issuePullRequests!);
     reader.readPullRequest = whileUp(reader.readPullRequest!);
-    reader.read = async () => ({
-      issues: [{
-        number: 20, url: 'https://github.com/acme/app/issues/20', title: 'Delivered work', taskCode: null, labels: ['awaiting-test'],
-        worker: null, state: 'open', updatedAt: at(-minutes(30)), closedAt: null, blockedBy: [], blockedByCount: 0, body: null,
-      }],
-      pullRequests: [],
-    });
+    reader.read = async () => {
+      if (github.boardDown) throw new Error('GitHub cannot be reached');
+      return {
+        issues: [{
+          number: 20, url: 'https://github.com/acme/app/issues/20', title: 'Delivered work', taskCode: null, labels: ['awaiting-test'],
+          worker: null, state: 'open', updatedAt: at(-minutes(30)), closedAt: null, blockedBy: [], blockedByCount: 0, body: null,
+        }],
+        pullRequests: world.pull?.state === 'open' ? [{ number: 77, body: 'Closes #20', url: pullUrl, draft: false }] : [],
+      };
+    };
     const service = createFactoryOverviewService({
       now: () => clock, projects: app.projectStore!, tasks: app.taskStore!, releases: app.releaseViewStore!, reader,
       tokens: app.githubAppTokenIssuer!, deployments: createGitHubActionsRunClient(app.githubAppTokenIssuer!),
@@ -646,6 +649,7 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
       github,
       world,
       chat: () => getWorkStatus(app, { issueNumber: 20 }),
+      overview: () => service.get(project),
       factory: async () => (await service.get(project)).items[0]!,
     };
   }
@@ -683,17 +687,34 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     expect(await factory()).toMatchObject({ awaitingTest: true, rollout: { status: 'verified' }, stale: false });
   });
 
-  it('drops a cached "no merge" answer once Chat has confirmed a merge whose deployment failed', async () => {
-    const { github, world, chat, factory } = sharedWorld('completed', 'failure');
-    world.pull = null;
-    expect(await factory()).toMatchObject({ awaitingTest: true });
+  it.each([
+    ['no merge', null],
+    ['an open pull request', { state: 'open', checks: 'passed' }],
+  ] as const)('drops a cached answer of %s once Chat has confirmed a merge whose deployment failed', async (_, seen) => {
+    const { github, world, chat, factory, overview } = sharedWorld('completed', 'failure');
+    world.pull = seen;
+    const offered = await overview();
+    expect(offered).toMatchObject({ counts: { needsDan: 1, awaitingTest: 1 } });
+    expect(await overview()).toBe(offered);
 
     delete world.pull;
     expect((await chat()).verdict).not.toBe('ready_for_test');
+    const told = {
+      counts: { needsDan: 0, awaitingTest: 0 },
+      items: [{ rollout: { status: 'failed' }, action: null }],
+    };
+    // The snapshot is still served as is by age, but not against what Chat has confirmed.
+    expect(await overview()).toMatchObject(told);
 
-    // Still within the 15 minutes a "no merge" answer is otherwise kept.
+    // Neither the board nor the pull request can be read, within the 15 minutes a "no merge" answer is otherwise kept.
     clock += minutes(11);
     github.down = true;
+    github.boardDown = true;
+    const unread = await overview();
+    expect(unread).toMatchObject({ ...told, stale: true, items: [{ ...told.items[0], stale: true }] });
+    expect(unread.items[0]).not.toHaveProperty('awaitingTest');
+
+    github.boardDown = false;
     const item = await factory();
     expect(item).toMatchObject({ rollout: { status: 'failed' }, stale: true });
     expect(item).not.toHaveProperty('awaitingTest');

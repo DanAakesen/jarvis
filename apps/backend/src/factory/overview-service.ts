@@ -5,11 +5,12 @@ import {
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
-import { createFactoryBoard, type FactoryBoardReader, type WorkPullRequest } from './board.js';
+import { awaitsDanTest, createFactoryBoard, type FactoryBoardReader, type WorkPullRequest } from './board.js';
 import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
   buildFactoryOverview, issuesNeedingEvidence, overviewDoneWindowMs, withoutTestMarkers, type DeployNeedLookup, type IssueEvidence,
+  type OverviewInput,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseViewRecords, ReleaseViewStore } from './release-view.js';
@@ -53,6 +54,10 @@ export interface FactoryOverviewDeps {
 
 interface Snapshot {
   readonly overview: FactoryOverview;
+  /** What the overview was derived from, so newer confirmed evidence can be applied without reading anything. */
+  readonly input: OverviewInput;
+  /** Per issue, the merged pull requests its evidence in `input` has taken into account. */
+  readonly weighed: ReadonlyMap<number, ReadonlySet<number>>;
   readonly builtAt: number;
   readonly generation: number;
   readonly incomplete: boolean;
@@ -139,14 +144,19 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     confirmed.mergedPulls(project.repo)
       .filter((pull) => pull.number === task?.pullRequest?.number || pull.linkedIssues.includes(issue));
 
+  /** Whether a merge of this issue has been confirmed that its evidence never took into account. */
+  const unweighed = (project: Project, issue: number, task: TaskRecord | undefined, weighed: ReadonlySet<number> | undefined) =>
+    confirmedMerges(project, issue, task).some((pull) => !weighed?.has(pull.number));
+
+  /** With no token nothing is read: only the merges already confirmed are weighed. */
   async function readEvidence(
-    project: Project, token: string, card: BoardCard, task: TaskRecord | undefined, now: number, weighed: Set<number>,
+    project: Project, token: string | null, card: BoardCard, task: TaskRecord | undefined, now: number, weighed: Set<number>,
   ): Promise<IssueEvidence> {
     const issue = card.issue.number;
     const { reader } = deps;
     if (!reader.readPullRequest || !reader.issuePullRequests) return { pull: null, readAt: now, failed: true };
     type Pull = WorkPullRequest;
-    let failed = false;
+    let failed = token === null;
     // One failed GitHub read must not hide the merges that could be read.
     const attempt = <T>(read: Promise<T>): Promise<T | null> => read.catch(() => {
       failed = true;
@@ -155,7 +165,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const readPull = async (number: number): Promise<Pull> => {
       const known = confirmed.mergedPull(project.repo, number);
       if (known?.linkedIssues.includes(issue)) return known;
-      const pull = await reader.readPullRequest!(project.repo, token, number);
+      const pull = await reader.readPullRequest!(project.repo, token!, number);
       confirmed.recordPull(project.repo, pull);
       return pull;
     };
@@ -183,13 +193,13 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       if (!onDefault || notBefore(pull, onDefault)) onDefault = pull;
       return card.issue.state === 'closed' ? delivery() : null;
     };
-    const hint = task?.pullRequest?.number;
+    const hint = token === null ? undefined : task?.pullRequest?.number;
     if (hint) {
       const pull = await attempt(readPull(hint));
       const found = pull && consider(pull);
       if (found) return { ...found, failed };
     }
-    const linked = await attempt(reader.issuePullRequests(project.repo, token, issue)) ?? [];
+    const linked = token === null ? [] : await attempt(reader.issuePullRequests(project.repo, token, issue)) ?? [];
     const candidates = linked.filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
     for (const number of candidates) {
       const pull = await attempt(readPull(number));
@@ -209,7 +219,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   async function refreshEvidence(
     state: ProjectState, project: Project, token: string, cards: readonly BoardCard[],
     tasks: ReadonlyMap<string, TaskRecord>, records: ReleaseViewRecords, reconciling: boolean, now: number,
-  ): Promise<{ evidence: Map<number, IssueEvidence>; incomplete: boolean }> {
+  ): Promise<{ evidence: Map<number, IssueEvidence>; weighed: Map<number, ReadonlySet<number>>; incomplete: boolean }> {
     const keyOf = (card: BoardCard) => `${card.issue.number}:${card.issue.closedAt}`;
     const wanted = new Set(cards.map(keyOf));
     for (const key of state.evidence.keys()) if (!wanted.has(key)) state.evidence.delete(key);
@@ -226,7 +236,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       return !cached || cached.marker !== markerOf(card) || (reconciling && card.issue.state === 'open') ||
         (cached.expiresAt !== null && cached.expiresAt <= now) ||
         // Chat/Voice may have confirmed a merge since: an answer that never weighed it is out of date.
-        confirmedMerges(project, card.issue.number, taskOf(card)).some((pull) => !cached.weighed.has(pull.number));
+        unweighed(project, card.issue.number, taskOf(card), cached.weighed);
     }).sort((left, right) => readAt(left) - readAt(right));
     const batch = missing.slice(0, maxEvidenceReads);
     await mapLimited(batch, evidenceConcurrency, async (card) => {
@@ -239,14 +249,41 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       state.evidence.set(keyOf(card), { entry, expiresAt, marker: markerOf(card), weighed });
     });
     const evidence = new Map<number, IssueEvidence>();
+    const weighed = new Map<number, ReadonlySet<number>>();
     let incomplete = missing.length > batch.length;
     for (const card of cards) {
       const cached = state.evidence.get(keyOf(card));
       if (!cached) continue;
       evidence.set(card.issue.number, cached.entry);
+      weighed.set(card.issue.number, cached.weighed);
       incomplete ||= cached.entry.failed;
     }
-    return { evidence, incomplete };
+    return { evidence, weighed, incomplete };
+  }
+
+  /**
+   * The snapshot told again with what GitHub has confirmed since it was built, so no answer kept for later offers a test of work whose
+   * deployment is known to be running or failed. Reads nothing; the snapshot's own overview is returned when nothing differs.
+   */
+  async function retold(project: Project, { overview, input, weighed }: Snapshot): Promise<FactoryOverview> {
+    // A pull request the snapshot saw open may have merged since.
+    const merged = (card: BoardCard) =>
+      card.pr !== null && awaitsDanTest(card.issue) && confirmed.mergedPull(project.repo, card.pr.number) !== undefined;
+    const board: FactoryBoard = {
+      ...input.board,
+      columns: input.board.columns.map((column) => ({
+        ...column, cards: column.cards.map((card) => merged(card) ? { ...card, pr: null } : card),
+      })),
+    };
+    const evidence = new Map(input.evidence);
+    for (const card of issuesNeedingEvidence(board, input.tasks, input.now)) {
+      const task = card.task ? input.tasks.get(card.task.id) : undefined;
+      if (!unweighed(project, card.issue.number, task, weighed.get(card.issue.number))) continue;
+      evidence.set(card.issue.number, await readEvidence(project, null, card, task, input.now, new Set()));
+    }
+    const actions = new Map([...input.actions, ...confirmed.actions(project.repo, deps.now(), true)]);
+    const again = buildFactoryOverview({ ...input, board, evidence, actions }).overview;
+    return JSON.stringify(again) === JSON.stringify(overview) ? overview : again;
   }
 
   /** Returns the commits GitHub did not answer for. */
@@ -331,7 +368,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const board = createFactoryBoard(project.id, project.repo, source, tasks, records.pullRequests, now);
       const taskMap = new Map(tasks.map((task) => [task.id, task]));
       const milestones = new Map(source.issues.flatMap((issue) => issue.milestone ? [[issue.number, issue.milestone] as const] : []));
-      const { evidence, incomplete: evidenceIncomplete } = await refreshEvidence(
+      const { evidence, weighed, incomplete: evidenceIncomplete } = await refreshEvidence(
         state, project, token, issuesNeedingEvidence(board, taskMap, now), taskMap, records, reason === 'reconcile', now,
       );
       const previous = state.snapshot;
@@ -341,11 +378,14 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const reconciledAt = reason === 'reconcile' ? now : state.reconciledAt;
       let lastKnownRuns = false;
       let unrefreshed: ReadonlySet<string> = new Set();
-      const assemble = () => buildFactoryOverview({
-        board, milestones, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
-        deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
-        reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift),
-      });
+      const assemble = () => {
+        const input: OverviewInput = {
+          board, milestones, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
+          deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
+          reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift),
+        };
+        return { input, ...buildFactoryOverview(input) };
+      };
       let built = assemble();
       let lookupsIncomplete = false;
       const wanted = built.actionsLookups.filter((sha) => !confirmed.actions(project.repo, now).has(sha));
@@ -364,11 +404,11 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         lookupsIncomplete = await readDeployNeeds(state, project, token, unread) || lookupsIncomplete;
         built = assemble();
       }
-      const { overview } = built;
+      const { overview, input } = built;
       if (!isFactoryOverview(overview)) throw new Error('Factory overview is invalid');
       if (reason === 'reconcile') state.reconciledAt = now;
       state.snapshot = {
-        overview, builtAt: now, generation, incomplete: evidenceIncomplete || lookupsIncomplete,
+        overview, input, weighed, builtAt: now, generation, incomplete: evidenceIncomplete || lookupsIncomplete,
         boardSignature: signature, changeSignature: changeSignature(overview),
       };
       deps.log?.info({
@@ -384,7 +424,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const previous = state.snapshot;
       if (previous) {
         // Keep showing the last known answer, but never as current.
-        return { ...previous.overview, stale: true, items: previous.overview.items.map((item) => ({ ...item, stale: true })) };
+        const last = await retold(project, previous);
+        return { ...last, stale: true, items: last.items.map((item) => ({ ...item, stale: true })) };
       }
       throw error;
     }
@@ -411,7 +452,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   async function get(project: Project): Promise<FactoryOverview> {
     const state = stateOf(project.id);
     for (let pass = 0; pass < maxCatchUpPasses; pass += 1) {
-      if (fresh(state, deps.now())) return state.snapshot!.overview;
+      if (fresh(state, deps.now())) return retold(project, state.snapshot!);
       const { pending } = state;
       if (!pending) {
         const dirty = state.snapshot !== null && state.snapshot.generation !== state.generation;
@@ -421,7 +462,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       // A build that started before the latest event cannot be trusted; let it finish, then build again.
       await pending.promise.catch(() => undefined);
     }
-    return state.snapshot ? state.snapshot.overview : start(project, 'event').promise;
+    return state.snapshot ? retold(project, state.snapshot) : start(project, 'event').promise;
   }
 
   return {
