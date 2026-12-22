@@ -611,10 +611,16 @@ public final class LivePeerSession {
                 activeShare = beginsShare
                 openSpeechSegment()
                 setPhase(.live)
+                // The live phase's callbacks have run by now: they may have ended or replaced this call, or stopped the share
+                // (Dan stopped it while connecting). A stopped share is never attached, or nothing would detach it again.
+                guard mine == generation else { return }
                 applyCapture()
                 // Before the early frames: a withdrawal that beat the answer must find the capture running to stop it.
-                if let beginsShare { media?.attachVideo(beginsShare) }
-                else if withVideo, let declared { onEvent(.shareRefused(declared, .videoNotNegotiated)) }
+                if let beginsShare {
+                    if activeShare == beginsShare { media?.attachVideo(beginsShare) }
+                } else if withVideo, let declared {
+                    onEvent(.shareRefused(declared, .videoNotNegotiated))
+                }
                 let early = held
                 held = []
                 early.forEach(receive)
