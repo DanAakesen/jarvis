@@ -76,6 +76,9 @@ This applies to every Jarvis session, including independent Windows and iPhone w
 
 ## Quality and delivery
 
+- **Check the working copy.** At session start, resume or checkout change, fetch main and run `git rev-list --left-right --count HEAD...origin/main`. Read current guidance from `origin/main` when behind. Preserve local work. Check relevant differences before reuse. If offline, state what could not be verified. No routine rebases.
+- **Prevent the same mistake twice.** Carry Dan’s exact outcome and rejected shortcuts into the existing brief. Before integration compare them with what the receiving component actually gets or does. For a reported regression, reproduce the failure once and keep the smallest useful check at that boundary. Where only Dan can verify the outcome, say what remains unproven and ship the usable preview. Separate a known mismatch so it never delays unrelated work.
+
 - Validate input, permissions, and secrets at the relevant boundaries. Make failures and data freshness visible; never invent missing real data.
 **App delivery order for iPhone, Watch and Windows** — Ship preview → Dan tests → rework and resend → Dan approves → merge to `main`.
 

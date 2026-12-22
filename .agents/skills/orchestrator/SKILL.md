@@ -15,11 +15,12 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 
 ## Act on the next delivery step
 
-At assignment, completion, handoff and resume, check the original symptom, priority, owner, latest build and next action against [Quality and delivery](../../../.github/copilot-instructions.md#quality-and-delivery). After compaction check current `origin/main` instructions for changes missing from older branches. Use existing issue updates for this record.
+At assignment, completion, handoff and resume, check the original symptom, priority, owner, latest build and next action against [Quality and delivery](../../../.github/copilot-instructions.md#quality-and-delivery). On resume verify the working copy as above. At integration compare the candidate with the current source using `git diff --name-only <candidate>...origin/main` and inspect relevant changes only. Use existing issue updates for this record.
 
 | Signal | Orchestrator action |
 | --- | --- |
 | The original failure remains | Keep the owner on it or reassign immediately. For example, reconnect recovery leaves a broken End call action open. |
+| The implementation contradicts Dan’s request | Stop that path and tell the owner which constraint failed. Preserve independent usable work. A caption cannot prove Live saw a still image. A second confirmation cannot prove one-step logging. |
 | A usable revision arrives | Integrate and ship the preview now. Start required review and CI in parallel. Verify availability before marking it blue. |
 | Dan reports a problem | Return it to the owner, fix it and resend. Keep unfinished fixes yellow while active or grey when queued. Reserve red for an explicit action or decision from Dan. |
 | Dan approves | Record the build and merge as soon as the required checks pass. Carry only unresolved items forward. |
@@ -54,7 +55,7 @@ Product context: <In two sentences, describe the wider experience Dan should hav
 Journey: <what Dan was doing, the requested outcome, and his next action>
 Shared capabilities: <Windows and iPhone behaviour, who verifies each, and where any intentional difference is documented>
 Continuity: <what crosses components, what must never happen, and who verifies the handoff>
-Acceptance: <realistic sequence, observable result, and what this worker can prove>
+Acceptance: <Dan’s exact request, a shortcut that would fail it, and evidence from the receiving side. Include the original failing example for a regression.>
 Scope & files: <exact scope and boundaries>
 Worktree: isolated local Git worktree off origin/main, under the dedicated worktree root.
 Labels: the issue already carries the `CopilotLocal` worker label. That label is YOUR claim, not another worker's, so do not stop on it. Do not change labels or assignees.
