@@ -3346,7 +3346,7 @@ describe('the real Windows Chat turn for a web destination', () => {
     const passage = { load: '1735689600000.5', anchor: { id: 'p120' }, digest };
 
     /** `passage` is what the app adds to `stoppedPassage`; the app also names the tab, the motion and the stop, as it does on the wire. Leave it out for an app that sent nothing. */
-    async function scrollingLookupChat(options: { passage?: Record<string, unknown>; stopReceipt?: Record<string, unknown>; conversation?: ConversationModuleOptions } = {}) {
+    async function scrollingLookupChat(options: { passage?: Record<string, unknown>; stopReceipt?: Record<string, unknown>; conversation?: ConversationModuleOptions; classify?: ReflexClassifier['classify'] } = {}) {
       let startedMotion = '';
       const chat = await windowsChatApp({
         callControlWindows: false, holdFirstRound: true,
@@ -3354,10 +3354,10 @@ describe('the real Windows Chat turn for a web destination', () => {
           ? (frame) => ({ stoppedPassage: { tabId: frame.tabId, motionId: startedMotion, stopId: frame.id, ...options.passage } })
           : {}),
         ...(options.conversation ? { conversation: options.conversation } : {}),
-        classify: async (_text, targets) => ({
+        classify: options.classify ?? (async (text, targets) => ({
           addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
-          target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
-        }),
+          target: /^stop/iu.test(text) ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null,
+        })),
         piReply: (_input, round) => round === 1 ? lookupAnswer : 'Noted.',
       });
       const origin: WindowsTurnOrigin = { ownerId: chat.owner, clientId: chat.lease, surface: 'browser', tabId: chat.tabId, grant: chat.grant };
@@ -3553,6 +3553,56 @@ describe('the real Windows Chat turn for a web destination', () => {
       }
       expect(gone.frames.filter((frame) => frame.kind === 'act' && frame.input.mode === 'stop')).toHaveLength(0);
       expect(gone.app.workContext.entries(gone.owner).some(({ kind }) => kind === 'scroll_stop')).toBe(false);
+    });
+
+    it('stops a running scroll from a plain new message without PI, after the lookup that was running was cancelled', async () => {
+      const chat = await scrollingLookupChat({ passage });
+      const pending = chat.turn('Who organized yesterday\'s meeting?', { shared: true });
+      try {
+        await chat.firstRoundStarted;
+        const asked = chat.messages.find(({ role }) => role === 'dan')!;
+        const cancel = await chat.app.inject({ method: 'POST',
+          url: `/conversation/sessions/${chat.session}/turns/${asked.id}/cancel`, headers: { authorization: 'Bearer a.b.c' } });
+        expect(cancel.json()).toEqual({ cancelled: true });
+      } finally {
+        chat.releaseRound();
+        await pending.then(() => undefined, () => undefined);
+      }
+      const stops = () => chat.frames.filter((frame) => frame.kind === 'act' && frame.input.mode === 'stop');
+      expect(stops()).toHaveLength(0);
+
+      const events = await chat.turn('Stop', { shared: true });
+      expect(events.at(-1)).toMatchObject({ name: 'done', data: { text: 'Stopped scrolling.', model: null } });
+      expect(stops()).toHaveLength(1);
+      expect(chat.piInputs).toHaveLength(1);
+      expect(chat.app.workContext.entries(chat.owner).filter(({ kind }) => kind === 'scroll_stop'))
+        .toMatchObject([{ channel: 'chat', sessionId: chat.session, motion: { motionId: chat.motionId } }]);
+
+      // Nothing moves any more, so the same word goes straight to PI with no Decision call and no second stop.
+      chat.order.length = 0;
+      await chat.turn('Stop', { shared: true });
+      expect(chat.order).toEqual(['pi']);
+      expect(stops()).toHaveLength(1);
+    });
+
+    it('leaves the scroll running for another new message, and stops first then hands PI a combined request', async () => {
+      const chat = await scrollingLookupChat({
+        passage,
+        classify: async (text, targets) => ({
+          addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: false,
+          target: text.startsWith('Stop') ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null,
+        }),
+      });
+      chat.releaseRound();
+      const stops = () => chat.frames.filter((frame) => frame.kind === 'act' && frame.input.mode === 'stop');
+      await chat.turn('What is on my calendar?', { shared: true });
+      expect(stops()).toHaveLength(0);
+      expect(chat.piInputs[0]?.fastPathNote).toBeUndefined();
+
+      await chat.turn('Stop scrolling and summarize the page', { shared: true });
+      expect(stops()).toHaveLength(1);
+      expect(chat.piInputs[1]).toMatchObject({ text: 'Stop scrolling and summarize the page',
+        fastPathNote: expect.stringContaining('Fast path already stopped continuous scrolling') });
     });
 
     it('stops the motion once when Dan says stop twice, and records it once', async () => {

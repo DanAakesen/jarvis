@@ -46,6 +46,7 @@ import {
   rememberFastPathAnswer,
   takeFastPathAnswer,
   tryStopActiveWindowsContinuousScroll,
+  type ActiveScrollStopOutcome,
 } from './reflex.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
@@ -480,6 +481,17 @@ return {
     // ignores the abort finishes first and its answer is never stored. Until then the turn is stopping, and neither a new turn nor
     // a steer can use it.
     const isStopping = (turn: ActiveChatTurn) => recoverableTurns.get(turn.rootMessageId)?.controller.signal.aborted === true;
+    // Evidence for later turns: which motion stopped, where the page said it rested, and which message stopped it.
+    const recordChatScrollStop = (request: FastifyRequest, outcome: ActiveScrollStopOutcome,
+      at: { readonly sessionId: string; readonly revision: string; readonly chainId: string }) => {
+      if (!outcome.stopped || !request.principal) return;
+      app.workContext?.recordScrollStop(request.principal.objectId, {
+        ...at, channel: 'chat',
+        ...(outcome.motion ? { motion: outcome.motion } : {}),
+        ...(outcome.stopId ? { stopId: outcome.stopId } : {}),
+        ...(outcome.evidence ? { evidence: outcome.evidence } : {}),
+      });
+    };
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
     });
@@ -971,18 +983,31 @@ return {
         try {
           // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
+          // The one exception is the targeted stop: a continuous scroll outlives the turn that started it, so a plain new
+          // message while the shared tab is scrolling gets the same Decision-only check as /steer before PI starts.
+          const scrollStop = piRequested && turnWindowsOrigin && app.reflexClassifier && attachmentContext.length === 0 &&
+              !visualContext && !homeBriefing && !selection
+            ? await tryStopActiveWindowsContinuousScroll(request, app.reflexClassifier, text, turnWindowsOrigin,
+              AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]))
+            : null;
+          if (scrollStop) {
+            recordChatScrollStop(request, scrollStop, { sessionId, revision: userMessage.id, chainId: userMessage.id });
+          }
+          const stopAnswered = scrollStop?.wholeRequest === true;
           // A turn a targeted fast path (such as active continuous-scroll stop on /steer) answered without PI is reported once now.
-          const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
+          const earlierAnswer = piRequested && !stopAnswered
+            ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
           // Offline trial: facts other conversation sessions established, for the first round only.
-          const otherSessionWork = piRequested && moduleOptions.crossSessionWorkContext === true
+          const otherSessionWork = piRequested && !stopAnswered && moduleOptions.crossSessionWorkContext === true
             ? app.workContext?.noteFor(request.principal!.objectId, sessionId,
               workspaceSessionId => app.workspaceCommands?.windowsBrowserSessionLive(request.principal!.objectId, workspaceSessionId) === true)
             : undefined;
           let turnMessageId = userMessage.id;
           let turnText = text;
-          let turnFastPathNote: string | undefined = [earlierAnswer, otherSessionWork].filter(Boolean).join('\n') || undefined;
-          let turnFastPathReply: string | undefined;
-          let turnFastPathAnswer: string | undefined;
+          let turnFastPathNote: string | undefined = stopAnswered ? undefined
+            : [earlierAnswer, otherSessionWork, scrollStop?.note].filter(Boolean).join('\n') || undefined;
+          let turnFastPathReply: string | undefined = stopAnswered ? scrollStop.reply : undefined;
+          let turnFastPathAnswer: string | undefined = stopAnswered ? scrollStop.note : undefined;
           let isSteering = false;
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
@@ -1584,15 +1609,8 @@ return {
               )
               : null;
             if (stopOutcome) {
-              if (stopOutcome.stopped && request.principal) {
-                // Evidence for later turns: which motion stopped, where the page said it rested, and which message stopped it.
-                app.workContext?.recordScrollStop(request.principal.objectId, {
-                  sessionId, channel: 'chat', revision: saved.id, chainId: activeTurn.rootMessageId,
-                  ...(stopOutcome.motion ? { motion: stopOutcome.motion } : {}),
-                  ...(stopOutcome.stopId ? { stopId: stopOutcome.stopId } : {}),
-                  ...(stopOutcome.evidence ? { evidence: stopOutcome.evidence } : {}),
-                });
-              }
+              recordChatScrollStop(request, stopOutcome,
+                { sessionId, revision: saved.id, chainId: activeTurn.rootMessageId });
               activeTurn.pendingFollowUps.push({
                 message: saved,
                 ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),
