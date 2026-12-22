@@ -1011,9 +1011,10 @@ public struct JarvisVoiceValues: Equatable, Sendable {
     /// What the two devices still read differently. Only in a value read from the server: it is not part of the form,
     /// so `==` leaves it out.
     var unshared: Set<JarvisVoiceField> = []
-    /// Only on the answer to a save: settings the other device shared while it ran. A choice waiting behind that save
-    /// is compared with what was sent, which no longer says what was apart. Not part of `==` either.
-    private(set) var sharedElsewhere: Set<JarvisVoiceField> = []
+    /// Only on the answer to a save: settings its refused attempts showed as set elsewhere. A choice waiting behind
+    /// that save is compared with what was sent, which cannot tell: the other device may have set that same value,
+    /// and naming a setting does not mean the server accepted it. Not part of `==` either.
+    private(set) var setElsewhere: Set<JarvisVoiceField> = []
 
     public static func == (lhs: JarvisVoiceValues, rhs: JarvisVoiceValues) -> Bool {
         lhs.chosen == rhs.chosen && !JarvisVoiceField.allCases.contains { lhs.differs($0, from: rhs) }
@@ -1103,19 +1104,21 @@ public struct JarvisVoiceValues: Equatable, Sendable {
         }
     }
 
-    /// This server answer to a save of `sent` on `base`. Settings the save named are left out: it shares them itself.
-    func answering(_ sent: JarvisVoiceValues, from base: JarvisVoiceValues) -> JarvisVoiceValues {
+    /// This server read as the answer to a save, replacing any marks an earlier answer left.
+    func marking(_ elsewhere: Set<JarvisVoiceField>) -> JarvisVoiceValues {
         var answer = self
-        answer.sharedElsewhere = base.unshared.subtracting(unshared).filter {
-            !sent.chosen.contains($0) && !sent.differs($0, from: base)
-        }
+        answer.setElsewhere = elsewhere
         return answer
+    }
+
+    func settingsSet(since base: JarvisVoiceValues) -> [JarvisVoiceField] {
+        JarvisVoiceField.allCases.filter { wasSet($0, since: base) }
     }
 
     /// Set elsewhere after `base` was read: the value moved, or one the two devices read differently is now shared.
     /// The latter is a new choice even when this iPhone reads the same value as before.
     private func wasSet(_ field: JarvisVoiceField, since base: JarvisVoiceValues) -> Bool {
-        sharedElsewhere.contains(field) || differs(field, from: base)
+        setElsewhere.contains(field) || differs(field, from: base)
             || (base.unshared.contains(field) && !unshared.contains(field))
     }
 

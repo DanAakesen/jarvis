@@ -897,10 +897,11 @@ final class JarvisOwnerControlsTests: XCTestCase {
     /// `apart` is the answer's `unsharedSettings`: what iPhone and Windows still read differently.
     private func voiceAnswer(
         _ revision: String, voice: String = "marin", speed: Double = 1.0, apart: [String] = [], modelShared: Bool = true,
-        eagerness: String = "auto"
+        eagerness: String = "auto", greeting: Bool = true
     ) throws -> Data {
         let plain = VoiceSettingsWire.settings(
-            revision: revision, voice: voice, speed: speed, shared: modelShared, eagerness: eagerness
+            revision: revision, greeting: greeting, voice: voice, speed: speed, shared: modelShared,
+            eagerness: eagerness
         )
         var body = try XCTUnwrap(JSONSerialization.jsonObject(with: plain) as? [String: Any])
         if !apart.isEmpty { body["unsharedSettings"] = apart }
@@ -934,17 +935,19 @@ final class JarvisOwnerControlsTests: XCTestCase {
         }
     }
 
-    /// Picks while the speed save is in flight, then lets that save run to its end.
+    /// Makes the `later` edits while the save of the `first` ones is in flight, then lets the saves run to their end.
     @MainActor
-    private func pickBehindASpeedSave(
-        _ transport: OwnerFakeTransport, _ field: JarvisVoiceField, _ pick: (inout JarvisVoiceValues) -> Void
+    private func editBehindAHeldSave(
+        _ transport: OwnerFakeTransport,
+        first: (JarvisOwnerControlsModel) -> Void = { $0.editVoice(choosing: .speed) { $0.speed = 1.2 } },
+        later: (JarvisOwnerControlsModel) -> Void
     ) async throws -> JarvisOwnerControlsModel {
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadVoice()
         await transport.holdNextPatch()
-        model.editVoice(choosing: .speed) { $0.speed = 1.2 }
+        first(model)
         await waitUntil { await transport.isHolding }
-        model.editVoice(choosing: field, pick)
+        later(model)
         await transport.release()
         await model.voiceField.settle()
         return model
@@ -973,7 +976,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
             // Only reached if the queued pick is wrongly sent.
             routes.append(("PATCH", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r4, voice: "coral")))
             let transport = OwnerFakeTransport(routes)
-            let model = try await pickBehindASpeedSave(transport, scenario.field, scenario.pick)
+            let model = try await editBehindAHeldSave(transport) { $0.editVoice(choosing: scenario.field, scenario.pick) }
             let requests = await transport.requests
             XCTAssertEqual(requests.count, scenario.resent ? 3 : 2, "\(scenario.field)")
             XCTAssertNil(model.voiceField.draft, "\(scenario.field)")
@@ -996,13 +999,85 @@ final class JarvisOwnerControlsTests: XCTestCase {
             ("PATCH", "/api/settings/voice", 200,
              try voiceAnswer(VoiceSettingsWire.r4, voice: "coral", speed: 1.2, eagerness: "low")),
         ])
-        let model = try await pickBehindASpeedSave(transport, .voice) { $0.voice = "coral" }
+        let model = try await editBehindAHeldSave(transport) { $0.editVoice(choosing: .voice) { $0.voice = "coral" } }
         let requests = await transport.requests
         XCTAssertEqual(requests.count, 4)
         XCTAssertEqual(try sentBody(requests[3])["voice"] as? String, "coral")
         XCTAssertEqual(try sentBody(requests[3])["expectedRevision"] as? String, VoiceSettingsWire.r3)
         XCTAssertEqual(model.voiceField.displayed?.voice, "coral")
         XCTAssertEqual(model.voiceField.displayed?.turnDetectionEagerness, "low")
+        XCTAssertNil(model.voiceNotice)
+    }
+
+    @MainActor
+    func testAPickBehindARefusedReselectionNeverReplacesTheSameValueWindowsShared() async throws {
+        // This iPhone picks the value it already shows, to share it, but Windows shares that value first: the server
+        // never accepts this iPhone's pick of it.
+        let apartVoice = try voiceAnswer(VoiceSettingsWire.r1, apart: ["voice"])
+        let apartModel = try voiceAnswer(VoiceSettingsWire.r1, modelShared: false)
+        let fields: [(before: Data, field: JarvisVoiceField, reselect: (inout JarvisVoiceValues) -> Void, later: (inout JarvisVoiceValues) -> Void)] = [
+            (apartVoice, .voice, { $0.voice = "marin" }, { $0.voice = "coral" }),
+            (apartModel, .voiceModel, { $0.voiceModel = .realtime }, { $0.voiceModel = .live }),
+        ]
+        // A speed picked with it is sent again; a greeting picked with the later choice is still saved.
+        let extras = [(speed: false, greeting: false), (speed: true, greeting: false), (speed: false, greeting: true)]
+        for scenario in fields {
+            for extra in extras {
+                let label = "\(scenario.field) speed \(extra.speed) greeting \(extra.greeting)"
+                var routes = [
+                    ("GET", "/api/settings/voice", 200, scenario.before),
+                    ("PATCH", "/api/settings/voice", 409,
+                     VoiceSettingsWire.conflict(current: try voiceAnswer(VoiceSettingsWire.r2))),
+                ]
+                if extra.speed {
+                    routes.append(("PATCH", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r3, speed: 1.2)))
+                }
+                // Reached by the greeting, or by a later pick that is wrongly sent.
+                routes.append(("PATCH", "/api/settings/voice", 200,
+                               try voiceAnswer(VoiceSettingsWire.r4, speed: extra.speed ? 1.2 : 1.0, greeting: !extra.greeting)))
+                let transport = OwnerFakeTransport(routes)
+                let model = try await editBehindAHeldSave(transport, first: {
+                    $0.editVoice(choosing: scenario.field, scenario.reselect)
+                    if extra.speed { $0.editVoice(choosing: .speed) { $0.speed = 1.2 } }
+                }, later: {
+                    $0.editVoice(choosing: scenario.field, scenario.later)
+                    if extra.greeting { $0.editVoice(choosing: .startupGreetingEnabled) { $0.startupGreetingEnabled = false } }
+                })
+                let requests = await transport.requests
+                XCTAssertEqual(requests.count, extra.speed || extra.greeting ? 3 : 2, label)
+                if extra.greeting {
+                    let sent = Set(try sentBody(try XCTUnwrap(requests.last)).keys)
+                    XCTAssertEqual(sent.subtracting(["scope", "expectedRevision"]), ["startupGreetingEnabled"], label)
+                }
+                XCTAssertNil(model.voiceField.draft, label)
+                XCTAssertEqual(model.voiceField.displayed?.voice, "marin", label)
+                XCTAssertEqual(model.voiceField.displayed?.voiceModel, .realtime, label)
+                XCTAssertEqual(model.voiceNotice, VoiceModelCopy.changedElsewhere, label)
+                if !extra.speed, !extra.greeting {
+                    XCTAssertEqual(model.voiceField.status, .idle, "\(label): nothing was written, so nothing says Saved")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testAPickBehindAResentReselectionIsSentOnceTheServerAcceptedThatReselection() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r1, apart: ["voice"])),
+            ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(
+                current: try voiceAnswer(VoiceSettingsWire.r2, apart: ["voice"], eagerness: "low"))),
+            ("PATCH", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r3, eagerness: "low")),
+            ("PATCH", "/api/settings/voice", 200,
+             try voiceAnswer(VoiceSettingsWire.r4, voice: "coral", eagerness: "low")),
+        ])
+        let model = try await editBehindAHeldSave(
+            transport, first: { $0.editVoice(choosing: .voice) { $0.voice = "marin" } },
+            later: { $0.editVoice(choosing: .voice) { $0.voice = "coral" } }
+        )
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 4)
+        XCTAssertEqual(try sentBody(requests[3])["voice"] as? String, "coral")
+        XCTAssertEqual(model.voiceField.displayed?.voice, "coral")
         XCTAssertNil(model.voiceNotice)
     }
 

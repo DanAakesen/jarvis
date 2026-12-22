@@ -407,13 +407,14 @@ public final class JarvisOwnerControlsModel {
         guard let client else { throw JarvisClientError.invalidBaseURL }
         let started = generation
         guard var base = voiceField.saved?.value else { throw JarvisClientError.invalidBaseURL }
-        let original = base
         var sending = values
         var patch = sending.patch(against: base)
-        guard !patch.isEmpty else { return .saved(.init(value: base.answering(values, from: base), revision: revision)) }
+        guard !patch.isEmpty else { return .saved(.init(value: base.marking([]), revision: revision)) }
         var expected = revision
         var resends = 0
         var dropped = false
+        // What refused attempts showed as set elsewhere, kept across resends for a choice waiting behind this save.
+        var elsewhere: Set<JarvisVoiceField> = []
         while true {
             let result = try await client.updateVoiceSettings(
                 patch, expectedRevision: expected, version4: voice.value?.live != nil
@@ -422,7 +423,7 @@ public final class JarvisOwnerControlsModel {
             switch result {
             case .saved(let next):
                 applyVoice(next)
-                let saved = JarvisVoiceValues(next).answering(values, from: original)
+                let saved = JarvisVoiceValues(next).marking(elsewhere)
                 // A choice made while this was in flight does not replace a newer value from elsewhere either.
                 if dropped || voiceField.draft?.superseded(by: saved, since: values).isEmpty == false {
                     noticeVoice(VoiceModelCopy.changedElsewhere)
@@ -437,18 +438,19 @@ public final class JarvisOwnerControlsModel {
                 // something else: this edit is then sent again. A setting that was set elsewhere keeps the newer value
                 // and is never written over; the owner is told.
                 let newer = JarvisVoiceValues(latest)
+                elsewhere.formUnion(newer.settingsSet(since: base))
                 dropped = dropped || !sending.superseded(by: newer, since: base).isEmpty
                 sending = JarvisVoiceValues.merged(draft: sending, from: base, onto: newer)
                 base = newer
                 expected = latest.revision
                 patch = sending.patch(against: base)
                 if patch.isEmpty {
-                    let answer = newer.answering(values, from: original)
-                    if dropped || voiceField.draft?.superseded(by: answer, since: values).isEmpty == false {
-                        noticeVoice(VoiceModelCopy.changedElsewhere)
-                    }
+                    let answer = newer.marking(elsewhere)
+                    let lost = dropped || voiceField.draft?.superseded(by: answer, since: values).isEmpty == false
+                    if lost { noticeVoice(VoiceModelCopy.changedElsewhere) }
                     let snapshot = JarvisGuardedSnapshot(value: answer, revision: latest.revision)
-                    return dropped ? .unchanged(snapshot) : .saved(snapshot)
+                    // Nothing was written here, so a dropped choice is never followed by "Saved".
+                    return lost ? .unchanged(snapshot) : .saved(snapshot)
                 }
                 guard resends < Self.staleVoiceResends else { throw JarvisClientError.httpStatus(409) }
                 resends += 1
@@ -461,8 +463,9 @@ public final class JarvisOwnerControlsModel {
                 guard let latest else { throw JarvisInsightsError.invalidResponse }
                 applyVoice(latest)
                 noticeVoice(message.isEmpty ? VoiceModelCopy.liveUnavailable : message)
-                let answer = JarvisVoiceValues(latest).answering(values, from: original)
-                return .unchanged(.init(value: answer, revision: latest.revision))
+                let newer = JarvisVoiceValues(latest)
+                elsewhere.formUnion(newer.settingsSet(since: base))
+                return .unchanged(.init(value: newer.marking(elsewhere), revision: latest.revision))
             }
         }
     }
