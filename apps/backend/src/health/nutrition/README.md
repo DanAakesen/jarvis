@@ -102,13 +102,15 @@ retain the `daily` namespace.
     returns `mealDate`/`occurredAt` so revisions across midnight carry forward the proposal's date
     explicitly without matching repeated meals by name.
   A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
-  **An instruction to log is the approval.** Every estimate, from `log_estimate` or from a
-  `health_food` call without exact numbers (including a saved favourite), is staged and then
-  checked against Dan's current message by the request interpreter. If the message asks to save
-  that food now on one day, it is saved at once and the receipt shows the numbers. A request to
+  **An instruction to log is the approval.** An estimate from `log_estimate` or from a
+  `health_food` call without exact numbers (including a saved favourite) is staged and then
+  checked against Dan's current message by the request interpreter. If the message asks to put
+  that food in the diary, it is saved at once and the receipt shows the numbers. A request to
   estimate or for information, an uncertain answer or an unavailable interpreter keeps it a
-  proposal with the assumed portion, nutrients and date. Once saved, a later reply to
-  `confirm_estimate` reports the saved meal and adds nothing; changes use `correct`.
+  proposal with the assumed portion, nutrients and date. So does a reply the interpreter reads
+  as a correction, a refusal or a question about a pending or shown estimate. Once saved, a
+  later reply to `confirm_estimate` reports the saved meal and adds nothing; changes use
+  `correct`.
   Dan can approve a proposal in his own words, revise the portion or decline. Chat and Voice
   can recover an estimate shown in an earlier assistant message. They use its displayed
   nutrient totals and apply a requested meal slot, day or time in the same save. A changed
@@ -116,14 +118,13 @@ retain the `daily` namespace.
   unless Dan changes it.
   When a newer conversation offer is accepted, it supersedes an unanswered draft for
   an earlier meal. Retrying the same message returns the same meal.
-  When the current Chat or Voice turn calls `log_estimate` with an energy total Jarvis
-  already showed, the reply interpreter first reads Dan's words. If he approves that
-  estimate (same energy and macros) for one day, the shown numbers are saved. For several
-  days nothing is staged and the result sends PI to `confirm_estimate` with `mealDates`.
+  When the current Chat or Voice turn calls `log_estimate` with an estimate pending, or with
+  an energy total Jarvis already showed, the reply interpreter first reads Dan's words. If he
+  approves that estimate (same energy and macros), the shown numbers are saved.
   A pending draft is also accepted when the interpreter points to the reply Dan was
   answering or to the question that showed the draft, instead of the draft itself.
   One approval can cover several days: PI passes `mealDates` (1–7 dates) to
-  `confirm_estimate`, and the approved estimate is logged on each day in one
+  `confirm_estimate` or `log_estimate`, and the approved estimate is logged on each day in one
   transaction, at the same Copenhagen clock time. The receipt lists every day. Each
   extra day has its own stable key, and a deleted entry is never recreated.
   Only the current Chat or Voice PI turn can pass `mealDates`. Before anything is

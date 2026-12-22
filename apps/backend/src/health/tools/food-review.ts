@@ -56,7 +56,8 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       if (!parsed.success) throw new ToolRefusal('Send change with operation log_estimate (food: mealName plus energyKcal or referenceComponents), lookup_components (components), confirm_estimate (optional mealDates), correct (idempotencyKey, expectedRevision, changes) or delete (idempotencyKey, expectedRevision), and no other field.');
       const change = structuredClone(parsed.data.change);
       const interactivePi = isInteractivePiTurn(request);
-      if (change.operation === 'confirm_estimate' && change.mealDates && !interactivePi) {
+      const mealDates = 'mealDates' in change ? change.mealDates : undefined;
+      if (mealDates && !interactivePi) {
         throw new ToolRefusal('Only the current chat or voice turn can choose the days. Nothing was saved.');
       }
       const source = structuredClone(await foodSourceMessage(request, signal));
@@ -71,7 +72,6 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       }
       let revisedOccurrence: string | undefined;
       let foodRequest: 'new' | 'revised' | undefined;
-      const mealDates = change.operation === 'confirm_estimate' ? change.mealDates : undefined;
       const onRequestedDay = (meal: MealInput) => !mealDates || mealDates.includes(meal.mealDate) ? meal : mealOnDate(meal, mealDates[0]!);
       const approvedReceipt = async (store: ReturnType<InternalNutrition>, meal: MealInput, row: Record<string, unknown>) => {
         const origin = meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string; proposalFingerprint?: string };
@@ -126,8 +126,9 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         return approvedReceipt(store, evidence.expectedMeal, row);
       };
       // Dan already saw this estimate and is asking to log it, so save it instead of asking him to approve it again.
-      // This only ever upgrades a proposal: anything short of a matching approval still just proposes.
-      const saveShownEstimate = async (store: ReturnType<InternalNutrition>, channel: string, meal: MealInput, piChoseDay: boolean) => {
+      // 'propose' means the reply reading found no agreement here; null leaves that to the save check.
+      const saveShownEstimate = async (store: ReturnType<InternalNutrition>, channel: string, meal: MealInput,
+        piDays: readonly string[] | undefined) => {
         const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
         if (draft?.decision === 'approve') {
           if (!sameEstimate(meal, draft.meal)) return null;
@@ -136,15 +137,16 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         }
         if (draft?.decision || draft?.messageId === source.id) return null;
         try {
-          const reading = await readReply(draft, meal.energyKcal);
+          // With an estimate pending, read the reply even for new numbers, so a correction is not saved unseen.
+          const reading = await readReply(draft, draft ? undefined : meal.energyKcal);
           if (!reading) return null;
           const { history, answer } = reading;
+          if (answer.status === 'declined' || answer.status === 'unanswered' || answer.status === 'revised') return 'propose';
           if (answer.status !== 'approved' || !sameEstimate(meal, answer.food)) return null;
-          const days = answer.requestedDates.length ? answer.requestedDates : [dayKey(new Date(answer.food.occurredAt))];
-          // log_estimate names one day, so send PI to the call that names them all rather than asking Dan again.
-          if (days.length > 1) return { status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged yet.',
-            next: 'If Dan asks to save on several days, call confirm_estimate once with mealDates listing exactly those days.' };
-          if (piChoseDay && days[0] !== meal.mealDate) return null;
+          const estimateDay = dayKey(new Date(answer.food.occurredAt));
+          const requested = answer.requestedDates.length ? answer.requestedDates : [estimateDay];
+          const chosen = piDays ?? [estimateDay];
+          if (chosen.length !== requested.length || !chosen.every(day => requested.includes(day))) return unconfirmedDays();
           return await saveApproved(store, channel, draft, history,
             { ...answer, food: { ...answer.food, mealType: answer.food.mealType ?? meal.mealType ?? null } });
         } catch (error) {
@@ -380,11 +382,16 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             provenance: { source: 'jarvis-proposed', independentlyVerified: false, jarvisIntake: origin } }, requestTime);
         }
 
+        after = onRequestedDay(after);
+        // The save check covers one day, and a revision is only ever a new proposal.
+        let mayCheck = (mealDates?.length ?? 1) === 1 && foodRequest !== 'revised' && !previousOccurrence;
         if (interactivePi && offerModel) {
-          const saved = await saveShownEstimate(store, session.channel, after, Boolean(mealDate ?? food.occurredAt));
-          if (saved) return saved;
+          const saved = await saveShownEstimate(store, session.channel, after,
+            mealDates ?? (mealDate ?? food.occurredAt ? [after.mealDate] : undefined));
+          if (saved === 'propose') mayCheck = false;
+          else if (saved) return saved;
         }
-        return logOrProposeEstimate(store, request, source, after, signal);
+        return logOrProposeEstimate(store, request, source, after, signal, undefined, mayCheck);
       }
       after = change.operation === 'correct' ? reviewedCorrection(before!, change.changes, origin, requestTime) : null;
       const service = request.server.ownerInteractions;

@@ -131,12 +131,10 @@ async function commitFood(store: Pick<NutritionStore, 'log' | 'intake'>, meal: M
  * It is staged first either way, so a failed save can still be confirmed without a second entry.
  */
 export async function logOrProposeEstimate(store: Pick<NutritionStore, 'stageEstimate' | 'log' | 'intake'>, request: FastifyRequest,
-  source: ConversationMessage, meal: MealInput, signal: AbortSignal, favorite?: IntakeAuthority['favorite']) {
+  source: ConversationMessage, meal: MealInput, signal: AbortSignal, favorite?: IntakeAuthority['favorite'], mayCheck = true) {
   const draft = await store.stageEstimate(source.sessionId, source.id, meal, signal);
-  const asked = await ownerRequestedFood(request, source, { operation: 'save_estimate', mealName: meal.mealName,
-    mealDate: meal.mealDate, occurredAt: meal.occurredAt,
-    verify: 'Approve only if this reply itself asks to save this food in the diary now, on this one day. A request for an estimate or information, or a correction that does not ask to save, does not.',
-  }, signal);
+  const asked = mayCheck && await ownerRequestedFood(request, source, { operation: 'save_estimate', mealName: meal.mealName,
+    mealDate: meal.mealDate, occurredAt: meal.occurredAt }, signal);
   if (!asked) return { status: 'awaiting_confirmation', intakeLogged: false, mealName: draft.mealName,
     mealDate: draft.mealDate, occurredAt: draft.occurredAt, components: draft.components,
     presentation: `Estimated ${draft.mealName} · ${draft.mealDate}\n${nutritionSummary(draft)}\nSave this estimate?` };
