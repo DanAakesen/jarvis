@@ -117,12 +117,13 @@ In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.t
   "Tasks in this note") asks the Vault to complete or reopen the task, like the Tasks list, so a repeating task adds its
   next date and reopening removes only its done date; the change is merged into the open document in place and
   unsaved table edits, the cursor and undo steps stay. A plain task whose line you edited is flipped as text, and a
-  repeating one asks you to save first. The Vault lists tasks only from Personal and Work notes (and a root `tasks.md`),
-  so a repeating task anywhere else cannot be ticked with its next date kept: it says so, moving the note there is the
-  way out, and nothing changes in the text (`inTaskFolder` only chooses that wording, the Vault decides). Tests:
-  `note-doc`, `note-editing`, `note-tasks`; the manual Electron check `scripts/check-note-tick.cjs` (needs `npm run dev`)
-  drives the real page and widget note against a fake vault: ticks, the hover **+** inserts, save and reopen, and a
-  note outside the task folders.
+  repeating one asks you to save first, also in a new note, a queued one and a note made with **Keep my edits as a new
+  note**, which opens as a saved note after Save. The Vault lists tasks only from Personal and Work notes (and a root
+  `tasks.md`), so a repeating task anywhere else cannot be ticked with its next date kept: it says so, moving the note
+  there is the way out, and nothing changes in the text (`inTaskFolder` only chooses that wording, the Vault decides).
+  Tests: `note-doc`, `note-editing`, `note-tasks`; the manual Electron check `scripts/check-note-tick.cjs` (needs
+  `npm run dev`) drives the real page and widget note against a fake vault: ticks, the hover **+** inserts, save and
+  reopen, a note outside the task folders, and new, queued and conflict-copy notes through Save.
 - **Tasks** groups open tasks by date, filtered by Work and Personal or the search. A task opens inside the list with
   its date and time, priority, scope, source note, notes, delete and **Done**. **Add a task** is at the bottom.
 - Save with the Save button or Ctrl+Enter. Closing the widget, switching tabs and expanding the window preserve a draft.

@@ -1,5 +1,6 @@
 // Ticking a task in a note that has unsaved edits, on the real Notes page and the real widget note, against a fake vault that
-// completes tasks the way the backend does (a monthly task adds its next date, a reopen removes only the done date).
+// completes tasks the way the backend does (a monthly task adds its next date, a reopen removes only the done date). New notes,
+// queued creates and conflict copies are covered too: a repeating task must stay open until the vault knows its line.
 // Needs the dev server: `npm run dev`, then `electron scripts/check-note-tick.cjs`. Nothing leaves this machine.
 const {app,BrowserWindow}=require('electron');
 const {mkdtempSync}=require('node:fs');
@@ -40,7 +41,7 @@ void app.whenReady().then(async()=>{
 
    // The vault: one note and the tasks read from its lines. A note outside its task folders (tracked false) lists no tasks.
    function makeVault(tracked=true){
-     const v={file:original,rev:1,completes:[],saves:[],taskReads:0,tracked};
+     const v={file:original,rev:1,completes:[],saves:[],creates:[],taskReads:0,tracked};
      const title=text=>text.replace(/ (🔁|📅|✅|<!--).*$/u,"");
      const record=async(line,text)=>{
        const m=/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/.exec(text);
@@ -81,8 +82,9 @@ void app.whenReady().then(async()=>{
            case "notes":return {notes:[{directory:PATH.split("/").slice(0,-1).join("/"),title:"Japan",path:PATH}],hasMore:false};
            case "note":check(input.path===PATH,"the note path is the note's own");return {path:PATH,content:v.file,sha:"v"+v.rev};
            case "saveNote":
-             if(input.sha!=="v"+v.rev)throw Error("HTTP 409");
+             if(input.sha!=="v"+v.rev)return {conflict:{currentSha:"v"+v.rev,content:v.file,error:"This note changed on another device."}};
              v.file=input.content;v.rev++;v.saves.push(input.content);return {path:PATH,commit:"c"+v.rev};
+           case "createNote":PATH=input.path;v.file=input.content;v.rev++;v.creates.push(input);return {path:PATH,commit:"c"+v.rev};
            case "noteTree":return {directories:[PATH.split("/").slice(0,-1).join("/")]};
            case "tasks":v.taskReads++;return {items:v.tracked?await v.tasks():[]};
            case "completeTask":return v.complete(input);
@@ -344,6 +346,80 @@ void app.whenReady().then(async()=>{
      ctx.l.saveNote();
      await wait(()=>ctx.v.saves.length===1,"saved");await settled(ctx);
      check(ctx.v.saves[0].includes("- [x] Book flights")&&ctx.v.saves[0].includes("- [ ] Pay rent 🔁 every month 📅 2026-03-01")&&ctx.v.saves[0].includes("Hamburg-Altona"),"the saved note has the table edit and the plain tick, and the repeating task is untouched");
+     ctx.unmount();
+   }
+
+   // A note the vault has never saved has no task line to point at: a repeating task stays open, through Create and after it.
+   const submit=ctx=>ctx.host.querySelector('button[type="submit"]').click();
+   const open=(ctx,title)=>taskBox(ctx,title,false)&&!taskBox(ctx,title,true);
+   const refused=async(ctx,pattern,message)=>{
+     const before=draft(ctx);
+     tick(ctx,"Pay rent",false);
+     await wait(()=>pattern.test(ctx.l.error||""),message);
+     await new Promise(r=>setTimeout(r,100));
+     check(draft(ctx)===before&&open(ctx,"Pay rent"),"the repeating task stays open: "+message);
+     check(ctx.v.completes.length===0&&ctx.v.saves.length===0,"nothing was sent to the vault");
+   };
+   const createdOpen=async(ctx,path)=>{
+     await wait(()=>ctx.v.creates.length===1,"the note is created");await settled(ctx);
+     await wait(()=>ctx.l.notes.anchor?.id===path&&!ctx.l.notes.edits.has(path)&&ctx.l.tasks.items.length===2&&taskBox(ctx,"Pay rent",false),"the created note reopens with its tasks");
+     check(ctx.v.creates[0].path===path,"the note is created in its folder");
+     check(lines(ctx.v.creates[0].content).includes(rent)&&ctx.v.creates[0].content.includes("- [x] Book flights"),"Create wrote the repeating task open and kept the plain tick");
+     check(open(ctx,"Pay rent")&&ctx.v.completes.length===0,"the repeating task is still open after Create");
+     tick(ctx,"Pay rent",false);
+     await wait(()=>ctx.v.completes.length===1,"after Create the tick goes to the vault");await settled(ctx);
+     check(ctx.v.file.includes("- [ ] Pay rent 🔁 every month 📅 2026-04-01"),"and the next date is kept");
+   };
+   for(const kind of ["page","widget"]){
+     for(const offline of [false,true]){
+       say("--- "+kind+": a new note"+(offline?", queued offline":"")+" ---");
+       const ctx=await mount(kind);
+       ctx.l.newNote();
+       await wait(()=>ctx.l.notes.draft&&!ctx.l.notes.anchor&&pm(ctx),"a new note opens");
+       ctx.l.notes.change({...ctx.l.notes.draft,title:"Home rent",body:rent+"\n"+flights});
+       await wait(()=>taskBox(ctx,"Pay rent",false),"the new note shows the task");
+       await refused(ctx,/Personal and Work/,"a new note at the root is told where Jarvis tracks tasks");
+       ctx.l.notes.change({...ctx.l.notes.draft,folder:"Personal"});
+       await wait(()=>ctx.l.notes.draft.folder==="Personal","the folder is chosen");
+       await refused(ctx,/Save the note first/,"a new note in a task folder asks for a save first");
+       tick(ctx,"Book flights",false);
+       await wait(()=>draft(ctx).includes("- [x] Book flights"),"a plain task is ticked in the text");
+       if(offline){
+         Object.defineProperty(navigator,"onLine",{configurable:true,get:()=>false});
+         window.dispatchEvent(new Event("offline"));
+         try{
+           const id=ctx.l.notes.draft.id;
+           await new Promise(r=>setTimeout(r,60));
+           submit(ctx);
+           await wait(()=>ctx.l.notes.edits.get(id)?.queued&&!ctx.l.saving,"the new note is queued");
+           await refused(ctx,/Save the note first/,"a queued new note asks for a save first");
+           check(ctx.l.notes.edits.get(id)?.queued&&ctx.v.creates.length===0,"the note is still queued and not yet sent");
+         }finally{
+           delete navigator.onLine;
+           window.dispatchEvent(new Event("online"));
+         }
+       }else submit(ctx);
+       await createdOpen(ctx,"Personal/home-rent.md");
+       ctx.unmount();
+     }
+
+     say("--- "+kind+": a conflict copy ---");
+     const ctx=await mount(kind);
+     type(ctx,"Hamburg","-Altona");
+     await wait(()=>draft(ctx).includes("Hamburg-Altona"),"the edit reaches the draft");
+     ctx.v.file=ctx.v.file.replace("Concert night","Matinee");ctx.v.rev++;
+     ctx.l.saveNote();
+     const keep=()=>[...ctx.host.querySelectorAll("button")].find(b=>b.textContent==="Keep my edits as a new note");
+     await wait(()=>keep()&&!ctx.l.saving,"Save meets the conflict");
+     keep().click();
+     await wait(()=>!ctx.l.notes.anchor&&ctx.l.notes.draft?.title==="Trips (copy)"&&taskBox(ctx,"Pay rent",false),"the edits are now a new note");
+     await refused(ctx,/Save the note first/,"a conflict copy asks for a save first");
+     check(draft(ctx).includes("Hamburg-Altona"),"the table edit is kept");
+     tick(ctx,"Book flights",false);
+     await wait(()=>draft(ctx).includes("- [x] Book flights"),"a plain task is ticked in the text");
+     submit(ctx);
+     await createdOpen(ctx,"Personal/Trips/trips-copy.md");
+     check(ctx.v.creates[0].content.includes("Hamburg-Altona"),"the copy has the table edit");
      ctx.unmount();
    }
    return "done";

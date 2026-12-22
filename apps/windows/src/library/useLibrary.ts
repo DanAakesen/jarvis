@@ -423,6 +423,8 @@ export function useLibrary(account: string | null) {
     const copy={...draft,id:crypto.randomUUID(),title:draft.title+" (copy)",sha:undefined};
     localNotes.edits.delete(draft.id);
     localNotes.edits.set(copy.id,{anchor:null,draft:copy});
+    // As for a new note: nothing else is requested, so the created copy reopens as a saved note.
+    ++opening.current;requestedNote.current=null;
     localNotes.show(copy,false);setConflict(null);
   }
   async function createFolder(parent:string,name:string){
@@ -774,13 +776,14 @@ export function useLibrary(account: string | null) {
   function tickInNote(path:string,tick:{line:number;text:string;done:boolean}):boolean{
     if(!api)return false;
     const {entry,saved,edited}=noteInView(path);
-    if(!saved||!edited)return false;
-    const fileLine=fileLineOf(saved,edited,tick.line);
+    if(!edited)return false;
+    // A note never saved (new, or a conflict copy) has no line the vault knows, and its id is a random key, not a path.
+    const fileLine=saved?fileLineOf(saved,edited,tick.line):-1;
     const task=fileLine>0?tasks.items.find(t=>t.noteId===path&&t.line===fileLine):undefined;
-    if(!task||!online()||entry?.conflict||entry?.queued){
+    if(!saved||!task||!online()||entry?.conflict||entry?.queued){
       if(!isRepeating(tick.text))return false;
       // Saving never makes the vault list a task in a note outside its task folders, so "save first" would send the owner in a circle.
-      setError(!task&&!inTaskFolder(path)
+      setError(!task&&!inTaskFolder(saved?path:edited.folder+"/note.md")
         ?"Jarvis tracks tasks only in Personal and Work notes, so this repeating task can't be ticked here with its next date kept. Move the note there to tick it."
         :"Save the note first, then tick the repeating task, so its next date is kept.");
       return true;
