@@ -786,8 +786,9 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
     // MARK: One Voice setting for both devices, answered by the backend route
 
-    /// Requests and answers recorded offline from the route at e78b9768f. Before each one the iPhone had saved marin and
-    /// Realtime, and Windows cedar, Live and speed 1.2. `windows` is what Windows read afterwards.
+    /// Requests and answers recorded offline from the route at f981acc5e. Before each one the iPhone had saved marin, and
+    /// Windows cedar and speed 1.2. The iPhone was on Realtime and Windows on Live, except in `reselectLive`, where it
+    /// is the other way round. `windows` is what Windows read afterwards.
     private struct VoiceExchange {
         let steps: [[String: Any]]
         let windows: [String: Any]
@@ -796,7 +797,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
     private func recordedExchange(_ name: String) throws -> VoiceExchange {
         let url = try XCTUnwrap(Bundle.module.url(
-            forResource: "voice-shared-settings-backend-e78b9768f", withExtension: "json", subdirectory: "Resources"
+            forResource: "voice-shared-settings-backend-f981acc5e", withExtension: "json", subdirectory: "Resources"
         ))
         let all = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let one = try XCTUnwrap(all[name] as? [String: Any])
@@ -873,6 +874,22 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertNil(model.voiceField.draft)
         try await assertSentAsRecorded(exchange)  // The read and the refused save: nothing is written over coral.
         XCTAssertEqual(exchange.windows["voice"] as? String, "coral")
+    }
+
+    @MainActor
+    func testPickingTheShownLiveModelSharesItAloneAndReadingWritesNothing() async throws {
+        let exchange = try recordedExchange("reselectLive")
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(exchange.transport)))
+        await model.loadVoice()
+        await model.loadVoice()
+        XCTAssertEqual(model.voiceField.displayed?.voiceModel, .live)
+        model.editVoice(choosing: .voiceModel) { $0.voiceModel = .live }
+        try await model.finishVoiceSave()
+        XCTAssertEqual(model.voiceField.status, .saved)
+        try await assertSentAsRecorded(exchange)  // Two reads, then the pick with the model and nothing else.
+        XCTAssertEqual(exchange.windows["voiceModel"] as? String, "live")
+        XCTAssertEqual(exchange.windows["voice"] as? String, "cedar", "the Windows voice is not replaced")
+        XCTAssertEqual(exchange.windows["speed"] as? Double, 1.2)
     }
 
     // MARK: Live 1.2 settings (contract v4)
