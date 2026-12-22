@@ -59,7 +59,7 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
         </button>
       </li>)}</ol>
       <div className="jv-fac-stage" aria-live="polite">
-        <div className="jv-row"><strong>{active?.label}</strong><span className={"jv-status jv-status--" + (active?.state === "current" ? "caution" : calm(tone(active?.state), decision))}><i className="jv-led" />{active?.state}</span></div>
+        <div className="jv-row"><strong>{active?.label}</strong><span className={"jv-status jv-status--" + (active?.state === "current" ? "working" : calm(tone(active?.state), decision))}><i className="jv-led" />{active?.state}</span></div>
         <p>{active?.detail ?? (active?.id === current?.id ? status.explanation : active?.state === "complete" ? "This stage is complete." : active?.state === "pending" ? "This stage has not started yet." : "Stage details are not available.")}</p>
         {pull && active?.id === "checks" && <ul className="jv-checks">{pull.checkRuns.map((check, i) => <li key={`${check.runId ?? check.name}-${i}`}><span>{check.name}</span><span className={"jv-status jv-status--" + calm(tone(check.conclusion ?? check.state), decision)}><i className="jv-led" />{check.conclusion ?? check.state}</span></li>)}</ul>}
         {(pull && inspect || window.jarvisWindow && pull?.headSha && (status.canMerge || status.canRerun && failedRun)) && <div className="jv-row jv-wrap">

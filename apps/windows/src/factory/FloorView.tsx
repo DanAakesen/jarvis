@@ -134,8 +134,8 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
         <div className="jv-kpi__value"><span className="num-lg">{waiting === undefined ? "–" : <Roll>{waiting}</Roll>}</span><span className="jv-unit">{waiting === 1 ? "issue" : "issues"}</span></div>
         <div className="jv-kpi__foot jv-wrap">{!counts || !waiting ? <span>{counts ? "Nothing needs you" : "–"}</span> : <>
           <span className="jv-row jv-wrap">
-            {counts.needsDan > 0 && <span className="jv-status jv-status--critical"><i className="jv-led" />{counts.needsDan} to decide</span>}
-            {!!counts.tests && <span className="jv-status jv-status--info"><i className="jv-led" />{counts.tests} awaiting test</span>}
+            {counts.needsDan > 0 && <span className="jv-status jv-status--decision"><i className="jv-led" />{counts.needsDan} to decide</span>}
+            {!!counts.tests && <span className="jv-status jv-status--test"><i className="jv-led" />{counts.tests} awaiting test</span>}
             {!!counts.unverified && <span className="jv-status jv-status--idle"><i className="jv-led" />{counts.unverified} not sorted</span>}
           </span>
           <span className="jv-trunc" title={asks}>{asks}</span></>}</div></div>

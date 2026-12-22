@@ -11,24 +11,24 @@ import type { FactoryLocation } from "../chat/factory-navigation";
 import { useHomeRead } from "./useHomeRead";
 
 const validProjects = (value: Project[]) => Array.isArray(value) && value.every(project => typeof project?.id === "string");
-const toneColours: Record<ShownTone, string> = { needs_dan: "var(--critical)", test: "var(--info)", needs_you: "var(--ink-muted)", working: "var(--caution)", queued: "var(--ink-faint)", done: "var(--positive)" };
+const toneColours: Record<ShownTone, string> = { needs_dan: "var(--factory-decision)", test: "var(--factory-test)", needs_you: "var(--ink-muted)", working: "var(--factory-working)", queued: "var(--factory-queued)", done: "var(--factory-done)" };
 
 /** Work only spins while a task is running: a claim on its own is not a running agent. */
 function State({ item }: { item: ShownItem }) {
   const { tone } = item;
-  const [status, icon] = tone === "needs_dan" ? ["critical", <WarningCircle weight="fill" aria-hidden="true" />]
-    : tone === "test" ? ["info", <TestTube weight="fill" aria-hidden="true" />]
+  const [status, icon] = tone === "needs_dan" ? ["decision", <WarningCircle weight="fill" aria-hidden="true" />]
+    : tone === "test" ? ["test", <TestTube weight="fill" aria-hidden="true" />]
     : tone === "needs_you" ? ["idle", <Question aria-hidden="true" />]
-    : tone === "working" ? item.running ? ["caution jv-status--live", <CircleNotch aria-hidden="true" />] : ["caution", <CircleHalf aria-hidden="true" />]
-    : tone === "done" ? ["positive", <CheckCircle weight="fill" aria-hidden="true" />] : ["idle", <Circle aria-hidden="true" />];
+    : tone === "working" ? item.running ? ["working jv-status--live", <CircleNotch aria-hidden="true" />] : ["working", <CircleHalf aria-hidden="true" />]
+    : tone === "done" ? ["done", <CheckCircle weight="fill" aria-hidden="true" />] : ["queued", <Circle aria-hidden="true" />];
   return <span className={"jv-status jv-status--" + status}>{icon}{toneNames[tone]}</span>;
 }
-/** Failing checks are red only when a decision waits on Dan; otherwise the Factory is still on it. */
+/** Failing checks take the decision colour only when a decision waits on Dan; otherwise the Factory is still on it. */
 function Checks({ item }: { item: ShownItem }) {
   const checks = item.pr?.checks;
   if (!checks) return <span className="jv-faint" title="No pull request yet">–</span>;
   const [status, icon, name] = checks === "passing" ? ["positive", <CheckCircle weight="fill" aria-hidden="true" />, "Passing"]
-    : checks === "failing" ? [item.tone === "needs_dan" ? "critical" : "idle", <XCircle weight="fill" aria-hidden="true" />, "Failing"]
+    : checks === "failing" ? [item.tone === "needs_dan" ? "decision" : "idle", <XCircle weight="fill" aria-hidden="true" />, "Failing"]
     : checks === "pending" ? ["idle", <Clock aria-hidden="true" />, "Pending"] : ["idle", <Circle aria-hidden="true" />, "None"];
   return <span className={"jv-status jv-status--" + status}>{icon}{name}</span>;
 }

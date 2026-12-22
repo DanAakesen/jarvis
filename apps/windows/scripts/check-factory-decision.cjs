@@ -60,9 +60,9 @@ const setup = async () => {
                 task: document.querySelector('.jv-ftask')?.getAttribute('data-factory-task') ?? null,
                 kind: section?.getAttribute('aria-label') ?? null,
                 text: section?.textContent ?? '',
-                red: !!section?.querySelector('.jv-status--critical'),
-                blue: !!section?.querySelector('.jv-status--info'),
-                pageRed: !!document.querySelector('.jv-ftask :is(.jv-status--critical, .is-critical, .is-needs_dan)'),
+                red: !!section?.querySelector('.jv-status--decision'),
+                blue: !!section?.querySelector('.jv-status--test'),
+                pageRed: !!document.querySelector('.jv-ftask :is(.jv-status--decision, .jv-status--critical, .is-critical, .is-needs_dan)'),
                 retry: button ? button.disabled ? 'busy' : 'ready' : 'none',
             };
         },

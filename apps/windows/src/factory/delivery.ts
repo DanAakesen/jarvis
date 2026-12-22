@@ -51,8 +51,8 @@ export function ballOf(task: Job, status: Delivery | null): Ball {
   if (status?.canMerge || task.state === "Paused") return "you";
   return agentRunning(task) ? "run" : "wait";
 }
-/** A failed or blocked mark is red only when it waits on Dan's decision; otherwise it is the Factory's to fix. */
-export const calm = (tone: string, decision = false) => tone === "critical" && !decision ? "idle" : tone;
+/** A failed or blocked mark takes the decision colour only when it waits on Dan's decision; otherwise it is the Factory's to fix. */
+export const calm = (tone: string, decision = false) => tone !== "critical" ? tone : decision ? "decision" : "idle";
 
 /** The floor: one row per task, furthest along first, oldest first within a step. A task waiting for Dan's test is that before anything else. */
 export function floorRows(tasks: Job[], statuses: Record<string, Delivery | null | undefined>, isTest: (task: Job) => boolean = () => false): FloorRow[] {

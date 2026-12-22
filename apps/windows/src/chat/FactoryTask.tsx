@@ -105,7 +105,7 @@ function timing(task: Job): [string, string] {
 export const stateName = (state: string) => titleCase(state).replace(/ [A-Z]/g, letter => letter.toLowerCase());
 const compact = (n: number) => n >= 1000 ? Math.round(n / 1000).toLocaleString() + "k" : String(n);
 const stamp = (iso: string) => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-export const stateTone = (state: string) => state === "Running" || state === "PauseRequested" ? "caution" : state === "Done" ? "positive" : "idle";
+export const stateTone = (state: string) => state === "Running" || state === "PauseRequested" ? "working" : state === "Done" ? "done" : state === "Queued" ? "queued" : "idle";
 
 /** One task: its facts, the delivery rail, the request, the event stream and every control the task's state allows.
  *  With onOpen it is the Floor's side panel and offers to open the task in full. */
@@ -167,7 +167,7 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
     <div className="jv-ftask__body jv-scroll">
       {read.error && <FactoryState read={read} what="the task" />}
       {(waiting || unavailable || lastRead || overview.labelsError) && <section className="jv-ftask__part" aria-label={waiting ? "Needs you" : "Decision status"}>
-        <div className="jv-row jv-wrap"><span className={"jv-status jv-status--" + (decision ? "critical" : waiting?.tone === "test" ? "info" : "idle")} title={failure.current?.error ?? overview.labelsError}><i className="jv-led" />{waiting ? toneNames[waiting.tone] : unavailable ? "Decision status unavailable" : overview.labelsError ? "Test status unavailable" : "No decision open"}</span>
+        <div className="jv-row jv-wrap"><span className={"jv-status jv-status--" + (decision ? "decision" : waiting?.tone === "test" ? "test" : "idle")} title={failure.current?.error ?? overview.labelsError}><i className="jv-led" />{waiting ? toneNames[waiting.tone] : unavailable ? "Decision status unavailable" : overview.labelsError ? "Test status unavailable" : "No decision open"}</span>
           {lastRead && <span className="jv-fresh is-stale">{lastRead}</span>}
           {(unavailable || lastRead || overview.labelsError) && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="Retry decision status" disabled={overview.loading} onClick={overview.refresh}>Retry</button>}</div>
         {waiting && <p>{waiting.action}</p>}</section>}

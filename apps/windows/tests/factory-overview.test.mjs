@@ -69,7 +69,7 @@ test("One decision and one technical failure give one thing that needs Dan, and 
   assert.equal(waitingFor(overview, { id: "99", issueNumber: 42 }).issue.number, 42, "the same issue under another task");
   assert.equal(waitingFor(overview, { id: "31", issueNumber: 37 }), undefined);
   assert.equal(waitingFor(undefined, { id: "32" }), undefined);
-  assert.deepEqual([calm("critical", true), calm("critical"), calm("success")], ["critical", "idle", "success"]);
+  assert.deepEqual([calm("critical", true), calm("critical"), calm("success")], ["decision", "idle", "success"]);
 });
 
 test("Three issues labelled awaiting-test are three tests, not decisions, failures or work, despite needs-decision", () => {

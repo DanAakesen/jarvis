@@ -7,6 +7,7 @@ import { useMemo, useCallback, useEffect, useRef, useState } from "react";
 import { chooseDensity, followShared, readDensity, sharedDensity, watchDensityChoice } from "../design/density.mjs";
 import { themesText } from "../design/themes.mjs";
 import { designed, isColour, ownTheme } from "../design/own-theme.mjs";
+import { factoryColours, factoryTokens } from "../design/factory-colours.mjs";
 import { nearestTheme, sameColour } from "../design/theme.mjs";
 
 const material = {type:"integer", minimum:0, maximum:100};
@@ -23,10 +24,12 @@ const preview: AppearanceProfile = {
       motion:{type:"string",enum:["full","calm","reduced"]},density:{type:"string",enum:["compact","cosy","standard","spacious"]},"opening-screen":{type:"boolean"},"background-motion":{type:"boolean"},
       themes:{type:"array"},"theme-id":{type:["string","null"]} }}
 };
+for (const {key,value} of factoryColours) { preview.effective[key]=value; preview.options.fields[key]=color; }
 const native = window.jarvisWindow;
 // The theme list is compared by what it holds, so the order of its keys or the case of a colour is no difference.
 const normalized=(value:AppearanceValue|undefined)=>Array.isArray(value)?themesText(value):
   typeof value==="string"&&/^#[a-f0-9]{6}$/i.test(value)?value.toUpperCase():value??null;
+export const conflictMessage="Choose which changes to keep.";
 function conflicts(changes:AppearanceValues,base:AppearanceValues,remote:AppearanceValues){
   return Object.keys(changes).filter(k=>normalized(remote[k])!==normalized(base[k])&&
     normalized(remote[k])!==normalized(changes[k]));
@@ -86,6 +89,8 @@ export function useAppearance() {
    *  device may have changed), so those are merged rather than refused as a clash. */
   async function save(changes:AppearanceValues,showNow=false,rebase?:(current:AppearanceValues)=>AppearanceValues) {
     const before=profile;
+    // What the account is last known to hold. A failed save goes back to this, not to what was shown before the save.
+    let shared=before;
     const shown=showNow?Object.fromEntries(Object.entries(changes).filter(([,v])=>v!==null)):null;
     const withShown=(data:AppearanceProfile)=>shown?{...data,effective:{...data.effective,...shown}}:data;
     if(writing.current)throw Error("Wait for the current save to finish.");
@@ -98,12 +103,13 @@ export function useAppearance() {
           if(run!==sequence.current||!("data" in result)||!result.data?.appearance||
             !result.data.effective||!result.data.options?.fields||!Array.isArray(result.data.options.orbPresets))
             throw Error("Could not verify Appearance. Your edits are still here.");
+          shared=result.data;
           setProfile(keep?withShown(result.data):result.data);etag.current=result.etag??undefined;setError("");
           return result.data.appearance;
         };
         const current=await read(true);
         if(rebase){const fresh=rebase(current);for(const k of Object.keys(fresh))baseline[k]=current[k]??null;changes={...changes,...fresh};}
-        if(conflicts(changes,baseline,current).length)throw Error("Choose which changes to keep.");
+        if(conflicts(changes,baseline,current).length)throw Error(conflictMessage);
         const patch=Object.fromEntries(Object.entries(changes).filter(([k,v])=>normalized(v)!==normalized(current[k])));
         if(Object.keys(patch).length){
           await native.saveAppearance(patch);
@@ -119,7 +125,7 @@ export function useAppearance() {
         for(const [key,value] of Object.entries(changes)) { if(value===null) delete saved[key]; else saved[key]=value; }
         setProfile({...preview,appearance:saved,effective:{...preview.effective,...saved}});
       }
-    } catch(e) {if(shown&&before)setProfile(before);throw e;}
+    } catch(e) {if(shown&&shared)setProfile(shared);throw e;}
     finally {writing.current=false;setSaving(false);}
   }
   // A density picked anywhere (Appearance, a table's menu) is shown at once on this PC and saved to the account.
@@ -162,6 +168,7 @@ export function useTheme(profile:AppearanceProfile | null) {
     const mode=()=>{
       const now=v.theme==="system"?(system.matches?"light":"dark"):v.theme==="light"?"light":"dark";
       root.dataset.theme=now;sheet.textContent=ownTheme({...colours,mode:now});
+      for(const [key,value] of Object.entries(factoryTokens(v,now))) root.style.setProperty(key,value);
     };
     mode();system.addEventListener("change",mode);
     const data:Record<string,string>={jvTheme:theme, backgroundMotion:String(v["background-motion"] !== false), background:v.background==="daylight-studio"?"daylight-studio":"living-aurora"};
@@ -179,6 +186,7 @@ export function useTheme(profile:AppearanceProfile | null) {
     // 24 is the design's own corners. The corners follow the setting once it has been saved.
     if(typeof saved.radius==="number") props["--finish-radius"]=String(Math.min(48,Math.max(0,saved.radius))/24);
     for(const [key,value] of Object.entries(props)) root.style.setProperty(key,value);
-    return ()=>{sheet.remove();delete root.dataset.theme;Object.keys(data).forEach(key=>{delete root.dataset[key];});system.removeEventListener("change",mode);Object.keys(props).forEach(key=>root.style.removeProperty(key));};
+    return ()=>{sheet.remove();delete root.dataset.theme;Object.keys(data).forEach(key=>{delete root.dataset[key];});system.removeEventListener("change",mode);Object.keys(props).forEach(key=>root.style.removeProperty(key));
+      Object.keys(factoryTokens(v,"dark")).forEach(key=>root.style.removeProperty(key));};
   },[profile]);
 }

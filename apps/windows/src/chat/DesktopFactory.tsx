@@ -65,15 +65,15 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
         <header className="jv-panel__head"><h3>{name}</h3><span className="jv-count">{cards.length}</span><span className="jv-grow" />
           <CopyAction label={name + " issues"} disabled={!cards.length} value={() => copyIssues(cards.map(card => ({ card, lane: id })))} /></header>
         <div className="jv-kb__list jv-scroll">
-          {testing > 0 && <div className="jv-row jv-wrap">{deciding > 0 && <Status state="critical">{deciding} to decide</Status>}<Status state="info">{testing} awaiting test</Status></div>}
+          {testing > 0 && <div className="jv-row jv-wrap">{deciding > 0 && <Status state="decision">{deciding} to decide</Status>}<Status state="test">{testing} awaiting test</Status></div>}
           {cards.map(({ issue, pr, task }) => {
             const test = needsTest(issue), decide = !test && id === "needs_dan", running = !test && !!task && agentRunning(task);
             return <article key={issue.number} className={"jv-kb__card" + (test ? " is-test" : decide ? " is-you" : running ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
-              <div className="jv-row jv-wrap"><em>#{issue.number}</em>{(test || decide) && <Status state={test ? "info" : "critical"}>{test ? toneNames.test : toneNames.needs_dan}</Status>}{task && <span className="jv-fac-tag">{titleCase(task.agent)}</span>}
+              <div className="jv-row jv-wrap"><em>#{issue.number}</em>{(test || decide) && <Status state={test ? "test" : "decision"}>{test ? toneNames.test : toneNames.needs_dan}</Status>}{task && <span className="jv-fac-tag">{titleCase(task.agent)}</span>}
                 <span className="jv-row jv-end"><GitHubLink repo={project.repo} kind="issues" id={issue.number} />{pr && <GitHubLink repo={project.repo} kind="pull" id={pr.number} />}</span></div>
               {task ? <button type="button" className="jv-link" aria-label={"Open task " + issue.title} onClick={() => onOpen(task.id)}><b>{issue.title}</b></button> : <b>{issue.title}</b>}
               {!test && task?.activity && <small className={running ? "jv-wait" : undefined}>{task.activity}</small>}
-              {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={decide ? tone(pr.checks) : calm(tone(pr.checks))}>{pr.checks}</Status></small>}
+              {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={calm(tone(pr.checks), decide)}>{pr.checks}</Status></small>}
               {issue.blockedBy.length > 0 && <small><Warning size={12} aria-hidden="true" />Blocked by {issue.blockedBy.map(n => "#" + n).join(", ")}</small>}
               {issue.labels.length > 0 && <IssueLabels labels={issue.labels} />}
             </article>;

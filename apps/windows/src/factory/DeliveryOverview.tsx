@@ -34,11 +34,11 @@ export function useFactoryOverview(account: string | null, project: string, enab
 }
 
 const dot = (tone: ShownTone, none?: boolean) => <i className={"jv-dlv__dot is-" + tone + (none ? " is-none" : "")} aria-hidden="true" />;
-const statusClass = { needs_dan: "critical", test: "info", needs_you: "idle", working: "caution", queued: "idle", done: "positive" } as const;
+const statusClass = { needs_dan: "decision", test: "test", needs_you: "idle", working: "working", queued: "queued", done: "done" } as const;
 const Tone = ({ tone }: { tone: ShownTone }) => <span className={"jv-status jv-status--" + statusClass[tone]}>{dot(tone)}{toneNames[tone]}</span>;
 
-/** The seven steps as one small track. Done is green, the step in progress takes the colour of the item (blue and hollow for a test),
- *  a step that needs a decision is red with a diamond. */
+/** The seven steps as one small track. Done and the step in progress take their Factory colours (hollow for a test),
+ *  a step that needs a decision is a diamond. */
 function Track({ item }: { item: ShownItem }) {
   if (!item.steps.length) return <span className="jv-dlv__track is-none" aria-hidden="true" />;
   return <span className={"jv-dlv__track is-" + item.tone} role="img" aria-label={progress(item) ?? toneNames[item.tone]}>
