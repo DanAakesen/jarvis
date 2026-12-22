@@ -227,6 +227,7 @@ interface PendingChatFollowUp {
   readonly message: ConversationSteeringMessage;
   readonly fastPathReply?: string;
   readonly fastPathNote?: string;
+  readonly subject?: AttachedSubject | null;
 }
 
 interface ActiveChatTurn {
@@ -477,6 +478,16 @@ return {
       owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds),
       ...(turnId === undefined ? {} : { turnId }),
     } } : {};
+    // Resolved before anything is stored: a changed item refuses the message rather than being swapped for another.
+    const resolveInboxSubject = async (ref: InboxSubjectRef) => app.proactiveConversationContext
+      ? app.proactiveInboxView?.resolveSubject(ref, AbortSignal.timeout(5_000)).catch(() => undefined)
+      : undefined;
+    // History only, so a failed marker never fails an accepted message.
+    const markAsked = (owner: string | undefined, subject: AttachedSubject | null | undefined) => {
+      if (!owner || !subject?.finding) return;
+      void app.proactiveConversationContext?.markAsked?.(owner, subject.finding.itemId)
+        .catch(() => app.log.warn('proactive.asked_marker_failed'));
+    };
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
     // A stop is acknowledged at once, but the session is reusable only when the turn has unwound and left `activeTurns`: work that
     // ignores the abort finishes first and its answer is never stored. Until then the turn is stopping, and neither a new turn nor
@@ -805,14 +816,10 @@ return {
       if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
         return reply.code(409).send({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
       }
-      // Resolved before anything is stored: a changed item refuses the message rather than being swapped for another.
       let attachedSubject: AttachedSubject | null | undefined = request.body.inboxSubject === null ? null : undefined;
       if (request.body.inboxSubject) {
         if (!owner || !piRequested) return reply.code(400).send({ error: 'invalid_request' });
-        const resolved = app.proactiveConversationContext
-          ? await app.proactiveInboxView?.resolveSubject(request.body.inboxSubject, AbortSignal.timeout(5_000))
-            .catch(() => undefined)
-          : undefined;
+        const resolved = await resolveInboxSubject(request.body.inboxSubject);
         if (resolved === 'stale') return reply.code(409).send({ error: 'stale_subject' });
         if (!resolved) return reply.code(503).send({ error: 'subject_unavailable' });
         attachedSubject = resolved;
@@ -923,6 +930,7 @@ return {
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
+      markAsked(owner, attachedSubject);
       if (owner && requestView) app.workContext?.noteRequest(owner, userMessage.id, requestView);
       activeTurn.consumedThrough = userMessage.id;
       let agentVisualContext = visualContext;
@@ -1397,6 +1405,9 @@ return {
               turnFastPathReply = nextFollowUp.fastPathReply;
               turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
               turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
+              // A steer continues the turn's attached item unless it attaches another one.
+              if (nextFollowUp.subject) attachedSubject = nextFollowUp.subject;
+              else if (nextFollowUp.subject === null) attachedSubject ??= null;
               isSteering = true;
               activeTurn.roundController = null;
               continue;
@@ -1540,15 +1551,24 @@ return {
 
     app.post<{
       Params: { sessionId: string };
-      Body: { text: string; draftRevision?: number; submissionId?: string };
+      Body: { text: string; inboxSubject?: InboxSubjectRef | null; draftRevision?: number; submissionId?: string };
     }>('/conversation/sessions/:sessionId/steer', {
-      preValidation: async (request, reply) => rejectCoercedDraftRevision(request, reply),
+      preValidation: async (request, reply) => {
+        if (rejectCoercedDraftRevision(request, reply)) return reply;
+        const body: unknown = request.body;
+        if (body && typeof body === 'object' && Object.hasOwn(body, 'inboxSubject') &&
+            !inboxSubjectSchema.nullable().safeParse((body as Record<string, unknown>).inboxSubject).success) {
+          return reply.code(400).send({ error: 'invalid_request' });
+        }
+      },
       schema: {
         params: { type: 'object', properties: { sessionId: idSchema }, required: ['sessionId'], additionalProperties: false },
         body: {
           type: 'object',
           properties: {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
+            // Validated strictly in preValidation, as on send.
+            inboxSubject: {},
             draftRevision: draftRevisionSchema,
             submissionId: submissionIdSchema,
           },
@@ -1571,7 +1591,15 @@ return {
       const submission = submissionScope(request, request.body.submissionId);
       const priorSteer = await priorSubmission(submission, text, []);
       if (priorSteer) return reply.code(409).send(priorSteer);
-      // Read only after the receipt lookup: the turn can finish or be replaced while it waits, and nothing may await before the write is queued.
+      let subject: AttachedSubject | null | undefined = request.body.inboxSubject === null ? null : undefined;
+      if (request.body.inboxSubject) {
+        if (!owner) return reply.code(400).send({ error: 'invalid_request' });
+        const resolved = await resolveInboxSubject(request.body.inboxSubject);
+        if (resolved === 'stale') return reply.code(409).send({ error: 'stale_subject' });
+        if (!resolved) return reply.code(503).send({ error: 'subject_unavailable' });
+        subject = resolved;
+      }
+      // Read only after the lookups: the turn can finish or be replaced while they wait, and nothing may await before the write is queued.
       const activeTurn = activeTurns.get(sessionId);
       const steerSubmission = activeTurn?.runtimeTest ? undefined : submission;
       const target = request.headers['x-jarvis-turn-id'];
@@ -1592,6 +1620,7 @@ return {
           ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
         });
       }
+      if (subject && activeTurn.runtimeTest) return reply.code(400).send({ error: 'invalid_request' });
       // Register the write before yielding so a response finishing concurrently waits for admitted steering.
       const write = activeTurn.steeringWrites.then(async () => {
         const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null,
@@ -1628,11 +1657,12 @@ return {
               }
               activeTurn.pendingFollowUps.push({
                 message: saved,
+                ...(subject === undefined ? {} : { subject }),
                 ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),
                 fastPathNote: stopOutcome.note,
               });
             } else {
-              activeTurn.pendingFollowUps.push({ message: saved });
+              activeTurn.pendingFollowUps.push({ message: saved, ...(subject === undefined ? {} : { subject }) });
             }
           }
         } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {
@@ -1652,6 +1682,7 @@ return {
         throw error;
       }
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
+      markAsked(owner, subject);
       return reply.code(202).send({ ...message, sourceTurnId: activeTurn.rootMessageId,
         ...(steerSubmission ? { submissionId: steerSubmission.id } : {}) });
     });

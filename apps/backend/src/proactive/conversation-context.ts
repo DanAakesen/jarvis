@@ -16,6 +16,9 @@ export interface OpenedFindingSnapshot {
 export interface ConversationSelectionStore {
   read(): Promise<ConversationSelection | undefined>;
   select(selection: ConversationSelection): Promise<boolean>;
+  /** Removes the selection only while it still points at this item; false when it does not. */
+  clear(itemId: string): Promise<boolean>;
+  markAsked(itemId: string, at: Date): Promise<void>;
 }
 /** Exactly the Inbox item Dan attached to one message. It replaces the hidden selection and is never swapped. */
 export interface AttachedSubject {
@@ -25,6 +28,10 @@ export interface AttachedSubject {
 }
 export interface ProactiveConversationContext {
   select(owner: string, itemId: string): Promise<boolean>;
+  /** Dan removed the item: it stops being context. False only for another owner or a malformed ID. */
+  clear?(owner: string, itemId: string): Promise<boolean>;
+  /** Keeps the "asked in Chat" history for a finding sent as the attached item. */
+  markAsked?(owner: string, itemId: string): Promise<void>;
   /** `subject: null` comes from a client that shows what is attached and has nothing attached. */
   read(owner: string, options?: { readonly subject: AttachedSubject | null }): Promise<string | undefined>;
   openedFinding?(owner: string, messageId?: string): Promise<OpenedFindingSnapshot | undefined>;
@@ -109,6 +116,14 @@ export function createProactiveConversationContext(
       // Refresh an already-running voice session without creating a response or history row.
       await Promise.all([...listeners].map(listener => listener()));
       return true;
+    },
+    async clear(owner, itemId) {
+      if (!owned(owner) || !uuid.test(itemId)) return false;
+      if (await selections.clear(itemId)) await Promise.all([...listeners].map(listener => listener()));
+      return true;
+    },
+    async markAsked(owner, itemId) {
+      if (owned(owner) && uuid.test(itemId)) await selections.markAsked(itemId, now());
     },
     async read(owner, options) {
       if (!owned(owner)) return undefined;

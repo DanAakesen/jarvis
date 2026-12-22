@@ -282,6 +282,12 @@ it('marks only a selected finding as asked in Chat and keeps that fact separate 
   ]);
   await items.upsertFinding({ ...input, dueAt: '2026-11-11T09:00:00.000Z' });
   expect(await items.list('asked_in_chat', 1, new Date())).toEqual([]);
+  // Attaching the item to a Chat message marks it again; removing it clears only the matching selection.
+  await handoff.markAsked!(owner, item.id);
+  expect((await items.get(item.id, true))?.conversationState).toBe('asked_in_chat');
+  expect(await selections.clear(randomUUID())).toBe(false);
+  expect(await selections.clear(item.id)).toBe(true);
+  expect(await selections.read()).toBeUndefined();
 });
 
 describe('persisted Inbox nudge keys', () => {

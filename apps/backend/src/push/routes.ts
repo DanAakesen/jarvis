@@ -129,6 +129,17 @@ function createRoutes<Logger extends FastifyBaseLogger>(
       return reply.code(204).send();
     });
 
+    app.delete<{ Params: { id: string } }>('/proactive/items/:id/conversation', async (request, reply) => {
+      const owner = request.principal?.objectId;
+      if (!owner) return reply.code(401).send({ error: 'Unauthorized' });
+      if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
+      if (!app.proactiveConversationContext?.clear) return reply.code(503).send({ error: 'context_unavailable' });
+      if (!await app.proactiveConversationContext.clear(owner, request.params.id)) {
+        return reply.code(404).send({ error: 'not_found' });
+      }
+      return reply.code(204).send();
+    });
+
     app.get<{ Params: { id: string } }>('/proactive/items/:id', async (request, reply) => {
       const owner = request.principal?.objectId;
       if (!owner) return reply.code(401).send({ error: 'Unauthorized' });

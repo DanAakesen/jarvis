@@ -577,6 +577,55 @@ describe('proactive_item_feedback interactive owner PI', () => {
     }
   });
 
+  it('removes only the selection that is still current, through the real push route', async () => {
+    let stored: ConversationSelection | undefined;
+    const context = createProactiveConversationContext(
+      owner,
+      { async get(id) { return makeFinding(id === findingB ? { id } : {}); } },
+      {
+        async read() { return stored; },
+        async select(selection) { stored = selection; return true; },
+        async clear(itemId) {
+          if (stored?.itemId !== itemId) return false;
+          stored = undefined;
+          return true;
+        },
+        async markAsked() {},
+      },
+    );
+    const refresh = vi.fn(async () => {});
+    context.subscribe!(refresh);
+    const app = Fastify();
+    app.decorate('proactiveConversationContext', context);
+    app.addHook('preHandler', async (req) => {
+      const caller = req.headers['x-test-owner'];
+      if (typeof caller === 'string') req.principal = { objectId: caller } as never;
+    });
+    registerPushRoutes(app, true, () => ({ store: {} as never, publicOrigin: 'https://jarvis.test' }));
+    const remove = async (itemId: string, caller?: string) => (await app.inject({
+      method: 'DELETE', url: `/proactive/items/${itemId}/conversation`,
+      headers: caller ? { 'x-test-owner': caller } : {},
+    })).statusCode;
+    try {
+      expect(await context.select(owner, findingA)).toBe(true);
+      refresh.mockClear();
+      expect(await remove(findingA)).toBe(401);
+      expect(await remove(findingA, otherOwner)).toBe(404);
+      expect(await remove('not-an-id', owner)).toBe(404);
+      expect(await remove(findingB, owner)).toBe(204);
+      expect(stored?.itemId).toBe(findingA);
+      expect(refresh).not.toHaveBeenCalled();
+
+      expect(await remove(findingA, owner)).toBe(204);
+      expect(stored).toBeUndefined();
+      expect(await context.openedFinding!(owner)).toBeUndefined();
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(await remove(findingA, owner)).toBe(204);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('acts on the subject attached to the message, never on the hidden selection', async () => {
     const context = createProactiveConversationContext(
       owner,

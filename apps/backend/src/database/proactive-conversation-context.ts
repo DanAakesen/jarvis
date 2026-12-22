@@ -39,5 +39,20 @@ export function createSqlConversationSelectionStore(
           SELECT CAST(1 AS bit) AS selected;`);
       return recordset[0]?.selected === true;
     },
+    async clear(itemId) {
+      const { rowsAffected } = await pool.request()
+        .input('owner', sql.UniqueIdentifier, ownerObjectId)
+        .input('item', sql.UniqueIdentifier, itemId)
+        .query('DELETE FROM dbo.proactive_conversation_context WHERE owner_object_id = @owner AND item_id = @item;');
+      return (rowsAffected[0] ?? 0) > 0;
+    },
+    async markAsked(itemId, at) {
+      await pool.request()
+        .input('owner', sql.UniqueIdentifier, ownerObjectId)
+        .input('item', sql.UniqueIdentifier, itemId)
+        .input('at', sql.DateTime2, at)
+        .query(`UPDATE dbo.proactive_items SET asked_in_chat_at = COALESCE(asked_in_chat_at, @at)
+          WHERE owner_object_id = @owner AND id = @item AND kind = N'finding';`);
+    },
   };
 }

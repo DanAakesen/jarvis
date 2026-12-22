@@ -627,15 +627,19 @@ A card is `{id: "capture:<id>" | "finding:<uuid>", title, reason, source, create
 
 Actions keep their existing routes. A capture card: Done is `POST /inbox/items/:id/close` and the thumbs are `POST /inbox/items/:id/feedback`, both with `expectedSha` from `GET /inbox/items/:id`; snoozing or dismissing its reminder is `POST /proactive/items/:findingId/feedback`. A finding card uses `POST /proactive/items/:id/feedback` and add to Tasks.
 
-`POST /conversation/sessions/:sessionId/turns` takes the optional `inboxSubject`:
+`POST /conversation/sessions/:sessionId/turns` and `/steer` take the optional `inboxSubject`:
 
-| Value | Meaning |
-| --- | --- |
-| absent | Older behaviour: the last opened finding (24 hours) can be Chat context. |
-| `null` | The client shows no attached item. The hidden selection is ignored by the reply and by finding feedback; a recent proactive Chat message still counts. |
-| a card's `subject` | Only that item is what "this" means, even if something newer arrived. |
+| Value | On a new message | On a steer |
+| --- | --- | --- |
+| absent | Older behaviour: the last opened finding (24 hours) can be Chat context. | The running turn's item stays. |
+| `null` | The client shows no attached item. The hidden selection is ignored by the reply and by finding feedback; a recent proactive Chat message still counts. | The running turn's item stays; a turn without one ignores the hidden selection from here. |
+| a card's `subject`, verbatim | Only that item is what "this" means, even if something newer arrived. | Replaces the item for this follow-up and later ones. |
 
-Errors store nothing: 400 `invalid_request` (also an object together with `mailSelection` or `homeBriefingRef`), 409 `stale_subject` (the item changed or is gone: reload it and let Dan decide), 503 `subject_unavailable` (retry). Show the subject as a removable chip in the composer, never send on attach, send `null` when there is no chip and clear the chip once the message is accepted. Steer takes no subject, so with a chip wait out 409 `chat_turn_active`.
+Errors store nothing: 400 `invalid_request` (also an object together with `mailSelection` or `homeBriefingRef`), 409 `stale_subject` (the item changed or is gone: reload it and let Dan decide), 503 `subject_unavailable` (retry). A retry with the same `submissionId` returns the original receipt even if the item has changed since. Show the subject as a removable chip in the composer, never send on attach, send `null` when there is no chip, keep the chip on an error and clear it once the message is accepted. An accepted message with a finding sets its `asked_in_chat` marker, so Chat needs no handoff call.
+
+Removing the chip is local for Chat. `DELETE /proactive/items/{findingId}/conversation` also forgets the handoff selection that Voice and older clients use: 204 even when that finding was not selected (nothing else is cleared), 404 `not_found` for a malformed ID, 503 `context_unavailable`. A running Voice session drops it.
+
+Offer the chip only for a card returned by these routes. A server without them answers 404 to `GET /proactive/inbox` and silently ignores `inboxSubject`: keep the `POST …/conversation` handoff there and show no chip. Do not cache this across launches. The chip is per device (it is not part of the shared draft), and notification payloads are unchanged. A capture without a linked finding cannot be attached to Voice.
 
 When `GET /pi/brain` returns `lastWake.costStatus` as `unverified`, the wake has no priced amount. Budget state includes conservative reserves, which are excluded from displayed spend.
 

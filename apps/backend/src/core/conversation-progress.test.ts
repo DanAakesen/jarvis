@@ -185,14 +185,18 @@ describe('chat progress events', () => {
 
     const ref = (revision: string) => ({ kind: 'finding' as const, id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: revision.repeat(64) });
     const attached = { data: { kind: 'finding', title: 'Renew passport' } };
+    const other = { data: { kind: 'finding', title: 'Flight check-in' }, finding: { itemId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } };
     const resolveSubject = vi.fn(async (input: { revision: string }) => {
       if (input.revision.startsWith('e')) throw new Error('vault down');
-      return input.revision.startsWith('a') ? attached : 'stale' as const;
+      return input.revision.startsWith('a') ? attached : input.revision.startsWith('c') ? other : 'stale' as const;
     });
     const read = vi.fn(async () => 'ctx');
     const release = vi.fn();
     const bindTurn = vi.fn(() => release);
+    const markAsked = vi.fn(async () => {});
     let cancel = false;
+    let steer: object | undefined;
+    let steerStatus: number | undefined;
     const appRef: { current?: ReturnType<typeof buildApp> } = {};
     const post = (url: string, payload?: object) => appRef.current!.inject({
       method: 'POST', url, ...(payload ? { payload } : {}),
@@ -201,6 +205,11 @@ describe('chat progress events', () => {
     const agent: ConversationAgent = {
       stream: async function* () {
         if (cancel) await post(`/conversation/sessions/7/turns/${messages.at(-1)!.id}/cancel`);
+        if (steer) {
+          const payload = { text: 'And this?', ...steer };
+          steer = undefined;
+          steerStatus = (await post('/conversation/sessions/7/steer', payload)).statusCode;
+        }
         yield 'ok';
       },
     };
@@ -208,7 +217,7 @@ describe('chat progress events', () => {
       modules: [createConversationModule()],
       auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
       conversationStore: store, piAgent: agent,
-      proactiveConversationContext: { read, bindTurn },
+      proactiveConversationContext: { read, bindTurn, markAsked },
       proactiveInboxView: { resolveSubject } as never,
     });
     appRef.current = app;
@@ -247,5 +256,35 @@ describe('chat progress events', () => {
     const cancelled = await send({ inboxSubject: ref('a') });
     expect(cancelled.body).toContain('"code":"stopped"');
     expect(release).toHaveBeenCalledTimes(3);
+
+    cancel = false;
+    const steered = async (sent: object, added: object) => {
+      read.mockClear();
+      bindTurn.mockClear();
+      steer = added;
+      expect((await send(sent)).statusCode).toBe(200);
+      return steerStatus;
+    };
+    // A steer keeps the running turn's item unless it attaches another one.
+    for (const added of [{}, { inboxSubject: null }]) {
+      expect(await steered({ inboxSubject: ref('a') }, added)).toBe(202);
+      expect(read.mock.calls).toEqual([[owner, { subject: attached }], [owner, { subject: attached }]]);
+    }
+    expect(markAsked).not.toHaveBeenCalled();
+    expect(await steered({ inboxSubject: ref('a') }, { inboxSubject: ref('c') })).toBe(202);
+    expect(read.mock.calls).toEqual([[owner, { subject: attached }], [owner, { subject: other }]]);
+    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String), other);
+    expect(markAsked).toHaveBeenCalledExactlyOnceWith(owner, other.finding.itemId);
+
+    const before = messages.length;
+    expect(await steered({ inboxSubject: ref('a') }, { inboxSubject: ref('b') })).toBe(409);
+    expect(messages).toHaveLength(before + 2);
+    expect(read).toHaveBeenCalledTimes(1);
+
+    expect(await steered({}, { inboxSubject: null })).toBe(202);
+    expect(read.mock.calls).toEqual([[owner], [owner, { subject: null }]]);
+    expect(await steered({}, {})).toBe(202);
+    expect(read.mock.calls).toEqual([[owner], [owner]]);
+    expect(bindTurn).not.toHaveBeenCalled();
   });
 });
