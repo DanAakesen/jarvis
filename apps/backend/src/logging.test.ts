@@ -913,6 +913,8 @@ describe('structured log export', () => {
     ['voice.live_entry.proactive_context_unavailable', { failure: 'timeout' }],
     ['voice.live_entry.offer', { scope: 'windows', outcome: 'denied', reason: 'windows_context_unavailable' }],
     ['voice.live_entry.windows_context', { scope: 'windows', outcome: 'bound', why: 'shared_tab' }],
+    ['voice.live_entry.offer', { scope: 'iphone', outcome: 'denied', reason: 'stale_briefing' }],
+    ['voice.live_entry.home_briefing', { scope: 'iphone', outcome: 'stale', where: 'ask' }],
     ['voice.live_entry.answer_stored', { outcome: 'stored' }],
     ['voice.live_entry.answer_stored', { outcome: 'failed', failure: 'TypeError' }],
     ['voice.live_entry.shared_view', { stage: 'share', epoch: 1, source: 'camera', state: 'started' }],

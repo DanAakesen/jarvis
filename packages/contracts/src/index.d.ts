@@ -62,9 +62,27 @@ export declare const appearanceDefaults: Readonly<{
   theme: 'system'; accent: '#FFB45C'; 'accent-secondary': '#5F9FF9'; 'card-glow': 'primary';
   'card-glow-color': '#FFB45C'; gradient: 85; frost: 60; glass: 48;
   'app-icon': 'orange'; 'opening-screen': true; 'background-motion': true;
-  background: 'living-aurora'; glow: 1; motion: 'full'; radius: 24; density: 'cosy';
+  background: 'living-aurora'; backdrop: 'dots'; glow: 1; motion: 'full'; radius: 24; density: 'cosy';
   themes: readonly AppearanceTheme[];
 }>;
+
+export type BackdropMode = 'dots' | 'color' | 'image';
+export declare const backdropModes: readonly BackdropMode[];
+export declare const backdropImageRevisionPattern: string;
+export declare const backdropImageLimits: Readonly<{ uploadBytes: number; storedBytes: number; longestEdge: number; inputPixels: number }>;
+export declare const backdropContrast: Readonly<{ muted: 4.5; faint: 3 }>;
+export declare const backdropPalettes: Readonly<Record<'dark' | 'light', Readonly<{ page: string; muted: string; faint: string; worst: string }>>>;
+export declare function isBackdropRevision(value: unknown): value is string;
+export declare function isBackdropSelection(values: { backdrop?: unknown; 'backdrop-color'?: unknown; 'backdrop-image'?: unknown }): boolean;
+export declare function contrastRatio(first: string | readonly number[], second: string | readonly number[]): number;
+export declare function backdropPageAmount(worst: string, mode: 'dark' | 'light'): number;
+export declare function readableBackdropColor(color: string, mode: 'dark' | 'light'): string;
+export declare function backdropScrimOpacity(mode: 'dark' | 'light'): number;
+export declare const backdropVeilGrid: Readonly<{ longestEdge: 256; cell: 8 }>;
+export interface BackdropToneGrid { columns: number; rows: number; lightest: Uint8Array; darkest: Uint8Array }
+export interface BackdropVeil { columns: number; rows: number; alpha: Uint8Array }
+export declare function backdropToneGrid(rgba: ArrayLike<number>, width: number, height: number): BackdropToneGrid;
+export declare function backdropVeil(grid: BackdropToneGrid, mode: 'dark' | 'light'): BackdropVeil;
 
 export type AppearancePreferences = {
   theme: 'light' | 'dark' | 'system';
@@ -77,6 +95,9 @@ export type AppearancePreferences = {
   'card-glow-color'?: string;
   'surface-tint'?: string;
   background?: 'living-aurora' | 'daylight-studio';
+  backdrop?: BackdropMode;
+  'backdrop-color'?: string;
+  'backdrop-image'?: string;
   glow?: number;
   motion?: 'full' | 'calm' | 'reduced';
   radius?: number;
@@ -107,7 +128,7 @@ export interface AppearanceFieldDefinition {
 }
 export declare const appearanceFieldRegistry: Readonly<Record<keyof AppearancePreferences, AppearanceFieldDefinition>>;
 export declare const appearanceFieldSchemas: Readonly<Record<keyof AppearancePreferences, AppearanceFieldSchema>>;
-export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id')[];
+export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id' | 'backdrop-color' | 'backdrop-image')[];
 export declare function isAppearanceThemeId(value: unknown): value is string;
 export declare function isAppearanceTheme(value: unknown): value is AppearanceTheme;
 export declare function isAppearanceThemes(value: unknown): value is AppearanceTheme[];
@@ -115,7 +136,7 @@ export declare function isValidAppearanceThemeId(themeId: unknown, themes?: read
 export declare function isAppearanceFieldValue(key: string, value: unknown): boolean;
 export interface AppearanceSnapshot {
   appearance: AppearancePreferences;
-  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint' | 'theme-id'>> & Record<AppearanceSurfaceKey | 'surface-tint' | 'theme-id', string | null>;
+  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint' | 'theme-id' | 'backdrop-color' | 'backdrop-image'>> & Record<AppearanceSurfaceKey | 'surface-tint' | 'theme-id' | 'backdrop-color' | 'backdrop-image', string | null>;
   options: {
     orbPresets: typeof appearanceOrbPresets;
     builtInThemeAccents?: typeof appearanceBuiltInThemeAccents;
@@ -1595,8 +1616,61 @@ export interface FactoryBoardUpdate {
   projectId: string;
   version: number;
 }
+export const factoryOverviewTones: readonly ['needs_dan', 'working', 'queued', 'done'];
+export const factoryOverviewStepIds: readonly [
+  'queued', 'coding', 'pull_request', 'checks', 'review', 'merged', 'released',
+];
+export type FactoryOverviewTone = typeof factoryOverviewTones[number];
+export type FactoryOverviewStepId = typeof factoryOverviewStepIds[number];
+export interface FactoryOverviewStep {
+  id: FactoryOverviewStepId;
+  state: 'complete' | 'current' | 'pending' | 'needs_dan' | 'unknown';
+  detail: string | null;
+}
+export interface FactoryOverviewRollout {
+  status: 'verified' | 'pending' | 'failed' | 'unknown' | 'not_required';
+  basis: 'exact' | 'later_release' | 'no_deploy_run' | 'none';
+  sha: string | null;
+  detail: string;
+}
+export interface FactoryOverviewItem {
+  issue: { number: number; url: string; title: string };
+  taskId: string | null;
+  worker: 'Jarvis' | 'Copilot' | 'CopilotLocal' | 'Codex' | 'Dan' | null;
+  priority: 'high' | 'normal' | 'low' | null;
+  area: { name: string; source: 'label' | 'branch' | 'title' } | null;
+  milestone: string | null;
+  phase: string | null;
+  tone: FactoryOverviewTone;
+  headline: string;
+  action: string | null;
+  steps: FactoryOverviewStep[];
+  pr: { number: number; url: string; draft: boolean; checks: 'none' | 'pending' | 'passing' | 'failing' } | null;
+  rollout: FactoryOverviewRollout | null;
+  updatedAt: string;
+  evidenceAt: string;
+  stale: boolean;
+}
+export interface FactoryOverviewDrift {
+  kind: 'task_issue' | 'task_pull_request' | 'missed_event';
+  issue: number | null;
+  detail: string;
+}
+export interface FactoryOverview {
+  project: { id: string; repo: string };
+  generatedAt: string;
+  reconciledAt: string | null;
+  reason: 'request' | 'event' | 'reconcile';
+  stale: boolean;
+  doneWindowHours: number;
+  counts: { needsDan: number; working: number; queued: number; done: number; total: number };
+  items: FactoryOverviewItem[];
+  truncated: boolean;
+  drift: FactoryOverviewDrift[];
+}
 export function isFactoryBoard(value: unknown): value is FactoryBoard;
 export function isFactoryBoardUpdate(value: unknown): value is FactoryBoardUpdate;
+export function isFactoryOverview(value: unknown): value is FactoryOverview;
 export function isTaskEventRecord(value: unknown): value is TaskEventRecord;
 export function isTaskEventMessage(value: unknown): value is TaskEventMessage;
 export function isNowSseEvent(
@@ -1804,7 +1878,13 @@ export interface FactoryCleanupResponse {
 }
 
 export interface WorkStatus {
-  verdict: 'delivered' | 'in_progress' | 'needs_attention' | 'not_started';
+  /**
+   * `needs_attention` is reserved for an explicit decision Dan has to make: an open issue with the `needs-decision` label, whatever else is true
+   * of it (the Factory board's Needs Dan column counts the same issues). A failure, a stopped agent, a missing deployment record or a verified
+   * merge with the issue still open never use it on their own: those are `waiting`, `unconfirmed`, `in_progress` or `delivered`, and the
+   * failure itself stays in `pullRequests`, `deployments` and `warnings`.
+   */
+  verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'not_started';
   project: { id: string; name: string; repo: string } | null;
   issue: { number: number; url: string; title: string; state: 'open' | 'closed'; labels: string[] } | null;
   tasks: { id: string; issueNumber: number | null; title: string; state: string; activity: string | null;
@@ -1814,7 +1894,7 @@ export interface WorkStatus {
     checks: 'pending' | 'passed' | 'failed'; mergeSha: string | null;
     checkRuns?: FactoryDeliveryCheck[]; requiredChecks?: string[]; checksRequired?: boolean; deliveryHeadline?: string; flowStep?: FactoryFlowStep;
     flowStages?: FactoryFlowStage[]; baseBranch?: string; rulesVerified?: boolean }[];
-  deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown';
+  deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown' | 'not_required';
     source: 'release' | 'actions'; url: string | null }[];
   warnings: string[];
   partial: boolean;

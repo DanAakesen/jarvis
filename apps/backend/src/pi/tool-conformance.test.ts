@@ -17,7 +17,7 @@ import { goldenIntents, phraseTable } from './conformance/phrases.testkit.js';
 import { descriptionViolations, harnessManagedNames, nameViolations, schemaViolations, tokensOf } from './conformance/schema.testkit.js';
 import type { ConformanceTurn } from './conformance/mcp-client.testkit.js';
 import { executeCase, exerciseTool, openTurn, testTimeoutMs, turnKindFor, type CallableStatus } from './conformance/callable.testkit.js';
-import { recoveryWords } from './tool-telling.js';
+import { recoveryWords, unresolvedReceipt } from './tool-telling.js';
 import type { ConformanceGroup } from './conformance/types.testkit.js';
 import { largestSchemas, renderReport, renderTextTable, summarize, type ToolRow } from './conformance/report.testkit.js';
 
@@ -273,6 +273,8 @@ describe('daily reads and writes through the existing MCP door', () => {
       ['Maps', 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' }, 'find the nearest station', 'answer'],
       ['a Factory project list', 'list_projects', {}, 'which projects do I have', 'answer'],
       ['a Factory release list', 'list_releases', { projectId: '1' }, 'what releases does jarvis have', 'answer'],
+      ['Factory work in progress', 'get_work_status', { project: 'Jarvis', issueNumber: 701 }, 'what is the status of the Jarvis work', 'answer'],
+      ['Factory work delivered', 'get_work_status', { project: 'Jarvis', issueNumber: 690 }, 'is the Jarvis work delivered', 'answer'],
       ['a read no tool has declared words for', 'get_release', { releaseId: '11' }, 'is release eleven deployed', 'silent'],
     ];
 
@@ -301,6 +303,66 @@ describe('daily reads and writes through the existing MCP door', () => {
           expect(turn.grant.actions.count).toBe(0);
         } finally { turn.close(); }
       }
+    });
+
+    it('tells a work status from its own words through the real door, runs it once, and keeps an incomplete read and an unresolved write from sounding done', async () => {
+      const recorded = vi.spyOn(world.app.systemHealthDiagnostics, 'recordWork');
+      const read = async (args: Record<string, unknown>, language: 'en' | 'da', githubDown = false) => {
+        const turn = world.client.openTurn();
+        messageId += 1;
+        world.context.ownerMessage.id = String(messageId);
+        world.context.ownerMessage.text = 'what is the status of the Jarvis work';
+        turn.grant.language = language;
+        if (githubDown) world.context.down.add('github');
+        try {
+          await world.client.find(turn, 'get_work_status');
+          const call = await world.client.call(turn, 'get_work_status', args);
+          expect(call.outcome, call.raw).toBe('ok');
+          return { turn, call };
+        } finally { world.context.down.delete('github'); }
+      };
+      try {
+        for (const language of ['en', 'da'] as const) {
+          recorded.mockClear();
+          const { turn, call } = await read({ project: 'Jarvis', issueNumber: 701 }, language);
+          try {
+            const status = call.result as { issue: { title: string; url: string }; pullRequests: { url: string }[]; warnings: string[]; partial: boolean };
+            expect(status.partial).toBe(false);
+            const [receipt] = turn.grant.receipts;
+            expect(turn.grant.receipts).toHaveLength(1);
+            expect(receipt!.answer).toMatch(language === 'da' ? /^Status for Jarvis: i gang\. Issue #701 er åben\. 1 Factory-opgave: 1 kører\. Pull request #705: åben/u : /^Status for Jarvis: in progress\. Issue #701 is open\. 1 Factory task: 1 running\. Pull request #705: open/u);
+            const told = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+            expect(told).toEqual({ words: receipt!.answer, spoken: receipt!.answer, told: true, answered: true, readSucceeded: true });
+            for (const raw of [status.issue.title, status.issue.url, ...status.pullRequests.map(pull => pull.url), ...status.warnings]) {
+              if (raw) expect(told.words).not.toContain(raw);
+            }
+            expect(turn.grant.actions.count).toBe(0);
+            // Telling it again, and in the other language, never asks the tool again.
+            recoveryWords({ receipts: turn.grant.receipts, language: language === 'da' ? 'en' : 'da', unverified: false, effects: false });
+            expect(recorded).toHaveBeenCalledTimes(1);
+          } finally { turn.close(); }
+        }
+
+        for (const language of ['en', 'da'] as const) {
+          const { turn, call } = await read({ project: 'Jarvis', issueNumber: 701 }, language, true);
+          try {
+            expect(call.result).toMatchObject({ partial: true });
+            const incomplete = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+            expect(incomplete.words).toBe(language === 'da'
+              ? 'Jeg kunne ikke læse status for det arbejde i Jarvis, så jeg kan ikke sige, hvor langt det er.'
+              : "I couldn't read the status of that work in Jarvis, so I can't say where it stands.");
+            expect(incomplete.words).not.toMatch(/delivered|leveret|Status for|in progress|i gang|no sign|ingen tegn|found no|fandt ingen/u);
+
+            // A write that may or may not have happened keeps its own uncertainty beside the read, and is not hidden by it.
+            turn.grant.receipts.push(unresolvedReceipt('', 'save the note'));
+            const mixed = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+            expect(mixed.words).toContain(incomplete.words);
+            expect(mixed.words).toContain(language === 'da' ? recoveryCopy.unsure.da : 'save the note');
+            expect(mixed.words).not.toMatch(/^Done\./u);
+            expect(mixed.answered).toBe(false);
+          } finally { turn.close(); }
+        }
+      } finally { recorded.mockRestore(); }
     });
 
     it('tells a refused read as a failure, and a refused read beside a finished one as both', async () => {
