@@ -128,9 +128,10 @@ function stopWord(result) {
  * @param {(track: any, streams: any[]) => void} options.onRemote Jarvis's audio, to be played
  * @param {(ms: number, run: () => void) => () => void} options.after timer that returns its cancel
  * @param {number} [options.gatherMs] how long the offer waits for its own candidates
+ * @param {number} [options.releaseMs] how long a closed, silent connection is kept so the host and the provider can end the session before this PC leaves it
  * @param {{source: "camera" | "screen", stream: {getVideoTracks(): any[]}}} [options.video] the feed Dan explicitly selected before the call: it is offered only when the host's entry takes its source (`createOffer({shares})`)
  */
-export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gatherMs = 3000, video }) {
+export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gatherMs = 3000, releaseMs = 2000, video }) {
   let pc;
   let channel;
   let closed = false;
@@ -221,14 +222,20 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
     setMuted(value) { for (const track of stream.getAudioTracks()) track.enabled = !value; },
     /** What the microphone itself says: every audio track disabled. Nothing on the wire carries this, so it is the only truth of the mute. */
     muted() { const tracks = stream.getAudioTracks(); return tracks.length > 0 && tracks.every(track => !track.enabled); },
+    /** The microphone, the picture and Jarvis's voice stop at once; the connection itself is dropped later (`releaseMs`), so the hangup reaches the host while this PC is still there. */
     close() {
       if (closed) return;
       closed = true;
       if (pc) pc.ontrack = pc.onconnectionstatechange = null;
       stopVideo();
-      try { channel?.close(); } catch { /* the channel is gone already */ }
-      try { pc?.close(); } catch { /* the connection is gone already */ }
       for (const track of stream.getTracks()) track.stop();
+      for (const { track } of pc?.getReceivers?.() ?? []) { track.enabled = false; track.stop(); }
+      const drop = () => {
+        try { channel?.close(); } catch { /* the channel is gone already */ }
+        try { pc?.close(); } catch { /* the connection is gone already */ }
+      };
+      // The host answers a hangup before the provider confirms the close, so no answer releases it early. A connection with no answer yet has no media to leave.
+      if (answered) after(releaseMs, drop); else drop();
     },
   };
 }

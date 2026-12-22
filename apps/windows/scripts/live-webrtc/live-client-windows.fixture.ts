@@ -2388,6 +2388,8 @@ function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gath
       return { sender: { replaceTrack: async (next: Track | null) => { c.w.tap.order.push(next ? 'capture.attach' : 'capture.detach'); replaced.push(next); } } };
     }
     createDataChannel(label: string) { this.channels.push(label); return { close() {} }; }
+    heard: Track = { kind: 'audio', enabled: true, stops: 0, stop() { this.stops += 1; } };
+    getReceivers() { return [{ track: this.heard }]; }
     createOffer() {
       // A real offer has a video section exactly when a video transceiver was added, as the host reads it.
       const kinds = ['audio', ...(this.transceivers.some(({ track, kind }) => (track?.kind ?? kind) === 'video') ? ['video'] : []), 'application'];
@@ -2550,7 +2552,8 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
   it('the peer makes one offer, takes one answer and replays nothing: an answer first, a second offer, a second answer or anything after close is refused, the gathering wait is bounded, a missing route is a message, and a late offer after the call is gone is never posted', async () => {
     const c = await chain();
     const { w } = c;
-    const a = renderer(c).peer();
+    const first = renderer(c);
+    const a = first.peer();
     await expect(a.peer.applyAnswer('v=0')).rejects.toThrow('no offer');
     const sdp = await a.peer.createOffer();
     expect(sdp).toContain('a=candidate:');
@@ -2562,6 +2565,10 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     await expect(a.peer.applyAnswer('v=0')).rejects.toThrow('closed');
     a.peer.close();
     expect(a.opened.getTracks().map(track => track.stops)).toEqual([1]);
+    // An answered connection is silent at once and dropped later, once.
+    expect({ jarvis: first.pcs[0].heard.stops, closed: first.pcs[0].closed, drops: a.timers.length }).toEqual({ jarvis: 1, closed: 0, drops: 1 });
+    a.timers[0]!();
+    expect(first.pcs[0].closed).toBe(1);
 
     // Candidates still being gathered: the offer waits for them, but never longer than its bound, and says so when it has none.
     const slowGather = renderer(c, { gather: true, candidate: false }).peer();
@@ -2634,7 +2641,9 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     // REAL: the socket goes. Main is idle, so the page ends, once, and says so.
     w.tap.loseSocket();
     await until(() => !r.controller.active(), 'the call to end on the page');
-    expect({ errors: r.errors, ended: r.counts.ended, stopped: r.stopped(), closed: r.pcs[0].closed }).toEqual({ errors: [liveMessages.lost], ended: 1, stopped: true, closed: 1 });
+    expect({ errors: r.errors, ended: r.counts.ended, stopped: r.stopped(), jarvis: r.pcs[0].heard.stops }).toEqual({ errors: [liveMessages.lost], ended: 1, stopped: true, jarvis: 1 });
+    w.clock.advance(2000);
+    expect(r.pcs[0].closed).toBe(1);
     expect(r.patches.at(-1)).toMatchObject({ voice: false, voicePhase: 'idle', voiceText: null });
     expect(await r.controller.sendText(id(1), 'Too late')).toMatchObject({ status: 'refused' });
 
@@ -2661,6 +2670,46 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     next.controller.dispose();
     expect(next.stopped()).toBe(true);
     expectNoAuthority(w, r.patches, r.errors, next.patches, c.seen);
+  }, TEST_MS);
+
+  // SIMULATED peer and clock: what a real connection sends while it is held, and what Foundry does with it, are not shown here.
+  it('Stop silences the microphone, the picture and Jarvis at once, sends the hangup while the connection is still up, and drops the connection two seconds later, answered or not, without holding or touching the next call', async () => {
+    const c = await chain(hostReserve ? { entry: { reserveVideo: undefined } } : {});
+    const { w } = c;
+    const r = renderer(c, { video: 'screen', timers: true });
+    const closed = () => r.pcs.map(pc => pc.closed);
+    const begin = async () => {
+      expect(await r.controller.start()).toBe('live');
+      await until(() => r.voiceText() === 'ready', 'typed ready');
+    };
+    await begin();
+    const feed = r.selected.feed!;
+
+    r.controller.stop();
+    expect({ microphone: r.stopped(), picture: feed.track.readyState, jarvis: [r.pcs[0].heard.enabled, r.pcs[0].heard.stops], closed: closed() }).toEqual({ microphone: true, picture: 'ended', jarvis: [false, 1], closed: [0] });
+    await until(() => w.tap.sent.some(frame => frame.type === 'jarvis.live.hangup'), 'the hangup');
+    w.clock.advance(1999);
+    expect(closed()).toEqual([0]);
+    w.clock.advance(1);
+    expect(closed()).toEqual([1]);
+
+    // Stop, then Start at once: the new call is live while the old connection is still held, and its release leaves the new one alone.
+    await begin();
+    r.controller.stop();
+    await begin();
+    expect(closed()).toEqual([1, 0, 0]);
+    w.clock.advance(2000);
+    expect(closed()).toEqual([1, 1, 0]);
+    expect(r.pcs[2].heard).toMatchObject({ enabled: true, stops: 0 });
+    expect(r.controller.active()).toBe(true);
+
+    // A dead line: the host never answers, and the connection is dropped on time all the same.
+    w.tap.goDark();
+    r.controller.stop();
+    expect(closed()).toEqual([1, 1, 0]);
+    w.clock.advance(2000);
+    expect(closed()).toEqual([1, 1, 1]);
+    w.clock.advance(10_000);
   }, TEST_MS);
 
   // SIMULATED dead network: the socket stays "open" to both sides and nothing crosses it, so only the manual clock ends a wait.
@@ -2734,7 +2783,9 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     expect(r.controller.active()).toBe(true);
 
     r.route('failed');
-    expect({ errors: r.errors, ended: r.counts.ended, stopped: r.stopped(), closed: r.pcs[0].closed, active: r.controller.active() }).toEqual({ errors: [liveMessages.lost], ended: 1, stopped: true, closed: 1, active: false });
+    expect({ errors: r.errors, ended: r.counts.ended, stopped: r.stopped(), jarvis: r.pcs[0].heard.stops, active: r.controller.active() }).toEqual({ errors: [liveMessages.lost], ended: 1, stopped: true, jarvis: 1, active: false });
+    w.clock.advance(2000);
+    expect(r.pcs[0].closed).toBe(1);
     expect(r.patches.at(-1)).toMatchObject({ voice: false, voicePhase: 'idle' });
     await until(() => w.harness.store.ended.length === 1, 'the conversation to end');
     await quiet();
