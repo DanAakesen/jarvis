@@ -119,10 +119,12 @@ enum HostFrames {
 
     /// `shares` is what the host advertises it will take on an offer; nil is a host from before that frame existed.
     /// `reserveVideo` is whether it also takes an offer that reserves video with nothing shared; nil leaves the key out.
-    static func entry(max: Int = 65_536, shares: [String]? = nil, reserveVideo: Bool? = nil) -> String {
+    /// `homeBriefing` is the advertised `homeBriefingVersion`; nil leaves the key out, a host from before the handoff.
+    static func entry(max: Int = 65_536, shares: [String]? = nil, reserveVideo: Bool? = nil, homeBriefing: Int? = nil) -> String {
         let advertised = shares.map { #","shares":[\#($0.map { "\"\($0)\"" }.joined(separator: ","))]"# } ?? ""
         let reserve = reserveVideo.map { #","reserveVideo":\#($0)"# } ?? ""
-        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)\#(reserve)}"#
+        let briefing = homeBriefing.map { #","homeBriefingVersion":\#($0)"# } ?? ""
+        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)\#(reserve)\#(briefing)}"#
     }
 
     static func ready(session: String = "js-1", grant: String = "grant-1", epoch: Int = 1, video: Bool = false) -> String {
@@ -217,8 +219,11 @@ final class EntryRig {
     }
 
     @discardableResult
-    func start(offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false) -> Task<Void, Never> {
-        call.start(offerVideo: offerVideo, declaring: share, reserving: reserving)
+    func start(
+        offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false,
+        homeBriefing: JarvisHomeBriefingRef? = nil
+    ) -> Task<Void, Never> {
+        call.start(offerVideo: offerVideo, declaring: share, reserving: reserving, homeBriefing: homeBriefing)
     }
 
     /// Waits until the call has opened its `n`th socket. The token is read off the main actor, so the socket is not there

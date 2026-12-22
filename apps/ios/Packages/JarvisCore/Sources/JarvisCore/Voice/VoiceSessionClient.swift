@@ -595,7 +595,7 @@ public actor VoiceSessionClient {
             apply(.responseCancelled(responseID: responseID))
         case .sessionEnded, .transcriptionCompleted, .transcriptionDelta, .assistantTranscriptDelta,
             .visualContext, .screenContextUnavailable, .toolStarted, .toolFinished, .inputTextReady,
-            .inputTextReceipt, .replyUnavailable, .workStopReady, .workActive, .workStopResult, .unknown:
+            .inputTextReceipt, .replyUnavailable, .workStopReady, .workActive, .workStopResult, .homeBriefing, .unknown:
             break
         }
     }

@@ -55,6 +55,10 @@ public struct LiveCode: RawRepresentable, Hashable, Sendable, ExpressibleByStrin
     public static let failed: LiveCode = "failed"
     /// Raised on the device only: a stop named a call that two of its calls answer to, so nothing was sent.
     public static let ambiguousWork: LiveCode = "ambiguous_work"
+    /// The host's refusal of an offer that named a Home message it no longer holds, or could not look up. Nothing was
+    /// created, and the offer is never repeated without the message or with a newer one.
+    public static let staleBriefing: LiveCode = "stale_briefing"
+    public static let briefingUnavailable: LiveCode = "briefing_unavailable"
 }
 
 /// The ids the broker names calls with. Provider work has a `delegationId`. A lookup the host ran for a typed message

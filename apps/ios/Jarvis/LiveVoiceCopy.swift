@@ -75,6 +75,22 @@ enum LiveVoiceCopy {
         case .replaced: "A newer Live call took this call's place. Start again to continue."
         case .dropped: "The connection dropped. Start again to continue."
         case .ended: "The call ended."
+        case .briefingStale: "That Home message changed, so no call started. Start voice again for a call without it."
+        case .briefingUnavailable:
+            "That Home message is not available, so no call started. Start voice again for a call without it."
+        }
+    }
+
+    static let dismissNotice = "Dismiss"
+
+    /// The host withheld Dan's first ask because the Home message the call was opened for changed or went. The call is
+    /// open and listening; what he asked was not sent, and only a new call from Home gets the message back. A message
+    /// that was taken has nothing to say.
+    static func briefingNotice(_ status: VoiceHomeBriefingStatus) -> String? {
+        switch status {
+        case .bound: nil
+        case .stale: "Your question was not sent: that Home message changed. Start a new call from Home for the current one."
+        case .unavailable: "Your question was not sent: that Home message is not available. Start a new call from Home."
         }
     }
 }

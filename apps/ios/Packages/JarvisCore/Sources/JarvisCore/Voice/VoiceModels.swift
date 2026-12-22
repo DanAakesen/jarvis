@@ -156,6 +156,14 @@ public enum VoiceReplyUnavailableReason: String, Equatable, Sendable {
     case ambiguous
 }
 
+/// What became of the Home message a Live call was opened with, said once with Dan's first ask. `stale` and
+/// `unavailable` mean the message was not used for that ask and the model said nothing, so the phone tells him.
+public enum VoiceHomeBriefingStatus: String, Equatable, Sendable {
+    case bound
+    case stale
+    case unavailable
+}
+
 public enum VoiceServerMessage: Equatable, Sendable {
     case sessionReady(sessionID: UInt64)
     case sessionEnded
@@ -184,6 +192,8 @@ public enum VoiceServerMessage: Equatable, Sendable {
     /// The lookups running now, replacing the earlier set; an empty list clears it.
     case workActive([VoiceWorkRef])
     case workStopResult(VoiceWorkStopResult)
+    /// The Home message bound to a Live call, sent with the first ask only. Other calls never send it.
+    case homeBriefing(VoiceHomeBriefingStatus)
     case unknown(type: String?, raw: String)
 
     public static func decode(_ raw: String) -> Self {
@@ -310,6 +320,11 @@ public enum VoiceServerMessage: Equatable, Sendable {
             return VoiceWorkWire.active(object) ?? .unknown(type: type, raw: raw)
         case "jarvis.voice.work.stop.result":
             return VoiceWorkWire.stopResult(object) ?? .unknown(type: type, raw: raw)
+        case "jarvis.voice.home_briefing":
+            guard let status = (object["status"] as? String).flatMap(VoiceHomeBriefingStatus.init(rawValue:)) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .homeBriefing(status)
         default:
             return .unknown(type: type, raw: raw)
         }

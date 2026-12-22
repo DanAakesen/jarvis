@@ -162,6 +162,7 @@ struct VoiceScreenView: View {
         .onDisappear {
             model.startsWithCamera = false
             model.clearLaunchOrigin()
+            model.clearHomeBriefing()
         }
         .task { await startOnce(isCovered: isCovered) }
         .onChange(of: isCovered) { _, covered in
@@ -556,6 +557,17 @@ struct VoiceScreenView: View {
 
     @ViewBuilder
     private var message: some View {
+        // The Home message the call was opened for went stale before Dan's first ask. The call is open and its state is
+        // not a failure, so this sits beside whatever else the screen says instead of replacing it.
+        if let briefing = model.liveBriefingNotice {
+            VoiceMessageBox(
+                tone: .caution,
+                text: briefing,
+                actionTitle: LiveVoiceCopy.dismissNotice,
+                actionIdentifier: "voice.live.briefing.dismiss",
+                action: { model.dismissLiveBriefingNotice() }
+            )
+        }
         if isError {
             VoiceMessageBox(
                 tone: endTone,

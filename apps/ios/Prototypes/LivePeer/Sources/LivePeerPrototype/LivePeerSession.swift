@@ -108,7 +108,12 @@ public protocol LiveBroker: AnyObject {
     /// whose host does not take the declaration answers `.denied(.videoNotPermitted)` without sending the offer, and one
     /// whose host does not take `reserveVideo` drops it when a share is declared. The `ready` it answers says whether the
     /// reservation was sent (`LiveReady.reserved`).
-    func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool) async -> LiveConnectOutcome
+    /// `homeBriefing` is the one Home message Dan opened this call to discuss, by id and revision. It is never dropped
+    /// quietly: a broker that cannot send it (an older host, a reference outside the host's grammar, or an offer on a socket
+    /// that already carries a call) answers `.denied(.briefingUnavailable)` and nothing is offered. A host that no longer
+    /// holds the message answers `.denied(.staleBriefing)`. Neither is retried without the message or with another one.
+    func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?) async
+        -> LiveConnectOutcome
     func send(_ frame: LiveControlFrame)
     /// Dan ended a call that is still connecting. A broker that can tell the host (an entry that has an End before
     /// `ready`) does so; the default does nothing, which is how the fixture broker and the existing tests behave.
@@ -123,7 +128,7 @@ public protocol LiveBroker: AnyObject {
 
 extension LiveBroker {
     public func connect(offerSDP: String) async -> LiveConnectOutcome {
-        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false)
+        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false, homeBriefing: nil)
     }
 
     public func cancelConnect() {}
@@ -246,6 +251,9 @@ public enum LivePeerEvent: Equatable, Sendable {
     case stopResult(LiveStopTarget, LiveControlResult)
     /// The relay saved a typed message. Saved only: it says nothing about Jarvis hearing or answering it.
     case typedSaved(text: String, messageID: String)
+    /// What the host did with the Home message the call was opened with, said once with Dan's first ask. See
+    /// `LivePeerSession.homeBriefingStatus`.
+    case homeBriefing(VoiceHomeBriefingStatus)
     /// Live received a saved message. Only the host's `typedReachedLive` evidence produces this; a receipt never does.
     case typedReachedLive(messageID: String)
 }
@@ -323,6 +331,12 @@ public final class LivePeerSession {
     /// told, one per message, each under its own conversation. A notice outlives the call that told it and leaves only by
     /// `supersedeReplyNotice` or `dismissReplyNotice`; a later press, an edit, a new call and speech never remove or move it.
     public private(set) var typedReplyNotices: [LiveReplyNotice] = []
+    /// The Home message this call's offer named, by id and revision, once the host answered it. It is nil for a call that
+    /// was not opened for one, and it is never sent again: a reconnect or a new call starts with none.
+    public private(set) var homeBriefing: JarvisHomeBriefingRef?
+    /// What the host said of that message with Dan's first ask, told once. `stale` and `unavailable` mean the ask ran
+    /// without it and the model said nothing; the ref is spent, and only a new call from a current message gets it back.
+    public private(set) var homeBriefingStatus: VoiceHomeBriefingStatus?
     /// Lookups whose finish never arrived and whose own Stop was answered `nothing_running`: no longer running, outcome
     /// unknown, oldest first. Not in `hostLookups` and not in `retainedWork`.
     public var outcomeUnknownLookups: [LiveWork] { unknownOutcome.compactMap { known[$0] }.ordered() }
@@ -467,8 +481,13 @@ public final class LivePeerSession {
     /// video section with nothing shared (only with `offerVideo`), so Dan can start either source later in the call; each
     /// start is then his own act and a `started` from here. A denial for video is retried once as audio only (no
     /// reservation either), so a host that cannot take the reservation still gives a working audio call. A late reply for a
-    /// call Dan already ended or replaced is not applied; the session it created is hung up instead.
-    public func start(offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false) async {
+    /// call Dan already ended or replaced is not applied; the session it created is hung up instead. `homeBriefing` is the
+    /// Home message to discuss: it rides this first offer and the audio-only retry of it (the same offer, so the same
+    /// message), and nothing later. A refusal of it ends the call here, with the host's reason, and is never retried.
+    public func start(
+        offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false,
+        homeBriefing briefing: JarvisHomeBriefingRef? = nil
+    ) async {
         guard phase == .idle || phase == .ended || phase == .fellBack else { return }
         generation += 1
         callSerial += 1
@@ -485,6 +504,10 @@ public final class LivePeerSession {
         activeShare = nil
         declaredShare = nil
         reservedVideo = false
+        let carriedBriefing = homeBriefing
+        let carriedBriefingStatus = homeBriefingStatus
+        homeBriefing = nil
+        homeBriefingStatus = nil
         withdrawnShares = []
         videoNegotiated = false
         answerVideo = .unknown
@@ -508,7 +531,8 @@ public final class LivePeerSession {
                     return
                 }
                 outcome = await broker.connect(
-                    offerSDP: offer, share: withVideo ? declared : nil, reserveVideo: withVideo && reserving)
+                    offerSDP: offer, share: withVideo ? declared : nil, reserveVideo: withVideo && reserving,
+                    homeBriefing: briefing)
             } catch {
                 attempt.close()
                 if mine == generation { fallBack(.localFailure) }
@@ -551,6 +575,9 @@ public final class LivePeerSession {
                     launchOrigin = stagedLaunchOrigin.flatMap { $0.epoch == typedOwnerEpoch ? $0 : nil }
                 }
                 stagedLaunchOrigin = nil
+                // The message Dan opened this conversation for stays with the conversation: a call resumed on the same host
+                // session (the offer of a reconnect carries none) still owes him the notice if the first ask finds it spent.
+                let resumedBriefing = briefing == nil && knownSession == ready.jarvisSessionId
                 // From here the call's end, if resumable, stays open until the host gives up resuming.
                 endOffered = false
                 knownSession = ready.jarvisSessionId
@@ -559,6 +586,12 @@ public final class LivePeerSession {
                 videoNegotiated = ready.video
                 answerVideo = withVideo ? LiveAnswerVideo(sdp: ready.sdpAnswer) : .unknown
                 declaredShare = withVideo ? declared : nil
+                if resumedBriefing {
+                    homeBriefing = carriedBriefing
+                    homeBriefingStatus = carriedBriefingStatus
+                } else {
+                    homeBriefing = briefing
+                }
                 // Only a reservation the host answered with video counts: an audio answer to a video offer reserved nothing.
                 reservedVideo = withVideo && ready.video && ready.reserved
                 // Declared and negotiated: the host starts this share at ready, so it is sending from the first frame and the
@@ -584,8 +617,13 @@ public final class LivePeerSession {
     /// right after it always finds a call to end: `Task { await start() }` would not have run yet, and `hangUp()` does
     /// nothing while idle. The returned task finishes when the broker has answered or the call was ended.
     @discardableResult
-    public func begin(offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false) -> Task<Void, Never> {
-        Task.immediate { await self.start(offerVideo: offerVideo, declaring: share, reserving: reserving) }
+    public func begin(
+        offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false,
+        homeBriefing: JarvisHomeBriefingRef? = nil
+    ) -> Task<Void, Never> {
+        Task.immediate {
+            await self.start(offerVideo: offerVideo, declaring: share, reserving: reserving, homeBriefing: homeBriefing)
+        }
     }
 
     /// Dan ends the call, or cancels one still connecting. The broker cannot cancel an in-flight connect: until its
@@ -750,6 +788,12 @@ public final class LivePeerSession {
             // Ambiguous is uncertainty about the reply and nothing else: the core would show it as a definite "no reply", so it
             // is never forwarded, and the speech stays unknown.
             onEvent(.replyUnavailable(typedReplyNotices[typedReplyNotices.count - 1]))
+        case let .homeBriefing(status):
+            // Only a call that was opened with a message hears of it, once: the host sends nothing for a call that carried
+            // none, and a second word would only repeat the first. The notice for a spent message is the app's to show.
+            guard homeBriefing != nil, homeBriefingStatus == nil else { return }
+            homeBriefingStatus = status
+            onEvent(.homeBriefing(status))
         case let .inputTextReceipt(clientMessageID, status):
             typed.receive(message)
             // Only a press of this call settles: a hold carries the call it was pressed in.

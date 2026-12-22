@@ -361,6 +361,104 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertEqual(bareSocket.sentTypes, ["jarvis.live.offer"])
     }
 
+    func testTheHomeMessageRidesTheFirstOfferAndItsAudioOnlyRetryByIdAndRevisionOnlyAndNeverAReconnect() async throws {
+        let ref = JarvisHomeBriefingRef(id: "brief-1", revision: "r7")
+        let rig = EntryRig()
+        rig.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera"], homeBriefing: 1)) }]
+        let task = rig.start(offerVideo: true, declaring: .camera, homeBriefing: ref)
+        let socket = await rig.untilSocket()
+        await rig.untilSent(1, on: socket)
+        XCTAssertEqual(socket.sentObject(0)["homeBriefingRef"] as? [String: String], ["id": "brief-1", "revision": "r7"])
+        XCTAssertEqual(Set(socket.sentObject(0).keys), ["type", "sdp", "share", "homeBriefingRef"], "a reference, never the card's text")
+
+        // The same first offer, audio only: the same message, not a plain call.
+        socket.push(HostFrames.refused("denied", "video_not_permitted"))
+        await rig.untilSent(2, on: socket)
+        XCTAssertEqual(socket.sentObject(1)["homeBriefingRef"] as? [String: String], ["id": "brief-1", "revision": "r7"])
+        socket.push(HostFrames.ready())
+        await task.value
+        XCTAssertEqual(rig.session.homeBriefing, ref)
+
+        // A later offer on a socket that already carries a call is a reconnect, which may repeat the message or leave it out.
+        // The phone leaves it out, and the conversation keeps owing Dan the notice if the first ask finds it spent.
+        rig.session.transportLost()
+        let reconnect = rig.start()
+        await rig.untilSent(3, on: socket)
+        XCTAssertNil(socket.sentObject(2)["homeBriefingRef"])
+        socket.push(HostFrames.ready(epoch: 2))
+        await reconnect.value
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertEqual(rig.session.homeBriefing, ref)
+        socket.push(#"{"type":"jarvis.voice.home_briefing","status":"stale"}"#)
+        await rig.until("the notice") { rig.session.homeBriefingStatus == .stale }
+        XCTAssertEqual(rig.events.filter { $0 == .homeBriefing(.stale) }.count, 1)
+
+        // A message added to a reconnect would end the entry on the host: it is refused here and nothing is written.
+        rig.session.transportLost()
+        rig.start(homeBriefing: ref)
+        await rig.until("refused") { rig.ends.last?.end.reason == .briefingUnavailable }
+        XCTAssertEqual(socket.sentTypes.filter { $0 == "jarvis.live.offer" }.count, 3)
+    }
+
+    func testAHomeMessageTheHostCannotTakeIsRefusedVisiblyAndNothingIsOfferedOrRetriedWithoutIt() async {
+        let valid = JarvisHomeBriefingRef(id: "brief-1", revision: "r7")
+        let cases: [(host: String, ref: JarvisHomeBriefingRef, why: String)] = [
+            (HostFrames.entry(), valid, "a host that did not advertise it would end the entry on the unknown key"),
+            (HostFrames.entry(homeBriefing: 2), valid, "a version this phone does not speak"),
+            (HostFrames.entry(homeBriefing: 1), JarvisHomeBriefingRef(id: " brief-1", revision: "r7"), "an id the host would trim"),
+            (HostFrames.entry(homeBriefing: 1), JarvisHomeBriefingRef(id: "brief-1", revision: String(repeating: "r", count: 129)), "too long"),
+            (HostFrames.entry(homeBriefing: 1), JarvisHomeBriefingRef(id: "brief\n1", revision: "r7"), "a control character"),
+            (HostFrames.entry(homeBriefing: 1), JarvisHomeBriefingRef(id: "", revision: "r7"), "empty"),
+        ]
+        for scenario in cases {
+            let rig = EntryRig()
+            rig.nextSockets = [{ FakeLiveSocket(greeting: scenario.host) }]
+            let task = rig.start(homeBriefing: scenario.ref)
+            let socket = await rig.untilSocket()
+            await task.value
+            XCTAssertEqual(rig.ends.map { $0.end.reason }, [.briefingUnavailable], scenario.why)
+            XCTAssertEqual(rig.ends.map { $0.end.reconnectable }, [false], scenario.why)
+            XCTAssertFalse(socket.sentTypes.contains("jarvis.live.offer"), scenario.why)
+            XCTAssertEqual(rig.medias.count, 1, "\(scenario.why): no plain call follows")
+            XCTAssertEqual(rig.sockets.count, 1, scenario.why)
+        }
+    }
+
+    func testAStaleMessageRefusalEndsTheStartWithItsReasonAndNeverRetriesWithoutOrWithANewerMessage() async {
+        let rig = EntryRig()
+        rig.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(homeBriefing: 1)) }]
+        let task = rig.start(homeBriefing: JarvisHomeBriefingRef(id: "brief-1", revision: "r7"))
+        let socket = await rig.untilSocket()
+        await rig.untilSent(1, on: socket)
+
+        socket.push(HostFrames.refused("denied", "stale_briefing"))
+        await task.value
+        XCTAssertEqual(rig.session.phase, .ended)
+        XCTAssertEqual(rig.ends.map { $0.end.reason }, [.staleBriefing])
+        XCTAssertEqual(rig.ends.map { $0.end.reconnectable }, [false])
+        XCTAssertEqual(socket.sentTypes.filter { $0 == "jarvis.live.offer" }.count, 1, "no second offer")
+        XCTAssertEqual(rig.medias.count, 1)
+        XCTAssertEqual(rig.sockets.count, 1)
+        XCTAssertNil(rig.session.homeBriefing)
+    }
+
+    func testTheFirstAskNoticeIsReadOnceFromACallThatCarriedAMessageAndFromNoOtherCall() async {
+        let ref = JarvisHomeBriefingRef(id: "brief-1", revision: "r7")
+        let spent = #"{"type":"jarvis.voice.home_briefing","status":"unavailable"}"#
+        let bound = #"{"type":"jarvis.voice.home_briefing","status":"bound"}"#
+        let rig = await Rig.live(homeBriefing: ref)
+        XCTAssertNil(rig.session.homeBriefingStatus)
+        rig.deliverTyped(spent)
+        rig.deliverTyped(bound)
+        XCTAssertEqual(rig.session.homeBriefingStatus, .unavailable, "the first word counts and a second only repeats it")
+        XCTAssertEqual(rig.events.filter { if case .homeBriefing = $0 { true } else { false } }, [.homeBriefing(.unavailable)])
+
+        let plain = await Rig.live()
+        plain.deliverTyped(bound)
+        XCTAssertNil(plain.session.homeBriefingStatus, "a call that carried no message has nothing to bind")
+        XCTAssertFalse(plain.events.contains { if case .homeBriefing = $0 { true } else { false } })
+    }
+
     func testStoppingTheChosenSourceWritesTheStoppedFrameForThatSourceAndOnlyThatSourceCanStartAgain() async throws {
         let rig = EntryRig()
         rig.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]
@@ -1046,6 +1144,20 @@ final class LiveEntryTests: XCTestCase {
             .entry(scope: "iphone", maxSdpChars: 65_536, shares: [.camera, .screen], reservesVideo: false),
             "only an advertised reservation is offered")
         XCTAssertEqual(try LiveEntryWire.decode(HostFrames.refused("fallback", "create_failed")), .refused(.fallback, reason: "create_failed"))
+        XCTAssertEqual(
+            try LiveEntryWire.decode(HostFrames.entry(homeBriefing: 1)),
+            .entry(scope: "iphone", maxSdpChars: 65_536, shares: [], reservesVideo: false, homeBriefing: true))
+        for version in [0, 2] {
+            XCTAssertEqual(
+                try LiveEntryWire.decode(HostFrames.entry(homeBriefing: version)),
+                .entry(scope: "iphone", maxSdpChars: 65_536, shares: [], reservesVideo: false, homeBriefing: false),
+                "only version 1 is a contract this phone speaks")
+        }
+        XCTAssertEqual(
+            try LiveEntryWire.decode(#"{"type":"jarvis.voice.home_briefing","status":"stale"}"#), .typed(.homeBriefing(.stale)))
+        XCTAssertEqual(
+            try LiveEntryWire.decode(#"{"type":"jarvis.voice.home_briefing","status":"later"}"#),
+            .ignored(type: "jarvis.voice.home_briefing"), "a status this phone does not know is not rendered as a notice")
         XCTAssertEqual(
             try LiveEntryWire.decode(HostFrames.ended("end", session: nil, grant: nil)),
             .ended(reason: "end", jarvisSessionId: nil, grantId: nil))

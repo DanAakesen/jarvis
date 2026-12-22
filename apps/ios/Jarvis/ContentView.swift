@@ -593,7 +593,7 @@ struct ContentView: View {
                     chatHandoff = handoff
                     navigate(to: .chat)
                 },
-                onVoice: { navigate(to: .voice) },
+                onVoice: { openVoiceFromHome() },
                 voiceModel: voiceModel,
                 onRestoreVoice: {
                     voiceModel.restore()
@@ -870,6 +870,13 @@ struct ContentView: View {
 
     private func navigate(to destination: JarvisDestination) {
         navigation.navigate(to: destination)
+    }
+
+    /// Home's Voice button. Home staged the message Dan has selected just before this; a refused navigation clears it, so
+    /// it never waits for a later, unrelated Voice open.
+    private func openVoiceFromHome() {
+        navigate(to: .voice)
+        if navigation.currentDestination != .voice { voiceModel.clearHomeBriefing() }
     }
 
     private func returnToChatAfterVoiceIfNeeded() {

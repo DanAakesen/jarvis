@@ -55,7 +55,8 @@ public enum LiveEntryFrame: Equatable, Sendable {
     /// declaration on an offer; a host that does not send it is an older one, and its offer never carries a `share`.
     /// `reservesVideo` says the host takes `reserveVideo` on an offer (a video section kept with nothing shared); a host
     /// that does not send it would end the entry on that key, so the phone never writes it there.
-    case entry(scope: String, maxSdpChars: Int, shares: Set<LiveShareSource>, reservesVideo: Bool)
+    /// `homeBriefing` is the same for `homeBriefingRef` (`homeBriefingVersion: 1`): a host that can look up a Home message.
+    case entry(scope: String, maxSdpChars: Int, shares: Set<LiveShareSource>, reservesVideo: Bool, homeBriefing: Bool = false)
     case ready(LiveReady)
     /// `denied` leaves the entry open for a corrected offer; `fallback` means no Live exists for this call.
     case refused(LiveEntryRefusal, reason: LiveCode)
@@ -88,7 +89,8 @@ enum LiveEntryWire {
             // Only the two sources this build knows count; anything else the host lists is not something this phone can declare.
             let shares = (object["shares"] as? [String] ?? []).compactMap(LiveShareSource.init(rawValue:))
             return .entry(
-                scope: scope, maxSdpChars: max, shares: Set(shares), reservesVideo: object["reserveVideo"] as? Bool == true)
+                scope: scope, maxSdpChars: max, shares: Set(shares), reservesVideo: object["reserveVideo"] as? Bool == true,
+                homeBriefing: object["homeBriefingVersion"] as? Int == 1)
         case "jarvis.live.ready":
             guard let session = object["jarvisSessionId"] as? String, !session.isEmpty,
                   let grant = object["grantId"] as? String, !grant.isEmpty,
@@ -125,12 +127,40 @@ enum LiveEntryWire {
     /// `share` is the one source Dan is sharing on this offer, and the only place the host reads that consent from. It is
     /// left out for an audio-only offer and for a host that did not advertise it. `reserveVideo` keeps a send-only video
     /// section with nothing shared and no consent; it is a JSON boolean (the host refuses any other type) and is written
-    /// only when true and only to a host whose entry advertised it.
-    static func offer(_ sdp: String, share: LiveShareSource? = nil, reserveVideo: Bool = false) throws -> String {
+    /// only when true and only to a host whose entry advertised it. `homeBriefing` names the one Home message to discuss
+    /// by id and revision (never its text); it is written only to a host that advertised `homeBriefingVersion: 1`, and
+    /// only on the first offer of an entry socket (the client decides that), because the host ends the entry when a
+    /// later offer changes or adds it.
+    static func offer(
+        _ sdp: String, share: LiveShareSource? = nil, reserveVideo: Bool = false, homeBriefing: JarvisHomeBriefingRef? = nil
+    ) throws -> String {
         var fields: [String: Any] = ["type": "jarvis.live.offer", "sdp": sdp]
         if let share { fields["share"] = share.rawValue }
         if reserveVideo { fields["reserveVideo"] = true }
+        if let homeBriefing { fields["homeBriefingRef"] = ["id": homeBriefing.id, "revision": homeBriefing.revision] }
         return try json(fields)
+    }
+
+    /// The host's token grammar for a Home message id or revision: 1 to 128 UTF-16 units, nothing to trim at either end,
+    /// and no control or line and paragraph separator characters. A reference outside it is never sent.
+    static func isValid(_ ref: JarvisHomeBriefingRef) -> Bool {
+        isToken(ref.id) && isToken(ref.revision)
+    }
+
+    private static func isToken(_ value: String) -> Bool {
+        guard (1...128).contains(value.utf16.count),
+              let first = value.unicodeScalars.first, let last = value.unicodeScalars.last,
+              !isEdgeSpace(first), !isEdgeSpace(last) else { return false }
+        return value.unicodeScalars.allSatisfy {
+            switch $0.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator: return false
+            default: return true
+            }
+        }
+    }
+
+    private static func isEdgeSpace(_ scalar: Unicode.Scalar) -> Bool {
+        scalar == "\u{FEFF}" || CharacterSet.whitespacesAndNewlines.contains(scalar)
     }
 
     /// End at any moment, including before `ready`. The only key is `type`.

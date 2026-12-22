@@ -182,6 +182,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// starts. Home, CarPlay, the Watch and Intents stage nothing, so such a call has no originating Chat and no Chat
     /// is ever inferred for it later.
     private var stagedLaunchOrigin: VoiceHeldPress.LaunchOrigin?
+    /// The Home message Dan opened Voice from, staged by Home just before it opens Voice and taken once by a Live call's
+    /// start: its id and revision, never its text. A Realtime call, the Watch and CarPlay never take it. A start that was
+    /// refused before any call kept it for Start voice again, as for the originating Chat; a Live start that took it has
+    /// spent it. Leaving Voice or the session, or Dan's End, drops it, so it is never offered later or to another call.
+    private var stagedHomeBriefing: JarvisHomeBriefingRef?
     /// The originating Chat of the running call, copied onto every press made in it.
     private var callLaunchOrigin: VoiceHeldPress.LaunchOrigin?
     var typedHandoffRevision: Int { typedHandoffInbox.revision }
@@ -509,6 +514,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         callLaunchOrigin = fromCarPlay
             ? nil : stagedLaunchOrigin.flatMap { $0.epoch == typedHandoffInbox.currentEpoch ? $0 : nil }
         stagedLaunchOrigin = nil
+        stagedHomeBriefing = nil
         JarvisWatchBridge.shared.stopDictation()
         sessionGeneration += 1
         let generation = sessionGeneration
@@ -660,6 +666,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         sessionHandoffEpoch = typedHandoffInbox.currentEpoch
         callLaunchOrigin = stagedLaunchOrigin.flatMap { $0.epoch == typedHandoffInbox.currentEpoch ? $0 : nil }
         stagedLaunchOrigin = nil
+        // The Home message is Dan's for this one start: a failed start does not keep it for the next one.
+        let homeBriefing = stagedHomeBriefing
+        stagedHomeBriefing = nil
         JarvisWatchBridge.shared.stopDictation()
         sessionGeneration += 1
         liveActivitySessionID = UUID()
@@ -685,7 +694,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             .sink { [weak self] _ in
                 Task { @MainActor in await self?.endLiveForLeavingApp() }
             }
-        live.start(origin: callLaunchOrigin, sharing: source)
+        live.start(origin: callLaunchOrigin, sharing: source, homeBriefing: homeBriefing)
     }
 
     /// Leaving the app (another app, the Home Screen, the lock screen) ends the Live call that is starting or running,
@@ -761,7 +770,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private func failLive() {
         let failure = live.failure
         liveBackgroundObserver = nil
-        if live.hasEnded { liveUsageCheckOffered = true }
+        if live.hasEnded, !live.refusedHomeBriefing { liveUsageCheckOffered = true }
         var message = LiveVoiceCopy.message(failure ?? .ended)
         if live.movedToChat { message += " " + LiveVoiceCopy.inChat }
         if voiceState != .failed { voiceState = .failed }
@@ -1022,6 +1031,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         endedByDan = true
         // A start still waiting for the setting is over: its answer, when it comes, belongs to no call.
         let cancelledResolution = startResolver.cancel()
+        // Dan's End (or cancel) leaves with nothing staged: a start that was waiting takes no Home message.
+        stagedHomeBriefing = nil
         if callModel == .live {
             await endLive(returnToChat: returnToChat)
             return
@@ -1509,6 +1520,18 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// What Voice says about the camera or screen Dan asked for last in a Live call, when something needs saying.
     var liveSourceNotice: LiveVoiceSourceNotice? { callModel == .live ? live.sourceNotice : nil }
 
+    /// The Home message this Live call was opened for changed or went before Dan's first ask, so the host withheld that
+    /// ask. Shown while the call is open, until he dismisses it; nothing asks again or replays the message.
+    var liveBriefingNotice: String? {
+        guard callModel == .live, live.isRunning, let status = live.briefingNotice else { return nil }
+        return LiveVoiceCopy.briefingNotice(status)
+    }
+
+    func dismissLiveBriefingNotice() {
+        guard callModel == .live else { return }
+        live.dismissBriefingNotice()
+    }
+
     /// Moves each time a Live call asks for the system's broadcast sheet; the hidden picker on the Voice screen presents it.
     var liveBroadcastPickerToken: Int { live.broadcastPickerToken }
 
@@ -1613,6 +1636,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedHandoffInbox.invalidate()
         sessionHandoffEpoch = nil
         stagedLaunchOrigin = nil
+        stagedHomeBriefing = nil
         callLaunchOrigin = nil
         liveUsageCheckOffered = false
     }
@@ -1626,6 +1650,17 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     func clearLaunchOrigin() {
         stagedLaunchOrigin = nil
+    }
+
+    /// Home names the message Dan has selected just before it opens Voice. Only a call that has not started takes it, so
+    /// a call already running is never given one; nothing stages a message that is not there.
+    func stageHomeBriefing(_ ref: JarvisHomeBriefingRef?) {
+        stagedHomeBriefing = (sessionClient == nil && !isStarting && !startResolver.isResolving
+            && !live.isPreparing && !live.isRunning) ? ref : nil
+    }
+
+    func clearHomeBriefing() {
+        stagedHomeBriefing = nil
     }
 
     /// The shell moved to a new session epoch (sign-in or sign-out finished). Calls started earlier stay refused.
@@ -1650,6 +1685,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             break
         case .workStopReady, .workActive, .workStopResult:
             // The client keeps the work state per connection and publishes it; nothing here reads or answers it.
+            break
+        case .homeBriefing:
+            // Only a Live call sends it, and Live reports it through `LiveVoiceCall`, not this Realtime path.
             break
         case .transcriptionDelta, .assistantTranscriptDelta:
             captions.receive(message)

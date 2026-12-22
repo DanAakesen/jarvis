@@ -87,15 +87,20 @@ final class FakeBroker: LiveBroker {
     private(set) var shares: [LiveShareSource?] = []
     /// Whether each offer asked for a video reservation, in the order the offers were made.
     private(set) var reserves: [Bool] = []
+    /// The Home message each offer carried, in the order the offers were made; nil is an offer without one.
+    private(set) var briefings: [JarvisHomeBriefingRef?] = []
     private(set) var sent: [LiveControlFrame] = []
     private var waiting: [CheckedContinuation<LiveConnectOutcome, Never>] = []
 
     var waitingCount: Int { waiting.count }
 
-    func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool) async -> LiveConnectOutcome {
+    func connect(
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?
+    ) async -> LiveConnectOutcome {
         offers.append(offerSDP)
         shares.append(share)
         reserves.append(reserveVideo)
+        briefings.append(homeBriefing)
         if holdsReplies { return await withCheckedContinuation { waiting.append($0) } }
         return replies.isEmpty ? .fallback("create_failed") : replies.removeFirst()
     }
@@ -301,11 +306,11 @@ final class Rig {
     static func live(
         epoch: Int = 1, video: Bool = false, offerVideo: Bool = false, declaring share: LiveShareSource? = nil,
         reserving: Bool = false, grantId: String? = "grant-1", typedOwner: String? = nil, typedOwnerEpoch: Int? = nil,
-        answer: String? = nil
+        answer: String? = nil, homeBriefing: JarvisHomeBriefingRef? = nil
     ) async -> Rig {
         let rig = Rig(typedOwner: typedOwner, typedOwnerEpoch: typedOwnerEpoch)
         rig.broker.replies = [ready(epoch: epoch, video: video, grantId: grantId, answer: answer, reserved: reserving)]
-        await rig.session.start(offerVideo: offerVideo, declaring: share, reserving: reserving)
+        await rig.session.start(offerVideo: offerVideo, declaring: share, reserving: reserving, homeBriefing: homeBriefing)
         return rig
     }
 

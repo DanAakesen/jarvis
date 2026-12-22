@@ -281,6 +281,22 @@ struct JarvisTodayScreen: View {
         )
     }
 
+    /// The Home message a Live call opened from here is for: the one Dan has selected on the card, only while the card is
+    /// shown and the message is true now. A card he hid, an expired message and a read that failed offer nothing, so the
+    /// call is a plain one. Its id and revision go to Live; its text never does.
+    private var briefingToDiscuss: JarvisHomeBriefingRef? {
+        guard visibleSections.contains(.briefing), let item = model.briefing.selected,
+              model.briefing.isCurrent(item) else { return nil }
+        return item.ref
+    }
+
+    /// Voice from Home. The message is staged just before Voice opens; only a call that is about to start in Live takes
+    /// it, and the root clears it when the navigation is refused.
+    private func openVoice() {
+        voiceModel?.stageHomeBriefing(briefingToDiscuss)
+        onVoice()
+    }
+
     // MARK: Due panel
 
     private var dueTasks: [VaultTask] { taskLists?.today ?? [] }
@@ -644,7 +660,7 @@ struct JarvisTodayScreen: View {
                         dictation.stop()
                         // As in Chat, Voice ends dictation; a capture not yet filed is dropped.
                         capture.cancel(dictation: captureDictation)
-                        if canSend { sendDraft() } else { onVoice() }
+                        if canSend { sendDraft() } else { openVoice() }
                     }
                 )
             },

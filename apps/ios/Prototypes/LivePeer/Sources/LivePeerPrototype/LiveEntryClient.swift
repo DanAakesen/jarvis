@@ -59,6 +59,9 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         var shares: Set<LiveShareSource> = []
         /// The entry advertised `reserveVideo`: the host knows the key, so writing it cannot end the entry.
         var reservesVideo = false
+        /// The entry advertised `homeBriefingVersion: 1`: the host takes `homeBriefingRef`. An older one ends the entry as
+        /// invalid on the unknown key, so the ref is never written there.
+        var acceptsHomeBriefing = false
         /// The offer in flight (or the one this call was answered for) carried `reserveVideo`.
         var sentReserve = false
         var stamp: LiveEntryStamp?
@@ -112,6 +115,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private var pendingOffer: String?
     private var pendingShare: LiveShareSource?
     private var pendingReserve = false
+    private var pendingHomeBriefing: JarvisHomeBriefingRef?
     private var opening: Int?
     private var connectSerial = 0
 
@@ -133,7 +137,9 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     // MARK: LiveBroker
 
-    public func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool) async -> LiveConnectOutcome {
+    public func connect(
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?
+    ) async -> LiveConnectOutcome {
         // The next offer only after the previous one was answered or refused (L3). A socket that Dan ended while it was still
         // opening is not an offer in flight: it closes itself when it comes up, and a Start made since is not held for it.
         guard awaiter == nil, opening != connectSerial else { return .denied(.invalidOffer) }
@@ -160,6 +166,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             pendingOffer = offerSDP
             pendingShare = share
             pendingReserve = reserveVideo
+            pendingHomeBriefing = homeBriefing
             deliverOffer(on: link)
         }
     }
@@ -302,6 +309,16 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         pendingShare = nil
         let wantsReserve = pendingReserve
         pendingReserve = false
+        let briefing = pendingHomeBriefing
+        pendingHomeBriefing = nil
+        // The Home message is Dan's explicit choice for this call, so it is never dropped and never sent where the host
+        // would end the entry: only to a host that advertised it, in the host's token grammar, and only on the first offer
+        // of a socket. An offer on a socket that already carries a call is a reconnect of that call, and the host ends the
+        // entry when a reconnect adds or changes the message. Anything else is refused here, visibly, and nothing is sent.
+        if let briefing, !(link.acceptsHomeBriefing && link.stamp == nil && LiveEntryWire.isValid(briefing)) {
+            resolve(.denied(.briefingUnavailable))
+            return
+        }
         // A host that does not advertise the source would end the entry on the unknown key, and without it refuses the
         // video: either way the offer is never sent. The entry stays open for the audio-only offer that follows.
         if let share, !link.shares.contains(share) {
@@ -317,7 +334,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return
         }
         guard sdp.utf16.count <= link.maxSdpChars,
-              let text = try? LiveEntryWire.offer(sdp, share: share, reserveVideo: reserve)
+              let text = try? LiveEntryWire.offer(sdp, share: share, reserveVideo: reserve, homeBriefing: briefing)
         else {
             resolve(.denied(.invalidOffer))
             return
@@ -357,11 +374,12 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return false
         }
         switch frame {
-        case let .entry(_, max, shares, reservesVideo):
+        case let .entry(_, max, shares, reservesVideo, homeBriefing):
             guard link.phase == .awaitingEntry else { return true }
             link.maxSdpChars = max
             link.shares = shares
             link.reservesVideo = reservesVideo
+            link.acceptsHomeBriefing = homeBriefing
             link.phase = .idle
             deliverOffer(on: link)
         case let .ready(answered):
@@ -465,6 +483,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         awaiter = nil
         pendingOffer = nil
         pendingShare = nil
+        pendingHomeBriefing = nil
         continuation.resume(returning: outcome)
     }
 }

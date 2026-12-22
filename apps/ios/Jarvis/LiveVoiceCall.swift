@@ -10,6 +10,9 @@ enum LiveVoiceFailure: Equatable {
     case couldNotStart, couldNotReach, notAvailable
     /// `replaced` is the host ending this call because a newer Live call took its place: the host's own reason, not a fault.
     case stopped, replaced, dropped, ended
+    /// The host refused the Home message the call was opened for, before it created anything: the message changed, or it
+    /// can no longer be found. No call started, and none starts by itself without the message.
+    case briefingStale, briefingUnavailable
 }
 
 /// What Voice says about the camera or screen Dan asked for last, when something needs saying.
@@ -46,6 +49,9 @@ final class LiveVoiceCall {
     private(set) var failure: LiveVoiceFailure?
     private(set) var isPreparing = false
     private(set) var movedToChat = false
+    /// The Home message the call was opened for had changed or gone by Dan's first ask, so the host withheld that ask. Set
+    /// from the host's own frame, until Dan dismisses it or the next call starts. A message that was taken shows nothing.
+    private(set) var briefingNotice: VoiceHomeBriefingStatus?
     /// Moves each time the system's broadcast sheet is asked for; Voice presents it.
     private(set) var broadcastPickerToken = 0
     private var revision = 0
@@ -63,6 +69,9 @@ final class LiveVoiceCall {
     @ObservationIgnored private var fingerprint = ""
     @ObservationIgnored private var endReported = false
     @ObservationIgnored private var chatOrigin: VoiceHeldPress.LaunchOrigin?
+    // The Home message Dan opened this call to discuss (its id and revision, never its text), carried by the first offer of
+    // the call that begins from this Start and by nothing else.
+    @ObservationIgnored private var homeBriefing: JarvisHomeBriefingRef?
     @ObservationIgnored private var videoState = LiveVideoState()
     // What the camera's statistics last said (counts and the track's state), shown beside its status.
     @ObservationIgnored private var cameraReading: LiveVideoFlowSample?
@@ -95,6 +104,10 @@ final class LiveVoiceCall {
 
     /// A call can start when none is starting or running and no Realtime call holds the microphone.
     var canStart: Bool { !isPreparing && !isRunning && !VoiceScreenModel.shared.isRealtimeBusy }
+
+    /// The host refused the call's Home message before creating anything. This is not a call that opened: it has no usage
+    /// record to check, and it is not offered one.
+    var refusedHomeBriefing: Bool { failure == .briefingStale || failure == .briefingUnavailable }
 
     var isMuted: Bool {
         _ = revision
@@ -248,14 +261,21 @@ final class LiveVoiceCall {
 
     /// Starts the call, from the usual Voice button. `source` is the one source Dan asked for before it began (Chat's
     /// Video), or nil for audio only. `origin` names the Chat he started from, so what he typed and any press that stayed
-    /// uncertain can be found again in that conversation; nil when he did not start from a Chat.
-    func start(origin: VoiceHeldPress.LaunchOrigin?, sharing source: LiveShareSource?) {
+    /// uncertain can be found again in that conversation; nil when he did not start from a Chat. `homeBriefing` is the one
+    /// Home message he opened Voice from, when he did: it rides this start's first offer only, and a refusal of it ends
+    /// the start with its reason instead of starting a plain call.
+    func start(
+        origin: VoiceHeldPress.LaunchOrigin?, sharing source: LiveShareSource?,
+        homeBriefing ref: JarvisHomeBriefingRef? = nil
+    ) {
         guard canStart else { return }
         failure = nil
+        briefingNotice = nil
         movedToChat = false
         endReported = false
         callShare = source
         chatOrigin = origin
+        homeBriefing = ref
         isPreparing = true
         attempt += 1
         let mine = attempt
@@ -314,12 +334,21 @@ final class LiveVoiceCall {
         refresh(force: true)
     }
 
+    /// Dan dismisses the notice that his first ask was withheld. The call goes on, and the message does not come back.
+    func dismissBriefingNotice() {
+        guard briefingNotice != nil else { return }
+        briefingNotice = nil
+        changed()
+    }
+
     /// Ends the call, or cancels a start that is still preparing. What was typed and not sent goes to Chat with the call.
     func leave() {
         attempt += 1
         startTask?.cancel()
         startTask = nil
         isPreparing = false
+        homeBriefing = nil
+        briefingNotice = nil
         endVideo()
         callShare = nil
         // The call's own events still count while it ends: they carry the handoff to Chat.
@@ -398,7 +427,12 @@ final class LiveVoiceCall {
     /// or nil when Dan chose none. Every offer also reserves the video section, so either source can be started from the
     /// "+" sheet during the call; a host that does not offer the reservation gets an audio-only call, said in the sheet.
     private func begin(baseURL: URL, epoch: Int, declaring share: LiveShareSource?) {
-        if let existing = call, self.epoch == epoch, !isRunning {
+        // A Home message rides a first offer only: the earlier call's socket still holds a call, so an offer on it would
+        // be a reconnect and the host ends a reconnect that adds a message. A start with one is a new call on a new socket.
+        // It is spent here: nothing offers it again.
+        let message = homeBriefing
+        homeBriefing = nil
+        if message == nil, let existing = call, self.epoch == epoch, !isRunning {
             existing.session.stageLaunchOrigin(chatOrigin)
             existing.start(offerVideo: true, declaring: share, reserving: true)
             startPolling(serial: serial)
@@ -437,7 +471,7 @@ final class LiveVoiceCall {
         fingerprint = ""
         startPolling(serial: mine)
         created.session.stageLaunchOrigin(chatOrigin)
-        created.start(offerVideo: true, declaring: share, reserving: true)
+        created.start(offerVideo: true, declaring: share, reserving: true, homeBriefing: message)
         refresh(force: true)
     }
 
@@ -464,6 +498,10 @@ final class LiveVoiceCall {
             if let offer { deliver(offer) } else if end.reconnectable { matchHolds() }
         case .typedHandoff(let offer):
             deliver(offer)
+        case .homeBriefing(let status):
+            // The host answers the first ask once. A message that was taken says nothing. One that changed or went by then
+            // withheld the ask, and the call stays open: the notice stays until Dan dismisses it, and the message is spent.
+            if status != .bound { briefingNotice = status }
         case .releaseShare(.screen), .shareRefused(.screen, _):
             // The share is over for any reason: the frames stop, and the system's recording ends with them. A request for
             // the screen that Dan has made since, and that is still being made ready, is not touched.
@@ -487,6 +525,8 @@ final class LiveVoiceCall {
         switch end.reason {
         case .hangup: nil
         case .revoked: .stopped
+        case .staleBriefing: .briefingStale
+        case .briefingUnavailable: .briefingUnavailable
         case "replaced": .replaced
         case .transportLost, .desynchronised: .dropped
         default: .ended
