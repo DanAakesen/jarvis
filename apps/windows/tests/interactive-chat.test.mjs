@@ -364,13 +364,19 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   // 1) Shared continuous ambient field mounted across both Manual and Interactive full Chat (never unmounted on toggle).
   assert.match(chatView, /\{fullChat&&<HorizonField\b/);
   // 2) Inline Voice directly above composer in Interactive Chat — never VoiceDock, no duplicate scrollback caption,
-  //    single top-level VoiceSharing surviving Manual <-> Interactive toggle, fixed-height browser Voice row.
+  //    no share control of its own (the composer's "+" owns sharing), fixed-height browser Voice row.
   assert.match(chatView, /const voiceInline = interactive && state\.voice;/);
   assert.match(chatView, /const voiceDocked = full && !interactive && state\.voice;/);
   assert.match(chatView, /\{!interactive&&<VoiceDock\b/);
   assert.match(chatView, /\{voiceDocked&&dock\.mode!=="expanded"&&captions&&state\.transcript&&<div className="voice-live-caption">/);
-  assert.match(chatView, /\{chat\.live&&state\.voice&&<VoiceSharing slot=\{shareSlot\} preview=\{previewSlot\} live=\{state\.liveCall\?state\.liveShare\?\?NOT_SHARING:null\} choices=\{state\.liveCall\?state\.liveVideo:null\}\/>\}/);
-  assert.match(chatView, /className=\{"jv-ic-voice"\+\(interactiveBrowserOpen\?" is-browser":""\)\}/);
+  assert.doesNotMatch(chatView, /VoiceSharing|shareSlot|previewSlot|useVisualFeed/);
+  assert.match(chatView, /<CallBand chat=\{chat\} still=\{[^}]*\} browser=\{interactiveBrowserOpen\}\/>/);
+  const callComposer = readFileSync(new URL("../src/chat/CallComposer.tsx", import.meta.url), "utf8");
+  assert.match(callComposer, /className=\{"jv-ic-voice" \+ \(browser \? " is-browser" : ""\)\}/);
+  assert.doesNotMatch(callComposer, /VoiceSharing|shareSlot|previewSlot|useVisualFeed/);
+  // Every other page draws that same composer, never a second reduced copy of it.
+  assert.match(fullApp, /\{call&&<CallComposer\b/);
+  assert.match(callComposer, /<ChatComposer\b/);
   assert.match(css, /\.jv \.jv-dock > \.jv-ic-voice\.is-browser\s*\{[^}]*height:\s*58px;/);
   // 3) Real filament orb mark beside Jarvis headings and active live commentary beat.
   const replyContent = readFileSync(new URL("../src/chat/ReplyContent.tsx", import.meta.url), "utf8");

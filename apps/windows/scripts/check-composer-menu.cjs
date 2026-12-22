@@ -21,7 +21,7 @@ void app.whenReady().then(async()=>{
    const rect=await wc.executeJavaScript(`(()=>{
      const menu=document.querySelector('.jv-dock__menu'),rect=menu.getBoundingClientRect();
      const icons=[...menu.querySelectorAll('button svg')].map(i=>i.getBoundingClientRect().left);
-     if(icons.length!==5||Math.max(...icons)-Math.min(...icons)>1)throw Error("Misaligned icons");
+     if(icons.length!==6||Math.max(...icons)-Math.min(...icons)>1)throw Error("Misaligned icons: "+menu.innerText.replace(/\\n/g,", "));
      for(const b of menu.querySelectorAll('button')){
        const r=b.getBoundingClientRect();
        if(!b.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)))throw Error("Clipped item");

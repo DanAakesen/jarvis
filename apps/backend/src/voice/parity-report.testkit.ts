@@ -284,7 +284,7 @@ export function observeLive(world: ParityWorld, calls: readonly LiveCall[], opti
   const turnLogs = world.logs.filter(record => record.msg === 'voice.pi_turn');
   const experience = calls.flatMap(call => call.delegations()).map((delegation, index): TurnExperience => {
     const output = outputs.find(entry => entry.delegationId === delegation)?.output;
-    const progress = commentary.filter(part => part.delegationId === delegation).map(part => collapse(part.content));
+    const progress = commentary.filter(part => part.before === delegation).map(part => collapse(part.content));
     if (output === undefined) return { kind: 'silence', reply: null, failure: null, failureCode: null, progress };
     const words = collapse(String(output.answer ?? output.message ?? ''));
     return spokenExperience(String(turnLogs[index]?.outcome ?? 'none'), turnLogs[index]?.answeredFromResult === true, words, progress);
@@ -486,6 +486,11 @@ const liveStoresAnswersOnly = (voice: readonly string[], live: readonly string[]
  * scenarios in `chat-voice-parity.test.ts`), so they are not rules here.
  */
 export const liveDifferences: Rules = {
+  'what Dan gets: progress notes': {
+    why: 'INTENTIONAL: Live writes PI\'s first note to GPT-Live while the lookup runs; ordinary Voice does not speak it',
+    allowed: true, holds: ((voice: string[][], live: string[][]) =>
+      live.length === voice.length && voice.every(notes => notes.length === 0) && live.every(notes => notes.length <= 1)) as never,
+  },
   'assistant messages stored: text (spoken progress note removed)': {
     why: 'KNOWN GAP (Live): Live stores PI\'s confirmed answer, so a turn that did not answer (a failure, or a verified read PI never wrote up) has no stored reply on Live, while Voice stores what the provider spoke for it',
     allowed: true, holds: ((voice: string[], live: string[]) => liveStoresAnswersOnly(voice, live)) as never,

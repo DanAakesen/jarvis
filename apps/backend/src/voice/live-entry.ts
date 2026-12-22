@@ -40,6 +40,7 @@ import {
 } from './live-typed-input.js';
 import {
   createLiveTransport,
+  LIVE_PROGRESS_EVENT_PREFIX,
   PROPOSED_LIVE_BOUNDS,
   type LiveBounds,
   type LiveCallGrant,
@@ -90,6 +91,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * An epoch that ends reconnectably (a lost sideband or peer, an expiry) leaves the call open for a new offer. If none comes within
  * `bounds.reofferMs`, the host ends the call (`jarvis.live.ended` `session_lost`), so a client that does not reconnect is not left
  * holding a dead call. Work the broker kept running is waited for first. This does not wait for, or claim, the provider's closure.
+ * `sessionConfig` is read once, for the first offer: a new offer on the same call reuses it, so a saved change never reaches a
+ * running call. A new call (a new socket, including a return to a lost conversation) reads it again.
  *
  * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
  * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
@@ -255,6 +258,10 @@ LiveTransportOptions,
    * further, and it cannot change what the transport or the client sees.
    */
   readonly onLifecycle?: (event: LiveLifecycleEvent) => void;
+  /** Awaited before a typed message of this call is saved, so what was said before it is in History first. */
+  readonly beforeTypedSave?: () => Promise<unknown>;
+  /** Called once a typed turn's answer is in History, with the turn's `clientMessageId` and the answer's message id. */
+  readonly typedAnswerStored?: (clientMessageId: string, messageId: string) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -268,8 +275,9 @@ export interface LiveEntryBindContext {
    * The hooks for a spoken owner message. Call `acceptRequest()` when the request is accepted, before any await of its own storage,
    * and keep the opaque view for that request only. Where the join owner's storage CREATES Dan's message (never for one it found
    * already stored or one that failed), call `anchorRequest(messageId, view)` right after that write and before the words reach a
-   * tool. The shared `WorkContext` binds the view to the message and keeps the first pin; with no view nothing is pinned and the
-   * message stays unknown. The entry itself takes no view for speech, because the broker has no utterance-start hook.
+   * tool; a message this grant stored from its own transcript and that the request then takes is anchored the same way. The shared
+   * `WorkContext` binds the view to the message and keeps the first pin; with no view nothing is pinned and the message stays
+   * unknown. The entry itself takes no view for speech, because the broker has no utterance-start hook.
    */
   readonly acceptRequest: () => RequestView | undefined;
   readonly anchorRequest: (messageId: string, view: RequestView | undefined) => RequestPin | 'no_view';
@@ -320,7 +328,7 @@ export interface LiveWindowsOriginPort {
 export interface LiveEntryHostOptions {
   /** Provider ports. Loopback only unless the host that built them opted out; this module never builds them. */
   readonly ports: LiveFoundryTrialPorts;
-  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. */
+  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. Read once per call. */
   readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
   /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
@@ -377,11 +385,15 @@ export interface LiveEntry {
   /** Dan's owner session was revoked. */
   revoke(): void;
   /**
-   * The service is stopping. Resolves after the call is closed and every orphan close the transport has started has ended. A Foundry
-   * create still pending past its deadline, and a close timer that has not fired yet, start their closer later and are not waited for.
+   * The service is stopping. Resolves after the call is closed and every orphan close the transport has started has ended, or
+   * `closerWaitMs` has passed since that wait began. A Foundry create still pending past its deadline, and a close timer that has not
+   * fired yet, start their closer later and are not waited for.
    */
-  shutdown(): Promise<void>;
+  shutdown(closerWaitMs?: number): Promise<void>;
 }
+
+// The service stops at its 5 s deadline (shutdown.ts) whatever still runs, so it waits less than that for a host close.
+const SHUTDOWN_CLOSER_WAIT_MS = 3_000;
 
 export interface LiveEntryHost {
   open(connection: LiveEntryConnection): LiveEntry;
@@ -643,6 +655,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // The view taken when a typed frame arrived, for the one `persist` the broker calls synchronously inside that `receive`. It is
     // spent there, before any await, so it belongs to that request only and a later write can never reuse it.
     let accepting: { readonly id: string; readonly view: RequestView } | undefined;
+    let beforeTypedSave: LiveEntryBindings['beforeTypedSave'];
+    let typedAnswerStored: LiveEntryBindings['typedAnswerStored'];
 
     const acceptRequest = (): RequestView | undefined => connection.workContext?.acceptRequest(ownerKey);
     const anchorRequest = (messageId: string, view: RequestView | undefined): RequestPin | 'no_view' => {
@@ -706,6 +720,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ outcome: 'context' }, 'voice.live_entry.typed_refused');
         return { refused: 'conflict' };
       }
+      if (beforeTypedSave) await beforeTypedSave();
       const result = await saveVoicePress(store, {
         owner: ownerKey,
         id: turn.clientMessageId,
@@ -768,10 +783,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         model: null,
       });
       if (result.status === 'stored') {
+        typedAnswerStored?.(reply.clientMessageId, result.message.id);
         log.info({ outcome: 'stored' }, 'voice.live_entry.typed_answer');
         return { messageId: result.message.id };
       }
       if (result.status === 'existing') {
+        typedAnswerStored?.(reply.clientMessageId, result.message.id);
         log.info({ outcome: 'existing' }, 'voice.live_entry.typed_answer');
         return { messageId: result.message.id, existing: true };
       }
@@ -887,6 +904,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ outcome: 'dropped', epoch: event.epoch, ...(event.closeCode !== undefined ? { closeCode: event.closeCode } : {}) }, 'voice.live_entry.sideband');
       } else if (event.kind === 'recovered') {
         log.info({ outcome: 'recovered', epoch: event.epoch }, 'voice.live_entry.sideband');
+      } else if (event.kind === 'context' && event.eventId.startsWith(LIVE_PROGRESS_EVENT_PREFIX)) {
+        log.info({ outcome: event.status, epoch: event.epoch, ...(event.code ? { reason: event.code } : {}) }, 'voice.live_entry.progress');
+      } else if (event.kind === 'close_unconfirmed') {
+        log.warn({ epoch: event.epoch, why: event.why, closeCode: event.closeCode }, 'voice.live_entry.close_unconfirmed');
       } else if (event.kind === 'reattach_failed') {
         const { kind, ...failure } = event;
         log.warn({ outcome: kind, ...failure }, 'voice.live_entry.sideband');
@@ -978,7 +999,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       if (seq !== connectSeq) return;
       inFlightSdp = undefined;
       if (result.status === 'ready') {
-        log.info({ outcome: 'ready', epoch: result.epoch, video: result.video }, 'voice.live_entry.offer');
+        log.info({ outcome: 'ready', epoch: result.epoch, video: result.video, videoDirection: result.videoDirection }, 'voice.live_entry.offer');
         readySent = true;
         // The session, the grant and the epoch are the broker's own, on a first connect and on every resume.
         send({
@@ -1174,7 +1195,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, ...transportBindings } = bindings;
+        beforeTypedSave = saidFirst;
+        typedAnswerStored = answerNamed;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
         // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
         const sideband: LiveSidebandPort = {
@@ -1189,6 +1212,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             },
           }, signal),
         };
+        // Read once per call: a reconnect keeps what the call started with, and a saved change reaches the next call.
+        let callSession: ReturnType<LiveEntryHostOptions['sessionConfig']> | undefined;
         const created: LiveTransport = createLiveTransport({
           ...transportBindings,
           ...(bindings.stopRunningWork ? { stopRunningWork: guardTypedStop(bindings.stopRunningWork) } : {}),
@@ -1202,7 +1227,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           sideband,
           clock,
           bounds,
-          sessionConfig: options.sessionConfig,
+          sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant),
           client: frame => { hold(() => { send(frame); }); },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
           onLifecycle: event => {
@@ -1461,14 +1486,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       revoke() {
         finish('revoked');
       },
-      async shutdown() {
+      async shutdown(closerWaitMs) {
         finish('shutdown');
         await teardown;
         await Promise.allSettled([...inFlight]);
         // A create or an attach that ended after the first `settle` has started its closer by now.
         settle(transport);
-        await idle();
-        // The orphan closers have settled; their Usage writes and a late `session.closed` write finish before the process may stop.
+        await (closerWaitMs === undefined ? idle() : new Promise<void>(resolve => {
+          const cancel = clock.after(closerWaitMs, resolve);
+          void idle().then(() => { cancel(); resolve(); });
+        }));
+        // The Usage writes made so far (a closer's outcome, a late `session.closed`) finish before the process may stop.
         await usageRecorder?.idle();
       },
       async replace(handover = false) {
@@ -1581,7 +1609,7 @@ function registerLiveEntryRoute(app: LiveEntryApp, host: LiveEntryHost): void {
     const unregisterSessionConnection = request.ownerSession
       ? app.ownerSessionConnections?.register(request.ownerSession.id, () => { entry.revoke(); }) ?? (() => {})
       : () => {};
-    const shutdown = async () => { await entry.shutdown(); };
+    const shutdown = () => entry.shutdown(SHUTDOWN_CLOSER_WAIT_MS);
     app.shutdownConnections.add(shutdown);
 
     socket.on('message', (data, binary) => {
@@ -1600,7 +1628,7 @@ function registerLiveEntryRoute(app: LiveEntryApp, host: LiveEntryHost): void {
       unregisterSessionConnection();
       entry.socketClosed();
       // A closer the broker already runs for this call keeps the shutdown hook until Foundry answers or the close deadline passes.
-      void shutdown().finally(() => { app.shutdownConnections.delete(shutdown); });
+      void entry.shutdown().finally(() => { app.shutdownConnections.delete(shutdown); });
     };
     socket.once('close', gone);
     socket.once('error', gone);

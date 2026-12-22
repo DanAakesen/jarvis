@@ -17,8 +17,6 @@ export const initialChat = {
   // a typed message is doing (`sending`, or `unconfirmed` when its receipt never came).
   voiceText: null,
   voiceSend: null,
-  // The Voice model label of a Realtime call that runs because the server offers no choice (voice-model.ts `voiceModelCallNote`); null on every other call. Session-local, cleared when the call ends.
-  voiceNote: /** @type {string|null} */ (null),
   // True while the call's first typed message is binding it: the microphone cannot be switched on until the answer.
   micWait: false,
   // Typed Voice messages the server saved but could not confirm a reply for, by canonical message id, with the host's reason: `timeout` or `ambiguous`. Session-local, never stored. On the
@@ -101,8 +99,9 @@ export function voiceCaption(state) {
   if (line) return { text: line, speaker: state.transcript ? state.speaker : "assistant" };
   return { text: state.muted ? "Microphone muted" : "Speak when you’re ready.", speaker: null };
 }
-/** Whether the desktop window shows the bar of a running call under the page. Everywhere except where the call already
- *  has its voice screen: on Chat, and on a page with Chat beside it. One bar for the window; Home's composer steps aside. */
+/** Whether a running call takes the slot under the page: Chat's composer in the desktop window, the call bar in the
+ *  widget. Everywhere except where the call already has its voice screen: on Chat, and on a page with Chat beside it.
+ *  One slot for the window; Home's own composer steps aside. */
 export function desktopCallBar({ voice, page, beside }) {
   return !!voice && page !== "chat" && !beside;
 }

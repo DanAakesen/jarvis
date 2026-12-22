@@ -12,6 +12,7 @@ import { checkNowRefusal, linkedFeedbackOperations, linkedFeedbackRefusal, voice
 import { validConflict, validRef, validSettingsConflict } from "../shared/home-briefing-wire.mjs";
 import { mailRoute, isMailOperation, mailDownloadLimit } from "../shared/mail-routes.mjs";
 import { desktopCapturer, dialog, ipcMain, net, safeStorage } from "electron";
+import { captureChoices } from "../shared/capture-source.mjs";
 import { authorizeOwner } from "./owner-authorization.mjs";
 import { retryableSignIn } from "./sign-in-browser.mjs";
 import { readFile, writeFile, rename, rm } from "node:fs/promises";
@@ -35,7 +36,7 @@ const liveAccount = session => typeof session.ownerKey === "string" && session.o
   ? session.ownerKey
   : "session:" + createHash("sha256").update("jarvis-windows-live-account\n" + session.token).digest("hex");
 
-export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial }) {
+export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial, jarvisSource, monitors }) {
   const file = join(userData, "owner-session.dat");
   let session;
   let connected=true;
@@ -208,14 +209,16 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if(!await current())throw new Error("Sign in before sharing.");
     const sources=await desktopCapturer.getSources({types:["window","screen"],thumbnailSize:{width:0,height:0}});
     if(epoch!==selectionEpoch)return [];
-    choices=sources.filter(s=>s.name.trim());
+    choices=captureChoices(sources,{jarvis:jarvisSource?.(),displays:monitors?.getAllDisplays(),primary:monitors?.getPrimaryDisplay().id});
     displayUntil=Date.now()+120000;
-    return choices.map(({id,name})=>({id,name}));
+    return choices.map(({kind,id,name})=>({kind,id,name}));
   });
   handle("display-select",id=>{
-    const source=choices.find(s=>s.id===id);
-    if(!source||Date.now()>=displayUntil)throw Error("Choose a window again.");
-    selectedDisplay=source;choices=[];displayUntil=Date.now()+10000;
+    const choice=choices.find(s=>s.id===id);
+    if(!choice||Date.now()>=displayUntil)throw Error("Choose what to share again.");
+    const display=choice.source.display_id;
+    if(choice.kind==="screen"&&display&&monitors&&!monitors.getAllDisplays().some(item=>String(item.id)===display))throw Error("That screen is no longer connected. Choose again.");
+    selectedDisplay=choice.source;choices=[];displayUntil=Date.now()+10000;
   });
   function takeDisplay(){
     const display=Date.now()<displayUntil?selectedDisplay:undefined;

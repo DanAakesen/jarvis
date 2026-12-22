@@ -57,6 +57,7 @@ html[data-theme=light] .jv-wg::before { box-shadow: inset 0 0 0 1px var(--line-s
 .jv-wg[data-mode=open] .jv-wg__body { pointer-events: auto; }
 .jv-wg__panel { position: absolute; display: flex; flex-direction: column; min-height: 0; outline: 0; user-select: text; }
 .jv-wg__panel > .sync-state { flex: none; padding: 4px 12px 0; color: var(--caution); font-size: 11.5px; }
+.jv-wg__panel > .desktop-call { padding: 0 0 10px; } .jv-wg__panel > .desktop-call > .jv-vbar { width: calc(100% - 20px); }
 .jv-wg__panel > .widget-attention { flex: none; align-self: stretch; height: 28px; margin: 8px 10px 0; border: 0; border-radius: 8px; background: var(--accent-soft); color: var(--accent-ink); font-size: 12.5px; font-weight: 500; }
 /* The More menu belongs to the bar; what is behind it steps back. */
 .jv-wg[data-more=true][data-mode=open] .jv-wg__body { opacity: .45; transition: opacity var(--jv-fast); }

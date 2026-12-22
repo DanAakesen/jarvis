@@ -11,6 +11,7 @@ import {
   type LiveLifecycleEvent,
   type LiveOrigin,
   type LiveOrphanOutcome,
+  type LiveOwnerWordsResult,
   type LiveRetainedResult,
   type LiveShareSource,
   type LiveSidebandHandlers,
@@ -55,6 +56,7 @@ const toolCall = (delegationId: string, callId: string, name: string) => ({
   event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: callId, name, arguments: JSON.stringify({ request: 'the model’s paraphrase' }) } },
 });
 const completed = (delegationId: string) => ({ type: 'response.event', delegation_id: delegationId, event: { type: 'response.completed' } });
+const sessionEnd = (reason: string) => ({ type: 'session.closed', reason, usage: {} });
 
 const sdp = (...kinds: string[]) => `${['v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', ...kinds.map(kind => (kind === 'application' ? 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel' : `m=${kind} 9 UDP/TLS/RTP/SAVPF 111`))].join('\r\n')}\r\n`;
 const AUDIO = sdp('audio', 'application');
@@ -103,7 +105,8 @@ interface FakeLink extends LiveSidebandLink {
 
 type Mode = 'ok' | 'fail' | 'hold';
 
-function fakeFoundry(answerVideo: boolean) {
+// `true` answers the offer as a real answerer would (a send-only section received, receive-only), `false` rejects video.
+function fakeFoundry(answerVideo: boolean | ((offer: string) => string)) {
   const creates: Array<{ session: Record<string, unknown>; sdpOffer: string; signal: AbortSignal }> = [];
   const links: FakeLink[] = [];
   const createHeld: Array<{ release: () => void }> = [];
@@ -118,7 +121,9 @@ function fakeFoundry(answerVideo: boolean) {
       sequence += 1;
       const answer = {
         sessionId: `fs-${sequence}`,
-        sdpAnswer: request.sdpOffer.replace(/^m=video \d+/mu, answerVideo ? 'm=video 9' : 'm=video 0'),
+        sdpAnswer: typeof answerVideo === 'function'
+          ? answerVideo(request.sdpOffer)
+          : request.sdpOffer.replace(/^m=video \d+/mu, answerVideo ? 'm=video 9' : 'm=video 0').replace(/^a=sendonly(?=\r?$)/gmu, 'a=recvonly'),
       };
       if (mode === 'fail') return Promise.reject(new Error('create failed'));
       if (mode === 'hold') return new Promise(resolve => createHeld.push({ release: () => resolve(answer) }));
@@ -168,7 +173,7 @@ interface RigOptions {
   readonly video?: readonly LiveShareSource[];
   readonly dependents?: Partial<Record<LiveShareSource, readonly string[]>>;
   readonly bounds?: Partial<LiveBounds>;
-  readonly answerVideo?: boolean;
+  readonly answerVideo?: boolean | ((offer: string) => string);
   readonly retainOn?: ReadonlySet<LiveEndReason>;
   readonly continuation?: 'session' | 'delegation';
   readonly grantId?: string;
@@ -189,6 +194,8 @@ interface RigOptions {
   readonly sessionConfig?: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   /** The turn Dan's words belong to; by default every call is its own turn. */
   readonly turnOf?: (call: LiveGrantedToolCall) => string;
+  /** The host is still storing Dan's words: a call's owner words wait on this. Absent: known at once. */
+  readonly ownerStored?: Promise<void>;
 }
 
 /** What a held tool finishes with when a test says so: its output (and whether it is the whole answer as a visual), or no output at all. */
@@ -217,10 +224,12 @@ function rig(options: RigOptions = {}) {
     deviceInstanceId: 'device-1',
     video: options.video ?? [],
   };
+  const notes = new Map<string, (note: string) => void>();
   const executor: VoiceToolExecutor = {
     execute(run) {
       executed.push(run.request.callId);
       requests.push(run.request);
+      if (run.progress) notes.set(run.request.callId, note => run.progress?.(note));
       if (options.dispatches !== false) run.dispatched();
       const output = (late?: Late): VoiceToolSettlement => {
         if (late === 'abandoned') return { kind: 'abandoned' };
@@ -253,7 +262,7 @@ function rig(options: RigOptions = {}) {
     resolveOwnerWords: call => {
       granted.push(call);
       const liveWork = options.stamp?.(call);
-      return {
+      const known: LiveOwnerWordsResult = {
         kind: 'final',
         words: {
           turnId: options.turnOf?.(call) ?? `turn-${call.identity.callId}`,
@@ -265,6 +274,7 @@ function rig(options: RigOptions = {}) {
           ...(liveWork === undefined ? {} : { windowsOrigin: { clientId: 'client-1', ownerId: 'owner-1', surface: 'desktop', liveWork } }),
         },
       };
+      return options.ownerStored ? options.ownerStored.then(() => known) : known;
     },
     stopRunningWork: (identity, tool) => {
       stopped.push(`${identity.callId}:${tool}`);
@@ -291,6 +301,7 @@ function rig(options: RigOptions = {}) {
   const live = () => [...foundry.links].reverse().find(link => link.attached && !link.closed)!;
   const finish = (callId: string, late?: Late) => { held.get(callId)?.(late); };
   const fail = (callId: string, error: Error) => { failing.get(callId)?.(error); };
+  const note = (callId: string, text: string) => { notes.get(callId)?.(text); };
   const feed = (...events: Record<string, unknown>[]) => { for (const event of events) live().emit(event); };
   const watch = (delegationId: string, callId: string, tool = VOICE_TOOL_ASK_JARVIS) =>
     feed(created(delegationId, `resp_${delegationId}`), toolCall(delegationId, callId, tool), completed(delegationId));
@@ -305,7 +316,7 @@ function rig(options: RigOptions = {}) {
   const deviceOf = (type: string) => toDevice.filter(frame => frame.type === type);
   const ended = () => lifecycle.find(event => event.kind === 'ended');
 
-  return { clock, foundry, transport, toDevice, marks, lifecycle, shareSeen, orphans, settledOrphans, errors, stopped, executed, requests, kept, granted, live, finish, fail, feed, watch, control, stop, ready, markNames, deviceOf, ended };
+  return { clock, foundry, transport, toDevice, marks, lifecycle, shareSeen, orphans, settledOrphans, errors, stopped, executed, requests, kept, granted, live, finish, fail, note, feed, watch, control, stop, ready, markNames, deviceOf, ended };
 }
 
 const origins = ['iphone', 'windows'] as const;
@@ -423,6 +434,33 @@ describe('Foundry Live WebRTC transport broker (offline)', () => {
     expect(await rejected.ready(AUDIO_VIDEO)).toMatchObject({ video: false });
     expect(rejected.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_negotiated' });
     expect(rejected.deviceOf('jarvis.live.share.revoke')).toMatchObject([{ source: 'camera', reason: 'video_not_negotiated' }]);
+  });
+
+  it('counts video only when the answer receives it: a nonzero port can still be sendonly or inactive', async () => {
+    const offered = 'm=video 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=sendonly';
+    const answering = (video: string, session = '') => (offer: string) =>
+      offer.replace('t=0 0', `t=0 0${session}`).replace(offered, video);
+    const port9 = 'm=video 9 UDP/TLS/RTP/SAVPF 111';
+    const cases = [
+      ['recvonly', answering(`${port9}\r\na=recvonly`), true],
+      ['sendrecv', answering(port9), true],
+      ['recvonly', answering(`${port9}\r\na=recvonly`, '\r\na=inactive'), true],
+      ['inactive', answering(port9, '\r\na=inactive'), false],
+      ['inactive', answering(`${port9}\r\na=inactive`), false],
+      ['sendonly', answering(`${port9}\r\na=sendonly`), false],
+      ['rejected', answering('m=video 0 UDP/TLS/RTP/SAVPF 111\r\na=recvonly'), false],
+      ['missing', () => AUDIO, false],
+    ] as const;
+    for (const [videoDirection, answerVideo, video] of cases) {
+      const r = rig({ answerVideo });
+      const result = await r.transport.connect({ sdp: AUDIO_IDLE_VIDEO, share: 'camera' });
+      expect(result, videoDirection).toMatchObject({ status: 'ready', video, videoDirection });
+      expect(r.transport.snapshot(), videoDirection).toMatchObject({ phase: 'live', sharing: video ? ['camera'] : [] });
+      expect(r.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' }), videoDirection)
+        .toMatchObject(video ? { status: 'applied' } : { status: 'rejected', reason: 'video_not_negotiated' });
+    }
+    // An audio offer has no video verdict to report.
+    expect(await rig().transport.connect({ sdp: AUDIO })).not.toHaveProperty('videoDirection');
   });
 
   it('takes what Dan declares on an offer as his consent for that offer only: shared from ready, resumable, and gone with a stop, a revoke, a new offer or the end', async () => {
@@ -677,6 +715,85 @@ describe('Foundry Live WebRTC transport broker (offline)', () => {
     expect(legacy.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
     expect(legacy.transport.snapshot()).toMatchObject({ phase: 'live', video: false, sharing: [] });
     expect(legacy.live().sent).toEqual([]);
+  });
+
+  it('says PI’s note while its lookup runs: one commentary with no delegation id before the one result, and none once that lookup is answered, stopped, cut off or kept', async () => {
+    const r = rig();
+    await r.ready();
+    const link = r.live();
+    const said = () => link.types().filter(type => type === 'session.commentary.append').length;
+    r.watch('d_agenda', 'c_agenda');
+    await settle();
+    r.note('c_agenda', 'Checking your calendar.');
+    expect(link.sent).toEqual([{ type: 'session.commentary.append', event_id: 'progress_1_1', delegation_id: null, content: 'Checking your calendar.' }]);
+    link.emit({ type: 'session.commentary.appended', client_event_id: 'progress_1_1' });
+    expect(r.lifecycle.at(-1)).toMatchObject({ kind: 'context', channel: 'spoken', eventId: 'progress_1_1', status: 'acknowledged', epoch: 1 });
+    r.finish('c_agenda');
+    await settle();
+    expect(link.types()).toEqual(['session.commentary.append', 'response.item.create', 'response.create']);
+    r.note('c_agenda', 'Still checking.');
+    expect(said()).toBe(1);
+
+    r.watch('d_stop', 'c_stop');
+    await settle();
+    r.stop({ kind: 'work', delegationId: 'd_stop' });
+    r.note('c_stop', 'Checking.');
+    r.finish('c_stop');
+    await settle();
+    expect(said()).toBe(1);
+
+    r.watch('d_outage', 'c_outage');
+    await settle();
+    link.drop();
+    r.note('c_outage', 'Checking.');
+    expect(r.transport.snapshot().outbox).toBe(0);
+    r.clock.advance(PROPOSED_LIVE_BOUNDS.reattachDelaysMs[0]!);
+    await settle();
+    r.live().emit(sessionEnd('connection_lost'));
+    await r.ready();
+    r.note('c_outage', 'Checking.');
+    expect(r.live().sent).toEqual([]);
+  });
+
+  it('keeps the note unsaid when Dan stops speaking while his words are still being stored, and the lookup goes on', async () => {
+    let stored: () => void = () => undefined;
+    const r = rig({ ownerStored: new Promise<void>(resolve => { stored = resolve; }) });
+    await r.ready();
+    r.watch('d_agenda', 'c_agenda');
+    await settle();
+    expect(r.deviceOf('jarvis.live.work.started')).toHaveLength(1);
+    expect(r.executed).toEqual([]);
+    r.stop({ kind: 'speech' });
+    stored();
+    await settle();
+    r.note('c_agenda', 'Checking your calendar.');
+    r.finish('c_agenda');
+    await settle();
+    expect(r.executed).toEqual(['c_agenda']);
+    expect(r.live().types()).toEqual(['response.item.create', 'response.create']);
+  });
+
+  it('drops a note whose send fails instead of sending it after the sideband recovers, spoken or typed', async () => {
+    const r = rig();
+    await r.ready();
+    r.watch('d_agenda', 'c_agenda');
+    await settle();
+    for (const callId of ['c_agenda', 'typed_a']) {
+      const asked = callId === 'typed_a' ? r.transport.askJarvis(hostRun(callId)) : undefined;
+      if (asked) await settle();
+      const link = r.live();
+      link.failNextSend = true;
+      r.note(callId, 'Checking your calendar.');
+      expect(r.transport.snapshot()).toMatchObject({ phase: 'degraded', outbox: 0 });
+      r.clock.advance(PROPOSED_LIVE_BOUNDS.reattachDelaysMs[0]!);
+      await settle();
+      expect(r.transport.snapshot().phase).toBe('live');
+      expect(r.live().sent).toEqual([]);
+      r.finish(callId);
+      await asked;
+      await settle();
+    }
+    expect(r.errors).toEqual(['sideband', 'sideband']);
   });
 
   it('keeps two slow reads through a sideband outage: results wait once, flush in order, and a replayed call is not run again', async () => {
@@ -1560,6 +1677,37 @@ describe('Foundry Live orphan cleanup in the broker lifetime (offline)', () => {
     expect(asked).toEqual(['fs-2']);
   });
 
+  it('reports a sent close that is not confirmed, and starts the host close at once when the link is lost first', async () => {
+    const asked: string[] = [];
+    const r = rig({ closeOrphan: id => { asked.push(id); return Promise.resolve({ status: 'unconfirmed', why: 'attach_timeout' }); } });
+    const hangUp = async () => {
+      await r.ready();
+      r.control({ type: 'jarvis.live.hangup' });
+    };
+    const missed = () => r.lifecycle.filter(event => event.kind === 'close_unconfirmed');
+
+    await hangUp();
+    r.foundry.links[0]!.emit({ type: 'session.closed', reason: 'close_requested', usage: {} });
+    r.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
+    expect(missed()).toEqual([]);
+
+    await hangUp();
+    r.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs - 1);
+    expect(missed()).toEqual([]);
+    r.clock.advance(1);
+    expect(missed()).toEqual([{ kind: 'close_unconfirmed', epoch: 2, why: 'no_confirmation' }]);
+
+    await hangUp();
+    r.foundry.links[2]!.handlers.dropped('socket closed', 1006);
+    expect(missed()[1]).toEqual({ kind: 'close_unconfirmed', epoch: 3, why: 'link_lost', closeCode: 1006 });
+    expect(asked).toEqual(['fs-2', 'fs-3']);
+    await settle();
+    expect(r.transport.snapshot().orphanCloses.map(close => close.status)).toEqual(['unconfirmed', 'unconfirmed']);
+    // An ended call is never re-attached.
+    expect(r.lifecycle.some(event => event.kind === 'degraded')).toBe(false);
+    expect(r.clock.pending()).toBe(0);
+  });
+
   it('keeps a silent close unconfirmed and closes that session once, however many later paths touch it, even a late session.closed', async () => {
     const asked: string[] = [];
     const r = rig({ closeOrphan: id => { asked.push(id); return Promise.resolve({ status: 'unconfirmed', why: 'attach_timeout' }); } });
@@ -2241,6 +2389,61 @@ const rigReady = async (options: RigOptions = {}) => {
 };
 
 describe('Foundry Live WebRTC transport broker: a lookup the host asks for (offline)', () => {
+  it('says PI’s note once while a typed lookup runs, and none after its answer, a stop, "stop speaking", a sideband outage, a new session or hangup', async () => {
+    const r = await rigReady();
+    const link = r.live();
+    const answered = r.transport.askJarvis(hostRun('typed_a'));
+    await settle();
+    r.note('typed_a', 'Checking your calendar.');
+    expect(link.sent).toEqual([{ type: 'session.commentary.append', event_id: 'progress_1_1', delegation_id: null, content: 'Checking your calendar.' }]);
+    r.finish('typed_a');
+    await expect(answered).resolves.toMatchObject({ kind: 'output', output: { answer: 'done typed_a' } });
+    r.note('typed_a', 'Still checking.');
+
+    const quick = r.transport.askJarvis(hostRun('typed_quick'));
+    await settle();
+    r.finish('typed_quick');
+    await quick;
+
+    void r.transport.askJarvis(hostRun('typed_stop'));
+    await settle();
+    r.control(byName('typed_stop'));
+    r.note('typed_stop', 'Checking.');
+    r.finish('typed_stop');
+    await settle();
+
+    void r.transport.askJarvis(hostRun('typed_hush'));
+    await settle();
+    expect(r.control({ type: 'jarvis.live.stop', target: { kind: 'speech' } })).toMatchObject({ status: 'applied' });
+    r.note('typed_hush', 'Checking.');
+    r.finish('typed_hush');
+    await settle();
+    expect(link.types()).toEqual(['session.commentary.append']);
+
+    // The lookup outlives the session it was asked in: its note is not said into the next one.
+    void r.transport.askJarvis(hostRun('typed_long'));
+    await settle();
+    link.drop();
+    r.note('typed_long', 'Checking.');
+    expect(r.transport.snapshot().outbox).toBe(0);
+    r.clock.advance(PROPOSED_LIVE_BOUNDS.reattachDelaysMs[0]!);
+    await settle();
+    expect(r.live().sent).toEqual([]);
+    r.live().emit(sessionEnd('connection_lost'));
+    await r.ready();
+    r.note('typed_long', 'Checking.');
+    expect(r.live().sent).toEqual([]);
+    r.finish('typed_long');
+    await settle();
+
+    void r.transport.askJarvis(hostRun('typed_end'));
+    await settle();
+    const last = r.live();
+    r.control({ type: 'jarvis.live.hangup' });
+    r.note('typed_end', 'Checking.');
+    expect(last.types()).toEqual(['session.close']);
+  });
+
   it('a failure after Dan\'s stop is reported and never thrown at the host, while one that was not stopped still reaches it', async () => {
     const r = rig();
     await r.ready();

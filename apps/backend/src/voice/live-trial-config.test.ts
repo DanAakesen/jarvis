@@ -22,7 +22,7 @@ const validInput = (): LiveTrialConfigInput => ({
   instructions: 'host live instructions',
   backend: { deployment: 'trial-backend-deployment', instructions: 'host backend instructions', tools: [ASK, NAVIGATE] },
 });
-interface Draft { liveDeployment?: unknown; instructions?: unknown; backend: { deployment?: unknown; instructions?: unknown; tools?: unknown } }
+interface Draft { liveDeployment?: unknown; instructions?: unknown; voice?: unknown; backend: { deployment?: unknown; instructions?: unknown; tools?: unknown; reasoningEffort?: unknown; verbosity?: unknown } }
 const withInput = (change: (input: Draft) => void): LiveTrialConfigInput => {
   const input = validInput() as unknown as Draft;
   change(input);
@@ -88,6 +88,21 @@ describe('GPT-Live 1.2 trial session config', () => {
     ['tool parameters that are not an object', input => { input.backend.tools = [{ type: 'function', name: 'ask_jarvis', parameters: 'x' }]; }, 'live_trial_tool_parameters_invalid'],
   ])('refuses %s before any session is made', (_name, change, code) => {
     expect(() => createLiveTrialSessionConfig(withInput(change))).toThrow(new Error(code));
+  });
+
+  it('carries only the chosen voice, reasoning effort and verbosity, and refuses a value outside the lists', () => {
+    const chosen = createLiveTrialSessionConfig(withInput(draft => {
+      draft.voice = 'marin';
+      draft.backend.reasoningEffort = 'high';
+      draft.backend.verbosity = 'low';
+    }))() as { audio: unknown; delegation: { responses: Record<string, unknown> } };
+    expect(chosen.audio).toEqual({ output: { voice: 'marin' } });
+    expect(chosen.delegation.responses).toMatchObject({ reasoning: { effort: 'high' }, text: { verbosity: 'low' } });
+    expect(strictSessionProblem(chosen as unknown as Record<string, unknown>)).toBeUndefined();
+
+    expect(() => createLiveTrialSessionConfig(withInput(draft => { draft.voice = 'cedar'; }))).toThrow('live_trial_voice_invalid');
+    expect(() => createLiveTrialSessionConfig(withInput(draft => { draft.backend.reasoningEffort = 'extreme'; }))).toThrow('live_trial_reasoning_effort_invalid');
+    expect(() => createLiveTrialSessionConfig(withInput(draft => { draft.backend.verbosity = 'loud'; }))).toThrow('live_trial_verbosity_invalid');
   });
 
   it('never repeats an instruction in an error, and takes the Live model id as a deployment name like any other name', () => {

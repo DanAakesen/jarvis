@@ -5,7 +5,7 @@ import SwiftUI
 /// keep those views until they are rebuilt. Proactive settings (including background location for Proactive)
 /// live exclusively in Proactive > Settings.
 enum JarvisSettingsPageID: Hashable {
-    case instructions, models, roleModels, limits, factory, appearance, account, notifications
+    case instructions, liveInstruction, models, roleModels, limits, factory, appearance, account, notifications
     case savedMemories, trainingTargets, nutritionTargets, healthGoals, healthCredential
     case deployments, newDeployment
 }
@@ -20,9 +20,6 @@ struct JarvisSettingsInstructionsPage: View {
     @State private var historyState: HistoryState = .closed
 
     private enum HistoryState { case closed, loading, loaded, failed }
-
-    /// The shared camera and screen instruction in the ordinary settings tree, not the per-device voice settings.
-    private static let sharedViewPath = "voice.sharedViewInstruction"
 
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
 
@@ -43,12 +40,7 @@ struct JarvisSettingsInstructionsPage: View {
                 fields.stepper("Visible lines", path: "homeBrief.maxVisibleLines", range: 1...6)
             }
             homeBriefingPanels
-            // Only the server's own reading shows the panel: an older server that does not return the text has no setting to edit.
-            if model.stored(Self.sharedViewPath)?.stringValue != nil {
-                JarvisSettingsGroupPanel(title: "Live camera and screen", note: "Applies from the next Live call. Leave it blank to remove it.") {
-                    fields.text("Instruction", path: Self.sharedViewPath, limit: 2000, multiline: true, divider: false)
-                }
-            }
+            JarvisSettingsSharedViewPanel(model: model, language: language)
             historyPanel
         }
     }
@@ -153,6 +145,29 @@ struct JarvisSettingsInstructionsPage: View {
     private func restore(_ entry: JarvisProfileHistoryEntry) {
         let path = entry.field == "soul" ? "identity.description" : "aboutMe.text"
         model.set(path, .string(entry.content))
+    }
+}
+
+/// The shared camera and screen instruction in the ordinary settings tree, not the per-device voice settings. Only
+/// Live reads it. Instructions shows it, and so does the page the Voice panel opens, through this one editor.
+struct JarvisSettingsSharedViewPanel: View {
+    static let path = "voice.sharedViewInstruction"
+
+    let model: JarvisSettingsSaveModel
+    let language: JarvisAppLanguage
+
+    /// Only the server's own reading offers the editor: an older server that does not return the text has no setting.
+    static func isOffered(by model: JarvisSettingsSaveModel) -> Bool {
+        model.stored(path)?.stringValue != nil
+    }
+
+    var body: some View {
+        if Self.isOffered(by: model) {
+            JarvisSettingsGroupPanel(title: "Live camera and screen", note: "Applies from the next Live call. Leave it blank to remove it.") {
+                JarvisSettingsFields(model: model, language: language)
+                    .text("Instruction", path: Self.path, limit: 2000, multiline: true, divider: false)
+            }
+        }
     }
 }
 
@@ -448,7 +463,15 @@ struct JarvisSettingsModelsPage: View {
             }
             ForEach(roles, id: \.self) { role in
                 JarvisSettingsGroupPanel(title: roleTitle(role)) {
-                    if model.isRoleReadOnly(role) {
+                    if role == "voice" {
+                        // Calls use the Voice model chosen here, not the role's model or its reasoning.
+                        JarvisOwnerVoiceRows(
+                            language: language, readOnly: model.readOnly,
+                            openLiveInstruction: JarvisSettingsSharedViewPanel.isOffered(by: model)
+                                ? { onOpen(.liveInstruction) } : nil
+                        )
+                        .jarvisTypeBoundary()
+                    } else if model.isRoleReadOnly(role) {
                         JarvisReadOnlyRoleModelRow(model: model, role: role, language: language)
                     } else {
                         fields.dropdown(
@@ -465,10 +488,6 @@ struct JarvisSettingsModelsPage: View {
                         if let runtime = model.runtimeRole(role) {
                             JarvisRuntimeRoleStatusRow(role: role, runtime: runtime)
                         }
-                    }
-                    if role == "voice" {
-                        JarvisOwnerVoiceRows(language: language, readOnly: model.readOnly)
-                            .jarvisTypeBoundary()
                     }
                 }
             }

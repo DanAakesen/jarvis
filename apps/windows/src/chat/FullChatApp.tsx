@@ -36,7 +36,7 @@ import { JarvisOrb } from "../orb/JarvisOrb";
 import { rememberWindow, windowMemory } from "../ui/window-memory";
 import { Backdrop, useBackdrop } from "../ui/useBackdrop";
 import { Button, IconButton } from "../design/Buttons";
-import { DesktopCallBar } from "./VoiceBar";
+import { CallComposer } from "./CallComposer";
 import { desktopCallBar } from "../../shared/chat.mjs";
 import type { Library } from "../library/useLibrary";
 import { useControl, useControlPart } from "../control/useWorkspaceControl";
@@ -181,7 +181,7 @@ export default function FullChatApp({
   const placement=recordPlacement(desktopPage,record);
   const available=page!=="chat"&&(!window.jarvisWindow||!!account)&&(!record||placement==="float")&&!searchDetail;
   const beside=available&&sideChat;
-  // A call away from its voice screen keeps one bar under every page, in its own room below the page.
+  // A call away from Chat keeps Chat's composer under every page, in its own room below the page.
   const call=desktopCallBar({voice:chat.state.voice,page,beside});
   useLayoutEffect(()=>{setSideChat(false);setSearchDetail(false);},[page,account]);
   // "Ask Jarvis" on a mail sends the request through the ordinary Chat turn, beside the page when there is room.
@@ -282,7 +282,7 @@ export default function FullChatApp({
       <div className="full-app-body">
         <DesktopNavigation wide={navWide} current={desktopPage??section} onOpen={openDestination}/>
         <div className="desktop-stage" data-call={call}>
-        {/* The page behind every page and the call bar: the dotted page of the design, or the colour or picture chosen in Appearance. It holds no content, so its tokens reach nothing else. */}
+        {/* The page behind every page and the call composer: the dotted page of the design, or the colour or picture chosen in Appearance. It holds no content, so its tokens reach nothing else. */}
         <Backdrop kind={backdrop.kind} look={backdrop.look} picture={backdrop.picture.url} veil={backdrop.veil}/>
         <div className="desktop-columns">
         <ResultNavigation.Provider value={{
@@ -333,7 +333,7 @@ export default function FullChatApp({
         </ChatReading.Provider>
         </ResultNavigation.Provider>
         </div>
-        {call&&<DesktopCallBar chat={chat} onOpen={()=>openDestination("chat")}/>}
+        {call&&<CallComposer chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"]!==false}/>}
         </div>
       </div>
       <Feedback feed={attention} alerts={attention.alerts} key={account} library={library}/>

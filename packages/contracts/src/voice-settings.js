@@ -50,13 +50,29 @@ export const voiceDefaultWindowsEnglishStyle = 'british_masculine';
 const voiceEnglishStyleSet = new Set(voiceEnglishStyleOptions);
 
 /**
- * Which model starts the next Voice session, chosen per device on `?scope=windows|iphone&version=3`.
+ * Which model starts the next Voice session, read and set on `?scope=windows|iphone&version=3`.
  * `realtime` is GPT-Realtime 2.1 on `/voice` and stays the default; `live` is GPT-Live 1.2 on `/voice/live`, offered only
- * while the backend reports it available. The choice is stored per scope and never inherited from `shared`.
+ * while the backend reports it available. iPhone and Windows share one choice.
  */
 export const voiceModelOptions = Object.freeze(['realtime', 'live']);
 export const voiceDefaultModel = 'realtime';
 const voiceModelSet = new Set(voiceModelOptions);
+
+/**
+ * GPT-Live 1.2 (`/voice/live`) preferences on `?scope=windows|iphone&version=4`, shared by iPhone and Windows, separate from the
+ * Realtime fields above and applied when the next Live call starts. Azure's GPT-Live documentation names only the voice `marin`, and a voice the service refuses
+ * fails the whole call, so add another name only once a real Azure Live session has accepted it.
+ */
+export const voiceLiveVoiceOptions = Object.freeze([Object.freeze({ id: 'marin', label: 'Marin', detail: null })]);
+export const voiceLiveDefaultVoice = 'marin';
+/** `delegation.responses.reasoning.effort`; which of them the backend model takes is reported per request. */
+export const voiceLiveReasoningEffortOptions = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh']);
+/** `delegation.responses.text.verbosity`, for the backend model's text, not the speaking style. */
+export const voiceLiveVerbosityOptions = Object.freeze(['low', 'medium', 'high']);
+const voiceLiveVoiceSet = new Set(voiceLiveVoiceOptions.map((option) => option.id));
+const voiceLiveReasoningEffortSet = new Set(voiceLiveReasoningEffortOptions);
+const voiceLiveVerbositySet = new Set(voiceLiveVerbosityOptions);
+const voiceLivePreferenceKeys = Object.freeze(['voice', 'startupGreetingEnabled', 'reasoningEffort', 'verbosity']);
 
 const voicePatchSettingKeys = Object.freeze([
   'voice',
@@ -68,9 +84,11 @@ const voicePatchSettingKeys = Object.freeze([
 ]);
 const voicePatchSettingKeysV2 = Object.freeze([...voicePatchSettingKeys, 'englishStyle']);
 const voicePatchSettingKeysV3 = Object.freeze([...voicePatchSettingKeysV2, 'voiceModel']);
+const voicePatchSettingKeysV4 = Object.freeze([...voicePatchSettingKeysV3, 'live']);
 const voicePatchAllowedKeys = new Set([...voicePatchSettingKeys, 'expectedRevision', 'scope']);
 const voicePatchAllowedKeysV2 = new Set([...voicePatchSettingKeysV2, 'expectedRevision', 'scope']);
 const voicePatchAllowedKeysV3 = new Set([...voicePatchSettingKeysV3, 'expectedRevision', 'scope']);
+const voicePatchAllowedKeysV4 = new Set([...voicePatchSettingKeysV4, 'expectedRevision', 'scope']);
 const voiceResponseAllowedKeys = new Set([
   'revision',
   'scope',
@@ -96,6 +114,10 @@ const voiceOptionsAllowedKeys = new Set([
 const voiceOptionsAllowedKeysV2 = new Set([...voiceOptionsAllowedKeys, 'englishStyle']);
 const voiceOptionsAllowedKeysV3 = new Set([...voiceOptionsAllowedKeys, 'voiceModels']);
 const voiceOptionsAllowedKeysV3Windows = new Set([...voiceOptionsAllowedKeysV3, 'englishStyle']);
+const voiceLiveOptionsKeys = Object.freeze(['voices', 'reasoningEfforts', 'verbosities', 'startupGreeting']);
+const voiceUnsharedSettingKeys = Object.freeze([
+  'voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse',
+]);
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -107,6 +129,55 @@ export function isVoiceEnglishStyle(value) {
 
 export function isVoiceModel(value) {
   return typeof value === 'string' && voiceModelSet.has(value);
+}
+
+export function isVoiceLiveVoice(value) {
+  return typeof value === 'string' && voiceLiveVoiceSet.has(value);
+}
+
+export function isVoiceLiveReasoningEffort(value) {
+  return typeof value === 'string' && voiceLiveReasoningEffortSet.has(value);
+}
+
+export function isVoiceLiveVerbosity(value) {
+  return typeof value === 'string' && voiceLiveVerbositySet.has(value);
+}
+
+function isVoiceLivePreferencesPatch(value) {
+  if (!isPlainObject(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length === 0 || keys.some((key) => !voiceLivePreferenceKeys.includes(key))) return false;
+  const valid = {
+    voice: isVoiceLiveVoice,
+    startupGreetingEnabled: (entry) => typeof entry === 'boolean',
+    reasoningEffort: isVoiceLiveReasoningEffort,
+    verbosity: isVoiceLiveVerbosity,
+  };
+  return keys.every((key) => value[key] === null || valid[key](value[key]));
+}
+
+function hasExactKeys(value, keys) {
+  return isPlainObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function isVoiceLivePreferences(value) {
+  return hasExactKeys(value, voiceLivePreferenceKeys)
+    && isVoiceLiveVoice(value.voice)
+    && typeof value.startupGreetingEnabled === 'boolean'
+    && (value.reasoningEffort === null || isVoiceLiveReasoningEffort(value.reasoningEffort))
+    && (value.verbosity === null || isVoiceLiveVerbosity(value.verbosity));
+}
+
+function isVoiceLiveOptions(value) {
+  if (!hasExactKeys(value, voiceLiveOptionsKeys)) return false;
+  const { voices, reasoningEfforts, verbosities, startupGreeting } = value;
+  return Array.isArray(voices) && voices.length > 0
+    && voices.every((entry) => hasExactKeys(entry, ['id', 'label', 'detail']) && isVoiceLiveVoice(entry.id)
+      && typeof entry.label === 'string' && entry.label.length > 0 && (entry.detail === null || typeof entry.detail === 'string'))
+    && new Set(voices.map((entry) => entry.id)).size === voices.length
+    && Array.isArray(reasoningEfforts) && reasoningEfforts.every(isVoiceLiveReasoningEffort)
+    && Array.isArray(verbosities) && verbosities.every(isVoiceLiveVerbosity)
+    && typeof startupGreeting === 'boolean';
 }
 
 export function isVoiceSettingsScope(value) {
@@ -154,23 +225,30 @@ export function isVoiceSettingsPatchV2(value) {
 }
 
 /**
- * Opt-in v3 patch (`?scope=windows|iphone&version=3`): the v2 fields plus `voiceModel` (null resets to `realtime`).
- * The shape cannot see the query scope, so the backend refuses `englishStyle` outside `windows` and any `shared` scope.
+ * Opt-in v3 patch (`?scope=windows|iphone&version=3`): the v2 fields plus `voiceModel`, which is one choice for both
+ * devices (null returns both to `realtime`). The shape cannot see the query scope, so the backend refuses
+ * `englishStyle` outside `windows` and any `shared` scope.
  */
 export function isVoiceSettingsPatchV3(value) {
   return isVoiceSettingsPatchShape(value, 3);
 }
 
+/** Opt-in v4 patch (`?scope=windows|iphone&version=4`): the v3 fields plus a partial `live` object (null resets a key). */
+export function isVoiceSettingsPatchV4(value) {
+  return isVoiceSettingsPatchShape(value, 4);
+}
+
 function isVoiceSettingsPatchShape(value, version) {
   if (!isPlainObject(value)) return false;
   const keys = Object.keys(value);
-  const allowed = version === 3 ? voicePatchAllowedKeysV3 : version === 2 ? voicePatchAllowedKeysV2 : voicePatchAllowedKeys;
+  const allowed = [voicePatchAllowedKeys, voicePatchAllowedKeysV2, voicePatchAllowedKeysV3, voicePatchAllowedKeysV4][version - 1];
   if (keys.some((key) => !allowed.has(key))) return false;
   if (!isVoiceSettingsRevision(value.expectedRevision)) return false;
   if (Object.hasOwn(value, 'scope') && !isVoiceSettingsScope(value.scope)) return false;
-  const settingKeys = version === 3 ? voicePatchSettingKeysV3 : version === 2 ? voicePatchSettingKeysV2 : voicePatchSettingKeys;
+  const settingKeys = [voicePatchSettingKeys, voicePatchSettingKeysV2, voicePatchSettingKeysV3, voicePatchSettingKeysV4][version - 1];
   const hasSettingChange = settingKeys.some((key) => Object.hasOwn(value, key));
   if (!hasSettingChange) return false;
+  if (Object.hasOwn(value, 'live') && !isVoiceLivePreferencesPatch(value.live)) return false;
   if (
     Object.hasOwn(value, 'englishStyle')
     && value.englishStyle !== null
@@ -218,9 +296,20 @@ export function isVoiceSettingsResponseV2(value) {
 /**
  * Opt-in v3 response (`?scope=windows|iphone&version=3`): v1 plus `voiceModel` and `options.voiceModels`, and for the
  * `windows` scope also the v2 `englishStyle` and `options.englishStyle`. `shared` never answers v3.
+ * `voiceModelShared` is absent from servers that still keep one model choice per device.
+ * `unsharedSettings` names the preferences the two devices currently read differently, and is absent when none do.
  */
 export function isVoiceSettingsResponseV3(value) {
   return isVoiceSettingsResponseShape(value, 3);
+}
+
+/** Opt-in v4 response (`?scope=windows|iphone&version=4`): the v3 body plus `live` and `options.live`. */
+export function isVoiceSettingsResponseV4(value) {
+  if (!isPlainObject(value) || !isVoiceLivePreferences(value.live) || !isPlainObject(value.options)) return false;
+  const v3 = { ...value, options: { ...value.options } };
+  delete v3.live;
+  delete v3.options.live;
+  return isVoiceLiveOptions(value.options.live) && isVoiceSettingsResponseShape(v3, 3);
 }
 
 function isVoiceModelOptionList(list) {
@@ -239,7 +328,17 @@ function isVoiceSettingsResponseShape(value, version) {
   const isV3 = version === 3;
   if (isV3 && value.scope !== 'windows' && value.scope !== 'iphone') return false;
   const carriesEnglishStyle = version === 2 || (isV3 && value.scope === 'windows');
-  const keys = Object.keys(value);
+  const hasShared = isV3 && Object.hasOwn(value, 'voiceModelShared');
+  if (hasShared && typeof value.voiceModelShared !== 'boolean') return false;
+  const hasUnshared = isV3 && Object.hasOwn(value, 'unsharedSettings');
+  if (hasUnshared) {
+    const names = value.unsharedSettings;
+    if (!Array.isArray(names) || names.length === 0 || new Set(names).size !== names.length
+      || !names.every((name) => voiceUnsharedSettingKeys.includes(name))) return false;
+  }
+  const keys = Object.keys(value).filter(
+    (key) => !(hasShared && key === 'voiceModelShared') && !(hasUnshared && key === 'unsharedSettings'),
+  );
   const allowedKeys = isV3
     ? (carriesEnglishStyle ? voiceResponseAllowedKeysV3Windows : voiceResponseAllowedKeysV3)
     : version === 2 ? voiceResponseAllowedKeysV2 : voiceResponseAllowedKeys;

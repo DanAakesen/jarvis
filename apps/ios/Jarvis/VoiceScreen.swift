@@ -48,6 +48,8 @@ struct VoiceScreenView: View {
 
     @State private var showsCameraScreen = false
     @State private var videoExpanded = false
+    @State private var previewPosition = VoiceVideoPreviewPosition.topRight
+    @State private var previewAspect: Double?
     @State private var screenSharePickerToken = 0
     @State private var screenShareProblem: String?
     @State private var expandedWindow = false
@@ -112,22 +114,31 @@ struct VoiceScreenView: View {
                         $0.frame(in: .named(VoiceScreenMetrics.stageSpace)).minY
                     } action: { footerTop = $0 }
                 }
-                if showsPlus && model.callModel != .live {
-                    plusLayer
-                        .transition(plusTransition)
-                }
                 if videoMode == .small {
                     VoiceVideoTile(
                         session: model.camera?.session,
+                        feed: model.liveCameraPreviewFeed,
                         isPaused: model.isCameraInterrupted,
-                        canSwitch: model.canSwitchCamera,
+                        canSwitch: canSwitchVideo,
                         area: size,
                         bottomClearance: controlsTopClearance(insets: insets, size: size),
-                        onExpand: { videoExpanded = true },
-                        onStop: { Task { await model.stopCamera() } },
-                        onSwitch: { model.switchCamera() }
+                        position: $previewPosition,
+                        pictureAspect: $previewAspect,
+                        // The expanded video's slot is hidden while the keyboard is up.
+                        onExpand: {
+                            typedFocused = false
+                            videoExpanded = true
+                        },
+                        onStop: stopVideo,
+                        onSwitch: switchVideo,
+                        onHidePreview: hideVideoPreview
                     )
                     .transition(videoTransition)
+                }
+                // Above the preview, which can be dragged over the sheet's place.
+                if showsPlus && model.callModel != .live {
+                    plusLayer
+                        .transition(plusTransition)
                 }
             }
             .frame(width: size.width, height: size.height)
@@ -188,6 +199,7 @@ struct VoiceScreenView: View {
                 model.attachPhoto(photo)
             }
         }
+        .modifier(VoiceLiveAdditions(model: model, videoExpanded: $videoExpanded))
         .background {
             VoiceSystemBroadcastPicker(
                 accessibilityLabel: JarvisVoiceLocalization.string(.broadcastPicker),
@@ -334,11 +346,42 @@ struct VoiceScreenView: View {
 
     private var videoMode: VoiceVideoMode {
         if model.showsConnectionRecovery { return .none }
+        // A Live call shows the video it is sending, unless Dan put it away. Its camera notes are the source notice.
+        if model.callModel == .live {
+            guard model.liveCameraPreviewFeed != nil, !model.isLivePreviewHidden else { return .none }
+            return videoExpanded ? .expanded : .small
+        }
         if model.isCameraStarting { return .starting }
         if model.cameraPermissionDenied { return .refused }
         if model.cameraUnavailable { return .unavailable }
         if model.isCameraEnabled { return videoExpanded ? .expanded : .small }
         return .none
+    }
+
+    private var canSwitchVideo: Bool {
+        model.callModel == .live ? model.canFlipLiveCamera : model.canSwitchCamera
+    }
+
+    private func switchVideo() {
+        if model.callModel == .live {
+            model.flipLiveCamera()
+        } else {
+            model.switchCamera()
+        }
+    }
+
+    private func stopVideo() {
+        if model.callModel == .live {
+            model.stopLiveShare(.camera)
+        } else {
+            Task { await model.stopCamera() }
+        }
+    }
+
+    /// Only a Live call can put its preview away while the camera goes on.
+    private var hideVideoPreview: (() -> Void)? {
+        guard model.callModel == .live else { return nil }
+        return { model.hideLivePreview() }
     }
 
     /// The expanded video and the starting, refused and unavailable messages stand in the window slot.
@@ -366,14 +409,16 @@ struct VoiceScreenView: View {
                 case .expanded:
                     VoiceVideoFrame(
                         session: model.camera?.session,
+                        feed: model.liveCameraPreviewFeed,
                         isPaused: model.isCameraInterrupted,
-                        canSwitch: model.canSwitchCamera,
+                        canSwitch: canSwitchVideo,
                         hasTorch: model.hasTorch,
                         isTorchOn: model.isTorchOn,
-                        onSwitch: { model.switchCamera() },
+                        onSwitch: switchVideo,
                         onTorch: { model.toggleTorch() },
                         onSmaller: { videoExpanded = false },
-                        onStop: { Task { await model.stopCamera() } }
+                        onStop: stopVideo,
+                        onHidePreview: hideVideoPreview
                     )
                 case .starting, .refused, .unavailable:
                     VoiceVideoMessageFrame(
@@ -575,6 +620,13 @@ struct VoiceScreenView: View {
                 actionIdentifier: "voice.live.briefing.dismiss",
                 action: { model.dismissLiveBriefingNotice() }
             )
+        }
+        if model.liveCameraPreviewFeed != nil && model.isLivePreviewHidden {
+            JarvisLabelledButton(
+                title: LiveVoiceCopy.showPreview, systemImage: "video", identifier: "voice.video.show", isCompact: true
+            ) {
+                model.showLivePreview()
+            }
         }
         if isError {
             VoiceMessageBox(
@@ -813,6 +865,18 @@ struct VoiceScreenView: View {
     }
 }
 
+/// A preview that is over takes its expanded size with it.
+private struct VoiceLiveAdditions: ViewModifier {
+    let model: VoiceScreenModel
+    @Binding var videoExpanded: Bool
+
+    func body(content: Content) -> some View {
+        content.onChange(of: model.liveCameraPreviewFeed != nil) { _, shown in
+            if !shown { videoExpanded = false }
+        }
+    }
+}
+
 private struct VoiceMinimizeAction: ViewModifier {
     let isEnabled: Bool
     let action: () -> Void
@@ -925,7 +989,7 @@ struct VoiceMiniBar: View {
 
     /// "Camera on" (or "Video paused" while the system holds the camera): the camera keeps running while minimised.
     private var cameraNote: String? {
-        guard model.isCameraEnabled || model.isCameraStarting else { return nil }
+        guard model.isCameraEnabled || model.isCameraStarting || model.liveShowsCamera else { return nil }
         return JarvisVoiceLocalization.string(model.isCameraInterrupted ? .videoPaused : .videoOn)
     }
 

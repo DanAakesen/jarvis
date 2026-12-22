@@ -61,7 +61,7 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   mailSelect: value=>ipcRenderer.invoke("owner:mail-selection",value),
   downloadAttachment:(id,name,size)=>ipcRenderer.invoke("owner:download-attachment",id,name,size),
   listDisplays:()=>ipcRenderer.invoke("owner:display-list"),
-  chooseDisplay:id=>ipcRenderer.invoke("owner:display-select",id),
+  chooseDisplay:id=>ipcRenderer.invoke("owner:display-select",id).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
   sendChat: (text,revision,attachmentIds,visual,mailSelection,homeBriefingRef,submissionId) => ipcRenderer.invoke("owner:chat-send",text,revision,attachmentIds,visual,mailSelection,homeBriefingRef,submissionId),
   resumeChat: () => ipcRenderer.invoke("owner:chat-resume"),
   findChat: submissionId => ipcRenderer.invoke("owner:chat-find",submissionId),

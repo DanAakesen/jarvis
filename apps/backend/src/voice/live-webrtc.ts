@@ -47,9 +47,11 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     reserves the video section with nothing shared: each source then starts only when Dan's device sends
  *     `jarvis.live.share {state:'started'}` for it. A video section with neither, on a grant that allows no source, is denied
  *     `video_not_permitted`; a declaration or reservation with no video section shares nothing (`started` is then
- *     `video_not_negotiated`, and `ready.video` said so). They belong to the epoch, so a reconnect that omits them carries no share
- *     and no reservation, and a connect still in flight never changes the epoch it replaces. One sender carries one source: a start
- *     of the other source is a switch, which records the first as stopped and the second as started (never two at once). Sharing
+ *     `video_not_negotiated`, and `ready.video` said so). The same holds when the answer does not receive video: its section is
+ *     refused (port 0) or its effective direction is `sendonly` or `inactive`. The declaration and reservation belong to the epoch,
+ *     so a reconnect that omits them carries no share and no reservation, and a connect still in flight never changes the epoch it
+ *     replaces. One sender carries one source: a start of the other source is a switch, which records the first as stopped and the
+ *     second as started (never two at once). Sharing
  *     ends with `jarvis.live.share {state:'stopped'}` (the same epoch may start it again), with `revokeShare` (the consent for that
  *     source is withdrawn: only a new offer that gives it again can share it) or with the epoch, and is told to the host as the
  *     `share` lifecycle event and in `snapshot().sharing`, the one record of what is being shared. Ending it here is the host's
@@ -98,10 +100,14 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     UNVERIFIED: whether a session-level commentary with no delegation open is voiced at once, after the model's current turn, or
  *     not at all, and in what words. Nothing reports that it was heard: WebRTC audio is a media track with no output-audio-done
  *     event, and `session.commentary.appended` means "accepted for injection". So `acknowledged` is the strongest word either
- *     append can earn here.
+ *     append can earn here. PI's note before a lookup's first tool is sent the same way while that lookup runs, spoken or
+ *     typed (event ids `progress_*`). It is never queued: without a live sideband in the session it was asked in, after a later
+ *     "stop speaking", or when the send fails, it is dropped. UNVERIFIED: whether it is voiced, with the delegation open or, for
+ *     a typed Send, with none.
  *  W14 `askJarvis` runs one host-originated `ask_jarvis` turn (a typed Send) on this grant's one lane, behind running work and never
- *     in place of it (G9). It starts no Foundry event and no ledger entry, and sends no provider frame: the model never made the call,
- *     so there is no `delegation_id` and nothing for Foundry to cancel. While a live or degraded session exists the lookup is listed
+ *     in place of it (G9). It starts no Foundry event and no ledger entry, and its only provider frame is PI's progress note (W13): the
+ *     model never made the call, so there is no `delegation_id` and nothing for Foundry to cancel. While a live or degraded session
+ *     exists the lookup is listed
  *     by its own host id (`typed_<messageId>`, a namespace the provider's call ids never use) in `snapshot().lookups`, announced with
  *     `jarvis.live.work.started` and `.finished` (no `delegationId`), and listed in `session.resumed` while it runs. Dan stops it with
  *     the existing `retained_work {epoch, callId}` stop: the broker ends the host's wait, aborts the executor's signal and, only if
@@ -322,6 +328,8 @@ export const PROPOSED_RETAIN_ON: ReadonlySet<LiveEndReason> = new Set<LiveEndRea
   'share_not_released',
 ]);
 
+export type LiveAnswerVideoDirection = 'recvonly' | 'sendrecv' | 'sendonly' | 'inactive' | 'rejected' | 'missing';
+
 export type LiveConnectResult =
   /**
    * The three identifiers every later control must carry, given at the moment the connection opens (connect and every resume, which is
@@ -335,6 +343,8 @@ export type LiveConnectResult =
     readonly epoch: number;
     readonly sdpAnswer: string;
     readonly video: boolean;
+    /** For the host's log when the offer had video; never sent to the device. */
+    readonly videoDirection?: LiveAnswerVideoDirection;
   }
   | { readonly status: 'denied'; readonly reason: LiveDeniedReason }
   /** Nothing of Live exists for the device: the host answers with the existing Realtime path. */
@@ -481,6 +491,8 @@ export interface LiveTraceMark {
 export type LiveLifecycleEvent =
   | { readonly kind: 'ready'; readonly epoch: number; readonly video: boolean; readonly providerSessionId: string }
   | { readonly kind: 'degraded'; readonly epoch: number; readonly closeCode?: number }
+  /** A sent `session.close` got no `session.closed`: the deadline passed, or the link was lost first. The host's close follows. */
+  | { readonly kind: 'close_unconfirmed'; readonly epoch: number; readonly why: 'no_confirmation' | 'link_lost'; readonly closeCode?: number }
   | { readonly kind: 'recovered'; readonly epoch: number }
   | ({ readonly kind: 'reattach_failed'; readonly epoch: number; readonly attempt: number } & LiveAttachFailure)
   /** Dan's share of one source began (`ready` or his own `started`), ended on his word (`stopped`), or was withdrawn by the server (`revoked`). The end of the session says `ended`. */
@@ -670,6 +682,8 @@ export interface LiveTransport {
 
 const MAX_SDP_CHARS = 65_536;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
+/** `event_id` prefix of a running lookup's progress note, so the host can log what Foundry answered. */
+export const LIVE_PROGRESS_EVENT_PREFIX = 'progress_';
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const FOUNDRY_CLOSE: Readonly<Record<string, LiveEndReason>> = {
   close_requested: 'foundry_closed',
@@ -691,6 +705,16 @@ const hasEnded = (epoch: { readonly phase: string }): boolean => epoch.phase ===
 
 const sections = (sdp: string): readonly { readonly kind: string; readonly active: boolean }[] =>
   [...sdp.matchAll(/^m=([a-z]+) (\d+) /gmu)].map(match => ({ kind: match[1] ?? '', active: match[2] !== '0' }));
+
+/** What the provider's answer does with video: the media section's direction, else the session's, else sendrecv (RFC 8866). */
+function answerVideoDirection(sdp: string): LiveAnswerVideoDirection {
+  const parts = sdp.split(/^(?=m=)/mu);
+  const video = parts.find(part => part.startsWith('m=video '));
+  if (!video) return 'missing';
+  if (video.startsWith('m=video 0 ')) return 'rejected';
+  const direction = (part = '') => /^a=(sendrecv|sendonly|recvonly|inactive)\r?$/mu.exec(part)?.[1] as LiveAnswerVideoDirection | undefined;
+  return direction(video) ?? direction(parts.find(part => !part.startsWith('m='))) ?? 'sendrecv';
+}
 
 /** Only what a call needs: one audio section, at most one video and one data channel, nothing else, bounded in size. */
 function inspectOffer(sdp: unknown): { readonly ok: true; readonly video: boolean } | { readonly ok: false } {
@@ -761,7 +785,8 @@ interface Epoch {
   /** How many share records this epoch wrote to the model (`shareContext`); the count makes each event id its own. */
   shareNotes: number;
   stopReason: 'stopped' | 'share_ended' | undefined;
-  closeTimer: (() => void) | undefined;
+  /** Ends the wait for `session.closed` after a sent `session.close`; no argument means it arrived. */
+  closeWait: ((why?: 'no_confirmation' | 'link_lost', closeCode?: number) => void) | undefined;
 }
 
 /** Work that outlived its session, owned by the transport until it finishes or is stopped. */
@@ -1012,7 +1037,8 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   };
 
   // Frames owed to Foundry: sent when the sideband is up, kept (bounded) while it is not, dropped once the epoch has ended.
-  const outbound = (epoch: Epoch, frame: LiveFrame) => {
+  // A frame that is only worth sending now (`keep` false) is dropped when its send fails, never sent after a recovery.
+  const outbound = (epoch: Epoch, frame: LiveFrame, keep = true) => {
     settleLedger(epoch, frame);
     if (epoch.phase === 'ended') return;
     if (epoch.phase === 'live' && epoch.link) {
@@ -1021,12 +1047,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         return;
       } catch (error) {
         options.onError?.(error, 'sideband');
-        queue(epoch, frame);
+        if (keep) queue(epoch, frame);
         degrade(epoch);
         return;
       }
     }
-    queue(epoch, frame);
+    if (keep) queue(epoch, frame);
   };
 
   const flush = (epoch: Epoch) => {
@@ -1059,7 +1085,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   };
 
   const APPEND_TYPE: Readonly<Record<LiveContextChannel, string>> = { quiet: 'session.thinking.append', spoken: 'session.commentary.append' };
-  const append = (channel: LiveContextChannel, content: string, eventId: string): LiveContextOutcome => {
+  const append = (channel: LiveContextChannel, content: string, eventId: string, keep = true): LiveContextOutcome => {
     if (content.trim().length === 0 || !ID_PATTERN.test(eventId)) return 'invalid';
     const epoch = current;
     if (revoked || !epoch || (epoch.phase !== 'live' && epoch.phase !== 'degraded')) return 'unavailable';
@@ -1073,15 +1099,49 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     }
     epoch.contextPending.set(eventId, channel);
     const wasLive = epoch.phase === 'live';
-    outbound(epoch, { type: APPEND_TYPE[channel], event_id: eventId, delegation_id: null, content });
+    outbound(epoch, { type: APPEND_TYPE[channel], event_id: eventId, delegation_id: null, content }, keep);
     return wasLive && epoch.phase === 'live' ? 'sent' : 'queued';
+  };
+
+  // A running lookup's progress note (W13): said in the session it was asked in, while that session is up, or not at all. `asOf`
+  // is the count of Dan's "stop speaking" taps when the lookup was listed: one since then keeps its note unsaid.
+  let progressNotes = 0;
+  let speechStops = 0;
+  // A model call is listed before the host has stored the owner's words, so its count cannot be read when it is run.
+  const speechStopsAtListing = new WeakMap<LiveLedgerEntry, number>();
+  const sayProgress = (epoch: number, asOf: number, note: string) => {
+    if (current?.n !== epoch || current.phase !== 'live' || asOf !== speechStops) return;
+    progressNotes += 1;
+    append('spoken', note, `${LIVE_PROGRESS_EVENT_PREFIX}${epoch}_${progressNotes}`, false);
   };
 
   const handlersFor = (epoch: Epoch, gen: number): LiveSidebandHandlers => ({
     // A late or replaced link is ignored by generation, whatever it still says.
     event: event => { if (epoch.linkGen === gen) onFoundryEvent(epoch, event); },
-    dropped: (_reason, closeCode) => { if (epoch.linkGen === gen) degrade(epoch, closeCode); },
+    dropped: (_reason, closeCode) => {
+      if (epoch.linkGen !== gen) return;
+      // A lost link can no longer deliver `session.closed`, so the host's close starts now instead of at the deadline.
+      if (epoch.closeWait) epoch.closeWait('link_lost', closeCode);
+      else degrade(epoch, closeCode);
+    },
   });
+
+  // A sent `session.close` closes nothing until `session.closed`: a missed one is reported and handed to the host's close. `settled()`
+  // does not cover this wait, whose bound is as long as the whole shutdown deadline.
+  const awaitClosed = (epoch: Epoch, link: LiveSidebandLink) => {
+    const sessionId = epoch.sessionId;
+    const settleWait = (why?: 'no_confirmation' | 'link_lost', closeCode?: number) => {
+      if (epoch.closeWait !== settleWait) return;
+      epoch.closeWait = undefined;
+      cancel();
+      if (!why) return;
+      closeQuietly(link);
+      options.onLifecycle?.({ kind: 'close_unconfirmed', epoch: epoch.n, why, ...(closeCode === undefined ? {} : { closeCode }) });
+      if (sessionId) orphan(sessionId);
+    };
+    const cancel = clock.after(bounds.closeMs, () => settleWait('no_confirmation'));
+    epoch.closeWait = settleWait;
+  };
 
   const onFoundryEvent = (epoch: Epoch, event: Record<string, unknown>) => {
     if (event.type === 'session.usage.updated') {
@@ -1095,8 +1155,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       if (epoch.phase !== 'ended') end(epoch, (reason && FOUNDRY_CLOSE[reason]) || 'foundry_closed');
       // Reported even when Foundry sent no `usage` or no `reason`: `session.closed` is the only per-session confirmation that the provider closed the session.
       options.onLifecycle?.({ kind: 'usage', epoch: epoch.n, closeReason: reason ?? 'unknown', usage: final ?? {} });
-      epoch.closeTimer?.();
-      epoch.closeTimer = undefined;
+      epoch.closeWait?.();
       if (epoch.link) closeQuietly(epoch.link);
       return;
     }
@@ -1188,13 +1247,9 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         try {
           link.send({ type: 'session.close' });
           closeSent = true;
-          // The link stays up for the final `session.closed` (its usage), then is closed on arrival or at this deadline. A deadline
-          // that passes without it leaves the session unconfirmed, so it is reported like any other that may still be open.
-          const sessionId = epoch.sessionId;
-          epoch.closeTimer = clock.after(bounds.closeMs, () => {
-            closeQuietly(link);
-            if (sessionId) orphan(sessionId);
-          });
+          // The link stays up for the final `session.closed` (its usage), then is closed on arrival, at the deadline or when it is
+          // lost. Without that event the session is unconfirmed, so it is reported like any other that may still be open.
+          awaitClosed(epoch, link);
         } catch (error) {
           options.onError?.(error, 'sideband');
           closeQuietly(link);
@@ -1216,8 +1271,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     const tracked: VoiceToolExecutor = {
       async execute(run) {
         const entry = ledger.get(ledgerKey(n, run.request.callId));
+        const asOf = (entry && speechStopsAtListing.get(entry)) ?? speechStops;
         const settlement = await lane.execute({
           ...run,
+          progress: note => {
+            if (entry?.outcome === 'running' && run.isCurrent()) sayProgress(n, asOf, note);
+          },
           dispatched: () => {
             if (entry && !entry.dispatched) {
               entry.dispatched = true;
@@ -1249,6 +1308,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
           dispatched: false,
         };
         ledger.set(ledgerKey(n, entry.callId), entry);
+        speechStopsAtListing.set(entry, speechStops);
         toClient(n, { type: 'jarvis.live.work.started', delegationId: entry.delegationId, callId: entry.callId, tool: entry.tool });
         const owner = options.resolveOwnerWords({ ...call, grantId: grant.grantId, epoch: n }, signal);
         const noted = (words: LiveOwnerWordsResult) => {
@@ -1281,7 +1341,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       sharing: new Set(),
       shareNotes: 0,
       stopReason: undefined,
-      closeTimer: undefined,
+      closeWait: undefined,
     };
     return epoch;
   };
@@ -1389,6 +1449,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     const target = record(frame.target);
     if (target?.kind === 'speech') {
       // The device silences its own playback; nothing is sent to Foundry and no work is touched (W5, W8).
+      speechStops += 1;
       mark('stop.received', epoch);
       mark('stop.applied', epoch);
       return { status: 'applied', stoppedCallIds: [], receipt: { scope: 'playback', workTouched: false, calls: [] } };
@@ -1496,7 +1557,9 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     }
     const sessionId = created.value.sessionId;
     epoch.sessionId = sessionId;
-    epoch.video = inspected.video && sections(created.value.sdpAnswer).some(section => section.kind === 'video' && section.active);
+    const videoDirection = inspected.video ? answerVideoDirection(created.value.sdpAnswer) : undefined;
+    // Only a section the provider receives on carries Dan's video: a nonzero port can still be sendonly or inactive.
+    epoch.video = videoDirection === 'recvonly' || videoDirection === 'sendrecv';
     mark('session.created', epoch);
 
     // W1: the sideband is attached before the device is given the answer, so no event or tool call can precede it.
@@ -1553,6 +1616,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       epoch: epoch.n,
       sdpAnswer: created.value.sdpAnswer,
       video: epoch.video,
+      ...(videoDirection ? { videoDirection } : {}),
     };
   };
 
@@ -1723,10 +1787,14 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       const forward = () => own.abort();
       if (run.signal.aborted) own.abort();
       else run.signal.addEventListener('abort', forward, { once: true });
+      const asOf = speechStops;
       const asked: VoiceToolRun = {
         ...run,
         signal: own.signal,
         isCurrent: () => run.isCurrent() && !own.signal.aborted,
+        progress: note => {
+          if (lookup.outcome === 'running' && asked.isCurrent()) sayProgress(epoch.n, asOf, note);
+        },
         dispatched: () => {
           if (!lookup.dispatched) {
             lookup.dispatched = true;

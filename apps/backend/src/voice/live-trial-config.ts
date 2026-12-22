@@ -1,3 +1,10 @@
+import {
+  isVoiceLiveReasoningEffort,
+  isVoiceLiveVerbosity,
+  isVoiceLiveVoice,
+  type VoiceLiveReasoningEffort,
+  type VoiceLiveVerbosity,
+} from '@jarvis/contracts';
 import { GPT_REALTIME_DEPLOYMENT } from './realtime-protocol.js';
 
 /*
@@ -13,7 +20,8 @@ import { GPT_REALTIME_DEPLOYMENT } from './realtime-protocol.js';
  *
  * ASSUMED, from Microsoft Learn (2026-12-16 to 12-18) unless marked, and decided only by a real session:
  *  C1 `session` is a strict config object: `model`, `instructions`, `audio.output.voice` and `delegation` only. An unknown field
- *     (for example a Jarvis `origin`) is rejected by the service, so this body has none.
+ *     (for example a Jarvis `origin`) is rejected by the service, so this body has none. `audio.output.voice` (default `marin`),
+ *     `delegation.responses.reasoning.effort` and `delegation.responses.text.verbosity` are sent only when Dan chose them.
  *  C2 `session.model` is the deployment NAME (it may differ from the model id), required and immutable. That the account offers
  *     model `gpt-live-1.2` version `2026-12-18` in Sweden Central was verified by the owner from the account, not from Learn.
  *  C3 A client-actionable function call reaches Jarvis only through a Responses delegation; a `client` delegation carries no tool
@@ -42,11 +50,15 @@ export interface LiveTrialConfigInput {
   readonly liveDeployment: string;
   /** `session.instructions`, written by the host. */
   readonly instructions: string;
+  /** `session.audio.output.voice`; absent leaves the service default. */
+  readonly voice?: string;
   /** The Responses delegation: the model that answers tool turns, with its own instructions and the function tools Jarvis executes. */
   readonly backend: {
     readonly deployment: string;
     readonly instructions: string;
     readonly tools: readonly LiveTrialFunctionTool[];
+    readonly reasoningEffort?: VoiceLiveReasoningEffort;
+    readonly verbosity?: VoiceLiveVerbosity;
   };
 }
 
@@ -69,6 +81,11 @@ function deploymentName(value: unknown, field: string): string {
 
 function text(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) fail(`${field}_invalid`);
+  return value;
+}
+
+function chosen<T extends string>(value: unknown, accepts: (value: unknown) => value is T, field: string): T {
+  if (!accepts(value)) fail(`${field}_invalid`);
   return value;
 }
 
@@ -101,14 +118,19 @@ function functionTools(value: unknown): LiveTrialFunctionTool[] {
  */
 export function createLiveTrialSessionConfig(input: LiveTrialConfigInput): () => Readonly<Record<string, unknown>> {
   if (!isRecord(input) || !isRecord(input.backend)) fail('config_invalid');
+  const { voice } = input;
+  const { reasoningEffort, verbosity } = input.backend;
   const body = Object.freeze({
     model: deploymentName(input.liveDeployment, 'live_deployment'),
     instructions: text(input.instructions, 'instructions'),
+    ...(voice === undefined ? {} : { audio: { output: { voice: chosen(voice, isVoiceLiveVoice, 'voice') } } }),
     delegation: {
       type: 'responses',
       responses: {
         model: deploymentName(input.backend.deployment, 'backend_deployment'),
         instructions: text(input.backend.instructions, 'backend_instructions'),
+        ...(reasoningEffort === undefined ? {} : { reasoning: { effort: chosen(reasoningEffort, isVoiceLiveReasoningEffort, 'reasoning_effort') } }),
+        ...(verbosity === undefined ? {} : { text: { verbosity: chosen(verbosity, isVoiceLiveVerbosity, 'verbosity') } }),
         tools: functionTools(input.backend.tools),
         tool_choice: 'auto',
         parallel_tool_calls: true,

@@ -21,6 +21,22 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Keep Live progress within the current lookup ([#2748](https://github.com/DanAakesen/jarvis/pull/2748))
+
+Send the first progress note only while its spoken or typed lookup is active. Capture the speech stop counter before saving spoken words so Stop during that save also suppresses the note. Discard unsent notes on disconnect to prevent replay. [Deploy 1255](https://github.com/DanAakesen/jarvis/actions/runs/51189902889) passed readiness on revision 1070. Provider acknowledgement alone cannot establish that the caller heard the note.
+
+### 2026-12-22 · Check the provider's video direction ([#2744](https://github.com/DanAakesen/jarvis/pull/2744))
+
+A nonzero video port can still leave the provider unable to receive video. Live now reports video as negotiated only when the answer accepts incoming video (recvonly or sendrecv). Logs record the direction category without the session description. [Deploy 1254](https://github.com/DanAakesen/jarvis/actions/runs/51180685199) passed readiness on revision 1069. A negotiated connection alone cannot establish that the model saw a frame. Live conversation acceptance was skipped. Speech attribution stayed unchanged.
+
+### 2026-12-22 · Share Voice preferences on deliberate edits ([#2738](https://github.com/DanAakesen/jarvis/pull/2738))
+
+Each model keeps its own preferences. Editing a shared setting on either device applies it to both for the next call. Existing differences remain until that setting changes. No manual sync or silent model substitution. Hardware settings stay local. Reconnect-capable clients preserve the active call’s settings across a reconnect.
+
+### 2026-12-22 · Log a displayed meal on the first direct instruction ([#2740](https://github.com/DanAakesen/jarvis/pull/2740))
+
+A request to log an estimate already shown authorizes one entry per requested day. Use the dates read from the reply when the tool omits them. Conflicting dates require clarification. A changed retry cannot add a second meal, and unseen values remain proposals.
+
 ### 2026-12-22 · Report overdue open tasks separately ([#2727](https://github.com/DanAakesen/jarvis/pull/2727))
 
 When Chat or Voice asks for tasks due within a date range starting today, keep the list within that range and report the count of earlier open tasks separately in Danish and English. An empty date range no longer suggests that all tasks are complete. The task API and tool instructions stay unchanged.

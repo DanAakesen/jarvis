@@ -14,7 +14,10 @@ enum LiveVoiceCopy {
     static let cameraStarting = "Starting the camera. Live cannot see it yet."
     static let restartCamera = "Restart camera"
     static let stopVideo = "Stop video"
+    static let shareVideo = "Share video"
     static let tryAgain = "Try again"
+    static let showPreview = "Show preview"
+    static let hidePreview = "Hide preview"
 
     static func name(_ source: LiveShareSource) -> String { source == .camera ? "Camera" : "Screen" }
 

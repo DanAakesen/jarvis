@@ -17,7 +17,7 @@ setTimeout(()=>{console.error("Interactive Voice check timed out");finish(1);},1
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 
 // Synthetic chat server: one typed turn at a time, exactly as conversation.ts frames it.
-const rows=[],snapshots=[],receipts=[],calls={prepare:0,start:0,stop:0,steer:0,send:0,chatStop:0,text:0};
+const rows=[],snapshots=[],receipts=[],frames=[],calls={prepare:0,start:0,stop:0,steer:0,send:0,chatStop:0,text:0};
 let nextId=100,draft={text:"",revision:0},queue=null,account={name:"Fixture"};
 const encoder=new TextEncoder();
 const frame=(name,data)=>"event: "+name+"\ndata: "+JSON.stringify(data)+"\n\n";
@@ -62,7 +62,7 @@ const probe=`window.__p={
   mic:()=>window.__mic,
   turns:()=>[...document.querySelectorAll(".jv-turn[data-message]")].map(e=>({id:e.dataset.message,user:e.classList.contains("is-user"),text:e.textContent.trim()})),
   page:()=>document.querySelector(".desktop-page-content")?.getAttribute("data-destination")??null,
-  callBar:()=>[...document.querySelectorAll(".jv-vbar")].filter(b=>!b.closest("[inert],[aria-hidden=true]")&&b.getClientRects().length).length,
+  callBar:()=>[...document.querySelectorAll(".desktop-call .jv-dock")].filter(b=>!b.closest("[inert],[aria-hidden=true]")&&b.getClientRects().length).length,
   text:needle=>document.body.innerText.split(needle).length-1,
   html:needle=>document.body.innerHTML.includes(needle),
 };true`;
@@ -91,6 +91,7 @@ app.whenReady().then(async()=>{
     "owner:voice-start":()=>{calls.start++;return {};},
     "owner:voice-stop":()=>{calls.stop++;return {};},
     "owner:voice-text":()=>{calls.text++;return {status:"accepted"};},
+    "owner:display-list":()=>[{kind:"screen",id:"screen:1:0",name:"Entire screen"}],
     "owner:workspace-snapshot":(lease,snapshot)=>{snapshots.push(snapshot);return {};},
     "owner:workspace-receipt":(lease,id,applied,reason)=>{receipts.push({id,applied,reason});return {};},
     "owner:workspace":(op,input)=>{
@@ -104,7 +105,7 @@ app.whenReady().then(async()=>{
         case "notes":return {notes:[],hasMore:false};
         case "tasks":return {items:[]};
         case "calendar":return {events:[]};
-        case "voiceSettings":return {refused:{status:400,message:"version must be 1 or 2, and version 2 requires scope=windows"}};
+        case "voiceSettings":return require("./chat-harness.cjs").realtimeVoiceProfile;
         default:return {};
       }
     },
@@ -114,14 +115,14 @@ app.whenReady().then(async()=>{
       if(event.sender!==wc)throw Error("Unexpected sender");
       return (handlers[channel]??(()=>({})))(...args);
     };
-    if(channel==="owner:voice-frame")ipcMain.on(channel,()=>{});else ipcMain.handle(channel,handle);
+    if(channel==="owner:voice-frame")ipcMain.on(channel,(_event,sent)=>frames.push(sent));else ipcMain.handle(channel,handle);
   }
   await w.loadFile(join(__dirname,"../dist/index.html"));
   await wc.executeJavaScript(probe);
   const failures=[],passed=[];
   const p=(name,...args)=>wc.executeJavaScript("window.__p."+name+"("+args.map(a=>JSON.stringify(a??null)).join(",")+")");
   const voiceEvent=(type,extra={})=>wc.send("owner:voice-event",{type,...extra});
-  const h={p,sleep,failures,passed,voiceEvent,calls,rows,snapshots,receipts,wc,account:name=>{account={name};},
+  const h={p,sleep,failures,passed,voiceEvent,calls,rows,snapshots,receipts,frames,wc,account:name=>{account={name};},
     async expect(name,read,ok,wait=6000){
       let last;
       for(let spent=0;spent<=wait;spent+=100){
@@ -179,7 +180,33 @@ async function scenario(h){
   // Voice starts from the empty composer; a draft typed afterwards is kept and editable.
   await h.wc.executeJavaScript("document.querySelector('.jv-dock [data-slot=voice]').click()");
   await expect("Voice press opens the microphone once and starts one session",async()=>({mic:await p("mic"),prepare:calls.prepare,start:calls.start}),s=>s.mic===1&&s.prepare===1&&s.start===1,8000);
+
+  // A screen shared from "+" while the Realtime session connects is announced again once it is ready, and answers its frame request.
+  await h.wc.executeJavaScript(`(()=>{const canvas=document.createElement("canvas");canvas.width=640;canvas.height=360;const g=canvas.getContext("2d");
+    setInterval(()=>{g.fillStyle="#333";g.fillRect(0,0,640,360);},100);
+    navigator.mediaDevices.getDisplayMedia=async()=>{const s=canvas.captureStream(10);window.__track=s.getVideoTracks()[0];window.__track.getSettings=()=>({displaySurface:"monitor",deviceId:"screen:1:0"});return s;};return true;})()`);
+  const plusItems=()=>h.wc.executeJavaScript("[...document.querySelectorAll('.jv-dock__menu [role=menuitem]')].map(b=>b.textContent.trim())");
+  const plusClick=()=>h.wc.executeJavaScript("document.querySelector('.jv-dock__plus').click()");
+  await plusClick();
+  await expect("during a Realtime call + offers the camera and screen choices",plusItems,i=>i.join("|")==="Photos|Camera|Files|Share Jarvis window|Share entire screen|Live camera");
+  await h.wc.executeJavaScript("[...document.querySelectorAll('.jv-dock__menu [role=menuitem]')].find(b=>b.textContent.trim()==='Share entire screen').click()");
+  const share=()=>h.wc.executeJavaScript("({line:document.querySelector('.visual-feed')?.textContent??'',playing:(document.querySelector('.share-preview video')?.readyState??0)>=2,track:window.__track?.readyState??null})");
+  const sources=()=>h.frames.filter(f=>f.type==="jarvis.voice.visual.source").map(f=>f.source);
+  await expect("the composer names the share and the preview plays it",share,s=>s.line.includes("Entire screen")&&s.line.includes("One frame per spoken request")&&s.playing);
   voiceEvent("jarvis.session.ready",{});
+  await expect("the ready session is told about the screen share again",async()=>sources(),s=>s.join("|")==="screen|screen");
+  voiceEvent("jarvis.voice.visual.request",{id:"v1",source:"screen"});
+  await expect("a frame request is answered once with a frame of the share",async()=>h.frames.filter(f=>f.type==="jarvis.voice.visual.result"),
+    r=>r.length===1&&r[0].id==="v1"&&!!r[0].frame?.startsWith("/9j/"));
+  // The widget has little room: the preview must not rest on the mark or the bar, where Expand and Close live.
+  const window_=BrowserWindow.fromWebContents(h.wc),size=window_.getContentSize();
+  h.wc.send("app:return-to-widget");window_.setContentSize(580,574);
+  await expect("in the widget the preview stays clear of the widget's mark and bar",
+    ()=>h.wc.executeJavaScript("(()=>{const box=document.querySelector('.share-preview')?.getBoundingClientRect();if(!box||!document.querySelector('.jv-wg__head'))return 'not in the widget';return [...document.querySelectorAll('.jv-wg .orb-button, .jv-wg__head')].filter(e=>{const r=e.getBoundingClientRect();return !(r.right<=box.left||r.left>=box.right||r.bottom<=box.top||r.top>=box.bottom)}).map(e=>e.className)})()"),
+    covered=>Array.isArray(covered)&&covered.length===0);
+  window_.setContentSize(...size);await press("Expand to full app");
+  await press("Stop sharing");
+  await expect("Stop ends the capture, removes the preview and withdraws the source",async()=>({...await share(),last:sources().at(-1)}),s=>s.track==="ended"&&!s.line&&!s.playing&&s.last===null);
   voiceEvent("jarvis.voice.input_text.ready",{maxChars:4000});
   await p("type","a draft I have not sent");
   await expect("Interactive Voice band is inline and the typed draft is kept and editable",async()=>({voice:await p("voice"),field:await p("field")}),
@@ -193,14 +220,6 @@ async function scenario(h){
   voiceEvent("jarvis.voice.activity",{state:"thinking"});
   await expect("Voice thinking shows the caption once and no Chat-only Steer or Stop",async()=>({cap:await p("caption"),n:await p("text","Your Friday is open."),
     steer:await p("has","Steer this reply"),stop:await p("has","Stop reply")}),s=>s.cap==="Your Friday is open."&&s.n===1&&!s.steer&&!s.stop);
-
-  // A Realtime call takes nothing from "+": a typed message carries no picture and only the stage's own share answers a frame request.
-  const plusItems=()=>h.wc.executeJavaScript("[...document.querySelectorAll('.jv-dock__menu [role=menuitem]')].map(b=>b.textContent.trim())");
-  const plusClick=()=>h.wc.executeJavaScript("document.querySelector('.jv-dock__plus').click()");
-  await plusClick();
-  await expect("during a Realtime call + lists Photos, Camera and Files, never a camera or screen choice the call cannot send",plusItems,i=>i.join("|")==="Photos|Camera|Files");
-  await plusClick();
-  await expect("the + menu closes again",plusItems,i=>i.length===0);
 
   // Real relay progress: only toolCallId and running. One aggregate row, no ids, no invented names or success.
   started(secret1,1);
@@ -365,7 +384,7 @@ async function voiceHistoryAndNavigation(h){
   await expect("navigating to Settings shows the Settings page",()=>p("page"),page=>page==="settings",10000);
   await expect("the command is acknowledged as applied once",async()=>receipts.filter(r=>r.id===command.commandId),r=>r.length===1&&r[0].applied===true&&!r[0].reason,8000);
   await expect("the next snapshot reports Settings",async()=>snapshots.at(-1)?.view?.page,page=>page==="settings",8000);
-  await expect("Voice stays active with the call bar while Settings is open",async()=>({bar:await p("callBar"),stop:calls.stop-stopBefore,mic:await p("mic")}),s=>s.bar===1&&s.stop===0&&s.mic===3);
+  await expect("Voice stays active with the composer while Settings is open",async()=>({bar:await p("callBar"),stop:calls.stop-stopBefore,mic:await p("mic")}),s=>s.bar===1&&s.stop===0&&s.mic===3);
   workspace({type:"command",command:{...command,commandId:"nav-settings-2"},expiresAt:Date.now()+15000});
   await expect("a repeated Settings command is acknowledged once and changes nothing else",async()=>({page:await p("page"),receipts:receipts.filter(r=>r.id==="nav-settings-2")}),
     s=>s.page==="settings"&&s.receipts.length===1&&s.receipts[0].applied===true,8000);

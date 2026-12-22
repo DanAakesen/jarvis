@@ -65,7 +65,8 @@ export class FakeNutrition implements NutritionPort {
   async stageEstimate(session: string, messageId: string, meal: MealInput) {
     const previous = this.drafts.get(session);
     if (previous && (BigInt(previous.messageId) > BigInt(messageId) || (previous.decision &&
-        (previous.messageId === messageId || BigInt(previous.replyId!) > BigInt(messageId))))) {
+        (previous.messageId === messageId || BigInt(previous.replyId!) > BigInt(messageId) ||
+          (previous.decision === 'approve' && previous.replyId === messageId))))) {
       throw new ToolRefusal('A newer food proposal or decision exists.');
     }
     if (previous?.messageId !== messageId) this.drafts.set(session, {

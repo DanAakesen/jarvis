@@ -87,7 +87,7 @@ interface Window {
     mailSave?: (name:string,bytes:Uint8Array)=>Promise<boolean>;
     mailSelect?: (value:{accountId:string;threadId:string;messageId:string;revision:string}|null)=>Promise<void>;
     uploadAttachment:(name:string,bytes:Uint8Array)=>Promise<{id:string;name:string;size:number}>;
-    listDisplays:()=>Promise<{id:string;name:string}[]>;
+    listDisplays:()=>Promise<{kind:"jarvis"|"screen";id:string;name:string}[]>;
     chooseDisplay:(id:string)=>Promise<void>;
     sendChat:(text:string,revision?:number,attachmentIds?:string[],visual?:{source:"camera"|"screen";frame:string},mailSelection?:{accountId:string;threadId:string;messageId:string;revision:string},homeBriefingRef?:{id:string;revision:string},submissionId?:string)=>Promise<void|{draftAlreadySent:DraftAlreadySent}|{draftSuperseded:DraftSuperseded}|{submissionReceived:SubmissionReceived}|{submissionConflict:{submissionId:string}}|{submissionUnproven:true}>;
     resumeChat:()=>Promise<boolean>;

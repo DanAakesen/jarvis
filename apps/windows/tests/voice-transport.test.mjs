@@ -627,6 +627,46 @@ test("voice transport passes explicit Windows scope header without query params 
   }
 });
 
+test("a reconnect keeps the call's voice settings, a new call reads the saved ones and an older server is sent none", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sockets = [], urls = [];
+  const voice = createVoiceTransport({ origin: "https://jarvis.example", owner: async () => ({ token: "a.b.c" }), emit: () => {},
+    connect: url => { urls.push(new URL(url)); const s = new Socket(); sockets.push(s); return s; } });
+  const started = { voice: "cedar", speed: 1.2, startupGreetingEnabled: false, englishStyle: "natural" };
+  const edited = { ...started, voice: "marin", speed: 1 };
+  const ready = (voiceSettings, capable = true) => sockets.at(-1).receive({ type: "jarvis.session.ready", sessionId: "7", voiceSettings,
+    ...(capable ? { callSettingsReconnect: true } : {}) });
+  const drop = async (delay = 1000) => { sockets.at(-1).close(); t.mock.timers.tick(delay); await settle(); };
+  const carried = () => { const value = urls.at(-1).searchParams.get("callSettings"); return value && JSON.parse(value); };
+  try {
+    await voice.start();
+    assert.equal(urls.at(-1).search, "");
+    ready(started);
+    await drop();
+    assert.deepEqual([...urls.at(-1).searchParams.keys()], ["callSettings"]);
+    assert.deepEqual(carried(), started);
+    // A reconnect that fails before ready is still the same call.
+    await drop(2000);
+    assert.deepEqual(carried(), started);
+
+    voice.reset();
+    await voice.start();
+    assert.equal(urls.at(-1).search, "");
+    ready(edited);
+    await drop();
+    assert.deepEqual(carried(), edited);
+
+    voice.reset();
+    await voice.start();
+    ready(started, false);
+    await drop();
+    assert.equal(urls.at(-1).search, "");
+    assert.equal(urls.length, 7);
+  } finally {
+    voice.reset();
+  }
+});
+
 test("real loopback handshake stays compatible with production 842a90e19 query rejection and preserves subprotocol auth and 1008 failures", async () => {
   const handshakes = [];
   const connections = [];

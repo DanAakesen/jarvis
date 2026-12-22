@@ -90,6 +90,7 @@ export function ModelAssignments({ account, report, edits, edit, onRefresh, chil
   const [advanced, setAdvanced] = useState(false);
   const items = assignmentsFor(report);
   const transcription = runtimeRoles(report).find(role => role.role === "transcription");
+  const pinnedVoice = getPath(report.settings, "roles.voice.model") !== undefined;
   const row = (item: Assignment) => <AssignmentRow key={item.key} item={item} report={report} edits={edits} edit={edit} models={list.data} onRefresh={refresh} />;
   const of = (section: Assignment["section"]) => items.filter(item => item.section === section);
   const legacy = of("advanced");
@@ -98,7 +99,10 @@ export function ModelAssignments({ account, report, edits, edit, onRefresh, chil
     {children}
     {!!of("decisions").length && <Section>{of("decisions").map(row)}</Section>}
     {!!of("coding").length && <Section title="Coding agents">{of("coding").map(row)}</Section>}
-    {(!!of("specialist").length || !!transcription) && <Section title="Specialist roles">
+    {(!!of("specialist").length || !!transcription || pinnedVoice) && <Section title="Specialist roles">
+      {pinnedVoice && <Row plain label="Voice" help="Chosen in Settings → Voice.">
+        <button type="button" className="jv-btn jv-btn--sm" onClick={() => window.dispatchEvent(new CustomEvent("jarvis-settings-category", { detail: "Voice" }))}>Open Voice</button>
+      </Row>}
       {of("specialist").map(row)}
       {transcription && <Row plain label="Transcription" help="Captions and history · Read only">
         <span className="jv-mono">{transcription.active || "No active deployment"}</span></Row>}

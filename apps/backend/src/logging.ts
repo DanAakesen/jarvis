@@ -132,8 +132,9 @@ const ownerSessionEvents = new Set([
 // stages of what Dan shares (shared, delegated, called, answered, spoken) as counts and fixed words.
 const liveEntryEvents = new Set([
   'voice.live_entry.opened', 'voice.live_entry.offer', 'voice.live_entry.ended', 'voice.live_entry.failed',
+  'voice.live_entry.progress',
   'voice.live_entry.orphan_reported', 'voice.live_entry.orphan_attempt', 'voice.live_entry.orphan_closed',
-  'voice.live_entry.orphan_unconfirmed', 'voice.live_entry.sideband', 'voice.live_entry.epoch_ended',
+  'voice.live_entry.orphan_unconfirmed', 'voice.live_entry.close_unconfirmed', 'voice.live_entry.sideband', 'voice.live_entry.epoch_ended',
   'voice.live_entry.session_usage', 'voice.live_entry.session_closed',
   'voice.live_entry.error', 'voice.live_entry.typed_error', 'voice.live_entry.send_failed',
   'voice.live_entry.close_failed', 'voice.live_entry.conversation_end_failed', 'voice.live_entry.typed_saved',
@@ -488,7 +489,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   if (typeof input.msg === 'string' && liveEntryEvents.has(input.msg)) {
     const fields: Record<string, unknown> = {};
     if (input.scope === 'iphone' || input.scope === 'windows') fields.scope = input.scope;
-    for (const key of ['reason', 'outcome', 'why', 'where', 'dispatch', 'stage'] as const) {
+    for (const key of ['reason', 'outcome', 'why', 'where', 'dispatch', 'stage', 'videoDirection'] as const) {
       const value = input[key];
       if (typeof value === 'string' && /^[a-z_]{1,40}$/u.test(value)) fields[key] = value;
     }

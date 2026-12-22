@@ -47,6 +47,7 @@ import { AccountAccess } from "./ui/AccountAccess";
 import { Activity, useActivity } from "./ui/Activity";
 import { ChatView } from "./chat/ChatView";
 import { ChatComposer } from "./chat/ChatComposer";
+import { DesktopCallBar } from "./chat/VoiceBar";
 import { useChatMode } from "./chat/chat-mode";
 import { replyToastAction } from "./chat/reply-toast.mjs";
 import FullChatApp from "./chat/FullChatApp";
@@ -58,8 +59,9 @@ import "./design/tokens.css";
 import "./design/components.css";
 import "./design/polish.css";
 import "./design/widget.css";
-import { visibleReplyRows } from "../shared/chat.mjs";
+import { desktopCallBar, visibleReplyRows } from "../shared/chat.mjs";
 import { OrbReply } from "./chat/OrbReply";
+import { VisualShareProvider } from "./chat/useVisualFeed";
 import { usePreviewChat } from "./chat/usePreviewChat";
 import "./chat/chat.css";
 import {
@@ -723,6 +725,7 @@ export function App() {
     <ControlScope.Provider value={workspace.control}>
     <EventDraft owner={account}>
     <MapDrafts owner={appearance.account?.name??null}>
+    <VisualShareProvider chat={chat}>
     <div className={native ? "app native" : "app preview"}>
       {!native && (
         <header className="preview-header">
@@ -972,6 +975,8 @@ export function App() {
                           {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
                           <Activity key={account} feed={attention} widget library={library} openTask={id=>{library.tasks.open(id);select("tasks");}}/>
                           {renderSection(false)}
+                          {/* Notes and Tasks have no voice screen: a running call keeps its bar under them, as in the desktop window. */}
+                          {desktopCallBar({voice:chat.state.voice,page:state.section,beside:false})&&<DesktopCallBar chat={chat} onOpen={openVoice}/>}
                         </>
                       </motion.section>
                     </AnimatePresence>
@@ -1158,6 +1163,7 @@ export function App() {
         </footer>
       )}
     </div>
+    </VisualShareProvider>
     </MapDrafts>
     </EventDraft>
     </ControlScope.Provider>

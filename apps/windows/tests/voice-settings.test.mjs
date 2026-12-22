@@ -7,8 +7,9 @@ import {
   canEditNoiseReduction,
   canEditSpeed,
   canEditVoiceChoice,
-  countVoiceDraftChanges,
+  changedVoiceFields,
   describeStagedVoiceChanges,
+  describeVoiceProfile,
   effectiveVoiceSelection,
   friendlyVoiceError,
   hasVoiceScopeMismatch,
@@ -20,6 +21,7 @@ import {
   conflictCurrentProfile,
   isLegacyVoiceVersionRefusal,
   isVoiceModelRefusal,
+  isVoiceSettingRefusal,
   normalizeVoiceProfile,
   reconcileVoiceConflict,
   voiceModelAvailable,
@@ -29,11 +31,14 @@ import {
   readVoiceProfile,
   reconcileVoiceReadback,
   saveVoiceReceiptMatches,
+  payloadMatchesVoiceState,
   stageEnglishStyleReset,
   stageVoiceField,
   voiceResponseValidationError,
   voiceWireVersion,
 } from "../src/ui/voice-settings.ts";
+import { createVoiceAutoSave, voiceSavesSettled } from "../src/ui/voice-autosave.ts";
+import { settingsDraft } from "../src/ui/settingsDraft.ts";
 import { workspaceRequest } from "../electron/workspace-request.mjs";
 import * as contract from "../../../packages/contracts/src/voice-settings.js";
 
@@ -129,7 +134,7 @@ test("no implicit voice change: Marin stays active until user stages Cedar and b
   let draft = stageVoiceField(fullState, {}, "voice", "cedar");
   draft = stageVoiceField(fullState, draft, "speed", 1.1500000000000001);
   draft = stageVoiceField(fullState, draft, "noiseReduction", "far_field");
-  assert.equal(countVoiceDraftChanges(draft), 3);
+  assert.equal(changedVoiceFields(fullState, draft).length, 3);
 
   const built = buildVoiceSavePayload(fullState, draft);
   assert.deepEqual(built, {
@@ -141,13 +146,13 @@ test("no implicit voice change: Marin stays active until user stages Cedar and b
     },
   });
 
-  // Returning voice back to Marin removes only that field from the partial PATCH.
-  const backToMarin = stageVoiceField(fullState, draft, "voice", "marin");
-  assert.deepEqual(buildVoiceSavePayload(fullState, backToMarin), {
+  // A shared choice set back to the shown value is still sent; a device setting set back to it is dropped.
+  const back = stageVoiceField(fullState, stageVoiceField(fullState, draft, "voice", "marin"), "noiseReduction", "near_field");
+  assert.deepEqual(buildVoiceSavePayload(fullState, back), {
     payload: {
       expectedRevision: REV_1,
+      voice: "marin",
       speed: 1.15,
-      noiseReduction: "far_field",
     },
   });
 });
@@ -207,30 +212,20 @@ test("saveVoiceReceiptMatches and reconcileVoiceReadback handle confirmed, uncha
   assert.equal(isVoiceConflict(applied), false);
 
   // Uncertain save where readback confirms server applied changes.
-  const confirmed = reconcileVoiceReadback(fullState, payload, applied, "The save response could not be confirmed.");
-  assert.equal(confirmed.verified, true);
-  assert.deepEqual(confirmed.nextDraft, {});
-  assert.equal(confirmed.error, "");
-  assert.match(confirmed.status, /Readback verified Windows voice profile.*Cedar/);
+  assert.deepEqual(reconcileVoiceReadback(fullState, payload, applied, "The save response could not be confirmed."), { verified: true, error: "" });
 
-  // Failed save where server stayed on REV_1 -> preserves user's staged draft.
+  // Failed save where server stayed on REV_1.
   const unchanged = reconcileVoiceReadback(fullState, payload, fullState, "Jarvis returned HTTP 500.");
   assert.equal(unchanged.verified, false);
-  assert.deepEqual(unchanged.nextDraft, {
-    voice: "cedar",
-    speed: 1.1,
-    baseRevision: REV_1,
-  });
   assert.match(unchanged.error, /still set to Marin/);
 
-  // Failed save where server moved to REV_3 with different values -> clears stale draft.
+  // Failed save where server moved to REV_3 with different values.
   const elsewhere = { ...fullState, revision: REV_3, voice: "ash", speed: 0.9 };
   const moved = reconcileVoiceReadback(fullState, payload, elsewhere, "Jarvis returned HTTP 500.");
   assert.equal(moved.verified, false);
-  assert.deepEqual(moved.nextDraft, {});
   assert.match(moved.error, /changed on the server to Ash/);
 
-  assert.match(friendlyVoiceError(new Error("Jarvis returned HTTP 404."), "fallback"), /does not offer Windows voice settings yet/);
+  assert.match(friendlyVoiceError(new Error("Jarvis returned HTTP 404."), "fallback"), /does not offer voice settings yet/);
 });
 
 const v2State = {
@@ -243,6 +238,21 @@ const v3State = {
   ...v2State,
   voiceModel: "realtime",
   options: { ...v2State.options, voiceModels: [{ id: "realtime", available: true }, { id: "live", available: true }] },
+};
+
+const v4State = {
+  ...v3State,
+  voiceModelShared: true,
+  live: { voice: "marin", startupGreetingEnabled: false, reasoningEffort: null, verbosity: null },
+  options: {
+    ...v3State.options,
+    live: {
+      voices: [{ id: "marin", label: "Marin", detail: null }],
+      reasoningEfforts: ["low", "medium", "high"],
+      verbosities: ["low", "medium", "high"],
+      startupGreeting: false,
+    },
+  },
 };
 
 test("English delivery exists only when the server reports it, and a save names the v2 wire", () => {
@@ -288,35 +298,41 @@ test("English delivery resets to the default only through an explicit staged nul
   assert.equal(buildVoiceSavePayload(withoutDefault, { englishStyle: null }).payload, undefined);
 });
 
-test("readVoiceProfile asks v3 first and steps down only on the legacy unsupported-version refusal, never on another failure", async () => {
+test("readVoiceProfile asks v4 first and steps down only on the unsupported-version refusals, never on another failure", async () => {
   const calls = [];
   const reader = replies => async input => { calls.push(input); return replies.shift(); };
   const legacy = { refused: { status: 400, message: "version must be 1 or 2, and version 2 requires scope=windows" } };
+  const preLive = { refused: { status: 400, message: "version must be 1, 2 or 3; version 2 requires scope=windows and version 3 requires scope=windows or iphone" } };
 
-  assert.equal(await readVoiceProfile(reader([v3State]), true), v3State);
-  assert.deepEqual(calls, [{ fresh: true, version: 3 }]);
+  assert.equal(await readVoiceProfile(reader([v4State]), true), v4State);
+  assert.deepEqual(calls, [{ fresh: true, version: 4 }]);
 
   calls.length = 0;
-  assert.equal(await readVoiceProfile(reader([legacy, v2State]), false), v2State);
-  assert.deepEqual(calls, [{ version: 3 }, { version: 2 }]);
+  assert.equal(await readVoiceProfile(reader([preLive, v3State]), false), v3State);
+  assert.deepEqual(calls, [{ version: 4 }, { version: 3 }]);
+
+  calls.length = 0;
+  assert.equal(await readVoiceProfile(reader([legacy, legacy, v2State]), false), v2State);
+  assert.deepEqual(calls, [{ version: 4 }, { version: 3 }, { version: 2 }]);
 
   // Version 2 steps down to the exact version 1 route as before.
   calls.length = 0;
-  assert.equal(await readVoiceProfile(reader([legacy, { refused: { status: 404 } }, fullState]), false), fullState);
-  assert.deepEqual(calls, [{ version: 3 }, { version: 2 }, { version: 1 }]);
+  assert.equal(await readVoiceProfile(reader([legacy, legacy, { refused: { status: 404 } }, fullState]), false), fullState);
+  assert.deepEqual(calls, [{ version: 4 }, { version: 3 }, { version: 2 }, { version: 1 }]);
 
   // A missing route, a method refusal, a plain or different 400, a server error and a transport failure are failures, not an older server.
   for (const answer of [
     { refused: { status: 404 } },
     { refused: { status: 405, message: "Method Not Allowed" } },
     { refused: { status: 400 } },
-    { refused: { status: 400, message: "version must be 1, 2 or 3; version 2 requires scope=windows and version 3 requires scope=windows or iphone" } },
+    { refused: { status: 400, message: "version must be 1, 2, 3 or 4; version 2 requires scope=windows and versions 3 and 4 require scope=windows or iphone" } },
     { refused: { status: 500 } },
   ]) {
     calls.length = 0;
     await assert.rejects(readVoiceProfile(reader([answer, v2State]), false), /HTTP \d{3}\./);
-    assert.deepEqual(calls, [{ version: 3 }]);
+    assert.deepEqual(calls, [{ version: 4 }]);
   }
+  await assert.rejects(readVoiceProfile(reader([preLive, v2State]), false, 3), /HTTP 400/);
   await assert.rejects(readVoiceProfile(async () => { throw new Error("offline"); }, true), /offline/);
 
   calls.length = 0;
@@ -326,6 +342,48 @@ test("readVoiceProfile asks v3 first and steps down only on the legacy unsupport
   calls.length = 0;
   await assert.rejects(readVoiceProfile(reader([{ refused: { status: 400 } }]), true, 1), /HTTP 400/);
   assert.deepEqual(calls, [{ fresh: true, version: 1 }]);
+});
+
+test("Live 1.2 preferences exist only with version 4, save only what the server offers and never touch Realtime values", () => {
+  assert.equal(voiceWireVersion(v4State), 4);
+  assert.equal(isVoiceSettings(v4State), true);
+  assert.equal(isVoiceSettings({ ...v4State, live: undefined }), false);
+  assert.equal(isVoiceSettings({ ...v4State, voiceModel: undefined, options: { ...v4State.options, voiceModels: undefined } }), false);
+  assert.equal(isVoiceSettings({ ...v4State, options: { ...v4State.options, live: { ...v4State.options.live, voices: [{ id: "marin" }] } } }), false);
+
+  const chosen = { ...v4State, voiceModel: "live" };
+  let draft = stageVoiceField(chosen, {}, "liveReasoningEffort", "low");
+  draft = stageVoiceField(chosen, draft, "liveVerbosity", "high");
+  const built = buildVoiceSavePayload(chosen, draft);
+  assert.deepEqual(built.payload, { expectedRevision: REV_1, version: 4, live: { reasoningEffort: "low", verbosity: "high" } });
+  const saved = { ...chosen, revision: REV_2, live: { ...chosen.live, reasoningEffort: "low", verbosity: "high" } };
+  assert.equal(saveVoiceReceiptMatches(saved, built.payload), true);
+  assert.equal(saveVoiceReceiptMatches({ ...chosen, revision: REV_2 }, built.payload), false);
+  // A greeting the server cannot play is not named; an offered one is.
+  assert.equal(describeVoiceProfile(saved), "Live 1.2 · Marin voice · Low reasoning · High answer length");
+  assert.equal(describeVoiceProfile({ ...saved, options: { ...saved.options, live: { ...saved.options.live, startupGreeting: true } } }), "Live 1.2 · Marin voice · Low reasoning · High answer length · Greeting off");
+  // Back to the service default is a real change, sent as null.
+  assert.deepEqual(buildVoiceSavePayload(saved, stageVoiceField(saved, {}, "liveReasoningEffort", null)).payload, { expectedRevision: REV_2, version: 4, live: { reasoningEffort: null } });
+
+  // A Realtime edit on the v4 wire carries no Live key, and each model's staged edits are labelled while the other is chosen.
+  assert.deepEqual(buildVoiceSavePayload(v4State, stageVoiceField(v4State, {}, "voice", "cedar")).payload, { expectedRevision: REV_1, version: 4, voice: "cedar" });
+  assert.equal(describeStagedVoiceChanges(v4State, stageVoiceField(v4State, {}, "liveVerbosity", "low")), "Answer length → Low (Live 1.2)");
+
+  // What the server does not offer is never sent: an unlisted value, the greeting, or any Live edit on a server without version 4.
+  assert.equal(buildVoiceSavePayload(chosen, { liveVoice: "cedar" }).payload, undefined);
+  assert.equal(buildVoiceSavePayload(chosen, { liveStartupGreetingEnabled: true }).payload, undefined);
+  const noBackendOptions = { ...chosen, options: { ...chosen.options, live: { ...chosen.options.live, reasoningEfforts: [], verbosities: [] } } };
+  assert.equal(buildVoiceSavePayload(noBackendOptions, { liveVerbosity: "low" }).payload, undefined);
+  assert.match(buildVoiceSavePayload(v3State, { liveVerbosity: "low" }).reason, /not available on this server/);
+
+  // After a stale save the user's Live edit survives unless the server already holds a newer value for it.
+  const moved = { ...chosen, revision: REV_2, live: { ...chosen.live, verbosity: "medium" } };
+  const reconciled = reconcileVoiceConflict(chosen, { baseRevision: REV_1, ...draft }, moved);
+  assert.deepEqual(buildVoiceSavePayload(moved, reconciled.nextDraft).payload, { expectedRevision: REV_2, version: 4, live: { reasoningEffort: "low" } });
+  assert.match(reconciled.dropped, /Answer length → High/);
+
+  assert.equal(isVoiceSettingRefusal({ refused: { status: 422, message: "voice_setting_unavailable", current: v4State } }), true);
+  assert.equal(isVoiceSettingRefusal({ refused: { status: 422, message: "voice_model_unavailable" } }), false);
 });
 
 test("A version 3 answer without a stored model means Realtime 2.1, the legacy refusal is exact, and the 422 refusal carries the profile the server holds", () => {
@@ -358,7 +416,6 @@ test("After a stale save only the user's own edit is staged again on the newer s
   const liveElsewhere = { ...previous, revision: REV_2, voiceModel: "live" };
   const kept = reconcileVoiceConflict(previous, draft({ voice: "cedar" }), liveElsewhere);
   assert.deepEqual(buildVoiceSavePayload(liveElsewhere, kept.nextDraft).payload, { expectedRevision: REV_2, version: 3, voice: "cedar" });
-  assert.match(kept.kept, /Cedar|cedar/);
   assert.equal(kept.dropped, "");
 
   // The user chose Live while another device already switched this profile to Live: nothing to stage again, and nothing is overwritten.
@@ -368,7 +425,6 @@ test("After a stale save only the user's own edit is staged again on the newer s
 
   // The user's older voice edit is not staged again when someone else already chose a different voice.
   const sameServerChange = reconcileVoiceConflict(previous, draft({ voice: "cedar" }), { ...previous, revision: REV_2, voice: "ash" });
-  assert.equal(sameServerChange.kept, "");
   assert.match(sameServerChange.dropped, /Cedar|cedar/);
   assert.equal(buildVoiceSavePayload({ ...previous, revision: REV_2, voice: "ash" }, sameServerChange.nextDraft).payload, undefined);
 
@@ -427,6 +483,484 @@ test("Choosing a Voice model saves exactly it on the v3 wire, never an unavailab
   assert.equal(refused.payload, undefined);
   assert.match(refused.reason, /Live 1\.2 is not available right now\. Nothing was changed\./);
   assert.equal(buildVoiceSavePayload(v2State, { voiceModel: "live" }).payload, undefined);
+});
+
+test("One Voice model for both devices: every pick is sent, and a newer shared choice wins", () => {
+  const shared = { ...v3State, voiceModelShared: true };
+  assert.deepEqual(buildVoiceSavePayload(shared, stageVoiceField(shared, {}, "voiceModel", "realtime")).payload, { expectedRevision: REV_1, version: 3, voiceModel: "realtime" });
+
+  const differ = { ...v3State, voiceModelShared: false };
+  const draft = stageVoiceField(differ, {}, "voiceModel", "realtime");
+  assert.deepEqual(buildVoiceSavePayload(differ, draft).payload, { expectedRevision: REV_1, version: 3, voiceModel: "realtime" });
+  const liveDown = { ...differ, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: true }, { id: "live", available: false }] } };
+  assert.equal(canEditVoiceModel(liveDown), true);
+  assert.equal(reconcileVoiceConflict(differ, draft, { ...shared, voiceModel: "live", revision: REV_2 }).nextDraft.voiceModel, undefined);
+  assert.equal(isVoiceSettings({ ...v3State, voiceModelShared: "no" }), false);
+});
+
+// A stand-in for /settings/voice: a named setting becomes one value for both devices, even when it stays the same, and a
+// stale revision is refused. The revision covers what every device holds, so a write that changes nothing keeps it.
+// `iphone` names the settings iPhone reads differently; like the backend, a profile lists them in unsharedSettings.
+function voiceServer(initial, iphone = []) {
+  let state = structuredClone(initial);
+  let revisions = 0;
+  const separate = new Set(iphone);
+  const writes = [];
+  const shown = () => {
+    const unsharedSettings = [...separate].filter(name => !name.startsWith("live."));
+    return structuredClone(unsharedSettings.length ? { ...state, unsharedSettings } : state);
+  };
+  const apply = ({ live, ...fields }) => {
+    const named = [...Object.keys(fields), ...Object.keys(live ?? {}).map(key => "live." + key)];
+    const joined = named.filter(name => separate.delete(name)).length;
+    const next = { ...state, ...fields, ...(fields.voiceModel && { voiceModelShared: true }), ...(live && { live: { ...state.live, ...live } }) };
+    if (joined || JSON.stringify(next) !== JSON.stringify(state)) next.revision = (++revisions).toString(16).padStart(64, "a");
+    state = next;
+  };
+  return {
+    writes,
+    separate: () => [...separate],
+    get: shown,
+    elsewhere: apply,
+    request: async (operation, input) => {
+      if (operation === "voiceSettings") return shown();
+      const { expectedRevision, version, ...patch } = input;
+      if (expectedRevision !== state.revision) return { conflict: { error: "voice_settings_changed", current: shown() } };
+      writes.push(patch);
+      apply(patch);
+      return shown();
+    },
+  };
+}
+
+function autoSave(initial, { request, iphone, ...options } = {}) {
+  const server = voiceServer(initial, iphone);
+  const draft = settingsDraft({});
+  const saver = createVoiceAutoSave({ draft, request: request ? (...args) => request(server, ...args) : server.request, ...options });
+  saver.adopt(server.get());
+  return { server, draft, saver };
+}
+
+// What this PC shows while iPhone still holds its own values of these.
+const differing = { ...v4State, voiceModelShared: false, speed: 1.2 };
+const separately = ["voice", "speed", "interruptResponse", "live.reasoningEffort"];
+
+test("Picking the shown value shares just that setting, and reading writes nothing", async () => {
+  const { server, draft, saver } = autoSave(differing, { iphone: separately });
+  saver.adopt(server.get());
+  await saver.settled();
+  assert.equal(server.writes.length, 0);
+
+  for (const [field, value] of [["voiceModel", "realtime"], ["voice", "marin"], ["speed", 1.2], ["interruptResponse", true], ["liveReasoningEffort", null]]) {
+    saver.edit(field, value);
+    await saver.settled();
+  }
+  assert.deepEqual(server.writes, [{ voiceModel: "realtime" }, { voice: "marin" }, { speed: 1.2 }, { interruptResponse: true }, { live: { reasoningEffort: null } }]);
+  assert.deepEqual([server.separate(), draft.get(), saver.get().error, saver.get().replaced], [[], {}, "", ""]);
+  // A shown model the devices still hold separately is not proof that it was saved.
+  assert.equal(payloadMatchesVoiceState(differing, { expectedRevision: REV_1, voiceModel: "realtime" }), false);
+});
+
+test("A pick made on a stale screen keeps a newer value of that setting; an unrelated change keeps the pick", async () => {
+  for (const [field, phone, mine, notice] of [
+    ["voice", "ash", "marin", /Marin/],
+    ["voiceModel", "live", "realtime", /Realtime/],
+    ["voiceModel", "realtime", "live", /Live/],
+    ["voice", "cedar", "cedar", /^$/],
+  ]) {
+    const { server, draft, saver } = autoSave(differing, { iphone: separately });
+    server.elsewhere({ [field]: phone });
+    saver.edit(field, mine);
+    await saver.settled();
+    assert.deepEqual([server.writes, saver.get().profile[field], draft.get()], [[], phone, {}]);
+    assert.match(saver.get().replaced, notice);
+  }
+
+  const { server, saver } = autoSave(differing, { iphone: separately });
+  server.elsewhere({ turnDetectionEagerness: "high" });
+  saver.edit("voice", "marin");
+  await saver.settled();
+  assert.deepEqual(server.writes, [{ voice: "marin" }]);
+  assert.deepEqual([server.get().turnDetectionEagerness, server.separate().includes("voice"), saver.get().replaced], ["high", false, ""]);
+});
+
+test("A setting iPhone has shared since the screen was read keeps iPhone's choice, even when this PC shows the same value", async () => {
+  const { server, draft, saver } = autoSave(v4State, { iphone: ["voice", "speed"] });
+  server.elsewhere({ voice: "marin" });
+  saver.edit("voice", "cedar");
+  await saver.settled();
+  assert.deepEqual([server.writes, server.get().voice, draft.get()], [[], "marin", {}]);
+  assert.match(saver.get().replaced, /Voice → Cedar/);
+
+  saver.edit("speed", 1.25);
+  await saver.settled();
+  assert.deepEqual(server.writes, [{ speed: 1.25 }]);
+});
+
+test("A pick queued behind a save that is refused and resent keeps what iPhone shared meanwhile, at the value shown here", async () => {
+  // `phone` is what iPhone saves before each write of this PC arrives.
+  for (const [initial, pick, phone, writes, notice] of [
+    [v4State, ["voice", "cedar"], [{ voice: "marin" }], [{ speed: 1.25 }], /Voice → Cedar/],
+    [v4State, ["voice", "cedar"], [{ turnDetectionEagerness: "high" }, { voice: "marin" }], [{ speed: 1.25 }], /Voice → Cedar/],
+    [{ ...v4State, voiceModelShared: false }, ["voiceModel", "live"], [{ voiceModel: "realtime" }], [{ speed: 1.25 }], /Live/],
+    // iPhone also moved the speed, so nothing of the first save is left to send.
+    [v4State, ["voice", "cedar"], [{ voice: "marin", speed: 0.8 }], [], /Voice → Cedar/],
+    // Only something else changed: the queued pick is still sent.
+    [v4State, ["voice", "cedar"], [{ turnDetectionEagerness: "high" }], [{ speed: 1.25, voice: "cedar" }], /^$/],
+  ]) {
+    const saves = [...phone];
+    let queued = false;
+    const { server, draft, saver } = autoSave(initial, {
+      iphone: ["voice"],
+      request: async (held, operation, input) => {
+        if (operation === "saveVoiceSettings") {
+          if (!queued) {
+            queued = true;
+            await null;
+            saver.edit(...pick);
+          }
+          const change = saves.shift();
+          if (change) held.elsewhere(change);
+        }
+        return held.request(operation, input);
+      },
+    });
+    saver.edit("speed", 1.25);
+    await saver.settled();
+    assert.deepEqual([server.writes, draft.get(), saver.get().error], [writes, {}, ""]);
+    assert.deepEqual([server.get().voice, server.get().voiceModel], [writes[0]?.voice ?? "marin", "realtime"]);
+    assert.match(saver.get().replaced, notice);
+  }
+});
+
+test("A failed save of a setting iPhone still reads differently is not reported saved after an unrelated change", async () => {
+  // The revision moves either way, and the value this PC shows already matches what was sent.
+  for (const unrelated of [{ turnDetectionEagerness: "high" }, null]) {
+    const { server, draft, saver } = autoSave(v4State, {
+      iphone: ["voice"],
+      request: async (held, operation, input) => {
+        if (operation !== "saveVoiceSettings") return held.request(operation, input);
+        if (unrelated) held.elsewhere(unrelated);
+        throw new Error("Jarvis returned HTTP 500.");
+      },
+    });
+    saver.edit("voice", "marin");
+    await saver.settled();
+    assert.deepEqual([server.writes, server.separate(), draft.get()], [[], ["voice"], {}]);
+    assert.match(saver.get().error, /^Not saved: Voice → Marin\. .*iPhone still has a different choice/);
+  }
+  const still = { ...v4State, revision: REV_2, unsharedSettings: ["voice"] };
+  assert.equal(saveVoiceReceiptMatches(still, { expectedRevision: REV_1, voice: "marin" }), false);
+  assert.equal(saveVoiceReceiptMatches(still, { expectedRevision: REV_1, speed: 1 }), true);
+});
+
+test("A choice queued behind a lost answer keeps what iPhone saved; a newer pick of the sent setting is not written", async () => {
+  for (const [first, queued, phone, writes, error, replaced] of [
+    [["speed", 1.1], ["voice", "cedar"], { voice: "ash" }, [{ speed: 1.1 }], /^$/, /Voice → Cedar/],
+    [["speed", 1.1], ["voice", "cedar"], null, [{ speed: 1.1 }, { voice: "cedar" }], /^$/, /^$/],
+    // Shared or apart, iPhone choosing the sent value would read exactly like this PC's own write.
+    [["speed", 1.1], ["speed", 1.2], null, [{ speed: 1.1 }], /^Not saved: Speed → 1\.2×\. .*pick it again/, /^$/],
+    [["voice", "marin"], ["voice", "cedar"], null, [{ voice: "marin" }], /^Not saved: Voice → Cedar\. .*pick it again/, /^$/],
+    [["voiceModel", "realtime"], ["voiceModel", "live"], null, [{ voiceModel: "realtime" }], /Live.*pick it again/, /^$/],
+  ]) {
+    let lost = false;
+    let server, saver;
+    ({ server, saver } = autoSave({ ...v4State, voiceModelShared: false }, {
+      iphone: ["voice"],
+      request: async (held, operation, input) => {
+        const answer = await held.request(operation, input);
+        if (operation !== "saveVoiceSettings" || lost) return answer;
+        lost = true;
+        saver.edit(...queued);
+        if (phone) held.elsewhere(phone);
+        throw new Error("Jarvis returned HTTP 500.");
+      },
+    }));
+    saver.edit(...first);
+    await saver.settled();
+    assert.deepEqual(server.writes, writes);
+    assert.match(saver.get().error, error);
+    assert.match(saver.get().replaced, replaced);
+    if (phone) assert.equal(server.get().voice, "ash");
+  }
+});
+
+test("A failed save blocks only the settings it sent: other queued picks are saved, and nothing more is written for the failed ones", async () => {
+  const failed = name => `^Not saved: Voice → ${name}\\. Jarvis returned HTTP 500\\.`;
+  const speed = ["speed", 1.25];
+  for (const [queued, phone, failures, sent, shown, error, replaced] of [
+    [[speed], null, 1, [{ voice: "marin" }, { speed: 1.25 }], ["marin", 1.25], `${failed("Marin")}$`, /^$/],
+    [[speed], { speed: 1.5 }, 1, [{ voice: "marin" }], ["marin", 1.5], failed("Marin"), /Speed/],
+    [[speed], null, 2, [{ voice: "marin" }, { speed: 1.25 }], ["marin", 1], `${failed("Marin")} Not saved: Speed → 1\\.25×\\. `, /^$/],
+    // A newer pick for the failed setting is not written while the first save is uncertain; it is the one named.
+    [[["voice", "cedar"]], null, 1, [{ voice: "marin" }], ["marin", 1], failed("Cedar"), /^$/],
+    [[["voice", "cedar"], speed], null, 1, [{ voice: "marin" }, { speed: 1.25 }], ["marin", 1.25], `${failed("Cedar")}$`, /^$/],
+  ]) {
+    const patches = [];
+    let saver, server;
+    ({ server, saver } = autoSave(v4State, {
+      iphone: ["voice"],
+      request: async (answering, operation, input) => {
+        if (operation !== "saveVoiceSettings") return answering.request(operation, input);
+        const { expectedRevision: _revision, version: _version, ...patch } = input;
+        patches.push(patch);
+        if (patches.length > failures) return answering.request(operation, input);
+        await null;
+        if (patches.length === 1) {
+          for (const pick of queued) saver.edit(...pick);
+          if (phone) answering.elsewhere(phone);
+        }
+        throw new Error("Jarvis returned HTTP 500.");
+      },
+    }));
+    saver.edit("voice", "marin");
+    await saver.settled();
+    assert.deepEqual([patches, server.get().voice, server.get().speed], [sent, ...shown]);
+    assert.match(saver.get().error, new RegExp(error));
+    assert.match(saver.get().replaced, replaced);
+  }
+});
+
+test("iPhone saving the same shared value behind a failed save keeps it: the newer pick is named, other picks are saved", async () => {
+  for (const [field, sent, newer, notice] of [
+    ["voice", "cedar", "ash", /^Not saved: Voice → Ash\. .*pick it again\.$/],
+    ["voiceModel", "live", "realtime", /^Not saved: Voice model → Realtime[^,]*\. .*pick it again\.$/],
+  ]) {
+    let held = false;
+    let saver, server, draft;
+    ({ server, draft, saver } = autoSave(v4State, {
+      request: async (answering, operation, input) => {
+        if (operation !== "saveVoiceSettings" || held) return answering.request(operation, input);
+        held = true;
+        await null;
+        saver.edit(field, newer);
+        saver.edit("speed", 1.25);
+        answering.elsewhere({ [field]: sent });
+        throw new Error("Jarvis returned HTTP 500.");
+      },
+    }));
+    saver.edit(field, sent);
+    await saver.settled();
+    assert.deepEqual([server.writes, server.get()[field], server.get().speed, draft.get()], [[{ speed: 1.25 }], sent, 1.25, {}]);
+    assert.match(saver.get().error, notice);
+  }
+});
+
+test("A pick queued behind a reselection that was never accepted keeps what iPhone shared, at the value shown here", async () => {
+  const separateModel = { ...v4State, voiceModelShared: false };
+  for (const [initial, first, later, shared, notice] of [
+    [v4State, ["voice", "marin"], ["voice", "cedar"], { voice: "marin" }, /Voice → Cedar/],
+    [separateModel, ["voiceModel", "realtime"], ["voiceModel", "live"], { voiceModel: "realtime" }, /Live/],
+  ]) {
+    // Refused as stale, or never answered; each alone, with a speed sent along, and with a greeting picked later.
+    for (const lost of [false, true]) {
+      for (const [speed, greeting] of [[false, false], [true, false], [false, true]]) {
+        let saver, server, draft;
+        let held = false;
+        ({ server, draft, saver } = autoSave(initial, {
+          iphone: ["voice"],
+          request: async (answering, operation, input) => {
+            if (operation === "saveVoiceSettings" && !held) {
+              held = true;
+              // A real pick arrives once the save is under way, not inside the call that starts it.
+              await null;
+              saver.edit(...later);
+              if (greeting) saver.edit("startupGreetingEnabled", false);
+              answering.elsewhere(shared);
+              if (lost) throw new Error("Jarvis returned HTTP 500.");
+            }
+            return answering.request(operation, input);
+          },
+        }));
+        if (speed) saver.edit("speed", 1.25, 1);
+        saver.edit(...first);
+        await saver.settled();
+        const writes = [...(speed && !lost ? [{ speed: 1.25 }] : []), ...(greeting ? [{ startupGreetingEnabled: false }] : [])];
+        const label = `${first[0]} lost=${lost} speed=${speed} greeting=${greeting}`;
+        assert.deepEqual([server.writes, server.get().voice, server.get().voiceModel, draft.get()], [writes, "marin", "realtime", {}], label);
+        assert.match(saver.get().replaced + saver.get().error, notice, label);
+      }
+    }
+  }
+});
+
+test("Each change is saved at once; showing a profile writes nothing, and the shown value chosen again is sent", async () => {
+  const { server, draft, saver } = autoSave(v4State);
+  saver.adopt(server.get());
+  saver.edit("noiseReduction", "near_field");
+  await saver.settled();
+  assert.equal(server.writes.length, 0);
+
+  saver.edit("voice", "marin");
+  await saver.settled();
+  assert.deepEqual(server.writes, [{ voice: "marin" }]);
+  assert.equal(server.get().revision, REV_1);
+
+  saver.edit("voice", "cedar");
+  await saver.settled();
+  assert.deepEqual(server.writes, [{ voice: "marin" }, { voice: "cedar" }]);
+  assert.equal(saver.get().profile.voice, "cedar");
+  assert.deepEqual(draft.get(), {});
+  assert.deepEqual([saver.get().saving, saver.get().error, saver.get().replaced], [false, "", ""]);
+});
+
+test("A lost answer to a pick of the shown value counts as saved only when the server moved", async () => {
+  for (const [iphone, error] of [[["voice"], /^$/], [[], /^Could not confirm: Voice → Marin\. .*reached iPhone/]]) {
+    const { server, draft, saver } = autoSave(v4State, {
+      iphone,
+      request: async (held, operation, input) => {
+        const answer = await held.request(operation, input);
+        if (operation === "saveVoiceSettings") throw new Error("Jarvis returned HTTP 500.");
+        return answer;
+      },
+    });
+    saver.edit("voice", "marin");
+    await saver.settled();
+    assert.deepEqual([server.writes, draft.get()], [[{ voice: "marin" }], {}]);
+    assert.match(saver.get().error, error);
+  }
+});
+
+test("Rapid changes are all delivered and the last choice wins; a slider saves once, and a starting call waits for it", async () => {
+  const { server, saver } = autoSave(v4State);
+  saver.edit("startupGreetingEnabled", false);
+  saver.edit("startupGreetingEnabled", true);
+  saver.edit("voice", "cedar");
+  await saver.settled();
+  assert.deepEqual(server.writes, [{ startupGreetingEnabled: false }, { voice: "cedar", startupGreetingEnabled: true }]);
+
+  for (const speed of [1.1, 1.2, 1.25]) saver.edit("speed", speed, 60_000);
+  assert.equal(server.writes.length, 2);
+  await voiceSavesSettled();
+  assert.deepEqual(server.writes.slice(2), [{ speed: 1.25 }]);
+});
+
+test("A change made on a stale screen keeps the phone's other settings, and a newer value of the same setting wins", async () => {
+  const other = autoSave(v4State);
+  other.server.elsewhere({ voice: "ash" });
+  other.saver.edit("speed", 1.25);
+  await other.saver.settled();
+  assert.deepEqual(other.server.writes, [{ speed: 1.25 }]);
+  assert.deepEqual([other.saver.get().profile.voice, other.saver.get().profile.speed, other.saver.get().replaced], ["ash", 1.25, ""]);
+
+  const same = autoSave(v4State);
+  same.server.elsewhere({ voice: "ash" });
+  same.saver.edit("voice", "cedar");
+  await same.saver.settled();
+  assert.deepEqual(same.server.writes, []);
+  assert.equal(same.saver.get().profile.voice, "ash");
+  assert.match(same.saver.get().replaced, /Cedar/);
+  assert.deepEqual(same.draft.get(), {});
+});
+
+test("A newer phone choice is shown without writing it back, and a pending change moves onto it", async () => {
+  const { server, saver } = autoSave(v4State);
+  const mark = saver.mark();
+  server.elsewhere({ voiceModel: "live" });
+  saver.adopt(server.get());
+  await saver.settled();
+  assert.equal(saver.get().profile.voiceModel, "live");
+  assert.equal(server.writes.length, 0);
+  assert.equal(saver.stale(mark), false);
+
+  saver.edit("liveVerbosity", "high", 60_000);
+  server.elsewhere({ voice: "ash" });
+  saver.adopt(server.get());
+  await saver.settled();
+  assert.deepEqual(server.writes, [{ live: { verbosity: "high" } }]);
+  assert.equal(server.get().voice, "ash");
+  assert.equal(saver.stale(mark), true);
+});
+
+test("Each model keeps its own preferences, and a change writes only what was touched", async () => {
+  const { server, saver } = autoSave(v4State);
+  for (const [field, value] of [["voiceModel", "live"], ["liveVerbosity", "low"], ["voiceModel", "realtime"], ["voice", "cedar"]]) {
+    saver.edit(field, value);
+    await saver.settled();
+  }
+  assert.deepEqual(server.writes, [{ voiceModel: "live" }, { live: { verbosity: "low" } }, { voiceModel: "realtime" }, { voice: "cedar" }]);
+  assert.deepEqual([server.get().voice, server.get().live.voice, server.get().live.verbosity], ["cedar", "marin", "low"]);
+});
+
+test("A value the server cannot take is never written, and a refusal drops only that change", async () => {
+  const live = { ...v4State, voiceModel: "live" };
+  const unsupported = autoSave(live);
+  unsupported.saver.edit("liveVoice", "cedar");
+  await unsupported.saver.settled();
+  assert.deepEqual(unsupported.server.writes, []);
+  assert.match(unsupported.saver.get().error, /not offered/);
+
+  let calls = 0;
+  const refused = autoSave(live, { request: async () => { calls++; return { refused: { status: 422, message: "voice_setting_unavailable", setting: "live.verbosity", current: live } }; } });
+  refused.saver.edit("liveVerbosity", "low");
+  await refused.saver.settled();
+  assert.equal(calls, 1);
+  assert.deepEqual(refused.draft.get(), {});
+  assert.match(refused.saver.get().error, /not available on this server\. That change was not saved/);
+});
+
+test("A server that cannot share settings is sent no shared preference, only what stays on this PC", async () => {
+  const { voiceModelShared: _shared, ...perDevice } = v4State;
+  const { server, draft, saver } = autoSave(perDevice);
+  saver.edit("voiceModel", "live");
+  saver.edit("voice", "cedar");
+  await saver.settled();
+  assert.deepEqual(server.writes, []);
+  assert.match(saver.get().error, /cannot share Voice settings with iPhone/);
+  assert.deepEqual(draft.get(), {});
+  saver.edit("noiseReduction", "off");
+  await saver.settled();
+  assert.deepEqual(server.writes, [{ noiseReduction: "off" }]);
+});
+
+test("A lost answer is checked with one read and never sent twice", async () => {
+  const applied = autoSave(v4State, {
+    request: async (server, operation, input) => {
+      const answer = await server.request(operation, input);
+      if (operation === "saveVoiceSettings") throw new Error("Jarvis returned HTTP 500.");
+      return answer;
+    },
+  });
+  applied.saver.edit("voice", "cedar");
+  await applied.saver.settled();
+  assert.deepEqual(applied.server.writes, [{ voice: "cedar" }]);
+  assert.deepEqual([applied.saver.get().profile.voice, applied.saver.get().error], ["cedar", ""]);
+
+  let attempts = 0;
+  const lost = autoSave(v4State, {
+    request: async (server, operation, input) => {
+      if (operation === "voiceSettings") return server.request(operation, input);
+      attempts++;
+      throw new Error("Jarvis returned HTTP 500.");
+    },
+  });
+  lost.saver.edit("voice", "cedar");
+  await lost.saver.settled();
+  assert.equal(attempts, 1);
+  assert.equal(lost.saver.get().profile.voice, "marin");
+  assert.deepEqual(lost.draft.get(), {});
+  assert.match(lost.saver.get().error, /^Not saved: Voice → Cedar\. .*still set to/);
+});
+
+test("Nothing is written once another account is signed in", async () => {
+  const { server, saver } = autoSave(v4State, { owns: async () => false });
+  saver.edit("voice", "cedar");
+  await saver.settled();
+  assert.deepEqual(server.writes, []);
+  assert.match(saver.get().error, /account changed/);
+});
+
+test("With Live 1.2 chosen, the summaries never present Realtime 2.1 settings as Live's", () => {
+  assert.equal(describeVoiceProfile({ ...v3State, voiceModel: "live" }), "Live 1.2");
+  assert.match(describeVoiceProfile(v3State), /Realtime 2\.1 · .*speed/);
+
+  // A setting staged before switching is hidden under Live but still saved, so it names its model.
+  let draft = stageVoiceField(v3State, {}, "voice", "cedar");
+  assert.equal(describeStagedVoiceChanges(v3State, draft), "Voice → Cedar");
+  draft = stageVoiceField(v3State, draft, "voiceModel", "live");
+  assert.equal(describeStagedVoiceChanges(v3State, draft), "Voice → Cedar (Realtime 2.1), Voice model → Live 1.2");
+  const built = buildVoiceSavePayload(v3State, draft);
+  assert.deepEqual(built.payload, { expectedRevision: REV_1, version: 3, voice: "cedar", voiceModel: "live" });
 });
 
 // The merged v3 contract (packages/contracts/src/voice-settings.js, the shape the backend sends) is the reference for every fixture and request in this file.

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Where the ordinary Voice button sends a call, decided by this device's setting on the server at that moment.
+/// Where the ordinary Voice button sends a call, decided by the voice model saved on the server at that moment.
 public enum VoiceStartRoute: Equatable, Sendable {
     /// The existing Realtime 2.1 call (`/voice`).
     case realtime
@@ -11,20 +11,19 @@ public enum VoiceStartRoute: Equatable, Sendable {
 }
 
 public enum VoiceStartRefusal: Equatable, Sendable {
-    /// The device is set to Live 1.2 and the server says it cannot start one now.
+    /// The voice model is Live 1.2 and the server says it cannot start one now.
     case liveUnavailable
     /// The setting could not be read, so no call is started on a guess.
     case settingsUnreadable
+    /// A change Dan made is not saved, so no call is started with the value he was replacing.
+    case changeNotSaved
 }
 
 public enum VoiceStartRouting {
-    /// The route for a settings answer. The server is the only authority: a server that knows the per-device model
-    /// decides, and a server that does not (a legacy read) has only Realtime 2.1 to start. Nothing stored on this
-    /// device chooses or overrides it, and a Live press never becomes Realtime by itself, because Live is only ever
-    /// started when the server's own answer says Live. An answer that claims to be version 3 but lacks or garbles the
-    /// model never gets here: the read refuses it (`JarvisOwnerControlsClient.voiceSettings`), so it starts nothing.
+    /// The route for a settings answer. The server is the only authority: nothing stored on this device chooses or
+    /// overrides the model, and no model stands in for another. An answer without a model starts nothing.
     public static func route(for settings: JarvisVoiceSettings) -> VoiceStartRoute {
-        guard settings.choosesVoiceModel, let model = settings.voiceModel else { return .realtime }
+        guard settings.choosesVoiceModel, let model = settings.voiceModel else { return .refused(.settingsUnreadable) }
         switch model {
         case .realtime: return .realtime
         case .live: return settings.liveIsAvailable ? .live : .refused(.liveUnavailable)
@@ -186,6 +185,8 @@ public final class VoiceStartResolver {
         } catch is CancellationError {
             release(mine)
             return nil
+        } catch is JarvisVoiceChangeNotSaved {
+            route = .refused(.changeNotSaved)
         } catch {
             route = .refused(.settingsUnreadable)
         }
