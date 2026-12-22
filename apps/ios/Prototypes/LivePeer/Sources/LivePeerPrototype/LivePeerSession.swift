@@ -673,27 +673,24 @@ public final class LivePeerSession {
     /// A raw event from the provider's data channel. Only transcript text is used, and only while the call is up.
     public func receiveProviderEvent(_ data: Data) {
         guard phase == .live || phase == .degraded, let fragment = LiveTranscriptFragment.decode(data) else { return }
-        switch fragment.speaker {
-        case .dan: if let number = audioCheck.danSpoke() { sampleAudio(number, .opening) }
-        case .jarvis: if let number = audioCheck.jarvisSpoke() { sampleAudio(number, .text) }
-        }
+        if let slot = audioCheck.heard(fragment) { sampleAudio(slot) }
         onEvent(.transcript(fragment))
     }
 
     /// Reads the audio totals now, so the latest window can be shown. Only Dan asking for the check calls it.
     public func readAudioCheck() async {
-        guard let number = audioCheck.latest, let media else { return }
+        guard let id = audioCheck.latest, let media else { return }
         let call = callSerial
-        guard let sample = await media.audioSample(), call == callSerial, number == audioCheck.latest else { return }
-        audioCheck.record(sample, number: number, moment: .closing)
+        guard let sample = await media.audioSample(), call == callSerial, id == audioCheck.latest else { return }
+        audioCheck.record(sample, .closing(id))
     }
 
-    private func sampleAudio(_ number: Int, _ moment: LiveAudioCheck.Moment) {
+    private func sampleAudio(_ slot: LiveAudioCheck.Slot) {
         guard let media else { return }
         let call = callSerial
         Task { @MainActor [weak self] in
             guard let sample = await media.audioSample(), let self, self.callSerial == call else { return }
-            self.audioCheck.record(sample, number: number, moment: moment)
+            self.audioCheck.record(sample, slot)
         }
     }
 
@@ -755,7 +752,7 @@ public final class LivePeerSession {
               let submission = typed.submitPress(
                   of: typedDraft, scope: LivePressScope(epoch: typedOwnerEpoch, sessionID: knownSession),
                   launchOrigin: launchOrigin) else { return nil }
-        sampleAudio(audioCheck.typedSend(), .opening)
+        if let slot = audioCheck.typedSend() { sampleAudio(slot) }
         typedLastSubmitted = submission.clientMessageID
         typedDraft.claim(submission.clientMessageID)
         if let speechSegment { typedSegmentAtSend[submission.clientMessageID] = speechSegment }

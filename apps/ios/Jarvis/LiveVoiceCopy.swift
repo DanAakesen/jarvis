@@ -67,12 +67,21 @@ enum LiveVoiceCopy {
             ]
             if reply.unitStopped { counts.append("unit off") }
             let head: [String] = [
-                "Reply \(reply.number)", reply.typed ? "typed" : "spoken", reply.hasText ? "text" : "no text",
+                "Reply \(reply.number)", start(reply.start), reply.hasText ? "text" : "no text",
                 routes.isEmpty ? "-" : routes.joined(separator: " → "),
             ]
             return head.joined(separator: " · ") + "\n" + counts.joined(separator: " · ")
         }
         return (replies + ["These counts do not show what you heard."]).joined(separator: "\n\n")
+    }
+
+    private static func start(_ start: LiveAudioReply.Start) -> String {
+        switch start {
+        case .call: "from call start"
+        case .typed: "typed"
+        case .spoken: "spoken"
+        case .pause: "after a pause"
+        }
     }
 
     private static func route(_ route: LiveAudioRoute) -> String {
