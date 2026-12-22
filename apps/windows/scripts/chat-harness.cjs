@@ -337,6 +337,11 @@ function run(options,scenario){
       async press(label,scope){await h.until(()=>p("click",label,scope),"press "+label);await sleep(150);},
       send:(event,data)=>queue.push(event,data),
       close:()=>queue.close(),
+      // Chat's History: opens it, runs the script on its exchange entries `b` (newest first) and closes it again.
+      inHistory:body=>wc.executeJavaScript(`(async()=>{const tick=()=>new Promise(r=>setTimeout(r,60)),h=document.querySelector('.jv-ic-tools [aria-label="History"]');h.click();await tick();const b=[...document.querySelectorAll(".jv-ic-history__list button:not(.jv-ic-history__more)")];const value=(()=>{${body}})();await tick();if(document.querySelector(".jv-ic-history__list"))h.click();await tick();return value})()`),
+      // The exchange History marks as being read, counted from the oldest, such as "3 of 4".
+      reading:()=>h.inHistory(`return (b.length-b.findIndex(x=>x.getAttribute("aria-current")))+" of "+b.length;`),
+      pickExchange:newestFirst=>h.inHistory(`b[${newestFirst}].click();`),
       // A real key press through the input pipeline, not a synthetic DOM event.
       async key(keyCode,modifiers=[]){
         wc.focus();
