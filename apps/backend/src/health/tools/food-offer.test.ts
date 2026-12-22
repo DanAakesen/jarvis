@@ -25,7 +25,7 @@ describe('conversational food offers', () => {
       return JSON.stringify(accepted);
     });
     expect(await resolveFoodOffer({ ...input, model }, signal)).toEqual({ status: 'approved', origin: 'conversation', offerMessageId: '2',
-      food: { mealName: 'double smash burger', mealType: 'lunch', occurredAt: '2026-12-01T22:52:00.000Z',
+      requestedDate: '2026-12-01', food: { mealName: 'double smash burger', mealType: 'lunch', occurredAt: '2026-12-01T22:52:00.000Z',
         energyKcal: 850, proteinGrams: 45, carbohydratesGrams: null, fatGrams: 55, fiberGrams: null } });
   });
 

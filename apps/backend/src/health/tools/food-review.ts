@@ -4,7 +4,7 @@ import { dayKey } from '../../proactive/time.js';
 import { approvalDeciderFor, type ApprovalModelPort } from '../../core/approval-interpreter.js';
 import { resolveFoodOffer } from './food-offer.js';
 import type { EstimateResolutionEvidence } from '../nutrition/store.js';
-import { prepareMeal, type MealInput } from '../nutrition/model.js';
+import { mealCopy, mealOnDate, prepareMeal, type MealInput } from '../nutrition/model.js';
 import { exactLabelIntent, explicitFoodCommand, favoriteIntent, mealOccurrence, optionalIntent } from '../nutrition/intent.js';
 import { foodRecordRevision, foodReviewFingerprint, foodReviewInputSchema, foodReviewSchema, nutritionSummary, hasFoodReview, reviewedCorrection } from '../nutrition/review.js';
 import type { FridaLookup } from '../nutrition/frida.js';
@@ -51,7 +51,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       if (isPiWake(request)) throw new ToolRefusal('Food review requires a current owner chat or voice turn, not a background wake.');
       signal.throwIfAborted();
       const parsed = foodReviewSchema.safeParse(raw);
-      if (!parsed.success) throw new ToolRefusal('Send change with operation log_estimate (food: mealName plus energyKcal or referenceComponents), lookup_components (components), confirm_estimate (no fields), correct (idempotencyKey, expectedRevision, changes) or delete (idempotencyKey, expectedRevision), and no other field.');
+      if (!parsed.success) throw new ToolRefusal('Send change with operation log_estimate (food: mealName plus energyKcal or referenceComponents), lookup_components (components), confirm_estimate (optional mealDates), correct (idempotencyKey, expectedRevision, changes) or delete (idempotencyKey, expectedRevision), and no other field.');
       const change = structuredClone(parsed.data.change);
       const interactivePi = isInteractivePiTurn(request);
       const source = structuredClone(await foodSourceMessage(request, signal));
@@ -66,12 +66,28 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       }
       let revisedOccurrence: string | undefined;
       let foodRequest: 'new' | 'revised' | undefined;
+      const mealDates = change.operation === 'confirm_estimate' ? change.mealDates : undefined;
+      const onRequestedDay = (meal: MealInput) => !mealDates || mealDates.includes(meal.mealDate) ? meal : mealOnDate(meal, mealDates[0]!);
+      const approvedReceipt = async (store: ReturnType<InternalNutrition>, meal: MealInput, row: Record<string, unknown>) => {
+        const origin = meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string; proposalFingerprint?: string };
+        const receipt = (saved: Record<string, unknown>, key: string) =>
+          foodReceipt(saved, key, origin.sourceFingerprint, origin.operation, origin.proposalFingerprint);
+        const first = receipt(row, meal.idempotencyKey);
+        const receipts = [first];
+        for (const day of mealDates ?? []) {
+          if (day === first.record.meal_date) continue;
+          const { idempotencyKey } = mealCopy(meal, day);
+          receipts.push(receipt((await store.intake(idempotencyKey, signal))!, idempotencyKey));
+        }
+        return receipts.length === 1 ? first : { ...first, records: receipts.map(entry => entry.record),
+          presentation: receipts.map(entry => entry.presentation).join('\n\n') };
+      };
       if (offerModel && (change.operation === 'confirm_estimate' || (!interactivePi && change.operation === 'log_estimate'))) {
         const session = await activeFoodSession(request, source, signal, now());
         const store = nutrition(request);
         const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
         if (draft?.decision) {
-          const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, draft.decision, signal);
+          const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, draft.decision, signal, undefined, mealDates);
           if (!row) {
             return draft.decision === 'approve'
               ? {
@@ -82,8 +98,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
               }
               : { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
           }
-          const origin = draft.meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string };
-          return foodReceipt(row, draft.meal.idempotencyKey, origin.sourceFingerprint, origin.operation);
+          return approvedReceipt(store, draft.meal, row);
         }
         if (draft?.messageId !== source.id) {
           const conversation = request.server.conversationStore!;
@@ -100,24 +115,26 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             return { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
           }
           if (answer.status === 'approved') {
+            if (mealDates && answer.requestedDate && !mealDates.includes(answer.requestedDate)) {
+              return { status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged. Clarify which days to log it on.' };
+            }
             const offer = history.messages.find(message => message.role === 'jarvis' && message.id === answer.offerMessageId);
             let evidence: EstimateResolutionEvidence;
             if (draft && answer.origin === 'draft') {
-              evidence = { expectedMeal: draft.meal, scheduledMeal: { ...draft.meal, mealType: answer.food.mealType,
-                occurredAt: answer.food.occurredAt, mealDate: dayKey(new Date(answer.food.occurredAt)) } };
+              evidence = { expectedMeal: draft.meal, scheduledMeal: onRequestedDay({ ...draft.meal, mealType: answer.food.mealType,
+                occurredAt: answer.food.occurredAt, mealDate: dayKey(new Date(answer.food.occurredAt)) }) };
             } else if (offer && answer.origin === 'conversation') {
               const identity = foodMessageIdentity(owner, offer);
               const recovered = prepareMeal({ ...answer.food, id: identity.id, idempotencyKey: identity.key,
                 captureMethod: session.channel === 'voice' ? 'voice' : 'text', confidence: 'estimate', components: [],
                 provenance: { source: 'conversation-estimate', jarvisIntake: { sourceMessageId: offer.id,
                   sourceFingerprint: identity.sourceFingerprint, operation: 'log_estimate' } } }, new Date(now()).toISOString());
-              evidence = { expectedMeal: recovered, scheduledMeal: recovered, conversationOffer: offer,
+              evidence = { expectedMeal: recovered, scheduledMeal: onRequestedDay(recovered), conversationOffer: offer,
                 ...(draft ? { supersededDraftId: draft.messageId } : {}) };
             } else throw new ToolRefusal('The previously shown food estimate is unavailable.');
-            const row = await store.resolveEstimate(source.sessionId, answer.offerMessageId, source.id, 'approve', signal, evidence);
+            const row = await store.resolveEstimate(source.sessionId, answer.offerMessageId, source.id, 'approve', signal, evidence, mealDates);
             if (!row) throw new ToolFailure('The approved food log receipt is unavailable.');
-            const origin = evidence.expectedMeal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string };
-            return foodReceipt(row, evidence.expectedMeal.idempotencyKey, origin.sourceFingerprint, origin.operation);
+            return approvedReceipt(store, evidence.expectedMeal, row);
           }
           if (answer.status === 'revised') {
             revisedOccurrence = draft?.meal.occurredAt;
@@ -171,7 +188,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           const conversationContext = excerpts.join('\n');
           const answer = await approvalDeciderFor(request)({ family: 'food', reply: source.text, sessionId: source.sessionId,
             messageId: source.id, actionKey: meal.idempotencyKey,
-            summary: `${meal.mealName} · ${meal.mealDate}\n${nutritionSummary(meal)}`,
+            summary: `${meal.mealName} · ${mealDates?.join(', ') ?? meal.mealDate}\n${nutritionSummary(meal)}`,
             ...(conversationContext ? { conversationContext } : {}),
           }, signal);
           if (answer !== 'approve' && answer !== 'decline') {
@@ -179,7 +196,9 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           }
           verdict = answer;
         }
-        const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, verdict, signal);
+        const scheduled = onRequestedDay(meal);
+        const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, verdict, signal,
+          !draft.decision && scheduled !== meal ? { expectedMeal: meal, scheduledMeal: scheduled } : undefined, mealDates);
         if (row === null) {
           return verdict === 'approve'
             ? {
@@ -190,8 +209,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             }
             : { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
         }
-        const origin = meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string; proposalFingerprint?: string };
-        return foodReceipt(row, meal.idempotencyKey, origin.sourceFingerprint, origin.operation, origin.proposalFingerprint);
+        return approvedReceipt(store, meal, row);
       }
       const origin = { sourceMessageId: source.id, sourceFingerprint: identity.sourceFingerprint,
         operation: change.operation, proposalFingerprint: foodReviewFingerprint(change, identity.sourceFingerprint) };

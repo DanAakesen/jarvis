@@ -9,6 +9,8 @@ export type FoodOfferResolution = { status: FoodOfferStatus } | {
   status: 'approved';
   origin: 'draft' | 'conversation';
   offerMessageId: string;
+  /** The single day the reply itself named, if any. */
+  requestedDate: string | null;
   food: Nutrients & { mealName: string; mealType: string | null; occurredAt: string };
 };
 interface ResolveFoodOfferInput {
@@ -125,6 +127,7 @@ export async function resolveFoodOffer({ source, history, draft, model }: Resolv
       ? localDateTimeInstant(answer.mealDate ?? dayKey(originalTime), answer.localTime ?? localTimeLabel(originalTime)).toISOString()
       : originalTime.toISOString();
     return { status: 'approved', origin: usesDraft ? 'draft' : 'conversation', offerMessageId: answer.offerMessageId,
+      requestedDate: answer.mealDate,
       food: { mealName: meal.mealName, mealType: answer.mealType ?? meal.mealType, occurredAt, energyKcal: meal.energyKcal,
         proteinGrams: meal.proteinGrams, carbohydratesGrams: meal.carbohydratesGrams, fatGrams: meal.fatGrams, fiberGrams: meal.fiberGrams } };
   } catch {

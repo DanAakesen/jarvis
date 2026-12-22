@@ -16,15 +16,22 @@ export function includesNutritionList(text: string, presentation: string): boole
   return expected.length === 3 && expected.every(line => items.has(line));
 }
 
-/** Keep one canonical nutrition list while preserving surrounding meal/uncertainty text. */
+const statedCalories = /\d\s*(?:kcal|kj|kalorier|calories)\b|\b(?:calories|kalorier|energy|energi)\**\s*:\s*\**\s*(?:(?:ca\.?|about|~|≈)\s*)?\d/iu;
+
+/**
+ * Keep one canonical nutrition list while preserving surrounding meal/uncertainty text.
+ * A reference lookup may cover only part of a meal, so it never adds a second total to a reply that states its own.
+ */
 export function presentNutritionList(text: string, presentation: string): string {
   const canonical = presentation.split('\n').filter(line => /^- (Protein|Calories|Fat|Carbohydrates|Fiber):/u.test(line));
   if (!canonical.length) return text;
   const lines = text.split('\n');
   let fenced = false;
+  let ownTotal = false;
   const blocks: { start: number; end: number }[] = [];
   for (const [index, line] of lines.entries()) {
     if (/^\s*(?:```|~~~)/u.test(line)) fenced = !fenced;
+    ownTotal ||= !fenced && statedCalories.test(line);
     const nutrient = !fenced && /^\s*(?:[-*]|\d+[.)])\s+(?:Protein|Calories|Fat|Carbohydrates|Fiber):/iu.test(line.replace(/\*\*/gu, ''));
     if (nutrient) {
       const previous = blocks.at(-1);
@@ -33,6 +40,6 @@ export function presentNutritionList(text: string, presentation: string): string
     }
   }
   const selected = blocks.find(block => includesNutritionList(lines.slice(block.start, block.end).join('\n'), presentation));
-  if (!selected) return `${text}\n\n${presentation}`;
+  if (!selected) return ownTotal ? text : `${text}\n\n${presentation}`;
   return [...lines.slice(0, selected.start), ...canonical, ...lines.slice(selected.end)].join('\n');
 }

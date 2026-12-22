@@ -30,9 +30,10 @@ const food = z.object({
   fiberGrams: macro.default(null), referenceComponents: estimateComponents.optional(),
 }).strict();
 const changes = z.object(fields).partial().strict().refine(value => Object.keys(value).length > 0);
+const mealDates = z.array(z.iso.date()).min(1).max(7).refine(dates => new Set(dates).size === dates.length);
 export const foodReviewSchema = z.object({ change: z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('log_estimate'), food }).strict(),
-  z.object({ operation: z.literal('confirm_estimate') }).strict(),
+  z.object({ operation: z.literal('confirm_estimate'), mealDates: mealDates.optional() }).strict(),
   z.object({ operation: z.literal('lookup_components'), components: foodLookupComponents }).strict(),
   z.object({ operation: z.literal('correct'), ...target, changes }).strict(),
   z.object({ operation: z.literal('delete'), ...target }).strict(),
@@ -41,7 +42,7 @@ export const foodReviewSchema = z.object({ change: z.discriminatedUnion('operati
 export const foodReviewInputSchema = inlineJsonValueSchema(z.toJSONSchema(z.object({
   change: z.object({
     operation: z.enum(['log_estimate', 'confirm_estimate', 'lookup_components', 'correct', 'delete']), food: food.optional(),
-    components: foodLookupComponents.optional(),
+    components: foodLookupComponents.optional(), mealDates: mealDates.optional(),
     idempotencyKey: target.idempotencyKey.optional(), expectedRevision: target.expectedRevision.optional(), changes: changes.optional(),
   }).strict(),
 }).strict(), {

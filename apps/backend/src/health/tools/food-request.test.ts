@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createApprovalInterpreter, type ApprovalModelPort, type ApprovalModelPrompt } from '../../core/approval-interpreter.js';
+import { presentNutritionList } from '../../core/food-presentation.js';
 import { FakeNutrition } from '../../pi/conformance/groups/health-nutrition.testkit.js';
 import { parseNutritionLabelPhoto, type ReadNutritionLabelPhoto } from '../nutrition/photo-label.js';
 import { healthFoodTool } from './food.js';
@@ -3792,5 +3793,93 @@ describe('interactive owner PI ordinary food actions without second-model re-int
 
     const otherUser = piTurn('chat', 'Log my oatmeal', { useAgentPrincipal: false, principalObjectId: '22222222-2222-4222-8222-222222222222' });
     await expect(otherUser.direct.execute({ operation: 'log_favorite', favoriteName: 'oatmeal' }, otherUser.request, signal)).rejects.toThrow(/Authentication denied|owner/u);
+  });
+});
+
+describe('saving one approved estimate on several days', () => {
+  const estimate = 'Morgenmaden (cereal og mælk) er cirka 320 kcal: 12 g protein og 6 g fedt.';
+  const save = 'Det er rigtigt, log det for i dag og for i går til morgenmad.';
+  const days = ['2026-12-02', '2026-12-01'];
+  const approved = (mealDate: string | null = null) => JSON.stringify({ status: 'approved', offerMessageId: '2', mealType: 'breakfast',
+    mealDate, localTime: null, food: { mealName: 'cereal og mælk', energyKcal: { value: 320, quote: '320 kcal' },
+      proteinGrams: { value: 12, quote: '12 g protein' }, fatGrams: { value: 6, quote: '6 g fedt' }, carbohydratesGrams: null, fiberGrams: null } });
+  const photo = [{ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'bowl.jpg', contentType: 'image/jpeg', size: 1200 }];
+  const saved = async (nutrition: FakeNutrition) => (await nutrition.history({ limit: 10 }, signal)).rows
+    .map(row => ({ date: new Date(row.meal_date as Date).toISOString().slice(0, 10), type: row.meal_type,
+      energy: row.energy_kcal, protein: row.protein_grams }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const bothDays = ['2026-12-01', '2026-12-02'].map(date => ({ date, type: 'breakfast', energy: 320, protein: 12 }));
+
+  it.each(['chat', 'voice'] as const)('saves an estimate shown in chat once per requested day from one Danish reply in %s', async channel => {
+    const offerModel = vi.fn<ApprovalModelPort>().mockResolvedValue(approved('2026-12-02'));
+    const { next, review, nutrition } = piTurn(channel, 'Estimér min morgenmad på billedet', { offerModel, attachments: photo });
+    next(estimate, 'jarvis');
+    const reply = next(save);
+    for (let retry = 0; retry < 2; retry++) {
+      const result = await review.execute({ change: { operation: 'confirm_estimate', mealDates: days } }, reply, signal);
+      expect(result).toMatchObject({ status: 'committed', records: [{ meal_date: '2026-12-02' }, { meal_date: '2026-12-01' }] });
+      expect((result as { presentation: string }).presentation).toContain('Logged nutrition (2026-12-02)');
+      expect((result as { presentation: string }).presentation).toContain('Logged nutrition (2026-12-01)');
+    }
+    expect(await saved(nutrition)).toEqual(bothDays);
+    expect(offerModel).toHaveBeenCalledOnce();
+  });
+
+  it('saves a staged estimate on both days and adds only the missing day when the same reply is retried', async () => {
+    const offerModel = vi.fn<ApprovalModelPort>().mockResolvedValue(JSON.stringify({
+      status: 'approved', offerMessageId: '1', food: null, mealType: 'breakfast', mealDate: null, localTime: null,
+    }));
+    const { request, next, review, nutrition } = piTurn('chat', 'Estimér cereal med mælk', { offerModel });
+    await review.execute({ change: { operation: 'log_estimate', food: { mealName: 'cereal og mælk', energyKcal: 320, proteinGrams: 12 } } }, request, signal);
+    expect(await saved(nutrition)).toEqual([]);
+    next(estimate, 'jarvis');
+    const reply = next(save);
+    expect(await review.execute({ change: { operation: 'confirm_estimate' } }, reply, signal))
+      .toMatchObject({ status: 'committed', record: { meal_date: '2026-12-01' } });
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await review.execute({ change: { operation: 'confirm_estimate', mealDates: days } }, reply, signal))
+        .toMatchObject({ status: 'committed', records: [{ meal_date: '2026-12-01' }, { meal_date: '2026-12-02' }] });
+    }
+    expect(await saved(nutrition)).toEqual(bothDays);
+  });
+
+  it('saves nothing on an unclear reply, then saves both days on a later “Ja”', async () => {
+    const offerModel = vi.fn<ApprovalModelPort>().mockResolvedValueOnce(JSON.stringify({ status: 'unanswered' })).mockResolvedValue(approved());
+    const { next, review, nutrition } = piTurn('chat', 'Estimér min morgenmad', { offerModel });
+    next(estimate, 'jarvis');
+    expect(await review.execute({ change: { operation: 'confirm_estimate', mealDates: days } }, next(save), signal))
+      .toMatchObject({ status: 'needs_clarification', intakeLogged: false });
+    expect(await saved(nutrition)).toEqual([]);
+    next('Skal jeg gemme det for begge dage?', 'jarvis');
+    expect(await review.execute({ change: { operation: 'confirm_estimate', mealDates: days } }, next('Ja'), signal))
+      .toMatchObject({ status: 'committed' });
+    expect(await saved(nutrition)).toEqual(bothDays);
+  });
+
+  it('saves nothing when the reply names a day the requested days leave out', async () => {
+    const offerModel = vi.fn<ApprovalModelPort>().mockResolvedValue(approved('2026-11-25'));
+    const { next, review, nutrition } = piTurn('chat', 'Estimér min morgenmad', { offerModel });
+    next(estimate, 'jarvis');
+    expect(await review.execute({ change: { operation: 'confirm_estimate', mealDates: days } }, next(save), signal))
+      .toMatchObject({ status: 'needs_clarification', intakeLogged: false });
+    expect(await saved(nutrition)).toEqual([]);
+  });
+
+  it('saves the requested days when the approval model is unavailable and the fallback decider approves', async () => {
+    const approvalModel = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
+    const { request, next, review, nutrition } = piTurn('chat', 'Estimér cereal med mælk', { approvalModel });
+    await review.execute({ change: { operation: 'log_estimate', food: { mealName: 'cereal og mælk', mealType: 'breakfast', energyKcal: 320, proteinGrams: 12 } } }, request, signal);
+    const fallback = healthFoodReviewTool(() => nutrition, () => Date.parse('2026-12-01T23:30:00Z'));
+    expect(await fallback.execute({ change: { operation: 'confirm_estimate', mealDates: ['2026-12-02', '2026-11-30'] } }, next(save), signal))
+      .toMatchObject({ status: 'committed', records: [{ meal_date: '2026-12-02' }, { meal_date: '2026-11-30' }] });
+    expect((await saved(nutrition)).map(row => row.date)).toEqual(['2026-11-30', '2026-12-02']);
+  });
+
+  it('keeps the reply’s own complete estimate instead of appending a partial reference subtotal', () => {
+    const subtotal = 'Estimated nutrition (Frida; not measured):\n- Protein: 7 g\n- Calories: 90 kcal\n- Fat: 1 g';
+    expect(presentNutritionList(estimate, subtotal)).toBe(estimate);
+    expect(presentNutritionList('Cereal og mælk:\n- Kalorier: ca. 320', subtotal)).toBe('Cereal og mælk:\n- Kalorier: ca. 320');
+    expect(presentNutritionList('Jeg har slået mælken op.', subtotal)).toBe(`Jeg har slået mælken op.\n\n${subtotal}`);
+    expect(presentNutritionList('```\n320 kcal\n```', subtotal)).toBe(`\`\`\`\n320 kcal\n\`\`\`\n\n${subtotal}`);
   });
 });
