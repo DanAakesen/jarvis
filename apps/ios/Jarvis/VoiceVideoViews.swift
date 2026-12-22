@@ -116,10 +116,25 @@ struct VoiceVideoTile: View {
         layout.position(from: position, byX: Double(translation.width), byY: Double(translation.height))
     }
 
+    // Kept in small typed pieces: as one expression the compiler cannot type-check it in reasonable time.
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
         let center = layout.center(at: dragged(by: dragTranslation))
-        VoiceVideoPicture(session: session, feed: feed, isPaused: isPaused)
+        picture
+            .overlay(alignment: .topLeading) { liveDot }
+            .overlay(alignment: .topTrailing) { expandButton }
+            .overlay(alignment: .bottomLeading) { stopButton }
+            .overlay(alignment: .bottom) { hideButton }
+            .overlay(alignment: .bottomTrailing) { switchButton }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(videoText(.videoPreview))
+            .accessibilityAction(named: Text(videoText(.videoExpand)), onExpand)
+            .gesture(drag)
+            .position(x: CGFloat(center.x), y: CGFloat(center.y))
+    }
+
+    private var picture: some View {
+        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
+        return VoiceVideoPicture(session: session, feed: feed, isPaused: isPaused)
             .frame(width: CGFloat(layout.width), height: CGFloat(layout.height))
             .clipShape(shape)
             .overlay(shape.strokeBorder(design.palette.lineStrong, lineWidth: VoiceVideoMetrics.tileRing))
@@ -129,54 +144,64 @@ struct VoiceVideoTile: View {
             )
             .contentShape(shape)
             .onTapGesture(perform: onExpand)
-            .overlay(alignment: .topLeading) { liveDot }
-            .overlay(alignment: .topTrailing) {
-                JarvisVideoRoundButton(
-                    title: videoText(.videoExpand), systemImage: "arrow.up.left.and.arrow.down.right",
-                    diameter: VoiceVideoMetrics.expandMark, iconSize: VoiceVideoMetrics.expandMarkIcon,
-                    identifier: "voice.video.expand", action: onExpand
-                )
-                // The same moves as a drag, for VoiceOver.
-                .accessibilityAction(named: Text(videoText(.videoMoveTopLeft))) { position = .topLeft }
-                .accessibilityAction(named: Text(videoText(.videoMoveTopRight))) { position = .topRight }
-                .accessibilityAction(named: Text(videoText(.videoMoveBottomLeft))) { position = .bottomLeft }
-                .accessibilityAction(named: Text(videoText(.videoMoveBottomRight))) { position = .bottomRight }
-                .padding(touchPadding(diameter: VoiceVideoMetrics.expandMark, inset: VoiceVideoMetrics.expandMarkInset))
-            }
-            .overlay(alignment: .bottomLeading) {
-                JarvisVideoRoundButton(
-                    title: videoText(.videoStop), systemImage: "xmark",
-                    diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.stop", action: onStop
-                )
-                .padding(touchPadding(diameter: VoiceVideoMetrics.tileButton, inset: VoiceVideoMetrics.tileButtonInset))
-            }
-            .overlay(alignment: .bottom) {
-                if let onHidePreview {
-                    JarvisVideoRoundButton(
-                        title: LiveVoiceCopy.hidePreview, systemImage: "eye.slash",
-                        diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.hide", action: onHidePreview
-                    )
-                    .padding(touchPadding(diameter: VoiceVideoMetrics.tileButton, inset: VoiceVideoMetrics.tileButtonInset))
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if canSwitch {
-                    JarvisVideoRoundButton(
-                        title: videoText(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera",
-                        diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.switch", action: onSwitch
-                    )
-                    .padding(touchPadding(diameter: VoiceVideoMetrics.tileButton, inset: VoiceVideoMetrics.tileButtonInset))
-                }
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(videoText(.videoPreview))
-            .accessibilityAction(named: Text(videoText(.videoExpand)), onExpand)
-            .gesture(
-                DragGesture(minimumDistance: VoiceVideoMetrics.dragDistance, coordinateSpace: .global)
-                    .updating($dragTranslation) { value, state, _ in state = value.translation }
-                    .onEnded { value in position = dragged(by: value.translation) }
+    }
+
+    private var expandButton: some View {
+        JarvisVideoRoundButton(
+            title: videoText(.videoExpand), systemImage: "arrow.up.left.and.arrow.down.right",
+            diameter: VoiceVideoMetrics.expandMark, iconSize: VoiceVideoMetrics.expandMarkIcon,
+            identifier: "voice.video.expand", action: onExpand
+        )
+        // The same moves as a drag, for VoiceOver.
+        .accessibilityAction(named: Text(videoText(.videoMoveTopLeft))) { move(to: .topLeft) }
+        .accessibilityAction(named: Text(videoText(.videoMoveTopRight))) { move(to: .topRight) }
+        .accessibilityAction(named: Text(videoText(.videoMoveBottomLeft))) { move(to: .bottomLeft) }
+        .accessibilityAction(named: Text(videoText(.videoMoveBottomRight))) { move(to: .bottomRight) }
+        .padding(touchPadding(diameter: VoiceVideoMetrics.expandMark, inset: VoiceVideoMetrics.expandMarkInset))
+    }
+
+    private var stopButton: some View {
+        JarvisVideoRoundButton(
+            title: videoText(.videoStop), systemImage: "xmark",
+            diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.stop", action: onStop
+        )
+        .padding(tileButtonPadding)
+    }
+
+    @ViewBuilder
+    private var hideButton: some View {
+        if let onHidePreview {
+            JarvisVideoRoundButton(
+                title: LiveVoiceCopy.hidePreview, systemImage: "eye.slash",
+                diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.hide", action: onHidePreview
             )
-            .position(x: CGFloat(center.x), y: CGFloat(center.y))
+            .padding(tileButtonPadding)
+        }
+    }
+
+    @ViewBuilder
+    private var switchButton: some View {
+        if canSwitch {
+            JarvisVideoRoundButton(
+                title: videoText(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera",
+                diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.switch", action: onSwitch
+            )
+            .padding(tileButtonPadding)
+        }
+    }
+
+    private var drag: some Gesture {
+        DragGesture(minimumDistance: VoiceVideoMetrics.dragDistance, coordinateSpace: .global)
+            .updating($dragTranslation) { value, state, _ in state = value.translation }
+            .onEnded { value in position = dragged(by: value.translation) }
+    }
+
+    private func move(to target: VoiceVideoPreviewPosition) {
+        position = target
+    }
+
+    private var tileButtonPadding: CGFloat {
+        touchPadding(diameter: VoiceVideoMetrics.tileButton, inset: VoiceVideoMetrics.tileButtonInset)
     }
 
     /// Pulls a 44 pt touch area back so the round button inside it sits `inset` from the corner of the picture.
