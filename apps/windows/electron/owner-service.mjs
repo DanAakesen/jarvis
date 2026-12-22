@@ -483,6 +483,22 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if(remember)void cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
     return value;
   });
+  // The sealed Backdrop picture is kept only while it is the picture saved to the account. It is deleted when the account no longer
+  // names it, whether it was removed here or on another device. A failed read, a 304, the sealed profile and a server that does not
+  // offer the Backdrop say nothing about the account, so they leave the picture alone.
+  async function dropBackdropCopy(owner, saved) {
+    try {
+      const copy = await cache.load(owner.token, "backdrop").catch(() => undefined);
+      if (copy === null || copy?.revision === saved) return;
+      await cache.remove(owner.token, "backdrop");
+    } catch { send("owner:offline-error", null); }
+  }
+  function settleBackdropCopy(owner, profile) {
+    const effective = profile?.effective, saved = effective?.["backdrop-image"];
+    if (!owner || !profile?.options?.fields?.["backdrop-image"] || !effective || typeof effective !== "object" || !Object.hasOwn(effective, "backdrop-image")) return;
+    if (saved !== null && !isBackdropRevision(saved)) return;
+    return dropBackdropCopy(owner, saved);
+  }
   handle("appearance", async tag => {
     if (tag != null && (typeof tag !== "string" || tag.length > 200 || /[\r\n]/.test(tag))) throw new Error("Invalid settings revision.");
     const owner=await current();
@@ -491,6 +507,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       if(result.status===304)return {unchanged:true};
       const value={data:await result.json(),etag:result.headers.get("etag")};
       void cache.save(owner.token,"appearance",value).catch(()=>send("owner:offline-error",null));
+      await settleBackdropCopy(owner,value.data);
       return value;
     }catch(error){
       if(owner&&/could not reach/.test(error.message)){
@@ -504,6 +521,9 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if (!changes || typeof changes !== "object" || Array.isArray(changes) || JSON.stringify(changes).length > 12000) throw new Error("Invalid Appearance changes.");
     const res = await ownerRequest("PATCH", "/settings", {settings:{appearance:changes}});
     await res.body?.cancel();
+    // A saved removal or replacement deletes the sealed picture at once, without waiting for the read that verifies the save.
+    const picture = changes["backdrop-image"], owner = Object.hasOwn(changes, "backdrop-image") && (picture === null || isBackdropRevision(picture)) ? await current() : null;
+    if (owner) await dropBackdropCopy(owner, picture);
   });
   // The Backdrop picture is uploaded first and only chosen by a later save, so a failed upload never touches the saved choice.
   handle("backdrop-upload", async (name, bytes) => {

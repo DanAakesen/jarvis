@@ -38,6 +38,13 @@ export function offlineStore(userData,crypto,session) {
       await rename(path+".pending",path);
       saved.set(path,checksum);
     }),
+    // The remembered checksum goes too, or saving the same copy again later would be skipped as already written.
+    remove:(token,id)=>order(async()=>{
+      const path=key(token,id);
+      saved.delete(path);
+      await rm(path,{force:true});
+      await rm(path+".pending",{force:true});
+    }),
     clear:()=>order(async()=>{saved.clear();await rm(dir,{recursive:true,force:true});})
   };
 }

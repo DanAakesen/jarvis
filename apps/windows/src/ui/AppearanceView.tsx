@@ -4,7 +4,7 @@ import { useThemes } from "../design/useThemes";
 import { cleanThemes, lookKeys, lookOf, sameLook, themeChange, themeId, themeInUse, themeList, withTheme, withoutTheme, type Theme } from "../design/themes.mjs";
 import { Check, ArrowCounterClockwise, ArrowsClockwise, Plus, WarningCircle } from "@phosphor-icons/react";
 import type { AppearanceController } from "./useAppearance";
-import { BackdropSettings } from "./BackdropSettings";
+import { BackdropSettings, BackdropUnavailable } from "./BackdropSettings";
 import { Range, Row, Section, Toggle } from "../settings/parts";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import "../design/settings.css";
@@ -68,7 +68,7 @@ export function AppearanceView({controller:c,embedded=false}:{controller:Appeara
   const clashes=c.conflicts(changes,c.baseline,profile?.appearance??{});
   const values={...profile?.effective,...changes};
   const fields=profile?.options.fields ?? {};
-  // A server that does not list the three Backdrop fields would refuse them as unknown settings, so it gets no Backdrop section and the page stays dots.
+  // A server that does not list the three Backdrop fields would refuse them as unknown settings. Its Backdrop controls are shown unavailable, nothing is sent for them and the page stays dots.
   const backdropOffered=!!(fields.backdrop&&fields["backdrop-color"]&&fields["backdrop-image"]);
   // The theme in use: the one just picked, the one chosen before, or the designed theme whose colour is in use.
   const picked=changes["theme-id"];
@@ -203,7 +203,7 @@ export function AppearanceView({controller:c,embedded=false}:{controller:Appeara
               {["theme","accent","accent-secondary"].map(field)}
             </Section>
             <Section title="Presentation">{["background","motion","background-motion","opening-screen"].map(field)}</Section>
-            {backdropOffered&&<BackdropSettings values={{...values,theme:profile.effective.theme}} saved={profile.appearance} changes={changes} edit={edit}/>}
+            {backdropOffered?<BackdropSettings values={{...values,theme:profile.effective.theme}} saved={profile.appearance} changes={changes} edit={edit}/>:<BackdropUnavailable/>}
             <Section title="Density" note={fields.density?"Applied at once. Compact or comfortable follows you to your other devices; the finer step is kept on this PC.":"Kept on this PC and applied at once."}>
               <Row plain label="Rows and padding" help="How tall table rows are and how much room panels leave around their content.">
                 <div className="jv-seg" role="group" aria-label="Density">{densities.map(([id,name])=><button type="button" key={id} aria-pressed={density===id} onClick={()=>void chooseDensity(id)}>{name}</button>)}</div></Row>

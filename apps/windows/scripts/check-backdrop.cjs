@@ -143,36 +143,59 @@ const renderer = async () => {
     ok(state.pickerOpened === 1, "Choosing Picture without a photo did not offer one");
 
     // A new picture is read in the page, which allows data: images only, so the sample can show it and Use this picture is offered.
-    const bytes = decoded(pictures.ramp);
-    const input = document.querySelector("input[type=file]");
-    const transfer = new DataTransfer();
-    transfer.items.add(new File([bytes], "synthetic.png", { type: "image/png" }));
-    input.files = transfer.files;
-    input.dispatchEvent(new Event("change", { bubbles: true }));
-    await until(() => text("Use this picture"), "the new picture");
-    await until(shown, "the new picture in the sample");
-    ok(sample().src.startsWith("data:"), "The new picture is not a data URL");
-    ok(document.querySelector('.jv-backdropsample [data-measured="yes"]'), "The new picture was not measured");
-    ok(!/could not be read/.test(document.body.textContent), "A readable picture was refused");
-    ok(!text("Use this picture").disabled, "Use this picture is disabled for a readable picture");
-    ok(state.uploads.length === 0, "The picture was uploaded before it was used");
-    text("Use this picture").click();
-    await until(() => state.uploads.length === 1, "the upload");
-    same(state.uploads[0], { name: "synthetic.png", size: bytes.length }, "Upload");
-    await sleep(100);
+    async function newPicture() {
+      const bytes = decoded(pictures.ramp);
+      const input = document.querySelector("input[type=file]");
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([bytes], "synthetic.png", { type: "image/png" }));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      await until(() => text("Use this picture"), "the new picture");
+      await until(shown, "the new picture in the sample");
+      ok(sample().src.startsWith("data:"), "The new picture is not a data URL");
+      ok(document.querySelector('.jv-backdropsample [data-measured="yes"]'), "The new picture was not measured");
+      ok(!/could not be read/.test(document.body.textContent), "A readable picture was refused");
+      ok(!text("Use this picture").disabled, "Use this picture is disabled for a readable picture");
+      const uploaded = state.uploads.length;
+      text("Use this picture").click();
+      await until(() => state.uploads.length === uploaded + 1, "the upload");
+      same(state.uploads.at(-1), { name: "synthetic.png", size: bytes.length }, "Upload");
+      await sleep(100);
+      await save();
+      same(state.patches.at(-1), { backdrop: "image", "backdrop-image": revisions.uploaded }, "Use this picture, then save");
+    }
+    const kept = () => state.fetches.filter(f => f.revision === revisions.uploaded && f.keep === true).length;
+    await newPicture();
+    ok(state.uploads.length === 1, "The picture was uploaded before it was used");
+    await until(() => kept() === 1, "the saved new picture kept on this PC");
+
+    // The picture is removed and the same one chosen again: the app asks to keep it again, instead of serving a copy it should have forgotten.
+    buttons().find(b => b.getAttribute("aria-label") === "Remove picture").click(); await sleep(80);
     await save();
-    same(state.patches.at(-1), { backdrop: "image", "backdrop-image": revisions.uploaded }, "Use this picture, then save");
-    return "photo kept across dots and colour (no picture key sent, no upload, no picker); removal only by its own button; new picture previewed, uploaded once and saved";
+    ok(!("backdrop-image" in state.remote), "The removed new picture is still on the account");
+    await choose("Picture");
+    await newPicture();
+    await until(() => kept() === 2, "the same picture kept again after it was removed");
+    return "photo kept across dots and colour (no picture key sent, no upload, no picker); removal only by its own button; new picture previewed, uploaded and saved, and kept again when chosen again after a removal";
   }
 
-  // A server that does not list the Backdrop fields gets no Backdrop section and is sent no backdrop key.
+  // A server that does not list the Backdrop fields shows the Backdrop choices unavailable, with the reason, and is sent no backdrop key.
   async function registry(partial) {
     mode("dark");
-    Object.assign(state, { fields: partial ? { ...oldFields, backdrop: newFields.backdrop } : oldFields, remote: {}, patches: [], uploads: [], fetches: [] });
+    Object.assign(state, { fields: partial ? { ...oldFields, backdrop: newFields.backdrop } : oldFields, remote: {}, patches: [], uploads: [], fetches: [], pickerOpened: 0 });
     mount(h(Page), "width:1100px;padding:16px");
     await until(() => document.querySelector("select.jv-select"), "the page");
-    ok(!backdropGroup() && !/Page backdrop/.test(document.body.textContent), "A server without the Backdrop fields still gets a Backdrop section");
+    const group = backdropGroup();
+    ok(group, "A server without the Backdrop fields shows no Backdrop section");
+    const choices = [...group.querySelectorAll("button")];
+    same(choices.map(b => b.textContent.trim()), ["Dots", "Colour", "Picture"], "The unavailable Backdrop choices");
+    ok(choices.every(b => b.disabled), "A Backdrop choice can be pressed on a server that does not offer it");
+    ok(pressed("Dots"), "The page is not shown as dots");
+    ok(/does not offer a backdrop yet/.test(document.body.textContent), "The Backdrop section does not say why it is unavailable");
+    ok(!document.querySelector("input[type=file]") && state.pickerOpened === 0, "A picture can be picked on a server that does not offer the Backdrop");
     ok(/Presentation/.test(document.body.textContent) && /Density/.test(document.body.textContent), "The rest of the page is missing");
+    choices.forEach(b => b.click());
+    await sleep(80);
     const select = document.querySelector("select.jv-select");
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, "light");
     select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -181,7 +204,7 @@ const renderer = async () => {
     same(state.patches, [{ theme: "light" }], "Saving on a server without the Backdrop fields");
     same(backdropLook({ theme: "dark", accent: "#FFB45C" }, "dark").kind, "dots", "The page behind the app on that server");
     same(state.fetches, [], "A picture was fetched from a server without the Backdrop fields");
-    return partial ? "a server that lists only some of the fields gets no section" : "a server without the fields: no section, theme saves alone, page stays dots";
+    return partial ? "a server that lists only some of the fields: choices unavailable with the reason" : "a server without the fields: choices unavailable with the reason, nothing sent for them, theme saves alone, page stays dots";
   }
 
   // The page behind the app, drawn the way the app draws it.

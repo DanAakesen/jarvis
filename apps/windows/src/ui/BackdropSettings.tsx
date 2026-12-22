@@ -19,6 +19,19 @@ const dataUrl = (file: File) => new Promise<string>((resolve, reject) => {
 });
 let candidates = 0;
 
+/** What the Backdrop section shows while the server does not offer it: the same choices, unavailable, with the reason. The page stays
+ *  dots, and nothing is sent to the server. A picture already kept on this PC is left alone and is shown again once the server offers the Backdrop. */
+export function BackdropUnavailable() {
+  const reason = "This Jarvis server does not offer a backdrop yet. Colour and Picture work once it is updated.";
+  return <Section title="Backdrop">
+    <Row plain label="Page backdrop" help={reason}>
+      <div className="jv-seg" role="group" aria-label="Backdrop">
+        {choices.map(([id, name]) => <button type="button" key={id} aria-pressed={id === "dots"} disabled title={reason}>{name}</button>)}
+      </div>
+    </Row>
+  </Section>;
+}
+
 /** The page backdrop: the dotted page of the design, a colour or a private picture. It is saved to the account like any other
  *  Appearance value, so the same backdrop is there on the iPhone. `values` carries the display mode that is on the page now.
  *  A picture is shown in the sample first, on this PC only; it is uploaded when it is used, and the account changes when Appearance is saved. */
