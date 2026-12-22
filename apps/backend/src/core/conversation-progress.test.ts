@@ -201,6 +201,7 @@ describe('chat progress events', () => {
     const release = vi.fn();
     const bindTurn = vi.fn(() => release);
     const markAsked = vi.fn(async () => {});
+    const discuss = vi.fn();
     let cancel = false;
     let steer: object | undefined;
     let steerStatus: number | undefined;
@@ -227,7 +228,7 @@ describe('chat progress events', () => {
       modules: [createConversationModule()],
       auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
       conversationStore: store, piAgent: agent,
-      proactiveConversationContext: { read, bindTurn, markAsked },
+      proactiveConversationContext: { read, bindTurn, markAsked, discuss },
       proactiveInboxView: { resolveSubject } as never,
     });
     appRef.current = app;
@@ -263,12 +264,14 @@ describe('chat progress events', () => {
     expect(unavailable.json()).toEqual({ error: 'subject_unavailable' });
     expect(messages).toHaveLength(stored);
     expect(bindTurn).not.toHaveBeenCalled();
+    expect(discuss).not.toHaveBeenCalled();
 
     // Retry with the current revision.
     const submissionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     expect((await send({ inboxSubject: ref('a'), submissionId })).statusCode).toBe(200);
-    expect(read).toHaveBeenLastCalledWith(owner, { subject: attached });
-    expect(bindTurn).toHaveBeenLastCalledWith(String(stored + 1), attached);
+    expect(read).toHaveBeenLastCalledWith(owner, { subject: attached, sessionId: '7' });
+    expect(bindTurn).toHaveBeenLastCalledWith(String(stored + 1), attached, '7');
+    expect(discuss).toHaveBeenCalledExactlyOnceWith(owner, '7', attached);
     expect(release).toHaveBeenCalledTimes(1);
 
     // The same press again, after its item moved on: the receipt answers before the item is checked.
@@ -280,8 +283,9 @@ describe('chat progress events', () => {
     expect(messages).toHaveLength(count);
 
     expect((await send({ inboxSubject: null })).statusCode).toBe(200);
-    expect(read).toHaveBeenLastCalledWith(owner, { subject: null });
-    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String), null);
+    expect(read).toHaveBeenLastCalledWith(owner, { subject: null, sessionId: '7' });
+    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String), null, '7');
+    expect(discuss).toHaveBeenCalledTimes(1);
     expect(release).toHaveBeenCalledTimes(2);
 
     cancel = true;
@@ -300,21 +304,23 @@ describe('chat progress events', () => {
     // A steer keeps the running turn's item unless it attaches another one.
     for (const added of [{}, { inboxSubject: null }]) {
       expect(await steered({ inboxSubject: ref('a') }, added)).toBe(202);
-      expect(read.mock.calls).toEqual([[owner, { subject: attached }], [owner, { subject: attached }]]);
+      expect(read.mock.calls).toEqual([[owner, { subject: attached, sessionId: '7' }], [owner, { subject: attached, sessionId: '7' }]]);
     }
     expect(markAsked).not.toHaveBeenCalled();
     expect(await steered({ inboxSubject: ref('a') }, { inboxSubject: ref('c') })).toBe(202);
-    expect(read.mock.calls).toEqual([[owner, { subject: attached }], [owner, { subject: other }]]);
-    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String), other);
+    expect(read.mock.calls).toEqual([[owner, { subject: attached, sessionId: '7' }], [owner, { subject: other, sessionId: '7' }]]);
+    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String), other, '7');
+    expect(discuss).toHaveBeenLastCalledWith(owner, '7', other);
     expect(markAsked).toHaveBeenCalledExactlyOnceWith(owner, other.finding.itemId);
 
     const before = messages.length;
     expect(await steered({ inboxSubject: ref('a') }, { inboxSubject: ref('b') })).toBe(409);
     expect(messages).toHaveLength(before + 2);
     expect(read).toHaveBeenCalledTimes(1);
+    expect(discuss).toHaveBeenLastCalledWith(owner, '7', attached);
 
     expect(await steered({}, { inboxSubject: null })).toBe(202);
-    expect(read.mock.calls).toEqual([[owner], [owner, { subject: null }]]);
+    expect(read.mock.calls).toEqual([[owner], [owner, { subject: null, sessionId: '7' }]]);
     expect(await steered({}, {})).toBe(202);
     expect(read.mock.calls).toEqual([[owner], [owner]]);
     expect(bindTurn).not.toHaveBeenCalled();

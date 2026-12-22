@@ -32,16 +32,19 @@ export interface ProactiveConversationContext {
   clear?(owner: string, itemId: string): Promise<boolean>;
   /** Keeps the "asked in Chat" history for a finding sent as the attached item. */
   markAsked?(owner: string, itemId: string): Promise<void>;
+  /** An accepted Chat message carried this item: later messages in the session with none still mean it. */
+  discuss?(owner: string, sessionId: string, subject: AttachedSubject): void;
   /** `subject: null` comes from a client that shows what is attached and has nothing attached. */
-  read(owner: string, options?: { readonly subject: AttachedSubject | null }): Promise<string | undefined>;
+  read(owner: string, options?: { readonly subject: AttachedSubject | null; readonly sessionId?: string }): Promise<string | undefined>;
   openedFinding?(owner: string, messageId?: string): Promise<OpenedFindingSnapshot | undefined>;
   /** Lets this turn's tools see what was attached, until the returned release is called. */
-  bindTurn?(messageId: string, subject: AttachedSubject | null): () => void;
+  bindTurn?(messageId: string, subject: AttachedSubject | null, sessionId?: string): () => void;
   subscribe(listener: () => Promise<void>): () => void;
 }
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const lifetimeMs = 24 * 60 * 60_000;
 const recentDeliveryScanLimit = 6;
+const discussionLimit = 100;
 
 export function findingMaterial(item: Pick<Item, 'title' | 'body' | 'dueAt' | 'urgency'>): string {
   return createHash('sha256').update(JSON.stringify([item.title, item.body, item.dueAt, item.urgency])).digest('hex');
@@ -78,11 +81,19 @@ function guidance(notes: readonly string[], json: string): string {
   ].join(' ');
 }
 
+function withShortNote(data: Record<string, unknown>): Record<string, unknown> {
+  return typeof data.note === 'string' ? { ...data, note: data.note.slice(0, 2_000) } : data;
+}
+
+// A note without a finding still outranks older context; its key matches no finding ID.
+function openedSubject(subject: AttachedSubject, selectedAt: Date): OpenedFindingSnapshot | undefined {
+  if (subject.finding) return { ...subject.finding, selectedAt };
+  return subject.captureId ? { itemId: `capture:${subject.captureId}`, selectedAt } : undefined;
+}
+
 function attachedContext(subject: AttachedSubject): string {
   let json = JSON.stringify({ attachedItem: subject.data });
-  if (json.length > 32_000 && typeof subject.data.note === 'string') {
-    json = JSON.stringify({ attachedItem: { ...subject.data, note: subject.data.note.slice(0, 2_000) } });
-  }
+  if (json.length > 32_000) json = JSON.stringify({ attachedItem: withShortNote(subject.data) });
   if (json.length > 32_000) throw new RangeError('Attached item context exceeds its bound');
   return guidance([
     'Dan attached exactly this item to his message; “this” and “it” refer to it, not to any earlier or newer proactive item or message.',
@@ -100,7 +111,13 @@ export function createProactiveConversationContext(
   const listeners = new Set<() => Promise<void>>();
   const owned = (owner: string) => owner.toLowerCase() === ownerObjectId.toLowerCase();
   let lastOpened: OpenedFindingSnapshot | undefined;
-  const boundTurns = new Map<string, { readonly subject: AttachedSubject | null; readonly at: Date }>();
+  const boundTurns = new Map<string, { readonly subject: AttachedSubject | null; readonly at: Date; readonly sessionId: string | undefined }>();
+  // What Dan last attached per Chat session, so "do that" after the chip clears still means it. `null` once he removes it.
+  const discussions = new Map<string, { subject: AttachedSubject | null; readonly acceptedAt: Date; talkedAt: Date }>();
+  const discussionIn = (sessionId: string | undefined) => {
+    const found = sessionId === undefined ? undefined : discussions.get(sessionId);
+    return found && now().getTime() - found.acceptedAt.getTime() < lifetimeMs ? found : undefined;
+  };
   const sameSelection = (snapshot: OpenedFindingSnapshot | undefined, selection: ConversationSelection): snapshot is OpenedFindingSnapshot =>
     snapshot !== undefined &&
     snapshot.itemId.toLowerCase() === selection.itemId.toLowerCase() &&
@@ -119,15 +136,28 @@ export function createProactiveConversationContext(
     },
     async clear(owner, itemId) {
       if (!owned(owner) || !uuid.test(itemId)) return false;
+      for (const discussion of discussions.values()) {
+        if (discussion.subject?.finding?.itemId.toLowerCase() !== itemId.toLowerCase()) continue;
+        discussion.subject = null;
+        discussion.talkedAt = now();
+      }
       if (await selections.clear(itemId)) await Promise.all([...listeners].map(listener => listener()));
       return true;
     },
     async markAsked(owner, itemId) {
       if (owned(owner) && uuid.test(itemId)) await selections.markAsked(itemId, now());
     },
+    discuss(owner, sessionId, subject) {
+      if (!owned(owner)) return;
+      const at = now();
+      discussions.delete(sessionId);
+      discussions.set(sessionId, { subject, acceptedAt: at, talkedAt: at });
+      if (discussions.size > discussionLimit) discussions.delete(discussions.keys().next().value!);
+    },
     async read(owner, options) {
       if (!owned(owner)) return undefined;
       if (options?.subject) return attachedContext(options.subject);
+      const discussion = discussionIn(options?.sessionId);
       const at = now();
       const since = new Date(at.getTime() - lifetimeMs);
       const readDeliveries = async (): Promise<readonly PiProactiveMessageContext[]> => {
@@ -161,7 +191,8 @@ export function createProactiveConversationContext(
       const validDeliveries = recentDeliveries.filter((delivery) => {
         if (!delivery.text || delivery.ownerObjectId.toLowerCase() !== owner.toLowerCase()) return false;
         const age = at.getTime() - delivery.at.getTime();
-        return Number.isFinite(age) && age < lifetimeMs;
+        // A message sent before Dan attached an item here is no longer what his brief replies are about.
+        return Number.isFinite(age) && age < lifetimeMs && !(discussion && delivery.at <= discussion.acceptedAt);
       });
       const latestDelivery = validDeliveries[0];
       const outgoing = latestDelivery ? serializeOutgoingMessage(latestDelivery) : undefined;
@@ -169,38 +200,57 @@ export function createProactiveConversationContext(
         ? validDeliveries.slice(1).find(hasActionableTaskOrFollowUp)
         : undefined;
       let earlierPending = earlierPendingDelivery ? serializeOutgoingMessage(earlierPendingDelivery) : undefined;
-      if (!opened && !outgoing) return undefined;
-      let json = JSON.stringify({
+      let discussed = discussion?.subject?.data;
+      if (!opened && !outgoing && !discussed) return undefined;
+      const serialize = () => JSON.stringify({
+        ...(discussed ? { discussedItem: discussed } : {}),
         ...(opened ? { openedFinding: opened } : {}),
         ...(outgoing ? { outgoingProactiveMessage: outgoing } : {}),
         ...(earlierPending ? { earlierPendingProactiveMessage: earlierPending } : {}),
       });
+      let json = serialize();
       if (json.length > 32_000 && earlierPending) {
         earlierPending = undefined;
-        json = JSON.stringify({
-          ...(opened ? { openedFinding: opened } : {}),
-          ...(outgoing ? { outgoingProactiveMessage: outgoing } : {}),
-        });
+        json = serialize();
+      }
+      if (json.length > 32_000 && discussed) {
+        discussed = withShortNote(discussed);
+        json = serialize();
       }
       if (json.length > 32_000) throw new RangeError('Notification context exceeds its bound');
-      return guidance(earlierPending ? [
-        'An earlierPendingProactiveMessage is included only because a newer unrelated message (such as a cost summary or receipt) arrived after it.',
-        'Never infer that a bare "yes" or brief reply to a newer unrelated message authorizes closing a task from earlierPendingProactiveMessage; only act on earlierPendingProactiveMessage when Dan clearly identifies that task or outcome, otherwise ask for clarification.',
-      ] : [], json);
+      return guidance([
+        ...(discussed ? [
+          'Dan attached discussedItem to an earlier message in this conversation. Unless the conversation has clearly moved on, “it”, “that” and a brief reply such as “yes, do that” refer to discussedItem, not to an earlier proactive item or message.',
+          'If an outgoingProactiveMessage, sent after that, asks something the reply could also answer, ask which he means before changing anything.',
+        ] : []),
+        ...(earlierPending ? [
+          'An earlierPendingProactiveMessage is included only because a newer unrelated message (such as a cost summary or receipt) arrived after it.',
+          'Never infer that a bare "yes" or brief reply to a newer unrelated message authorizes closing a task from earlierPendingProactiveMessage; only act on earlierPendingProactiveMessage when Dan clearly identifies that task or outcome, otherwise ask for clarification.',
+        ] : []),
+      ], json);
     },
-    bindTurn(messageId, subject) {
-      const turn = { subject, at: now() };
+    bindTurn(messageId, subject, sessionId) {
+      const turn = { subject, at: now(), sessionId };
       boundTurns.set(messageId, turn);
-      return () => { if (boundTurns.get(messageId) === turn) boundTurns.delete(messageId); };
+      return () => {
+        if (boundTurns.get(messageId) !== turn) return;
+        boundTurns.delete(messageId);
+        // Findings recalled while answering about the item must not outrank it on the next message.
+        const discussion = discussionIn(sessionId);
+        if (subject && discussion?.subject === subject) discussion.talkedAt = now();
+      };
     },
     async openedFinding(owner, messageId) {
       if (!owned(owner)) return undefined;
       const turn = messageId === undefined ? undefined : boundTurns.get(messageId);
       if (turn) {
-        const { subject, at } = turn;
-        if (subject?.finding) return { ...subject.finding, selectedAt: at };
-        // A note without a finding still outranks older context; its key matches no finding ID.
-        return subject?.captureId ? { itemId: `capture:${subject.captureId}`, selectedAt: at } : undefined;
+        if (turn.subject) return openedSubject(turn.subject, turn.at);
+        const discussion = discussionIn(turn.sessionId);
+        if (!discussion) return undefined;
+        // A removed item still outranks older context, so "it" cannot reach behind it.
+        return discussion.subject
+          ? openedSubject(discussion.subject, discussion.talkedAt)
+          : { itemId: 'removed', selectedAt: discussion.talkedAt };
       }
       const selection = await selections.read();
       if (!selection) return undefined;

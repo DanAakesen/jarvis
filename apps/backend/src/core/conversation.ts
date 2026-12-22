@@ -497,9 +497,11 @@ return {
     const resolveInboxSubject = async (ref: InboxSubjectRef) => app.proactiveConversationContext
       ? app.proactiveInboxView?.resolveSubject(ref, AbortSignal.timeout(5_000)).catch(() => undefined)
       : undefined;
-    // History only, so a failed marker never fails an accepted message.
-    const markAsked = (owner: string | undefined, subject: AttachedSubject | null | undefined) => {
-      if (!owner || !subject?.finding) return;
+    // Only for an accepted message. The marker is history only, so failing to save it never fails the message.
+    const rememberSubject = (owner: string | undefined, sessionId: string, subject: AttachedSubject | null | undefined) => {
+      if (!owner || !subject) return;
+      app.proactiveConversationContext?.discuss?.(owner, sessionId, subject);
+      if (!subject.finding) return;
       void app.proactiveConversationContext?.markAsked?.(owner, subject.finding.itemId)
         .catch((error: unknown) => app.log.warn(safeErrorFields(error), 'proactive.asked_marker_failed'));
     };
@@ -939,7 +941,7 @@ return {
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
-      markAsked(owner, attachedSubject);
+      rememberSubject(owner, sessionId, attachedSubject);
       if (owner && requestView) app.workContext?.noteRequest(owner, userMessage.id, requestView);
       activeTurn.consumedThrough = userMessage.id;
       let agentVisualContext = visualContext;
@@ -1031,7 +1033,7 @@ return {
           while (!controller.signal.aborted) {
             nativeResultMessages.add(turnMessageId);
             if (attachedSubject !== undefined && piRequested) {
-              const release = app.proactiveConversationContext?.bindTurn?.(turnMessageId, attachedSubject);
+              const release = app.proactiveConversationContext?.bindTurn?.(turnMessageId, attachedSubject, sessionId);
               if (release) subjectReleases.push(release);
             }
             let partial = '';
@@ -1086,7 +1088,7 @@ return {
                 if (!session.runtimeTest && app.proactiveConversationContext) {
                   const readPromise = attachedSubject === undefined
                     ? app.proactiveConversationContext.read(request.principal!.objectId)
-                    : app.proactiveConversationContext.read(request.principal!.objectId, { subject: attachedSubject });
+                    : app.proactiveConversationContext.read(request.principal!.objectId, { subject: attachedSubject, sessionId });
                   try {
                     if (signal.aborted) {
                       void readPromise.catch(() => {});
@@ -1687,7 +1689,7 @@ return {
         throw error;
       }
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
-      markAsked(owner, subject);
+      rememberSubject(owner, sessionId, subject);
       return reply.code(202).send({ ...message, sourceTurnId: activeTurn.rootMessageId,
         ...(steerSubmission ? { submissionId: steerSubmission.id } : {}) });
     });

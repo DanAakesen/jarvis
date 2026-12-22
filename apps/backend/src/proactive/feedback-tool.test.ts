@@ -651,6 +651,46 @@ describe('proactive_item_feedback interactive owner PI', () => {
     expect(await dismiss(findingA, attached.request)).toMatchObject({ itemId: findingA, saved: true });
   });
 
+  it('keeps "it" on the attached item after the chip cleared, never on an older finding, until it is removed', async () => {
+    const context = createProactiveConversationContext(
+      owner,
+      { async get(id) { return makeFinding(id === findingB ? { id, title: 'Flight check-in' } : {}); } },
+      { async read() { return { itemId: findingB, selectedAt: new Date() }; }, async select() { return true; },
+        async clear() { return false; }, async markAsked() {} },
+    );
+    const { capability, items, applyFeedback, addTurn } = createHarness(undefined, context);
+    const dismiss = (itemId: string, request: FastifyRequest) =>
+      capability.tool.execute({ itemId, action: 'dismiss' }, request, signal);
+    const subject = { data: {}, finding: { itemId: findingA, material: findingMaterial(makeFinding()) } };
+    const turn = (text: string, attached: typeof subject | null) => {
+      const added = addTurn(text, { jarvisPi: 'turn' });
+      return { ...added, release: context.bindTurn!(added.id, attached, 'session-1') };
+    };
+
+    context.discuss!(owner, 'session-1', subject);
+    const first = turn('why this?', subject);
+    // A recall while answering lists the older finding too.
+    await capability.remember(first.request, signal, [items.get(findingB)!]);
+    first.release();
+
+    const followUp = turn('dismiss it', null);
+    await expect(dismiss(findingB, followUp.request)).rejects.toThrow(/Which finding do you mean/u);
+    expect(applyFeedback).not.toHaveBeenCalled();
+    items.set(findingA, makeFinding({ title: 'Renew passport today' }));
+    await expect(dismiss(findingA, followUp.request)).rejects.toThrow(/changed since it was opened/u);
+    items.set(findingA, makeFinding());
+    expect(await dismiss(findingA, followUp.request)).toMatchObject({ itemId: findingA, saved: true });
+    followUp.release();
+
+    await context.clear!(owner, findingA);
+    applyFeedback.mockClear();
+    const afterRemoval = turn('dismiss it', null);
+    for (const itemId of [findingA, findingB]) {
+      await expect(dismiss(itemId, afterRemoval.request)).rejects.toThrow(/Which finding do you mean/u);
+    }
+    expect(applyFeedback).not.toHaveBeenCalled();
+  });
+
   it('never reaches behind newer recall or opened context for generic replies, refreshes intentional re-opens, and fails closed across restarts', async () => {
     const findingC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     const snoozeUntil = new Date(Date.now() + 2 * 3_600_000).toISOString();

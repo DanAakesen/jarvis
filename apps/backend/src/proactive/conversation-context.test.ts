@@ -218,6 +218,53 @@ describe('proactive conversation context', () => {
     expect((await context.openedFinding!(owner, '45'))?.itemId).toBe('capture:abcdef0123456789');
   });
 
+  it('keeps "do that" on the item Dan attached earlier in the session, not on an older proactive message', async () => {
+    let clock = now.getTime();
+    const delivery = (text: string) => ({
+      ownerObjectId: owner, runId: '00000000-0000-4000-8000-000000000003', sessionId: '7', messageId: '42',
+      textHash: 'a'.repeat(64), text, evidence: [], followUpIds: [], at: new Date(clock),
+    });
+    let latest = delivery('Shall I move the flight check-in?');
+    const context = createProactiveConversationContext(
+      owner,
+      { async get() { return undefined; } },
+      { async read() { return undefined; }, async select() { return true; }, async clear() { return false; }, async markAsked() {} },
+      { async latestProactiveMessage() { return latest; } },
+      () => new Date(clock),
+    );
+    const passport = { data: { kind: 'finding', title: 'Renew passport' }, finding: { itemId: findingA, material: 'm' } };
+    const note = { data: { kind: 'capture', title: 'Greenhouse idea' }, captureId: 'abcdef0123456789' };
+    const next = (sessionId = '7') => context.read(owner, { subject: null, sessionId });
+
+    clock += 60_000;
+    expect(await next()).toContain('flight check-in');
+    context.discuss!(owner, '7', passport);
+    for (let turn = 0; turn < 2; turn++) {
+      clock += 60_000;
+      const text = await next();
+      expect(text).toContain('"discussedItem":{"kind":"finding","title":"Renew passport"}');
+      expect(text).not.toContain('flight check-in');
+    }
+    expect(await next('8')).toContain('flight check-in');
+
+    latest = delivery('Should I book the taxi?');
+    const withNewerMessage = await next();
+    expect(withNewerMessage).toContain('Renew passport');
+    expect(withNewerMessage).toContain('book the taxi');
+    expect(withNewerMessage).toContain('ask which he means');
+
+    clock += 60_000;
+    context.discuss!(owner, '7', note);
+    const newerItem = await next();
+    expect(newerItem).toContain('Greenhouse idea');
+    expect(newerItem).not.toContain('Renew passport');
+    expect(newerItem).not.toContain('book the taxi');
+
+    context.discuss!(owner, '7', passport);
+    await context.clear!(owner, findingA);
+    expect(await next()).toBeUndefined();
+  });
+
   it('preserves a usable fresh opened selection when latestProactiveMessage fails, without stale fallback', async () => {
     const selectionTime = new Date(now.getTime() - 10 * 60_000);
     const context = createProactiveConversationContext(
