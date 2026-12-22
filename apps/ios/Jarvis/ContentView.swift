@@ -602,7 +602,10 @@ struct ContentView: View {
                 captureDictation: captureDictation,
                 startCapture: $dictateRequested,
                 onOpenChat: { navigate(to: .chat) },
-                onQuickAction: openQuickAction
+                onQuickAction: openQuickAction,
+                factoryClient: factoryClient,
+                delivery: sessionDependencies.delivery,
+                onOpenFactory: { navigate(to: .softwareFactory) }
             )
         } else if destination == .calendar {
             JarvisCalendarPage(
@@ -1114,6 +1117,8 @@ struct ContentView: View {
         let settingsClient: JarvisSettingsClient?
         let workspaceRuntime: WorkspaceRuntime
         let todayModel: JarvisTodayModel
+        /// Home observes this itself; forwarding its changes would redraw every page.
+        let delivery = FactoryDeliveryHomeModel()
         private var workspaceRuntimeChange: AnyCancellable?
         private var todayModelChange: AnyCancellable?
 

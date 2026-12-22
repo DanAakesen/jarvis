@@ -85,7 +85,7 @@ final class JarvisWidgetSnapshotPublisher {
         await briefing.ensure()
         apply(await composition, to: &snapshot.composition)
         apply(await agenda, to: &snapshot.agenda)
-        apply(await delivery, to: &snapshot.delivery)
+        applyDelivery(await delivery, to: &snapshot.delivery)
         apply(gymResult, to: &snapshot.gym)
         apply(factoryResult, to: &snapshot.factory)
         apply(notesResult, to: &snapshot.notes)
@@ -214,12 +214,24 @@ final class JarvisWidgetSnapshotPublisher {
     }
 
     /// The delivery summary the Delivery widgets show, loaded the same way as the Home card (`FactoryDeliveryLoader`).
-    private func loadDelivery(now: Date) async -> Result<JarvisDeliveryWidgetData, Error> {
+    private func loadDelivery(now: Date) async -> Result<JarvisDeliveryLoad, Error> {
         guard let factoryClient else { return .failure(JarvisTodayDataError.unavailable) }
         do {
             return .success(try await FactoryDeliveryLoader.load(client: factoryClient, now: now))
         } catch {
             return .failure(error)
+        }
+    }
+
+    /// Like `apply`, but a summary built partly from older copies is shown as stale.
+    private func applyDelivery(
+        _ result: Result<JarvisDeliveryLoad, Error>,
+        to section: inout JarvisWidgetSnapshot.Section<JarvisDeliveryWidgetData>
+    ) {
+        if case .success(let load) = result, let failure = load.failure {
+            section = .init(status: Self.isOffline(failure) ? .offline : .error, value: load.data)
+        } else {
+            apply(result.map(\.data), to: &section)
         }
     }
 

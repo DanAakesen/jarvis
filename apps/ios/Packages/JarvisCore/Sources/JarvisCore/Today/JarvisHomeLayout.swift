@@ -4,7 +4,7 @@ import Foundation
 /// at the top while it has something to say. A card that is added to the app later is a new case here, so it needs
 /// no migration of a stored order.
 public enum JarvisHomeSection: String, CaseIterable, Sendable, Identifiable {
-    case activity, briefing, due, pinnedNotes
+    case activity, briefing, delivery, due, pinnedNotes
 
     public var id: String { rawValue }
 }

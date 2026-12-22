@@ -104,6 +104,8 @@ struct JarvisFactoryArea: View {
     @State private var selectedProjectID = ""
     @State private var boards: [String: FactoryBoard] = [:]
     @State private var overviews: [String: FactoryOverview] = [:]
+    /// Projects whose overview could not be read again, so the copy shown is an older one.
+    @State private var lastAvailableOverviews = Set<String>()
     @State private var releaseViews: [String: FactoryReleaseView] = [:]
     @State private var projectLoading = true
     @State private var contentLoading = false
@@ -373,6 +375,7 @@ struct JarvisFactoryArea: View {
                 onNewTask: openNewTask,
                 onClearFilters: clearFilters,
                 delivery: overviews[selectedProjectID],
+                deliveryIsLastAvailable: lastAvailableOverviews.contains(selectedProjectID),
                 onOpenTask: showTask
             )
         case .board:
@@ -606,6 +609,23 @@ struct JarvisFactoryArea: View {
             guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
             contentErrors.insert(context)
             if JarvisFactoryConnectionPolicy.isNetworkFailure(error) { connection = .offline }
+            if !loadsReleases { await keepLastOverview(client: client, projectID: projectID) }
+        }
+    }
+
+    /// The board could not be read, so the overview was not rechecked either: keep the last copy and say it is one.
+    private func keepLastOverview(client: JarvisFactoryClient, projectID: String) async {
+        if overviews[projectID] == nil {
+            overviews[projectID] = await overviewRepository(client: client, projectID: projectID).cachedValue()
+        }
+        lastAvailableOverviews.insert(projectID)
+    }
+
+    private func overviewRepository(
+        client: JarvisFactoryClient, projectID: String
+    ) async -> JarvisRepository<FactoryOverview> {
+        await JarvisAppCache.repository(.factory, scope: "overview:\(projectID)") {
+            try await client.fetchOverview(projectId: projectID, validator: $0)
         }
     }
 
@@ -614,16 +634,18 @@ struct JarvisFactoryArea: View {
     private func loadOverview(
         client: JarvisFactoryClient, projectID: String, force: Bool, request: UUID, context: String
     ) async {
-        let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
-            .factory, scope: "overview:\(projectID)"
-        ) {
-            try await client.fetchOverview(projectId: projectID, validator: $0)
-        }
+        let repository = await overviewRepository(client: client, projectID: projectID)
         for await update in repository.updates(force: force) {
             guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
             switch update {
-            case .cached(let value, _), .fresh(let value): overviews[projectID] = value
-            case .failed, .refreshing: break
+            case .cached(let value, let isStale):
+                overviews[projectID] = value
+                if !isStale { lastAvailableOverviews.remove(projectID) }
+            case .fresh(let value):
+                overviews[projectID] = value
+                lastAvailableOverviews.remove(projectID)
+            case .failed: lastAvailableOverviews.insert(projectID)
+            case .refreshing: break
             }
         }
     }

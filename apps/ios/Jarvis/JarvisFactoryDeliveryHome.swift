@@ -1,51 +1,102 @@
+import Combine
 import JarvisCore
 import SwiftUI
 
 /// The delivery summary that Home and the Delivery widgets share (#2688): the overview of up to three projects, read
-/// through the cache the Factory page uses and merged by `JarvisWidgetBuilder.delivery`. The backend reconciles
-/// GitHub itself, so this is one read per project and never a second source.
+/// through the cache the Factory page uses. The backend reconciles GitHub itself, so this is one read per project and
+/// never a second source.
 enum FactoryDeliveryLoader {
-    static func load(client: JarvisFactoryClient, now: Date = Date()) async throws -> JarvisDeliveryWidgetData {
-        var overviews: [FactoryOverview] = []
-        for project in try await client.projects().prefix(3) {
-            let projectID = project.id
-            let resolved: JarvisResolved<FactoryOverview> = await JarvisAppCache.repository(
-                .factory, scope: "overview:\(projectID)"
-            ) { try await client.fetchOverview(projectId: projectID, validator: $0) }.resolve()
-            guard let overview = resolved.value else { throw resolved.error ?? JarvisClientError.networkFailure }
-            overviews.append(overview)
-        }
-        return JarvisWidgetBuilder.delivery(now: now, overviews: overviews)
+    static func load(client: JarvisFactoryClient, now: Date = Date(), force: Bool = false) async throws -> JarvisDeliveryLoad {
+        try await FactoryDeliveryReader.load(
+            now: now,
+            projects: { () async -> JarvisResolved<[FactoryProject]> in
+                let repository: JarvisRepository<[FactoryProject]> = await JarvisAppCache.repository(
+                    .factory, scope: "projects"
+                ) { try await client.fetchProjects(validator: $0) }
+                return await repository.resolve(force: force)
+            },
+            overview: { (projectID: String) async -> JarvisResolved<FactoryOverview> in
+                let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
+                    .factory, scope: "overview:\(projectID)"
+                ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
+                return await repository.resolve(force: force)
+            }
+        )
     }
 }
 
-/// What the Home delivery card shows and whether it exists. Home keeps the order (`JarvisHomeSection.delivery`) and
-/// owns the one instance; this owns the data. A failed read keeps the last summary and says so on the card, and no
-/// client or no work at all means `isAvailable` is false, so the card is not drawn and does not take a place.
+/// What the Home delivery card shows and whether it exists. Home keeps the order (`JarvisHomeSection.delivery`), the
+/// session owns the one instance and this owns the data. A lost or signed-out account drops it at once.
 @MainActor
 final class FactoryDeliveryHomeModel: ObservableObject {
-    @Published private(set) var data: JarvisDeliveryWidgetData?
-    @Published private(set) var refreshFailed = false
+    @Published private(set) var state = FactoryDeliveryHomeState()
+    private var accessChanges: AnyCancellable?
 
-    var isAvailable: Bool { data.map { !$0.isEmpty } ?? false }
+    init() {
+        accessChanges = NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.state.clear() } }
+#if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-delivery") {
+            let summary = JarvisDeliveryWidgetData(
+                generatedAt: Date(), needsDan: 1, working: 1, queued: 0, done: 2,
+                items: [.init(id: 10, title: "Synthetic decision", tone: .needsDan, line: "Choose a synthetic option.")]
+            )
+            let request = state.begin()
+            state.finish(request, .success(JarvisDeliveryLoad(data: summary)))
+        }
+#endif
+    }
 
-    /// Call when Home appears, when the app returns to the foreground and when the Factory client changes. Pass nil
-    /// when signed out or without a Factory client: the summary is dropped so nothing old stays on Home.
-    func load(client: JarvisFactoryClient?) async {
-        guard let client else {
-            data = nil
-            refreshFailed = false
+    var isAvailable: Bool { state.isAvailable }
+
+    /// Call when Home appears, when the app returns to the foreground and when account access changes. Without account
+    /// access the summary is dropped, so nothing old stays on Home; without a client there is nothing to read.
+    func load(client: JarvisFactoryClient?, force: Bool = false) async {
+        guard !JarvisComposition.accountAccessSuspended else {
+            state.clear()
             return
         }
+        guard let client else { return }
+        let request = state.begin()
+        let result: Result<JarvisDeliveryLoad, any Error>
         do {
-            let loaded = try await FactoryDeliveryLoader.load(client: client)
-            guard !Task.isCancelled else { return }
-            data = loaded
-            refreshFailed = false
+            result = .success(try await FactoryDeliveryLoader.load(client: client, force: force))
         } catch {
-            guard !Task.isCancelled else { return }
-            refreshFailed = true
+            result = .failure(error)
         }
+        guard !Task.isCancelled else { return }
+        state.finish(request, result)
+    }
+}
+
+/// Keeps the Home delivery card current: when Home appears, when the app returns to the front, every minute while it
+/// stays there and when account access changes. A modifier so Home's own body type does not grow. The UI-test fixture
+/// loads once and never polls.
+struct HomeDeliveryUpdates: ViewModifier {
+    let delivery: FactoryDeliveryHomeModel
+    let client: JarvisFactoryClient?
+    let fixtureMode: Bool
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content
+            .task {
+                await delivery.load(client: client)
+                guard !fixtureMode else { return }
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                    guard scenePhase == .active else { continue }
+                    await delivery.load(client: client)
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { reload() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in reload() }
+    }
+
+    private func reload() {
+        Task { await delivery.load(client: client) }
     }
 }
 
@@ -53,28 +104,43 @@ final class FactoryDeliveryHomeModel: ObservableObject {
 /// one that is working. It reads only; tapping hands over to the caller, which opens the Factory Floor.
 struct FactoryDeliveryHomeCard: View {
     @ObservedObject var model: FactoryDeliveryHomeModel
+    var language: JarvisAppLanguage = .default
     let onOpen: () -> Void
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        if let data = model.data, !data.isEmpty {
+        if model.isAvailable {
             Button(action: onOpen) {
                 JarvisPanel(title: "Delivery") {
                     VStack(alignment: .leading, spacing: theme.spacing.small) {
-                        FactoryDeliveryCounts(
-                            needsDan: data.needsDan, working: data.working, queued: data.queued, done: data.done
-                        )
-                        if let item = data.items.first { attention(item) } else { nothingNeedsYou }
-                        if data.isStale || model.refreshFailed { freshness(data) }
+                        if let data = model.state.data {
+                            summary(data, isStale: model.state.isStale(at: Date()))
+                        } else {
+                            quiet("Delivery could not be loaded.")
+                        }
                     }
                 }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
-            .accessibilityHint("Opens the delivery overview")
+            .accessibilityHint("Opens the Factory")
             .accessibilityIdentifier("home.delivery")
         }
+    }
+
+    @ViewBuilder
+    private func summary(_ data: JarvisDeliveryWidgetData, isStale: Bool) -> some View {
+        FactoryDeliveryCounts(
+            needsDan: data.needsDan, working: data.working, queued: data.queued, done: data.done, wraps: true
+        )
+        if let item = data.items.first {
+            attention(item)
+        } else if !isStale && data.needsDan == 0 {
+            quiet("Nothing needs you.")
+        }
+        if isStale { freshness(data) }
     }
 
     private func attention(_ item: JarvisDeliveryWidgetData.Item) -> some View {
@@ -101,8 +167,8 @@ struct FactoryDeliveryHomeCard: View {
         }
     }
 
-    private var nothingNeedsYou: some View {
-        Text("Nothing needs you.")
+    private func quiet(_ text: String) -> some View {
+        Text(text)
             .font(JarvisFont.font(size: 13))
             .foregroundStyle(design.palette.inkMuted)
     }
@@ -110,9 +176,10 @@ struct FactoryDeliveryHomeCard: View {
     private func freshness(_ data: JarvisDeliveryWidgetData) -> some View {
         JarvisFreshness(
             state: .stale,
-            text: model.refreshFailed
-                ? "Last available"
-                : "Not rechecked since \(data.generatedAt.formatted(date: .omitted, time: .shortened))"
+            text: FactoryOverviewCopy.freshness(
+                isLastAvailable: model.state.isLastAvailable, isStale: true,
+                checked: JarvisFactoryTime.checked(data.generatedAt, language: language)
+            )
         )
     }
 }

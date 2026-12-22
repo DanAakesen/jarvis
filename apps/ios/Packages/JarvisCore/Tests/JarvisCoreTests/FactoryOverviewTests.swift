@@ -8,8 +8,8 @@ final class FactoryOverviewTests: XCTestCase {
     }
 
     private func item(
-        _ number: Int, tone: String, action: String? = nil, steps stepList: String? = nil,
-        rollout: String = "null", priority: String = "null", area: String = "null"
+        _ number: Int, tone: String, action: String? = nil, priority: String = "null", steps stepList: String? = nil,
+        rollout: String = "null", area: String = "null"
     ) -> String {
         let actionJSON = action.map { "\"\($0)\"" } ?? "null"
         let stepJSON = stepList ?? steps(Array(repeating: "pending", count: 7))
@@ -84,6 +84,128 @@ final class FactoryOverviewTests: XCTestCase {
         let short = "[{\"id\":\"queued\",\"state\":\"complete\",\"detail\":null}]"
         XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued", steps: short)], counts: (0, 0, 1, 0))))
         XCTAssertNoThrow(try parse(overview(items: [item(1, tone: "queued", steps: "[]")], counts: (0, 0, 1, 0))))
+        // Figures that cannot be true: a negative count, a repeated issue, rows above or below an untruncated total
+        // and a done window outside the contract.
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued")], counts: (-1, 1, 1, 0))))
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued"), item(1, tone: "queued")], counts: (0, 0, 2, 0))))
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued"), item(2, tone: "queued")], counts: (0, 0, 1, 0))))
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued")], counts: (0, 0, 2, 0))))
+        let body = String(decoding: overview(items: [], counts: (0, 0, 0, 0)), as: UTF8.self)
+        XCTAssertThrowsError(try parse(Data(body.replacingOccurrences(of: ":72,", with: ":400,").utf8)))
+    }
+
+    // MARK: Home delivery (#2688)
+
+    private let checkedAt = FactoryOverviewTime.date("2026-03-10T12:00:00Z")!
+
+    private func project(_ id: String) -> FactoryProject {
+        FactoryProject(
+            id: id, name: "Example \(id)", repo: "example/example", defaultBranch: "main", defaultAgent: .codex,
+            policy: .deliverPullRequest, mergeRules: nil, sandboxSize: nil
+        )
+    }
+
+    /// Delivered, waiting on a deployment, waiting for Dan and without any step evidence.
+    private func mixedOverview() throws -> FactoryOverview {
+        let delivered = item(
+            1, tone: "done", steps: steps(Array(repeating: "complete", count: 7)),
+            rollout: #"{"status":"verified","basis":"exact","sha":null,"detail":"Live in production."}"#
+        )
+        let waiting = item(
+            2, tone: "working", steps: steps(Array(repeating: "complete", count: 6) + ["current"]),
+            rollout: #"{"status":"pending","basis":"exact","sha":null,"detail":"Deploy is running"}"#
+        )
+        let decision = item(
+            3, tone: "needs_dan", action: "Decide whether to retry",
+            steps: steps(["complete", "needs_dan"] + Array(repeating: "pending", count: 5))
+        )
+        let noEvidence = item(4, tone: "queued", steps: "[]")
+        return try parse(overview(items: [delivered, waiting, decision, noEvidence], counts: (1, 1, 1, 1)))
+    }
+
+    private func readDelivery(
+        _ value: FactoryOverview, projectError: (any Error)? = nil
+    ) async throws -> JarvisDeliveryLoad {
+        let list = [project("1")]
+        return try await FactoryDeliveryReader.load(
+            now: checkedAt.addingTimeInterval(60),
+            projects: { JarvisResolved(value: list, error: projectError) },
+            overview: { _ in JarvisResolved(value: value, error: nil) }
+        )
+    }
+
+    func testHomeDeliveryCountsMixedWorkAndLeadsWithWhatNeedsDan() async throws {
+        let load = try await readDelivery(mixedOverview())
+        XCTAssertFalse(load.isLastAvailable)
+        XCTAssertEqual([load.data.needsDan, load.data.working, load.data.queued, load.data.done], [1, 1, 1, 1])
+        // Delivered work is counted but not listed; the technical wait stays working, not something for Dan.
+        XCTAssertEqual(load.data.items.map(\.id), [3, 2, 4])
+        XCTAssertEqual(load.data.items.map(\.tone), [.needsDan, .working, .queued])
+        XCTAssertEqual(load.data.items[0].line, "Decide whether to retry")
+        XCTAssertEqual(load.data.items[1].stepsDone, 6)
+        XCTAssertEqual(load.data.items[2].stepCount, 0)
+        XCTAssertNil(load.data.items[2].stepName)
+
+        var state = FactoryDeliveryHomeState()
+        XCTAssertFalse(state.isAvailable)
+        state.finish(state.begin(), .success(load))
+        XCTAssertTrue(state.isAvailable)
+        XCTAssertFalse(state.isStale(at: checkedAt.addingTimeInterval(19 * 60)))
+        XCTAssertTrue(state.isStale(at: checkedAt.addingTimeInterval(21 * 60)))
+    }
+
+    func testHomeDeliveryShowsAnOlderCopyAsLastAvailableAndNeverGuessesWithoutOne() async throws {
+        let older = try await readDelivery(mixedOverview(), projectError: JarvisClientError.networkFailure)
+        XCTAssertTrue(older.isLastAvailable)
+        XCTAssertEqual(older.data.needsDan, 1)
+
+        // One project without any copy fails the read instead of reporting counts over the rest.
+        let list = [project("1"), project("2")]
+        let value = try mixedOverview()
+        do {
+            _ = try await FactoryDeliveryReader.load(
+                now: checkedAt,
+                projects: { JarvisResolved(value: list, error: nil) },
+                overview: { id in
+                    id == "1"
+                        ? JarvisResolved(value: value, error: nil)
+                        : JarvisResolved(value: nil, error: JarvisClientError.networkFailure)
+                }
+            )
+            XCTFail("A project without a copy must fail the read")
+        } catch {}
+
+        var state = FactoryDeliveryHomeState()
+        state.finish(state.begin(), .failure(JarvisClientError.networkFailure))
+        XCTAssertTrue(state.isAvailable)
+        XCTAssertNil(state.data)
+        state.finish(state.begin(), .success(try await readDelivery(value)))
+        state.finish(state.begin(), .failure(JarvisClientError.networkFailure))
+        XCTAssertEqual(state.data?.needsDan, 1)
+        XCTAssertTrue(state.isLastAvailable)
+        XCTAssertTrue(state.isStale(at: checkedAt.addingTimeInterval(60)))
+        XCTAssertEqual(
+            FactoryOverviewCopy.freshness(isLastAvailable: true, isStale: true, checked: "12:00"),
+            "Last available, checked 12:00"
+        )
+    }
+
+    func testHomeDeliveryDropsOlderReadsAndEverythingOnAnAccountChange() async throws {
+        let load = try await readDelivery(mixedOverview())
+        var state = FactoryDeliveryHomeState()
+        let first = state.begin()
+        let second = state.begin()
+        state.finish(first, .success(load))
+        XCTAssertNil(state.data)
+        state.finish(second, .success(load))
+        XCTAssertNotNil(state.data)
+
+        let running = state.begin()
+        state.clear()
+        XCTAssertFalse(state.isAvailable)
+        state.finish(running, .success(load))
+        XCTAssertNil(state.data)
+        XCTAssertFalse(state.isAvailable)
     }
 
     func testWrongStatusOrProjectIsAnInvalidResponse() {

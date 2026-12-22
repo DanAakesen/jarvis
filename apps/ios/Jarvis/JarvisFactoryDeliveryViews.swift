@@ -7,6 +7,8 @@ import SwiftUI
 /// and red appears only when Dan has to act or decide.
 struct FactoryDeliveryView: View {
     let overview: FactoryOverview
+    /// The last read failed, so `overview` is an older copy.
+    var isLastAvailable = false
     let copy: JarvisFactoryCopy
     let onOpenTask: (String) -> Void
     @State private var expandedIssue: Int?
@@ -15,13 +17,17 @@ struct FactoryDeliveryView: View {
     @Environment(\.jarvisTheme) private var theme
 
     private static let collapsedLimit = 6
-    /// The backend reconciles every 15 minutes; an overview older than this was not rechecked on time.
-    private static let staleAfter: TimeInterval = 20 * 60
 
     private var isStale: Bool {
-        if overview.stale { return true }
+        if overview.stale || isLastAvailable { return true }
         guard let checked = JarvisFactoryTime.date(overview.generatedAt) else { return false }
-        return Date().timeIntervalSince(checked) > Self.staleAfter
+        return Date().timeIntervalSince(checked) > FactoryDeliveryHomeState.overdueAfter
+    }
+
+    private var checkedText: String {
+        let checked = JarvisFactoryTime.date(overview.generatedAt)
+            .map { JarvisFactoryTime.checked($0, language: copy.language) } ?? overview.generatedAt
+        return FactoryOverviewCopy.freshness(isLastAvailable: isLastAvailable, isStale: isStale, checked: checked)
     }
 
     /// Rows that need Dan are always shown; the rest fill the first places.
@@ -71,12 +77,7 @@ struct FactoryDeliveryView: View {
     @ViewBuilder
     private var footer: some View {
         HStack(spacing: theme.spacing.small) {
-            JarvisFreshness(
-                state: isStale ? .stale : .live,
-                text: isStale
-                    ? "Not rechecked since \(JarvisFactoryTime.clock(overview.generatedAt, language: copy.language))"
-                    : "Checked \(JarvisFactoryTime.clock(overview.generatedAt, language: copy.language))"
-            )
+            JarvisFreshness(state: isStale ? .stale : .live, text: checkedText)
             if overview.truncated {
                 Text("Showing \(overview.items.count) of \(overview.counts.total)")
                     .font(JarvisFont.font(size: 12))
@@ -94,31 +95,55 @@ struct FactoryDeliveryCounts: View {
     let working: Int
     let queued: Int
     let done: Int
+    /// Inside a button the tags wrap instead of scrolling, because a scroll view takes the tap.
+    let wraps: Bool
     @Environment(\.jarvisTheme) private var theme
 
     init(counts: FactoryOverview.Counts) {
         self.init(needsDan: counts.needsDan, working: counts.working, queued: counts.queued, done: counts.done)
     }
 
-    init(needsDan: Int, working: Int, queued: Int, done: Int) {
+    init(needsDan: Int, working: Int, queued: Int, done: Int, wraps: Bool = false) {
         self.needsDan = needsDan
         self.working = working
         self.queued = queued
         self.done = done
+        self.wraps = wraps
     }
 
     var body: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: theme.spacing.compact) {
-                JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: "\(needsDan) need you")
-                JarvisStatusTag(tone: .warn, title: "\(working) working")
-                JarvisStatusTag(tone: .neutral, title: "\(queued) queued")
-                JarvisStatusTag(tone: .ok, title: "\(done) done")
+        if wraps {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: theme.spacing.compact) {
+                    active
+                    settled
+                }
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                    HStack(spacing: theme.spacing.compact) { active }
+                    HStack(spacing: theme.spacing.compact) { settled }
+                }
             }
+        } else {
+            ScrollView(.horizontal) {
+                HStack(spacing: theme.spacing.compact) {
+                    active
+                    settled
+                }
+            }
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .accessibilityIdentifier("factory.delivery.counts")
         }
-        .scrollIndicators(.hidden)
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .accessibilityIdentifier("factory.delivery.counts")
+    }
+
+    @ViewBuilder private var active: some View {
+        JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: "\(needsDan) need you")
+        JarvisStatusTag(tone: .warn, title: "\(working) working")
+    }
+
+    @ViewBuilder private var settled: some View {
+        JarvisStatusTag(tone: .neutral, title: "\(queued) queued")
+        JarvisStatusTag(tone: .ok, title: "\(done) done")
     }
 }
 

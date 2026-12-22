@@ -47,9 +47,14 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
     /// The same checks `isFactoryOverview` runs in the contracts package, so a half-understood payload is an error
     /// and never a wrong figure.
     public var isConsistent: Bool {
-        counts.needsDan + counts.working + counts.queued + counts.done == counts.total
+        [counts.needsDan, counts.working, counts.queued, counts.done].allSatisfy { (0...10_000).contains($0) }
+            && counts.needsDan + counts.working + counts.queued + counts.done == counts.total
+            && (1...336).contains(doneWindowHours)
             && items.count <= Self.maximumItems
+            && items.count <= counts.total
+            && (truncated || items.count == counts.total)
             && drift.count <= Self.maximumDrift
+            && Set(items.map(\.issue.number)).count == items.count
             && items.allSatisfy(\.isConsistent)
     }
 }

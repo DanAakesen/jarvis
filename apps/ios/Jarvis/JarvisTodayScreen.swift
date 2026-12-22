@@ -62,6 +62,17 @@ struct JarvisTodayScreen: View {
     var onOpenChat: () -> Void = {}
     /// The + above Dictate (#2523): the root opens the page that owns the action.
     var onQuickAction: (JarvisQuickAction) -> Void = { _ in }
+    /// The delivery overview (#2688). Without a Factory client the card stays off Home.
+    var factoryClient: JarvisFactoryClient? = nil
+    @ObservedObject var delivery: FactoryDeliveryHomeModel
+    var onOpenFactory: () -> Void = {}
+
+    /// Fixture runs never read delivery: the Factory page's fixture answers each request once, in order.
+    private var deliveryClient: JarvisFactoryClient? { fixtureMode ? nil : factoryClient }
+
+    private func reloadDelivery() async {
+        await delivery.load(client: deliveryClient, force: true)
+    }
 
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var listExpanded = false
@@ -131,11 +142,14 @@ struct JarvisTodayScreen: View {
         .environment(\.timeZone, calendar.timeZone)
         .refreshable {
             async let pins: Void = model.refreshPinnedNotes(force: true)
+            async let overview: Void = reloadDelivery()
             healthSyncState = await onSyncAppleHealth?()
             guard !Task.isCancelled else { return }
             await model.refresh(force: true)
             await pins
+            await overview
         }
+        .modifier(HomeDeliveryUpdates(delivery: delivery, client: deliveryClient, fixtureMode: fixtureMode))
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .toolbar(.hidden, for: .navigationBar)
@@ -200,6 +214,7 @@ struct JarvisTodayScreen: View {
     private var availableSections: Set<JarvisHomeSection> {
         var sections: Set<JarvisHomeSection> = [.activity, .briefing, .due]
         if hasPinnedNotes { sections.insert(.pinnedNotes) }
+        if delivery.isAvailable { sections.insert(.delivery) }
         return sections
     }
 
@@ -209,6 +224,7 @@ struct JarvisTodayScreen: View {
         switch section {
         case .activity: JarvisTodayActivityCard(model: model, language: language)
         case .briefing: todayPanel
+        case .delivery: FactoryDeliveryHomeCard(model: delivery, language: language, onOpen: onOpenFactory)
         case .due: duePanel
         case .pinnedNotes: pinnedNotes
         }
@@ -218,6 +234,7 @@ struct JarvisTodayScreen: View {
         switch section {
         case .activity: copy(.sectionActivity)
         case .briefing: copy(.sectionBriefing)
+        case .delivery: copy(.sectionDelivery)
         case .due: copy(.panelDue)
         case .pinnedNotes: copy(.pinnedNotes)
         }

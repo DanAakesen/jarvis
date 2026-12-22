@@ -216,6 +216,7 @@ struct FactoryFloorView: View {
     let onNewTask: () -> Void
     let onClearFilters: () -> Void
     var delivery: FactoryOverview?
+    var deliveryIsLastAvailable = false
     var onOpenTask: (String) -> Void = { _ in }
     @Environment(\.jarvisTheme) private var theme
 
@@ -277,7 +278,9 @@ struct FactoryFloorView: View {
                 if hidden > 0 { FactoryHiddenNeedsLine(count: hidden, onClear: onClearFilters) }
             }
             if let delivery {
-                FactoryDeliveryView(overview: delivery, copy: copy, onOpenTask: onOpenTask)
+                FactoryDeliveryView(
+                    overview: delivery, isLastAvailable: deliveryIsLastAvailable, copy: copy, onOpenTask: onOpenTask
+                )
             }
         }
     }

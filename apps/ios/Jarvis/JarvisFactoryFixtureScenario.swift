@@ -265,7 +265,7 @@ enum JarvisFactoryFixtureScenario {
                  tone: "working", headline: "Merged. The deployment is still running.",
                  steps: stepList(Array(repeating: "complete", count: 6) + ["current"]),
                  pr: #"{"number":18,"url":"https://github.com/example/example/pull/18","draft":false,"checks":"passing"}"#,
-                 rollout: #"{"status":"pending","basis":"exact","sha":"abcdef1","detail":"The production deployment is running."}"#),
+                 rollout: #"{"status":"pending","basis":"exact","sha":"abcdef1000000000000000000000000000000000","detail":"The production deployment is running."}"#),
             item(12, "Synthetic layout task", taskID: "23", worker: "Codex", priority: nil, area: nil,
                  tone: "working", headline: "The agent is coding.",
                  steps: stepList(["complete", "current"] + Array(repeating: pending, count: 5))),
@@ -278,7 +278,7 @@ enum JarvisFactoryFixtureScenario {
                  tone: "done", headline: "Released and live.",
                  steps: stepList(Array(repeating: "complete", count: 7)),
                  pr: #"{"number":17,"url":"https://github.com/example/example/pull/17","draft":false,"checks":"passing"}"#,
-                 rollout: #"{"status":"verified","basis":"exact","sha":"abcdef0","detail":"Live in production."}"#),
+                 rollout: #"{"status":"verified","basis":"exact","sha":"abcdef0000000000000000000000000000000000","detail":"Live in production."}"#),
         ]
         let counts = empty ? (0, 0, 0, 0) : (1, 4, 2, 1)
         return #"""
@@ -287,7 +287,7 @@ enum JarvisFactoryFixtureScenario {
           "response":{"statusCode":200,"body":{
             "project":{"id":"7","repo":"example/example"},
             "generatedAt":"2026-10-30T10:00:00Z","reconciledAt":"2026-10-30T10:00:00Z","reason":"reconcile",
-            "stale":false,"doneWindowHours":72,
+            "stale":false,"doneWindowHours":48,
             "counts":{"needsDan":\#(counts.0),"working":\#(counts.1),"queued":\#(counts.2),"done":\#(counts.3),
                       "total":\#(counts.0 + counts.1 + counts.2 + counts.3)},
             "items":[\#(items.joined(separator: ","))],
