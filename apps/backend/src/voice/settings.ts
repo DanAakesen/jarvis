@@ -401,6 +401,30 @@ export async function readEffectiveVoiceSettings(
   );
 }
 
+/**
+ * The settings a reconnecting `/voice` call was given in its `jarvis.session.ready`, sent back so the running call keeps
+ * them. Incomplete or unknown values give `null`; nothing is filled in from the saved settings.
+ */
+export function parseCallVoiceSettings(raw: unknown, scope: VoiceSettingsScope): EffectiveVoiceSettings | null {
+  if (typeof raw !== 'string') return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const {
+    voice, speed, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, englishStyle,
+  } = sanitizeOverrides(value, scope);
+  const style = scope === 'windows' ? englishStyle : 'natural';
+  if (voice === undefined || speed === undefined || turnDetectionEagerness === undefined ||
+    startupGreetingEnabled === undefined || noiseReduction === undefined || interruptResponse === undefined ||
+    style === undefined) return null;
+  return {
+    voice, speed, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, englishStyle: style,
+  };
+}
+
 export function toRealtimeVoiceSettings(effective: EffectiveVoiceSettings): RealtimeVoiceSettings {
   return {
     voice: effective.voice,

@@ -1279,6 +1279,73 @@ describe('Voice relay startup settings and interruption enforcement', () => {
       }
     });
 
+  it.each([['windows', '/voice?'], ['iphone', '/voice?scope=iphone&']] as const)(
+    'keeps a reconnecting %s call on the settings it started with, while a new call reads the saved edit',
+    async (scope, path) => {
+      const token = scope === 'windows' ? windowsSessionToken : iphoneSessionToken;
+      const { store } = createMemorySettingsStore();
+      const running = await openVoiceHarness({ token, store });
+      await running.waitReady();
+      const ready = running.clientEvents.find((e) => e.type === 'jarvis.session.ready')!;
+      expect(ready.callSettingsReconnect).toBe(true);
+      const started = ready.voiceSettings as { voice: string };
+
+      const url = `/settings/voice?scope=${scope}&version=3`;
+      const headers = { authorization: `Bearer ${token}` };
+      const { revision } = (await running.app.inject({ method: 'GET', url, headers })).json();
+      const saved = await running.app.inject({
+        method: 'PATCH', url, headers, payload: { expectedRevision: revision, voice: 'ash', speed: 1.2 },
+      });
+      expect(saved.statusCode).toBe(200);
+
+      const echoed = `${path}callSettings=${encodeURIComponent(JSON.stringify(started))}`;
+      for (const [address, expected] of [
+        [echoed, started],
+        [path.slice(0, -1), { ...started, voice: 'ash', speed: 1.2 }],
+      ] as const) {
+        const call = await openVoiceHarness({ token, store, path: address });
+        await call.waitReady();
+        expect(call.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
+          voiceScope: scope, voiceSettings: expected,
+        });
+        expect((call.upstreamEvents.find((e) => e.type === 'session.update') as { session: object }).session).toMatchObject({
+          audio: { output: { voice: expected.voice } },
+        });
+      }
+    });
+
+  const completeCallSettings = {
+    voice: 'ash', speed: 1, turnDetectionEagerness: 'auto', startupGreetingEnabled: false,
+    noiseReduction: 'near_field', interruptResponse: true, englishStyle: 'natural',
+  };
+
+  it('reconnects a call on its own settings while the saved ones cannot be read', async () => {
+    const { store } = createMemorySettingsStore({}, { read: true });
+    const call = await openVoiceHarness({
+      token: windowsSessionToken, store,
+      path: `/voice?callSettings=${encodeURIComponent(JSON.stringify(completeCallSettings))}`,
+    });
+    await call.waitReady();
+    expect(call.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
+      voiceSettings: completeCallSettings,
+    });
+  });
+
+  it('refuses a reconnect whose call settings are incomplete or unknown instead of using the saved ones', async () => {
+    for (const value of [
+      '', '{', 'null',
+      JSON.stringify({ ...completeCallSettings, voice: undefined }),
+      JSON.stringify({ ...completeCallSettings, voice: 'nobody' }),
+    ]) {
+      const call = await openVoiceHarness({
+        token: windowsSessionToken, path: `/voice?callSettings=${encodeURIComponent(value)}`,
+      });
+      await until(() => call.getCloseCode() !== undefined, 'bad call settings close');
+      expect(call.getCloseCode()).toBe(1008);
+      expect(call.upstreamEvents).toEqual([]);
+    }
+  });
+
   it('never imports the other device\'s earlier values through reads or call starts, and shares each field only once it is changed', async () => {
     const earlier = {
       windows: { voice: 'echo', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: false, interruptResponse: false },
