@@ -407,9 +407,10 @@ public final class JarvisOwnerControlsModel {
         guard let client else { throw JarvisClientError.invalidBaseURL }
         let started = generation
         guard var base = voiceField.saved?.value else { throw JarvisClientError.invalidBaseURL }
+        let original = base
         var sending = values
         var patch = sending.patch(against: base)
-        guard !patch.isEmpty else { return .saved(.init(value: base, revision: revision)) }
+        guard !patch.isEmpty else { return .saved(.init(value: base.answering(values, from: base), revision: revision)) }
         var expected = revision
         var resends = 0
         var dropped = false
@@ -421,7 +422,7 @@ public final class JarvisOwnerControlsModel {
             switch result {
             case .saved(let next):
                 applyVoice(next)
-                let saved = JarvisVoiceValues(next)
+                let saved = JarvisVoiceValues(next).answering(values, from: original)
                 // A choice made while this was in flight does not replace a newer value from elsewhere either.
                 if dropped || voiceField.draft?.superseded(by: saved, since: values).isEmpty == false {
                     noticeVoice(VoiceModelCopy.changedElsewhere)
@@ -442,8 +443,11 @@ public final class JarvisOwnerControlsModel {
                 expected = latest.revision
                 patch = sending.patch(against: base)
                 if patch.isEmpty {
-                    if dropped { noticeVoice(VoiceModelCopy.changedElsewhere) }
-                    let snapshot = JarvisGuardedSnapshot(value: newer, revision: latest.revision)
+                    let answer = newer.answering(values, from: original)
+                    if dropped || voiceField.draft?.superseded(by: answer, since: values).isEmpty == false {
+                        noticeVoice(VoiceModelCopy.changedElsewhere)
+                    }
+                    let snapshot = JarvisGuardedSnapshot(value: answer, revision: latest.revision)
                     return dropped ? .unchanged(snapshot) : .saved(snapshot)
                 }
                 guard resends < Self.staleVoiceResends else { throw JarvisClientError.httpStatus(409) }
@@ -457,7 +461,8 @@ public final class JarvisOwnerControlsModel {
                 guard let latest else { throw JarvisInsightsError.invalidResponse }
                 applyVoice(latest)
                 noticeVoice(message.isEmpty ? VoiceModelCopy.liveUnavailable : message)
-                return .unchanged(.init(value: JarvisVoiceValues(latest), revision: latest.revision))
+                let answer = JarvisVoiceValues(latest).answering(values, from: original)
+                return .unchanged(.init(value: answer, revision: latest.revision))
             }
         }
     }

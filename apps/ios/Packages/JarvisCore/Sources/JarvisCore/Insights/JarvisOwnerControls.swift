@@ -1011,6 +1011,9 @@ public struct JarvisVoiceValues: Equatable, Sendable {
     /// What the two devices still read differently. Only in a value read from the server: it is not part of the form,
     /// so `==` leaves it out.
     var unshared: Set<JarvisVoiceField> = []
+    /// Only on the answer to a save: settings the other device shared while it ran. A choice waiting behind that save
+    /// is compared with what was sent, which no longer says what was apart. Not part of `==` either.
+    private(set) var sharedElsewhere: Set<JarvisVoiceField> = []
 
     public static func == (lhs: JarvisVoiceValues, rhs: JarvisVoiceValues) -> Bool {
         lhs.chosen == rhs.chosen && !JarvisVoiceField.allCases.contains { lhs.differs($0, from: rhs) }
@@ -1100,10 +1103,20 @@ public struct JarvisVoiceValues: Equatable, Sendable {
         }
     }
 
+    /// This server answer to a save of `sent` on `base`. Settings the save named are left out: it shares them itself.
+    func answering(_ sent: JarvisVoiceValues, from base: JarvisVoiceValues) -> JarvisVoiceValues {
+        var answer = self
+        answer.sharedElsewhere = base.unshared.subtracting(unshared).filter {
+            !sent.chosen.contains($0) && !sent.differs($0, from: base)
+        }
+        return answer
+    }
+
     /// Set elsewhere after `base` was read: the value moved, or one the two devices read differently is now shared.
     /// The latter is a new choice even when this iPhone reads the same value as before.
     private func wasSet(_ field: JarvisVoiceField, since base: JarvisVoiceValues) -> Bool {
-        differs(field, from: base) || (base.unshared.contains(field) && !unshared.contains(field))
+        sharedElsewhere.contains(field) || differs(field, from: base)
+            || (base.unshared.contains(field) && !unshared.contains(field))
     }
 
     /// The fields picked or edited here since `base` that another device has set to something else in `latest`. The
