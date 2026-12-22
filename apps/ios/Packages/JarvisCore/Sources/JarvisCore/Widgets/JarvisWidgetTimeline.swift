@@ -213,8 +213,12 @@ public enum JarvisWidgetTimeline {
             result.agenda = JarvisWidgetPolicy.resolve(snapshot.agenda, topic: .agenda, generatedAt: \.generatedAt,
                                                       isEmpty: { _ in false }, now: date)
             result.briefing = JarvisHomeBriefingWidgetData.resolve(snapshot.homeBriefing, now: date)
+            // An old or unchecked "nothing" is not an empty state: the widget draws it with its "As of" time.
             result.delivery = JarvisWidgetPolicy.resolve(snapshot.delivery, topic: .delivery, generatedAt: \.generatedAt,
-                                                        isEmpty: \.isEmpty, now: date)
+                                                        isEmpty: {
+                $0.isEmpty && !$0.isStale
+                    && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.delivery)
+            }, now: date)
             let daily = JarvisWidgetPolicy.resolve(snapshot.gym, topic: .gym, generatedAt: \.generatedAt,
                                                   isEmpty: { $0.dayActivity == nil }, now: date)
             if case let .content(gym, stale) = daily, calendar.isDate(gym.lastDay, inSameDayAs: date) {

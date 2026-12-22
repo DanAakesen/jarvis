@@ -256,6 +256,91 @@ final class FactoryOverviewTests: XCTestCase {
         )
         XCTAssertEqual(plan.entries.last?.date, generated.addingTimeInterval(30 * 60))
         XCTAssertEqual(plan.reloadAfter, generated.addingTimeInterval(25 * 60))
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        func asOf(_ data: JarvisDeliveryWidgetData, isStale: Bool, after: TimeInterval) -> String? {
+            JarvisWidgetPhrase.deliveryAsOf(
+                data, isStale: isStale, now: generated.addingTimeInterval(after), language: .default, calendar: utc
+            )
+        }
+        XCTAssertNil(asOf(data, isStale: false, after: 10 * 60))
+        XCTAssertEqual(asOf(data, isStale: true, after: 10 * 60), "As of 12:00")
+        var partial = data
+        partial.isStale = true
+        XCTAssertEqual(asOf(partial, isStale: false, after: 10 * 60), "As of 12:00")
+        let earlierDay = try XCTUnwrap(asOf(data, isStale: true, after: 86_400))
+        XCTAssertTrue(earlierDay.contains("Mar"))
+        XCTAssertFalse(earlierDay.contains("12:00"))
+
+        // An old "nothing there" is not shown as a current empty state.
+        let nothing = JarvisDeliveryWidgetData(generatedAt: generated, needsDan: 0, working: 0, queued: 0, done: 0, items: [])
+        let old = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: nothing))
+        XCTAssertEqual(
+            JarvisWidgetTimeline.plan(for: .snapshot(old), topic: .delivery, now: generated.addingTimeInterval(31 * 60))
+                .entries[0].delivery,
+            .content(nothing, isStale: true)
+        )
+    }
+
+    private func task(_ id: String, state: String, ended: String = "null", issue: Int? = nil) throws -> FactoryTaskRecord {
+        try JSONDecoder().decode(FactoryTaskRecord.self, from: Data("""
+        {"id":"\(id)","projectId":"1","title":"Task \(id)","request":"Example","source":"board","agent":"codex",\
+        "issueNumber":\(issue.map(String.init) ?? "null"),\
+        "state":"\(state)","priority":0,"attemptCount":1,"latestSessionEndReason":\(ended),\
+        "createdAt":"2026-03-10T11:00:00Z"}
+        """.utf8))
+    }
+
+    func testOneDecisionAndOneTechnicalFailureIsOneThingThatNeedsDanThroughADisconnectAndRetry() throws {
+        let value = try parse(overview(
+            items: [item(3, tone: "needs_dan", action: "Decide the label names")], counts: (1, 0, 0, 0)
+        ))
+        let tasks = [
+            try task("crashed", state: "NeedsAttention", ended: "\"crashed\""),
+            try task("paused", state: "Paused"),
+            // Stopped on the listed decision itself: one row, not two.
+            try task("decided", state: "Paused", issue: 3),
+        ]
+        let now = checkedAt.addingTimeInterval(60)
+        var snapshot = JarvisWidgetSnapshot()
+        func refresh(_ status: JarvisWidgetSnapshot.Section<JarvisDeliveryWidgetData>.Status, at date: Date) {
+            snapshot.delivery = .init(status: status, value: JarvisWidgetBuilder.delivery(now: date, overviews: [value]))
+            snapshot.updateFactory(
+                now: date, calendar: .current, language: .default, tasks: tasks, confirmations: []
+            )
+        }
+        func home() throws -> String {
+            JarvisWidgetPhrase.now(try XCTUnwrap(snapshot.home.value), language: .default)
+        }
+
+        refresh(.ok, at: now)
+        let factory = try XCTUnwrap(snapshot.factory.value)
+        XCTAssertEqual([factory.awaiting, factory.failed, factory.count(.waiting)], [1, 1, 1])
+        XCTAssertEqual(factory.tasks.map(\.status), [.awaiting, .failed, .waiting])
+        XCTAssertEqual(factory.tasks.map(\.action), [nil, .retry, .resume])
+        XCTAssertEqual(try home(), "1 needs you")
+
+        // Disconnected: the delivery copy is old, so what is built from it is marked old and keeps its numbers.
+        refresh(.offline, at: now.addingTimeInterval(60))
+        XCTAssertEqual(snapshot.factory.status, .offline)
+        XCTAssertEqual(snapshot.home.status, .offline)
+        XCTAssertEqual(try home(), "1 needs you")
+
+        refresh(.ok, at: now.addingTimeInterval(120))
+        XCTAssertEqual(snapshot.factory.status, .ok)
+        XCTAssertEqual(try home(), "1 needs you")
+
+        // Without any delivery copy the number is unknown: the last figures stay, and a first read shows none.
+        let lastFactory = snapshot.factory.value
+        snapshot.delivery = .init(status: .error)
+        snapshot.updateFactory(now: now, calendar: .current, language: .default, tasks: [], confirmations: [])
+        XCTAssertEqual(snapshot.factory, .init(status: .error, value: lastFactory))
+        var first = JarvisWidgetSnapshot(delivery: .init(status: .error))
+        first.updateFactory(now: now, calendar: .current, language: .default, tasks: tasks, confirmations: [])
+        XCTAssertNil(first.factory.value)
+        XCTAssertNil(first.home.value)
+        XCTAssertEqual(first.factory.status, .error)
     }
 
     func testASnapshotWrittenBeforeTheDeliverySectionStillDecodes() throws {

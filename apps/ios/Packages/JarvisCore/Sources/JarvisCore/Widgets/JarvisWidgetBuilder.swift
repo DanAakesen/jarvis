@@ -103,12 +103,15 @@ public enum JarvisWidgetBuilder {
         return days.keys.sorted().compactMap { day in days[day].map { .init(day: day, value: $0) } }
     }
 
+    /// "Needs you" is a pending approval or an issue labelled `needs-decision` (the delivery overview), the same rule
+    /// the board uses. A paused or stopped task without one waits for a technical reason.
     public static func factory(
         now: Date,
         calendar: Calendar,
         language: JarvisAppLanguage,
         tasks: [FactoryTaskRecord],
-        confirmations: [PendingConfirmation]
+        confirmations: [PendingConfirmation],
+        decisions: JarvisDeliveryWidgetData
     ) -> JarvisFactoryWidgetData {
         func text(_ key: JarvisWidgetCopy) -> String { key.text(language: language) }
         func agentName(_ agent: FactoryAgent) -> String { agent == .codex ? "Codex" : "Copilot" }
@@ -123,7 +126,13 @@ public enum JarvisWidgetBuilder {
             } ?? text(.awaiting)
             rows.append(.init(id: confirmation.id, title: confirmation.summary, detail: detail, status: .awaiting, action: .approve))
         }
+        awaiting += decisions.needsDan
+        for (offset, item) in decisions.items.filter({ $0.tone == .needsDan }).enumerated() {
+            rows.append(.init(id: "decision-\(offset)", title: "#\(item.id) \(item.title)", detail: item.line, status: .awaiting))
+        }
+        let decisionIssues = Set(decisions.items.filter { $0.tone == .needsDan }.map(\.id))
         for task in tasks {
+            let listedAsDecision = task.issueNumber.map(decisionIssues.contains) ?? false
             switch task.state {
             case .needsAttention where task.latestSessionEndReason == .crashed:
                 failed += 1
@@ -131,12 +140,13 @@ public enum JarvisWidgetBuilder {
                     id: task.id, title: task.title,
                     detail: "\(text(.failed)) · \(text(.sessionEnded))", status: .failed, action: .retry
                 ))
+            case .needsAttention where listedAsDecision, .paused where listedAsDecision:
+                // Its decision row already shows it, with what Dan has to do.
+                break
             case .needsAttention:
-                awaiting += 1
-                rows.append(.init(id: task.id, title: task.title, detail: task.activity ?? text(.awaiting), status: .awaiting))
+                rows.append(.init(id: task.id, title: task.title, detail: task.activity ?? text(.waiting), status: .waiting))
             case .paused:
-                awaiting += 1
-                rows.append(.init(id: task.id, title: task.title, detail: task.activity ?? text(.awaiting), status: .awaiting, action: .resume))
+                rows.append(.init(id: task.id, title: task.title, detail: task.activity ?? text(.paused), status: .waiting, action: .resume))
             case .running, .pauseRequested, .ready:
                 if let pullRequest = task.pullRequest {
                     review += 1
@@ -166,7 +176,7 @@ public enum JarvisWidgetBuilder {
         let today = calendar.startOfDay(for: now)
         let days = (0..<JarvisWidgetSnapshot.days).reversed().compactMap { calendar.date(byAdding: .day, value: -$0, to: today) }
         let finished = tasks.filter { $0.state == .done }.compactMap { $0.finishedAt.flatMap(parseDate) }
-        let order: [JarvisFactoryWidgetData.Status: Int] = [.awaiting: 0, .failed: 1, .running: 2, .review: 3]
+        let order: [JarvisFactoryWidgetData.Status: Int] = [.awaiting: 0, .failed: 1, .waiting: 2, .running: 3, .review: 4]
         return JarvisFactoryWidgetData(
             generatedAt: now,
             lastDay: today,
@@ -217,7 +227,7 @@ public enum JarvisWidgetBuilder {
         )
     }
 
-    /// What needs the user (approvals) and what is running, taken from the Factory numbers so both always agree.
+    /// What needs the user (approvals and decisions) and what is running, taken from the Factory numbers so both always agree.
     public static func home(now: Date, factory: JarvisFactoryWidgetData) -> JarvisHomeWidgetData {
         JarvisHomeWidgetData(generatedAt: now, approvals: factory.awaiting, running: factory.running)
     }
@@ -263,5 +273,33 @@ public enum JarvisWidgetBuilder {
         formatter.timeZone = calendar.timeZone
         formatter.dateFormat = "HH:mm"
         return formatter.string(from: date)
+    }
+}
+
+public extension JarvisWidgetSnapshot {
+    /// Writes the Factory and Home sections after a successful task read. Decisions come from the delivery section,
+    /// which must be written first: both sections are only as current as it is, and without any delivery copy the
+    /// number waiting for a decision is unknown, so the last copies stay.
+    mutating func updateFactory(
+        now: Date,
+        calendar: Calendar,
+        language: JarvisAppLanguage,
+        tasks: [FactoryTaskRecord],
+        confirmations: [PendingConfirmation]
+    ) {
+        // Each section type has its own status type with the same cases.
+        let factoryStatus = Section<JarvisFactoryWidgetData>.Status(rawValue: delivery.status.rawValue) ?? .error
+        let homeStatus = Section<JarvisHomeWidgetData>.Status(rawValue: delivery.status.rawValue) ?? .error
+        guard let decisions = delivery.value else {
+            factory.status = factoryStatus
+            home.status = homeStatus
+            return
+        }
+        let value = JarvisWidgetBuilder.factory(
+            now: now, calendar: calendar, language: language, tasks: tasks, confirmations: confirmations,
+            decisions: decisions
+        )
+        factory = .init(status: factoryStatus, value: value)
+        home = .init(status: homeStatus, value: JarvisWidgetBuilder.home(now: now, factory: value))
     }
 }

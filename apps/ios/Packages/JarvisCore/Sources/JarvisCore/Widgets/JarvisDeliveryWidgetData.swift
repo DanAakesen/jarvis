@@ -136,9 +136,20 @@ public enum FactoryOverviewTime {
 public extension JarvisWidgetPhrase {
     /// "1 needs you" / "2 need you" in the Delivery header, nil when nothing needs Dan.
     static func deliveryNeedsYou(_ data: JarvisDeliveryWidgetData, language: JarvisAppLanguage) -> String? {
-        guard data.needsDan > 0 else { return nil }
-        let copy: JarvisWidgetCopy = data.needsDan == 1 ? .needsYouCount : .deliveryNeedsYou
-        return copy.formatted(String(data.needsDan), language: language)
+        data.needsDan > 0 ? needsYou(data.needsDan, language: language) : nil
+    }
+
+    /// "As of 14:05" in the Delivery header once the figures are not current, with the date instead of the time when
+    /// they are from an earlier day. Nil while they are current.
+    static func deliveryAsOf(
+        _ data: JarvisDeliveryWidgetData, isStale: Bool, now: Date, language: JarvisAppLanguage,
+        calendar: Calendar = .current
+    ) -> String? {
+        guard isStale || data.isStale else { return nil }
+        let checked = calendar.isDate(data.generatedAt, inSameDayAs: now)
+            ? time(data.generatedAt, language: language, calendar: calendar)
+            : shortDate(data.generatedAt, language: language, calendar: calendar)
+        return JarvisWidgetCopy.deliveryAsOf.formatted(checked, language: language)
     }
 
     /// "Checks 4/7 · High · Windows": where the work is, how urgent and in which area.

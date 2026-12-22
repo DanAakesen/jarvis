@@ -14,13 +14,11 @@ private func dotColour(_ tone: FactoryOverviewTone) -> Color {
     }
 }
 
-private func headerTrailing(_ data: JarvisDeliveryWidgetData, language: JarvisAppLanguage) -> String? {
-    if data.isStale {
-        return JarvisWidgetCopy.deliveryAsOf.formatted(
-            data.generatedAt.formatted(date: .omitted, time: .shortened), language: language
-        )
-    }
-    return JarvisWidgetPhrase.deliveryNeedsYou(data, language: language)
+private func headerTrailing(
+    _ data: JarvisDeliveryWidgetData, stale: Bool, now: Date, language: JarvisAppLanguage
+) -> String? {
+    JarvisWidgetPhrase.deliveryAsOf(data, isStale: stale, now: now, language: language)
+        ?? JarvisWidgetPhrase.deliveryNeedsYou(data, language: language)
 }
 
 /// Small: the four counts of the delivery overview, one row each.
@@ -33,7 +31,7 @@ struct JarvisDeliverySmallWidgetView: View {
             VStack(alignment: .leading, spacing: 6) {
                 JarvisWidgetHeader(
                     title: JarvisWidgetCopy.delivery.text(language: language),
-                    trailing: headerTrailing(data, language: language),
+                    trailing: headerTrailing(data, stale: stale, now: entry.date, language: language),
                     trailingIsAccent: false
                 )
                 ForEach(toneOrder, id: \.self) { tone in
@@ -74,7 +72,7 @@ struct JarvisDeliveryMediumWidgetView: View {
             VStack(alignment: .leading, spacing: 6) {
                 JarvisWidgetHeader(
                     title: JarvisWidgetCopy.delivery.text(language: language),
-                    trailing: headerTrailing(data, language: language)
+                    trailing: headerTrailing(data, stale: stale, now: entry.date, language: language)
                 )
                 HStack(spacing: 12) {
                     ForEach(toneOrder, id: \.self) { tone in

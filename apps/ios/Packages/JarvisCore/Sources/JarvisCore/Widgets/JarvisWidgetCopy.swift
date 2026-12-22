@@ -4,7 +4,7 @@ import Foundation
 /// snapshot are written by the app.
 public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case steps, workouts, ofGoal, thisWeek, lift, run, kilometers, calories, average
-    case factory, softwareFactory, running, awaiting, review, failed, done
+    case factory, softwareFactory, running, awaiting, review, failed, done, waiting, paused
     case approve, pause, resume, retry
     case loading, emptyGym, emptyFactory, emptyTasks, error, offline, noTasks
     case displayNameGym, displayNameFactory
@@ -12,7 +12,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case upcoming, upToDate, anyTime
     case displayNameNotes, displayNameHome, notes, tasks, approvals, health
     case taskTodayOne, taskTodayMany, noTasksTodayAccent, noTasksTodayRest, latestNote, latestNotes, edited, emptyNotes
-    case approvalOne, approvalMany, runOne, runMany, allQuiet
+    case runOne, runMany, allQuiet
     case workoutsOfTarget, goalReached, toGo
     case upNext, today, nothingPlanned, nothingMoreToday, now, talk, voice, chat, dictate, dictateHint
     case inMinutes, inHoursMinutes, inHours, tomorrow, moreThisWeek, needsYou, openApp
@@ -40,6 +40,8 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .review: "In review",
         .failed: "Failed",
         .done: "done",
+        .waiting: "Waiting",
+        .paused: "Paused",
         .approve: "Approve",
         .pause: "Pause",
         .resume: "Resume",
@@ -76,8 +78,6 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .latestNotes: "Latest notes",
         .edited: "Edited %@",
         .emptyNotes: "No tasks or notes",
-        .approvalOne: "approval needed",
-        .approvalMany: "approvals needed",
         .runOne: "run in progress",
         .runMany: "runs in progress",
         .allQuiet: "All quiet",
@@ -193,11 +193,14 @@ public enum JarvisWidgetPhrase {
         "\(JarvisWidgetCopy.noTasksTodayAccent.text(language: language)) \(JarvisWidgetCopy.noTasksTodayRest.text(language: language))"
     }
 
-    /// The Home "Now" phrase: approvals first, then runs in progress, otherwise "All quiet".
+    /// "1 needs you" / "2 need you", the one wording every widget uses for what waits on Dan.
+    public static func needsYou(_ count: Int, language: JarvisAppLanguage) -> String {
+        (count == 1 ? JarvisWidgetCopy.needsYouCount : .deliveryNeedsYou).formatted(String(count), language: language)
+    }
+
+    /// The Home "Now" phrase: what needs you first, then runs in progress, otherwise "All quiet".
     public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
-        if data.approvals > 0 {
-            return "\(data.approvals) \(label(data.approvals, one: .approvalOne, many: .approvalMany, language: language))"
-        }
+        if data.approvals > 0 { return needsYou(data.approvals, language: language) }
         if data.running > 0 {
             return "\(data.running) \(label(data.running, one: .runOne, many: .runMany, language: language))"
         }
@@ -281,7 +284,7 @@ public enum JarvisWidgetPhrase {
         return formatter.string(from: date)
     }
 
-    private static func shortDate(_ date: Date, language: JarvisAppLanguage, calendar: Calendar) -> String {
+    static func shortDate(_ date: Date, language: JarvisAppLanguage, calendar: Calendar) -> String {
         let formatter = DateFormatter()
         formatter.locale = language.locale
         formatter.calendar = calendar

@@ -139,7 +139,7 @@ struct JarvisLockFactoryWidgetView: View {
     private func second(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> String {
         let waiting = data.count(.awaiting)
         guard waiting > 0 else { return JarvisWidgetCopy.allQuiet.text(language: language) }
-        return JarvisWidgetCopy.needsYouCount.formatted(String(waiting), language: language)
+        return JarvisWidgetPhrase.needsYou(waiting, language: language)
     }
 }
 

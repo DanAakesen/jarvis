@@ -4,10 +4,10 @@ import WidgetKit
 
 /// Small pure helpers the calendar and task widgets share: what to list, what is late, and the short lines.
 enum JarvisWidgetAgenda {
-    /// "1 needs you" when approvals wait, otherwise nothing.
+    /// "1 needs you" when approvals or decisions wait, otherwise nothing.
     static func needsYou(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, _) = entry.home, data.approvals > 0 else { return nil }
-        return JarvisWidgetCopy.needsYouCount.formatted(String(data.approvals), language: entry.language)
+        return JarvisWidgetPhrase.needsYou(data.approvals, language: entry.language)
     }
 
     /// Today's timed entries, keeping one finished entry for context and the ones that are still to come.

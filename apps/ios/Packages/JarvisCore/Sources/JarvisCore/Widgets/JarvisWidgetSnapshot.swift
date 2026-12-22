@@ -222,6 +222,8 @@ public struct JarvisGymWidgetData: Codable, Equatable, Sendable {
 public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     public enum Status: String, Codable, Sendable {
         case running, awaiting, review, failed
+        /// Paused or stopped for a technical reason: it is not waiting for a decision, so it is never counted as one.
+        case waiting
     }
 
     /// An immediate action a widget button may perform. Anything needing details or a dialog is not listed here.
@@ -287,6 +289,7 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         case .awaiting: awaiting
         case .review: review
         case .failed: failed
+        case .waiting: tasks.filter { $0.status == .waiting }.count
         }
     }
 }

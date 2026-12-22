@@ -11,6 +11,7 @@ private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy
     case .awaiting: .awaiting
     case .review: .review
     case .failed: .failed
+    case .waiting: .waiting
     }
 }
 

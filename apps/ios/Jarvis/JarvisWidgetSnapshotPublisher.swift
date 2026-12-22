@@ -77,7 +77,7 @@ final class JarvisWidgetSnapshotPublisher {
         let now = Date()
         async let composition = loadComposition(now: now)
         async let gym = loadGym(now: now)
-        async let factory = loadFactory(now: now, language: .default)
+        async let factory = loadFactory()
         async let delivery = loadDelivery(now: now)
         async let notes = loadNotes(now: now)
         async let agenda = loadAgenda(now: now)
@@ -87,9 +87,16 @@ final class JarvisWidgetSnapshotPublisher {
         apply(await agenda, to: &snapshot.agenda)
         applyDelivery(await delivery, to: &snapshot.delivery)
         apply(gymResult, to: &snapshot.gym)
-        apply(factoryResult, to: &snapshot.factory)
+        switch factoryResult {
+        case .success(let read):
+            snapshot.updateFactory(
+                now: now, calendar: .current, language: .default, tasks: read.tasks, confirmations: read.confirmations
+            )
+        case .failure(let error):
+            apply(.failure(error), to: &snapshot.factory)
+            apply(.failure(error), to: &snapshot.home)
+        }
         apply(notesResult, to: &snapshot.notes)
-        apply(factoryResult.map { JarvisWidgetBuilder.home(now: now, factory: $0) }, to: &snapshot.home)
         guard generation == current else { return }
         snapshot.homeBriefing = briefing.widgetSection()
         try? store.save(snapshot)
@@ -197,7 +204,7 @@ final class JarvisWidgetSnapshotPublisher {
         }
     }
 
-    private func loadFactory(now: Date, language: JarvisAppLanguage) async -> Result<JarvisFactoryWidgetData, Error> {
+    private func loadFactory() async -> Result<(tasks: [FactoryTaskRecord], confirmations: [PendingConfirmation]), Error> {
         guard let factoryClient, let approvalsClient else { return .failure(JarvisTodayDataError.unavailable) }
         do {
             var tasks: [FactoryTaskRecord] = []
@@ -205,9 +212,7 @@ final class JarvisWidgetSnapshotPublisher {
                 tasks += try await factoryClient.tasks(projectId: project.id, limit: 100).tasks
             }
             let confirmations = try await approvalsClient.pendingConfirmations().confirmations
-            return .success(JarvisWidgetBuilder.factory(
-                now: now, calendar: .current, language: language, tasks: tasks, confirmations: confirmations
-            ))
+            return .success((tasks, confirmations))
         } catch {
             return .failure(error)
         }
