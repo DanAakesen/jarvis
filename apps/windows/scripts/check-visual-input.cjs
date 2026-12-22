@@ -195,6 +195,19 @@ void app.whenReady().then(async()=>{
    check(liveTracks()===1&&!!feed.sample(),"a Chat capture was stopped by a call");
    feed.stop();await gone("Chat Stop");
 
+   // Switching source ends the old capture, and a screen list that answers after a newer choice opens nothing.
+   cameraAction();await wait(playing);
+   screenAction();await wait(()=>feed.picking);feed.chooseMonitor(second);
+   await wait(()=>playing()&&feed.feed.label===second.name);
+   check(liveTracks()===1,"switching source left the old capture on");
+   let answer;window.jarvisWindow.listDisplays=()=>new Promise(resolve=>answer=()=>resolve(choices));
+   screenAction();await wait(()=>answer);
+   cameraAction();await wait(()=>playing()&&feed.feed.label==="Camera");
+   answer();await new Promise(r=>setTimeout(r,150));
+   check(!feed.picking&&!feed.starting&&liveTracks()===1&&feed.feed.label==="Camera","a late screen list took over a newer choice");
+   window.jarvisWindow.listDisplays=async()=>choices;
+   feed.stop();await gone("Stop after switching");
+
    screenAction();await wait(()=>feed.picking);feed.chooseMonitor(main);await wait(playing);
    window.__check={wait,preview,playing,stop:()=>feed.stop()};
  })()`);
