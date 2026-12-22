@@ -84,6 +84,7 @@ extension JarvisFactoryCopy {
         case .noPullRequest: "No PR yet"
         case .pullRequestOpen: "PR open"
         case .needsYou: "Needs you"
+        case .awaitingTest: FactoryAwaitingTest.note
         case .activity(let text): text
         }
     }
@@ -122,6 +123,7 @@ struct FactoryRowLabel: View {
         switch row.note {
         case .checksFailed, .sessionCrashed, .sessionExpired: return palette.critical
         case .checksPassed: return palette.positive
+        case .awaitingTest: return palette.info
         case .activity: return palette.accentInk
         default: return palette.inkMuted
         }
@@ -172,7 +174,11 @@ struct FactoryRowLabel: View {
                     .foregroundStyle(palette.caution)
             }
             if showsLabels {
-                ForEach(card.issue.labels.prefix(3), id: \.self) { label in FactoryTag(text: label) }
+                // The legacy decision label on a test would read as a decision, so it is left out.
+                let labels = row.isAwaitingTest
+                    ? card.issue.labels.filter { $0.lowercased() != "needs-decision" }
+                    : card.issue.labels
+                ForEach(labels.prefix(3), id: \.self) { label in FactoryTag(text: label) }
             }
         }
         .lineLimit(1)
@@ -251,17 +257,41 @@ struct FactorySheetHeader: View {
 
 /// The four figures on the Floor in one panel, split by hairlines.
 struct FactoryKpiCell: Identifiable {
+    /// Red is a decision, blue is a test; the words always say which.
+    enum Tone { case plain, quiet, alert, test }
+
+    struct Line: Identifiable {
+        let text: String
+        let tone: Tone
+        var id: String { text }
+
+        init(_ text: String, tone: Tone = .quiet) {
+            self.text = text
+            self.tone = tone
+        }
+    }
+
     let id: String
     let label: String
     let value: String
-    let detail: String
-    var isAlert = false
+    let lines: [Line]
+    var valueTone: Tone = .plain
 }
 
 struct FactoryKpiStrip: View {
     let cells: [FactoryKpiCell]
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+
+    private func color(_ tone: FactoryKpiCell.Tone) -> Color {
+        let palette = design.palette
+        return switch tone {
+        case .plain: palette.ink
+        case .quiet: palette.inkFaint
+        case .alert: palette.critical
+        case .test: palette.info
+        }
+    }
 
     var body: some View {
         let palette = design.palette
@@ -276,14 +306,16 @@ struct FactoryKpiStrip: View {
                             .minimumScaleFactor(0.8)
                         Text(cell.value)
                             .jarvisType(.numMD)
-                            .foregroundStyle(cell.isAlert ? palette.critical : palette.ink)
+                            .foregroundStyle(color(cell.valueTone))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
-                        Text(cell.detail)
-                            .jarvisType(.micro)
-                            .foregroundStyle(palette.inkFaint)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
+                        ForEach(cell.lines) { line in
+                            Text(line.text)
+                                .jarvisType(.micro)
+                                .foregroundStyle(color(line.tone))
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                        }
                     }
                     .padding(.horizontal, theme.spacing.small)
                     .padding(.vertical, theme.spacing.medium)

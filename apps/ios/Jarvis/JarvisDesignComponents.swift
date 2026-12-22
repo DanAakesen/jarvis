@@ -1392,7 +1392,7 @@ struct JarvisAppearanceRow<Control: View>: View {
 
 /// A 7 pt status dot (`.jv-po-dot`): filled circle for ok/warn/bad/neutral/accent, hollow 1.5 pt ring for `.off`.
 struct JarvisStatusDot: View {
-    enum Tone: Sendable { case ok, warn, bad, neutral, accent, off }
+    enum Tone: Sendable { case ok, warn, bad, neutral, accent, off, info }
 
     let tone: Tone
     @Environment(\.jarvisDesign) private var design
@@ -1406,6 +1406,7 @@ struct JarvisStatusDot: View {
             case .bad: Circle().fill(palette.critical)
             case .neutral: Circle().fill(palette.inkFaint)
             case .accent: Circle().fill(palette.accent)
+            case .info: Circle().fill(palette.info)
             case .off: Circle().strokeBorder(palette.inkFaint, lineWidth: 1.5)
             }
         }
@@ -1437,6 +1438,7 @@ struct JarvisStatusStrip: View {
         case .warn: palette.caution
         case .bad: palette.critical
         case .accent: palette.accent
+        case .info: palette.info
         case .neutral, .off: palette.inkFaint.opacity(0.35)
         }
     }

@@ -94,6 +94,7 @@ public struct JarvisDesignPalette: Equatable, Sendable {
     public var positive: Color { color(\.positive) }
     public var caution: Color { color(\.caution) }
     public var critical: Color { color(\.critical) }
+    public var info: Color { color(\.info) }
     public var focus: Color { color(\.focus) }
     /// Where the composer's two lights overlap: a pale tint of the accent, never a blend of the two accents
     /// (ink mixed 34% into the accent in dark, 26% in light).

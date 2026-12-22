@@ -4,7 +4,8 @@ import XCTest
 final class FactoryFloorTests: XCTestCase {
     private func card(
         _ number: Int, task: String? = nil, state: String = "Running", agent: String = "codex",
-        activity: String? = nil, ended: String? = nil, pr: String? = nil, closedAt: String? = nil
+        activity: String? = nil, ended: String? = nil, pr: String? = nil, closedAt: String? = nil,
+        labels: [String] = []
     ) -> String {
         let activityJSON = activity.map { "\"\($0)\"" } ?? "null"
         let endedJSON = ended.map { "\"\($0)\"" } ?? "null"
@@ -18,7 +19,7 @@ final class FactoryFloorTests: XCTestCase {
         let closedJSON = closedAt.map { "\"\($0)\"" } ?? "null"
         return """
         {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)","title":"Issue \(number)",\
-        "taskCode":null,"labels":[],"worker":null,"state":"open","updatedAt":"2026-01-01T00:00:00Z",\
+        "taskCode":null,"labels":[\(labels.map { "\"\($0)\"" }.joined(separator: ","))],"worker":null,"state":"open","updatedAt":"2026-01-01T00:00:00Z",\
         "closedAt":\(closedJSON),"blockedBy":[]},"pr":\(prJSON),"task":\(taskJSON)}
         """
     }
@@ -78,6 +79,28 @@ final class FactoryFloorTests: XCTestCase {
         )
         let figures = FactoryFloor.summary(from: mixed, now: now, calendar: calendar)
         XCTAssertEqual([figures.needsYou, figures.failing], [1, 1])
+    }
+
+    func testACardWaitingForATestNeedsYouAfterDecisionsAndIsNeitherOnTheLineNorFailing() throws {
+        let value = try board(
+            needs: [card(5, task: "50", state: "NeedsAttention", labels: ["needs-decision"])],
+            progress: [
+                card(1, task: "10", ended: "crashed", pr: "failure", labels: ["needs-decision", "awaiting-test"]),
+            ]
+        )
+        let rows = FactoryFloor.floorRows(from: value)
+        XCTAssertEqual(rows.needsYou.map(\.id), [5, 1])
+        XCTAssertEqual(rows.needsYou.map(\.needsDecision), [true, false])
+        XCTAssertEqual(rows.needsYou[1].note, .awaitingTest)
+        XCTAssertTrue(rows.running.isEmpty)
+        XCTAssertTrue(FactoryFloor.taskRows(from: value, state: .running).isEmpty, "A stale claim is not running")
+        let summary = FactoryFloor.summary(from: value, now: Date(), calendar: Calendar(identifier: .gregorian))
+        XCTAssertEqual(
+            [summary.needsYou, summary.decisions, summary.tests, summary.running, summary.failing], [2, 1, 1, 0, 0]
+        )
+        let counts = FactoryFloor.columnCounts(value)
+        XCTAssertEqual(counts.first { $0.column == .needsDan }?.count, 2)
+        XCTAssertEqual(counts.first { $0.column == .inProgress }?.count, 0)
     }
 
     func testKeptDraftMovesToTheSelectedProjectAndSaysSoOnlyWhenItHadWords() {

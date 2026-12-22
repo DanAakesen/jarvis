@@ -17,20 +17,23 @@ public struct JarvisDeliveryLoad: Sendable {
 public enum FactoryDeliveryReader {
     public static let maximumProjects = 3
 
-    /// Reads the project list and then one overview per project. A project without any copy fails the whole read,
-    /// because counts over some of the projects would be wrong.
+    /// Reads the project list and then one overview and board per project. The board carries the labels that tell a
+    /// test from a decision, so a project without any copy of either fails the whole read: counts over some of the
+    /// projects, or tests counted as red decisions, would be wrong.
     public static func load(
         now: Date,
         projects: @Sendable () async -> JarvisResolved<[FactoryProject]>,
-        overview: @Sendable (String) async -> JarvisResolved<FactoryOverview>
+        overview: @Sendable (String) async -> JarvisResolved<FactoryOverview>,
+        board: @Sendable (String) async -> JarvisResolved<FactoryBoard>
     ) async throws -> JarvisDeliveryLoad {
         let list = try await read(projects)
         var failure = list.failure
         var overviews: [FactoryOverview] = []
         for project in list.value.prefix(maximumProjects) {
             let result = try await read { await overview(project.id) }
-            overviews.append(result.value)
-            failure = failure ?? result.failure
+            let labels = try await read { await board(project.id) }
+            overviews.append(result.value.markingAwaitingTests(labels.value))
+            failure = failure ?? result.failure ?? labels.failure
         }
         return JarvisDeliveryLoad(data: JarvisWidgetBuilder.delivery(now: now, overviews: overviews), failure: failure)
     }

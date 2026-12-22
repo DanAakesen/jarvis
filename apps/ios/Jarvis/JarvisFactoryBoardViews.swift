@@ -41,30 +41,43 @@ struct FactoryBoardView: View {
 
     private var strip: some View {
         let palette = design.palette
+        let needs = FactoryFloor.boardRows(from: board).filter { $0.column == .needsDan }
+        let tests = needs.filter(\.isAwaitingTest).count
+        let decisions = needs.count - tests
+        let needsTint = decisions > 0 ? palette.critical : palette.info
         return JarvisPanel(isFlush: true) {
             HStack(spacing: 0) {
                 ForEach(FactoryFloor.columnCounts(board), id: \.column) { item in
+                    let isNeeds = item.column == .needsDan && item.count > 0
+                    let split = item.column == .needsDan && tests > 0
+                        ? "\(FactoryAwaitingTest.decisions(decisions)), \(FactoryAwaitingTest.tests(tests))"
+                        : nil
                     Button { onJump(item.column) } label: {
                         VStack(spacing: theme.spacing.xxSmall) {
                             Text("\(item.count)")
                                 .jarvisType(.numMD)
-                                .foregroundStyle(item.column == .needsDan && item.count > 0 ? palette.accentInk : palette.ink)
+                                .foregroundStyle(isNeeds ? needsTint : palette.ink)
                             Text(title(item.column))
                                 .jarvisType(.micro)
                                 .foregroundStyle(palette.inkMuted)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.7)
+                            if split != nil {
+                                Text(FactoryAwaitingTest.tests(tests))
+                                    .jarvisType(.micro)
+                                    .foregroundStyle(palette.info)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+                            }
                         }
                         .padding(.vertical, theme.spacing.small)
                         .frame(maxWidth: .infinity, minHeight: JarvisFactoryLayout.stageHit)
-                        .background(
-                            item.column == .needsDan && item.count > 0 ? palette.accentSoft : Color.clear
-                        )
+                        .background(isNeeds ? needsTint.opacity(0.14) : Color.clear)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel("\(title(item.column)), \(item.count)")
+                    .accessibilityLabel("\(title(item.column)), \(item.count)" + (split.map { ", \($0)" } ?? ""))
                     .accessibilityIdentifier("factory.count.\(item.column.rawValue)")
                 }
             }
@@ -79,7 +92,7 @@ struct FactoryBoardView: View {
                 if collapsedColumns.contains(id) { collapsedColumns.remove(id) } else { collapsedColumns.insert(id) }
             } label: {
                 HStack(spacing: theme.spacing.small) {
-                    JarvisGroupHeading(title: title(id), count: rows.count, isLate: id == .needsDan)
+                    JarvisGroupHeading(title: title(id), count: rows.count, isLate: rows.contains(where: \.needsDecision))
                     Image(systemName: expanded ? JarvisFactoryGlyph.chevronDown : JarvisFactoryGlyph.chevronRight)
                         .font(JarvisFont.font(size: 11, weight: .semibold))
                         .foregroundStyle(design.palette.inkFaint)

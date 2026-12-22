@@ -19,6 +19,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
     case displayNameHomeBriefing, noBriefing
     case delivery, working, queued, doneTitle, emptyDelivery, deliveryNeedsYou, deliveryAsOf, deliveryNothingOpen
+    case toTest, testNeedsYou, testsNeedYou, toTestCount, decisionsTitle
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
     }
@@ -121,6 +122,11 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .deliveryNeedsYou: "%@ need you",
         .deliveryAsOf: "As of %@",
         .deliveryNothingOpen: "Nothing open",
+        .toTest: "To test",
+        .testNeedsYou: "%@ test needs you",
+        .testsNeedYou: "%@ tests need you",
+        .toTestCount: "%@ to test",
+        .decisionsTitle: "Decisions",
     ]
 
     public func formatted(_ argument: String, language: JarvisAppLanguage) -> String {
@@ -198,21 +204,33 @@ public enum JarvisWidgetPhrase {
         (count == 1 ? JarvisWidgetCopy.needsYouCount : .deliveryNeedsYou).formatted(String(count), language: language)
     }
 
-    /// The decision count as a line of its own. Zero is left unsaid only while the count is current; with an `asOf`
-    /// it shows, so an old "nothing" never reads as quiet.
-    public static func decisionLine(_ count: Int, asOf: String?, language: JarvisAppLanguage) -> String? {
-        guard let asOf else { return count > 0 ? needsYou(count, language: language) : nil }
-        return "\(needsYou(count, language: language)) \u{00b7} \(asOf)"
+    /// What waits on Dan, with tests named apart from decisions so they never read as red decisions: "2 need you",
+    /// "3 tests need you" or "1 decision · 3 tests".
+    public static func needsYou(_ decisions: Int, tests: Int, language: JarvisAppLanguage) -> String {
+        guard tests > 0 else { return needsYou(decisions, language: language) }
+        guard decisions > 0 else {
+            return (tests == 1 ? JarvisWidgetCopy.testNeedsYou : .testsNeedYou).formatted(String(tests), language: language)
+        }
+        return "\(FactoryAwaitingTest.decisions(decisions)) \u{00b7} \(FactoryAwaitingTest.tests(tests))"
     }
 
-    /// The Factory's one line on the Lock Screen: decisions first, else failed tasks, else paused or stuck ones. Nil
-    /// only while the figures are current and there is none of the three.
+    /// The decision and test counts as a line of their own. Zero is left unsaid only while the count is current; with
+    /// an `asOf` it shows, so an old "nothing" never reads as quiet.
+    public static func decisionLine(
+        _ count: Int, tests: Int = 0, asOf: String?, language: JarvisAppLanguage
+    ) -> String? {
+        guard let asOf else { return count + tests > 0 ? needsYou(count, tests: tests, language: language) : nil }
+        return "\(needsYou(count, tests: tests, language: language)) \u{00b7} \(asOf)"
+    }
+
+    /// The Factory's one line on the Lock Screen: decisions first, else failed tasks, else paused or stuck ones, else
+    /// tests. Nil only while the figures are current and there is none of these.
     public static func factoryAttention(
         _ data: JarvisFactoryWidgetData, asOf: String?, language: JarvisAppLanguage
     ) -> String? {
         let decisions = data.count(.awaiting), failed = data.count(.failed), waiting = data.count(.waiting)
         guard decisions == 0, failed + waiting > 0 else {
-            return decisionLine(decisions, asOf: asOf, language: language)
+            return decisionLine(decisions, tests: data.count(.test), asOf: asOf, language: language)
         }
         let name: JarvisWidgetCopy = failed > 0 ? .failed : .waiting
         let line = "\(failed > 0 ? failed : waiting) \(name.text(language: language).lowercased())"
@@ -229,7 +247,8 @@ public enum JarvisWidgetPhrase {
 
     /// The Home "Now" phrase: what needs you first, then runs in progress, otherwise "All quiet".
     public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
-        if data.approvals > 0 { return needsYou(data.approvals, language: language) }
+        let tests = data.tests ?? 0
+        if data.approvals + tests > 0 { return needsYou(data.approvals, tests: tests, language: language) }
         if data.running > 0 {
             return "\(data.running) \(label(data.running, one: .runOne, many: .runMany, language: language))"
         }
@@ -275,12 +294,21 @@ public enum JarvisWidgetPhrase {
             : JarvisWidgetCopy.hoursMinutesShort.formatted(String(minutes / 60), String(rest), language: language)
     }
 
-    /// "2 running · 1 review · 0 failed".
+    /// The test count where only one short phrase fits.
+    public static func toTest(_ count: Int, language: JarvisAppLanguage) -> String {
+        JarvisWidgetCopy.toTestCount.formatted(String(count), language: language)
+    }
+
+    /// "2 running · 1 review · 0 failed". Tests are named first and the zeros then give way, so the line still fits.
     public static func factoryCounts(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> String {
-        String(
+        let counts = String(
             format: JarvisWidgetCopy.factoryCounts.text(language: language),
             data.count(.running), data.count(.review), data.count(.failed)
         )
+        let tests = data.count(.test)
+        guard tests > 0 else { return counts }
+        let busy = counts.components(separatedBy: " \u{00b7} ").filter { !$0.hasPrefix("0 ") }
+        return ([toTest(tests, language: language)] + busy).joined(separator: " \u{00b7} ")
     }
 
     /// A task's time of day, or its date when it has none.

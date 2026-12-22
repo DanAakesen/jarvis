@@ -11,11 +11,19 @@ struct JarvisHomeSmallWidgetView: View {
         VStack(spacing: 0) {
             JarvisWidgetHeader(
                 title: "Jarvis",
-                trailing: JarvisWidgetAgenda.needsYou(entry),
-                trailingIsAccent: true
+                trailing: JarvisWidgetAgenda.shortNeedsYou(entry),
+                trailingIsAccent: true,
+                trailingColour: JarvisWidgetAgenda.needsYouColour(entry)
             )
             Spacer(minLength: 0)
             JarvisWidgetMark(size: 44)
+            if let tests = JarvisWidgetAgenda.testsBesideDecisions(entry) {
+                Text(tests)
+                    .font(JarvisWidgetType.text(11.5))
+                    .foregroundStyle(JarvisWidgetTone.info)
+                    .lineLimit(1)
+                    .padding(.top, 4)
+            }
             if let age = JarvisWidgetAgenda.decisionsAsOf(entry) {
                 Text(age)
                     .font(JarvisWidgetType.text(11.5))
@@ -114,7 +122,7 @@ struct JarvisHomeMediumWidgetView: View {
             }
             .frame(maxHeight: .infinity, alignment: .top)
             if let line = JarvisWidgetAgenda.decisionLine(entry) {
-                JarvisWidgetFooter(text: line)
+                JarvisWidgetFooter(text: line, colour: JarvisWidgetAgenda.needsYouColour(entry))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -187,7 +195,8 @@ struct JarvisHomeLargeWidgetView: View {
                     ? JarvisWidgetAgenda.longDay(entry.date, language: language)
                     : JarvisWidgetAgenda.shortDay(entry.date, language: language),
                 trailing: JarvisWidgetAgenda.decisionLine(entry),
-                trailingIsAccent: true
+                trailingIsAccent: true,
+                trailingColour: JarvisWidgetAgenda.needsYouColour(entry)
             )
             JarvisWidgetDivider()
             JarvisAgendaSection(state: entry.agenda, language: language) { data in

@@ -128,6 +128,8 @@ public struct JarvisColorTokens: Equatable, Sendable {
     public var fillControl, fillSelected, fillField: JarvisRGBA
     public var data1, data2, data3, data4, data5, data6, track: JarvisRGBA
     public var positive, caution, critical, focus, scrim: JarvisRGBA
+    /// The fixed status blue for things waiting on a test. It does not follow the theme, so it never reads as red.
+    public var info: JarvisRGBA
 
     /// The chart series in their fixed order: `data-1`, `data-2`, `data-3`, `data-5`, then the neutrals.
     public var series: [JarvisRGBA] { [data1, data2, data3, data5, data4, data6] }
@@ -145,7 +147,7 @@ public struct JarvisColorTokens: Equatable, Sendable {
         fillSelected = color("fill-selected"); fillField = color("fill-field"); data1 = color("data-1")
         data2 = color("data-2"); data3 = color("data-3"); data4 = color("data-4"); data5 = color("data-5")
         data6 = color("data-6"); track = color("track"); positive = color("positive"); caution = color("caution")
-        critical = color("critical"); focus = color("focus"); scrim = color("scrim")
+        critical = color("critical"); focus = color("focus"); scrim = color("scrim"); info = color("info")
     }
 }
 
@@ -240,7 +242,9 @@ public struct JarvisTypeStyle: Equatable, Sendable {
 public enum JarvisDesignTokens {
     public static func colors(theme: JarvisThemeID, mode: JarvisThemeMode) -> JarvisColorTokens {
         let id = (theme == .custom ? JarvisThemeID.orange : theme).rawValue + "-" + mode.rawValue
-        return JarvisColorTokens(table[id] ?? table["orange-dark"] ?? [:])
+        var values = table[id] ?? table["orange-dark"] ?? [:]
+        values["info"] = mode == .dark ? "#5f9ff9" : "#286bc6"
+        return JarvisColorTokens(values)
     }
 
     // MARK: Type (Geist and Geist Mono)

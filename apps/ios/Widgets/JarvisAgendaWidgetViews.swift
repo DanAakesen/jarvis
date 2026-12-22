@@ -4,13 +4,35 @@ import WidgetKit
 
 /// Small pure helpers the calendar and task widgets share: what to list, what is late, and the short lines.
 enum JarvisWidgetAgenda {
-    /// "1 needs you" when approvals or decisions wait, otherwise nothing. Once the count is not current it shows
-    /// even at zero.
+    /// "1 needs you" when decisions or tests wait, otherwise nothing. Once the count is not current it shows even at
+    /// zero.
     static func needsYou(_ entry: JarvisWidgetEntry) -> String? {
-        guard case .content(let data, _) = entry.home, data.approvals > 0 || decisionsAsOf(entry) != nil else {
+        guard case .content(let data, _) = entry.home,
+              data.approvals + (data.tests ?? 0) > 0 || decisionsAsOf(entry) != nil else {
             return nil
         }
-        return JarvisWidgetPhrase.needsYou(data.approvals, language: entry.language)
+        return JarvisWidgetPhrase.needsYou(data.approvals, tests: data.tests ?? 0, language: entry.language)
+    }
+
+    /// The small card's header has room for one short phrase: the decisions, else the tests.
+    static func shortNeedsYou(_ entry: JarvisWidgetEntry) -> String? {
+        guard case .content(let data, _) = entry.home, data.approvals == 0, (data.tests ?? 0) > 0 else {
+            return needsYou(entry)
+        }
+        return JarvisWidgetPhrase.toTest(data.tests ?? 0, language: entry.language)
+    }
+
+    /// The tests the small card's header leaves out because decisions have it.
+    static func testsBesideDecisions(_ entry: JarvisWidgetEntry) -> String? {
+        guard case .content(let data, _) = entry.home, data.approvals > 0, (data.tests ?? 0) > 0 else { return nil }
+        return JarvisWidgetPhrase.toTest(data.tests ?? 0, language: entry.language)
+    }
+
+    /// Red while a decision waits, blue while only tests do, else the view's own colour.
+    static func needsYouColour(_ entry: JarvisWidgetEntry) -> Color? {
+        guard case .content(let data, _) = entry.home else { return nil }
+        if data.approvals > 0 { return JarvisWidgetTone.critical }
+        return (data.tests ?? 0) > 0 ? JarvisWidgetTone.info : nil
     }
 
     /// "As of 12:00" once the decision count is not current.
@@ -22,7 +44,9 @@ enum JarvisWidgetAgenda {
     /// The count and, when it is not current, its age, as one line.
     static func decisionLine(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, _) = entry.home else { return nil }
-        return JarvisWidgetPhrase.decisionLine(data.approvals, asOf: decisionsAsOf(entry), language: entry.language)
+        return JarvisWidgetPhrase.decisionLine(
+            data.approvals, tests: data.tests ?? 0, asOf: decisionsAsOf(entry), language: entry.language
+        )
     }
 
     /// Today's timed entries, keeping one finished entry for context and the ones that are still to come.

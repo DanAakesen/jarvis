@@ -224,6 +224,8 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         case running, awaiting, review, failed
         /// Paused or stopped for a technical reason: it is not waiting for a decision, so it is never counted as one.
         case waiting
+        /// Work waiting for Dan's test: never a decision, running work or a failure.
+        case test
     }
 
     /// An immediate action a widget button may perform. Anything needing details or a dialog is not listed here.
@@ -260,6 +262,8 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     /// Every paused or technically stopped task, also beyond the stored rows. Absent in snapshots written before it
     /// was stored; those only have the rows to count.
     public var waiting: Int?
+    /// Work waiting for Dan's test, also beyond the stored rows. Absent in snapshots written before it was stored.
+    public var tests: Int?
     /// Tasks finished on each of the last seven days, oldest first.
     public var doneLast7Days: [Int]
     public var tasks: [Task]
@@ -274,7 +278,8 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         failed: Int,
         waiting: Int? = nil,
         doneLast7Days: [Int],
-        tasks: [Task]
+        tasks: [Task],
+        tests: Int? = nil
     ) {
         let days = JarvisWidgetSnapshot.days
         self.generatedAt = generatedAt
@@ -285,13 +290,16 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         self.review = max(review, 0)
         self.failed = max(failed, 0)
         self.waiting = waiting.map { max($0, 0) }
+        self.tests = tests.map { max($0, 0) }
         let tail = Array(doneLast7Days.map { max($0, 0) }.suffix(days))
         self.doneLast7Days = Array(repeating: 0, count: days - tail.count) + tail
         self.tasks = Array(tasks.prefix(5))
     }
 
     public var doneTotal: Int { doneLast7Days.reduce(0, +) }
-    public var isEmpty: Bool { running + awaiting + review + failed == 0 && doneTotal == 0 && tasks.isEmpty }
+    public var isEmpty: Bool {
+        running + awaiting + review + failed + count(.test) == 0 && doneTotal == 0 && tasks.isEmpty
+    }
 
     public func count(_ status: Status) -> Int {
         switch status {
@@ -300,6 +308,7 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         case .review: review
         case .failed: failed
         case .waiting: waiting ?? tasks.filter { $0.status == .waiting }.count
+        case .test: tests ?? 0
         }
     }
 }
@@ -377,12 +386,15 @@ public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
     public var isStale: Bool?
     public var approvals: Int
     public var running: Int
+    /// Work waiting for Dan's test, counted apart from `approvals`.
+    public var tests: Int?
 
-    public init(generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int) {
+    public init(generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int, tests: Int? = nil) {
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.approvals = max(approvals, 0)
         self.running = max(running, 0)
+        self.tests = tests.map { max($0, 0) }
     }
 }
 

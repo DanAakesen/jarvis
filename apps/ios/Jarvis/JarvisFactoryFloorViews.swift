@@ -170,16 +170,17 @@ struct FactoryChipRow: View {
 
 /// Says that a filter or search is hiding tasks that need the owner, and clears the filter when tapped.
 struct FactoryHiddenNeedsLine: View {
-    let count: Int
+    let decisions: Int
+    let tests: Int
     let onClear: () -> Void
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         Button(action: onClear) {
-            Text(count == 1 ? "1 needs you, hidden by filter. Show all." : "\(count) need you, hidden by filter. Show all.")
+            Text(FactoryAwaitingTest.hiddenLine(decisions: decisions, tests: tests))
                 .font(JarvisFont.font(size: 13, weight: .medium))
-                .foregroundStyle(design.palette.caution)
+                .foregroundStyle(decisions > 0 ? design.palette.critical : design.palette.info)
                 .multilineTextAlignment(.leading)
                 .padding(.horizontal, theme.spacing.xSmall)
                 .frame(maxWidth: .infinity, minHeight: JarvisFactoryLayout.closeTouch, alignment: .leading)
@@ -241,16 +242,17 @@ struct FactoryFloorView: View {
             FactoryKpiStrip(cells: [
                 FactoryKpiCell(
                     id: "running", label: "On the line", value: "\(summary.running)",
-                    detail: "\(summary.coding) coding"
+                    lines: [.init("\(summary.coding) coding")]
                 ),
                 FactoryKpiCell(
                     id: "needs", label: "Needs you", value: "\(summary.needsYou)",
-                    detail: "\(summary.failing) failing", isAlert: summary.needsYou > 0
+                    lines: needsLines(summary),
+                    valueTone: summary.decisions > 0 ? .alert : summary.tests > 0 ? .test : .plain
                 ),
                 FactoryKpiCell(
-                    id: "merged", label: "Merged today", value: "\(summary.mergedToday)", detail: "Deploying —"
+                    id: "merged", label: "Merged today", value: "\(summary.mergedToday)", lines: [.init("Deploying —")]
                 ),
-                FactoryKpiCell(id: "cost", label: "Cost today", value: "—", detail: "Unavailable"),
+                FactoryKpiCell(id: "cost", label: "Cost today", value: "—", lines: [.init("Unavailable")]),
             ])
             if all.isEmpty {
                 JarvisEmptyState(
@@ -273,11 +275,15 @@ struct FactoryFloorView: View {
                 if shown.needsYou.isEmpty && shown.running.isEmpty {
                     FactoryQuietLine(text: copy.text(.noSearchResults))
                 } else {
-                    group(title: "Needs you", rows: shown.needsYou, emptyText: isFiltering ? nil : "Nothing is waiting on you.", isLate: true)
+                    group(
+                        title: "Needs you", rows: shown.needsYou,
+                        emptyText: isFiltering ? nil : "Nothing is waiting on you.",
+                        isLate: shown.needsYou.contains(where: \.needsDecision)
+                    )
                     group(title: copy.text(.running), rows: shown.running, emptyText: isFiltering ? nil : "Nothing is running right now.")
                 }
-                let hidden = every.needsYou.count - shown.needsYou.count
-                if hidden > 0 { FactoryHiddenNeedsLine(count: hidden, onClear: onClearFilters) }
+                let hidden = every.needsYou.filter { row in !shown.needsYou.contains { $0.id == row.id } }
+                if !hidden.isEmpty { hiddenLine(hidden) }
             }
             if let delivery {
                 FactoryDeliveryView(
@@ -291,6 +297,24 @@ struct FactoryFloorView: View {
                 .accessibilityIdentifier("factory.delivery.unavailable")
             }
         }
+    }
+
+    private func needsLines(_ summary: FactoryFloorSummary) -> [FactoryKpiCell.Line] {
+        guard summary.tests > 0 else { return [.init("\(summary.failing) failing")] }
+        var lines: [FactoryKpiCell.Line] = [
+            .init(FactoryAwaitingTest.decisions(summary.decisions), tone: summary.decisions > 0 ? .alert : .quiet),
+            .init(FactoryAwaitingTest.tests(summary.tests), tone: .test),
+        ]
+        if summary.failing > 0 { lines.append(.init("\(summary.failing) failing")) }
+        return lines
+    }
+
+    private func hiddenLine(_ rows: [FactoryFloorRow]) -> FactoryHiddenNeedsLine {
+        FactoryHiddenNeedsLine(
+            decisions: rows.filter(\.needsDecision).count,
+            tests: rows.filter(\.isAwaitingTest).count,
+            onClear: onClearFilters
+        )
     }
 
     @ViewBuilder
@@ -328,7 +352,7 @@ struct FactoryTasksView: View {
         let shown = FactoryFloor.taskRows(
             from: board, search: searchText, state: FactoryTaskState(rawValue: selectedState)
         )
-        let hidden = all.filter(\.needsYou).count - shown.filter(\.needsYou).count
+        let hidden = all.filter { row in row.needsYou && !shown.contains { $0.id == row.id } }
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             if all.isEmpty {
                 JarvisEmptyState(
@@ -339,7 +363,7 @@ struct FactoryTasksView: View {
                 FactoryChipRow(
                     options: [FactoryChipRow.Option(id: "", title: "\(copy.text(.all)) \(all.count)")]
                         + FactoryTaskState.allCases.compactMap { state -> FactoryChipRow.Option? in
-                            let count = all.filter { $0.card.task?.state == state }.count
+                            let count = all.filter { !$0.isAwaitingTest && $0.card.task?.state == state }.count
                             return count > 0
                                 ? FactoryChipRow.Option(id: state.rawValue, title: "\(copy.state(state)) \(count)")
                                 : nil
@@ -354,7 +378,13 @@ struct FactoryTasksView: View {
                     JarvisGroupHeading(title: "Tasks", count: shown.count)
                     FactoryTaskRows(rows: shown, context: context, expandedTaskID: $expandedTaskID)
                 }
-                if hidden > 0 { FactoryHiddenNeedsLine(count: hidden, onClear: onClearFilters) }
+                if !hidden.isEmpty {
+                    FactoryHiddenNeedsLine(
+                        decisions: hidden.filter(\.needsDecision).count,
+                        tests: hidden.filter(\.isAwaitingTest).count,
+                        onClear: onClearFilters
+                    )
+                }
             }
         }
     }

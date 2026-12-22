@@ -303,7 +303,7 @@ public enum JarvisFactoryPresentation {
         let issueNumber = normalizedSearch.hasPrefix("#")
             ? Int(normalizedSearch.dropFirst())
             : nil
-        return columns
+        let matched = columns
             .sorted { order(of: $0.id) < order(of: $1.id) }
             .flatMap { column in
                 column.cards.compactMap { card -> (FactoryBoardColumnID, FactoryBoardCard)? in
@@ -312,7 +312,7 @@ public enum JarvisFactoryPresentation {
                         let workerAgent = FactoryAgent(rawValue: card.issue.worker?.lowercased() ?? "")
                         if taskAgent != agent && workerAgent != agent { return nil }
                     }
-                    if let state, card.task?.state != state { return nil }
+                    if let state, card.task?.state != state || FactoryAwaitingTest.marks(card.issue) { return nil }
                     if !normalizedSearch.isEmpty {
                         if normalizedSearch.hasPrefix("#") {
                             guard issueNumber == card.issue.number else { return nil }
@@ -323,6 +323,14 @@ public enum JarvisFactoryPresentation {
                     return (column.id, card)
                 }
             }
+        // Tests move into Needs Dan wherever the server put them, after the decisions; the rest keeps its order.
+        return matched.enumerated()
+            .map { offset, row in
+                let isTest = FactoryAwaitingTest.marks(row.1.issue)
+                return (offset: offset, isTest: isTest, column: isTest ? .needsDan : row.0, card: row.1)
+            }
+            .sorted { (order(of: $0.column), $0.isTest ? 1 : 0, $0.offset) < (order(of: $1.column), $1.isTest ? 1 : 0, $1.offset) }
+            .map { (column: $0.column, card: $0.card) }
     }
 
     public static func defaultCollapsedColumns() -> Set<FactoryBoardColumnID> {

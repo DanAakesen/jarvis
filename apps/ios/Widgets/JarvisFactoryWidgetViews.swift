@@ -5,6 +5,15 @@ import WidgetKit
 
 private let statusOrder: [JarvisFactoryWidgetData.Status] = [.running, .awaiting, .review, .failed, .waiting]
 
+/// Six rows do not fit the smallest widget, so beside a test row one empty row gives way.
+private func statuses(_ data: JarvisFactoryWidgetData) -> [JarvisFactoryWidgetData.Status] {
+    guard data.count(.test) > 0 else { return statusOrder }
+    let givesWay: [JarvisFactoryWidgetData.Status] = [.waiting, .review, .failed, .running]
+    let empty = givesWay.first { data.count($0) == 0 }
+    let withTests: [JarvisFactoryWidgetData.Status] = [.running, .awaiting, .test, .review, .failed, .waiting]
+    return withTests.filter { $0 != empty }
+}
+
 /// "As of 12:00" once the figures are not current.
 private func asOf(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry) -> String? {
     JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
@@ -13,21 +22,32 @@ private func asOf(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWid
 /// "0 need you · As of 12:00" under the task rows once the figures are not current. While they are, the rows say it.
 private func agedDecisionLine(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry) -> String? {
     asOf(data, stale: stale, entry: entry).flatMap {
-        JarvisWidgetPhrase.decisionLine(data.count(.awaiting), asOf: $0, language: entry.language)
+        JarvisWidgetPhrase.decisionLine(
+            data.count(.awaiting), tests: data.count(.test), asOf: $0, language: entry.language
+        )
     }
 }
 
-private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy {
+/// Beside a test row "Needs you" is named "Decisions", so the two do not read as the same thing.
+private func title(_ status: JarvisFactoryWidgetData.Status, in data: JarvisFactoryWidgetData) -> JarvisWidgetCopy {
     switch status {
     case .running: .running
-    case .awaiting: .awaiting
+    case .awaiting: data.count(.test) > 0 ? .decisionsTitle : .awaiting
+    case .test: .toTest
     case .review: .review
     case .failed: .failed
     case .waiting: .waiting
     }
 }
 
-/// Status list (small): five rows with a dot, label and count.
+private func countColour(_ status: JarvisFactoryWidgetData.Status, _ count: Int) -> Color {
+    switch status {
+    case .awaiting, .test, .failed: count > 0 ? JarvisWidgetPalette.status(status) : JarvisWidgetTone.ink
+    case .running, .review, .waiting: JarvisWidgetTone.ink
+    }
+}
+
+/// Status list (small): one row per status with a dot, label and count.
 struct JarvisFactoryStatusWidgetView: View {
     let entry: JarvisWidgetEntry
 
@@ -35,16 +55,16 @@ struct JarvisFactoryStatusWidgetView: View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
             // The rows spread over the height; the small gap lets all five fit the smallest widget.
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: statuses(data).count > 5 ? 0 : 2) {
                 JarvisWidgetHeader(
                     title: JarvisWidgetCopy.factory.text(language: language),
                     trailing: asOf(data, stale: stale, entry: entry)
                 )
-                ForEach(statusOrder, id: \.self) { status in
+                ForEach(statuses(data), id: \.self) { status in
                     HStack(spacing: 8) {
                         Circle().fill(JarvisWidgetPalette.status(status)).frame(width: 7, height: 7)
                             .accessibilityHidden(true)
-                        Text(title(status).text(language: language))
+                        Text(title(status, in: data).text(language: language))
                             .font(JarvisWidgetType.text(12))
                             .foregroundStyle(JarvisWidgetTone.ink)
                             .lineLimit(1)
@@ -52,7 +72,7 @@ struct JarvisFactoryStatusWidgetView: View {
                         Spacer(minLength: 2)
                         Text("\(data.count(status))")
                             .font(JarvisWidgetType.text(14, .semibold))
-                            .foregroundStyle(status == .failed && data.count(status) > 0 ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
+                            .foregroundStyle(countColour(status, data.count(status)))
                     }
                     .frame(maxHeight: .infinity)
                     .accessibilityElement(children: .combine)

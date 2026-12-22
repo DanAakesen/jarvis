@@ -3,8 +3,8 @@ import SwiftUI
 
 /// The delivery overview on the Floor (#2688): every piece of work GitHub knows about, with its priority, area and
 /// the seven steps from queued to released. The backend reconciles the Factory board, the task records, checks and
-/// the release record, so nothing here is worked out on the phone. Green is done, yellow is working, grey is queued
-/// and red appears only when Dan has to act or decide.
+/// the release record. Only the test labels are read on the phone. Green is done, yellow is working, grey is queued,
+/// red appears only when Dan has a decision and blue marks work waiting for his test.
 struct FactoryDeliveryView: View {
     let overview: FactoryOverview
     /// The last read failed, so `overview` is an older copy.
@@ -30,11 +30,11 @@ struct FactoryDeliveryView: View {
         return FactoryOverviewCopy.freshness(isLastAvailable: isLastAvailable, isStale: isStale, checked: checked)
     }
 
-    /// Rows that need Dan are always shown; the rest fill the first places.
+    /// Rows that need Dan, to decide or to test, are always shown; the rest fill the first places.
     private var visible: [FactoryOverviewItem] {
         if showsAll { return overview.items }
         return overview.items.enumerated()
-            .filter { $0.offset < Self.collapsedLimit || $0.element.tone == .needsDan }
+            .filter { $0.offset < Self.collapsedLimit || $0.element.tone == .needsDan || $0.element.tone == .test }
             .map(\.element)
     }
 
@@ -88,10 +88,11 @@ struct FactoryDeliveryView: View {
     }
 }
 
-/// The four counts as passive tags: the dot and the words say the state, so colour never carries it alone. Red only
-/// shows while something needs Dan.
+/// The counts as passive tags: the dot and the words say the state, so colour never carries it alone. Red only
+/// shows while Dan has a decision; work waiting for his test is blue and counted apart.
 struct FactoryDeliveryCounts: View {
     let needsDan: Int
+    let tests: Int
     let working: Int
     let queued: Int
     let done: Int
@@ -100,11 +101,15 @@ struct FactoryDeliveryCounts: View {
     @Environment(\.jarvisTheme) private var theme
 
     init(counts: FactoryOverview.Counts) {
-        self.init(needsDan: counts.needsDan, working: counts.working, queued: counts.queued, done: counts.done)
+        self.init(
+            needsDan: counts.needsDan, tests: counts.tests ?? 0, working: counts.working, queued: counts.queued,
+            done: counts.done
+        )
     }
 
-    init(needsDan: Int, working: Int, queued: Int, done: Int, wraps: Bool = false) {
+    init(needsDan: Int, tests: Int = 0, working: Int, queued: Int, done: Int, wraps: Bool = false) {
         self.needsDan = needsDan
+        self.tests = tests
         self.working = working
         self.queued = queued
         self.done = done
@@ -137,7 +142,12 @@ struct FactoryDeliveryCounts: View {
     }
 
     @ViewBuilder private var active: some View {
-        JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: "\(needsDan) need you")
+        if tests > 0 {
+            JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: FactoryAwaitingTest.decisions(needsDan))
+            JarvisStatusTag(tone: .info, title: FactoryAwaitingTest.tests(tests))
+        } else {
+            JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: "\(needsDan) need you")
+        }
         JarvisStatusTag(tone: .warn, title: "\(working) working")
     }
 
@@ -294,6 +304,7 @@ private extension FactoryOverviewTone {
     var dot: JarvisStatusDot.Tone {
         switch self {
         case .needsDan: .bad
+        case .test: .info
         case .working: .warn
         case .queued: .neutral
         case .done: .ok
@@ -306,6 +317,7 @@ private extension FactoryOverviewStep.State {
         switch self {
         case .complete: .ok
         case .current: .warn
+        case .test: .info
         case .needsDan: .bad
         case .pending: .off
         case .unknown: .neutral
@@ -316,6 +328,7 @@ private extension FactoryOverviewStep.State {
         switch self {
         case .complete: "Done"
         case .current: "Now"
+        case .test: "Ready to test"
         case .needsDan: "Needs you"
         case .pending: "Waiting"
         case .unknown: "Not confirmed"
