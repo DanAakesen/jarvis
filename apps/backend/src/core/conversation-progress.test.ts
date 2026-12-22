@@ -5,6 +5,9 @@ import type { ConversationAgent, ConversationAgentChunk, ConversationAgentInput 
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import type { SubmissionReceipt } from './conversation-submissions.js';
+import { createProactiveConversationContext } from '../proactive/conversation-context.js';
+import { savedBindings, type SavedMessage } from '../proactive/conversation-selections.testkit.js';
+import { registerPushRoutes } from '../push/routes.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const apps: ReturnType<typeof buildApp>[] = [];
@@ -197,8 +200,8 @@ describe('chat progress events', () => {
     const ref = (revision: string) => ({ kind: 'finding' as const, id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: revision.repeat(64) });
     const attached = { data: { kind: 'capture', title: 'Greenhouse idea' }, captureId: 'abcdef0123456789' };
     const other = { data: { kind: 'finding', title: 'Flight check-in' }, finding: { itemId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', material: 'm' } };
-    const savedAttached = { kind: 'capture', id: attached.captureId };
-    const savedOther = { kind: 'finding', id: other.finding.itemId, finding: other.finding };
+    const savedAttached = { kind: 'capture', id: attached.captureId, title: attached.data.title };
+    const savedOther = { kind: 'finding', id: other.finding.itemId, title: other.data.title, finding: other.finding };
     const resolveSubject = vi.fn(async (input: { revision: string }) => {
       if (input.revision.startsWith('e')) throw new Error('vault down');
       return input.revision.startsWith('a') ? attached : input.revision.startsWith('c') ? other : 'stale' as const;
@@ -331,5 +334,104 @@ describe('chat progress events', () => {
     expect(await steered({}, {})).toBe(202);
     expect(read.mock.calls).toEqual([[owner], [owner]]);
     expect(bindTurn).not.toHaveBeenCalled();
+  });
+
+  it('shows in history exactly the item "this" would mean, through replacement, removal, restart and expiry', async () => {
+    const messages: Array<SavedMessage & { channel: 'chat'; text: string }> = [];
+    let ahead = 0;
+    let lookupFails = false;
+    const clock = () => new Date(Date.now() + ahead);
+    const store = {
+      getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: id === '6' ? new Date() : null }),
+      getMessageSessionId: async () => '7',
+      addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
+        const message = { id: String(messages.length + 1), sessionId: input.sessionId, channel: 'chat' as const,
+          role: input.role, text: input.text, model: input.model, at: clock(), inboxSubject: input.inboxSubject };
+        messages.push(message);
+        return message;
+      },
+      getHistory: async ({ sessionId }: { sessionId?: string }) => ({
+        messages: messages.filter((message) => !sessionId || message.sessionId === sessionId)
+          .map((message) => ({ ...message, language: 'en', interrupted: false, voiceMinutes: null, toolCalls: [], attachments: [] })),
+        nextCursor: null,
+      }),
+      getDanMessagesAfter: async () => [],
+      getDanMessageIdBySourceItemId: async () => null,
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+    const a = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const b = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const resolveSubject = async ({ id }: { id: string }) => ({
+      data: { title: id === a ? 'Renew passport' : 'Flight check-in' }, finding: { itemId: id, material: 'm' },
+    });
+    const bindings = savedBindings(() => messages);
+    // A new app and context on the same saved messages is a restarted process.
+    const start = () => {
+      const context = createProactiveConversationContext(
+        config.auth.ownerObjectId,
+        { async get() { return undefined; } },
+        { async read() { return undefined; }, async select() { return true; }, async clear() { return false; }, async markAsked() {},
+          removeBindings: bindings.removeBindings,
+          async binding(messageId, since) {
+            if (lookupFails) throw new Error('database unavailable');
+            return bindings.binding(messageId, since);
+          } },
+        undefined,
+        clock,
+      );
+      const app = buildApp(config, undefined, {
+        modules: [createConversationModule()],
+        auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+        conversationStore: store, piAgent: { stream: async function* () { yield 'ok'; } },
+        proactiveConversationContext: context,
+        proactiveInboxView: { resolveSubject } as never,
+      });
+      registerPushRoutes(app, true, () => ({ store: {} as never, publicOrigin: 'https://jarvis.test' }));
+      apps.push(app);
+      return app;
+    };
+    let app = start();
+    const headers = { authorization: 'Bearer a.b.c' };
+    const history = async (query = '?sessionId=7') => {
+      const response = await app.inject({ method: 'GET', url: `/conversation/history${query}`, headers });
+      expect(response.statusCode).toBe(200);
+      return response.json() as { currentInboxSubject?: { id: string; title: string; attachedAt: string; expiresAt: string } | null };
+    };
+    const current = async (query?: string) => (await history(query)).currentInboxSubject;
+    const send = async (id?: string) => expect((await app.inject({
+      method: 'POST', url: '/conversation/sessions/7/turns', headers,
+      payload: id ? { subjectText: 'Why this?', inboxSubject: { kind: 'finding', id, revision: 'a'.repeat(64) } }
+        : { text: 'And then?', inboxSubject: null },
+    })).statusCode).toBe(200);
+    const remove = async (id: string) => (await app.inject({ method: 'DELETE', url: `/proactive/items/${id}/conversation`, headers })).statusCode;
+
+    expect(await current()).toBeNull();
+    await send(a);
+    const attached = await current();
+    expect(attached).toMatchObject({ sessionId: '7', kind: 'finding', id: a, title: 'Renew passport' });
+    expect(Date.parse(attached!.expiresAt) - Date.parse(attached!.attachedAt)).toBe(86_400_000);
+    await send();
+    expect(await current()).toEqual(attached);
+    expect(await current('')).toEqual(attached);
+    expect(await current('?sessionId=8')).toBeNull();
+    expect(await current('?sessionId=6')).toBeNull();
+    expect(await history('?sessionId=7&before=99')).not.toHaveProperty('currentInboxSubject');
+
+    await send(b);
+    expect(await current()).toMatchObject({ id: b, title: 'Flight check-in' });
+    expect(await remove(a)).toBe(204);
+    expect(await current()).toMatchObject({ id: b });
+
+    lookupFails = true;
+    expect(await history()).not.toHaveProperty('currentInboxSubject');
+    lookupFails = false;
+
+    expect(await remove(b)).toBe(204);
+    app = start();
+    expect(await current()).toBeNull();
+
+    await send(a);
+    ahead = 86_400_000;
+    expect(await current()).toBeNull();
   });
 });

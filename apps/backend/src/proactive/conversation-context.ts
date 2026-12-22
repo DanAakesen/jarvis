@@ -20,12 +20,21 @@ export interface OpenedFindingSnapshot {
 export interface InboxSubjectBinding {
   readonly kind: 'finding' | 'capture';
   readonly id: string;
+  /** As Dan saw it when attaching, so a client can show it again without another read. */
+  readonly title?: string;
   /** The finding and its content as Dan attached it. Absent for a note with no finding. */
   readonly finding?: { readonly itemId: string; readonly material: string };
   /** Dan removed it: it is no longer context, and nothing older takes its place. */
   readonly removed?: boolean;
 }
 export type BoundInboxSubject = InboxSubjectBinding & { readonly acceptedAt: Date };
+export interface CurrentInboxSubject {
+  readonly kind: InboxSubjectBinding['kind'];
+  readonly id: string;
+  readonly title: string | null;
+  readonly attachedAt: Date;
+  readonly expiresAt: Date;
+}
 export interface ConversationSelectionStore {
   read(): Promise<ConversationSelection | undefined>;
   select(selection: ConversationSelection): Promise<boolean>;
@@ -47,8 +56,11 @@ export interface AttachedSubject {
 export function inboxSubjectInput(subject: AttachedSubject | null | undefined): { inboxSubject?: InboxSubjectBinding } {
   const id = subject?.captureId ?? subject?.finding?.itemId;
   if (!subject || !id) return {};
-  const { captureId, finding } = subject;
-  return { inboxSubject: { kind: captureId ? 'capture' : 'finding', id, ...(finding ? { finding } : {}) } };
+  const { captureId, finding, data } = subject;
+  const title = typeof data.title === 'string' ? [...data.title].slice(0, 200).join('') : undefined;
+  return { inboxSubject: {
+    kind: captureId ? 'capture' : 'finding', id, ...(title ? { title } : {}), ...(finding ? { finding } : {}),
+  } };
 }
 export interface ProactiveConversationContext {
   select(owner: string, itemId: string): Promise<boolean>;
@@ -64,6 +76,8 @@ export interface ProactiveConversationContext {
   openedFinding?(owner: string, messageId?: string): Promise<OpenedFindingSnapshot | undefined>;
   /** This turn's client shows what is attached, so its tools never fall back to the hidden selection. */
   bindTurn?(messageId: string): () => void;
+  /** The attached item a next message after this one would carry; null when none, removed or expired. */
+  currentSubject?(owner: string, messageId: string): Promise<CurrentInboxSubject | null>;
   subscribe(listener: () => Promise<void>): () => void;
 }
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
@@ -253,6 +267,16 @@ export function createProactiveConversationContext(
     bindTurn(messageId) {
       attachmentTurns.add(messageId);
       return () => { attachmentTurns.delete(messageId); };
+    },
+    async currentSubject(owner, messageId) {
+      if (!owned(owner)) return null;
+      const bound = await selections.binding(messageId, boundSince());
+      if (!bound || bound.removed) return null;
+      const { kind, id, title, acceptedAt } = bound;
+      return {
+        kind, id, title: title ?? null, attachedAt: acceptedAt,
+        expiresAt: new Date(acceptedAt.getTime() + lifetimeMs),
+      };
     },
     async openedFinding(owner, messageId) {
       if (!owned(owner)) return undefined;

@@ -278,6 +278,21 @@ describe('proactive conversation context', () => {
     expect(await say()).toBeUndefined();
   });
 
+  it('names the attached item only to the owner', async () => {
+    const context = createProactiveConversationContext(
+      owner,
+      { async get() { return undefined; } },
+      { async read() { return undefined; }, async select() { return true; }, ...savedBindings(() => [
+        { id: '1', sessionId: '7', role: 'dan', at: now, ...inboxSubjectInput({ data: {}, captureId: 'abcdef0123456789' }) },
+      ]) },
+      undefined,
+      () => now,
+    );
+
+    expect(await context.currentSubject!('22222222-2222-4222-8222-222222222222', '1')).toBeNull();
+    expect(await context.currentSubject!(owner, '1')).toMatchObject({ kind: 'capture', id: 'abcdef0123456789', title: null });
+  });
+
   it('drops the opened selection of a removed note’s linked findings only', async () => {
     const cleared: string[] = [];
     const context = createProactiveConversationContext(

@@ -50,6 +50,7 @@ const failureEvents = new Set([
   'proactive.failed', 'image_generation.failed',
   'proactive.todo_writer',
   'proactive.asked_marker_failed', 'proactive.inbox_unavailable', 'proactive.conversation_clear_failed',
+  'proactive.current_subject_failed',
   'daily.gym_log',
   'Background job visibility read failed', 'Background job dismissal failed', 'Background job dismissal import failed',
   'daily.mcp_operation_failed', 'daily.mcp_audit_failed', 'tool.audit_failed',

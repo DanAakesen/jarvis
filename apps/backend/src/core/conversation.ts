@@ -15,8 +15,10 @@ import type { PiTurnWriteOutcome } from '../pi/turns.js';
 import type { BackendModule } from '../modules.js';
 import type {
   ConversationChannel,
+  ConversationHistoryPage,
   ConversationLanguage,
   ConversationRole,
+  ConversationSession,
   ConversationSteeringMessage,
 } from './conversation-store.js';
 import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError,
@@ -314,6 +316,19 @@ const sessionSchema = {
 const historySchema = {
   type: 'object',
   properties: {
+    currentInboxSubject: {
+      type: ['object', 'null'],
+      properties: {
+        sessionId: { type: 'string' },
+        kind: { type: 'string', enum: ['finding', 'capture'] },
+        id: { type: 'string' },
+        title: { type: ['string', 'null'] },
+        attachedAt: { type: 'string', format: 'date-time' },
+        expiresAt: { type: 'string', format: 'date-time' },
+      },
+      required: ['sessionId', 'kind', 'id', 'title', 'attachedAt', 'expiresAt'],
+      additionalProperties: false,
+    },
     messages: {
       type: 'array',
       items: {
@@ -502,6 +517,22 @@ return {
       if (!owner || !subject?.finding) return;
       void app.proactiveConversationContext?.markAsked?.(owner, subject.finding.itemId)
         .catch((error: unknown) => app.log.warn(safeErrorFields(error), 'proactive.asked_marker_failed'));
+    };
+    // The item "this" would mean if Dan sent next in the conversation the page shows. Undefined when that cannot be told,
+    // so a client never reads a failed lookup as "nothing attached".
+    const readCurrentSubject = async (owner: string, page: ConversationHistoryPage, session: ConversationSession | null) => {
+      const context = app.proactiveConversationContext;
+      if (!context?.currentSubject) return undefined;
+      if (session && session.endedAt !== null) return null;
+      const latest = [...page.messages].reverse().find(message => message.channel === 'chat');
+      if (!latest) return page.nextCursor ? undefined : null;
+      try {
+        const subject = await context.currentSubject(owner, latest.id);
+        return subject && { sessionId: latest.sessionId, ...subject };
+      } catch (error) {
+        app.log.warn(safeErrorFields(error), 'proactive.current_subject_failed');
+        return undefined;
+      }
     };
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
     // A stop is acknowledged at once, but the session is reusable only when the turn has unwound and left `activeTurns`: work that
@@ -2004,7 +2035,14 @@ return {
         ...(!sourceMessageId && !sessionId ? { excludeRuntimeTests: true } : {}),
         ...(submissionOwner && app.conversationStore.readSubmission ? { submissionOwner: submissionOwner.toLowerCase() } : {}),
       });
-      return { ...page, ...(sourceMessageId && session?.runtimeTest ? { runtimeTest: session.runtimeTest } : {}) };
+      // Only a newest-page read shows where Dan would send next.
+      const currentInboxSubject = before === undefined && !sourceMessageId && submissionOwner
+        ? await readCurrentSubject(submissionOwner, page, session) : undefined;
+      return {
+        ...page,
+        ...(currentInboxSubject === undefined ? {} : { currentInboxSubject }),
+        ...(sourceMessageId && session?.runtimeTest ? { runtimeTest: session.runtimeTest } : {}),
+      };
     });
 
     app.get<{

@@ -301,12 +301,13 @@ it('keeps an attached Inbox item with its saved message until Dan removes it', a
   const say = (sessionId: string, inboxSubject?: InboxSubjectBinding) => chat.addMessage({
     sessionId, role: 'dan', text: 'Snooze it', model: null, ...(inboxSubject ? { inboxSubject } : {}),
   });
-  const attached = await say(session.id, { kind: 'capture', id: note, finding });
+  const attached = await say(session.id, { kind: 'capture', id: note, title: 'Drivhus på loftet', finding });
   await chat.setVisualContext!({ sessionId: session.id, messageId: attached.id,
     visualContext: { source: 'camera', capturedAt: '2026-12-22T10:00:00Z', description: 'A list' } });
   const later = await say(session.id);
   const elsewhere = await say(other.id);
-  expect(await selections.binding(later.id, since)).toEqual({ kind: 'capture', id: note, finding, acceptedAt: attached.at });
+  expect(await selections.binding(later.id, since))
+    .toEqual({ kind: 'capture', id: note, title: 'Drivhus på loftet', finding, acceptedAt: attached.at });
   expect(await selections.binding(elsewhere.id, since)).toBeUndefined();
   expect(await selections.binding(later.id, new Date(Date.now() + 60_000))).toBeUndefined();
 
