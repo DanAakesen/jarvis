@@ -1,5 +1,5 @@
-// The renderer side of the optional Live trial. It is NOT the default preload: main registers it as a second preload only in a private preview package (built with
-// --live-preview) or an unpackaged run that sets JARVIS_WINDOWS_LIVE_TRIAL=1 (main.mjs), so without that nothing here exists and `window.jarvisLive` is undefined. It exposes scoped controls over the
+// The renderer side of the Live call. main registers it as a second preload in every package (main.mjs); it only exposes `window.jarvisLive`, which draws nothing and starts nothing:
+// a call starts when Dan selected Live 1.2 as his Voice model and presses Voice. It exposes scoped controls over the
 // `owner:live-*` channels (electron/live-trial-main.mjs) and nothing else: no token, no account key, no grant, no epoch, no session id and no generic IPC.
 // The page supplies the media peer (`providePeer`: an object with createOffer, applyAnswer and close); main asks it for the one offer and hands it the host's answer.
 const { contextBridge, ipcRenderer } = require("electron");

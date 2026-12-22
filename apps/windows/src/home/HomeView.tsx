@@ -217,7 +217,6 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
     };
   }
   function startVoice() { navigate("chat"); chat.dispatch({ type: "voice", active: true }); if (!chat.busy) chat.dispatch({ type: "capture", input: "voice" }); }
-  function startLive() { navigate("chat"); chat.dispatch({ type: "live", active: true }); }
   // A call about one Home message is always a new connection: never started while a call is open.
   function talkAbout(ref: { id: string; revision: string }) {
     if (chat.state.voice) return;
@@ -300,7 +299,7 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
       {/* During a call the shell's call bar stands under the page instead; the composer comes back, focused, when it ends. */}
       {!beside && !chat.state.voice && <ChatComposer chat={chat} full reduced={reduced} composer={input}
         onSend={() => { if (reduced) { navigate("chat"); return; } setLeaving(true); window.setTimeout(() => navigate("chat"), 220); }}
-        onVoice={startVoice} onLive={startLive} />}
+        onVoice={startVoice} />}
     </div>
   </HomeRefresh.Provider>;
 }

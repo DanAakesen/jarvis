@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ComponentType, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { ArrowUp, Microphone, Plus, Stop, StopCircle, X } from "@phosphor-icons/react";
 import { edge, measure, rest, step, still } from "./composer-lights.mjs";
-import { Button } from "../design/Buttons";
 
 type Props = {
   id: string;
@@ -16,8 +15,6 @@ type Props = {
   /** The one-line reason Voice cannot take a typed message right now; the Send button is disabled while it is set. */
   sendBlocked?: string;
   inlineVoice?: ReactNode; voiceActive?: boolean; voiceBand?: ReactNode; placeholder?: string; children: ReactNode;
-  /** The explicit Live start of the private preview. Given only where Live exists; it is offered beside Voice, never instead of it, and starts nothing by itself. */
-  liveStart?: () => void;
 };
 
 // One light is six stacked dashes, long and faint to short and solid, so it fades out along the edge.
@@ -189,8 +186,6 @@ export function ComposerDock(p: Props) {
         aria-label={p.dictating ? "Use dictation text" : p.live ? "Start dictation" : "Start dictation preview"}
         title={p.busy ? "Stop the reply before dictating" : p.dictating ? "Stop dictation and review the text" : "Dictate a message"} onClick={p.toggleDictation}>
         {p.dictating ? <StopCircle size={18} aria-hidden="true" /> : <Microphone size={18} aria-hidden="true" />}</button>}
-      {p.liveStart && !p.inlineVoice && !p.voiceActive && !p.dictating && p.slot === "voice" && <Button variant="quiet" className="jv-dock__live" aria-label="Start a Live call"
-        title="Live call (private preview). Voice stays the standard call." onClick={p.liveStart}>Live</Button>}
       {((!p.inlineVoice && !p.voiceActive) || p.slot !== "voice") && <ComposerGo slot={p.slot} label={label} title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : p.slot === "send" && p.sendBlocked ? label + ": " + p.sendBlocked : p.dictationSend ? "Finish dictation and send" : label}
         disabled={(p.dictating && p.slot !== "stop" && !p.dictationSend) || (p.slot === "send" && !!p.sendBlocked)} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined} />}
       {p.inlineVoice && <div className="jv-ic-voice-controls">{p.inlineVoice}</div>}

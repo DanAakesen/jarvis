@@ -3,7 +3,7 @@ import { isLegacyVoiceVersionRefusal, isVoiceSettings, normalizeVoiceProfile, vo
 /**
  * Which Voice model this device's calls use. The server's per-device Voice profile is the only authority (Settings → Voice writes it, every Voice press reads it): nothing is kept on
  * this PC, so a relaunch reads the same answer again. `offered: false` is a server that answers the version 3 read with the legacy "unsupported version" refusal or lists no Voice
- * model: there every call is Realtime and the explicit Live entry stays.
+ * model: there every call is Realtime and says so ("Realtime 2.1 (available choice)").
  */
 export type VoiceModelChoice = { offered: false } | { offered: true; model: VoiceModel; liveAvailable: boolean };
 
@@ -22,7 +22,9 @@ export function voiceModelChoiceFromRead(answer: unknown): VoiceModelChoice | nu
 export const voiceModelMessages = Object.freeze({
   unknown: "Could not check which Voice model this device uses. Nothing started. Try again.",
   noLiveHost: "This device uses Live 1.2, but this Windows app cannot start Live. Nothing started. Choose Realtime 2.1 in Settings → Voice.",
-  briefing: "Live 1.2 cannot open a briefing yet. Nothing started. Choose Realtime 2.1 in Settings → Voice, or ask in Chat.",
+  briefing: "Live 1.2 cannot talk about a Home message yet. Nothing started. Choose Realtime 2.1 in Settings → Voice, or continue in Chat.",
+  // Home's Talk about this on a device that uses Live 1.2: the Live host takes no Home message yet, so the control says so instead of starting any other call.
+  briefingTip: "Not available with Live 1.2",
   unavailable: "Live 1.2 is not available right now. Nothing started. Choose Realtime 2.1 in Settings → Voice to talk meanwhile.",
   // A server that offers no Voice model choice (for example after a rollback) leaves Realtime 2.1 as the only one: the page and the call say so, and the saved choice is not touched.
   realtimeOnly: "This server offers no Voice model choice right now. Realtime 2.1 is the available choice, and your saved choice is not changed.",
@@ -90,7 +92,8 @@ export function createVoicePress(run: {
 /**
  * The device's Voice model per signed-in owner. Every press reads the server's profile again (no cache, no shared read that began before the press), bounded so the browser's user
  * activation is still valid when the microphone is asked for. An answer that cannot be confirmed (failed, slow, malformed, or a different owner by then) is `null`: the press refuses
- * and never guesses. Settings publishes the profiles it confirms, and a late answer only updates whether the choice is offered (which decides the explicit Live entry), never a press.
+ * and never guesses. Settings publishes the profiles it confirms, and a late answer only updates what the page shows (`liveChosen`, which Home uses to say that Talk about this is not
+ * available with Live 1.2), never a press.
  */
 export function createVoiceModelStore(options: { wait?: (ms: number) => Promise<void>; timeoutMs?: number } = {}) {
   const wait = options.wait ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
@@ -99,18 +102,19 @@ export function createVoiceModelStore(options: { wait?: (ms: number) => Promise<
   let read: Reader | null = null;
   let generation = 0;
   let readSeq = 0;
-  let offers = false;
+  let live = false;
   const listeners = new Set<() => void>();
 
-  function setOffers(next: boolean) {
-    if (next === offers) return;
-    offers = next;
+  function show(choice: VoiceModelChoice | null) {
+    const next = !!choice && choice.offered && choice.model === "live";
+    if (next === live) return;
+    live = next;
     for (const listener of [...listeners]) listener();
   }
 
   function reset() {
     generation++;
-    setOffers(false);
+    show(null);
   }
 
   /** Follows the signed-in owner. A different owner starts from nothing; the same owner keeps what it knows. */
@@ -123,7 +127,7 @@ export function createVoiceModelStore(options: { wait?: (ms: number) => Promise<
   function publish(account: string | null, profile: unknown) {
     if (!account || account !== owner) return;
     const choice = voiceModelChoice(profile);
-    if (choice) setOffers(choice.offered);
+    if (choice) show(choice);
   }
 
   /** One fresh read. Settles with the owner's answer, or null when it failed or the owner changed meanwhile. */
@@ -133,7 +137,7 @@ export function createVoiceModelStore(options: { wait?: (ms: number) => Promise<
     const mine = generation, seq = ++readSeq;
     return new Promise<unknown>(resolve => resolve(reader())).then(voiceModelChoiceFromRead, () => null).then(choice => {
       if (mine !== generation) return null;
-      if (choice && seq === readSeq) setOffers(choice.offered);
+      if (choice && seq === readSeq) show(choice);
       return choice;
     });
   }
@@ -148,8 +152,8 @@ export function createVoiceModelStore(options: { wait?: (ms: number) => Promise<
     refresh: () => { void ask(); },
     resolve,
     reset: () => { owner = null; read = null; reset(); },
-    /** True while the server is known to offer the Voice model choice; the explicit Live entry is shown otherwise. */
-    offersChoice: () => offers,
+    /** True while the server last confirmed Live 1.2 as this device's Voice model. It only draws a state; a press always reads the choice again. */
+    liveChosen: () => live,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
   };
 }

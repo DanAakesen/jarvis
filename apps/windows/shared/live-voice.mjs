@@ -1,4 +1,4 @@
-// The renderer half of the optional Live trial (never the default). Two pieces, both pure and injected so the same code runs in the page and in the offline check
+// The renderer half of the Live call. Two pieces, both pure and injected so the same code runs in the page and in the offline check
 // (scripts/live-webrtc/live-client-windows.fixture.ts):
 //   - `createLivePeer`: the media peer the main process asks for (`owner:live-peer`: createOffer, applyAnswer, close). One audio sendrecv section and exactly one
 //     `oai-events` data channel that the device never writes to, the platform's default RTC configuration (no server-supplied ICE, no credential), and
@@ -6,7 +6,7 @@
 //     and the offer then names that `share`. A host whose entry advertised `reserveVideo` (backend `0bd7fdf63`, main `515948461`) is also offered a sendonly video section that carries NO track (`reserveVideo: true`): nothing is captured until Dan
 //     chooses a source during the call. A second offer, an answer before an offer, a second answer and anything after close are refused, never replayed.
 //   - `createLiveVoice`: the shared Voice controls' Live path. It has the same shape as the Realtime hook's controls (start, stop, mute, sendText) and is reached
-//     only when `window.jarvisLive` exists, i.e. the private preview package or the unpackaged opt-in trial. It never holds a token, an account key, a grant, an epoch or a session id: the page
+//     only when `window.jarvisLive` exists (every package). It never holds a token, an account key, a grant, an epoch or a session id: the page
 //     opens the microphone and supplies the peer, and everything else stays in main (electron/live-trial-main.mjs).
 // What the controller shows comes from the page-safe events main forwards (`publicEvent`, shared/live-wire.mjs). Those carry no session, grant or epoch, so a work
 // event is never tied to a call by its call id alone: the controller keeps one list of the work THIS call announced, keyed by executor and call id (and delegation id for provider

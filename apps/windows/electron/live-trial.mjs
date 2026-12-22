@@ -1,6 +1,6 @@
-// The injected trial of Live in front of Windows Voice. It is composed, never installed: only an explicit, injected trial entry (live-trial-main.mjs, handed to
-// owner-service.mjs by main.mjs in a private preview package built with --live-preview, or an unpackaged run that sets JARVIS_WINDOWS_LIVE_TRIAL=1) builds it, and Realtime stays the default. A start is Realtime unless
-// Dan armed ONE Live call; that arm is spent by the next start and is never kept or read from a setting.
+// The injected trial of Live in front of Windows Voice. It is composed, never installed: only the injected entry (live-trial-main.mjs, handed to
+// owner-service.mjs by main.mjs in every package) builds it, and a start is Realtime unless
+// Dan armed ONE Live call (his Voice model choice, read fresh by the press); that arm is spent by the next start and is never kept or read from a setting.
 // One End ends whichever call is running, including a Live call that is still being set up.
 //
 // Main owns the Live transport (live-transport.mjs: token, grant, epoch). The renderer owns the media, so the peer is a PORT here:
@@ -10,7 +10,7 @@
 // host's answer and whether it negotiated the video, and `close` stops the device at once. The tests use a fake
 // peer with fake SDP; the real one is the renderer's RTCPeerConnection (scripts/live-webrtc/live-device-adapter.js), reached through the trial entry's peer
 // request (live-trial-main.mjs, live-trial-preload.cjs). That renderer side is shared/live-voice.mjs, reached by src/chat/useLiveTrialVoice.ts only when `window.jarvisLive`
-// exists (the private preview package or the unpackaged opt-in trial); it is exercised offline with a fake RTCPeerConnection and has not run in Chromium.
+// exists (every package); it is exercised offline with a fake RTCPeerConnection and has not run in Chromium.
 //
 // A provider switch is End, then the other start. What survives it is Dan's: the typed draft lives with the composer, and a message whose outcome is unknown
 // stays unknown. It is sent again only on the provider that has it in doubt, and only on that connection (each transport enforces that); the other provider

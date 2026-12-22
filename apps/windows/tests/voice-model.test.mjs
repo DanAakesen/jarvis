@@ -81,14 +81,14 @@ test("Selecting Live in Settings is what the next press uses, and a relaunch rea
   const first = storeWith([profile("live")]);
   first.store.bind("dan", first.reader);
   first.store.publish("dan", profile("live"));
-  assert.equal(first.store.offersChoice(), true);
+  assert.equal(first.store.liveChosen(), true);
   assert.deepEqual(await first.store.resolve(), { offered: true, model: "live", liveAvailable: true });
   assert.equal(first.reads.length, 1);
 
   // A new app run starts with nothing and asks the server; nothing was kept on this PC.
   const relaunched = storeWith([profile("live")]);
   relaunched.store.bind("dan", relaunched.reader);
-  assert.equal(relaunched.store.offersChoice(), false);
+  assert.equal(relaunched.store.liveChosen(), false);
   assert.deepEqual(await relaunched.store.resolve(), { offered: true, model: "live", liveAvailable: true });
   assert.equal(relaunched.reads.length, 1);
 });
@@ -119,7 +119,7 @@ test("A read that fails, is slow or comes back unusable is null even when the la
     store.bind("dan", reader);
     store.publish("dan", profile("live"));
     assert.equal(await store.resolve(), null, JSON.stringify(reply instanceof Error ? reply.message : reply));
-    assert.equal(store.offersChoice(), true, "a failed read keeps what the page last confirmed for the explicit Live entry");
+    assert.equal(store.liveChosen(), true, "a failed read keeps what the page last confirmed");
   }
 
   // A read that never answers is cut off, and its late answer neither starts anything nor reaches a later press.
@@ -129,7 +129,7 @@ test("A read that fails, is slow or comes back unusable is null even when the la
   assert.equal(await slow.resolve(), null);
   late(profile("live"));
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.equal(slow.offersChoice(), true);
+  assert.equal(slow.liveChosen(), true, "the late answer only updates what Home shows, never a press");
   const nothing = createVoiceModelStore({ wait: async () => {} });
   assert.equal(await nothing.resolve(), null);
 });
@@ -142,28 +142,33 @@ test("A different owner starts from nothing, and a read that lands after the own
   store.bind("someone-else", null);
   release(profile("live"));
   assert.equal(await pending, null);
-  assert.equal(store.offersChoice(), false);
+  assert.equal(store.liveChosen(), false);
   assert.equal(await store.resolve(), null);
   store.publish("dan", profile("live"));
-  assert.equal(store.offersChoice(), false);
+  assert.equal(store.liveChosen(), false);
 });
 
-test("Only the legacy unsupported-version refusal means an older server: Realtime, with the explicit Live entry kept", async () => {
+test("Home is told Live 1.2 is chosen while the server confirms it: an older server and a Realtime choice clear it", async () => {
   const { store, reader } = storeWith([legacyRefusal, olderServer]);
   store.bind("dan", reader);
   const seen = [];
-  const off = store.subscribe(() => seen.push(store.offersChoice()));
+  const off = store.subscribe(() => seen.push(store.liveChosen()));
   assert.deepEqual(await store.resolve(), { offered: false });
-  assert.equal(store.offersChoice(), false);
+  assert.equal(store.liveChosen(), false);
   // A server that answers with a profile that lists no Voice model is the same older server.
   assert.deepEqual(await store.resolve(), { offered: false });
-  store.publish("dan", profile("realtime"));
-  assert.equal(store.offersChoice(), true);
-  // The legacy refusal flips it back, because the server is the one authority.
+  store.publish("dan", profile("live", false));
+  assert.equal(store.liveChosen(), true, "a chosen Live stays chosen when the server marks it unavailable: no Realtime call is ever started for it");
+  store.publish("dan", profile("live"));
+  assert.equal(store.liveChosen(), true);
+  // The server is the one authority: the legacy refusal and a Realtime choice flip it back.
   store.publish("dan", olderServer);
-  assert.equal(store.offersChoice(), false);
+  assert.equal(store.liveChosen(), false);
+  store.publish("dan", profile("live"));
+  store.publish("dan", profile("realtime"));
+  assert.equal(store.liveChosen(), false);
   off();
-  assert.deepEqual(seen, [true, false]);
+  assert.deepEqual(seen, [true, false, true, false]);
 });
 
 function pressWith(choice, overrides = {}) {

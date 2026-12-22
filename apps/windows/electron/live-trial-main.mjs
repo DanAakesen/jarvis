@@ -1,7 +1,6 @@
-// The main-process side of the optional Live trial: the one IPC surface through which a Windows renderer may enter, use and end a Live call. It is NOT part of the
-// default app. main.mjs hands `registerLiveTrial` to owner-service.mjs only in a private preview package (built with --live-preview, which ships electron/live-preview.json)
-// or an unpackaged run that sets JARVIS_WINDOWS_LIVE_TRIAL=1, and without either no `owner:live-*`
-// channel exists, Realtime is the only voice path and nothing here is loaded. It imports no Electron module: every port is injected, so the same code runs against
+// The main-process side of the Live call: the one IPC surface through which a Windows renderer may enter, use and end a Live call. It ships in every package and registers nothing
+// until Dan selects Live 1.2 as his Voice model and presses Voice: main.mjs hands `registerLiveTrial` to owner-service.mjs, and the Voice model choice (Settings → Voice, from the
+// server's own availability) decides whether a Voice press asks for it. It imports no Electron module: every port is injected, so the same code runs against
 // the real owner service in main and against synthetic ports in the offline check (scripts/live-webrtc/live-client-windows.fixture.ts).
 //
 // Authority stays here. The owner session token, the account key, the call's grant and its epoch, and the one-shot microphone grant never reach the renderer:

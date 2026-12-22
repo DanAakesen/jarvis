@@ -173,7 +173,7 @@ async function scenario(h){
   await press("Show browser");await sleep(300);await press("Hide browser");await sleep(300);
   await expect("No microphone, voice session or prepare call before the Voice press, across mode and browser switches",
     async()=>({mic:await p("mic"),...calls,voice:await p("voice")}),s=>s.mic===0&&s.prepare===0&&s.start===0&&!s.voice,1200);
-  await expect("Without the private-preview Live preload the composer draws no Live entry, only Voice",async()=>({live:await h.wc.executeJavaScript("typeof window.jarvisLive"),
+  await expect("Without a Live host in this harness the composer draws no Live button (it never has one), only Voice",async()=>({live:await h.wc.executeJavaScript("typeof window.jarvisLive"),
     entry:await h.wc.executeJavaScript("!!document.querySelector('[aria-label=\"Start a Live call\"]')"),voice:await p("has","Voice")}),s=>s.live==="undefined"&&!s.entry&&s.voice,1200);
 
   // Voice starts from the empty composer; a draft typed afterwards is kept and editable.

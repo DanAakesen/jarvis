@@ -13,7 +13,6 @@
     "dev": "vite --host 127.0.0.1 --port 5178 --strictPort",
     "build": "node scripts/check-contracts.mjs && tsc --noEmit && vite build && node scripts/build-dictation.mjs && node scripts/build-pc-host.mjs && node scripts/build-browser-host.mjs",
     "package:windows": "npm run build && node scripts/package-windows.mjs",
-    "package:windows:live-preview": "npm run build && node scripts/package-windows.mjs --live-preview",
     "start": "node scripts/start-electron.mjs --production",
     "start:dev": "node scripts/build-dictation.mjs && node scripts/build-browser-host.mjs --if-stale && node scripts/start-electron.mjs",
     "test": "node --test tests/*.test.mjs"

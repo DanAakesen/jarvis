@@ -1,11 +1,11 @@
 // Offline, rendered: Live 1.2 as the device's own Voice model, reached through the usual Voice button. The real Electron window (hidden from creation, never shown or focused),
-// the real Windows page (src/chat), the real optional-Live preload (window.jarvisLive) and the real Live controller around a SYNTHETIC main process and a SYNTHETIC server: the device's
+// the real Windows page (src/chat), the real Live host preload (window.jarvisLive) and the real Live controller around a SYNTHETIC main process and a SYNTHETIC server: the device's
 // Voice settings answer what this script says, the owner:live-* channels answer what this script says, no host, no relay, no account, no network, no paid call. The microphone is an
 // oscillator stream that is never played. It proves, on the rendered page and the calls that reach main:
-//  - an older server (it refuses the version 3 voice read with its legacy unsupported-version error) keeps Voice on Realtime 2.1 and the one explicit Live entry, also when it appears mid-session;
+//  - an older server (it refuses the version 3 voice read with its legacy unsupported-version error) keeps Voice on Realtime 2.1, with no standalone Live button, also when it appears mid-session;
 //    the call it starts is labelled "Realtime 2.1 (available choice)", nothing is saved and the label leaves with the call;
-//  - a device set to Live: the usual Voice button starts exactly one Live call (no Realtime start, no second start, one microphone start even for a double press), the standalone Live
-//    entry is gone, and End ends that call once;
+//  - a device set to Live: the usual Voice button starts exactly one Live call (no Realtime start, no second start, one microphone start even for a double press), there is no standalone Live
+//    button, and End ends that call once;
 //  - every press reads the device's Voice model again (fresh, version 3, Windows scope): switching the model between presses, without relaunching, applies from the next press;
 //  - the device switched back to Realtime 2.1 and the app relaunched: the same Voice button starts exactly one Realtime call and never opens Live;
 //  - a server that rolls back mid-call leaves the running Live call alone, and another device taking the one Live call ends it with a plain notice, never a connection problem;
@@ -72,7 +72,7 @@ run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input
     await h.openChat("interactive");
     await h.stubMicrophone();
     await until(async()=>(await dock()).voice,"the Voice button");
-    await expect("a server with no Voice model choice keeps the one explicit Live entry beside Voice",dock,d=>d.entry===1&&d.voice);
+    await expect("a server with no Voice model choice shows the one Voice button and no standalone Live button",dock,d=>d.entry===0&&d.voice);
     await pressVoice();
     await expect("Voice on that server starts Realtime 2.1 once and never opens Live",async()=>counts(),c=>c.realtime===1&&c.live===0,8000);
     await is("the older server's refusal was asked for the Windows scope at version 3, fresh, and nothing else was tried",server.inputs.at(-1),i=>i?.version===3&&i?.fresh===true);
@@ -87,7 +87,7 @@ run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input
     server.mode="offered";server.model="live";server.liveAvailable=true;
     const before=counts();
     await openFresh();
-    await expect("once the server offers the choice the standalone Live entry is gone and the usual Voice button stays",dock,d=>d.entry===0&&d.voice);
+    await expect("with the choice offered the usual Voice button is there and there is still no standalone Live button",dock,d=>d.entry===0&&d.voice);
     await is("opening the app or reading the setting starts nothing",{...counts()},c=>c.live===before.live&&c.realtime===before.realtime);
     await doublePress();
     await until(async()=>live.starts===before.live+1&&(await dock()).liveCall,"the Live call from the usual Voice button");
