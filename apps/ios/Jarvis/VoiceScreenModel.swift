@@ -1183,6 +1183,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         // Stops following Live first, so its own end is not shown as a failed call.
         liveTracking = false
         liveBackgroundObserver = nil
+        // Leaving Live forgets a refused Home message; a retry still on screen is a plain call and keeps saying so.
+        if retryStartsWithoutHomeMessage { refusedStartDroppedHomeMessage = true }
+        // A dropped start takes its Home message with it.
+        stagedHomeBriefing = nil
         live.leave()
         guard startPending || endingClient != nil || liveOpened || isSessionActive || isMinimized else { return }
         sessionGeneration += 1
