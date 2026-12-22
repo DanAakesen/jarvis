@@ -1720,9 +1720,9 @@ void app.whenReady().then(async () => {
 
     // ---- The page: a call about a Home message that goes stale or unavailable lets go of that message's follow-up ----
     // The same real transport and the real Chat hook. The call named item-9. Whether the status comes before or after "bound", and whether the Chat follow-up is that message or another one, decides what stays.
-    // The press reads the device's Voice model first; a server that predates the choice leaves Realtime, which is what this section runs.
-    const legacyServer={refused:{status:400,message:"version must be 1 or 2, and version 2 requires scope=windows"}};
-    const pageApi={...window.jarvisWindow,resumeChat:async()=>false,findChat:async()=>undefined,stopChat:async()=>undefined,workspace:async operation=>operation==="draft"?{text:"",revision:1}:operation==="history"?{messages:[],nextCursor:null}:operation==="voiceSettings"?legacyServer:undefined};
+    // The press reads the Voice model first and starts nothing without a choice; this section runs Realtime.
+    const realtimeProfile=${JSON.stringify(require("./chat-harness.cjs").realtimeVoiceProfile)};
+    const pageApi={...window.jarvisWindow,resumeChat:async()=>false,findChat:async()=>undefined,stopChat:async()=>undefined,workspace:async operation=>operation==="draft"?{text:"",revision:1}:operation==="history"?{messages:[],nextCursor:null}:operation==="voiceSettings"?realtimeProfile:undefined};
     window.jarvisWindow=new Proxy(pageApi,{get:(target,key)=>target[key]??(String(key).startsWith("on")?()=>()=>{}:undefined)});
     let page;
     function PageTest(){page=usePreviewChat([],"fixture");return null;}

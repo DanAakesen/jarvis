@@ -17,8 +17,6 @@ export const initialChat = {
   // a typed message is doing (`sending`, or `unconfirmed` when its receipt never came).
   voiceText: null,
   voiceSend: null,
-  // The Voice model label of a Realtime call that runs because the server offers no choice (voice-model.ts `voiceModelCallNote`); null on every other call. Session-local, cleared when the call ends.
-  voiceNote: /** @type {string|null} */ (null),
   // True while the call's first typed message is binding it: the microphone cannot be switched on until the answer.
   micWait: false,
   // Typed Voice messages the server saved but could not confirm a reply for, by canonical message id, with the host's reason: `timeout` or `ambiguous`. Session-local, never stored. On the

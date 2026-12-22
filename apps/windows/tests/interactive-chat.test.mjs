@@ -364,12 +364,12 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   // 1) Shared continuous ambient field mounted across both Manual and Interactive full Chat (never unmounted on toggle).
   assert.match(chatView, /\{fullChat&&<HorizonField\b/);
   // 2) Inline Voice directly above composer in Interactive Chat — never VoiceDock, no duplicate scrollback caption,
-  //    single top-level VoiceSharing surviving Manual <-> Interactive toggle, fixed-height browser Voice row.
+  //    no share control of its own (the composer's "+" owns sharing), fixed-height browser Voice row.
   assert.match(chatView, /const voiceInline = interactive && state\.voice;/);
   assert.match(chatView, /const voiceDocked = full && !interactive && state\.voice;/);
   assert.match(chatView, /\{!interactive&&<VoiceDock\b/);
   assert.match(chatView, /\{voiceDocked&&dock\.mode!=="expanded"&&captions&&state\.transcript&&<div className="voice-live-caption">/);
-  assert.match(chatView, /\{chat\.live&&state\.voice&&<VoiceSharing slot=\{shareSlot\} preview=\{previewSlot\} live=\{state\.liveCall\?state\.liveShare\?\?NOT_SHARING:null\} choices=\{state\.liveCall\?state\.liveVideo:null\}\/>\}/);
+  assert.doesNotMatch(chatView, /VoiceSharing|shareSlot|previewSlot|useVisualFeed/);
   assert.match(chatView, /className=\{"jv-ic-voice"\+\(interactiveBrowserOpen\?" is-browser":""\)\}/);
   assert.match(css, /\.jv \.jv-dock > \.jv-ic-voice\.is-browser\s*\{[^}]*height:\s*58px;/);
   // 3) Real filament orb mark beside Jarvis headings and active live commentary beat.

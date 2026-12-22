@@ -96,78 +96,33 @@
   color: var(--accent-ink);
 }
 
-/* Exchange navigation (Interactive) ------------------------------------------------------------ */
-.jv .jv-ic-nav {
+/* Conversation tools in the page header (Interactive) ------------------------------------------- */
+.jv .jv-ic-tools {
   position: relative;
-  z-index: 3;
   flex: none;
   display: flex;
   align-items: center;
-  gap: 4px;
-  min-height: 34px;
-  padding: 2px var(--pad) 0;
-  color: var(--ink-muted);
-  font-size: 13px;
+  gap: 2px;
 }
 
-.jv .jv-ic-nav__btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: color 140ms ease, background-color 140ms ease;
-}
-
-.jv .jv-ic-nav__btn:hover:not(:disabled) {
-  background: var(--fill-control);
+.jv .jv-ic-tools .jv-btn[aria-expanded="true"] {
+  background: var(--fill-selected);
   color: var(--ink);
 }
 
-.jv .jv-ic-nav__btn:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.jv .jv-ic-nav__btn.is-accent,
-.jv .jv-ic-nav__btn[aria-pressed="true"] {
+.jv .jv-ic-tools .jv-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 
-.jv .jv-ic-nav__btn[aria-pressed="true"] {
-  background: var(--accent-soft);
+/* The history list opens below the header and lays over the composer. */
+.jv.jv-chat.has-ic-field > .jv-pagehead:has(.jv-ic-history__list) {
+  z-index: 7;
 }
 
-.jv .jv-ic-nav__btn:focus-visible,
 .jv .jv-ic-history__list button:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
-}
-
-.jv .jv-ic-nav__pos {
-  padding: 0 6px;
-  color: var(--ink-faint);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.jv .jv-ic-nav__rule {
-  flex: 1 1 24px;
-  height: 1px;
-  background: linear-gradient(90deg, var(--line-strong), transparent);
-}
-
-.jv .jv-ic-history {
-  position: relative;
 }
 
 .jv .jv-ic-history__list {
@@ -177,7 +132,7 @@
   z-index: 12;
   display: flex;
   flex-direction: column;
-  width: min(420px, calc(100cqw - 36px));
+  width: min(420px, calc(100cqw - 128px));
   max-height: min(60vh, 460px);
   overflow-y: auto;
   padding: 6px;
@@ -547,10 +502,6 @@
 }
 
 /* Studio ---------------------------------------------------------------------------------------- */
-.jv.jv-chat:has(.jv-ic-studio) .jv-ic-nav {
-  padding-right: 12px;
-}
-
 .jv .jv-ic-studio {
   position: relative;
   z-index: 2;
@@ -639,28 +590,29 @@
 }
 
 /* Narrow ---------------------------------------------------------------------------------------- */
-/* The message count gives way before the header squeezes it into a cut-off fragment. */
+/* The sample label gives way before the header squeezes it into a cut-off fragment. */
 @container conversation (max-width: 860px) {
   .jv.jv-chat.has-ic-field > .jv-pagehead .jv-sub {
     display: none;
   }
+
+  /* The header tools keep their names for assistive technology and show only their icons. */
+  .jv .jv-ic-tools .jv-btn > span {
+    display: none;
+  }
+
+  .jv.jv-chat > .jv-pagehead:has(.jv-ic-tools) .jv-chatsearch input {
+    text-overflow: ellipsis;
+  }
+}
+
+@container conversation (max-width: 630px) {
+  .jv.jv-chat > .jv-pagehead:has(.jv-ic-tools) .jv-chatsearch__layer {
+    width: min(460px, calc(100cqw - 112px));
+  }
 }
 
 @container conversation (max-width: 640px) {
-  .jv .jv-ic-nav__btn {
-    padding: 0 7px;
-  }
-
-  .jv .jv-ic-nav__btn:not(.is-accent):not([aria-pressed]):not([aria-expanded]) {
-    font-size: 0;
-    gap: 0;
-  }
-
-  .jv .jv-ic-nav__btn:not(.is-accent):not([aria-pressed]):not([aria-expanded]) svg {
-    width: 16px;
-    height: 16px;
-  }
-
   .jv.jv-chat.is-interactive .jv-reply .jarvis-markdown {
     max-width: none;
   }
