@@ -260,10 +260,19 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const verified = deliveryMerged.length > 0 && deliveryMerged.every((pull) => pull.mergeSha &&
     result.deployments.some((deployment) => (deployment.status === 'verified' || deployment.status === 'not_required') &&
       pull.mergeSha!.toLowerCase() === deployment.sha.toLowerCase()));
+  // A merged change that is still rolling out is progress, not a request for Dan: the merge closes the issue and ends the task by design.
+  // A failed, unconfirmed or missing deployment, and every other merged state, still needs him.
+  const deploymentOf = (pull: WorkPullRequest) => result.deployments.find((deployment) =>
+    pull.mergeSha?.toLowerCase() === deployment.sha.toLowerCase())?.status;
+  const rollingOut = merged.some((pull) => deploymentOf(pull) === 'pending') &&
+    merged.every((pull) => ['pending', 'verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
+  const attentionStates = rollingOut ? ['NeedsAttention', 'Cancelled', 'Paused', 'PauseRequested']
+    : ['NeedsAttention', 'Cancelled', 'Paused', 'PauseRequested', 'Done'];
   if (issue?.state === 'closed' && deliveryMerged.length && verified && !result.partial) result.verdict = 'delivered';
-  else if (result.partial || (selectedTask && !selectedTask.issueNumber) || issue?.state === 'closed' || merged.length ||
+  else if (result.partial || (selectedTask && !selectedTask.issueNumber) || (issue?.state === 'closed' && !rollingOut) ||
+      (merged.length > 0 && !rollingOut) ||
       pulls.some((pull) => pull.state === 'closed' || pull.checks === 'failed') ||
-      matched.some((task) => ['NeedsAttention', 'Cancelled', 'Paused', 'PauseRequested', 'Done'].includes(task.state)) ||
+      matched.some((task) => attentionStates.includes(task.state)) ||
       issue?.labels.some((label) => ['needs-decision', 'blocked'].includes(label.toLowerCase()))) {
     result.verdict = 'needs_attention';
   } else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) ||

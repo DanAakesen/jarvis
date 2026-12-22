@@ -4,6 +4,8 @@ import type { DeploymentRecord, ReleaseRecord, ReleaseViewRecords } from './rele
 
 /** How long a merge may sit without a deployment trigger before "nothing to deploy" is considered. */
 export const rolloutGraceMs = 30 * 60 * 1000;
+/** A deployment still running this long after the merge is not "in progress" any more: it is shown as unconfirmed so a stuck run is never hidden. */
+export const rolloutStuckMs = 3 * 60 * 60 * 1000;
 const deployWorkflows = new Set(['deploy', 'deploy.yml', '.github/workflows/deploy.yml']);
 
 export interface RolloutInput {
@@ -51,6 +53,10 @@ export function resolveRollout(input: RolloutInput): RolloutResolution {
   if (exact && isLive(exact)) return answer('verified', 'exact', exact.sha, 'Live in production');
 
   const anchor = exact ? Date.parse(exact.createdAt) : input.mergedAt;
+  const stalled = input.now - anchor > rolloutStuckMs;
+  const rolling = (basis: FactoryOverviewRollout['basis'], rolloutSha: string | null, detail: string) => stalled
+    ? answer('unknown', basis, rolloutSha, 'The deployment has not finished three hours after the merge')
+    : answer('pending', basis, rolloutSha, detail);
   const later = byCreation.find((release) => release !== exact && Date.parse(release.createdAt) > anchor && isLive(release));
   if (later) return answer('verified', 'later_release', later.sha, 'Live in a later production release');
 
@@ -63,7 +69,7 @@ export function resolveRollout(input: RolloutInput): RolloutResolution {
   }
   if (runs.some((run) => run.status !== 'completed') || exact?.status === 'deploying' ||
       exactDeployment?.status === 'queued' || exactDeployment?.status === 'in_progress') {
-    return answer('pending', 'exact', sha, 'Deploying to production');
+    return rolling('exact', sha, 'Deploying to production');
   }
 
   if (runs.some((run) => run.status === 'completed' && run.conclusion === 'cancelled')) {
@@ -73,7 +79,7 @@ export function resolveRollout(input: RolloutInput): RolloutResolution {
       .sort((left, right) => Date.parse(right.startedAt ?? right.completedAt ?? '') -
         Date.parse(left.startedAt ?? left.completedAt ?? ''));
     if (newerRuns.some((run) => run.status !== 'completed')) {
-      return answer('pending', 'later_release', null, 'A newer deployment includes this merge and is still running');
+      return rolling('later_release', null, 'A newer deployment includes this merge and is still running');
     }
     if (newerRuns[0]?.conclusion === 'failure') {
       return answer('failed', 'later_release', null, 'The newer deployment that replaced this one failed');
@@ -105,5 +111,5 @@ export function resolveRollout(input: RolloutInput): RolloutResolution {
     if (lookedUp.conclusion === 'failure') return answer('failed', 'exact', sha, 'The Deploy workflow failed');
     return answer('unknown', 'exact', sha, 'The Deploy run did not complete');
   }
-  return answer('pending', 'exact', sha, 'Deploying to production');
+  return rolling('exact', sha, 'Deploying to production');
 }

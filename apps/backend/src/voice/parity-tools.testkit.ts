@@ -115,8 +115,8 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
       execute: async () => ({
         verdict: 'in_progress', project: { id: '1', name: 'Jarvis', repo: 'DanAakesen/jarvis' }, issue: null,
         tasks: [{ id: '412', issueNumber: null, title: 'Keep chat and voice behaving the same', state: 'Running', activity: null, attemptCount: 1, linked: false }],
-        pullRequests: [{ number: 2004, url: 'https://github.com/DanAakesen/jarvis/pull/2004', state: 'merged', draft: false, merged: true, checks: 'passed', mergeSha: null }],
-        deployments: [], warnings: [], partial: false,
+        pullRequests: [{ number: 2004, url: 'https://github.com/DanAakesen/jarvis/pull/2004', state: 'merged', draft: false, merged: true, checks: 'passed', mergeSha: 'a'.repeat(40) }],
+        deployments: [{ sha: 'a'.repeat(40), status: 'pending', source: 'release', url: null }], warnings: [], partial: false,
       }),
     },
     {

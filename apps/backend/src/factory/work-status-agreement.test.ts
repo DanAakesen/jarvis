@@ -1,10 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FactoryOverviewItem } from '@jarvis/contracts';
+import { SystemHealthDiagnostics } from '../core/system-health.js';
 import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardIssue, type WorkPullRequest } from './board.js';
 import { buildFactoryOverview, type IssueEvidence } from './overview.js';
 import type { ReleaseViewRecords } from './release-view.js';
+import { rolloutStuckMs } from './rollout.js';
 import { getWorkStatus } from './work-status.js';
 import { workStatusReadout } from './work-status-readout.js';
 
@@ -27,7 +29,7 @@ interface Scenario {
   rollout: 'verified' | 'not_required' | 'pending' | 'failed' | 'unknown';
   tone: FactoryOverviewItem['tone'];
   lookups: 0 | 1;
-  verdict: 'delivered' | 'needs_attention';
+  verdict: 'delivered' | 'in_progress' | 'needs_attention';
   en: string;
   da: string;
 }
@@ -75,11 +77,11 @@ const scenarios: Scenario[] = [
   },
   {
     name: 'merged minutes ago with no deployment started yet', mergedAgo: 10, actions: 'none', rollout: 'pending', tone: 'working', lookups: 0,
-    verdict: 'needs_attention', records: () => empty,
+    verdict: 'in_progress', records: () => empty,
     en: 'Deployment of the merged change: 1 pending.', da: 'Udrulning af den mergede ændring: 1 afventer.',
   },
   {
-    name: 'deploying right now', mergedAgo: 4, actions: 'none', rollout: 'pending', tone: 'working', lookups: 0, verdict: 'needs_attention',
+    name: 'deploying right now', mergedAgo: 4, actions: 'none', rollout: 'pending', tone: 'working', lookups: 0, verdict: 'in_progress',
     records: (mergedAt) => ({ ...empty, workflowRuns: [run('in_progress', null, mergedAt)] }),
     en: 'Deployment of the merged change: 1 pending.', da: 'Udrulning af den mergede ændring: 1 afventer.',
   },
@@ -112,7 +114,8 @@ function actionsFetch(answer: Scenario['actions']) {
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
 }
 
-function statusApp(records: ReleaseViewRecords, mergedAt: number | null) {
+function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
+  diagnostics: Pick<SystemHealthDiagnostics, 'recordWork'> = { recordWork: () => undefined }) {
   const pull: WorkPullRequest = {
     number: 77, url: pullUrl, state: 'merged', draft: false, checks: 'passed', mergeSha: sha, linkedIssues: [20],
     ...(mergedAt === null ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
@@ -129,7 +132,7 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null) {
     releaseViewStore: { read: async () => records },
     githubAppTokenIssuer: { issueForRepositoryRead: async () => 'read-token', issueForActions: async () => 'actions-token' },
     factoryBoardReader: { issuePullRequests: async () => [77], readPullRequest: async () => pull },
-    systemHealthDiagnostics: { recordWork: () => undefined },
+    systemHealthDiagnostics: diagnostics,
   } as unknown as FastifyInstance;
 }
 
@@ -204,5 +207,80 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     expect(status).toMatchObject({ partial: true, verdict: 'needs_attention' });
     expect(fetchStub).not.toHaveBeenCalled();
     expect(workStatusReadout(status, {}, 'en')).toContain('Here is what I could read for Jarvis.');
+  });
+
+  describe('a merged change rolling out', () => {
+    const mergedAt = now - minutes(4);
+    const accepted = scenarios[0]!.records(mergedAt);
+    const deploying = scenarios.find((scenario) => scenario.name === 'deploying right now')!.records(mergedAt);
+    const readAll = async (records: ReleaseViewRecords, merged: number, health: SystemHealthDiagnostics) => ({
+      status: await getWorkStatus(statusApp(records, merged, health), { issueNumber: 20 }),
+      item: await overviewItem(records, merged, 'none'),
+    });
+
+    it('is working while production deploys, then delivered once production accepts it, the same in Chat, Voice and the dashboard', async () => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const health = new SystemHealthDiagnostics(() => now);
+
+      const rolling = await readAll(deploying, mergedAt, health);
+      expect(rolling.status).toMatchObject({ verdict: 'in_progress', partial: false });
+      expect(rolling.item).toMatchObject({ tone: 'working', rollout: { status: 'pending' } });
+      expect(health.peekWork()?.status).toBe('ok');
+      for (const [language, words] of [['en', 'Status for Jarvis: in progress.'], ['da', 'Status for Jarvis: i gang.']] as const) {
+        const told = workStatusReadout(rolling.status, {}, language) as string;
+        expect(told).toContain(words);
+        expect(told).not.toMatch(/needs attention|kræver opmærksomhed|delivered|leveret/u);
+      }
+
+      const live = await readAll(accepted, mergedAt, health);
+      expect(live.status).toMatchObject({ verdict: 'delivered', partial: false });
+      expect(live.item).toMatchObject({ tone: 'done', rollout: { status: 'verified' } });
+      expect(health.peekWork()?.status).toBe('ok');
+      expect(workStatusReadout(live.status, {}, 'en')).toContain('Status for Jarvis: delivered.');
+      expect(workStatusReadout(live.status, {}, 'da')).toContain('Status for Jarvis: leveret.');
+    });
+
+    it('keeps a genuine failure red and never lets a rollout hide it', async () => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const health = new SystemHealthDiagnostics(() => now);
+      const failed = await readAll(scenarios.find((scenario) => scenario.name === 'a failed production deployment')!.records(mergedAt), mergedAt, health);
+      expect(failed.status.verdict).toBe('needs_attention');
+      expect(failed.item.tone).toBe('needs_dan');
+      expect(health.peekWork()?.status).toBe('degraded');
+      expect(workStatusReadout(failed.status, {}, 'en')).toContain('Status for Jarvis: needs attention.');
+      expect(workStatusReadout(failed.status, {}, 'da')).toContain('Status for Jarvis: kræver opmærksomhed.');
+    });
+
+    it('never calls evidence it could not read delivered, in progress or green', async () => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const health = new SystemHealthDiagnostics(() => now);
+      const app = statusApp(accepted, mergedAt, health);
+      (app as unknown as { releaseViewStore: { read: () => Promise<never> } }).releaseViewStore = {
+        read: async () => { throw new Error('the release records are unreadable'); },
+      };
+      const status = await getWorkStatus(app, { issueNumber: 20 });
+      expect(status).toMatchObject({ partial: true, verdict: 'needs_attention' });
+      expect(health.peekWork()?.status).toBe('unknown');
+      const english = workStatusReadout(status, {}, 'en') as string;
+      expect(english).toContain('Here is what I could read for Jarvis.');
+      expect(english).not.toMatch(/Status for|delivered|in progress/u);
+    });
+
+    it('shows a deployment still running three hours after the merge as unconfirmed, not as progress', async () => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const health = new SystemHealthDiagnostics(() => now);
+      const justUnder = now - rolloutStuckMs + minutes(1);
+      const underBound = await readAll(scenarios.find((scenario) => scenario.name === 'deploying right now')!.records(justUnder), justUnder, health);
+      expect(underBound.status).toMatchObject({ verdict: 'in_progress', partial: false });
+      expect(underBound.item).toMatchObject({ tone: 'working', rollout: { status: 'pending' } });
+
+      const stuckAt = now - rolloutStuckMs - minutes(1);
+      const stuck = await readAll(scenarios.find((scenario) => scenario.name === 'deploying right now')!.records(stuckAt), stuckAt, health);
+      expect(stuck.status.deployments[0]!.status).toBe('unknown');
+      expect(stuck.status).toMatchObject({ verdict: 'needs_attention', partial: true });
+      expect(stuck.item).toMatchObject({ tone: 'working', rollout: { status: 'unknown' } });
+      expect(health.peekWork()?.status).toBe('unknown');
+      expect(workStatusReadout(stuck.status, {}, 'en')).toContain('Here is what I could read for Jarvis.');
+    });
   });
 });
