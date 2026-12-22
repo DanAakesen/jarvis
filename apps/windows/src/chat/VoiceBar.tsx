@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { Microphone, MicrophoneSlash, PhoneDisconnect } from "@phosphor-icons/react";
+import { Camera, Microphone, MicrophoneSlash, Monitor, PhoneDisconnect } from "@phosphor-icons/react";
 import { callClock, voiceCaption } from "../../shared/chat.mjs";
 import { LiveIcon, liveKind } from "../design/LiveIcon";
 import { WaveMark } from "./ComposerDock";
@@ -21,6 +21,9 @@ export function VoiceBar({ chat, compact, onOpen, onEnd }: { chat: PreviewChat; 
   const line = voiceCaption(state);
   const shown = state.muted ? "Microphone muted" : status;
   const stops = liveBarWords(chat);
+  // A capture that goes on while Dan is away from its preview is always said here, with its own Stop. The mini bar has room for the button only.
+  const share = chat.liveControls && state.liveShare?.state === "running" ? state.liveShare.source as "camera" | "screen" : null;
+  const Shared = share === "camera" ? Camera : Monitor;
   // A stop's answer replaces the last line said for the few seconds it stands.
   const small = stops.note ? <><span className="jv-sr">Jarvis: </span>{stops.note}</> : <>{line.speaker && <span className="jv-sr">{line.speaker === "assistant" ? "Jarvis: " : "You: "}</span>}{line.text}</>;
   // A dot while nothing is in progress (muted, waiting); the live icon of the state while it listens, thinks or speaks.
@@ -31,6 +34,7 @@ export function VoiceBar({ chat, compact, onOpen, onEnd }: { chat: PreviewChat; 
       <b id={id}>{live ? <LiveIcon kind={liveKind(shown)} size={14} /> : <i aria-hidden="true" />}
         <span className={/reconnect/i.test(shown) ? "is-caution" : undefined}>{shown}</span>
         {stops.running && <em className="jv-vbar__work">{stops.running}</em>}
+        {share && !compact && <em className="jv-vbar__work">{"Sharing " + share}</em>}
         {voiceSince !== null && <time aria-hidden="true">{callClock(now - voiceSince)}</time>}</b>
       <small>{small}</small>
       {chat.liveControls && <span className="jv-sr" role="status">{stops.note}</span>}
@@ -39,6 +43,8 @@ export function VoiceBar({ chat, compact, onOpen, onEnd }: { chat: PreviewChat; 
   return <div className={"jv-float jv-vbar" + (compact ? " is-compact" : "")} role="group" aria-label="Voice call">
     {onOpen ? <button type="button" className="jv-vbar__open" aria-label="Open voice" aria-describedby={id} title="Open voice" onClick={onOpen}>{info}</button>
       : <div className="jv-vbar__open">{info}</div>}
+    {share && <button type="button" className="jv-vbar__btn is-sharing" aria-label={"Stop sharing " + share} title={"Stop sharing " + share} onClick={() => { void chat.liveControls?.stopVideo(); }}>
+      <Shared size={17} aria-hidden="true" /></button>}
     <button type="button" className="jv-vbar__btn" aria-pressed={state.muted} disabled={state.micWait && state.muted} aria-label={state.muted ? (state.micWait ? "Microphone waiting for Jarvis to take your message" : "Unmute microphone") : "Mute microphone"}
       title={state.muted ? (state.micWait ? "Microphone waiting for Jarvis to take your message" : "Unmute microphone") : "Mute microphone"} onClick={() => dispatch({ type: "mute" })}>
       {state.muted ? <MicrophoneSlash size={17} aria-hidden="true" /> : <Microphone size={17} aria-hidden="true" />}</button>

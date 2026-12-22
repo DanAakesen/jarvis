@@ -1,48 +1,51 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Camera, Monitor, X } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "../design/Buttons";
 import { devicePreferences } from "../ui/device-preferences";
-import { publishFeed } from "./live-video";
+import { leaveCapture, startCapture, takeCapture, type Capture } from "./kept-capture";
 
 type Choice = {id:string;name:string};
-type Feed = {source:"screen"|"camera";stream:MediaStream;label:string};
 const release=(stream?:MediaStream)=>stream?.getTracks().forEach(t=>t.stop());
 
 export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"off"|null=null) {
   const api=window.jarvisWindow;
-  const video=useRef<HTMLVideoElement>(null);
-  const live=useRef<Feed|null>(null);
+  const video=useRef<HTMLVideoElement|null>(null);
+  const live=useRef<Capture|null>(null);
   const epoch=useRef(0);
-  const owner=useRef({});
-  const [feed,setFeed]=useState<Feed|null>(null);
+  const [feed,setFeed]=useState<Capture|null>(null);
   const [choices,setChoices]=useState<Choice[]>();
   const [selection,setSelection]=useState("");
   const [error,setError]=useState("");
   const [starting,setStarting]=useState(false);
 
+  const dropped=()=>{live.current=null;setFeed(null);};
   function stop() {
     epoch.current++;
-    release(live.current?.stream);
+    live.current?.stop();
     live.current=null;
-    publishFeed(owner.current,null);
     setFeed(null);setChoices(undefined);setSelection("");setStarting(false);setError("");
   }
   useEffect(()=>{
     const off=api?.onMediaStop(stop);
     const hide=()=>{if(document.hidden)stop();};
     document.addEventListener("visibilitychange",hide);
+    // A view that comes back (another page, the widget unfolding) shows the capture the running call kept.
+    const own=live.current,capture=takeCapture(own,voice);
+    live.current=capture;
+    if(capture){capture.ended=dropped;setFeed(capture);}else if(own)setFeed(null);
+    setStarting(false);
     return ()=>{
       off?.();
       document.removeEventListener("visibilitychange",hide);
       epoch.current++;
-      release(live.current?.stream);
-      live.current=null;
-      publishFeed(owner.current,null);
+      if(live.current)leaveCapture(live.current);
     };
   },[api]);
-  useEffect(()=>{
-    if(feed&&video.current)video.current.srcObject=feed.stream;
+  // A ref, not an effect: the preview can be mounted again (its place appears later) while the feed stays the same.
+  const preview=useCallback((element:HTMLVideoElement|null)=>{
+    video.current=element;
+    if(element&&feed)element.srcObject=feed.stream;
   },[feed]);
 
   async function list(){
@@ -71,11 +74,11 @@ export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"
         ?await navigator.mediaDevices.getDisplayMedia({video:{frameRate:5},audio:false})
         :await navigator.mediaDevices.getUserMedia({video:{...(camera?{deviceId:{exact:camera}}:{}),width:{ideal:1280}},audio:false});
       if(epoch.current!==request){release(stream);return;}
-      stream.getVideoTracks()[0].onended=()=>{if(epoch.current===request)stop();};
-      const picked:Feed={source,stream,label:choice?.name??"Camera"};
-      live.current=picked;
       // The optional Live call reads this feed only through the registry, and ends the capture only through `stop` (a stale call never stops a newer feed).
-      publishFeed(owner.current,{...picked,stop:()=>{if(live.current===picked)stop();}});
+      const picked=startCapture(source,stream,choice?.name??"Camera");
+      if(picked.done)return;
+      picked.ended=dropped;
+      live.current=picked;
       setFeed(picked);
     }catch{
       if(epoch.current===request)setError("Sharing could not start. Check Windows permissions and select the source again.");
@@ -107,7 +110,7 @@ export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"
       <Button disabled={!selection} onClick={()=>void start("screen",choices.find(x=>x.id===selection))}>Preview</Button>{close}
     </div>}
     {feed&&<div className="visual-feed">
-      <video ref={video} autoPlay muted playsInline aria-label="Sharing preview"/>
+      <video ref={preview} autoPlay muted playsInline aria-label="Sharing preview"/>
       <div><strong>{feed.label}</strong><small>{shared==="running"?"Shared live with Jarvis":shared!==null?"Not shared with Jarvis yet":voice?"One frame per spoken request":"One frame with each sent message"}</small></div>
       {close}
     </div>}
