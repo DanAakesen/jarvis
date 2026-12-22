@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeStep, ago, doneWindow, evidenceAge, facts, nowLine, openItems, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview } from "../src/factory/overview.ts";
+import { activeStep, ago, decisionFor, doneWindow, evidenceAge, facts, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview } from "../src/factory/overview.ts";
+import { calm } from "../src/factory/delivery.ts";
 
 const item = (overview, number) => overview.items.find(entry => entry.issue.number === number);
 const accepts = (change, project) => { const overview = sampleOverview(); change(overview); return validOverview(overview, project); };
@@ -54,6 +55,37 @@ test("Mixed states keep the backend's order, and only a decision is red", () => 
   assert.equal(nowLine(blocked), "Answer the open question in the issue");
   overview.items.reverse();
   assert.deepEqual(openItems(overview).map(entry => entry.issue.number), [53, 55, 51, 37, 42], "the app never sorts again");
+});
+
+test("One decision and one technical failure give one thing that needs Dan, and only it is red", () => {
+  const overview = sampleOverview();
+  item(overview, 37).pr.checks = "failing";
+  assert.equal(validOverview(overview, "1"), true);
+  assert.equal(overview.counts.needsDan, 1);
+  assert.equal(decisionFor(overview, { id: "32", issueNumber: 42 }).action, "Answer the open question in the issue");
+  assert.equal(decisionFor(overview, { id: "99", issueNumber: 42 }).issue.number, 42, "the same issue under another task");
+  assert.equal(decisionFor(overview, { id: "31", issueNumber: 37 }), undefined);
+  assert.equal(decisionFor(undefined, { id: "32" }), undefined);
+  assert.deepEqual([calm("critical", true), calm("critical"), calm("success")], ["critical", "idle", "success"]);
+});
+
+test("A lost report stays last available through a retry, until a new one lands", () => {
+  const overview = sampleOverview();
+  const label = failure => freshLabel(overview, !!failure, false).split(" · ")[0];
+  const lost = keepFailure(null, { key: "project 1", loading: false, error: "offline" });
+  const retrying = keepFailure(lost, { key: "project 1", loading: true });
+  assert.deepEqual([label(lost), label(retrying)], ["Last available", "Last available"]);
+  assert.equal(label(keepFailure(retrying, { key: "project 1", loading: false, error: "offline" })), "Last available");
+  assert.match(label(keepFailure(retrying, { key: "project 1", loading: false })), /^GitHub /);
+  assert.equal(keepFailure(lost, { key: "project 2", loading: true }), null, "another read does not inherit the failure");
+});
+
+test("The open count matches the rows that are shown, also when the server cut the list", () => {
+  const overview = sampleOverview();
+  assert.equal(openSummary(overview), "5 open");
+  overview.items.splice(3);
+  overview.truncated = true;
+  assert.equal(openSummary(overview), "3 of 5 open");
 });
 
 test("Missing and stale evidence are said, not filled in", () => {

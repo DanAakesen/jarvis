@@ -53,6 +53,18 @@ export function evidenceAge(item: OverviewItem, now = Date.now()) {
 }
 /** What is not done, in the backend's order: needs Dan, then working, then queued. */
 export const openItems = (overview: Overview) => overview.items.filter(item => item.tone !== "done");
+/** "4 open", or "4 of 9 open" when the server cut the list, so the number always matches the rows shown. */
+export function openSummary(overview: Overview) {
+  const shown = openItems(overview).length, all = overview.counts.total - overview.counts.done;
+  return (shown < all ? shown + " of " + all : shown) + " open";
+}
+/** The decision that waits on Dan about a task or its issue. Nothing else makes a task red. */
+export const decisionFor = (overview: Overview | undefined, task: { id: string; issueNumber?: number }) =>
+  overview?.items.find(item => item.tone === "needs_dan" && (item.taskId === task.id || item.issue.number === task.issueNumber));
+export type Failure = { key: string; error: string } | null;
+/** A failed read stays failed while it is retried: only a report that lands clears it. */
+export const keepFailure = (previous: Failure, read: { key: string; loading: boolean; error?: string }): Failure =>
+  read.error ? { key: read.key, error: read.error } : read.loading && previous?.key === read.key ? previous : null;
 /** The tones with their counts, in the order they are drawn. A tone with nothing in it still shows its zero. */
 export const toneCounts = (overview: Overview) => factoryOverviewTones.map(tone => ({ tone, name: toneNames[tone], count: overview.counts[tone === "needs_dan" ? "needsDan" : tone] }));
 /** "Last available" once the server says it could not refresh, or when this app could not reach it. */

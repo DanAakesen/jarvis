@@ -10,7 +10,8 @@ import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { columns, sampleJobs, sampleProjects, sampleReleases, states, titleCase, validProjects, validReleases, validTasks } from "./factory-data";
 import type { Project, Releases } from "./factory-data";
 import { tone } from "./FactoryDelivery";
-import { FactoryState, useFactoryRefresh } from "./FactoryReadStatus";
+import { calm } from "../factory/delivery";
+import { FactoryState, useFactoryRefresh, useLastAvailable } from "./FactoryReadStatus";
 import { FactoryCreate, FactoryDetail, stateName, stateTone } from "./FactoryTask";
 import { FloorView } from "../factory/FloorView";
 import { CleanupView } from "../factory/CleanupView";
@@ -42,17 +43,15 @@ function GitHubLink({ repo, kind, id, children }: { repo: string; kind: "issues"
   {failed && <small className="jv-fac-note is-bad" role="alert">Could not open GitHub.</small>}</>;
 }
 const Status = ({ state, live, children }: { state: string; live?: boolean; children: ReactNode }) => <span className={"jv-status jv-status--" + state + (live ? " jv-status--live" : "")}><i className="jv-led" />{children}</span>;
-/** A failing check on work that is not waiting for a decision is the Factory's to fix, so it is not red. */
-const calm = (state: string) => state === "critical" ? "idle" : state;
 
 function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
-  const read = useFactoryBoard(account, project.id, tick);
+  const read = useLastAvailable(useFactoryBoard(account, project.id, tick));
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [query, read.data]);
   const search = query.trim().toLowerCase(), board = read.data;
   if (!board) return <section className="jv-panel jv-fac-fill"><FactoryState read={read} what="the board" /></section>;
   return <>
     <div className="jv-fac-line">{read.error && <FactoryState read={read} what="the board" />}
-      <span className={"jv-fresh" + (board.stale || read.error ? " is-stale" : "")}>{!window.jarvisWindow ? "Sample data" : (board.stale ? "Showing the last available board, read " : "GitHub ") + when(board.fetchedAt)}</span>
+      <span className={"jv-fresh" + (board.stale || read.error ? " is-stale" : "")}>{!window.jarvisWindow ? "Sample data" : (board.stale || read.error ? "Showing the last available board, read " : "GitHub ") + when(board.fetchedAt)}</span>
       <span className="jv-grow" /><span className="jv-sub">Columns follow the GitHub issue · Done shows the last 14 days</span></div>
     <div className="jv-kb">{Object.entries(columns).map(([id, name]) => {
       const all = board.columns.find(c => c.id === id)?.cards ?? [];
@@ -80,7 +79,7 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
 function TaskList({ account, project, tick, onOpen }: ViewProps) {
   const [offset, setOffset] = usePageState("offset", 0), [state, setState] = usePageState("state", ""), [agent, setAgent] = usePageState("agent", "");
   const preview = useCallback(() => ({ ...sampleJobs(), offset, tasks: sampleJobs().tasks.filter(t => (!agent || agent === t.agent) && (!state || state === t.state)).slice(offset, offset + 50) }), [state, agent, offset]);
-  const read = useWorkspaceRead(account, "factoryTasks", { projectId: project.id, offset: String(offset), limit: "50", state, agent }, preview, validTasks);
+  const read = useLastAvailable(useWorkspaceRead(account, "factoryTasks", { projectId: project.id, offset: String(offset), limit: "50", state, agent }, preview, validTasks));
   useFactoryRefresh(read.refresh);
   useTick(tick, read.refresh);
   const tasks = read.data?.tasks;
@@ -120,7 +119,7 @@ const runTone = (run: { status: string; conclusion?: string }) => run.conclusion
 const releaseTone = (status: string) => tone(status) === "idle" ? "accent" : tone(status);
 
 function ReleaseView({ layout, account, project, query, tick, onOpen }: ViewProps & { layout: PageLayout }) {
-  const read = useWorkspaceRead(account, "factoryReleases", { projectId: project.id }, sampleReleases, validReleases);
+  const read = useLastAvailable(useWorkspaceRead(account, "factoryReleases", { projectId: project.id }, sampleReleases, validReleases));
   useFactoryRefresh(read.refresh);
   useTick(tick, read.refresh);
   const [openRelease, setOpenRelease] = usePageState("release", ""), [openCommit, setOpenCommit] = usePageState("commit", "");

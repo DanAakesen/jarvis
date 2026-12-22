@@ -1,6 +1,6 @@
 import { useCallback, useId, useState } from "react";
 import { ArrowSquareOut, CaretDown, CaretRight, Kanban } from "@phosphor-icons/react";
-import { FactoryState, useFactoryRefresh } from "../chat/FactoryReadStatus";
+import { FactoryState, useFactoryRefresh, useLastAvailable } from "../chat/FactoryReadStatus";
 import { refreshDim, refreshLine } from "../design/Loading";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import {
@@ -13,7 +13,7 @@ type OverviewRead = ReturnType<typeof useFactoryOverview>;
 /** The delivery overview of one project. GitHub is the source: it refreshes when the board changes and at least every 30 seconds while the window is visible. */
 export function useFactoryOverview(account: string | null, project: string, enabled = true) {
   const valid = useCallback((value: Overview) => validOverview(value, project), [project]);
-  const read = useWorkspaceRead<Overview>(account, "factoryOverview", { project }, sampleOverview, valid, enabled);
+  const read = useLastAvailable(useWorkspaceRead<Overview>(account, "factoryOverview", { project }, sampleOverview, valid, enabled));
   useFactoryRefresh(read.refresh);
   return read;
 }

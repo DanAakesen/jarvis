@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { WarningCircle } from "@phosphor-icons/react";
 import { Button } from "../design/Buttons";
 import { Loading, type LoadShape } from "../design/Loading";
+import { keepFailure, type Failure } from "../factory/overview";
 
 export function FactoryReadStatus({read}:{read:{loading:boolean;data?:unknown;error?:string;refresh:()=>void}}) {
   if(read.error)return <div role="alert" className="factory-status">{read.error} <Button variant="quiet" onClick={read.refresh}>Retry</Button></div>;
@@ -15,6 +16,12 @@ export function FactoryState({read,what,shape="rows",rows=4}:{read:{loading:bool
   if(read.error)return <p className="jv-fac-note is-bad" role="alert">{read.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={read.refresh}>Retry</button></p>;
   if(read.loading&&!read.data)return <Loading shape={shape} rows={rows}/>;
   return null;
+}
+/** useWorkspaceRead drops its error as soon as a retry starts. This keeps it while the old report is still on screen. */
+export function useLastAvailable<R extends {key:string;loading:boolean;data?:unknown;error?:string}>(read:R):R {
+  const failure=useRef<Failure>(null);
+  failure.current=keepFailure(failure.current,read);
+  return read.data===undefined?read:{...read,error:failure.current?.error};
 }
 export function useFactoryRefresh(refresh:()=>void) {
   const latest=useRef(refresh);

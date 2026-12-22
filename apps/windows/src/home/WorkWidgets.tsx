@@ -1,7 +1,7 @@
 import { CopyAction } from "../ui/CopyAction";
 import { copyOverview, IssueLabels } from "../factory/FactoryIssues";
 import { useFactoryOverview } from "../factory/DeliveryOverview";
-import { ago, evidenceAge, freshLabel, freshness, openItems, openTarget, toneCounts, toneNames, type OverviewItem, type OverviewTone } from "../factory/overview";
+import { ago, evidenceAge, freshLabel, freshness, openItems, openSummary, openTarget, toneCounts, toneNames, type OverviewItem, type OverviewTone } from "../factory/overview";
 import { Columns } from "../design/Columns";
 import { useCallback, useContext, useState } from "react";
 import { CheckCircle, Circle, CircleNotch, Clock, Kanban, WarningCircle, XCircle } from "@phosphor-icons/react";
@@ -46,7 +46,7 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
   const counts = overview ? toneCounts(overview) : [];
   const summary = counts.map(c => c.count + " " + c.name.toLowerCase()).join(", ");
   const go = (item: OverviewItem) => open({ projectId: project!.id, commandId: crypto.randomUUID(), ...openTarget(item) });
-  return <Widget flush busy={read.loading && !!overview} sub={overview ? overview.counts.total - overview.counts.done + " open" + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
+  return <Widget flush busy={read.loading && !!overview} sub={overview ? openSummary(overview) + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
     fresh={overview ? <Fresh state={freshness(overview, !!read.error)}>{freshLabel(overview, !!read.error, !window.jarvisWindow)}</Fresh> : undefined}
     footer={overview?.truncated ? "Showing the first " + overview.items.length + " of " + overview.counts.total + " issues." : undefined}
     controls={<>{projects.data && projects.data.length > 1 ? <select className="jv-select" aria-label="Project" value={project?.id} onChange={e => setChosen(e.target.value)}>{projects.data.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select> : undefined}

@@ -13,7 +13,9 @@ test("The floor puts the task furthest along first and says who has the ball",()
     "4":report("4","checks",{flowStages:[{id:"checks",label:"Checks",state:"blocked"}]}),
     "5":report("5","merged"),
   });
-  assert.deepEqual(rows.map(row=>[row.task.id,row.step,row.ball]),[["5","merged","ok"],["3","review","you"],["4","checks","bad"],["2","working","run"],["1","queued","wait"]]);
+  assert.deepEqual(rows.map(row=>[row.task.id,row.step,row.ball]),[["5","merged","ok"],["3","review","you"],["4","checks","run"],["2","working","run"],["1","queued","wait"]]);
+  const failedChecks=report("6","checks",{flowStages:[{id:"checks",label:"Checks",state:"blocked"}]});
+  assert.equal(ballOf(task("6","Done",{pullRequest:{number:9,state:"open"}}),failedChecks),"bad","nobody is on it any more");
 });
 
 test("A task without a delivery report is placed by its own record",()=>{
