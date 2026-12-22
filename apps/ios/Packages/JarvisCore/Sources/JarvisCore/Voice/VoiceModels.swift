@@ -5,8 +5,9 @@ public enum VoiceEndpoint {
 
     /// Normal voice always connects to the PI route; isolated runtime tests use their separate endpoints. The phone
     /// names its own scope with `?scope=iphone`, so the relay never has to guess it from the phone's name or user
-    /// agent; the server accepts only that one query key, and a base URL that already carries a query is refused.
-    public static func url(baseURL: URL) throws -> URL {
+    /// agent; the only other key is `callSettings` on a reconnect of the same call, and a base URL that already
+    /// carries a query is refused.
+    public static func url(baseURL: URL, callSettings: VoiceCallSettings? = nil) throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
               components.host != nil,
@@ -25,8 +26,31 @@ public enum VoiceEndpoint {
         )
         components.path = "\(basePath)/voice"
         components.queryItems = [URLQueryItem(name: "scope", value: "iphone")]
+        if let callSettings {
+            components.queryItems?.append(URLQueryItem(name: "callSettings", value: callSettings.json))
+        }
         guard let url = components.url else { throw JarvisClientError.invalidBaseURL }
         return url
+    }
+}
+
+/// The preferences a Realtime call's `ready` reported, sent back only when that same call reconnects. Kept in memory
+/// only and never logged.
+public struct VoiceCallSettings: Equatable, Sendable {
+    let json: String
+
+    /// Nil unless the `ready` says `callSettingsReconnect: true`: a backend without it refuses the parameter.
+    init?(ready: Data) {
+        struct Ready: Decodable {
+            let callSettingsReconnect: Bool
+            let voiceSettings: [String: JSONValue]
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let ready = try? JSONDecoder().decode(Ready.self, from: ready),
+              ready.callSettingsReconnect,
+              let encoded = try? encoder.encode(ready.voiceSettings) else { return nil }
+        json = String(decoding: encoded, as: UTF8.self)
     }
 }
 
@@ -167,7 +191,7 @@ public enum VoiceHomeBriefingStatus: String, Equatable, Sendable {
 }
 
 public enum VoiceServerMessage: Equatable, Sendable {
-    case sessionReady(sessionID: UInt64)
+    case sessionReady(sessionID: UInt64, callSettings: VoiceCallSettings? = nil)
     case sessionEnded
     case sessionFailed(retryable: Bool, closeCode: Int)
     case activity(VoiceActivityState)
@@ -212,7 +236,7 @@ public enum VoiceServerMessage: Equatable, Sendable {
                   payload.sessionID.value > 0 else {
                 return .unknown(type: type, raw: raw)
             }
-            return .sessionReady(sessionID: payload.sessionID.value)
+            return .sessionReady(sessionID: payload.sessionID.value, callSettings: VoiceCallSettings(ready: data))
         case "jarvis.session.ended":
             return .sessionEnded
         case "jarvis.session.failed":

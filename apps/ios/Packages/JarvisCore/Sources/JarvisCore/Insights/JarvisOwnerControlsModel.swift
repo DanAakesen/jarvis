@@ -1,6 +1,12 @@
 import Foundation
 import Observation
 
+/// A voice setting was still being saved when the wait for it ran out.
+struct JarvisVoiceSaveStillPending: Error {}
+
+/// A voice change is not saved: it failed, another change is in the way, or the server refused it during the wait.
+struct JarvisVoiceChangeNotSaved: Error {}
+
 /// One owner read: the last good value stays on screen when a later read fails, with the time it was read.
 public struct JarvisOwnerSlot<Value: Equatable & Sendable>: Equatable, Sendable {
     public var value: Value?
@@ -107,14 +113,16 @@ public final class JarvisOwnerControlsModel {
     public private(set) var outreach = JarvisOwnerSlot<[JarvisOutreachRecord]>()
     public private(set) var piBudget = JarvisOwnerSlot<JarvisPiBudget>()
     public private(set) var voice = JarvisOwnerSlot<JarvisVoiceSettings>()
-    /// Why the server did not take the owner's choice of voice model (Live 1.2 not available), shown in place of the
-    /// save status until the next edit or read. Nothing was saved when this is set.
-    public private(set) var voiceModelRefusal: String?
+    /// Why the owner's last voice choice was not saved (the server refused it, or a newer value was set elsewhere),
+    /// shown with the save status until the next edit or read.
+    public private(set) var voiceNotice: String?
+    /// Raised with every notice, so a call that is waiting can tell that one appeared during its wait.
+    @ObservationIgnored private var voiceNoticeCount = 0
 
     /// In-place saves for the two revision-guarded settings. Reading adopts a value and never writes.
     public let budgetField = JarvisGuardedAutosave<JarvisBudgetCap, String>()
     public let voiceField = JarvisGuardedAutosave<JarvisVoiceValues, String>(
-        merge: { JarvisVoiceValues.merged(draft: $0, from: $1, onto: $2) }
+        merge: { JarvisVoiceValues.merged(draft: $0, from: $1, onto: $2) }, asksOnConflict: false
     )
     /// The Home briefing status and its separate monthly ceiling (shown on Proactive → Checks). Its briefing is the
     /// store it was made with, which the app shares with Home and the Lock Screen widget.
@@ -194,7 +202,7 @@ public final class JarvisOwnerControlsModel {
     public func resetSession() {
         generation += 1
         watches = .init(); spending = .init(); summary = .init(); inbox = .init(); limits = .init()
-        reminders = .init(); outreach = .init(); piBudget = .init(); voice = .init(); voiceModelRefusal = nil
+        reminders = .init(); outreach = .init(); piBudget = .init(); voice = .init(); voiceNotice = nil
         budgetField.reset(); voiceField.reset(); homeBriefing.reset()
         writing = false; reminderMessage = [:]; ratingFailure = nil; unconfirmedRatings = [:]
         ratingInFlight = []; outreachConfirmed = [:]; outreachVersion = 0; linkedItemRatingVersion = 0
@@ -289,10 +297,15 @@ public final class JarvisOwnerControlsModel {
     public func loadVoice() async {
         let field = voiceField
         let ticket = field.writeCount
-        voiceModelRefusal = nil
+        voiceNotice = nil
         await run(\.voice, accepting: { next in
             guard field.writeCount == ticket, !field.isSaving else { return false }
-            field.adopt(.init(value: JarvisVoiceValues(next), revision: next.revision))
+            let values = JarvisVoiceValues(next)
+            if let draft = field.draft, let saved = field.saved?.value,
+               !draft.superseded(by: values, since: saved).isEmpty {
+                self.noticeVoice(VoiceModelCopy.changedElsewhere)
+            }
+            field.adopt(.init(value: values, revision: next.revision))
             return true
         }) { try await $0.voiceSettings() }
     }
@@ -347,49 +360,92 @@ public final class JarvisOwnerControlsModel {
         piBudget.loadedAt = now()
     }
 
-    // MARK: Voice (this iPhone only; Windows keeps its own)
+    // MARK: Voice (model and each model's settings are shared with Windows; noise reduction stays on this iPhone)
+
+    /// Returns once no voice change is waiting to be saved. A Voice start waits for it before reading the setting,
+    /// so a call never starts with the value Dan was replacing: it throws when a change stays unsaved, when the server
+    /// refused one during this wait, or after `limit`, so a stalled save does not hold the tap.
+    public func finishVoiceSave(within limit: Duration = .seconds(8)) async throws {
+        let wasPending = !voiceField.isSettled
+        let noticesBefore = voiceNoticeCount
+        let deadline = ContinuousClock.now.advanced(by: limit)
+        while !voiceField.isSettled {
+            guard ContinuousClock.now < deadline else { throw JarvisVoiceSaveStillPending() }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard !voiceField.isUnsaved, !(wasPending && voiceNoticeCount != noticesBefore) else {
+            throw JarvisVoiceChangeNotSaved()
+        }
+    }
+
+    private func noticeVoice(_ message: String) {
+        voiceNotice = message
+        voiceNoticeCount += 1
+    }
 
     /// Changes the displayed voice form. Dropdowns and switches save at once, the slider when it is released.
-    public func editVoice(timing: JarvisAutosaveTiming = .now, _ mutation: (inout JarvisVoiceValues) -> Void) {
+    /// `field` is the setting the owner picked. It is sent even when the shown value stays the same: that shares it
+    /// with Windows, and from a screen that is behind the server it says the value changed.
+    public func editVoice(
+        choosing field: JarvisVoiceField? = nil, timing: JarvisAutosaveTiming = .now,
+        _ mutation: (inout JarvisVoiceValues) -> Void
+    ) {
         guard var values = voiceField.displayed else { return }
-        voiceModelRefusal = nil
+        voiceNotice = nil
         mutation(&values)
         values.speed = JarvisVoiceValues.quantized(values.speed)
+        if let field { values.chosen.insert(field) }
         voiceField.edit(values, timing: timing)
     }
 
-    /// A stale save is sent again at most this many times when none of this iPhone's own values moved.
+    /// A stale save is sent again at most this many times while it still has something to say.
     private static let staleVoiceResends = 2
 
     private func writeVoice(_ values: JarvisVoiceValues, _ revision: String) async throws -> JarvisGuardedWrite<JarvisVoiceValues, String> {
         guard let client else { throw JarvisClientError.invalidBaseURL }
         let started = generation
-        guard let base = voiceField.saved?.value else { throw JarvisClientError.invalidBaseURL }
-        let patch = values.patch(against: base)
+        guard var base = voiceField.saved?.value else { throw JarvisClientError.invalidBaseURL }
+        var sending = values
+        var patch = sending.patch(against: base)
         guard !patch.isEmpty else { return .saved(.init(value: base, revision: revision)) }
         var expected = revision
         var resends = 0
+        var dropped = false
         while true {
-            let result = try await client.updateVoiceSettings(patch, expectedRevision: expected)
+            let result = try await client.updateVoiceSettings(
+                patch, expectedRevision: expected, version4: voice.value?.live != nil
+            )
             guard started == generation else { throw CancellationError() }
             switch result {
             case .saved(let next):
                 applyVoice(next)
-                return .saved(.init(value: JarvisVoiceValues(next), revision: next.revision))
-            case .conflict(let current):
-                let latest: JarvisVoiceSettings?
-                if let current { latest = current } else { latest = try? await client.voiceSettings() }
-                guard started == generation else { throw CancellationError() }
-                if let latest { applyVoice(latest) }
-                // The revision is one hash over every device and scope, so a stale save can be another device's edit
-                // to its own settings. When none of this iPhone's values moved, only this edit is sent again on the
-                // new revision. Anything that did move is the owner's to resolve, with their edit kept.
-                if let latest, resends < Self.staleVoiceResends, JarvisVoiceValues(latest) == base {
-                    resends += 1
-                    expected = latest.revision
-                    continue
+                let saved = JarvisVoiceValues(next)
+                // A choice made while this was in flight does not replace a newer value from elsewhere either.
+                if dropped || voiceField.draft?.superseded(by: saved, since: values).isEmpty == false {
+                    noticeVoice(VoiceModelCopy.changedElsewhere)
                 }
-                return .conflict(latest.map { .init(value: JarvisVoiceValues($0), revision: $0.revision) })
+                return .saved(.init(value: saved, revision: next.revision))
+            case .conflict(let current):
+                let latest: JarvisVoiceSettings
+                if let current { latest = current } else { latest = try await client.voiceSettings() }
+                guard started == generation else { throw CancellationError() }
+                applyVoice(latest)
+                // The revision is one hash over every setting of both devices, so a stale save is often Windows saving
+                // something else: this edit is then sent again. A setting that was set elsewhere keeps the newer value
+                // and is never written over; the owner is told.
+                let newer = JarvisVoiceValues(latest)
+                dropped = dropped || !sending.superseded(by: newer, since: base).isEmpty
+                sending = JarvisVoiceValues.merged(draft: sending, from: base, onto: newer)
+                base = newer
+                expected = latest.revision
+                patch = sending.patch(against: base)
+                if patch.isEmpty {
+                    if dropped { noticeVoice(VoiceModelCopy.changedElsewhere) }
+                    let snapshot = JarvisGuardedSnapshot(value: newer, revision: latest.revision)
+                    return dropped ? .unchanged(snapshot) : .saved(snapshot)
+                }
+                guard resends < Self.staleVoiceResends else { throw JarvisClientError.httpStatus(409) }
+                resends += 1
             case .unavailable(let message, let current):
                 // Nothing was saved. What the server holds now replaces the draft, so the form shows the model that
                 // calls will really use, and the owner is told why in place of a "Saved" line.
@@ -398,8 +454,8 @@ public final class JarvisOwnerControlsModel {
                 guard started == generation else { throw CancellationError() }
                 guard let latest else { throw JarvisInsightsError.invalidResponse }
                 applyVoice(latest)
-                voiceModelRefusal = message.isEmpty ? VoiceModelCopy.liveUnavailable : message
-                return .saved(.init(value: JarvisVoiceValues(latest), revision: latest.revision))
+                noticeVoice(message.isEmpty ? VoiceModelCopy.liveUnavailable : message)
+                return .unchanged(.init(value: JarvisVoiceValues(latest), revision: latest.revision))
             }
         }
     }

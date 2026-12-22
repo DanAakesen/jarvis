@@ -42,6 +42,12 @@ public struct VoiceToolActivity: Equatable, Sendable {
         lastEventAt = now
     }
 
+    /// For a source that knows everything running now, as a Live call does, instead of one event per start and finish.
+    public mutating func runs(_ ids: Set<String>, at now: Date) {
+        for id in open.subtracting(ids) { finished(id, running: ids.count, at: now) }
+        for id in ids.subtracting(open) { started(id, running: ids.count, at: now) }
+    }
+
     /// A new session, a dropped connection or the end of the call: the server starts again at zero.
     public mutating func reset() {
         self = VoiceToolActivity()

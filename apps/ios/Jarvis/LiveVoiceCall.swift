@@ -174,6 +174,16 @@ final class LiveVoiceCall {
         return call?.session.typedReplyNotices ?? []
     }
 
+    /// The work the call has seen start and not finish: its own, the lookups for typed messages and what the host kept
+    /// running through a reconnect. A watch registration is left out. Voice only shows it; nothing is said or asked.
+    var runningWork: Set<String> {
+        _ = revision
+        guard isLive, let session = call?.session else { return [] }
+        let running = Array(session.work.values) + session.hostLookups + session.retainedWork
+        return Set(running.filter { $0.tool != "watch_for_change" }
+            .map { "\($0.epoch)/\($0.delegationId ?? "")/\($0.callId)" })
+    }
+
     /// The live call has a video section: the host accepted the offer's video, with a source or with the reservation.
     var hasVideo: Bool {
         _ = revision
