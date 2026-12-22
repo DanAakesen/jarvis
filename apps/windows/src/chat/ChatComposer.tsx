@@ -13,6 +13,7 @@ import { ComposerBar } from "./ComposerBar";
 import { ComposerDock } from "./ComposerDock";
 import { VoiceBar } from "./VoiceBar";
 import { offeredSources, useVisualFeed } from "./useVisualFeed";
+import { inCall } from "./live-video";
 import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
 import { Button, IconButton } from "../design/Buttons";
@@ -87,6 +88,8 @@ export function ChatComposer({
   }
   const menu = useRef<HTMLDivElement>(null);
   const plus = useRef<HTMLButtonElement>(null);
+  // The choices a call offered are not left open after it ends.
+  useEffect(() => { if (!state.voice) setMore(false); }, [state.voice]);
   const dictating = state.input === "dictation";
   const text=dictating?chat.dictationText:state.draft;
   const wasDictating=useRef(false);
@@ -154,7 +157,10 @@ export function ChatComposer({
     submit(text);
   };
   // "+" and the Voice stage offer camera and screen by one rule (`offeredSources`): on a Live call only where the call takes video, and from the start on a call whose host reserved it.
-  const visualActions=offeredSources(visual.actions,liveShare,liveSources);
+  // A Realtime call takes nothing from here: a message typed into it carries no picture, and Jarvis asks for a frame only from the Voice stage's own share, so a choice made in "+" would
+  // show a preview that goes nowhere. A Live call still connecting (`inCall`) is not Realtime: a feed chosen then is offered to the call once it has started.
+  const realtimeCall=state.voice&&!state.liveCall&&!inCall();
+  const visualActions=realtimeCall?[]:offeredSources(visual.actions,liveShare,liveSources);
   const menuItems=[{ label: "Photos", Icon: Image },{ label: "Camera", Icon: Camera },{ label: "Files", Icon: File },...visualActions];
   function choose(label:string){
     setMore(false);
