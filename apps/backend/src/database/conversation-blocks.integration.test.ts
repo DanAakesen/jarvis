@@ -169,6 +169,9 @@ it('atomically decides and replays only the exact pending food estimate for the 
     replica.resolveEstimate(session.id, correction.id, approval.id, 'approve', signal)));
   expect(receipts.map(row => row?.id)).toEqual([revised.id, revised.id]);
   expect(await store.intake(revised.idempotencyKey, signal)).toMatchObject({ energy_kcal: 150, revision: '1' });
+  await expect(otherReplica.stageEstimate(session.id, approval.id, meal(280), signal)).rejects.toThrow();
+  expect(await store.pendingEstimate(session.id, approval.id, signal))
+    .toMatchObject({ messageId: correction.id, decision: 'approve' });
 });
 
 it('recovers a displayed food offer at its original SQL timestamp and persists the approved day across replicas', async () => {

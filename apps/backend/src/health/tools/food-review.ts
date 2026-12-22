@@ -4,14 +4,14 @@ import { dayKey } from '../../proactive/time.js';
 import { approvalDeciderFor, type ApprovalModelPort } from '../../core/approval-interpreter.js';
 import { resolveFoodOffer, sameEstimate, showsEnergy, type FoodOfferResolution } from './food-offer.js';
 import type { EstimateResolutionEvidence } from '../nutrition/store.js';
-import { mealCopy, mealOnDate, prepareMeal, type MealInput } from '../nutrition/model.js';
+import { mealCopyKey, mealOnDate, prepareMeal, type MealInput } from '../nutrition/model.js';
 import { exactLabelIntent, explicitFoodCommand, favoriteIntent, mealOccurrence, optionalIntent } from '../nutrition/intent.js';
 import { foodRecordRevision, foodReviewFingerprint, foodReviewInputSchema, foodReviewSchema, nutritionSummary, hasFoodReview, reviewedCorrection } from '../nutrition/review.js';
 import type { FridaLookup } from '../nutrition/frida.js';
 import { healthResultByteLimit, type HealthFoodLookup } from '../query.js';
 import { resolveHealthOwner } from '../owner.js';
 import { projectNutritionRecord } from '../records.js';
-import { activeFoodSession, foodRequestRefusal, isInteractivePiTurn, ownerRequestedFood, foodMessageIdentity, foodReceipt, foodSourceMessage, proposeFoodEstimate, type InternalNutrition } from './food.js';
+import { activeFoodSession, foodRequestRefusal, isInteractivePiTurn, ownerRequestedFood, foodMessageIdentity, foodReceipt, foodSourceMessage, oneIntakePerMessage, proposeFoodEstimate, type InternalNutrition } from './food.js';
 
 function lookupReply(result: FridaLookup, status?: 'needs_details') {
   const presentation = `Estimated nutrition (Frida; not measured):\n${nutritionSummary(result.totals)}`;
@@ -36,6 +36,8 @@ function needsFoodDetails(result: FridaLookup): boolean {
 }
 
 const unconfirmedDays = () => ({ status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged. Clarify which day to log it on.' });
+// Both sides are sets: the schemas refuse a repeated day.
+const sameDays = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every(day => b.includes(day));
 
 export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => number = Date.now, lookup?: HealthFoodLookup,
   offerModel?: ApprovalModelPort): JarvisTool {
@@ -72,17 +74,29 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       }
       let revisedOccurrence: string | undefined;
       let foodRequest: 'new' | 'revised' | undefined;
-      const onRequestedDay = (meal: MealInput) => !mealDates || mealDates.includes(meal.mealDate) ? meal : mealOnDate(meal, mealDates[0]!);
-      const approvedReceipt = async (store: ReturnType<InternalNutrition>, meal: MealInput, row: Record<string, unknown>) => {
+      const onRequestedDay = (meal: MealInput, days: readonly string[] | undefined) =>
+        !days || days.includes(meal.mealDate) ? meal : mealOnDate(meal, days[0]!);
+      // `saved` are the days just written. A replay reads them back, so a retry reports them all without naming them again.
+      const approvedReceipt = async (store: ReturnType<InternalNutrition>, meal: MealInput, row: Record<string, unknown>,
+        saved?: readonly string[]) => {
+        let days = saved;
+        if (!days) {
+          const { rows } = await store.history({ limit: 100, after: { createdAt: String(row.created_at), id: '0' } }, signal);
+          const copies = rows.flatMap(entry => {
+            const day = String(projectNutritionRecord(entry, 'history').meal_date);
+            return entry.idempotency_key === mealCopyKey(meal.idempotencyKey, day) ? [day] : [];
+          }).sort();
+          days = [...new Set([...copies, ...mealDates ?? []])];
+        }
         const origin = meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string; proposalFingerprint?: string };
         const receipt = (saved: Record<string, unknown>, key: string) =>
           foodReceipt(saved, key, origin.sourceFingerprint, origin.operation, origin.proposalFingerprint);
         const first = receipt(row, meal.idempotencyKey);
         const receipts = [first];
         const notSaved: string[] = [];
-        for (const day of mealDates ?? []) {
+        for (const day of [...days].sort()) {
           if (day === first.record.meal_date) continue;
-          const { idempotencyKey } = mealCopy(meal, day);
+          const idempotencyKey = mealCopyKey(meal.idempotencyKey, day);
           const copy = await store.intake(idempotencyKey, signal);
           if (copy) receipts.push(receipt(copy, idempotencyKey));
           else notSaved.push(day);
@@ -106,35 +120,29 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       };
       const saveApproved = async (store: ReturnType<InternalNutrition>, channel: string,
         draft: Awaited<ReturnType<typeof store.pendingEstimate>>, history: NonNullable<Awaited<ReturnType<typeof readReply>>>['history'],
-        answer: Extract<FoodOfferResolution, { status: 'approved' }>) => {
+        answer: Extract<FoodOfferResolution, { status: 'approved' }>, days: readonly string[]) => {
         const offer = history.find(message => message.role === 'jarvis' && message.id === answer.offerMessageId);
         let evidence: EstimateResolutionEvidence;
         if (draft && answer.origin === 'draft') {
           evidence = { expectedMeal: draft.meal, scheduledMeal: onRequestedDay({ ...draft.meal, mealType: answer.food.mealType,
-            occurredAt: answer.food.occurredAt, mealDate: dayKey(new Date(answer.food.occurredAt)) }) };
+            occurredAt: answer.food.occurredAt, mealDate: dayKey(new Date(answer.food.occurredAt)) }, days) };
         } else if (offer && answer.origin === 'conversation') {
           const identity = foodMessageIdentity(owner, offer);
           const recovered = prepareMeal({ ...answer.food, id: identity.id, idempotencyKey: identity.key,
             captureMethod: channel === 'voice' ? 'voice' : 'text', confidence: 'estimate', components: [],
             provenance: { source: 'conversation-estimate', jarvisIntake: { sourceMessageId: offer.id,
               sourceFingerprint: identity.sourceFingerprint, operation: 'log_estimate' } } }, new Date(now()).toISOString());
-          evidence = { expectedMeal: recovered, scheduledMeal: onRequestedDay(recovered), conversationOffer: offer,
+          evidence = { expectedMeal: recovered, scheduledMeal: onRequestedDay(recovered, days), conversationOffer: offer,
             ...(draft ? { supersededDraftId: draft.messageId } : {}) };
         } else throw new ToolRefusal('The previously shown food estimate is unavailable.');
-        const row = await store.resolveEstimate(source.sessionId, answer.offerMessageId, source.id, 'approve', signal, evidence, mealDates);
+        const row = await store.resolveEstimate(source.sessionId, answer.offerMessageId, source.id, 'approve', signal, evidence, days);
         if (!row) throw new ToolFailure('The approved food log receipt is unavailable.');
-        return approvedReceipt(store, evidence.expectedMeal, row);
+        return approvedReceipt(store, evidence.expectedMeal, row, days);
       };
       // Dan already saw this estimate and is asking to log it, so save it instead of asking him to approve it again.
       // Null means there is nothing shown and approved to save, so PI's estimate is only proposed.
       const saveShownEstimate = async (store: ReturnType<InternalNutrition>, channel: string, meal: MealInput,
-        piDays: readonly string[] | undefined) => {
-        const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
-        if (draft?.decision === 'approve') {
-          if (!sameEstimate(meal, draft.meal)) return null;
-          const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, 'approve', signal);
-          return row && approvedReceipt(store, draft.meal, row);
-        }
+        draft: Awaited<ReturnType<typeof store.pendingEstimate>>, namedDay: string | undefined) => {
         if (draft?.decision || draft?.messageId === source.id) return null;
         try {
           // The reply is read only when PI restates numbers Jarvis showed, so a new estimate costs no model call.
@@ -144,10 +152,10 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           if (answer.status !== 'approved' || !sameEstimate(meal, answer.food)) return null;
           const estimateDay = dayKey(new Date(answer.food.occurredAt));
           const requested = answer.requestedDates.length ? answer.requestedDates : [estimateDay];
-          const chosen = piDays ?? [estimateDay];
-          if (chosen.length !== requested.length || !chosen.every(day => requested.includes(day))) return unconfirmedDays();
+          // PI may leave the days out, but any it passes must agree with what the reading found in Dan's words.
+          if (mealDates && !sameDays(mealDates, requested) || namedDay && !requested.includes(namedDay)) return unconfirmedDays();
           return await saveApproved(store, channel, draft, history,
-            { ...answer, food: { ...answer.food, mealType: answer.food.mealType ?? meal.mealType ?? null } });
+            { ...answer, food: { ...answer.food, mealType: answer.food.mealType ?? meal.mealType ?? null } }, mealDates ?? requested);
         } catch (error) {
           if (error instanceof ToolRefusal) return null;
           throw error;
@@ -181,12 +189,10 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             return { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
           }
           if (answer.status === 'approved') {
-            // Nothing is written unless PI's days are exactly the days the reply reading found in Dan's words.
-            const estimateDay = dayKey(new Date(answer.food.occurredAt));
-            const requested = answer.requestedDates.length ? answer.requestedDates : [estimateDay];
-            const chosen = mealDates ?? [estimateDay];
-            if (chosen.length !== requested.length || !chosen.every(day => requested.includes(day))) return unconfirmedDays();
-            return saveApproved(store, session.channel, draft, history, answer);
+            // The days are the ones the reply reading found in Dan's words. Days PI passes must be exactly those.
+            const requested = answer.requestedDates.length ? answer.requestedDates : [dayKey(new Date(answer.food.occurredAt))];
+            if (mealDates && !sameDays(mealDates, requested)) return unconfirmedDays();
+            return saveApproved(store, session.channel, draft, history, answer, mealDates ?? requested);
           }
           if (answer.status === 'revised') {
             revisedOccurrence = draft?.meal.occurredAt;
@@ -369,10 +375,19 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             provenance: { source: 'jarvis-proposed', independentlyVerified: false, jarvisIntake: origin } }, requestTime);
         }
 
-        after = onRequestedDay(after);
+        // A day or time of his own that PI passed with the food.
+        const namedDay = (mealDate ?? food.occurredAt) ? after.mealDate : undefined;
+        after = onRequestedDay(after, mealDates);
+        const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
+        if (draft?.decision === 'approve') {
+          // This message already saved an estimate. A retry reports it and never writes other or changed food.
+          if (!sameEstimate(after, draft.meal)) throw new ToolRefusal(oneIntakePerMessage);
+          const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, 'approve', signal);
+          if (!row) throw new ToolFailure('The approved food log receipt is unavailable.');
+          return approvedReceipt(store, draft.meal, row);
+        }
         if (interactivePi && offerModel) {
-          const saved = await saveShownEstimate(store, session.channel, after,
-            mealDates ?? (mealDate ?? food.occurredAt ? [after.mealDate] : undefined));
+          const saved = await saveShownEstimate(store, session.channel, after, draft, namedDay);
           if (saved) return saved;
         }
         return proposeFoodEstimate(store, source, after, signal);

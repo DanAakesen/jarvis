@@ -115,17 +115,20 @@ retain the `daily` namespace.
   interpreter reads an approval and PI's energy and macros match it; otherwise PI's numbers
   are only proposed. A pending draft is also accepted when the interpreter points to the reply
   Dan was answering or to the question that showed the draft, instead of the draft itself.
-  One approval can cover several days: PI passes `mealDates` (1–7 dates) to
-  `confirm_estimate` or `log_estimate`, and the approved estimate is logged on each day in one
-  transaction, at the same Copenhagen clock time. The receipt lists every day. Each
-  extra day has its own stable key, and a deleted entry is never recreated.
-  Only the current Chat or Voice PI turn can pass `mealDates`. Before anything is
-  written, including the first day, the set must equal the days the reply interpreter
-  lists from Dan's words (his reply names none: the estimate's own day). An extra,
-  missing or different day asks for clarification and saves nothing. Without a
-  configured interpreter, the yes/no decider can save only the estimate's own day.
-  Retrying the same reply returns what it saved and lists any other requested day as
-  not logged; it never adds days.
+  One approval can cover several days (1–7): the approved estimate is logged on each day in one
+  transaction, at the same Copenhagen clock time. The days are the ones the reply interpreter
+  lists from Dan's words (his reply names none: the estimate's own day), so PI does not need to
+  pass them. The receipt lists every day. Each extra day has its own stable key, and a deleted
+  entry is never recreated.
+  PI can pass `mealDates` to `confirm_estimate` or `log_estimate`, only from the current Chat or
+  Voice turn. Before anything is written, including the first day, a passed set must equal the
+  interpreter's days, and a `mealDate` or time PI passes with the food must be one of them.
+  Otherwise Jarvis asks for clarification and saves nothing. Without a configured interpreter,
+  the yes/no decider can save only the estimate's own day.
+  Once a message has saved an estimate, retrying it returns what it saved and lists any other
+  requested day as not logged; it never adds days. A `log_estimate` from that message with
+  other energy or macros is refused, so it cannot replace the saved estimate with a new
+  proposal. Another food needs a new message from Dan.
   When a reply already states its own calorie figure for the meal, the server does
   not append a Frida reference list, so a partial ingredient subtotal cannot compete
   with the complete estimate Dan approves. Per-100 g/ml reference figures do not

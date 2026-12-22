@@ -3822,8 +3822,8 @@ describe('saving one approved estimate on several days', () => {
     const { next, review, nutrition } = piTurn(channel, 'Estimér min morgenmad på billedet', { offerModel, attachments: photo });
     next(withMilkSubtotal, 'jarvis');
     const reply = next(save);
-    for (let retry = 0; retry < 2; retry++) {
-      const result = await review.execute({ change: { operation: 'confirm_estimate', mealDates: days } }, reply, signal);
+    for (const change of [{ operation: 'confirm_estimate', mealDates: days }, { operation: 'confirm_estimate' }]) {
+      const result = await review.execute({ change }, reply, signal);
       expect(result).toMatchObject({ status: 'committed', records: [{ meal_date: '2026-12-01' }, { meal_date: '2026-12-02' }] });
       expect((result as { presentation: string }).presentation).toContain('Logged nutrition (2026-12-02)');
       expect((result as { presentation: string }).presentation).toContain('Logged nutrition (2026-12-01)');
@@ -3854,14 +3854,13 @@ describe('saving one approved estimate on several days', () => {
   it.each([
     ['an extra day', ['2026-12-02', '2026-12-01', '2026-11-30']],
     ['a missing day', ['2026-12-02']],
-    ['no days', undefined],
     ['another day', ['2026-12-02', '2026-11-30']],
   ])('writes nothing on the first save when PI passes %s, then saves the exact days', async (_label, mealDates) => {
     const offerModel = vi.fn<ApprovalModelPort>().mockResolvedValue(approved());
     const { next, review, nutrition } = piTurn('chat', 'Estimér min morgenmad', { offerModel });
     next(withMilkSubtotal, 'jarvis');
     const reply = next(save);
-    expect(await review.execute({ change: { operation: 'confirm_estimate', ...(mealDates ? { mealDates } : {}) } }, reply, signal))
+    expect(await review.execute({ change: { operation: 'confirm_estimate', mealDates } }, reply, signal))
       .toMatchObject({ status: 'needs_clarification', presentation: 'Meal not logged. Clarify which day to log it on.' });
     expect(await saved(nutrition)).toEqual([]);
     expect(await review.execute({ change: { operation: 'confirm_estimate', mealDates: days } }, reply, signal))
@@ -3993,17 +3992,70 @@ describe('saving one approved estimate on several days', () => {
   });
 
   it.each([
-    ['only one day', undefined],
-    ['another day', ['2026-12-02', '2026-11-30']],
-  ])('writes nothing from log_estimate when PI names %s', async (_label, mealDates) => {
+    ['another day', { food: sandwich, mealDates: ['2026-12-02', '2026-11-30'] }],
+    ['only one of the days', { food: sandwich, mealDates: ['2026-12-02'] }],
+    ['a food date Dan did not ask for', { food: { ...sandwich, mealDate: '2026-11-30' } }],
+    ['a food date outside the days', { food: { ...sandwich, mealDate: '2026-11-30' }, mealDates: days }],
+  ])('writes nothing from log_estimate when PI names %s', async (_label, change) => {
     const approvalModel = vi.fn<ApprovalModelPort>();
     const { next, review, nutrition } = piTurn('chat', 'Hvad er der i en kyllingesandwich?', { offerModel: sandwichOnDays(), approvalModel });
     next(sandwichEstimate, 'jarvis');
-    expect(await review.execute({ change: { operation: 'log_estimate', food: sandwich, ...(mealDates ? { mealDates } : {}) } },
-      next('Log den til morgenmad i dag og i går'), signal))
+    expect(await review.execute({ change: { operation: 'log_estimate', ...change } }, next('Log den til morgenmad i dag og i går'), signal))
       .toEqual({ status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged. Clarify which day to log it on.' });
     expect(await saved(nutrition)).toEqual([]);
     expect(approvalModel).not.toHaveBeenCalled();
+  });
+
+  const lunch = (date: string) => ({ date, type: 'lunch', energy: 520, protein: 32 });
+
+  it.each([
+    ['confirm_estimate without fields', { operation: 'confirm_estimate' }],
+    ['log_estimate without mealDates', { operation: 'log_estimate', food: sandwich }],
+    ['log_estimate naming one of the days', { operation: 'log_estimate', food: { ...sandwich, mealDate: '2026-12-02' } }],
+  ])('saves lunch on both days Dan named from %s', async (_label, change) => {
+    const offerModel = vi.fn<ApprovalModelPort>().mockResolvedValue(JSON.stringify({ status: 'approved', offerMessageId: '2',
+      mealType: 'lunch', mealDate: null, mealDates: days, localTime: null, food: sandwichEvidence }));
+    const { next, review, nutrition } = piTurn('chat', 'Hvad er der i en kyllingesandwich?', { offerModel });
+    next(sandwichEstimate, 'jarvis');
+    const reply = next('Log den til frokost i dag og i går');
+    for (const retry of [change, change, { operation: 'confirm_estimate' }, { operation: 'log_estimate', food: sandwich }]) {
+      expect(await review.execute({ change: retry }, reply, signal))
+        .toMatchObject({ status: 'committed', records: [{ meal_date: '2026-12-01' }, { meal_date: '2026-12-02' }] });
+    }
+    expect(await saved(nutrition)).toEqual([lunch('2026-12-01'), lunch('2026-12-02')]);
+    expect(offerModel).toHaveBeenCalledOnce();
+  });
+
+  // The estimate Dan was shown, either only as chat text or also as a pending draft.
+  const lunchToday = async (pending: boolean) => {
+    const offerModel = vi.fn<ApprovalModelPort>().mockResolvedValue(JSON.stringify({ status: 'approved', offerMessageId: '2',
+      mealType: 'lunch', mealDate: '2026-12-02', localTime: null, food: sandwichEvidence }));
+    const { request, next, review, nutrition } = piTurn('chat', 'Hvad er der i en kyllingesandwich?', { offerModel });
+    if (pending) await review.execute({ change: { operation: 'log_estimate', food: sandwich } }, request, signal);
+    next(sandwichEstimate, 'jarvis');
+    const reply = next('Log den til frokost i dag');
+    const log = (energyKcal: number) => review.execute({ change: { operation: 'log_estimate', food: { ...sandwich, energyKcal } } }, reply, signal);
+    const confirm = () => review.execute({ change: { operation: 'confirm_estimate' } }, reply, signal);
+    return { offerModel, nutrition, log, confirm };
+  };
+
+  it.each([['chat text', false], ['pending draft', true]])('keeps one unchanged row when a retry restates the %s with other numbers', async (_label, pending) => {
+    const { offerModel, nutrition, log, confirm } = await lunchToday(pending);
+    const committed = { status: 'committed', record: { energy_kcal: 520, meal_date: '2026-12-02', meal_type: 'lunch' } };
+    expect(await log(520)).toMatchObject(committed);
+    await expect(log(560)).rejects.toThrow(/one message logs one intake/u);
+    expect(await log(520)).toMatchObject(committed);
+    expect(await confirm()).toMatchObject(committed);
+    expect(await saved(nutrition)).toEqual([lunch('2026-12-02')]);
+    expect(offerModel).toHaveBeenCalledOnce();
+  });
+
+  it.each([['chat text', false], ['pending draft', true]])('never saves numbers that were not shown, with the %s', async (_label, pending) => {
+    const { offerModel, nutrition, log, confirm } = await lunchToday(pending);
+    expect(await log(320)).toMatchObject({ status: 'awaiting_confirmation' });
+    expect(await confirm()).toMatchObject({ status: 'awaiting_confirmation' });
+    expect(await saved(nutrition)).toEqual([]);
+    expect(offerModel).not.toHaveBeenCalled();
   });
 
   it('keeps the reply’s own complete estimate instead of appending a partial reference subtotal', () => {

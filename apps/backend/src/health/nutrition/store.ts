@@ -121,7 +121,8 @@ export class NutritionStore {
           UPDATE daily.nutrition_estimate_drafts SET source_message_id=@message, meal_json=@meal,
             proposed_at=SYSUTCDATETIME(), decision=NULL, decision_message_id=NULL
             WHERE owner_object_id=@owner AND session_id=@session AND source_message_id<@message
-              AND (decision_message_id IS NULL OR decision_message_id<=@message);
+              AND (decision_message_id IS NULL OR decision_message_id<@message
+                OR (decision_message_id=@message AND decision='decline'));
         SELECT meal_json FROM daily.nutrition_estimate_drafts WHERE owner_object_id=@owner AND session_id=@session AND source_message_id=@message AND decision IS NULL;`, signal);
       const saved = result.recordset[0]?.meal_json;
       if (typeof saved !== 'string') throw new ToolRefusal('A newer food estimate is pending.');
