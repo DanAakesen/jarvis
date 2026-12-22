@@ -31,7 +31,6 @@
 "insights.usageNoCosts" = "No costs reported";
 "insights.usageTruncated" = "Latest %1$d of %2$@";
 "insights.usageRefreshReport" = "Refresh usage";
-"insights.usageSandbox" = "Sandbox";
 "insights.usageTokens" = "Tokens";
 "insights.usageTurns" = "Factory turns";
 "insights.usagePremium" = "Premium";

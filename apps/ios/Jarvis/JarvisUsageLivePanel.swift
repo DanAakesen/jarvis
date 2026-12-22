@@ -7,9 +7,9 @@ import SwiftUI
 /// estimated rate; the Azure tab holds the only evidence of an actual charge) and whether the provider confirmed each
 /// call closed. A missing figure reads "No figure", never zero, and a missing closure receipt reads as a possibility
 /// ("may still be charging"), never as a charge or as stopped. What to say is decided in `JarvisLiveUsageModel`. When
-/// the server could not query Live usage the panel says it is unavailable, never "no calls" or zero. Two notes keep
-/// an end on this iPhone apart from the provider's confirmation and say that Azure posts charges after a call and
-/// never ties one to a single Live call.
+/// the server could not query Live usage the panel says it is unavailable, never "no calls" or zero. A report with no
+/// Live section still draws the panel and says none was reported. Two notes keep an end on this iPhone apart from the
+/// provider's confirmation and say that Azure posts charges after a call and never ties one to a single Live call.
 struct JarvisLiveUsagePanel: View {
     let section: JarvisLiveUsageSection
     let format: JarvisProviderUsageFormat
@@ -35,6 +35,14 @@ struct JarvisLiveUsagePanel: View {
                 )
             }
             .accessibilityIdentifier("usage.live.unavailable")
+        case .notReported:
+            JarvisPanel(title: JarvisLiveUsageModel.title) {
+                JarvisEmptyState(
+                    title: JarvisLiveUsageModel.notReportedTitle,
+                    message: JarvisLiveUsageModel.notReportedNote
+                )
+            }
+            .accessibilityIdentifier("usage.live.notReported")
         }
     }
 

@@ -289,11 +289,12 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
 
     /// What the Live panel reads. The server's "unavailable" wins over any figure sent beside it, because it claims
     /// nothing; a flag that cannot be read leaves any readable section as it is and otherwise reads as unreadable.
-    public var liveSection: JarvisLiveUsageSection? {
+    /// A report without either is `notReported`, so the page says so instead of leaving no panel.
+    public var liveSection: JarvisLiveUsageSection {
         switch liveUsageUnavailable {
         case .unavailable: .unavailable
         case .unreadable: liveUsage ?? .unreadable
-        case .clear, nil: liveUsage
+        case .clear, nil: liveUsage ?? .notReported
         }
     }
 
@@ -431,7 +432,9 @@ public struct JarvisUsageTaskRank: Equatable, Identifiable, Sendable {
 }
 
 public struct JarvisUsageTotals: Equatable, Sendable {
-    public let sandboxMinutes: Double
+    /// Recorded minutes per source, so voice time is never shown as sandbox time. None of them is Live usage.
+    public let minutesBySource: [String: Double]
+    public var sandboxMinutes: Double { minutesBySource["sandbox", default: 0] }
     public let tokens: Double
     public let turns: Double
     public let premiumRequests: Double
@@ -515,8 +518,8 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     public let codexResearchCalls: Int?
     public let toolCallsAreDaily: Bool
     public let toolCallsAvailable: Bool
-    /// GPT-Live voice usage from the report, apart from the entries and every total above; nil from an older server.
-    public let liveUsage: JarvisLiveUsageSection?
+    /// GPT-Live voice usage from the report, apart from the entries and every total above.
+    public let liveUsage: JarvisLiveUsageSection
     /// The UTC day (`yyyy-MM-dd`) of each entry, worked out once here. The page asks for the entries of every
     /// bucket on each redraw, and parsing a thousand dates for each of thirty buckets froze the phone (#2435).
     private let entryDays: [String?]
@@ -835,8 +838,9 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         func sum(_ metrics: Set<String>) -> Double {
             list.filter { metrics.contains($0.metric) }.reduce(0) { $0 + $1.quantity }
         }
+        let minutes = list.filter { $0.metric == "minutes" && $0.quantity > 0 }.map { ($0.source, $0.quantity) }
         return JarvisUsageTotals(
-            sandboxMinutes: sum(["minutes"]),
+            minutesBySource: Dictionary(minutes, uniquingKeysWith: +),
             tokens: sum(["input_tokens", "output_tokens"]),
             turns: sum(["turns"]),
             premiumRequests: sum(["premium_requests"])

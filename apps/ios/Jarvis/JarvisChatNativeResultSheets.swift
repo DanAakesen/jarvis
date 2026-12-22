@@ -1426,9 +1426,9 @@ struct JarvisChatCostResultSheet: View {
         var rows: [(String, String)] = []
         if totals.tokens > 0 { rows.append(("Tokens", formatCompact(totals.tokens))) }
         if totals.turns > 0 { rows.append(("Turns", formatExact(totals.turns))) }
-        if totals.sandboxMinutes > 0 {
-            let minutes = totals.sandboxMinutes.formatted(.number.precision(.fractionLength(1)).locale(language.locale))
-            rows.append(("Sandbox", "\(minutes) min"))
+        for (source, value) in totals.minutesBySource.sorted(by: { $0.key < $1.key }) {
+            let minutes = value.formatted(.number.precision(.fractionLength(1)).locale(language.locale))
+            rows.append((JarvisStatusLogic.readable(source), "\(minutes) min"))
         }
         if totals.premiumRequests > 0 { rows.append(("Premium requests", formatExact(totals.premiumRequests))) }
         return rows

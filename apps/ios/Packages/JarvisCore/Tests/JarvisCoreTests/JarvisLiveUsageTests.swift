@@ -73,8 +73,29 @@ final class JarvisLiveUsageTests: XCTestCase {
         XCTAssertTrue(older.isValid)
         XCTAssertNil(older.liveUsage)
         let summary = JarvisUsageSummary(report: older, period: .thirtyDays)
-        XCTAssertNil(summary.liveUsage)
+        XCTAssertEqual(summary.liveUsage, .notReported)
         XCTAssertFalse(summary.hasLiveCalls)
+    }
+
+    func testAMissingSectionIsItsOwnStateApartFromEmptyUnavailableAndReported() throws {
+        let none = #"""
+        {"model":"gpt-live-1.2","calls":0,"providerSeconds":null,"unreportedCalls":0,"elapsedSeconds":null,
+        "cost":{"status":"unverified","usd":null,"dkk":null},"unconfirmedCalls":0,"mayStillBeCharging":false,"recent":[]}
+        """#
+        func section(_ report: JarvisUsageReport) -> JarvisLiveUsageSection {
+            JarvisUsageSummary(report: report, period: .thirtyDays).liveUsage
+        }
+
+        XCTAssertEqual(section(try report(live: nil)), .notReported)
+        XCTAssertEqual(section(try report(live: "null")), .notReported)
+        XCTAssertEqual(section(try report(live: nil, unavailable: "true")), .unavailable)
+        guard case .reported(let empty) = section(try report(live: none)) else { return XCTFail("empty not read") }
+        XCTAssertEqual(empty.calls, 0)
+        guard case .reported(let used) = section(try report(live: endedUnconfirmed)) else {
+            return XCTFail("reported not read")
+        }
+        XCTAssertEqual(used.calls, 2)
+        XCTAssertTrue(JarvisLiveUsageModel.notReportedNote.contains("not a zero"))
     }
 
     func testEndedCallsAreProviderSecondsWithAWarningUntilTheProviderConfirmsAndNeverAnAmount() throws {
@@ -202,8 +223,8 @@ final class JarvisLiveUsageTests: XCTestCase {
             XCTAssertEqual(old.liveSection, old.liveUsage)
             XCTAssertTrue(JarvisUsageSummary(report: old, period: .thirtyDays).hasLiveCalls)
         }
-        XCTAssertNil(try report(live: nil).liveSection)
-        XCTAssertNil(try report(live: nil, unavailable: "false").liveSection)
+        XCTAssertEqual(try report(live: nil).liveSection, .notReported)
+        XCTAssertEqual(try report(live: nil, unavailable: "false").liveSection, .notReported)
 
         // A flag that is not a Boolean never fails the report and never hides a readable section.
         for odd in [#""yes""#, "1", "null", "{}"] {

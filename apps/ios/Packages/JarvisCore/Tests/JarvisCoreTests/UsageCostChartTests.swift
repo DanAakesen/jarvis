@@ -201,13 +201,33 @@ final class UsageCostChartTests: XCTestCase {
         XCTAssertEqual(totals.outputTokens, 10)
         XCTAssertEqual(totals.totalTokens, 1015)
         XCTAssertEqual(summary.totals(in: nil).tokens, 1015)
-        XCTAssertEqual(summary.totals(in: nil).sandboxMinutes, 12, "recorded minutes are kept without costs")
+        XCTAssertEqual(
+            summary.totals(in: nil).minutesBySource, ["voice": 12],
+            "recorded minutes are kept without costs, as voice time"
+        )
+        XCTAssertEqual(summary.totals(in: nil).sandboxMinutes, 0)
 
         let en = Locale(identifier: "en_US")
         XCTAssertEqual(JarvisUsageCount.compact(9_999, locale: en), "9,999")
         XCTAssertEqual(JarvisUsageCount.compact(12_345, locale: en), "12.3k")
         XCTAssertEqual(JarvisUsageCount.compact(999_960, locale: en), "1.0M")
         XCTAssertEqual(JarvisUsageCount.compact(999_940, locale: en), "999.9k")
+    }
+
+    func testMixedSourcesKeepTheirOwnMinutesAndVoiceMinutesAreNeverReadAsSandboxOrLive() {
+        let recorded: [(String, Double)] = [("voice", 30), ("sandbox", 12), ("voice", 14.5), ("codex", 0)]
+        let entries = recorded.map { source, quantity in
+            JarvisUsageEntry(agent: "jarvis", source: source, metric: "minutes",
+                quantity: quantity, costDkk: nil, at: "2026-12-19T08:00:00Z")
+        }
+        let summary = JarvisUsageSummary(
+            report: JarvisUsageReport(period: "7d", from: "2026-12-12T00:00:00Z", to: "2026-12-19T09:00:00Z",
+                entries: entries, totalEntries: "4"),
+            period: .sevenDays)
+
+        XCTAssertEqual(summary.totals(in: nil).minutesBySource, ["voice": 44.5, "sandbox": 12])
+        XCTAssertEqual(summary.totals(in: nil).sandboxMinutes, 12)
+        XCTAssertEqual(summary.liveUsage, .notReported, "ledger voice minutes are not Live usage")
     }
 
     func testVoiceAndMaiSurfaceAmountsFollowTheUsageHistoryWhilePiAndProactiveStay() {

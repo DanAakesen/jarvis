@@ -371,11 +371,9 @@ struct JarvisUsageArea: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("usage.tasks.estimate")
                 }
-                if let liveUsage = summary.liveUsage {
-                    JarvisLiveUsagePanel(section: liveUsage, format: providerFormat)
-                        .jarvisStale(isStale)
-                        .jarvisTypeBoundary()
-                }
+                JarvisLiveUsagePanel(section: summary.liveUsage, format: providerFormat)
+                    .jarvisStale(isStale)
+                    .jarvisTypeBoundary()
                 if !(summary.isEmpty && summary.hasLiveCalls) {
                     overviewBody(summary).jarvisTypeBoundary()
                 }
@@ -726,8 +724,8 @@ struct JarvisUsageArea: View {
     private func resourcesPanel(_ summary: JarvisUsageSummary) -> some View {
         let totals = summary.totals(in: selectedBucket)
         var rows: [(String, String)] = []
-        if totals.sandboxMinutes > 0 {
-            rows.append((text(.usageSandbox), "\(formatDecimal(totals.sandboxMinutes)) \(text(.usageMinutesUnit))"))
+        for (source, minutes) in totals.minutesBySource.sorted(by: { $0.key < $1.key }) {
+            rows.append((sourceTitle(source), "\(formatDecimal(minutes)) \(text(.usageMinutesUnit))"))
         }
         if totals.tokens > 0 {
             rows.append((text(.usageTokens), formatCompactCount(totals.tokens)))

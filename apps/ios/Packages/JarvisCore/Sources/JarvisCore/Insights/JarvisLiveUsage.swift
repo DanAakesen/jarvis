@@ -106,6 +106,10 @@ public enum JarvisLiveUsageSection: Codable, Equatable, Sendable {
     /// told as unavailable, never as "no calls" or zero, and the rest of the report stays readable. It comes from
     /// `JarvisUsageReport.liveSection`; the `liveUsage` key itself never decodes to it.
     case unavailable
+    /// The report had neither the section nor the flag: no Live call started in the period, or the server does not
+    /// report Live voice. The two cannot be told apart, so it is never zero. It also comes only from
+    /// `JarvisUsageReport.liveSection`.
+    case notReported
 
     public init(from decoder: Decoder) throws {
         if let live = try? JarvisLiveUsage(from: decoder), live.isValid {
@@ -120,7 +124,7 @@ public enum JarvisLiveUsageSection: Codable, Equatable, Sendable {
         switch self {
         case .reported(let live):
             try live.encode(to: encoder)
-        case .unreadable, .unavailable:
+        case .unreadable, .unavailable, .notReported:
             var container = encoder.singleValueContainer()
             try container.encode([String: String]())
         }
@@ -245,6 +249,8 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public static let noCalls = "No Live calls in this period"
     public static let unreadableTitle = "Live usage could not be read"
     public static let unreadableNote = "The server sent it in a form this version of the app does not know, so nothing is assumed. See the Azure tab for actual charges."
+    public static let notReportedTitle = "No Live voice reported"
+    public static let notReportedNote = "No Live call started in this period, or this server does not report Live voice yet. This is not a zero figure."
     public static let unavailableTitle = "Live usage is unavailable right now"
     public static let unavailableNote = "The server could not read it for this request. No Live figure is assumed, not even zero, and the rest of Usage is unaffected. Refresh to try again. See the Azure tab for actual charges."
     static let closedWords = "Closed by the provider"
