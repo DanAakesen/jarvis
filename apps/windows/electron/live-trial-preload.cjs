@@ -35,7 +35,7 @@ ipcRenderer.on("owner:live-peer", async (_event, request) => {
 
 contextBridge.exposeInMainWorld("jarvisLive", {
   providePeer: peer => { media = peer; },
-  start: () => call("owner:live-start"),
+  start: briefing => (briefing === undefined ? call("owner:live-start") : call("owner:live-start", briefing)),
   stop: () => call("owner:live-stop"),
   sendText: (clientMessageId, text) => call("owner:live-text", clientMessageId, text),
   stopSpeech: () => call("owner:live-control", { kind: "stop", target: "speech" }),

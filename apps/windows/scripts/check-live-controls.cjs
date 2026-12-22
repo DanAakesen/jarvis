@@ -1,7 +1,7 @@
 // Offline, rendered: the Live call's controls as Dan sees and uses them. The real Electron window (hidden from creation, never shown or focused),
 // the real Windows page (src/chat: Interactive thread, compact browser summary, Manual voice screen and the call bar on another page), the real Live host preload
 // (window.jarvisLive) and the real Live controller (shared/live-voice.mjs) around a SYNTHETIC main process: the owner:live-* channels answer what this script says,
-// no host, no relay, no account, no network and no device. Until its last two steps there is no RTCPeerConnection (the peer's offer is never asked for). The microphone is an oscillator stream that is
+// no host, no relay, no account, no network and no device. Until the mic-only step there is no RTCPeerConnection (the peer's offer is never asked for). The microphone is an oscillator stream that is
 // never played. Keyboard presses go through Chromium's in-process input pipeline of the hidden page with renderer focus emulation (the debugger protocol), never the
 // operating system's input or focus. It proves, on the rendered controls: Mute microphone as the only mute of a Live call (there is no speaker control), Stop all work and End beside it, in order, with the running count;
 // the work list (stoppable line, two lines that share a name with a disabled and explained Stop, a lookup shown as "Outcome unknown" with no Stop, a long name kept to its
@@ -17,6 +17,9 @@
 // is drawn for each shared fixture case (tests/fixtures/live-usage.fixtures.json, served unchanged at its own period; only the page's first, unasserted read at its default period has the period set), and a call with no end seen shows an unknown provider duration and an unknown charge, never 0.
 // Last, two more Live calls are ended from the call bar with Usage open: Jarvis estimates read again after End and show the provider's later answer, a read still in flight at End never replaces it and the report read before End is not shown on opening again; and with a stale Azure bill (one 429) there is exactly one refresh warning, with Refresh, that End neither repeats nor answers again and that is not told a second time on returning to Azure.
 // A call whose Live start result names reserved video (the host's `reserveVideo`, negotiated) shows one "Video · Not shared · Choose camera or screen" row and nothing is captured; a call that reserved nothing shows no video row.
+// On that same reserved call "+" offers camera and screen from the start (and only there, and only while nothing is shared), exactly as the Voice stage's buttons do, and a choice made there goes through the one Live path: the host is told
+// `started` first, the capture (a synthetic canvas stream, never a device) is attached to the offer's video section only after it applied, a refusal releases it with nothing attached, Stop and End release it, and a call that reserved
+// nothing offers no camera or screen in "+". Last, a Realtime 2.1 call ended from the call bar with Usage open reads the report again once, as a Live call does.
 // Not covered: a real peer, host or device, audible audio, real Live usage from a host, production ids and the light theme. Build first (vite build) and run with Electron: npx electron scripts/check-live-controls.cjs
 const {run}=require("./chat-harness.cjs");
 const fixtureCases=require("../tests/fixtures/live-usage.fixtures.json").cases;
@@ -155,17 +158,22 @@ function pageProbe(){
   return true;
 }
 
-// Runs inside the page, only for the mic-only step: a synthetic peer connection and a recorded speaker, so a Live call gets its offer and a remote track with no network, no audio device
+// Runs inside the page, only for the mic-only and reserved-video steps: a synthetic peer connection and a recorded speaker, so a Live call gets its offer and a remote track with no network, no audio device
 // and no real playback. play and pause are recorded for the element that holds a stream and never run; the original methods are put back by `restore`.
 function mediaStubs(){
-  const log=[],streams=[],attached=new WeakMap(),playing=new WeakMap(),elements=[];
+  const log=[],streams=[],attached=new WeakMap(),playing=new WeakMap(),elements=[],senders=[];
   const original={connection:window.RTCPeerConnection,getUserMedia:navigator.mediaDevices.getUserMedia,play:HTMLMediaElement.prototype.play,pause:HTMLMediaElement.prototype.pause,
     srcObject:Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,"srcObject")};
   const microphone=original.getUserMedia.bind(navigator.mediaDevices);
   navigator.mediaDevices.getUserMedia=async(...args)=>{const stream=await microphone(...args);streams.push(stream);return stream;};
   class SyntheticConnection{
     constructor(){this.iceGatheringState="complete";this.localDescription=null;this.remoteDescription=null;this.ontrack=null;window.__pc=this;}
-    addTransceiver(){return {};}
+    // The sender records the one track it carries, so a check can see that nothing is sent until the host accepted a choice and that a stop lets go of it.
+    addTransceiver(source){
+      const sender={track:null,async replaceTrack(track){sender.track=track;}};
+      senders.push({pc:this,kind:typeof source==="string"?source:source?.kind??"audio",sender});
+      return {sender};
+    }
     createDataChannel(label){return {label,close(){}};}
     async createOffer(){return {type:"offer",sdp:"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=candidate:1 1 udp 2113937151 192.0.2.1 9 typ host\r\n"};}
     async setLocalDescription(description){this.localDescription=description;}
@@ -195,6 +203,8 @@ function mediaStubs(){
       window.__pc.ontrack({track,streams:[stream]});
       return !!track;
     },
+    // What the latest call's video sections carry: null for no track, else the track's state.
+    video:()=>senders.filter(s=>s.pc===window.__pc&&s.kind==="video").map(s=>s.sender.track?s.sender.track.readyState:null),
     state(){
       const call=streams.at(-1),remote=window.__remote,speaker=remote&&elements.find(e=>attached.get(e)===remote.stream);
       return {calls:streams.length,mic:call?call.getAudioTracks().map(t=>({enabled:t.enabled,live:t.readyState==="live"})):[],
@@ -207,6 +217,25 @@ function mediaStubs(){
       if(remote){remote.tone.stop();void remote.context.close();}
       return true;
     },
+  };
+  return true;
+}
+
+// Runs inside the page, only for the reserved-video step, after `mediaStubs`: a camera or a screen is a synthetic canvas stream, never a device, a window or the screen, and an audio request still goes to the
+// microphone stub. Every request and every track it made is recorded; `restore` stops the tracks and puts the earlier methods back.
+function videoStubs(){
+  const devices=navigator.mediaDevices,original={getUserMedia:devices.getUserMedia,getDisplayMedia:devices.getDisplayMedia};
+  const canvas=document.createElement("canvas");
+  canvas.width=320;canvas.height=180;
+  const paint=canvas.getContext("2d"),timer=setInterval(()=>{paint.fillStyle="#3b7a57";paint.fillRect(0,0,320,180);},100);
+  const asked=[],tracks=[];
+  const capture=what=>{asked.push(what);const stream=canvas.captureStream(5);tracks.push(stream.getVideoTracks()[0]);return stream;};
+  devices.getUserMedia=async constraints=>constraints?.video?capture("camera"):original.getUserMedia.call(devices,constraints);
+  devices.getDisplayMedia=async()=>capture("screen");
+  window.__video={
+    asked:()=>[...asked],
+    tracks:()=>tracks.map(t=>t.readyState),
+    restore(){clearInterval(timer);devices.getUserMedia=original.getUserMedia;devices.getDisplayMedia=original.getDisplayMedia;for(const t of tracks)t.stop();return true;},
   };
   return true;
 }
@@ -235,6 +264,10 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   "owner:live-settle":()=>{live.settles++;return {verdicts:[],answers:live.staged.map(a=>({...a}))};},
   "owner:live-text":(id,text)=>{live.texts.push({id,text});return {...live.textResult};},
   "owner:live-forget":()=>({}),
+  // The camera and screen choices of the page's own picker: one display to list, and a choice or a camera permission that is always granted.
+  "owner:display-list":()=>[{id:"screen:1",name:"Sample display"}],
+  "owner:display-select":()=>({}),
+  "owner:prepare-camera":()=>({}),
 })},async h=>{
   const {p,expect,press,until,sleep,rows,make,wc,failures,calls,voiceEvent}=h;
   const measured={};
@@ -251,6 +284,13 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   const renewNote=async()=>{work("effect",{callId:"typed_1002",effect:"device_not_stopped"});await sleep(250);};
   const names=list=>list.map(b=>b.label);
   const wordsOf=async()=>lv("words");
+  // As the real main does for a Live start: ask the call's peer for its one offer, then hand it the host's answer.
+  const askPeer=request=>new Promise(resolve=>{
+    const listener=(_event,result)=>{if(result?.id!==request.id)return;clearTimeout(timer);wc.ipc.removeListener("owner:live-peer-result",listener);resolve(result);};
+    const timer=setTimeout(()=>{wc.ipc.removeListener("owner:live-peer-result",listener);resolve(null);},5000);
+    wc.ipc.on("owner:live-peer-result",listener);
+    wc.send("owner:live-peer",request);
+  });
 
   // A real key through the hidden page's input pipeline, never the operating system's.
   const tab=async shift=>{const modifiers=shift?["shift"]:[];wc.sendInputEvent({type:"keyDown",keyCode:"Tab",modifiers});wc.sendInputEvent({type:"keyUp",keyCode:"Tab",modifiers});await sleep(350);};
@@ -541,13 +581,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       send({type:"jarvis.voice.input_text.ready",maxChars:4000});
       await sleep(300);
       // As the real main does for a Live start: ask the call's peer for its one offer, then hand it the host's answer.
-      const ask=request=>new Promise(resolve=>{
-        const listener=(_event,result)=>{if(result?.id!==request.id)return;clearTimeout(timer);wc.ipc.removeListener("owner:live-peer-result",listener);resolve(result);};
-        const timer=setTimeout(()=>{wc.ipc.removeListener("owner:live-peer-result",listener);resolve(null);},5000);
-        wc.ipc.on("owner:live-peer-result",listener);
-        wc.send("owner:live-peer",request);
-      });
-      const offer=await ask({id:1,op:"offer"}),answer=await ask({id:2,op:"answer",sdp:"v=0\r\n"});
+      const offer=await askPeer({id:1,op:"offer"}),answer=await askPeer({id:2,op:"answer",sdp:"v=0\r\n"});
       await is("the call's synthetic peer makes its one offer, with a route, and takes the host's answer",{offer:offer?.ok===true&&typeof offer.sdp==="string"&&/^a=candidate:/m.test(offer.sdp),answer:answer?.ok===true},s=>s.offer&&s.answer);
       await wc.executeJavaScript("window.__media.remote()");
       await expect("Jarvis's synthetic voice plays on the call's one speaker element, from an enabled, live remote track",media,
@@ -612,6 +646,111 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await is("a call whose host reserved nothing has no video row",{rows:await videoRow()},s=>s.rows.length===0);
     await press("End voice and return to typing",dockControls);
     await expect("the ordinary call ends",async()=>live.running,s=>s===false);
+  });
+
+  await step("a reserved Live call: + offers camera and screen from the start, a choice there is the same Live share the stage uses, and End lets go of it",async()=>{
+    const menu=()=>wc.executeJavaScript("[...document.querySelectorAll('.jv-dock__menu [role=menuitem]')].map(b=>b.textContent.trim())");
+    const plus=()=>wc.executeJavaScript("document.querySelector('.jv-dock__plus').click()");
+    // The menu is read and closed again: opening "+" shares nothing.
+    const items=async()=>{await plus();await until(async()=>(await menu()).length>0,"the + menu");const found=await menu();await plus();await until(async()=>(await menu()).length===0,"the + menu closed");return found;};
+    const pick=async label=>{
+      await plus();
+      await until(async()=>(await menu()).includes(label),"the + menu with "+label);
+      await wc.executeJavaScript("[...document.querySelectorAll('.jv-dock__menu [role=menuitem]')].find(b=>b.textContent.trim()==="+JSON.stringify(label)+").click()");
+    };
+    const media=name=>wc.executeJavaScript("window.__media."+name+"()");
+    const capture=name=>wc.executeJavaScript("window.__video."+name+"()");
+    const shares=()=>live.controls.filter(c=>c.kind==="share").map(c=>c.source+" "+c.state);
+    const videoRow=()=>wc.executeJavaScript("[...document.querySelectorAll('[aria-label=\"Live video\"] .jv-livework__row')].map(r=>r.innerText.replace(/\\s+/g,' ').trim())");
+    const caption=()=>wc.executeJavaScript("[...document.querySelectorAll('.visual-feed small')].map(e=>e.textContent.trim())");
+    const plain=["Photos","Camera","Files"],both=[...plain,"Share window or screen","Live camera"];
+    const stopVideo=async()=>{live.next.push({status:"applied"});await press("Stop video",'[aria-label="Live video"]');};
+    const none=a=>a.length===1&&a[0]===null;
+    // The lookups on the call, apart from the Video row. Releasing or refusing a capture never touches them.
+    const lookups=()=>wc.executeJavaScript("[...document.querySelectorAll('.jv-livework__row')].filter(r=>!r.closest('[aria-label=\"Live video\"]')).map(r=>({tool:r.querySelector('.jv-livework__tool')?.textContent??'',phase:r.dataset.phase}))");
+    const stopsSent=()=>live.controls.filter(c=>c.kind!=="share").length;
+    const lookupRuns=s=>s.length===1&&s[0].tool==="find_answer"&&s[0].phase==="running";
+    live.reserved=true;
+    await wc.executeJavaScript("("+mediaStubs.toString()+")()");
+    await wc.executeJavaScript("("+videoStubs.toString()+")()");
+    try{
+      await p("type","");
+      await pressVoice();
+      await until(async()=>await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the reserved Live call");
+      const offer=await askPeer({id:1,op:"offer",shares:["camera","screen"],reserveVideo:true}),answer=await askPeer({id:2,op:"answer",sdp:"v=0\r\n",video:true});
+      await is("the reserved call's offer keeps one video section with no capture, and takes the host's answer",
+        {offer:offer?.ok===true&&offer.reserveVideo===true,answer:answer?.ok===true,video:await media("video")},s=>s.offer&&s.answer&&none(s.video));
+      work("started",{callId:"typed_2001",tool:"find_answer"});
+      await expect("a lookup runs on the call, apart from the Video row",lookups,lookupRuns);
+      const sentBefore=stopsSent();
+      await expect("+ offers camera and screen from the start of the call, after Photos, Camera and Files, and opening it asks for no capture and tells the host nothing",
+        async()=>({list:await items(),shares:shares().length,asked:(await capture("asked")).length}),s=>s.list.join("|")===both.join("|")&&s.shares===0&&s.asked===0);
+      // A display chosen from "+": the host is asked first, and only its answer lets the capture leave this PC.
+      live.next.push({status:"applied"});
+      await pick("Share window or screen");
+      await until(()=>wc.executeJavaScript("!!document.querySelector('.visual-feed select')"),"the display picker");
+      await wc.executeJavaScript("(()=>{const s=document.querySelector('.visual-feed select');s.value='screen:1';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+      await until(()=>wc.executeJavaScript("[...document.querySelectorAll('.visual-feed button')].some(b=>b.textContent.trim()==='Preview'&&!b.disabled)"),"Preview");
+      await wc.executeJavaScript("[...document.querySelectorAll('.visual-feed button')].find(b=>b.textContent.trim()==='Preview').click()");
+      await expect("a display chosen in + is announced to the host once, then shared on the call's video section: the row says Sharing screen and the preview says it is shared live",
+        async()=>({shares:shares(),row:await videoRow(),video:await media("video"),caption:await caption()}),
+        s=>s.shares.join()==="screen started"&&s.row.length===1&&/Sample display/.test(s.row[0])&&/Sharing screen/.test(s.row[0])&&s.video.join()==="live"&&s.caption.join()==="Shared live with Jarvis");
+      await expect("while the screen is shared + offers neither camera nor screen, and no second capture was asked for",async()=>({list:await items(),asked:await capture("asked")}),s=>s.list.join("|")===plain.join("|")&&s.asked.join()==="screen");
+      await stopVideo();
+      await expect("Stop ends the capture here and tells the host once, the call goes on, and + offers camera and screen again",
+        async()=>({shares:shares(),video:await media("video"),tracks:await capture("tracks"),row:await videoRow(),list:await items(),running:live.running}),
+        s=>s.shares.join()==="screen started,screen stopped"&&none(s.video)&&s.tracks.join()==="ended"&&s.row.length===1&&/Stopped/.test(s.row[0])&&/Choose camera or screen to share again/.test(s.row[0])&&s.list.join("|")===both.join("|")&&s.running);
+      await expect("the lookup kept running through the share and its Stop, and the host was sent no stop for it",async()=>({rows:await lookups(),sent:stopsSent()-sentBefore}),s=>lookupRuns(s.rows)&&s.sent===0);
+      // The camera is the other source of the same call: no switch, only a new choice after the Stop.
+      live.next.push({status:"applied"});
+      await pick("Live camera");
+      await expect("the camera chosen in + is announced once and shared on the same call",
+        async()=>({shares:shares().slice(2),row:await videoRow(),video:await media("video"),asked:await capture("asked")}),
+        s=>s.shares.join()==="camera started"&&s.row.length===1&&/Sharing camera/.test(s.row[0])&&s.video.join()==="live"&&s.asked.join()==="screen,camera");
+      await stopVideo();
+      await expect("the camera Stop is told once",async()=>({shares:shares().slice(3),video:await media("video")}),s=>s.shares.join()==="camera stopped"&&none(s.video));
+      // A host that does not accept the share: no silent fallback, nothing is attached and the capture the choice opened is released.
+      live.next.push({status:"refused"});
+      await pick("Live camera");
+      await expect("a camera the host does not accept is announced, then released: nothing is attached, no Sharing row, one note, and + still offers both",
+        async()=>({shares:shares().slice(4),video:await media("video"),tracks:await capture("tracks"),row:await videoRow(),note:(await wordsOf()).note,list:await items()}),
+        s=>s.shares.join()==="camera started"&&none(s.video)&&s.tracks.at(-1)==="ended"&&!/Sharing/.test(s.row.join())&&s.note.length>0&&s.list.join("|")===both.join("|"));
+      // End while a share runs: the call ends once and the capture goes with it.
+      live.next.push({status:"applied"});
+      await pick("Live camera");
+      await expect("sharing the camera again",async()=>({row:await videoRow(),video:await media("video")}),s=>s.row.length===1&&/Sharing camera/.test(s.row[0])&&s.video.join()==="live");
+      const stops=live.stops;
+      await press("End voice and return to typing",dockControls);
+      await expect("End while sharing ends the call once and releases the camera: no row, no preview, no call controls, and + is the ordinary list again",
+        async()=>({stops:live.stops-stops,tracks:await capture("tracks"),row:await videoRow(),preview:await wc.executeJavaScript("document.querySelectorAll('.visual-feed').length"),
+          left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice-controls,.jv-vbar').length"),list:await items()}),
+        s=>s.stops===1&&s.tracks.at(-1)==="ended"&&s.row.length===0&&s.preview===0&&s.left===0&&s.list.join("|")===both.join("|"));
+      // A display picker still open when the call ends is closed with it, and nothing is captured for it.
+      await p("type","");
+      await pressVoice();
+      await until(async()=>await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the reserved Live call");
+      const askedBefore=(await capture("asked")).length,toldBefore=shares().length;
+      await pick("Share window or screen");
+      await until(()=>wc.executeJavaScript("!!document.querySelector('.visual-feed select')"),"the display picker");
+      await press("End voice and return to typing",dockControls);
+      await expect("End closes a display picker left open: no picker, no capture asked for or alive, no share announced, and + is the ordinary list",
+        async()=>({picker:await wc.executeJavaScript("document.querySelectorAll('.visual-feed').length"),asked:(await capture("asked")).length-askedBefore,alive:(await capture("tracks")).filter(t=>t==="live").length,
+          running:live.running,told:shares().length-toldBefore,list:await items()}),
+        s=>s.picker===0&&s.asked===0&&s.alive===0&&s.running===false&&s.told===0&&s.list.join("|")===both.join("|"));
+      // A call whose host reserved nothing offers no camera or screen in + and shares nothing.
+      live.reserved=false;
+      const sent=shares().length;
+      await p("type","");
+      await pressVoice();
+      await until(async()=>await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the ordinary Live call");
+      await expect("a call whose host reserved nothing offers no camera or screen in +, and tells the host nothing",async()=>({list:await items(),sent:shares().length-sent}),s=>s.list.join("|")===plain.join("|")&&s.sent===0);
+      await press("End voice and return to typing",dockControls);
+    }finally{
+      live.reserved=false;
+      if(live.running)await p("click","End voice and return to typing",dockControls).catch(()=>false);
+      await wc.executeJavaScript("window.__video.restore()").catch(()=>false);
+      await wc.executeJavaScript("window.__media.restore()").catch(()=>false);
+    }
   });
 
   await step("Usage: the Jarvis estimates view and its Live voice panel",async()=>{
@@ -754,6 +893,33 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await sleep(700);
     await is("a failure that lasts is not told a second time on opening Azure again, and the header still says stale",{toasts:await lv("toasts"),chip:await lv("chip")},s=>s.toasts.length===0&&/^Azure · stale · read /.test(s.chip??""));
     azureState.stale=false;
+  });
+
+  await step("Usage open when a Realtime 2.1 call ends: the report is read again once, exactly as for a Live call, and no Live call is involved",async()=>{
+    azureState.stale=false;
+    usageState.name="providerConfirmed";
+    voiceModel.value="realtime";
+    try{
+      const base={realtime:calls.start,stops:calls.stop,live:live.starts,liveStops:live.stops};
+      await press("Chat",".jv-rail");
+      await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-dock textarea')"),"the composer");
+      await p("click","Interactive",".jv-mode-switch");
+      await pressVoice();
+      await until(()=>calls.start===base.realtime+1,"the Realtime call");
+      voiceEvent("jarvis.session.ready",{});
+      await press("Usage",".jv-rail");
+      await openEstimates();
+      await sleep(600);
+      const before=readsAt30().length,azureBefore=azureState.reads.length;
+      await press("End voice",".jv-vbar");
+      await until(()=>calls.stop===base.stops+1,"the Realtime call to end");
+      await sleep(800);
+      await is("End of the Realtime call ended it through the Realtime stop and asked for the report once, never for the Azure bill, and Live was not started or stopped",
+        {stops:calls.stop-base.stops,reads:readsAt30().length-before,azure:azureState.reads.length-azureBefore,live:live.starts-base.live,liveStops:live.stops-base.liveStops},
+        s=>s.stops===1&&s.reads===1&&s.azure===0&&s.live===0&&s.liveStops===0);
+    }finally{
+      voiceModel.value="live";
+    }
   });
 
   console.log("measured "+JSON.stringify(measured));

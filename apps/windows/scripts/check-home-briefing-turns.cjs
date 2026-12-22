@@ -11,7 +11,7 @@ const { join } = require('node:path');
 app.setPath('userData', mkdtempSync(join(tmpdir(), 'jarvis-briefing-turns-')));
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-const deadline = setTimeout(() => { console.error('Home briefing turn check timed out'); app.exit(1); }, 150000);
+const deadline = setTimeout(() => { console.error('Home briefing turn check timed out'); app.exit(1); }, 300000);
 void app.whenReady().then(async () => {
   const win = new BrowserWindow({ width: 1280, height: 840, useContentSize: true, show: false, webPreferences: { offscreen: true, backgroundThrottling: false, sandbox: true, contextIsolation: true } });
   win.webContents.setAudioMuted(true);
@@ -1716,7 +1716,59 @@ void app.whenReady().then(async () => {
     ordinaryCall.receive("jarvis.session.ready",{});
     await wait(()=>ordinaryCall.audio().length>0,"audio on the ordinary call");
     check(ordinaryCall.frames.every(f=>!("homeBriefingRef" in f)),"the Home message carried into the next call");
-    voice.stop();voiceRoot.unmount();voiceTransport.reset();osc.stop();await context.close();
+    voice.stop();voiceRoot.unmount();await quiet(300);voiceTransport.reset();
+
+    // ---- The page: a call about a Home message that goes stale or unavailable lets go of that message's follow-up ----
+    // The same real transport and the real Chat hook. The call named item-9. Whether the status comes before or after "bound", and whether the Chat follow-up is that message or another one, decides what stays.
+    // The press reads the device's Voice model first; a server that predates the choice leaves Realtime, which is what this section runs.
+    const legacyServer={refused:{status:400,message:"version must be 1 or 2, and version 2 requires scope=windows"}};
+    const pageApi={...window.jarvisWindow,resumeChat:async()=>false,findChat:async()=>undefined,stopChat:async()=>undefined,workspace:async operation=>operation==="draft"?{text:"",revision:1}:operation==="history"?{messages:[],nextCursor:null}:operation==="voiceSettings"?legacyServer:undefined};
+    window.jarvisWindow=new Proxy(pageApi,{get:(target,key)=>target[key]??(String(key).startsWith("on")?()=>()=>{}:undefined)});
+    let page;
+    function PageTest(){page=usePreviewChat([],"fixture");return null;}
+    const pageRoot=createRoot(document.body.appendChild(document.createElement("section")));
+    pageRoot.render(React.createElement(PageTest));await wait(()=>page,"page ready");await quiet(400);
+    const callFromHome=async()=>{
+      const before=sockets.length;
+      page.dispatch({type:"voice",active:true,homeBriefingRef:ref});
+      try{await wait(()=>sockets.length>before,"the call from Home connects");}
+      catch(e){throw Error(e.message+" "+JSON.stringify({error:page.error,voice:page.state.voice,status:page.state.status,sockets:sockets.length,before}));}
+      const socket=sockets.at(-1);
+      socket.receive("jarvis.session.ready",capable);
+      await wait(()=>socket.audio().some(f=>f.homeBriefingRef),"the first audio names the message");
+      return socket;
+    };
+    for(const [status,afterBound,selected,letGo] of [["stale",true,9,true],["unavailable",false,9,true],["stale",true,3,false],["unavailable",false,3,false]]){
+      const what=status+(afterBound?" after bound":" before bound")+" with the follow-up on item-"+selected;
+      forgetBriefing();
+      const owned=briefingFor("fixture",async()=>({state:"empty",generatedAt:null,items:[]}));
+      owned.handoff.begin(message(selected));
+      check(currentFollowUp()?.id==="item-"+selected,what+": the follow-up was not selected");
+      const socket=await callFromHome();
+      if(afterBound){socket.receive("jarvis.voice.home_briefing",{status:"bound"});await quiet(150);check(currentFollowUp()?.id==="item-"+selected&&page.state.voice,what+": bound changed the follow-up or ended the call");}
+      socket.receive("jarvis.voice.home_briefing",{status});
+      socket.closedBy(1008);
+      await wait(()=>!page.state.voice,what+": the call did not end");
+      await quiet(150);
+      check((currentFollowUp()===null)===letGo,what+": the follow-up was "+(letGo?"kept":"let go")+" wrongly: "+JSON.stringify(currentFollowUp()));
+      // The next call, from the microphone, names nothing.
+      const before=sockets.length;
+      page.dispatch({type:"voice",active:true});
+      await wait(()=>sockets.length>before,what+": the next call did not connect");
+      const next=sockets.at(-1);
+      check(!("x-jarvis-home-briefing" in next.headers),what+": the next call opted in");
+      next.receive("jarvis.session.ready",{});
+      await wait(()=>next.audio().length>0,what+": no audio on the next call");
+      check(next.frames.every(f=>!("homeBriefingRef" in f)),what+": the Home message carried into the next call");
+      page.dispatch({type:"voice",active:false});
+      await wait(()=>next.frames.some(f=>f.type==="jarvis.session.end"),what+": the next call was not told to end");
+      next.closedBy(1000);
+      await wait(()=>!page.state.voice,what+": the next call did not end");
+      await quiet(200);
+    }
+    pageRoot.unmount();forgetBriefing();
+    voiceTransport.reset();osc.stop();await context.close();
+    lines.push("a call about a Home message that went stale or unavailable, before and after bound: that message's Chat follow-up is let go once and no later turn or call carries it, a follow-up on another message stays, the next call names nothing");
     lines.push("voice stale and unavailable, before and after bound, then 1008: exactly one failure, microphone released, no reconnect, no replay, next call ordinary");
     return lines.join("\\n");
   })()`);
