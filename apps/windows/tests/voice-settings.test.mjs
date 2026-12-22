@@ -654,11 +654,12 @@ test("A failed save of a setting iPhone still reads differently is not reported 
   assert.equal(saveVoiceReceiptMatches(still, { expectedRevision: REV_1, speed: 1 }), true);
 });
 
-test("A choice queued behind a lost answer keeps what iPhone saved, and is sent only where this PC's save cannot be iPhone's", async () => {
+test("A choice queued behind a lost answer keeps what iPhone saved; a newer pick of the sent setting is not written", async () => {
   for (const [first, queued, phone, writes, error, replaced] of [
     [["speed", 1.1], ["voice", "cedar"], { voice: "ash" }, [{ speed: 1.1 }], /^$/, /Voice → Cedar/],
-    [["speed", 1.1], ["speed", 1.2], null, [{ speed: 1.1 }, { speed: 1.2 }], /^$/, /^$/],
-    // The setting was apart: iPhone choosing the same value would read exactly like this PC's own write.
+    [["speed", 1.1], ["voice", "cedar"], null, [{ speed: 1.1 }, { voice: "cedar" }], /^$/, /^$/],
+    // Shared or apart, iPhone choosing the sent value would read exactly like this PC's own write.
+    [["speed", 1.1], ["speed", 1.2], null, [{ speed: 1.1 }], /^Not saved: Speed → 1\.2×\. .*pick it again/, /^$/],
     [["voice", "marin"], ["voice", "cedar"], null, [{ voice: "marin" }], /^Not saved: Voice → Cedar\. .*pick it again/, /^$/],
     [["voiceModel", "realtime"], ["voiceModel", "live"], null, [{ voiceModel: "realtime" }], /Live.*pick it again/, /^$/],
   ]) {
@@ -717,6 +718,31 @@ test("A failed save blocks only the settings it sent: other queued picks are sav
     assert.deepEqual([patches, server.get().voice, server.get().speed], [sent, ...shown]);
     assert.match(saver.get().error, new RegExp(error));
     assert.match(saver.get().replaced, replaced);
+  }
+});
+
+test("iPhone saving the same shared value behind a failed save keeps it: the newer pick is named, other picks are saved", async () => {
+  for (const [field, sent, newer, notice] of [
+    ["voice", "cedar", "ash", /^Not saved: Voice → Ash\. .*pick it again\.$/],
+    ["voiceModel", "live", "realtime", /^Not saved: Voice model → Realtime[^,]*\. .*pick it again\.$/],
+  ]) {
+    let held = false;
+    let saver, server, draft;
+    ({ server, draft, saver } = autoSave(v4State, {
+      request: async (answering, operation, input) => {
+        if (operation !== "saveVoiceSettings" || held) return answering.request(operation, input);
+        held = true;
+        await null;
+        saver.edit(field, newer);
+        saver.edit("speed", 1.25);
+        answering.elsewhere({ [field]: sent });
+        throw new Error("Jarvis returned HTTP 500.");
+      },
+    }));
+    saver.edit(field, sent);
+    await saver.settled();
+    assert.deepEqual([server.writes, server.get()[field], server.get().speed, draft.get()], [[{ speed: 1.25 }], sent, 1.25, {}]);
+    assert.match(saver.get().error, notice);
   }
 });
 

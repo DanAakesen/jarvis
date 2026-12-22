@@ -1,5 +1,4 @@
 import {
-  applyVoicePayload,
   buildVoiceSavePayload,
   changedVoiceFields,
   conflictCurrentProfile,
@@ -16,7 +15,6 @@ import {
   LOCAL_VOICE_FIELDS,
   normalizeVoiceProfile,
   normalizeVoiceSpeed,
-  readDifferently,
   readVoiceProfile,
   reconcileVoiceConflict,
   reconcileVoiceReadback,
@@ -101,8 +99,9 @@ export function createVoiceAutoSave(options: {
     update({ profile: null, saving: false, error, replaced: "" });
   }
 
-  /** Takes a newer profile: unsaved changes move onto it, except a setting that changed elsewhere since `previous`. */
-  function rebase(latest: VoiceSettingsState, previous = view.profile) {
+  /** Takes a newer profile: unsaved changes move onto it, except a setting that changed elsewhere meanwhile. */
+  function rebase(latest: VoiceSettingsState) {
+    const previous = view.profile;
     confirm(latest);
     const unsaved = draft.get();
     if (!previous || previous.revision === latest.revision || !Object.keys(unsaved).length) return;
@@ -243,28 +242,19 @@ export function createVoiceAutoSave(options: {
       }
       if (mine !== generation) return;
       const outcome = reconcileVoiceReadback(profile, payload, latest, message);
-      if (outcome.verified) {
-        forget(sending, fields);
-        // A setting that was apart reads the same whether this save or iPhone shared it, so a newer pick for it cannot follow.
-        const queued = draft.get();
-        const unsure = fields.filter(field => readDifferently(profile, field) && queued[field] !== undefined);
-        if (unsure.length) {
-          const picks: VoiceSettingsDraft = Object.fromEntries(unsure.map(field => [field, queued[field]]));
-          report(`Not saved: ${describeStagedVoiceChanges(latest, picks)}. Jarvis did not confirm the save before it, so pick it again.`);
-          forget(queued, unsure);
-        }
-        // The readback may also hold newer choices from iPhone; this PC's own write is not one of them.
-        rebase(latest, applyVoicePayload(profile, payload));
-        continue;
-      }
-      // A sent setting may not be settled, so nothing more is written for it, including a newer pick. Other picks are still saved.
+      if (outcome.verified) forget(sending, fields);
+      // Without a confirmed receipt, iPhone saving the sent value reads like this PC's own save, so nothing more is written for a sent setting.
       const picks = draft.get();
-      const failed = describeStagedVoiceChanges(latest, Object.fromEntries(fields.map(field => [field, picks[field]])));
+      const lost = describeStagedVoiceChanges(latest, Object.fromEntries(fields.map(field => [field, picks[field]])));
       forget(picks, fields);
-      // The full readback text names every value, which those later saves may change.
-      const reason = changedVoiceFields(latest, draft.get()).length ? message : outcome.error;
-      report(failed ? `${outcome.label}: ${failed}. ${reason}` : reason);
-      rebase(latest, profile);
+      if (outcome.verified) {
+        if (lost) report(`Not saved: ${lost}. Jarvis did not confirm the save before it, so pick it again.`);
+      } else {
+        // The full readback text names every value, which later saves of other picks may change.
+        const reason = changedVoiceFields(latest, draft.get()).length ? message : outcome.error;
+        report(lost ? `${outcome.label}: ${lost}. ${reason}` : reason);
+      }
+      rebase(latest);
     }
   }
 

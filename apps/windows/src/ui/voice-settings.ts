@@ -164,7 +164,7 @@ const shownVoiceValue = (state: VoiceSettingsState, field: VoiceEditableField): 
   isLiveField(field) ? state.live?.[LIVE_FIELDS[field]] : state[field];
 
 /** True while iPhone still holds another value, so the one shown here is this PC's alone. */
-export function readDifferently(state: VoiceSettingsState, field: string): boolean {
+function readDifferently(state: VoiceSettingsState, field: string): boolean {
   return field === "voiceModel" ? state.voiceModelShared === false : !!state.unsharedSettings?.includes(field);
 }
 
@@ -719,19 +719,6 @@ function shownValuesMatch(state: VoiceSettingsState, payload: VoiceSavePayload):
 
 export function payloadMatchesVoiceState(state: VoiceSettingsState, payload: VoiceSavePayload): boolean {
   return shownValuesMatch(state, payload) && !sentStillApart(state, payload);
-}
-
-/** The profile this PC's write leaves behind: what was sent, now read by iPhone too. */
-export function applyVoicePayload(state: VoiceSettingsState, payload: VoiceSavePayload): VoiceSettingsState {
-  const { expectedRevision: _revision, version: _version, live, englishStyle, ...sent } = payload;
-  return {
-    ...state,
-    ...sent,
-    ...(englishStyle !== undefined ? { englishStyle: englishStyle ?? DEFAULT_ENGLISH_STYLE } : {}),
-    ...(sent.voiceModel ? { voiceModelShared: true } : {}),
-    ...(live && state.live ? { live: { ...state.live, ...live } } : {}),
-    unsharedSettings: state.unsharedSettings?.filter(field => !Object.hasOwn(sent, field)),
-  };
 }
 
 export function saveVoiceReceiptMatches(response: unknown, payload: VoiceSavePayload): response is VoiceSettingsState {
