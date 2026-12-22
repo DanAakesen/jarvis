@@ -1523,8 +1523,8 @@ export function desiredFactoryBoardStatus(
   if (linked.some((pullRequest) => !pullRequest.draft)) return 'In review';
   const labels = new Set(issue.labels);
   if (issue.labels.some((label) => claimLabels.includes(label))) return 'In progress';
-  if (linked.length > 0) return 'In progress';
-  if (labels.has(deferredLabel) || issue.labels.some((label) => label.toLowerCase() === blockedLabel) ||
+  // A draft link on its own is not work, but a linked issue is not Ready to start either.
+  if (linked.length > 0 || labels.has(deferredLabel) || issue.labels.some((label) => label.toLowerCase() === blockedLabel) ||
       (typeof issue.blockedBy !== 'number' && issue.blockedBy.length > 0) ||
       typeof issue.blockedBy === 'number' && issue.blockedBy > 0) return 'Backlog';
   return 'Ready';
@@ -1626,10 +1626,11 @@ export function createFactoryBoard(
         record.state === 'closed' &&
         (record.taskId === task.id || (task.pullRequest != null && record.number === task.pullRequest.number)))
     ));
+    const inReview = linked.some((pullRequest) => !pullRequest.draft);
     const sessionExpired = Boolean(
       task &&
       issue.state === 'open' &&
-      linked.length === 0 &&
+      !inReview &&
       !hasMergedPr &&
       task.state === 'Running' &&
       task.latestSessionEndReason === 'idle_expired',
@@ -1643,15 +1644,16 @@ export function createFactoryBoard(
       !task.pullRequest &&
       (task.workerFinished === true || task.latestSessionEndReason === 'done'),
     );
-    // Work that stopped without a live pull request is waiting on an agent, not on Dan: it sits in Backlog (neither running nor dispatchable
+    // Work that stopped without a ready pull request is waiting on an agent, not on Dan: it sits in Backlog (neither running nor dispatchable
     // `Ready`) and never enters a restart path by being listed. Only an open decision or test is "Needs Dan".
-    const stoppedWork = Boolean(task && linked.length === 0 && !hasMergedPr && (
+    const stoppedWork = Boolean(task && !inReview && !hasMergedPr && (
       hasClosedUnmergedPr ||
       sessionExpired ||
       task.state === 'NeedsAttention' ||
       task.state === 'Cancelled'
     ));
     const testing = awaitsDanTest(issue);
+    const desired = desiredFactoryBoardStatus(issue, linked);
     const status = issue.state === 'closed'
       ? 'done'
       : testing || awaitsDanDecision(issue)
@@ -1659,7 +1661,10 @@ export function createFactoryBoard(
         // A technical block with no agent on it waits in Backlog too, even when a claim label or a pull request is left over.
         : stoppedWork || (blockedReason(issue) && !activelyWorked(task))
           ? 'backlog'
-          : boardColumns.find(({ label }) => label === desiredFactoryBoardStatus(issue, linked))!.id;
+          // A live agent behind a draft link is current work even without a claim label.
+          : desired === 'Backlog' && linked.length > 0 && activelyWorked(task)
+            ? 'in_progress'
+            : boardColumns.find(({ label }) => label === desired)!.id;
     const primaryPullRequest = linkedTask ?? linkedPullRequests[0];
     const checks = primaryPullRequest?.record?.checks;
     const card: BoardCard = {

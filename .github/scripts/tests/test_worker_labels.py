@@ -42,6 +42,12 @@ class ProjectBoardClaimTests(unittest.TestCase):
     def test_unlabelled_issue_is_ready(self):
         self.assertEqual(project_board.desired_status(labelled(12), []), "Ready")
 
+    def test_a_draft_link_alone_is_not_work_and_not_ready(self):
+        pulls = [{"body": "Closes #2294\nCloses #2424", "draft": True}]
+        self.assertEqual(project_board.desired_status(labelled(2294, "enhancement"), pulls), "Backlog")
+        self.assertEqual(project_board.desired_status(labelled(2424, "CopilotLocal"), pulls), "In progress")
+        self.assertEqual(project_board.desired_status(labelled(2424, "needs-decision"), pulls), "Needs Dan")
+
     def test_ready_pull_request_wins_over_the_claim(self):
         pulls = [{"body": "Fixes #12", "draft": False}]
         self.assertEqual(project_board.desired_status(labelled(12, "CopilotLocal"), pulls), "In review")

@@ -185,6 +185,33 @@ describe('Factory overview tones and Dan actions', () => {
       ['Cancelled', 'NeedsAttention', 'Running', 'NeedsAttention', 'Running', 'NeedsAttention', 'Running', 'Cancelled']);
   });
 
+  it('keeps a draft link without counting it as work unless a claim or a live task is behind it', () => {
+    const draft = (number: number, ...issues: number[]) => ({
+      number, body: issues.map((issueNumber) => `Closes #${issueNumber}`).join('\n'), url: `https://github.com/acme/app/pull/${number}`,
+      draft: true,
+    });
+    const { overview, board } = overviewOf({
+      issues: [
+        issue(2294, { labels: ['enhancement'] }), issue(2424, { labels: ['enhancement'] }), issue(2523, { labels: ['enhancement'] }),
+        issue(10, { labels: ['CopilotLocal'] }), issue(11),
+      ],
+      pulls: [draft(2501, 2294, 2424, 2523), draft(60, 10), draft(61, 11)],
+      tasks: [task({ id: '11', issueNumber: 11 })],
+    });
+    const column = (id: string) => board.columns.find((candidate) => candidate.id === id)!.cards
+      .map((card) => card.issue.number).sort((a, b) => a - b);
+    expect(column('backlog')).toEqual([2294, 2424, 2523]);
+    expect(column('in_progress')).toEqual([10, 11]);
+    expect(column('ready')).toEqual([]);
+    expect(overview.counts).toMatchObject({ needsDan: 0, working: 2, queued: 3 });
+    for (const number of [2294, 2424, 2523]) {
+      expect(itemFor(overview, number)).toMatchObject({
+        tone: 'queued', headline: 'Draft pull request #2501 — no active work', action: null, pr: { number: 2501, draft: true },
+      });
+    }
+    for (const number of [10, 11]) expect(itemFor(overview, number)).toMatchObject({ tone: 'working' });
+  });
+
   it('orders by tone, then explicit priority, and reads area and phase from labels, the round branch or the title', () => {
     const { overview } = overviewOf({
       issues: [

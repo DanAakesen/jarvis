@@ -1,13 +1,13 @@
 """Sync the Status of open task issues on the Jarvis GitHub Project board.
 
 Board columns (the project's Status field):
-  Backlog      open issue still blocked by an open issue
+  Backlog      open issue still blocked by an open issue, or whose only linked PR is a draft
+               nobody has claimed (a draft link alone is not work)
   Needs Dan    open issue labelled awaiting-test (ready for Dan's test), or an unclaimed
                one labelled needs-decision (waiting for Dan's answer)
   (deferred)   open, unclaimed issue labelled deferred stays in Backlog
   Ready        open, not blocked, no worker label, no open linked PR
-  In progress  open issue with a worker label (Codex, Copilot, CopilotLocal, Dan, Jarvis) or an open draft PR
-               (a parked draft PR on a needs-decision issue stays in Needs Dan)
+  In progress  open issue with a worker label (Codex, Copilot, CopilotLocal, Dan, Jarvis)
   In review    open issue with an open, non-draft linked PR
   Done         closed issue; the project's built-in "Item closed" workflow sets it, and
                this script restores it when a run raced with the close (L60)
@@ -57,11 +57,10 @@ def desired_status(issue: dict[str, Any], open_pulls: list[dict[str, Any]]) -> s
     labels = {label.get("name") for label in issue.get("labels", [])}
     if labels & WORKER_LABELS:
         return "In progress"
-    if linked and DECISION_LABEL not in labels:
-        return "In progress"
     if DECISION_LABEL in labels:
         return "Needs Dan"
-    if DEFERRED_LABEL in labels:
+    # A draft link on its own is not work, but a linked issue is not Ready to start either.
+    if linked or DEFERRED_LABEL in labels:
         return "Backlog"
     if (issue.get("issue_dependencies_summary") or {}).get("blocked_by", 0) > 0:
         return "Backlog"

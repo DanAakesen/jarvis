@@ -307,9 +307,11 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   // A claimed issue with no task-owned merge is still its worker's, as the board shows it; the warning above says what merged where.
   const mergedElsewhere = notInDefault.length > 0 && (!claimed ||
     notInDefault.some((pull) => matched.some((task) => task.pullRequest?.number === pull.number)));
-  const stopped = matched.some((task) => task.state === 'NeedsAttention') || (!openPull && (mergedElsewhere ||
-    matched.some((task) => ['Running', 'Cancelled', 'Paused', 'PauseRequested'].includes(task.state)) ||
-    pulls.some((pull) => pull.state === 'closed')));
+  // A draft link is not work by itself, so it neither keeps a stopped task going nor counts as progress.
+  const readyPull = pulls.some((pull) => pull.state === 'open' && !pull.draft);
+  const stopped = matched.some((task) => task.state === 'NeedsAttention') ||
+    (!readyPull && matched.some((task) => ['Running', 'Cancelled', 'Paused', 'PauseRequested'].includes(task.state))) ||
+    (!openPull && (mergedElsewhere || pulls.some((pull) => pull.state === 'closed')));
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
@@ -325,7 +327,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     result.verdict = 'unconfirmed';
   } else if (blocked) result.verdict = 'waiting';
   else if (running) result.verdict = 'in_progress';
-  else if (stopped) result.verdict = 'waiting';
+  else if (stopped || (openPull && !readyPull && !claimed)) result.verdict = 'waiting';
   else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) || claimed) {
     result.verdict = 'in_progress';
   } else if (issue || matched.length) result.verdict = 'not_started';

@@ -133,7 +133,7 @@ interface World {
   issue?: { state?: 'open' | 'closed'; labels?: string[] };
   tasks?: TaskRecord[];
   /** Omitted: a merged pull request. `null`: the work has no pull request. */
-  pull?: { state: WorkPullRequest['state']; checks: WorkPullRequest['checks'] } | null;
+  pull?: { state: WorkPullRequest['state']; checks: WorkPullRequest['checks']; draft?: boolean } | null;
   /** GitHub cannot be read for the pull request. */
   unreadable?: boolean;
   /** The branch the merged pull request went into; `main` when omitted. */
@@ -156,7 +156,7 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
   diagnostics: Pick<SystemHealthDiagnostics, 'recordWork'> = { recordWork: () => undefined }, world: World = {}) {
   const state = world.pull?.state ?? 'merged';
   const pull: WorkPullRequest = {
-    number: 77, url: pullUrl, state, draft: false, checks: world.pull?.checks ?? 'passed',
+    number: 77, url: pullUrl, state, draft: world.pull?.draft ?? false, checks: world.pull?.checks ?? 'passed',
     mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
     ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
     ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
@@ -206,7 +206,7 @@ async function readOverview(records: ReleaseViewRecords, mergedAt: number, answe
       });
   }
   const openPull: FactoryBoardPullRequestSource[] = world.pull?.state === 'open'
-    ? [{ number: 77, body: 'Closes #20', url: pullUrl, draft: false }] : [];
+    ? [{ number: 77, body: 'Closes #20', url: pullUrl, draft: world.pull.draft ?? false }] : [];
   const board = createFactoryBoard('1', 'acme/app', { issues: [card], pullRequests: openPull }, tasks,
     openPull.length ? [{ number: 77, checks: world.pull!.checks, taskId: tasks[0]?.id ?? null }] : [], now);
   const build = (actions: Map<string, GitHubActionsDeploymentRun | null>, deployNeeds: Map<string, DeployNeed>) => buildFactoryOverview({
@@ -477,6 +477,22 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'Closed — checking how it was delivered',
         en: ['Here is what I could read for Jarvis.', 'Some of it could not be read, so this may be incomplete.'],
         da: ['Det her kunne jeg læse for Jarvis.', 'Noget kunne ikke læses, så det kan være ufuldstændigt.'],
+      },
+      {
+        name: 'a draft pull request that nobody is working on',
+        world: { issue: { state: 'open', labels: ['enhancement'] }, pull: { state: 'open', checks: 'passed', draft: true } },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Draft pull request #77 — no active work', column: 'backlog',
+        en: ['Status for Jarvis: waiting.', 'Pull request #77: a draft, checks passed.'],
+        da: ['Status for Jarvis: venter.', 'Pull request #77: et udkast, checks bestået.'],
+      },
+      {
+        name: 'a draft pull request left by a cancelled task',
+        world: {
+          issue: { state: 'open', labels: ['CopilotLocal'] }, pull: { state: 'open', checks: 'passed', draft: true },
+          tasks: [task({ state: 'Cancelled', activity: 'Cancelled', pullRequest: { ...pullRecord, state: 'open' } })],
+        },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Draft pull request #77 — no active work', column: 'backlog',
+        en: ['Status for Jarvis: waiting.', '1 cancelled'], da: ['Status for Jarvis: venter.', '1 annulleret'],
       },
       {
         name: 'a blocked label and no agent working',

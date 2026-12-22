@@ -126,9 +126,9 @@ A new `P##-##` row in a `PLAN.md` task table creates a GitHub issue if none matc
 | Column | What it means |
 | --- | --- |
 | In review | An open, ready PR whose body says `Fixes #N`. Use `Fixes`: it is the one keyword that moves both the board card and the `PLAN.md` task row. The board also reads `Closes #N` and `Resolves #N`, but the plan sync ignores them. `Refs #N` keeps acceptance open and links neither. |
-| In progress | A worker label (`Codex`, `Copilot`, `CopilotLocal`, `Dan` or `Jarvis`), or an open linked draft that is not parked for a decision. Draft support is not permission to open a placeholder. |
+| In progress | A worker label (`Codex`, `Copilot`, `CopilotLocal`, `Dan` or `Jarvis`); the Factory screen also counts a running Factory agent. A linked draft PR alone is not work. |
 | Needs Dan | Any open `awaiting-test` issue (the owner's test), or an unclaimed `needs-decision` issue (his answer). |
-| Backlog / Ready | An unclaimed, unlinked issue is Ready unless deferred or blocked by an open dependency. |
+| Backlog / Ready | An unclaimed, unlinked issue is Ready unless deferred or blocked by an open dependency. An unclaimed issue whose only linked PR is a draft waits in Backlog with its link. |
 | Done | Issue closed. A previously merged PR alone does not finish a reopened issue. |
 
 The board workflow uses `PROJECT_TOKEN` from the `project-board` environment; it skips sync and warns when the secret is absent. Do not print the value. If sync disagrees with reality, compare the issue's labels, dependencies and actual linked PR to the script's rules.

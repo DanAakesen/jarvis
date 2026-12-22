@@ -293,7 +293,12 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
   }
   if (pr) {
     if (pr.draft) {
-      return { tone: 'working', headline: `Draft pull request #${pr.number}`, action: null, steps: stepsAt(1, 'current', `Draft PR #${pr.number}`), ...base };
+      // A draft link is not work by itself: the board's column says whether someone is on it.
+      if (!paused && column === 'in_progress') {
+        return { tone: 'working', headline: `Draft pull request #${pr.number}`, action: null, steps: stepsAt(1, 'current', `Draft PR #${pr.number}`), ...base };
+      }
+      const headline = paused ? 'Paused' : `Draft pull request #${pr.number} — no active work`;
+      return { tone: 'queued', headline, action: null, steps: stepsAt(1, 'current', headline), ...base };
     }
     if (pr.checks === 'passing') {
       return { tone: 'working', headline: `Checks passed — PR #${pr.number} is waiting to merge`, action: null, steps: stepsAt(4, 'current', 'Waiting for review or merge'), ...base };
