@@ -9,7 +9,7 @@ import { isPiCall, isPiWake } from '../../core/pi-authority.js';
 import { dayKey } from '../../proactive/time.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { describesEstimate, exactLabelIntent, explicitFoodCommand, favoriteIntent, mealOccurrence, optionalIntent } from '../nutrition/intent.js';
-import { canonicalJson, prepareMeal, resolveNutrients, type FoodDefinition, type MealInput } from '../nutrition/model.js';
+import { canonicalJson, prepareMeal, resolveNutrients, type FoodDefinition, type IntakeAuthority, type MealInput } from '../nutrition/model.js';
 import type { NutritionLabelPhotoFacts, PhotoLabelContentType, ReadNutritionLabelPhoto } from '../nutrition/photo-label.js';
 import type { NutritionStore } from '../nutrition/store.js';
 import { resolveHealthOwner } from '../owner.js';
@@ -115,11 +115,35 @@ export function foodReceipt(row: Record<string, unknown>, key: string, sourceFin
       carbohydratesGrams: quantity('carbohydrates_grams'), fiberGrams: quantity('fiber_grams') })}` };
 }
 
-export async function proposeFoodEstimate(store: Pick<NutritionStore, 'stageEstimate'>, source: ConversationMessage, meal: MealInput, signal: AbortSignal) {
+async function commitFood(store: Pick<NutritionStore, 'log' | 'intake'>, meal: MealInput, authority: IntakeAuthority, signal: AbortSignal) {
+  try {
+    return await store.log(meal, authority, signal);
+  } catch (error) {
+    if (signal.aborted || !(error instanceof ToolRefusal || error instanceof ToolFailure)) throw error;
+    const recovered = await store.intake(meal.idempotencyKey, signal);
+    if (!recovered) throw error;
+    return recovered;
+  }
+}
+
+/**
+ * An estimate is saved when Dan's own message asks to save it, and otherwise stays a proposal.
+ * It is staged first either way, so a failed save can still be confirmed without a second entry.
+ */
+export async function logOrProposeEstimate(store: Pick<NutritionStore, 'stageEstimate' | 'log' | 'intake'>, request: FastifyRequest,
+  source: ConversationMessage, meal: MealInput, signal: AbortSignal, favorite?: IntakeAuthority['favorite']) {
   const draft = await store.stageEstimate(source.sessionId, source.id, meal, signal);
-  return { status: 'awaiting_confirmation', intakeLogged: false, mealName: draft.mealName,
+  const asked = await ownerRequestedFood(request, source, { operation: 'save_estimate', mealName: meal.mealName,
+    mealDate: meal.mealDate, occurredAt: meal.occurredAt,
+    verify: 'Approve only if this reply itself asks to save this food in the diary now, on this one day. A request for an estimate or information, or a correction that does not ask to save, does not.',
+  }, signal);
+  if (!asked) return { status: 'awaiting_confirmation', intakeLogged: false, mealName: draft.mealName,
     mealDate: draft.mealDate, occurredAt: draft.occurredAt, components: draft.components,
     presentation: `Estimated ${draft.mealName} · ${draft.mealDate}\n${nutritionSummary(draft)}\nSave this estimate?` };
+  const row = await commitFood(store, meal, { intent: 'log-intake', explicit: true, proposalRequired: false, estimateAccepted: true,
+    ...(favorite ? { favorite } : {}) }, signal);
+  const origin = meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string; proposalFingerprint?: string };
+  return foodReceipt(row, meal.idempotencyKey, origin.sourceFingerprint, origin.operation, origin.proposalFingerprint);
 }
 
 const grams = z.number().min(0).max(1000).nullable().optional();
@@ -722,19 +746,11 @@ export function healthFoodTool(
         captureMethod: photoSource ? session.channel === 'voice' ? 'mixed' : 'photo' : session.channel === 'voice' ? 'voice' : 'text',
         provenance: { ...definition.provenance, jarvisIntake: { sourceMessageId: source.id, sourceFingerprint, operation: input.operation, ...(photoSource ? { labelSourceMessageId: photoSource.id } : {}), ...(photoAttachmentId ? { labelAttachmentId: photoAttachmentId } : {}), ...(favorite ? { favoriteId: favorite.id } : {}) } },
       }, source.at.toISOString());
-      if (intake.confidence !== 'accurate') return proposeFoodEstimate(store, source, intake, signal);
-      let committed: Record<string, unknown>;
-      try {
-        committed = await store.log(intake, {
-          intent: 'log-intake', explicit: true, proposalRequired: false, estimateAccepted: false,
-          ...(favorite ? { favorite } : {}),
-        }, signal);
-      } catch (error) {
-        if (signal.aborted || !(error instanceof ToolRefusal || error instanceof ToolFailure)) throw error;
-        const recovered = await store.intake(key, signal);
-        if (!recovered) throw error;
-        committed = recovered;
-      }
+      if (intake.confidence !== 'accurate') return logOrProposeEstimate(store, request, source, intake, signal, favorite);
+      const committed = await commitFood(store, intake, {
+        intent: 'log-intake', explicit: true, proposalRequired: false, estimateAccepted: false,
+        ...(favorite ? { favorite } : {}),
+      }, signal);
       return foodReceipt(committed, key, sourceFingerprint, input.operation);
     },
   };

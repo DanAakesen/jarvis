@@ -94,27 +94,32 @@ retain the `daily` namespace.
     co-reference across arbitrary unrelated foods without a meal name, pronoun, or active
     `needs_portion` prompt, nor can it prove an unstated package weight that appears neither on
     the verified photo nor in Dan's words. In those ambiguous cases the server fails closed to
-    `needs_portion` or `needs_estimate` so Dan either gives the missing amount or confirms an
-    estimate rather than silently logging an assumed full package.
+    `needs_portion` or `needs_estimate` so Dan either gives the missing amount or gets an
+    estimate that shows its assumption rather than silently logging an assumed full package.
   - Unclear `log_exact` calls without `label` return structured `needs_label_or_estimate`, and
-    saving an estimate (`confirm_estimate`) still requires owner confirmation against the actual
-    proposal. Relative dates use the original request, and `log_estimate` returns
-    `mealDate`/`occurredAt` so revisions across midnight carry forward the proposal's date
+    an estimate is saved only on Dan's own words: the request that asks to log it, or a later
+    approval of the actual proposal. Relative dates use the original request, and `log_estimate`
+    returns `mealDate`/`occurredAt` so revisions across midnight carry forward the proposal's date
     explicitly without matching repeated meals by name.
   A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
-  Estimates show the assumed portion, nutrients and date. Dan can approve in his own
-  words, revise the portion or decline. Chat and Voice can recover an estimate shown
-  in an earlier assistant message. They use its displayed nutrient totals and apply
-  a requested meal slot, day or time in the same save. A changed portion gets a revised
-  estimate. Approval after midnight keeps the requested meal date unless Dan changes it.
+  **An instruction to log is the approval.** Every estimate, from `log_estimate` or from a
+  `health_food` call without exact numbers (including a saved favourite), is staged and then
+  checked against Dan's current message by the request interpreter. If the message asks to save
+  that food now on one day, it is saved at once and the receipt shows the numbers. A request to
+  estimate or for information, an uncertain answer or an unavailable interpreter keeps it a
+  proposal with the assumed portion, nutrients and date. Once saved, a later reply to
+  `confirm_estimate` reports the saved meal and adds nothing; changes use `correct`.
+  Dan can approve a proposal in his own words, revise the portion or decline. Chat and Voice
+  can recover an estimate shown in an earlier assistant message. They use its displayed
+  nutrient totals and apply a requested meal slot, day or time in the same save. A changed
+  portion gets a revised estimate. Approval after midnight keeps the requested meal date
+  unless Dan changes it.
   When a newer conversation offer is accepted, it supersedes an unanswered draft for
   an earlier meal. Retrying the same message returns the same meal.
-  One instruction is enough for an estimate Dan has just seen. When the current Chat
-  or Voice turn calls `log_estimate` with an energy total Jarvis already showed, the
-  reply interpreter reads Dan's words. If he approves that estimate (same energy and
-  macros) for one day, it is saved at once. For several days nothing is staged and
-  the result sends PI to `confirm_estimate` with `mealDates`. Otherwise it stays a
-  proposal: no approval, different numbers, or an unavailable interpreter.
+  When the current Chat or Voice turn calls `log_estimate` with an energy total Jarvis
+  already showed, the reply interpreter first reads Dan's words. If he approves that
+  estimate (same energy and macros) for one day, the shown numbers are saved. For several
+  days nothing is staged and the result sends PI to `confirm_estimate` with `mealDates`.
   A pending draft is also accepted when the interpreter points to the reply Dan was
   answering or to the question that showed the draft, instead of the draft itself.
   One approval can cover several days: PI passes `mealDates` (1–7 dates) to
