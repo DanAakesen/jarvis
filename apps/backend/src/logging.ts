@@ -133,7 +133,7 @@ const ownerSessionEvents = new Set([
 const liveEntryEvents = new Set([
   'voice.live_entry.opened', 'voice.live_entry.offer', 'voice.live_entry.ended', 'voice.live_entry.failed',
   'voice.live_entry.orphan_reported', 'voice.live_entry.orphan_attempt', 'voice.live_entry.orphan_closed',
-  'voice.live_entry.orphan_unconfirmed', 'voice.live_entry.sideband', 'voice.live_entry.epoch_ended',
+  'voice.live_entry.orphan_unconfirmed', 'voice.live_entry.close_unconfirmed', 'voice.live_entry.sideband', 'voice.live_entry.epoch_ended',
   'voice.live_entry.session_usage', 'voice.live_entry.session_closed',
   'voice.live_entry.error', 'voice.live_entry.typed_error', 'voice.live_entry.send_failed',
   'voice.live_entry.close_failed', 'voice.live_entry.conversation_end_failed', 'voice.live_entry.typed_saved',

@@ -21,9 +21,9 @@ At assignment, completion, handoff and resume, check the original symptom, prior
 | --- | --- |
 | The original failure remains | Keep the owner on it or reassign immediately. For example, reconnect recovery leaves a broken End call action open. |
 | The implementation contradicts Dan’s request | Stop that path and tell the owner which constraint failed. Preserve independent usable work. A caption cannot prove Live saw a still image. A second confirmation cannot prove one-step logging. |
-| A usable revision arrives | Integrate and ship the preview now. Start required review and CI in parallel. Verify availability before marking it blue. |
+| A usable revision arrives | Integrate and ship the preview now. Use a draft app PR when checks compete with preview delivery. Run checks in parallel when capacity allows and continue work. Verify availability before marking it blue. |
 | Dan reports a problem | Return it to the owner, fix it and resend. Keep unfinished fixes yellow while active or grey when queued. Reserve red for an explicit action or decision from Dan. |
-| Dan approves | Record the build and merge as soon as the required checks pass. Carry only unresolved items forward. |
+| Dan approves | Record the build, mark the PR ready and merge when required checks and reviews pass. Carry only unresolved items forward. |
 
 ## 1. Triage current state
 

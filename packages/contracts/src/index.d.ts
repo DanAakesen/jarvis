@@ -932,10 +932,21 @@ export interface VoiceModelOption {
   readonly available: boolean;
 }
 
-/** `?scope=windows|iphone&version=3`: `englishStyle` and `options.englishStyle` appear for `windows` only. */
+/** A shared preference that Windows and iPhone currently read differently. Live preferences are always one profile. */
+export type VoiceUnsharedSetting =
+  'voice' | 'speed' | 'turnDetectionEagerness' | 'startupGreetingEnabled' | 'interruptResponse';
+
+/**
+ * `?scope=windows|iphone&version=3`: `englishStyle` and `options.englishStyle` appear for `windows` only.
+ * `voiceModel` is one choice for both devices; `voiceModelShared` is false only while earlier separate choices differ,
+ * and is absent from servers that still keep one choice per device.
+ */
 export interface VoiceSettingsResponseV3 extends VoiceSettingsResponse {
   readonly scope: 'windows' | 'iphone';
   readonly voiceModel: VoiceModel;
+  readonly voiceModelShared?: boolean;
+  /** Absent when nothing differs. A `PATCH` that names one, even with the value shown, saves it for both devices. */
+  readonly unsharedSettings?: readonly VoiceUnsharedSetting[];
   readonly englishStyle?: VoiceEnglishStyle;
   readonly options: VoiceSettingsOptions & {
     readonly voiceModels: readonly VoiceModelOption[];
@@ -947,12 +958,57 @@ export interface VoiceSettingsPatchV3 extends VoiceSettingsPatchV2 {
   readonly voiceModel?: VoiceModel | null;
 }
 
-/** `422` body of a v3 `PATCH` that asks for a model the backend reports unavailable; nothing is saved. */
+/** `422` body of a v3 or v4 `PATCH` that asks for a model the backend reports unavailable; nothing is saved. */
 export interface VoiceModelUnavailableResponse {
   readonly error: 'voice_model_unavailable';
   readonly model: VoiceModel;
   readonly message: string;
-  readonly current: VoiceSettingsResponseV3;
+  readonly current: VoiceSettingsResponseV3 | VoiceSettingsResponseV4;
+}
+
+export type VoiceLiveReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh';
+export type VoiceLiveVerbosity = 'low' | 'medium' | 'high';
+
+export interface VoiceLiveVoiceOption {
+  readonly id: string;
+  readonly label: string;
+  /** Language, regional influence and presentation; null when the provider publishes none. */
+  readonly detail: string | null;
+}
+
+/** The GPT-Live preferences in effect for a device, independent of the Realtime fields. `null` leaves the service default. */
+export interface VoiceLivePreferences {
+  readonly voice: string;
+  readonly startupGreetingEnabled: boolean;
+  readonly reasoningEffort: VoiceLiveReasoningEffort | null;
+  readonly verbosity: VoiceLiveVerbosity | null;
+}
+
+/** An empty `reasoningEfforts` or `verbosities`, or `startupGreeting: false`, means this server cannot apply that preference. */
+export interface VoiceLiveOptions {
+  readonly voices: readonly VoiceLiveVoiceOption[];
+  readonly reasoningEfforts: readonly VoiceLiveReasoningEffort[];
+  readonly verbosities: readonly VoiceLiveVerbosity[];
+  readonly startupGreeting: boolean;
+}
+
+/** `?scope=windows|iphone&version=4`: the v3 body plus `live` and `options.live`. */
+export interface VoiceSettingsResponseV4 extends VoiceSettingsResponseV3 {
+  readonly live: VoiceLivePreferences;
+  readonly options: VoiceSettingsResponseV3['options'] & { readonly live: VoiceLiveOptions };
+}
+
+export interface VoiceSettingsPatchV4 extends VoiceSettingsPatchV3 {
+  /** Partial, at least one key; `null` resets that key. */
+  readonly live?: { readonly [K in keyof VoiceLivePreferences]?: VoiceLivePreferences[K] | null };
+}
+
+/** `422` body of a v4 `PATCH` that asks for a Live preference this server cannot apply; nothing is saved. */
+export interface VoiceSettingUnavailableResponse {
+  readonly error: 'voice_setting_unavailable';
+  readonly setting: 'live.reasoningEffort' | 'live.verbosity' | 'live.startupGreetingEnabled';
+  readonly message: string;
+  readonly current: VoiceSettingsResponseV4;
 }
 
 export const voiceSettingsScopes: readonly VoiceSettingsScope[];
@@ -966,6 +1022,15 @@ export function isVoiceSettingsPatchV2(value: unknown): value is VoiceSettingsPa
 export function isVoiceSettingsResponseV2(value: unknown): value is VoiceSettingsResponseV2;
 export function isVoiceSettingsPatchV3(value: unknown): value is VoiceSettingsPatchV3;
 export function isVoiceSettingsResponseV3(value: unknown): value is VoiceSettingsResponseV3;
+export const voiceLiveVoiceOptions: readonly VoiceLiveVoiceOption[];
+export const voiceLiveDefaultVoice: string;
+export const voiceLiveReasoningEffortOptions: readonly VoiceLiveReasoningEffort[];
+export const voiceLiveVerbosityOptions: readonly VoiceLiveVerbosity[];
+export function isVoiceLiveVoice(value: unknown): value is string;
+export function isVoiceLiveReasoningEffort(value: unknown): value is VoiceLiveReasoningEffort;
+export function isVoiceLiveVerbosity(value: unknown): value is VoiceLiveVerbosity;
+export function isVoiceSettingsPatchV4(value: unknown): value is VoiceSettingsPatchV4;
+export function isVoiceSettingsResponseV4(value: unknown): value is VoiceSettingsResponseV4;
 export const voiceSupportedVoices: readonly VoiceSupportedVoice[];
 export const voiceTurnDetectionEagernessOptions: readonly VoiceTurnDetectionEagerness[];
 export const voiceNoiseReductionOptions: readonly VoiceNoiseReduction[];
