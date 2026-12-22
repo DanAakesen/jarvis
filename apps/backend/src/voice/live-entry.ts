@@ -40,6 +40,7 @@ import {
 } from './live-typed-input.js';
 import {
   createLiveTransport,
+  LIVE_PROGRESS_EVENT_PREFIX,
   PROPOSED_LIVE_BOUNDS,
   type LiveBounds,
   type LiveCallGrant,
@@ -903,6 +904,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ outcome: 'dropped', epoch: event.epoch, ...(event.closeCode !== undefined ? { closeCode: event.closeCode } : {}) }, 'voice.live_entry.sideband');
       } else if (event.kind === 'recovered') {
         log.info({ outcome: 'recovered', epoch: event.epoch }, 'voice.live_entry.sideband');
+      } else if (event.kind === 'context' && event.eventId.startsWith(LIVE_PROGRESS_EVENT_PREFIX)) {
+        log.info({ outcome: event.status, epoch: event.epoch, ...(event.code ? { reason: event.code } : {}) }, 'voice.live_entry.progress');
       } else if (event.kind === 'close_unconfirmed') {
         log.warn({ epoch: event.epoch, why: event.why, closeCode: event.closeCode }, 'voice.live_entry.close_unconfirmed');
       } else if (event.kind === 'reattach_failed') {
