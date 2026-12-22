@@ -18,6 +18,19 @@ const undelivered = (run: Run): run is GitHubActionsDeploymentRun =>
 export class DeliveryEvidence {
   private readonly pulls = new Map<string, Map<number, WorkPullRequest>>();
   private readonly runs = new Map<string, Map<string, RecordedRun>>();
+  private readonly readings = new Map<string, Map<number, { readonly complete: boolean; readonly at: number }>>();
+
+  /** Whether the latest reading of an issue's linked pull requests got every one of them. */
+  recordReading(repository: string, issue: number, complete: boolean, now: number): void {
+    const known = this.readings.get(repository) ?? new Map<number, { readonly complete: boolean; readonly at: number }>();
+    this.readings.set(repository, known.set(issue, { complete, at: now }));
+  }
+
+  /** Undefined when no reading of the issue has been recorded from `since` on. */
+  completeSince(repository: string, issue: number, since: number): boolean | undefined {
+    const reading = this.readings.get(repository)?.get(issue);
+    return reading && reading.at >= since ? reading.complete : undefined;
+  }
 
   recordPull(repository: string, pull: WorkPullRequest): void {
     if (pull.state !== 'merged') return;

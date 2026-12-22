@@ -196,24 +196,34 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   }
   // Shared with the Factory overview: what GitHub already confirmed stands when it cannot be read now.
   const confirmed = app.factoryDeliveryEvidence;
+  // Whether this reading could have missed a linked pull request, and so a newer merge.
+  let complete = true;
   if (issue) {
     const linked = await read(async () => app.factoryBoardReader.issuePullRequests!(project.repo,
       await repositoryToken(), issueNumber!), 'Historical pull request links unavailable.');
+    complete = linked !== null;
     for (const number of linked ?? confirmed?.mergedPulls(project.repo)
       .filter((pull) => pull.linkedIssues.includes(issueNumber!)).map((pull) => pull.number) ?? []) prNumbers.add(number);
   }
   const pulls: WorkPullRequest[] = [];
+  const answered: WorkPullRequest[] = [];
+  complete &&= prNumbers.size <= 20;
   if (prNumbers.size > 20) warn('Pull request result limit reached.');
   for (const number of [...prNumbers].slice(0, 20)) {
-    const pull = await read(async () => app.factoryBoardReader.readPullRequest!(project.repo,
-      await repositoryToken(), number), 'Pull request or checks unavailable.') ?? confirmed?.mergedPull(project.repo, number);
-    if (pull) confirmed?.recordPull(project.repo, pull);
+    const live = await read(async () => app.factoryBoardReader.readPullRequest!(project.repo,
+      await repositoryToken(), number), 'Pull request or checks unavailable.');
+    complete &&= live !== null;
+    const pull = live ?? confirmed?.mergedPull(project.repo, number);
+    if (pull) answered.push(pull);
     if (pull?.checksIncomplete) warn('Pull request checks unavailable or incomplete.');
     if (pull && (matched.some((task) => task.pullRequest?.number === number) ||
       records?.pullRequests.some((record) => record.number === number &&
         matched.some((task) => task.id === record.taskId)) ||
       pull.linkedIssues.includes(issueNumber ?? 0))) pulls.push(pull);
   }
+  // Recorded together, so the overview never sees a new merge without knowing whether this reading missed one.
+  for (const pull of answered) confirmed?.recordPull(project.repo, pull);
+  if (issueNumber) confirmed?.recordReading(project.repo, issueNumber, issue !== null && complete, Date.now());
   result.pullRequests = pulls.map((pull) => ({
     number: pull.number, url: pull.url, state: pull.state, draft: pull.draft,
     merged: pull.state === 'merged',

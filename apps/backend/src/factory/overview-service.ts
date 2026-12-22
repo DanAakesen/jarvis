@@ -280,8 +280,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const task = card.task ? input.tasks.get(card.task.id) : undefined;
       if (!unweighed(project, card.issue.number, task, weighed.get(card.issue.number))) continue;
       const recalled = await readEvidence(project, null, card, task, input.now, new Set());
-      // Recalling a confirmed merge reads nothing, so it is partial only where the snapshot's own read of the issue was.
-      evidence.set(card.issue.number, { ...recalled, failed: input.evidence.get(card.issue.number)?.failed === true });
+      // Recalling reads nothing, so it is as complete as the latest reading of the issue: Chat/Voice's since, else the snapshot's.
+      const complete = confirmed.completeSince(project.repo, card.issue.number, input.now) ??
+        input.evidence.get(card.issue.number)?.failed !== true;
+      evidence.set(card.issue.number, { ...recalled, failed: !complete });
     }
     const evaluatedAt = deps.now();
     const actions = new Map([...input.actions, ...confirmed.actions(project.repo, evaluatedAt, true, input.now)]);

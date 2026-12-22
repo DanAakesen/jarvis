@@ -630,10 +630,12 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     reader.readPullRequest = whileUp(reader.readPullRequest!);
     reader.read = async () => {
       if (github.boardDown) throw new Error('GitHub cannot be reached');
+      const state = world.issue?.state ?? 'closed';
       return {
         issues: [{
-          number: 20, url: 'https://github.com/acme/app/issues/20', title: 'Delivered work', taskCode: null, labels: ['awaiting-test'],
-          worker: null, state: 'open', updatedAt: at(-minutes(30)), closedAt: null, blockedBy: [], blockedByCount: 0, body: null,
+          number: 20, url: 'https://github.com/acme/app/issues/20', title: 'Delivered work', taskCode: null,
+          labels: world.issue?.labels ?? ['CopilotLocal'], worker: null, state, updatedAt: at(-minutes(30)),
+          closedAt: state === 'closed' ? at(-minutes(30)) : null, blockedBy: [], blockedByCount: 0, body: null,
         }],
         pullRequests: world.pull?.state === 'open' ? [{ number: 77, body: 'Closes #20', url: pullUrl, draft: false }] : [],
       };
@@ -647,6 +649,7 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     return {
       github,
       world,
+      reader,
       chat: () => getWorkStatus(app, { issueNumber: 20 }),
       overview: () => service.get(project),
       factory: async () => (await service.get(project)).items[0]!,
@@ -756,6 +759,34 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     clock += minutes(11);
     github.boardDown = true;
     expect(await factory()).toMatchObject({ awaitingTest: true, rollout: { status: 'verified' }, stale: true });
+  });
+
+  it('keeps a recalled merge unconfirmed while the latest reading of the issue missed a newer one', async () => {
+    const { github, world, reader, chat, factory } = sharedWorld('completed', 'success');
+    world.issue = { state: 'closed' };
+    let linked: number[] = [];
+    let readable = false;
+    const readPull = reader.readPullRequest!;
+    reader.issuePullRequests = async () => linked;
+    reader.readPullRequest = async (repository, token, number) => {
+      const first = await readPull(repository, token, 77);
+      if (number === 77) return first;
+      if (!readable) throw new Error('503');
+      return { ...first, number, mergeSha: later, mergedAt: at(-minutes(5)) };
+    };
+    expect(await factory()).toMatchObject({ headline: 'Closed without a merged pull request' });
+
+    linked = [78, 77];
+    expect((await chat()).verdict).toBe('unconfirmed');
+    const unconfirmed = { headline: 'Closed — checking how it was delivered', rollout: null };
+    expect(await factory()).toMatchObject(unconfirmed);
+    clock += minutes(2);
+    github.boardDown = true;
+    expect(await factory()).toMatchObject({ ...unconfirmed, stale: true });
+
+    readable = true;
+    expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+    expect(await factory()).toMatchObject({ headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: true });
   });
 
   it('still offers the test while neither reader has ever seen a merge', async () => {
