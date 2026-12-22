@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Keep missing decision data visible in Windows Factory ([#2721](https://github.com/DanAakesen/jarvis/pull/2721))
+
+When the decision lookup fails, show its status and Retry in the task panel even if the list is empty. Keep the last available decision and its age visible until fresh data arrives. Only an open decision makes that status red.
+
 ### 2026-12-22 · Show incomplete Windows Live usage ([#2718](https://github.com/DanAakesen/jarvis/pull/2718))
 
 Show missing reports as unknown and direct users to All time for undated calls. Label elapsed time as a lower bound when a listed call lacks a duration. Only the newest 20 calls are listed, so earlier gaps may go undetected. Show local call times and UTC reporting periods.
