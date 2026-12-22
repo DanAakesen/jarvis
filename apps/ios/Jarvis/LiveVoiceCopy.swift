@@ -52,6 +52,55 @@ enum LiveVoiceCopy {
         return parts.joined(separator: " · ")
     }
 
+    static let audioCheckTitle = "Audio check"
+
+    // Route kinds and counts only, with a dash for a number the library did not give. No device name and no call text.
+    static func audioCheck(_ check: LiveAudioCheck) -> String {
+        guard !check.replies.isEmpty else { return "No reply to compare yet." }
+        func number(_ value: Double?, _ digits: Int, _ unit: String = "") -> String {
+            value.map { $0.formatted(.number.precision(.fractionLength(digits))) + unit } ?? "-"
+        }
+        let replies = check.replies.map { reply -> String in
+            let routes: [String] = reply.routes.map { outputs in
+                outputs.isEmpty ? "no output" : outputs.map(route).joined(separator: " + ")
+            }
+            var counts: [String] = [
+                "packets \(reply.packets.map { $0.formatted() } ?? "-")",
+                "decoded \(number(reply.decodedSeconds, 1, " s"))",
+                "energy \(number(reply.energy, 4))", "audio unit \(number(reply.unitSeconds, 1, " s"))",
+            ]
+            if reply.unitStopped { counts.append("unit off") }
+            let head: [String] = [
+                "Reply \(reply.number)", start(reply.start), reply.hasText ? "text" : "no text",
+                routes.isEmpty ? "-" : routes.joined(separator: " → "),
+            ]
+            return head.joined(separator: " · ") + "\n" + counts.joined(separator: " · ")
+        }
+        return (replies + ["These counts do not show what you heard."]).joined(separator: "\n\n")
+    }
+
+    private static func start(_ start: LiveAudioReply.Start) -> String {
+        switch start {
+        case .call: "from call start"
+        case .typed: "typed"
+        case .spoken: "spoken"
+        case .pause: "after a pause"
+        }
+    }
+
+    private static func route(_ route: LiveAudioRoute) -> String {
+        switch route {
+        case .earpiece: "earpiece"
+        case .speaker: "speaker"
+        case .headphones: "headphones"
+        case .bluetoothCall: "Bluetooth call"
+        case .bluetoothMedia: "Bluetooth media"
+        case .car: "car"
+        case .usb: "USB"
+        case .other: "other"
+        }
+    }
+
     static func problem(_ problem: LiveVideoProblem, _ source: LiveShareSource) -> String {
         switch problem {
         case .notAllowed: "Live does not allow the \(name(source).lowercased()) on this call."

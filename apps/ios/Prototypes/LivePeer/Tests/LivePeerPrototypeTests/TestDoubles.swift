@@ -71,6 +71,13 @@ final class FakeMedia: LiveMedia {
         flowReads += 1
         return flowSamples.isEmpty ? nil : flowSamples.removeFirst()
     }
+    /// What `audioSample()` answers, as the library would at that moment; nil when it cannot say.
+    var audio: LiveAudioSample?
+    private(set) var audioReads = 0
+    func audioSample() async -> LiveAudioSample? {
+        audioReads += 1
+        return audio
+    }
     func releaseAudio() { isAudioReleased = true }
     func close() {
         isClosed = true
