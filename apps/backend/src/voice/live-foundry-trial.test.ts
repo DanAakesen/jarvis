@@ -1,12 +1,14 @@
+import { createServer, type AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   FAKE_API_KEY,
   FAKE_API_KEY_HEADER,
+  manualClock,
   startFakeFoundry,
   until,
   type FakeFoundryService,
 } from './live-foundry-fake.testkit.js';
-import { assertTrialEndpoint, createLiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { assertTrialEndpoint, closeLiveSession, createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import type { LiveSidebandHandlers } from './live-webrtc.js';
 
 /*
@@ -182,5 +184,34 @@ describe('Foundry Live trial transport: sideband', () => {
     controller.abort();
     await expect(ports().sideband.attach(sessionId, handlers().value, controller.signal)).rejects.toThrow('live_sideband_aborted');
     expect(service.attachCount(sessionId)).toBe(0);
+  });
+});
+
+describe('Foundry Live trial transport: a close that timed out says what it was waiting for', () => {
+  it.each([
+    ['the credential never answers', 'http', 'token'],
+    ['the connection never completes', 'https', 'connect'],
+    ['the upgrade is never answered', 'http', 'upgrade'],
+  ])('%s', async (_name, scheme, stage) => {
+    // Takes bytes and never answers: no TLS hello and no upgrade response.
+    let received = 0;
+    let released = 0;
+    const silent = createServer(socket => {
+      socket.on('data', () => { received += 1; });
+      socket.on('error', () => undefined);
+      socket.on('close', () => { released += 1; });
+    });
+    await new Promise<void>(resolve => silent.listen(0, '127.0.0.1', resolve));
+    const clock = manualClock();
+    const stalled = ports({
+      baseUrl: `${scheme}://127.0.0.1:${(silent.address() as AddressInfo).port}`,
+      ...(stage === 'token' ? { credential: () => new Promise<Record<string, string>>(() => undefined) } : {}),
+    });
+    const closing = closeLiveSession(stalled.sideband, 'fs-1', { clock, attachMs: 4000, closeMs: 4000 });
+    if (stage !== 'token') await until(() => received > 0, 'the first bytes');
+    clock.advance(4000);
+    expect(await closing).toEqual({ status: 'unconfirmed', why: 'attach_timeout', stage, ...(stage === 'token' ? {} : { tokenMs: 0 }), attempts: 1 });
+    if (stage !== 'token') await until(() => released === 1, 'the abandoned socket to close');
+    await new Promise(resolve => silent.close(resolve));
   });
 });
