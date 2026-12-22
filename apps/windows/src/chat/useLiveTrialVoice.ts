@@ -59,6 +59,8 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     press.cancel();
     return ()=>voiceModels.bind(null,null);
   },[owner,api,press]);
+  // Lock, suspend and tray close void a press still reading the Voice model, so it never reaches the microphone afterwards.
+  useEffect(()=>api?.onMediaStop(press.cancel),[api,press]);
   const [sharedTab,setSharedTab]=useState<{id:string;title:string}|null>(null);
   // Tabs whose share ended since the press began, so a share that ended during the setup is never shown afterwards.
   const ended=useRef(new Set<string>());

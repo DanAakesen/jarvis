@@ -4,6 +4,7 @@
 //  - camera and screen sharing and the call survive other pages, the widget, its folded states, blur and focus, with no new capture and no share stop, and the preview's Stop sharing
 //    and the bar's End stay reachable away from the voice screen; so does a source picked in the composer before the call;
 //  - End, main's media stop (sign-out, lock, suspend, close), a capture that ends by itself and the preview's Stop sharing each end the capture, and nothing is captured again on its own;
+//    a media stop also voids a press still reading the Voice model, and a later press starts one call;
 //  - a voice read or a start that fails (HTTP 503, a refused or failed Live entry) says so, starts nothing and works on the next press without reloading the app.
 // Not covered: a real host, provider, camera or screen, a real lock or sleep, a packaged app. Build first (vite build) and run: npx electron scripts/check-live-lifecycle.cjs
 const {ipcMain}=require("electron");
@@ -263,11 +264,11 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
     });
   }
 
+  const working=()=>wc.executeJavaScript("[...document.querySelectorAll('.jv-dock [role=status]')].some(e=>e.offsetParent&&e.textContent.includes('Starting Voice'))");
   await step("a press that fails after Dan left says so, and every press shows that it is working",async()=>{
     await rail("Chat");
     const starts=live.starts,index=await pickFirst();
     server.slow=1500;server.down=true;
-    const working=()=>wc.executeJavaScript("[...document.querySelectorAll('.jv-dock [role=status]')].some(e=>e.offsetParent&&e.textContent.includes('Starting Voice'))");
     const unchecked=alerts=>alerts.some(t=>/Could not check .*Voice model/.test(t));
     await pressVoice();
     await expect("the press shows it is starting",working,v=>v===true,1200);
@@ -299,6 +300,27 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
     await rail("Chat");
     await sleep(500);
     await is("nothing is captured or shown again on return",await cap(),v=>v.captures.length===index+1&&v.preview===null);
+  });
+
+  await step("main's media stop while a press is still reading the Voice model",async()=>{
+    await rail("Chat");
+    // The second round presses again while the stopped press's read is still unanswered.
+    for(const again of ["after the old read answered","before the old read answered"]){
+      const starts=live.starts,prepared=calls.prepare,mics=await p("mic"),captured=(await cap()).captures.length;
+      const made=async()=>({starts:live.starts-starts,prepare:calls.prepare-prepared,mic:await p("mic")-mics,realtime:calls.start,s:await cap(),working:await working()});
+      const nothing=v=>v.starts===0&&v.prepare===0&&v.mic===0&&v.realtime===0&&v.s.captures.length===captured&&!v.s.bar&&!v.working;
+      server.slow=1500;
+      await pressVoice();
+      await expect("the press shows it is starting",working,v=>v===true,1200);
+      wc.send("owner:media-stop");
+      server.slow=0;
+      await sleep(again.startsWith("after")?2300:300);
+      await is("media stop voids the press: no microphone, no call ("+again+")",await made(),nothing);
+      await startCall();
+      await sleep(1500);
+      await is("a new press "+again+" starts exactly one call",{...await made(),running:await running()},v=>v.starts===1&&v.prepare===1&&v.mic===1&&v.realtime===0&&v.running);
+      await endFromComposer();
+    }
   });
 
   await step("a capture that ends by itself while on another page",async()=>{
