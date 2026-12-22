@@ -18,21 +18,16 @@ public interface IWindowSystem
     Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken);
 }
 
+// WindowId names the intended window, when there was one; InFront says whether it got there.
+public readonly record struct SwitchResult(string? WindowId, bool InFront);
+
 /// <summary>Confirms that a switch ended in the intended window, and finds a window again after its title changes.</summary>
 public sealed class WindowSwitcher(IWindowSystem system)
 {
     private const int MaxRemembered = 32, MaxTitles = 4, StablePolls = 3, MaxActivations = 3, PollsPerActivation = 5;
-    private const long BlockMilliseconds = 30_000;
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan FocusTimeout = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan SameAppGrace = TimeSpan.FromSeconds(5);
     private readonly List<Remembered> _remembered = [];
-    private IntPtr _leftBehind;
-    private long _leftBehindAt;
-
-    /// <summary>An unconfirmed switch has left the previous window in front, so nothing may be sent to it.</summary>
-    public bool PreviousStillInFront =>
-        _leftBehind != IntPtr.Zero && system.Now - _leftBehindAt < BlockMilliseconds && IsInFront(_leftBehind);
 
     /// <summary>The id that finds this window again while it is open.</summary>
     public string? Remember(IntPtr handle)
@@ -54,82 +49,94 @@ public sealed class WindowSwitcher(IWindowSystem system)
         return entry is not null && IsStillOpen(entry) ? entry.Identity.Handle : IntPtr.Zero;
     }
 
-    /// <summary>A window with this title now, else the only one Jarvis saw with it before its title changed.</summary>
+    /// <summary>
+    /// The one window with this title now, else the only one Jarvis saw with it before its title changed.
+    /// Nothing when several windows fit.
+    /// </summary>
     public IntPtr FindByTitle(string title)
     {
-        var current = system.Windows().FirstOrDefault(handle => system.Describe(handle)?.Title == title);
-        if (current != IntPtr.Zero) return current;
+        var current = system.Windows().Where(handle => system.Describe(handle)?.Title == title).Take(2).ToArray();
+        if (current.Length > 0) return current.Length == 1 ? current[0] : IntPtr.Zero;
         var earlier = _remembered.Where(entry => entry.Titles.Contains(title) && IsStillOpen(entry)).Take(2).ToArray();
         return earlier.Length == 1 ? earlier[0].Identity.Handle : IntPtr.Zero;
     }
 
-    /// <summary>Returns the window's id once it is in front, or null when Windows did not put it there.</summary>
-    public Task<string?> FocusAsync(IntPtr handle, CancellationToken cancellationToken) =>
-        SwitchAsync(() => handle, system.Foreground, FocusTimeout, cancellationToken);
+    /// <summary>True while the remembered window, or a dialog of it, is in front.</summary>
+    public bool IsInFront(string windowId) =>
+        FindById(windowId) is var handle && handle != IntPtr.Zero && IsInFront(handle);
 
-    /// <summary>Launches and waits for a wanted window to be in front; null when none got there in time.</summary>
-    public async Task<string?> OpenAsync(
+    /// <summary>Returns the window's id once it is in front, or null when Windows did not put it there.</summary>
+    public async Task<string?> FocusAsync(IntPtr handle, CancellationToken cancellationToken)
+    {
+        var identity = system.Describe(handle)?.Identity;
+        var result = await SwitchAsync(() => identity, FocusTimeout, cancellationToken).ConfigureAwait(false);
+        return result.InFront ? result.WindowId : null;
+    }
+
+    /// <summary>
+    /// Launches, then confirms that the new window is in front. When none shows up within <paramref name="settle"/>,
+    /// <paramref name="running"/> picks which already open window was meant, or none.
+    /// </summary>
+    public async Task<SwitchResult> OpenAsync(
         Func<DesktopWindow, bool> wanted,
+        Func<IReadOnlyList<DesktopWindow>, DesktopWindow?> running,
         Func<Task> launch,
         TimeSpan timeout,
-        TimeSpan grace,
+        TimeSpan settle,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var previous = system.Foreground;
-        var previousWindow = previous == IntPtr.Zero ? null : system.Describe(previous);
+        var previousTitle = system.Describe(previous)?.Title;
         var before = Matching(wanted).Select(window => window.Identity).ToHashSet();
         await launch().ConfigureAwait(false);
+        var settled = system.Now + (long)Math.Min(settle.TotalMilliseconds, timeout.TotalMilliseconds * 0.8);
 
-        // An app already in front may still be about to show its new window.
-        if (previousWindow is not null && wanted(previousWindow) && grace < SameAppGrace) grace = SameAppGrace;
-        var graceEnds = system.Now + (long)Math.Min(grace.TotalMilliseconds, timeout.TotalMilliseconds * 0.8);
-
-        IntPtr Pick()
+        WindowIdentity? Pick()
         {
-            var front = system.Foreground;
-            if (front != IntPtr.Zero && system.Describe(front) is { } current && wanted(current) &&
-                (front != previous || !before.Contains(current.Identity) || current.Title != previousWindow?.Title))
-                return front;
             var matches = Matching(wanted).ToArray();
-            var choice = matches.FirstOrDefault(window => !before.Contains(window.Identity)) ??
-                (system.Now >= graceEnds ? matches.FirstOrDefault() : null);
-            return choice?.Identity.Handle ?? IntPtr.Zero;
+            var front = system.Foreground;
+            var current = matches.FirstOrDefault(window => window.Identity.Handle == front);
+            if (current is not null &&
+                (front != previous || !before.Contains(current.Identity) || current.Title != previousTitle))
+                return current.Identity;
+            var added = matches.FirstOrDefault(window => !before.Contains(window.Identity));
+            if (added is not null) return added.Identity;
+            // With several possible windows and none preferred, only the one already in front is unambiguous.
+            return system.Now < settled ? null : (running(matches) ?? current)?.Identity;
         }
 
-        return await SwitchAsync(Pick, previous, timeout, cancellationToken).ConfigureAwait(false);
+        return await SwitchAsync(Pick, timeout, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<string?> SwitchAsync(
-        Func<IntPtr> pick,
-        IntPtr previous,
+    private async Task<SwitchResult> SwitchAsync(
+        Func<WindowIdentity?> pick,
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
         var started = system.Now;
-        var last = IntPtr.Zero;
+        WindowIdentity? last = null;
         int stable = 0, activations = 0, nextActivation = 0;
         for (var poll = 0; ; poll++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var target = pick();
             if (target != last) (last, stable, activations, nextActivation) = (target, 0, 0, poll);
-            if (target != IntPtr.Zero)
+            // Never activate a handle that Windows has since given to another window.
+            if (target is { } window && IsSameWindow(window))
             {
-                if (IsInFront(target))
+                if (IsInFront(window.Handle))
                 {
-                    if (++stable >= StablePolls && Remember(target) is { } windowId)
-                    {
-                        _leftBehind = IntPtr.Zero;
-                        return windowId;
-                    }
+                    if (++stable >= StablePolls && Remember(window.Handle) is { } windowId) return new(windowId, true);
                 }
                 else
                 {
                     stable = 0;
-                    if (activations < MaxActivations && poll >= nextActivation)
+                    if (poll >= nextActivation)
                     {
-                        system.Activate(target);
+                        // Refused every time: say so now so it can be corrected, without waiting out the timeout.
+                        if (activations == MaxActivations) break;
+                        system.Activate(window.Handle);
                         activations++;
                         nextActivation = poll + PollsPerActivation;
                     }
@@ -139,9 +146,7 @@ public sealed class WindowSwitcher(IWindowSystem system)
             await system.DelayAsync(Poll, cancellationToken).ConfigureAwait(false);
         }
 
-        _leftBehind = previous;
-        _leftBehindAt = system.Now;
-        return null;
+        return new(last is { } missed && IsSameWindow(missed) ? Remember(missed.Handle) : null, false);
     }
 
     private IEnumerable<DesktopWindow> Matching(Func<DesktopWindow, bool> wanted) =>
@@ -154,8 +159,9 @@ public sealed class WindowSwitcher(IWindowSystem system)
         return front != IntPtr.Zero && (front == target || system.RootOwner(front) == target);
     }
 
-    private bool IsStillOpen(Remembered entry) =>
-        system.Describe(entry.Identity.Handle)?.Identity == entry.Identity;
+    private bool IsSameWindow(WindowIdentity identity) => system.Describe(identity.Handle)?.Identity == identity;
+
+    private bool IsStillOpen(Remembered entry) => IsSameWindow(entry.Identity);
 
     private sealed class Remembered(WindowIdentity identity)
     {
