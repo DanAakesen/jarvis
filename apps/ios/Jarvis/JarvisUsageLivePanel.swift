@@ -60,7 +60,7 @@ struct JarvisLiveUsagePanel: View {
                 JarvisPanel(title: JarvisLiveUsageModel.recentTitle, subtitle: model.recentSubtitle, isFlush: true) {
                     ForEach(model.rows) { row in
                         JarvisOpsRow(
-                            title: format.instant(row.startedAt),
+                            title: row.recordedStart.map { format.instant($0) } ?? JarvisLiveUsageModel.dateNotRecorded,
                             note: row.note,
                             trailing: row.figure,
                             dot: tone(row.state == .closed),

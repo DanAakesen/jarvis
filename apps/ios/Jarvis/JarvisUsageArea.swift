@@ -374,6 +374,7 @@ struct JarvisUsageArea: View {
                 JarvisLiveUsagePanel(section: summary.liveUsage, format: providerFormat)
                     .jarvisStale(isStale)
                     .jarvisTypeBoundary()
+                partialTotalsBanner(summary)
                 if !(summary.isEmpty && summary.hasLiveCalls) {
                     overviewBody(summary).jarvisTypeBoundary()
                 }
@@ -596,13 +597,15 @@ struct JarvisUsageArea: View {
                         })
                     }
                 }
-
-                if summary.truncated {
-                    Text(formatted(.usageShowingLatestTruncated, summary.entries.count, summary.totalEntries))
-                        .jarvisType(.caption)
-                        .foregroundStyle(palette.inkFaint)
-                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func partialTotalsBanner(_ summary: JarvisUsageSummary) -> some View {
+        if let note = summary.partialTotalsNote(language: language) {
+            JarvisStatusBanner(systemImage: "info.circle", title: text(.usagePartialTotalsTitle), message: note)
+                .accessibilityIdentifier("usage.partialTotals")
         }
     }
 
@@ -673,12 +676,6 @@ struct JarvisUsageArea: View {
                         JarvisLegendItem(id: "input", title: text(.usageInputTokens), value: formatCompactCount(totals.inputTokens), color: palette.accent),
                         JarvisLegendItem(id: "output", title: text(.usageOutputTokens), value: formatCompactCount(totals.outputTokens), color: palette.positive),
                     ])
-                }
-
-                if summary.costsWithheld && summary.truncated {
-                    Text(formatted(.usageShowingLatestTruncated, summary.entries.count, summary.totalEntries))
-                        .jarvisType(.caption)
-                        .foregroundStyle(palette.inkFaint)
                 }
             }
         }
@@ -904,6 +901,7 @@ struct JarvisUsageArea: View {
     private func countedInPanel(_ summary: JarvisUsageSummary) -> some View {
         let totals = summary.totals(in: nil)
         return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            partialTotalsBanner(summary)
             JarvisPanel(title: formatted(.usageCountedIn, periodFullLabel(period).lowercased())) {
                 VStack(alignment: .leading, spacing: 0) {
                     JarvisKeyValueRow(

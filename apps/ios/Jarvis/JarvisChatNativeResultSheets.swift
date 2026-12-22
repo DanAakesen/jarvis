@@ -1140,22 +1140,32 @@ struct JarvisChatCostResultSheet: View {
             }
             .accessibilityIdentifier("chat.native.cost.usage.error")
         case .loaded(let summary):
-            if summary.isEmpty {
-                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                    costsWithheldBanner(summary)
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                costsWithheldBanner(summary)
+                JarvisLiveUsagePanel(
+                    section: summary.liveUsage,
+                    format: JarvisProviderUsageFormat(language: language, now: Date())
+                )
+                .jarvisTypeBoundary()
+                if let note = summary.partialTotalsNote(language: language) {
+                    JarvisStatusBanner(
+                        systemImage: "info.circle",
+                        title: insightsText(.usagePartialTotalsTitle),
+                        message: note
+                    )
+                    .accessibilityIdentifier("chat.native.cost.usage.partial")
+                }
+                if !summary.isEmpty {
+                    usageSummaryPanels(summary).jarvisTypeBoundary()
+                } else if !summary.hasLiveCalls {
                     JarvisPanel {
-                        if summary.costsWithheld {
-                            JarvisEmptyState(title: insightsText(.usageCostsWithheldNoActivity))
-                        } else {
-                            JarvisEmptyState(
-                                title: "No usage recorded",
-                                message: "No Jarvis usage entries were recorded in this period."
-                            )
-                        }
+                        JarvisEmptyState(
+                            title: summary.costsWithheld
+                                ? insightsText(.usageCostsWithheldNoActivity)
+                                : "No Jarvis usage entries in this period"
+                        )
                     }
                 }
-            } else {
-                usageSummaryPanels(summary)
             }
         }
     }
@@ -1200,7 +1210,6 @@ struct JarvisChatCostResultSheet: View {
         let totals = summary.totals(in: selectedBucket)
 
         return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            costsWithheldBanner(summary)
             if !summary.costsWithheld {
             JarvisPanel {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {

@@ -366,7 +366,8 @@
 "insights.usagePeriodNinetyDays" = "90 days";
 "insights.usagePeriodAllTime" = "All time";
 "insights.usageNoUsageDetail" = "Nothing recorded for %@.";
-"insights.usageShowingLatestTruncated" = "Showing the latest %1$d of %2$@ records.";
+"insights.usageShowingLatestTruncated" = "Showing the latest %1$d of %2$@ records, so totals counted from them are incomplete.";
+"insights.usagePartialTotalsTitle" = "Partial totals";
 "insights.usageUsdTotalsUnavailable" = "USD totals are not available for this period.";
 "insights.usageInputTokens" = "Input";
 "insights.usageOutputTokens" = "Output";

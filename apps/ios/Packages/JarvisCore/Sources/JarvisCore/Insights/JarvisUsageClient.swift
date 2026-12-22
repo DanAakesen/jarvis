@@ -586,6 +586,14 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         return false
     }
 
+    /// The server sent only the newest records, so anything counted from `entries` is short. Nil when it sent all.
+    public func partialTotalsNote(language: JarvisAppLanguage) -> String? {
+        guard truncated else { return nil }
+        return JarvisInsightsLocalization.format(
+            .usageShowingLatestTruncated, language: language, entries.count, totalEntries
+        )
+    }
+
     /// Whether the spend shown is a list-price estimate: the server says so, or a record or day total is marked
     /// estimated (an older server). Token-only reports show no cost, so they are never called estimated.
     public var showsEstimatedCost: Bool {

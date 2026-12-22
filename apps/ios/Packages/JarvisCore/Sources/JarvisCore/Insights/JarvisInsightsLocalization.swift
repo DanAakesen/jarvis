@@ -360,6 +360,7 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case usagePeriodAllTime = "insights.usagePeriodAllTime"
     case usageNoUsageDetail = "insights.usageNoUsageDetail"
     case usageShowingLatestTruncated = "insights.usageShowingLatestTruncated"
+    case usagePartialTotalsTitle = "insights.usagePartialTotalsTitle"
     case usageUsdTotalsUnavailable = "insights.usageUsdTotalsUnavailable"
     case usageInputTokens = "insights.usageInputTokens"
     case usageOutputTokens = "insights.usageOutputTokens"

@@ -407,6 +407,10 @@ final class UsageCostChartTests: XCTestCase {
         let usdSourceLast = truncatedSummary.sourceBuckets(currency: .usd).last
         XCTAssertEqual(usdSourceLast?.total ?? -1, 2.00, accuracy: 0.001)
         XCTAssertEqual(usdSourceLast?.bySource["other"] ?? -1, 1.00, accuracy: 0.001)
+        XCTAssertEqual(
+            truncatedSummary.partialTotalsNote(language: .default),
+            "Showing the latest 1 of 1250 records, so totals counted from them are incomplete."
+        )
 
         let partialEntriesReport = JarvisUsageReport(
             period: "7d", from: "2026-11-24T00:00:00Z", to: "2026-11-30T12:00:00Z",
@@ -426,6 +430,7 @@ final class UsageCostChartTests: XCTestCase {
             ]
         )
         let partialSummary = JarvisUsageSummary(report: partialEntriesReport.vouched(), period: .sevenDays)
+        XCTAssertNil(partialSummary.partialTotalsNote(language: .default))
         XCTAssertFalse(partialSummary.hasUsdCosts)
         XCTAssertNil(partialSummary.totalCost(in: .usd))
 

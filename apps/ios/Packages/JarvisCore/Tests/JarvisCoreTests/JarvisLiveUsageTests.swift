@@ -95,7 +95,23 @@ final class JarvisLiveUsageTests: XCTestCase {
             return XCTFail("reported not read")
         }
         XCTAssertEqual(used.calls, 2)
-        XCTAssertTrue(JarvisLiveUsageModel.notReportedNote.contains("not a zero"))
+        XCTAssertEqual(
+            JarvisLiveUsageModel.notReportedNote,
+            "The server reported no Live calls for this period. Actual usage is unknown."
+        )
+    }
+
+    func testA1970StartHasNoRecordedDateAndKeepsItsDurationsAndCost() throws {
+        let live = partlyReported.replacingOccurrences(
+            of: "2026-07-14T09:00:00.000Z", with: "1970-01-03T04:05:06.000Z"
+        )
+        let model = try model(live)
+
+        XCTAssertEqual(model.rows.map(\.recordedStart), ["2026-07-14T09:06:40.000Z", nil])
+        XCTAssertEqual(model.rows.last?.figure, "3 min 36 s · final")
+        XCTAssertEqual(model.rows.last?.note, "Closed by the provider · Jarvis time 3 min 50 s")
+        XCTAssertEqual(model.durationValue, "At least 3 min 36 s")
+        XCTAssertEqual(model.cost, .unverified)
     }
 
     func testEndedCallsAreProviderSecondsWithAWarningUntilTheProviderConfirmsAndNeverAnAmount() throws {

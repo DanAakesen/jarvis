@@ -106,8 +106,8 @@ public enum JarvisLiveUsageSection: Codable, Equatable, Sendable {
     /// told as unavailable, never as "no calls" or zero, and the rest of the report stays readable. It comes from
     /// `JarvisUsageReport.liveSection`; the `liveUsage` key itself never decodes to it.
     case unavailable
-    /// The report had neither the section nor the flag: no Live call started in the period, or the server does not
-    /// report Live voice. The two cannot be told apart, so it is never zero. It also comes only from
+    /// The report had neither the section nor the flag: the server reported no Live calls, which is not the same as
+    /// an explicit zero (an older server leaves it out too), so actual usage is unknown. It also comes only from
     /// `JarvisUsageReport.liveSection`.
     case notReported
 
@@ -215,6 +215,15 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
         public let providerSecondsFinal: Bool
         public let elapsedSeconds: Double?
 
+        /// `startedAt`, or nil for a 1970 value: some calls were dated by the server's uptime clock, so their date
+        /// was never recorded. Their durations are unaffected.
+        public var recordedStart: String? {
+            guard let date = JarvisInsightsDates.parse(startedAt), date.timeIntervalSince1970 >= 365 * 86_400 else {
+                return nil
+            }
+            return startedAt
+        }
+
         /// The provider's figure for this call, or that it gave none.
         public var figure: String {
             guard let providerSeconds else { return JarvisLiveUsageModel.noFigure }
@@ -240,6 +249,7 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public static let azureLagNote = "Azure posts charges after the call, so a recent call may not show there yet, and a charge is never tied to a single Live call."
     public static let endedHereNote = "Ending a call on this iPhone does not confirm it closed. Only the provider's own receipt does."
     public static let recentTitle = "Recent Live calls"
+    public static let dateNotRecorded = "Date not recorded"
     public static let noFigure = "No figure"
     public static let noFigureNote = "No call reported a figure. Usage is unknown, not zero."
     public static let closureLabel = "Provider closure"
@@ -250,7 +260,7 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public static let unreadableTitle = "Live usage could not be read"
     public static let unreadableNote = "The server sent it in a form this version of the app does not know, so nothing is assumed. See the Azure tab for actual charges."
     public static let notReportedTitle = "No Live voice reported"
-    public static let notReportedNote = "No Live call started in this period, or this server does not report Live voice yet. This is not a zero figure."
+    public static let notReportedNote = "The server reported no Live calls for this period. Actual usage is unknown."
     public static let unavailableTitle = "Live usage is unavailable right now"
     public static let unavailableNote = "The server could not read it for this request. No Live figure is assumed, not even zero, and the rest of Usage is unaffected. Refresh to try again. See the Azure tab for actual charges."
     static let closedWords = "Closed by the provider"
