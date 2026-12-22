@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ToolRefusal } from '../../../core/tool-registry.js';
 import {
-  authorizeIntake, canonicalJson, copenhagenDate, date, favoriteSearchKey, instant, normalizeSearchText, preparePlan, suggest, text, writeDefinition, writeMeal,
+  authorizeIntake, canonicalJson, copenhagenDate, date, favoriteSearchKey, instant, mealCopy, normalizeSearchText, preparePlan, suggest, text, writeDefinition, writeMeal,
   type BudgetContext, type FavoriteAuthority, type FavoriteInput, type IntakeAuthority, type MealInput, type PlanRequest, type Suggestion,
 } from '../../../health/nutrition/model.js';
 import type { DaysPage, EstimateResolutionEvidence, HistoryPage, NutritionStore } from '../../../health/nutrition/store.js';
@@ -83,7 +83,7 @@ export class FakeNutrition implements NutritionPort {
   }
 
   async resolveEstimate(session: string, messageId: string, replyId: string, decision: 'approve' | 'decline', signal: AbortSignal,
-    evidence?: EstimateResolutionEvidence) {
+    evidence?: EstimateResolutionEvidence, otherDates: readonly string[] = []) {
     signal.throwIfAborted();
     let draft = this.drafts.get(session);
     if (evidence?.conversationOffer && (!draft || (BigInt(draft.messageId) < BigInt(messageId) &&
@@ -97,9 +97,9 @@ export class FakeNutrition implements NutritionPort {
     }
     const meal = !draft.decision && evidence ? { ...draft.meal, mealType: evidence.scheduledMeal.mealType,
       mealDate: evidence.scheduledMeal.mealDate, occurredAt: evidence.scheduledMeal.occurredAt } : draft.meal;
-    const row = decision === 'approve' ? this.logMeal(meal, {
-      intent: 'log-intake', explicit: true, proposalRequired: true, estimateAccepted: true,
-    }, signal) : null;
+    const authority = { intent: 'log-intake', explicit: true, proposalRequired: true, estimateAccepted: true } as const;
+    const row = decision === 'approve' ? this.logMeal(meal, authority, signal) : null;
+    if (row) for (const day of otherDates.filter(day => day !== meal.mealDate)) this.logMeal(mealCopy(meal, day), authority, signal);
     draft.meal = meal;
     this.drafts.set(session, draft);
     draft.decision = decision;

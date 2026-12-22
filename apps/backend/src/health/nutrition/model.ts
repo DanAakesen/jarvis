@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
+import { localTimeLabel, resolveCopenhagenLocalInstant } from '../../proactive/time.js';
 
 export interface Nutrients {
   energyKcal: number;
@@ -110,6 +112,16 @@ export function writeDefinition(input: FoodDefinition): void {
 export function writeMeal(input: MealInput, requestTime: string): void {
   meal(input); writeDefinition(input); instant(requestTime);
   if (input.mealDate !== copenhagenDate(input.occurredAt)) throw new TypeError('Meal date disagrees with Copenhagen occurrence');
+}
+/** The same meal at the same local clock time on another Copenhagen day. */
+export function mealOnDate(input: MealInput, mealDate: string): MealInput {
+  return mealDate === input.mealDate ? input : { ...input, mealDate,
+    occurredAt: resolveCopenhagenLocalInstant(mealDate, localTimeLabel(new Date(input.occurredAt))).toISOString() };
+}
+/** A further day of one approved estimate. Its key is stable per day, so a retry never logs that day twice. */
+export function mealCopy(input: MealInput, mealDate: string): MealInput {
+  const id = createHash('sha256').update(`${input.idempotencyKey}:${mealDate}`).digest('hex');
+  return { ...mealOnDate(input, mealDate), id, idempotencyKey: `jarvis-message:${id}` };
 }
 export interface FavoriteInput {
   id: string; name: string; aliases: readonly string[];
