@@ -37,7 +37,7 @@ export interface IssueEvidence {
     readonly baseBranch?: string;
   } | null;
   readonly readAt: number;
-  /** The read failed or was skipped, so delivery of a closed issue is unknown. */
+  /** Part of the read failed or was skipped: `pull` is the best merge confirmed so far and a newer one may be missing. */
   readonly failed: boolean;
 }
 
@@ -193,6 +193,10 @@ function testSteps(pr: BoardCard['pr']): FactoryOverviewStep[] {
   return stepsAt(3, 'current', pr.checks === 'failing' ? 'Failing' : pr.checks === 'pending' ? 'Running' : null);
 }
 
+function isUndeployed(rollout: FactoryOverviewRollout | null | undefined): boolean {
+  return rollout?.status === 'pending' || rollout?.status === 'failed';
+}
+
 function deriveClosed(
   card: BoardCard,
   evidence: IssueEvidence | undefined,
@@ -200,12 +204,11 @@ function deriveClosed(
 ): Derived {
   const closedAt = Date.parse(card.issue.closedAt ?? '');
   const unread = { rollout: null, lookup: null, needOf: null } as const;
-  if (!evidence || evidence.failed) {
-    return {
-      tone: 'queued', headline: 'Closed — checking how it was delivered', action: null,
-      steps: stepsAt(5, 'unknown', 'Delivery evidence could not be read'), ...unread,
-    };
-  }
+  const checking: Derived = {
+    tone: 'queued', headline: 'Closed — checking how it was delivered', action: null,
+    steps: stepsAt(5, 'unknown', 'Delivery evidence could not be read'), ...unread,
+  };
+  if (!evidence || (evidence.failed && !evidence.pull)) return checking;
   if (!evidence.pull) {
     return { tone: 'done', headline: 'Closed without a merged pull request', action: null, steps: [], ...unread };
   }
@@ -232,6 +235,8 @@ function deriveClosed(
   const lookup = needsActionsLookup ? commit : null;
   const needOf = needsDeployNeed ? { sha: commit, number } : null;
   const found = { rollout, lookup, needOf };
+  // A partial read can say a deployment is running or failed, but never that the latest change is delivered.
+  if (evidence.failed && !isUndeployed(rollout)) return { ...checking, lookup, needOf };
   switch (rollout.status) {
     case 'verified':
       return {
@@ -329,11 +334,14 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
 function deriveOpenWithEvidence(
   card: BoardCard, column: string, task: TaskRecord | undefined, evidence: IssueEvidence | undefined, input: OverviewInput,
 ): Derived {
-  const shipped = evidence?.pull && !decisionOf(card) ? deriveClosed(card, evidence, input) : null;
-  if (!awaitsDanTest(card.issue)) return shipped ?? deriveOpen(card, column, task);
-  if (shipped?.rollout?.status === 'pending' || shipped?.rollout?.status === 'failed') return shipped;
+  const merge = evidence?.pull && !decisionOf(card) ? deriveClosed(card, evidence, input) : null;
+  const shipped = evidence?.failed && !isUndeployed(merge?.rollout) ? null : merge;
+  // The merge's open questions are still asked when its reading is set aside.
+  const lookups = { lookup: merge?.lookup ?? null, needOf: merge?.needOf ?? null };
+  if (!awaitsDanTest(card.issue)) return shipped ?? { ...deriveOpen(card, column, task), ...lookups };
+  if (shipped && isUndeployed(shipped.rollout)) return shipped;
   const test: Derived = shipped ?? {
-    tone: 'needs_dan', headline: awaitingTestActivity, action: null, steps: testSteps(card.pr), rollout: null, lookup: null, needOf: null,
+    tone: 'needs_dan', headline: awaitingTestActivity, action: null, steps: testSteps(card.pr), rollout: null, ...lookups,
   };
   const parked = parkedReason(card.issue);
   if (!parked) return asTest(test);
@@ -396,7 +404,8 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       drift.push(...driftOf(card, task, evidence));
       // A merged pull request never changes, so its cached read stays valid; only a "no pull request" answer ages.
       const evidenceAt = closed && evidence && (evidence.failed || !evidence.pull) ? evidence.readAt : boardFetchedAt;
-      const stale = board.stale || now - evidenceAt > overviewStaleAfterMs || Boolean(closed && (!evidence || evidence.failed));
+      const partial = closed ? !evidence || evidence.failed : Boolean(evidence?.failed && evidence.pull);
+      const stale = board.stale || now - evidenceAt > overviewStaleAfterMs || partial;
       anyStale ||= stale;
       const phase = labelValue(card.issue.labels, /^(P\d{1,2})$/u) ?? null;
       items.push({

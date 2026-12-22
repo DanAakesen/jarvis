@@ -32,6 +32,11 @@ const deploying: ReleaseViewRecords = {
   }],
   deployments: [],
 };
+const deployFailed: ReleaseViewRecords = {
+  ...deploying,
+  releases: [{ ...deploying.releases[0]!, status: 'failed' }],
+  workflowRuns: [{ ...deploying.workflowRuns[0]!, status: 'completed', conclusion: 'failure' }],
+};
 const live: ReleaseViewRecords = {
   releases: [{ ...deploying.releases[0]!, status: 'released', releasedAt: new Date(start + minutes(3)).toISOString() }],
   pullRequests: [],
@@ -344,6 +349,83 @@ describe('Factory overview service', () => {
     await h.service.reconcile();
     expect(h.item(await h.service.get(project), 30)).toMatchObject({ tone: 'working' });
     expect(h.announce).toHaveBeenCalledWith(project.id);
+  });
+
+  it.each([
+    ['the timeline cannot be read', 'pending', [mergedTask(30, 90)]],
+    ['the timeline cannot be read', 'failed', [mergedTask(30, 90)]],
+    ['a later pull request cannot be read', 'pending', [mergedTask(30, 90)]],
+    ['a later pull request cannot be read', 'failed', [mergedTask(30, 90)]],
+    ['a newer pull request cannot be read first', 'pending', []],
+  ])('offers no test when %s while a merge has a %s deployment', async (failure, status, tasks) => {
+    const h = harness();
+    h.world.issues = [issue(30, { labels: ['awaiting-test'] })];
+    h.world.tasks = tasks;
+    h.world.pulls.set(30, { ...merged(90, 30), mergedAt: new Date(start - minutes(20)).toISOString() });
+    h.world.records = status === 'failed' ? deployFailed : deploying;
+    if (failure === 'the timeline cannot be read') h.issuePullRequests.mockRejectedValueOnce(new Error('rate limited'));
+    else h.issuePullRequests.mockResolvedValueOnce([90, 91]);
+    const expected = { tone: status === 'failed' ? 'queued' : 'working', rollout: { status } };
+
+    const partial = await h.service.get(project);
+    expect(h.item(partial, 30)).toMatchObject({ ...expected, stale: true });
+    expect(h.item(partial, 30)).not.toHaveProperty('awaitingTest');
+
+    h.advance(seconds(61));
+    const retried = await h.service.get(project);
+    expect(h.issuePullRequests).toHaveBeenCalledTimes(2);
+    expect(h.item(retried, 30)).toMatchObject({ ...expected, stale: false });
+    expect(h.item(retried, 30)).not.toHaveProperty('awaitingTest');
+  });
+
+  it('keeps a newer deploying merge from the last read when a refresh fails completely', async () => {
+    const { h, mergeAgain } = await deliveredOpenIssue([mergedTask(30, 90)]);
+    mergeAgain();
+    h.world.records = secondMergeDeploying;
+    h.service.invalidate(project.id);
+    await h.service.get(project);
+
+    h.issuePullRequests.mockRejectedValue(new Error('GitHub is down'));
+    h.readPullRequest.mockRejectedValue(new Error('GitHub is down'));
+    h.advance(minutes(16));
+    const item = h.item(await h.service.get(project), 30);
+    expect(item).toMatchObject({ tone: 'working', headline: 'Merged — deploying to production', stale: true });
+    expect(item).not.toHaveProperty('awaitingTest');
+  });
+
+  it('does not call an older live merge done while a newer one may be unread', async () => {
+    const h = harness();
+    h.world.issues = [issue(23, { labels: ['CopilotLocal'] })];
+    h.world.tasks = [mergedTask(23, 80)];
+    h.world.pulls.set(23, { ...merged(80, 23), mergedAt: new Date(start - minutes(5)).toISOString() });
+    h.world.records = live;
+    h.world.pullReadFails = true;
+    expect(h.item(await h.service.get(project), 23)).toMatchObject({ tone: 'working', rollout: null, stale: true });
+
+    h.world.pullReadFails = false;
+    h.advance(seconds(61));
+    expect(h.item(await h.service.get(project), 23)).toMatchObject({ tone: 'done', stale: false });
+  });
+
+  it.each([
+    ['running', 'in_progress', null, 'pending'],
+    ['failed', 'completed', 'failure', 'failed'],
+  ])('keeps a %s Deploy run from GitHub Actions when it cannot be read again', async (_name, status, conclusion, rollout) => {
+    const h = harness();
+    h.world.issues = [issue(30, { labels: ['awaiting-test'] })];
+    h.world.pulls.set(30, { ...merged(90, 30), mergedAt: new Date(start - minutes(40)).toISOString() });
+    h.world.action = {
+      workflow: 'Deploy', status, conclusion, url: 'https://github.com/acme/app/actions/runs/1',
+      headSha: sha, startedAt: new Date(start - minutes(39)).toISOString(), completedAt: null,
+    } as never;
+    expect(h.item(await h.service.get(project), 30)).toMatchObject({ rollout: { status: rollout } });
+
+    h.latestDeployment.mockRejectedValue(new Error('rate limited'));
+    h.advance(minutes(11));
+    const item = h.item(await h.service.get(project), 30);
+    expect(h.latestDeployment).toHaveBeenCalledTimes(2);
+    expect(item).toMatchObject({ rollout: { status: rollout } });
+    expect(item).not.toHaveProperty('awaitingTest');
   });
 
   it('reads at most 40 closed issues per build and finishes the rest on the next one', async () => {

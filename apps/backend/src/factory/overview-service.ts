@@ -139,6 +139,12 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const { reader } = deps;
     if (!reader.readPullRequest || !reader.issuePullRequests) return { pull: null, readAt: now, failed: true };
     type Pull = WorkPullRequest;
+    let failed = false;
+    // One failed GitHub read must not hide the merges that could be read.
+    const attempt = <T>(read: Promise<T>): Promise<T | null> => read.catch(() => {
+      failed = true;
+      return null;
+    });
     const readPull = async (number: number): Promise<Pull> => {
       const known = state.mergedPulls.get(number);
       if (known?.linkedIssues.includes(issue)) return known;
@@ -171,18 +177,26 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     };
     const hint = task?.pullRequest?.number;
     if (hint) {
-      const found = consider(await readPull(hint));
-      if (found) return found;
+      const pull = await attempt(readPull(hint));
+      const found = pull && consider(pull);
+      if (found) return { ...found, failed };
     }
-    const candidates = (await reader.issuePullRequests(project.repo, token, issue))
-      .filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
+    const linked = await attempt(reader.issuePullRequests(project.repo, token, issue)) ?? [];
+    const candidates = linked.filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
     for (const number of candidates) {
-      const pull = await readPull(number);
-      if (!pull.linkedIssues.includes(issue)) continue;
+      const pull = await attempt(readPull(number));
+      if (!pull?.linkedIssues.includes(issue)) continue;
       const found = consider(pull);
-      if (found) return found;
+      if (found) return { ...found, failed };
     }
-    return delivery() ?? (elsewhere ? delivered(elsewhere) : { pull: null, readAt: now, failed: false });
+    // Merged pull requests never change, so one confirmed by an earlier read still counts when this read is partial.
+    if (failed) {
+      for (const pull of state.mergedPulls.values()) {
+        if (pull.number === hint || pull.linkedIssues.includes(issue)) consider(pull);
+      }
+    }
+    const best = delivery() ?? (elsewhere ? delivered(elsewhere) : { pull: null, readAt: now, failed: false });
+    return { ...best, failed };
   }
 
   /** Returns true when some closed issue could not be read yet, so the snapshot should be retried soon. */
@@ -208,12 +222,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const batch = missing.slice(0, maxEvidenceReads);
     await mapLimited(batch, evidenceConcurrency, async (card) => {
       const task = card.task ? tasks.get(card.task.id) : undefined;
-      let entry: IssueEvidence;
-      try {
-        entry = await readEvidence(state, project, token, card, task, deps.now());
-      } catch {
-        entry = { pull: null, readAt: deps.now(), failed: true };
-      }
+      const entry = await readEvidence(state, project, token, card, task, deps.now());
       // Only a closed issue's default-branch merge is final; everything else can still change.
       const expiresAt = entry.failed ? now + failedReadTtlMs
         : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
@@ -230,11 +239,15 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return { evidence, incomplete };
   }
 
-  function currentActions(state: ProjectState, now: number): Map<string, GitHubActionsDeploymentRun | null> {
+  /** A running or failed run is kept past its age until GitHub answers again; `lastKnown` includes those. */
+  function currentActions(
+    state: ProjectState, now: number, lastKnown = false,
+  ): Map<string, GitHubActionsDeploymentRun | null> {
     const actions = new Map<string, GitHubActionsDeploymentRun | null>();
     for (const [sha, cached] of state.actions) {
-      if (cached.expiresAt > now) actions.set(sha, cached.run);
-      else state.actions.delete(sha);
+      const undelivered = cached.run !== null && (cached.run.status !== 'completed' || cached.run.conclusion === 'failure');
+      if (cached.expiresAt > now || (lastKnown && undelivered)) actions.set(sha, cached.run);
+      else if (!undelivered) state.actions.delete(sha);
     }
     return actions;
   }
@@ -332,8 +345,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       missedEvents(state, previous, signature, events, now);
       state.missed = state.missed.filter((entry) => entry.until > now);
       const reconciledAt = reason === 'reconcile' ? now : state.reconciledAt;
+      let lastKnownRuns = false;
       const assemble = () => buildFactoryOverview({
-        board, milestones, tasks: taskMap, evidence, actions: currentActions(state, now),
+        board, milestones, tasks: taskMap, evidence, actions: currentActions(state, now, lastKnownRuns),
         deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
         reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift),
       });
@@ -342,6 +356,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const wanted = built.actionsLookups.filter((sha) => !currentActions(state, now).has(sha));
       if (wanted.length > 0) {
         lookupsIncomplete = await lookUpDeployments(state, project, wanted);
+        lastKnownRuns = true;
         built = assemble();
       }
       // Changed files are read only once it is known that there is no Deploy run.
