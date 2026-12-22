@@ -246,6 +246,10 @@
 "voice.attachImageTooLarge" = "Images must be 10 MB or smaller.";
 "voice.attachUnsupported" = "This file type is not supported.";
 "voice.attachUnreadable" = "Jarvis could not read this file.";
+"voice.attachNoCamera" = "Camera not opened";
+"voice.attachNoFiles" = "Files not opened";
+"voice.attachNotStopped" = "Live sharing could not be stopped first.";
+"voice.attachTryAgain" = "Try again";
 "notes.priority" = "Priority";
 "notes.folderName" = "Folder name";
 "notes.newFolderHere" = "New folder here";

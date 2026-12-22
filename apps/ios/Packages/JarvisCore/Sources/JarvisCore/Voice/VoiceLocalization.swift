@@ -27,6 +27,7 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
     case attachTitle, attachSend, attachSending, attachNotAdded, attachChoose
     case attachNotConfirmed, attachNotConfirmedBody
     case attachTooMany, attachTooLarge, attachImageTooLarge, attachUnsupported, attachUnreadable
+    case attachNoCamera, attachNoFiles, attachNotStopped, attachTryAgain
 }
 
 public enum JarvisVoiceLocalization {

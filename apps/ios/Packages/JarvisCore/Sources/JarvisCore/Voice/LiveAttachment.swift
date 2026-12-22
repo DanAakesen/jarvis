@@ -24,23 +24,25 @@ public struct LiveAttachment: Identifiable, Sendable, Equatable {
 
     /// The same for every retry of this attachment, so a receiver can tell a retry from a new one.
     public let id: UUID
+    /// The call it was picked for. It goes into no other.
+    public let sessionID: UUID
     public let source: Source
     /// One to five files, each one `JarvisChatClient.uploadAttachment` accepts.
     public let files: [ChatAttachmentUpload]
 
     /// A photo from Jarvis' camera, named and typed as Chat sends it.
-    public static func photo(_ data: Data) throws -> LiveAttachment {
+    public static func photo(_ data: Data, sessionID: UUID) throws -> LiveAttachment {
         let upload = ChatAttachmentUpload(fileName: "Photo.jpg", contentType: "image/jpeg", data: data)
         guard data.count <= ChatAttachmentLimits.maximumImageBytes else { throw LiveAttachmentRefusal.imageTooLarge }
         guard JarvisChatClient.acceptsUpload(upload) else { throw LiveAttachmentRefusal.unreadable }
-        return LiveAttachment(id: UUID(), source: .camera, files: [upload])
+        return LiveAttachment(id: UUID(), sessionID: sessionID, source: .camera, files: [upload])
     }
 
     /// The files Dan picked. All are taken or none is.
-    public static func reading(_ urls: [URL]) throws -> LiveAttachment {
+    public static func reading(_ urls: [URL], sessionID: UUID) throws -> LiveAttachment {
         guard !urls.isEmpty else { throw LiveAttachmentRefusal.unreadable }
         guard urls.count <= ChatAttachmentLimits.maximumCount else { throw LiveAttachmentRefusal.tooMany }
-        return LiveAttachment(id: UUID(), source: .files, files: try urls.map(upload(from:)))
+        return LiveAttachment(id: UUID(), sessionID: sessionID, source: .files, files: try urls.map(upload(from:)))
     }
 
     private static func upload(from url: URL) throws -> ChatAttachmentUpload {
@@ -68,30 +70,67 @@ public struct LiveAttachment: Identifiable, Sendable, Equatable {
     }
 }
 
-/// The one attachment waiting to go into the call. It stays until the call accepts it or Dan drops it.
+/// The one attachment going into one call. The picker opens only for the call that asked, once that call has let go
+/// of its camera and screen; the draft stays until the call accepts it, Dan drops it or the call is over.
 @MainActor @Observable
 public final class LiveAttachmentDelivery {
+    /// The call the latest request was made in.
+    @ObservationIgnored public private(set) var sessionID: UUID?
     public private(set) var draft: LiveAttachment?
     public private(set) var isSending = false
     public private(set) var hasFailed = false
     @ObservationIgnored private var attempt = 0
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var opening: Task<Void, Never>?
 
     public init() {}
 
-    /// Keeps `attachment` to send. The same files as the draft keep its id, so a retry stays one attachment.
+    /// Binds to the running call and awaits `prepare`, replacing a request still waiting. `then` gets false when
+    /// `prepare` threw, and is not called at all without a call or when the call changed meanwhile.
+    @discardableResult
+    public func open(
+        activeSessionID: @escaping @MainActor () -> UUID?,
+        prepare: @escaping @MainActor () async throws -> Void,
+        then: @escaping @MainActor (Bool) -> Void
+    ) -> Task<Void, Never>? {
+        opening?.cancel()
+        sessionID = activeSessionID()
+        guard let bound = sessionID else { return nil }
+        let next = Task {
+            guard !Task.isCancelled, activeSessionID() == bound else { return }
+            var isReady = true
+            do { try await prepare() } catch { isReady = false }
+            guard !Task.isCancelled, activeSessionID() == bound else { return }
+            then(isReady)
+        }
+        opening = next
+        return next
+    }
+
+    /// The call is over: nothing opens any more and the draft is dropped.
+    public func endSession() {
+        opening?.cancel()
+        opening = nil
+        sessionID = nil
+        discard()
+    }
+
+    /// Keeps `attachment` to send. The same files for the same call keep the draft's id, so a retry stays one
+    /// attachment.
     public func hold(_ attachment: LiveAttachment) {
-        guard !isSending, draft?.source != attachment.source || draft?.files != attachment.files else { return }
+        guard !isSending, draft?.sessionID != attachment.sessionID || draft?.source != attachment.source
+            || draft?.files != attachment.files else { return }
         draft = attachment
         hasFailed = false
     }
 
-    /// Sends the draft once; a call while it is on its way does nothing. `onAccepted` runs only when `send`
-    /// returns for a draft that was not dropped meanwhile.
+    /// Sends the draft once, and only while its call is the running one; a call while it is on its way does nothing.
+    /// `onDone` runs when there is nothing left to keep: the call accepted it, or is over.
     @discardableResult
     public func send(
         using send: @escaping @MainActor (LiveAttachment) async throws -> Void,
-        onAccepted: @escaping @MainActor () -> Void
+        activeSessionID: @escaping @MainActor () -> UUID?,
+        onDone: @escaping @MainActor () -> Void
     ) -> Task<Void, Never>? {
         guard let draft, !isSending else { return nil }
         isSending = true
@@ -99,14 +138,18 @@ public final class LiveAttachmentDelivery {
         attempt += 1
         let current = attempt
         let next = Task { [weak self] in
-            do {
-                try Task.checkCancellation()
-                try await send(draft)
-                guard let self, current == self.attempt else { return }
+            var isAccepted = false
+            if !Task.isCancelled, activeSessionID() == draft.sessionID {
+                do {
+                    try await send(draft)
+                    isAccepted = true
+                } catch {}
+            }
+            guard let self, current == self.attempt else { return }
+            if isAccepted || activeSessionID() != draft.sessionID {
                 self.discard()
-                onAccepted()
-            } catch {
-                guard let self, current == self.attempt else { return }
+                onDone()
+            } else {
                 self.isSending = false
                 self.hasFailed = true
             }

@@ -3,7 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 // Snapping a photo or sending a file from a Live call without leaving it. The call screen opens it with `request`,
-// says whether the call is still on, gives up its camera while ours is open and sends what Dan chose.
+// names the running call, stops its own sharing before anything opens and sends what Dan chose. Nothing here touches
+// the call's audio or mute, and nothing restarts sharing: that is Dan's own tap.
 
 /// What the call screen's + asks for.
 enum LiveAttachmentRequest: Equatable {
@@ -13,26 +14,29 @@ enum LiveAttachmentRequest: Equatable {
 extension View {
     /// - Parameters:
     ///   - request: Set by the + rows; read and cleared at once.
-    ///   - isCallActive: False once the call ends: the sheets close, the draft is dropped and a send is cancelled.
-    ///   - takeCamera: Called before this camera starts. The returned closure is called once after it has closed,
-    ///     unless the call ended meanwhile, so the call screen can give its live video the camera back.
-    ///   - send: Returning means accepted. Throwing keeps the picture or files for Dan to try again.
+    ///   - activeSessionID: The running call, nil without one. Read live; when it changes, the sheets close, the draft
+    ///     is dropped and waiting work is cancelled.
+    ///   - prepare: Awaited before the camera or the files open, each time. Stop the call's camera and screen sharing,
+    ///     return only once capture has really been released and leave them stopped. It must not wait for ever:
+    ///     throwing opens nothing and says so.
+    ///   - send: Returning means accepted. Throwing keeps the picture or files for Dan to try again, under the same
+    ///     `id`. Deliver only into the attachment's `sessionID`.
     func liveAttachmentPicker(
         request: Binding<LiveAttachmentRequest?>,
-        isCallActive: Bool,
-        takeCamera: @escaping @MainActor () -> (@MainActor () -> Void),
+        activeSessionID: @escaping @MainActor () -> UUID?,
+        prepare: @escaping @MainActor (LiveAttachmentRequest) async throws -> Void,
         send: @escaping @MainActor (LiveAttachment) async throws -> Void
     ) -> some View {
         modifier(LiveAttachmentPicker(
-            request: request, isCallActive: isCallActive, takeCamera: takeCamera, send: send
+            request: request, activeSessionID: activeSessionID, prepare: prepare, send: send
         ))
     }
 }
 
 private struct LiveAttachmentPicker: ViewModifier {
     @Binding var request: LiveAttachmentRequest?
-    let isCallActive: Bool
-    let takeCamera: @MainActor () -> (@MainActor () -> Void)
+    let activeSessionID: @MainActor () -> UUID?
+    let prepare: @MainActor (LiveAttachmentRequest) async throws -> Void
     let send: @MainActor (LiveAttachment) async throws -> Void
 
     @Environment(\.jarvisDesign) private var design
@@ -41,21 +45,23 @@ private struct LiveAttachmentPicker: ViewModifier {
     @State private var sheet: Sheet?
     @State private var detent: PresentationDetent = .medium
     @State private var photoRefusal: LiveAttachmentRefusal?
-    @State private var returnCamera: (@MainActor () -> Void)?
     @State private var isImporting = false
     @State private var importTask: Task<Void, Never>?
-    @State private var choosesAgain = false
+    /// Asked for again from a failure sheet, once that sheet has closed.
+    @State private var reopens: LiveAttachmentRequest?
 
     private enum Sheet: Identifiable, Equatable {
         case camera
         case files(LiveAttachment)
         case refused(LiveAttachmentRefusal)
+        case notReady(LiveAttachmentRequest)
 
         var id: String {
             switch self {
             case .camera: "camera"
             case .files(let attachment): attachment.id.uuidString
             case .refused: "refused"
+            case .notReady: "notReady"
             }
         }
     }
@@ -70,8 +76,8 @@ private struct LiveAttachmentPicker: ViewModifier {
                 request = nil
                 open(asked)
             }
-            .onChange(of: isCallActive) { _, isActive in
-                if !isActive { endCall() }
+            .onChange(of: activeSessionID()) { _, now in
+                if now != delivery.sessionID { endSession() }
             }
             .fileImporter(
                 isPresented: $isImporting,
@@ -84,14 +90,17 @@ private struct LiveAttachmentPicker: ViewModifier {
                     switch shown {
                     case .camera: camera
                     case .files(let attachment): review(attachment)
-                    case .refused(let refusal): refused(refusal)
+                    case .refused(let refusal):
+                        failed(.attachNotAdded, refusal.messageKey, action: .attachChoose, asks: .files)
+                    case .notReady(let asked):
+                        failed(
+                            asked == .camera ? .attachNoCamera : .attachNoFiles, .attachNotStopped,
+                            action: .attachTryAgain, asks: asked
+                        )
                     }
                 }
                 .interactiveDismissDisabled(delivery.isSending)
-                .onDisappear {
-                    delivery.discard()
-                    giveCameraBack()
-                }
+                .onDisappear { delivery.discard() }
             }
     }
 
@@ -136,12 +145,17 @@ private struct LiveAttachmentPicker: ViewModifier {
         }
     }
 
-    private func refused(_ refusal: LiveAttachmentRefusal) -> some View {
+    private func failed(
+        _ title: JarvisVoiceLocalizationKey,
+        _ message: JarvisVoiceLocalizationKey,
+        action: JarvisVoiceLocalizationKey,
+        asks: LiveAttachmentRequest
+    ) -> some View {
         form {
-            JarvisFailureNotice(title: text(.attachNotAdded), message: text(refusal.messageKey), isPadded: false)
+            JarvisFailureNotice(title: text(title), message: text(message), isPadded: false)
         } actions: {
-            JarvisLargeButton(title: text(.attachChoose), identifier: "live.attach.choose") {
-                choosesAgain = true
+            JarvisLargeButton(title: text(action), identifier: "live.attach.again") {
+                reopens = asks
                 sheet = nil
             }
         }
@@ -174,26 +188,35 @@ private struct LiveAttachmentPicker: ViewModifier {
     // MARK: Actions
 
     private func open(_ asked: LiveAttachmentRequest) {
-        guard isCallActive, sheet == nil, returnCamera == nil, !isImporting else { return }
+        guard sheet == nil, !isImporting else { return }
         importTask?.cancel()
         photoRefusal = nil
-        switch asked {
-        case .camera:
-            returnCamera = takeCamera()
-            detent = .medium
-            sheet = .camera
-        case .files:
-            isImporting = true
+        delivery.open(activeSessionID: activeSessionID) {
+            try await prepare(asked)
+        } then: { isReady in
+            guard sheet == nil, !isImporting else { return }
+            guard isReady else {
+                sheet = .notReady(asked)
+                return
+            }
+            switch asked {
+            case .camera:
+                detent = .medium
+                sheet = .camera
+            case .files:
+                isImporting = true
+            }
         }
     }
 
     private func importFiles(_ result: Result<[URL], Error>) {
+        guard let sessionID = delivery.sessionID, sessionID == activeSessionID() else { return }
         importTask = Task {
             // Off the main thread: up to five large files are read while the call runs.
             let picked = await Task.detached(priority: .userInitiated) {
-                Result { try LiveAttachment.reading(result.get()) }
+                Result { try LiveAttachment.reading(result.get(), sessionID: sessionID) }
             }.value
-            guard !Task.isCancelled, sheet == nil else { return }
+            guard !Task.isCancelled, sheet == nil, sessionID == activeSessionID() else { return }
             switch picked {
             case .success(let attachment): sheet = .files(attachment)
             case .failure(let error): sheet = .refused(error as? LiveAttachmentRefusal ?? .unreadable)
@@ -202,9 +225,10 @@ private struct LiveAttachmentPicker: ViewModifier {
     }
 
     private func sendPhoto(_ data: Data) {
+        guard let sessionID = delivery.sessionID else { return }
         photoRefusal = nil
         do {
-            sendHeld(try LiveAttachment.photo(data))
+            sendHeld(try LiveAttachment.photo(data, sessionID: sessionID))
         } catch {
             photoRefusal = error as? LiveAttachmentRefusal ?? .unreadable
         }
@@ -213,32 +237,23 @@ private struct LiveAttachmentPicker: ViewModifier {
     private func sendHeld(_ attachment: LiveAttachment) {
         guard sheet != nil else { return }
         delivery.hold(attachment)
-        delivery.send(using: send) { sheet = nil }
+        delivery.send(using: send, activeSessionID: activeSessionID) { sheet = nil }
     }
 
     private func closed() {
         delivery.discard()
-        giveCameraBack()
-        if choosesAgain {
-            choosesAgain = false
-            isImporting = true
-        }
+        guard let asked = reopens else { return }
+        reopens = nil
+        // Through `open`, so sharing is stopped again first, and only for the call that asked.
+        if delivery.sessionID == activeSessionID() { open(asked) }
     }
 
-    private func endCall() {
+    private func endSession() {
         importTask?.cancel()
-        // The call is gone, so there is no live video to hand the camera back to.
-        returnCamera = nil
-        choosesAgain = false
-        delivery.discard()
+        reopens = nil
+        delivery.endSession()
         sheet = nil
         isImporting = false
-    }
-
-    private func giveCameraBack() {
-        let giveBack = returnCamera
-        returnCamera = nil
-        giveBack?()
     }
 
     // MARK: Text

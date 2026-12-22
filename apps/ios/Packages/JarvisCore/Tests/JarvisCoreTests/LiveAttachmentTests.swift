@@ -7,57 +7,147 @@ final class LiveAttachmentTests: XCTestCase {
     private struct Refused: Error {}
 
     @MainActor private final class Call {
+        var id: UUID? = UUID()
         private(set) var received: [LiveAttachment] = []
-        private var waiting: CheckedContinuation<Void, any Error>?
+        private(set) var preparations = 0
+        private(set) var opened: [Bool] = []
+        private var waiting: [CheckedContinuation<Void, any Error>] = []
 
         func take(_ attachment: LiveAttachment) async throws {
             received.append(attachment)
-            try await withCheckedThrowingContinuation { waiting = $0 }
+            try await withCheckedThrowingContinuation { waiting.append($0) }
         }
 
+        func open(_ delivery: LiveAttachmentDelivery) -> Task<Void, Never>? {
+            delivery.open(activeSessionID: { self.id }) {
+                self.preparations += 1
+                try await withCheckedThrowingContinuation { self.waiting.append($0) }
+            } then: { self.opened.append($0) }
+        }
+
+        /// Answers the oldest wait.
         func answer(_ result: Result<Void, any Error>) async {
-            while waiting == nil { await Task.yield() }
-            waiting?.resume(with: result)
-            waiting = nil
+            while waiting.isEmpty { await Task.yield() }
+            waiting.removeFirst().resume(with: result)
+        }
+
+        func waitFor(preparations count: Int) async {
+            while preparations < count { await Task.yield() }
         }
     }
 
     private let photo = Data([0xFF, 0xD8, 0xFF])
 
-    func testOnePressSendsOnceAndAFailureKeepsTheSameDraftToSendAgain() async throws {
+    private func held(for call: Call) throws -> LiveAttachmentDelivery {
+        let delivery = LiveAttachmentDelivery()
+        delivery.hold(try .photo(photo, sessionID: XCTUnwrap(call.id)))
+        return delivery
+    }
+
+    func testNothingOpensBeforeSharingHasStoppedAndAFailureIsReported() async {
         let delivery = LiveAttachmentDelivery()
         let call = Call()
-        var accepted = 0
-        delivery.hold(try .photo(photo))
+
+        let first = call.open(delivery)
+        await call.waitFor(preparations: 1)
+        XCTAssertEqual(call.opened, [])
+        await call.answer(.success(()))
+        await first?.value
+
+        let second = call.open(delivery)
+        await call.answer(.failure(Refused()))
+        await second?.value
+
+        XCTAssertEqual(call.opened, [true, false])
+    }
+
+    func testAWaitingRequestOpensNothingOnceItIsStale() async {
+        let delivery = LiveAttachmentDelivery()
+        let call = Call()
+
+        let restarted = call.open(delivery)
+        await call.waitFor(preparations: 1)
+        call.id = UUID()
+        await call.answer(.success(()))
+        await restarted?.value
+
+        let ended = call.open(delivery)
+        await call.waitFor(preparations: 2)
+        delivery.endSession()
+        await call.answer(.success(()))
+        await ended?.value
+
+        let replaced = call.open(delivery)
+        await call.waitFor(preparations: 3)
+        let newer = call.open(delivery)
+        await call.answer(.success(()))
+        await call.answer(.failure(Refused()))
+        await replaced?.value
+        await newer?.value
+
+        XCTAssertEqual(call.opened, [false])
+
+        call.id = nil
+        XCTAssertNil(call.open(delivery))
+        XCTAssertEqual(call.preparations, 4)
+    }
+
+    func testOnePressSendsOnceAndAFailureKeepsTheSameDraftToSendAgain() async throws {
+        let call = Call()
+        let delivery = try held(for: call)
+        var done = 0
         let id = delivery.draft?.id
 
-        let first = delivery.send(using: call.take) { accepted += 1 }
-        XCTAssertNil(delivery.send(using: call.take) { accepted += 1 })
+        let first = delivery.send(using: call.take, activeSessionID: { call.id }) { done += 1 }
+        XCTAssertNil(delivery.send(using: call.take, activeSessionID: { call.id }) { done += 1 })
         await call.answer(.failure(Refused()))
         await first?.value
 
         XCTAssertTrue(delivery.hasFailed)
         XCTAssertFalse(delivery.isSending)
-        XCTAssertEqual(accepted, 0)
+        XCTAssertEqual(done, 0)
 
-        delivery.hold(try .photo(photo))
+        delivery.hold(try .photo(photo, sessionID: XCTUnwrap(call.id)))
         XCTAssertTrue(delivery.hasFailed)
-        let second = delivery.send(using: call.take) { accepted += 1 }
+        let second = delivery.send(using: call.take, activeSessionID: { call.id }) { done += 1 }
         await call.answer(.success(()))
         await second?.value
 
         XCTAssertEqual(call.received.map(\.id), [id, id])
-        XCTAssertEqual(accepted, 1)
+        XCTAssertEqual(done, 1)
         XCTAssertNil(delivery.draft)
         XCTAssertFalse(delivery.isSending)
     }
 
-    func testDroppingBeforeTheSendStartsSendsNothing() async throws {
-        let delivery = LiveAttachmentDelivery()
+    func testNothingIsSentOrKeptForAnotherCall() async throws {
         let call = Call()
-        delivery.hold(try .photo(photo))
+        var done = 0
 
-        let task = delivery.send(using: call.take) {}
+        let early = try held(for: call)
+        let unsent = early.send(using: call.take, activeSessionID: { call.id }) { done += 1 }
+        call.id = UUID()
+        await unsent?.value
+
+        XCTAssertTrue(call.received.isEmpty)
+        XCTAssertNil(early.draft)
+
+        let late = try held(for: call)
+        let refused = late.send(using: call.take, activeSessionID: { call.id }) { done += 1 }
+        while call.received.isEmpty { await Task.yield() }
+        call.id = UUID()
+        await call.answer(.failure(Refused()))
+        await refused?.value
+
+        XCTAssertNil(late.draft)
+        XCTAssertFalse(late.hasFailed)
+        XCTAssertEqual(done, 2)
+    }
+
+    func testDroppingBeforeTheSendStartsSendsNothing() async throws {
+        let call = Call()
+        let delivery = try held(for: call)
+
+        let task = delivery.send(using: call.take, activeSessionID: { call.id }) {}
         delivery.discard()
         await task?.value
 
@@ -65,18 +155,17 @@ final class LiveAttachmentTests: XCTestCase {
     }
 
     func testALateAnswerAfterTheCallEndedChangesNothing() async throws {
-        let delivery = LiveAttachmentDelivery()
         let call = Call()
-        var accepted = false
-        delivery.hold(try .photo(photo))
+        let delivery = try held(for: call)
+        var done = false
 
-        let task = delivery.send(using: call.take) { accepted = true }
+        let task = delivery.send(using: call.take, activeSessionID: { call.id }) { done = true }
         while call.received.isEmpty { await Task.yield() }
-        delivery.discard()
+        delivery.endSession()
         await call.answer(.success(()))
         await task?.value
 
-        XCTAssertFalse(accepted)
+        XCTAssertFalse(done)
         XCTAssertNil(delivery.draft)
         XCTAssertFalse(delivery.hasFailed)
     }
@@ -90,9 +179,10 @@ final class LiveAttachmentTests: XCTestCase {
             try Data(count: bytes).write(to: url)
             return url
         }
+        let session = UUID()
         func refusal(_ urls: [URL]) -> LiveAttachmentRefusal? {
             do {
-                _ = try LiveAttachment.reading(urls)
+                _ = try LiveAttachment.reading(urls, sessionID: session)
                 return nil
             } catch {
                 return error as? LiveAttachmentRefusal
@@ -100,7 +190,7 @@ final class LiveAttachmentTests: XCTestCase {
         }
         let note = try file("note.md")
 
-        let taken = try LiveAttachment.reading([note, try file("shot.PNG")])
+        let taken = try LiveAttachment.reading([note, try file("shot.PNG")], sessionID: session)
         XCTAssertEqual(taken.files.map(\.fileName), ["note.md", "shot.PNG"])
         XCTAssertEqual(taken.files.map(\.contentType), ["text/markdown", "image/png"])
         XCTAssertNil(refusal([try file("sheet.pdf", bytes: ChatAttachmentLimits.maximumImageBytes + 1)]))
