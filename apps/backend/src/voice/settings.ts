@@ -2,11 +2,15 @@ import { createHash } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   isVoiceEnglishStyle,
+  isVoiceLiveReasoningEffort,
+  isVoiceLiveVerbosity,
+  isVoiceLiveVoice,
   isVoiceModel,
   isVoiceNoiseReduction,
   isVoiceSettingsPatch,
   isVoiceSettingsPatchV2,
   isVoiceSettingsPatchV3,
+  isVoiceSettingsPatchV4,
   isVoiceSettingsScope,
   isVoiceSupportedVoice,
   isVoiceTurnDetectionEagerness,
@@ -16,18 +20,26 @@ import {
   voiceDefaultWindowsEnglishStyle,
   voiceEnglishStyleOptions,
   voiceInterruptResponseSupported,
+  voiceLiveDefaultVoice,
+  voiceLiveVerbosityOptions,
+  voiceLiveVoiceOptions,
   voiceModelOptions,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
   voiceSupportedVoices,
   voiceTurnDetectionEagernessOptions,
   type VoiceEnglishStyle,
+  type VoiceLivePreferences,
+  type VoiceLiveReasoningEffort,
+  type VoiceLiveVerbosity,
   type VoiceModel,
   type VoiceNoiseReduction,
-  type VoiceSettingsPatchV3,
+  type VoiceSettingUnavailableResponse,
+  type VoiceSettingsPatchV4,
   type VoiceSettingsResponse,
   type VoiceSettingsResponseV2,
   type VoiceSettingsResponseV3,
+  type VoiceSettingsResponseV4,
   type VoiceSettingsScope,
   type VoiceSupportedVoice,
   type VoiceTurnDetectionEagerness,
@@ -57,6 +69,15 @@ export interface VoiceScopeOverrides {
   englishStyle?: VoiceEnglishStyle;
   /** Stored per device (`windows`, `iphone`); never stored in or inherited from shared. Absent means `realtime`. */
   voiceModel?: VoiceModel;
+  /** GPT-Live preferences, stored per device and independent of the Realtime fields above. */
+  live?: VoiceLiveOverrides;
+}
+
+export interface VoiceLiveOverrides {
+  voice?: string;
+  startupGreetingEnabled?: boolean;
+  reasoningEffort?: VoiceLiveReasoningEffort;
+  verbosity?: VoiceLiveVerbosity;
 }
 
 export interface StoredVoiceSettings {
@@ -80,14 +101,31 @@ export interface ResolvedVoiceSettings {
   readonly scope: VoiceSettingsScope;
   readonly revision: string;
   readonly effective: EffectiveVoiceSettings;
-  /** The per-device model choice read by v3 only; `/voice` sessions never consult it. Always `realtime` for shared. */
+  /** The per-device model choice read by v3 and v4; `/voice` sessions never consult it. Always `realtime` for shared. */
   readonly voiceModel: VoiceModel;
+  /** The device's effective GPT-Live preferences; the defaults for shared. */
+  readonly live: VoiceLivePreferences;
   /** Strict six-field Voice v1 response. */
   readonly response: VoiceSettingsResponse;
 }
 
 function emptyStored(): StoredVoiceSettings {
   return { shared: {}, windows: {}, iphone: {}, updatedAt: null };
+}
+
+/** Keeps only recognised Live values, in a fixed key order; `undefined` when nothing is overridden. */
+function sanitizeLive(value: unknown): VoiceLiveOverrides | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const out: VoiceLiveOverrides = {
+    ...(isVoiceLiveVoice(obj.voice) ? { voice: obj.voice } : {}),
+    ...(typeof obj.startupGreetingEnabled === 'boolean'
+      ? { startupGreetingEnabled: obj.startupGreetingEnabled }
+      : {}),
+    ...(isVoiceLiveReasoningEffort(obj.reasoningEffort) ? { reasoningEffort: obj.reasoningEffort } : {}),
+    ...(isVoiceLiveVerbosity(obj.verbosity) ? { verbosity: obj.verbosity } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function sanitizeOverrides(value: unknown, scope: VoiceSettingsScope): VoiceScopeOverrides {
@@ -107,6 +145,8 @@ function sanitizeOverrides(value: unknown, scope: VoiceSettingsScope): VoiceScop
   if (typeof obj.interruptResponse === 'boolean') out.interruptResponse = obj.interruptResponse;
   if (scope === 'windows' && isVoiceEnglishStyle(obj.englishStyle)) out.englishStyle = obj.englishStyle;
   if (scope !== 'shared' && isVoiceModel(obj.voiceModel)) out.voiceModel = obj.voiceModel;
+  const live = scope !== 'shared' ? sanitizeLive(obj.live) : undefined;
+  if (live) out.live = live;
   return out;
 }
 
@@ -143,6 +183,7 @@ function canonicalOverrides(overrides: VoiceScopeOverrides): Record<string, unkn
     ...(overrides.interruptResponse !== undefined ? { interruptResponse: overrides.interruptResponse } : {}),
     ...(overrides.englishStyle !== undefined ? { englishStyle: overrides.englishStyle } : {}),
     ...(overrides.voiceModel !== undefined ? { voiceModel: overrides.voiceModel } : {}),
+    ...(overrides.live !== undefined ? { live: overrides.live } : {}),
   };
 }
 
@@ -213,6 +254,14 @@ export function resolveVoiceSettings(
     : 'natural';
   // The model is a per-device preference: shared never carries it, and no scope inherits it from shared.
   const voiceModel: VoiceModel = scope === 'shared' ? voiceDefaultModel : stored[scope].voiceModel ?? voiceDefaultModel;
+  // Live preferences are per device and never inherited from shared or from the Realtime fields.
+  const liveOverrides = scope === 'shared' ? undefined : stored[scope].live;
+  const live: VoiceLivePreferences = {
+    voice: liveOverrides?.voice ?? voiceLiveDefaultVoice,
+    startupGreetingEnabled: liveOverrides?.startupGreetingEnabled ?? false,
+    reasoningEffort: liveOverrides?.reasoningEffort ?? null,
+    verbosity: liveOverrides?.verbosity ?? null,
+  };
   const effective: EffectiveVoiceSettings = {
     voice,
     speed,
@@ -244,7 +293,7 @@ export function resolveVoiceSettings(
     },
     appliesTo: 'next_session',
   };
-  return { scope, revision, effective, voiceModel, response };
+  return { scope, revision, effective, voiceModel, live, response };
 }
 
 export function toVoiceSettingsResponseV2(resolved: ResolvedVoiceSettings): VoiceSettingsResponseV2 {
@@ -274,6 +323,35 @@ export function toVoiceSettingsResponseV3(
       ...resolved.response.options,
       ...(withEnglishStyle ? { englishStyle: [...voiceEnglishStyleOptions] } : {}),
       voiceModels: voiceModelOptions.map(id => ({ id, available: id === 'live' ? liveAvailable : true })),
+    },
+  };
+}
+
+/** What this server can currently apply to a Live call, beyond the fixed voice and verbosity lists. */
+export interface VoiceLiveServerOptions {
+  readonly reasoningEfforts: readonly VoiceLiveReasoningEffort[];
+}
+
+const NO_LIVE_SERVER_OPTIONS: VoiceLiveServerOptions = { reasoningEfforts: [] };
+
+export function toVoiceSettingsResponseV4(
+  resolved: ResolvedVoiceSettings,
+  liveAvailable: boolean,
+  server: VoiceLiveServerOptions = NO_LIVE_SERVER_OPTIONS,
+): VoiceSettingsResponseV4 {
+  const v3 = toVoiceSettingsResponseV3(resolved, liveAvailable);
+  return {
+    ...v3,
+    live: resolved.live,
+    options: {
+      ...v3.options,
+      live: {
+        voices: voiceLiveVoiceOptions.map(option => ({ ...option })),
+        reasoningEfforts: [...server.reasoningEfforts],
+        verbosities: [...voiceLiveVerbosityOptions],
+        // Live has no verified way to speak first (see live-entry-trial.ts), so the greeting cannot be turned on.
+        startupGreeting: false,
+      },
     },
   };
 }
@@ -337,8 +415,14 @@ function resolveHttpVoiceScope(explicitScope?: VoiceSettingsScope): VoiceSetting
   return explicitScope ?? 'shared';
 }
 
-function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatchV3): VoiceScopeOverrides {
+function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatchV4): VoiceScopeOverrides {
   const next: VoiceScopeOverrides = { ...current };
+  if (patch.live !== undefined) {
+    // A `null` value is dropped by sanitizing, which resets that key to its default.
+    const live = sanitizeLive({ ...current.live, ...patch.live });
+    if (live) next.live = live;
+    else delete next.live;
+  }
   if (Object.hasOwn(patch, 'voiceModel')) {
     if (patch.voiceModel === null) delete next.voiceModel;
     else if (patch.voiceModel !== undefined) next.voiceModel = patch.voiceModel;
@@ -400,24 +484,36 @@ export interface RegisterVoiceSettingsOptions {
   readonly now?: () => Date;
 }
 
-type VoiceSettingsVersion = 1 | 2 | 3;
+type VoiceSettingsVersion = 1 | 2 | 3 | 4;
 
 /**
  * Absent or `1` is the strict v1 contract; `2` is the opt-in Windows-only contract with `englishStyle`; `3` is the opt-in
- * per-device contract (`windows` or `iphone`) that adds `voiceModel` and `options.voiceModels`.
+ * per-device contract (`windows` or `iphone`) that adds `voiceModel` and `options.voiceModels`; `4` adds the device's
+ * GPT-Live preferences as `live` and `options.live`.
  */
 function parseVoiceSettingsVersion(query: Record<string, unknown>): VoiceSettingsVersion | null {
   const raw = query.version;
   if (raw === undefined || raw === '1') return 1;
   if (raw === '2') return 2;
-  return raw === '3' ? 3 : null;
+  if (raw === '3') return 3;
+  return raw === '4' ? 4 : null;
 }
 
-const VOICE_VERSION_ERROR = 'version must be 1, 2 or 3; version 2 requires scope=windows and version 3 requires scope=windows or iphone';
+const VOICE_VERSION_ERROR = 'version must be 1, 2, 3 or 4; version 2 requires scope=windows and versions 3 and 4 require scope=windows or iphone';
 
 function versionScopeMismatch(version: VoiceSettingsVersion, scope: VoiceSettingsScope): boolean {
   if (version === 2) return scope !== 'windows';
-  return version === 3 && scope === 'shared';
+  return version >= 3 && scope === 'shared';
+}
+
+function unavailableLiveSetting(
+  patch: VoiceSettingsPatchV4,
+  server: VoiceLiveServerOptions = NO_LIVE_SERVER_OPTIONS,
+): VoiceSettingUnavailableResponse['setting'] | null {
+  const effort = patch.live?.reasoningEffort;
+  if (effort && !server.reasoningEfforts.includes(effort)) return 'live.reasoningEffort';
+  if (patch.live?.startupGreetingEnabled === true) return 'live.startupGreetingEnabled';
+  return null;
 }
 
 export function registerVoiceSettingsRoutes(
@@ -428,7 +524,14 @@ export function registerVoiceSettingsRoutes(
   const now = options.now ?? (() => new Date());
   // Read per request: the Live trial module mounts after the settings routes and flips this shared holder.
   const liveAvailable = () => app.liveVoiceAvailability?.enabled === true;
-  const present = (version: VoiceSettingsVersion, resolved: ResolvedVoiceSettings): VoiceSettingsResponse => {
+  const liveServerOptions = async (version: VoiceSettingsVersion) =>
+    version === 4 && liveAvailable() ? app.liveVoiceAvailability?.options?.() : undefined;
+  const present = (
+    version: VoiceSettingsVersion,
+    resolved: ResolvedVoiceSettings,
+    server: VoiceLiveServerOptions | undefined,
+  ): VoiceSettingsResponse => {
+    if (version === 4) return toVoiceSettingsResponseV4(resolved, liveAvailable(), server);
     if (version === 3) return toVoiceSettingsResponseV3(resolved, liveAvailable());
     return version === 2 ? toVoiceSettingsResponseV2(resolved) : resolved.response;
   };
@@ -457,7 +560,7 @@ export function registerVoiceSettingsRoutes(
         scope,
         runtimeStartupGreetingDefault,
       );
-      return present(version, resolved);
+      return present(version, resolved, await liveServerOptions(version));
     } catch {
       request.log.warn('voice_settings.read_failed');
       return reply.code(503).send({ error: 'Voice settings store is unavailable' });
@@ -478,17 +581,21 @@ export function registerVoiceSettingsRoutes(
     }
     const version = parseVoiceSettingsVersion(query);
     if (version === null) return reply.code(400).send({ error: VOICE_VERSION_ERROR });
-    const body = request.body as VoiceSettingsPatchV3;
-    const validPatch = version === 3
-      ? isVoiceSettingsPatchV3(body)
-      : version === 2 ? isVoiceSettingsPatchV2(body) : isVoiceSettingsPatch(body);
+    const body = request.body as VoiceSettingsPatchV4;
+    const validPatch = version === 4
+      ? isVoiceSettingsPatchV4(body)
+      : version === 3
+        ? isVoiceSettingsPatchV3(body)
+        : version === 2 ? isVoiceSettingsPatchV2(body) : isVoiceSettingsPatch(body);
     if (!validPatch) {
       return reply.code(400).send({
-        error: version === 3
-          ? 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed, englishStyle, voiceModel).'
-          : version === 2
-            ? 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed, englishStyle).'
-            : 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed).',
+        error: version === 4
+          ? 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed, englishStyle, voiceModel, live).'
+          : version === 3
+            ? 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed, englishStyle, voiceModel).'
+            : version === 2
+              ? 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed, englishStyle).'
+              : 'Invalid voice settings patch. Provide expectedRevision and at least one supported editable field (voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed).',
       });
     }
     if (rawQueryScope !== undefined && body.scope !== undefined && rawQueryScope !== body.scope) {
@@ -499,7 +606,7 @@ export function registerVoiceSettingsRoutes(
       return reply.code(400).send({ error: VOICE_VERSION_ERROR });
     }
     // The v3 shape cannot see the scope, so the Windows-only delivery style is refused for iPhone here.
-    if (version === 3 && scope !== 'windows' && Object.hasOwn(body, 'englishStyle')) {
+    if (version >= 3 && scope !== 'windows' && Object.hasOwn(body, 'englishStyle')) {
       return reply.code(400).send({ error: 'englishStyle is only available in the windows scope' });
     }
     const expectedRevision = body.expectedRevision;
@@ -507,18 +614,22 @@ export function registerVoiceSettingsRoutes(
     let outcome:
       | { readonly status: 200; readonly response: VoiceSettingsResponse }
       | { readonly status: 409; readonly current: VoiceSettingsResponse }
-      | { readonly status: 422; readonly current: VoiceSettingsResponse }
+      | { readonly status: 422; readonly current: VoiceSettingsResponse; readonly setting?: VoiceSettingUnavailableResponse['setting'] }
       | { readonly status: 503 };
 
     try {
+      const server = await liveServerOptions(version);
       const currentRaw = await store.readInternal(VOICE_SETTINGS_STORAGE_KEY);
       const currentStored = parseStoredVoiceSettings(currentRaw);
       const currentResolved = resolveVoiceSettings(currentStored, scope, runtimeStartupGreetingDefault);
+      const unavailableSetting = version === 4 ? unavailableLiveSetting(body, server) : null;
       if (currentResolved.revision !== expectedRevision) {
-        outcome = { status: 409, current: present(version, currentResolved) };
-      } else if (version === 3 && body.voiceModel === 'live' && !liveAvailable()) {
+        outcome = { status: 409, current: present(version, currentResolved, server) };
+      } else if (version >= 3 && body.voiceModel === 'live' && !liveAvailable()) {
         // Nothing is saved and nothing falls back to Realtime: the client must say Live is unavailable.
-        outcome = { status: 422, current: present(version, currentResolved) };
+        outcome = { status: 422, current: present(version, currentResolved, server) };
+      } else if (unavailableSetting) {
+        outcome = { status: 422, current: present(version, currentResolved, server), setting: unavailableSetting };
       } else {
         const nextStored: StoredVoiceSettings = {
           shared: scope === 'shared' ? applyScopePatch(currentStored.shared, body) : { ...currentStored.shared },
@@ -529,10 +640,10 @@ export function registerVoiceSettingsRoutes(
         // Store-level compare-and-set keeps two backend instances from both accepting one revision.
         const written = await store.compareAndWriteInternal(VOICE_SETTINGS_STORAGE_KEY, currentRaw, JSON.stringify(nextStored));
         outcome = written.ok
-          ? { status: 200, response: present(version, resolveVoiceSettings(nextStored, scope, runtimeStartupGreetingDefault)) }
+          ? { status: 200, response: present(version, resolveVoiceSettings(nextStored, scope, runtimeStartupGreetingDefault), server) }
           : {
             status: 409,
-            current: present(version, resolveVoiceSettings(parseStoredVoiceSettings(written.current), scope, runtimeStartupGreetingDefault)),
+            current: present(version, resolveVoiceSettings(parseStoredVoiceSettings(written.current), scope, runtimeStartupGreetingDefault), server),
           };
       }
     } catch {
@@ -542,6 +653,14 @@ export function registerVoiceSettingsRoutes(
 
     if (outcome.status === 503) {
       return reply.code(503).send({ error: 'Voice settings store is unavailable' });
+    }
+    if (outcome.status === 422 && outcome.setting) {
+      return reply.code(422).send({
+        error: 'voice_setting_unavailable',
+        setting: outcome.setting,
+        message: 'This Live 1.2 setting is not available on this backend. Your voice settings were not changed.',
+        current: outcome.current,
+      });
     }
     if (outcome.status === 422) {
       return reply.code(422).send({

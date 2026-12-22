@@ -21,6 +21,10 @@ import {
   voiceDefaultWindowsEnglishStyle,
   voiceEnglishStyleOptions,
   voiceInterruptResponseSupported,
+  isVoiceSettingsPatchV4,
+  isVoiceSettingsResponseV4,
+  voiceLiveVerbosityOptions,
+  voiceLiveVoiceOptions,
   voiceModelOptions,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
@@ -229,5 +233,56 @@ describe('voice settings contracts', () => {
     assert.equal(isVoiceSettingsPatchV3({ expectedRevision: VALID_REVISION }), false);
     assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION, voiceModel: 'live' }), false);
     assert.equal(isVoiceSettingsPatch({ expectedRevision: VALID_REVISION, voiceModel: 'live' }), false);
+  });
+
+  it('adds per-device GPT-Live preferences to the opt-in v4 contract only', () => {
+    const v3 = {
+      revision: VALID_REVISION,
+      scope: 'iphone',
+      voice: 'marin',
+      turnDetectionEagerness: 'auto',
+      startupGreetingEnabled: false,
+      noiseReduction: 'near_field',
+      interruptResponse: true,
+      speed: 1,
+      voiceModel: 'live',
+      options: {
+        voices: [...voiceSupportedVoices],
+        turnDetectionEagerness: [...voiceTurnDetectionEagernessOptions],
+        noiseReduction: [...voiceNoiseReductionOptions],
+        speed: { min: 0.25, max: 1.5, step: 0.05 },
+        interruptResponse: true,
+        voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: true }],
+      },
+      appliesTo: 'next_session',
+    };
+    const live = { voice: 'vesper', startupGreetingEnabled: false, reasoningEffort: null, verbosity: 'low' };
+    const options = {
+      voices: [...voiceLiveVoiceOptions],
+      reasoningEfforts: [],
+      verbosities: [...voiceLiveVerbosityOptions],
+      startupGreeting: false,
+    };
+    const v4 = { ...v3, live, options: { ...v3.options, live: options } };
+    const patch = (value) => ({ expectedRevision: VALID_REVISION, live: value });
+
+    assert.equal(isVoiceSettingsResponseV4(v4), true);
+    assert.equal(voiceLiveVoiceOptions.length, 48);
+    assert.equal(isVoiceSettingsResponseV3(v4), false);
+    assert.equal(isVoiceSettingsResponseV4(v3), false);
+    assert.equal(isVoiceSettingsResponseV4({ ...v4, live: { ...live, voice: 'onyx' } }), false);
+    assert.equal(isVoiceSettingsResponseV4({ ...v4, live: { ...live, speed: 1 } }), false);
+    assert.equal(isVoiceSettingsResponseV4({ ...v4, options: { ...v4.options, live: { ...options, speed: 1 } } }), false);
+
+    assert.equal(isVoiceSettingsPatchV4(patch({ voice: 'vesper', reasoningEffort: 'high' })), true);
+    assert.equal(isVoiceSettingsPatchV4(patch({ voice: null, startupGreetingEnabled: null, verbosity: null })), true);
+    assert.equal(isVoiceSettingsPatchV4({ ...patch({ verbosity: 'high' }), voice: 'echo', voiceModel: 'live' }), true);
+    assert.equal(isVoiceSettingsPatchV4({ expectedRevision: VALID_REVISION, voice: 'echo' }), true);
+    for (const invalid of [{}, null, { voice: 'onyx' }, { reasoningEffort: 'max' }, { verbosity: 'terse' }, { speed: 1 }]) {
+      assert.equal(isVoiceSettingsPatchV4(patch(invalid)), false, JSON.stringify(invalid));
+    }
+    assert.equal(isVoiceSettingsPatchV3(patch({ voice: 'vesper' })), false);
+    // The Realtime voice list stays separate from the Live one.
+    assert.equal(isVoiceSettingsPatchV4({ expectedRevision: VALID_REVISION, voice: 'vesper' }), false);
   });
 });

@@ -38,6 +38,7 @@ import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.te
 import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFoundryService } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
 import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
@@ -5194,6 +5195,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly shareCamera?: boolean;
     /** Home as the app has it, and the card the iPhone's offer names. */
     readonly briefing?: { readonly port: LiveHomeBriefingPort; readonly ref: unknown };
+    /** The device the call is from; the iPhone unless set. */
+    readonly scope?: 'iphone' | 'windows';
+    readonly modelCatalogue?: NonNullable<Parameters<typeof buildApp>[2]>['modelCatalogue'];
   } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
@@ -5210,6 +5214,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ...(options.proactiveRead ? { proactiveConversationContext: { read: options.proactiveRead } as never } : {}),
       ...(options.usageStore ? { usageStore: options.usageStore } : {}),
       ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
+      ...(options.modelCatalogue ? { modelCatalogue: options.modelCatalogue } : {}),
       modules: [
         createLiveTrialModule({
           trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
@@ -5224,8 +5229,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await app.listen({ port: 0, host: '127.0.0.1' });
     const device = connectLiveDevice({
       port: (app.server.address() as AddressInfo).port,
-      path: '/voice/live?scope=iphone',
-      protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${iphoneToken}`],
+      path: `/voice/live?scope=${options.scope ?? 'iphone'}`,
+      protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${options.scope === 'windows' ? windowsToken : iphoneToken}`],
       newId: (() => { let n = 0; return () => typedId(++n); })(),
       owner: ownerId,
     });
@@ -5425,6 +5430,51 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await until(() => provider.runs.length === 1, 'the turn runs without it');
     expect(provider.runs[0]!.proactiveContext).toBeUndefined();
     expect(device.closedWith()).toBeUndefined();
+  });
+
+  // The session body the fake Foundry receives when each device places a call. SIMULATED: Foundry; no Azure service or model is reached.
+  describe('the Live preferences each device saved', () => {
+    const preferences = (values: Record<string, unknown>) => {
+      const stored = new Map([[VOICE_SETTINGS_STORAGE_KEY, JSON.stringify({ shared: { voice: 'ash' }, windows: {}, iphone: {}, updatedAt: null, ...values })]]);
+      const store = { read: async () => ({}), readInternal: async (key: string) => stored.get(key), write: async () => undefined } as unknown as SettingsStore;
+      return { stored, store };
+    };
+    const modelCatalogue = { read: async () => ({ source: 'arm' as const, deployments: [{
+      name: 'fake-backend-deployment', model: 'fake-model', version: '1', sku: 'GlobalStandard', capacity: 1,
+      capabilities: ['chat' as const], reasoningEfforts: ['low' as const, 'high' as const],
+    }] }) };
+    const chosen = { voiceModel: 'live', live: { voice: 'cedar', reasoningEffort: 'high', verbosity: 'low' } };
+    const responsesOf = (session: Record<string, unknown>) => (session.delegation as { responses: Record<string, unknown> }).responses;
+
+    it('sends the calling device its own choices, and another device the unchanged default body', async () => {
+      const { store } = preferences({ windows: chosen, iphone: { voiceModel: 'live' } });
+
+      const windows = await startTrialCall({ scope: 'windows', settingsStore: store, modelCatalogue });
+      const sent = windows.service.creates[0]!.session;
+      expect(sent.audio).toEqual({ output: { voice: 'cedar' } });
+      expect(responsesOf(sent)).toMatchObject({ reasoning: { effort: 'high' }, text: { verbosity: 'low' } });
+
+      const iphone = await startTrialCall({ settingsStore: store, modelCatalogue });
+      const plain = iphone.service.creates[0]!.session;
+      expect(Object.keys(plain)).toEqual(['model', 'instructions', 'delegation']);
+      expect(responsesOf(plain)).not.toHaveProperty('reasoning');
+      expect(responsesOf(plain)).not.toHaveProperty('text');
+    });
+
+    it('applies a saved change at the next offer, and leaves out an effort the deployment no longer accepts, with a log', async () => {
+      const { stored, store } = preferences({});
+      const logs: string[] = [];
+      const { service, device } = await startTrialCall({ settingsStore: store, modelCatalogue, logs });
+      expect(service.creates[0]!.session).not.toHaveProperty('audio');
+
+      stored.set(VOICE_SETTINGS_STORAGE_KEY, JSON.stringify({ shared: {}, windows: {}, iphone: { live: { voice: 'ballad', reasoningEffort: 'medium' } }, updatedAt: null }));
+      device.offer(offerSdp(2));
+      await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second offer');
+      const next = service.creates[1]!.session;
+      expect(next.audio).toEqual({ output: { voice: 'ballad' } });
+      expect(responsesOf(next)).not.toHaveProperty('reasoning');
+      expect(logs.join('')).toContain('reasoning_effort_not_offered');
+    });
   });
 
   // What Dan shares, as the app wires it. REAL: the trial module, the app's Settings read, the session body the fake Foundry receives and the

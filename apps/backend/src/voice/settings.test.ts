@@ -6,6 +6,7 @@ import {
   isVoiceSettingsResponse,
   isVoiceSettingsResponseV2,
   isVoiceSettingsResponseV3,
+  isVoiceSettingsResponseV4,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
   voiceSupportedVoices,
@@ -598,7 +599,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       '/settings/voice?version=2',
       '/settings/voice?scope=shared&version=2',
       '/settings/voice?scope=iphone&version=2',
-      '/settings/voice?scope=windows&version=4',
+      '/settings/voice?scope=windows&version=5',
     ]) {
       expect((await app.inject({ method: 'GET', url, headers })).statusCode).toBe(400);
     }
@@ -617,10 +618,11 @@ describe('Per-device voice model choice (settings v3)', () => {
   const v3 = (scope: string, prefix = '/settings/voice') => `${prefix}?scope=${scope}&version=3`;
 
   // `live: true` mounts the real Live trial entry (no call is made at registration), the only thing that reports Live available.
-  function buildSettingsApp(store: SettingsStore, live: boolean) {
+  function buildSettingsApp(store: SettingsStore, live: boolean, modelCatalogue?: NonNullable<Parameters<typeof buildApp>[2]>['modelCatalogue']) {
     const { auth, ownerSessions } = createAuthFixtures();
     const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
       auth, ownerSessions, settingsStore: store,
+      ...(modelCatalogue ? { modelCatalogue } : {}),
       ...(live ? { piAgent: { warm: async () => undefined, async *stream() { yield 'unused'; } } as never } : {}),
       modules: [
         coreModule,
@@ -704,6 +706,84 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'realtime', englishStyle: 'natural' });
   });
 
+  const v4 = (scope: string) => `/settings/voice?scope=${scope}&version=4`;
+  const backendCatalogue = { read: async () => ({ source: 'arm' as const, deployments: [{
+    name: 'fake-backend-deployment', model: 'fake-model', version: '1', sku: 'GlobalStandard', capacity: 1,
+    capabilities: ['chat' as const], reasoningEfforts: ['low' as const, 'medium' as const, 'high' as const],
+  }] }) };
+  const liveDefaults = { voice: 'marin', startupGreetingEnabled: false, reasoningEffort: null, verbosity: null };
+
+  it('keeps each device its own v4 Live preferences across a restart, apart from Realtime and unseen by older versions', async () => {
+    const { store, map } = createMemorySettingsStore();
+    const first = buildSettingsApp(store, true, backendCatalogue);
+    const windows0 = await read(first, v4('windows'));
+    expect(isVoiceSettingsResponseV4(windows0)).toBe(true);
+    expect(windows0.live).toEqual(liveDefaults);
+    expect(windows0.options.live).toMatchObject({
+      reasoningEfforts: ['low', 'medium', 'high'], verbosities: ['low', 'medium', 'high'], startupGreeting: false,
+    });
+    expect(windows0.options.live.voices[0]).toMatchObject({ id: 'marin' });
+    expect((await read(first, v4('iphone'))).live).toEqual(liveDefaults);
+
+    const saved = await patch(first, v4('windows'), {
+      expectedRevision: windows0.revision, voiceModel: 'live', live: { voice: 'cedar', reasoningEffort: 'high', verbosity: 'low' },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(isVoiceSettingsResponseV4(saved.json())).toBe(true);
+    const chosen = { ...liveDefaults, voice: 'cedar', reasoningEffort: 'high', verbosity: 'low' };
+    expect(saved.json()).toMatchObject({ live: chosen, voice: windows0.voice, speed: windows0.speed, voiceModel: 'live' });
+    const iphone = await patch(first, v4('iphone'), {
+      expectedRevision: (await read(first, v4('iphone'))).revision, live: { verbosity: 'high' },
+    });
+    expect(iphone.json().live).toEqual({ ...liveDefaults, verbosity: 'high' });
+
+    const second = buildSettingsApp(store, true, backendCatalogue);
+    expect((await read(second, v4('windows'))).live).toEqual(chosen);
+    expect((await read(second, v4('iphone'))).live).toEqual({ ...liveDefaults, verbosity: 'high' });
+    expect((JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!) as { shared: Record<string, unknown> }).shared).not.toHaveProperty('live');
+
+    // A v3 client sees no Live fields and its edits keep them, even while it switches the device back to Realtime.
+    const older = await patch(second, v3('windows'), {
+      expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: 'realtime', voice: 'ash',
+    });
+    expect(older.statusCode).toBe(200);
+    expect(older.json()).not.toHaveProperty('live');
+    expect(older.json().options).not.toHaveProperty('live');
+    expect(await read(second, v4('windows'))).toMatchObject({ voice: 'ash', voiceModel: 'realtime', live: chosen });
+
+    const partial = await patch(second, v4('windows'), { expectedRevision: (await read(second, v4('windows'))).revision, live: { verbosity: null } });
+    expect(partial.json().live).toEqual({ ...chosen, verbosity: null });
+  });
+
+  it('saves nothing when a v4 Live setting cannot be applied, is unknown or is stale', async () => {
+    const { store, writeSpy } = createMemorySettingsStore();
+    const app = buildSettingsApp(store, true, backendCatalogue);
+    const start = await read(app, v4('iphone'));
+
+    for (const [live, setting] of [
+      [{ startupGreetingEnabled: true }, 'live.startupGreetingEnabled'],
+      [{ reasoningEffort: 'xhigh' }, 'live.reasoningEffort'],
+    ] as const) {
+      const refused = await patch(app, v4('iphone'), { expectedRevision: start.revision, live: { ...live, voice: 'cedar' } });
+      expect(refused.statusCode).toBe(422);
+      expect(refused.json()).toMatchObject({ error: 'voice_setting_unavailable', setting, current: { live: liveDefaults } });
+    }
+    for (const live of [{ speed: 1.1 }, { voice: 'nobody' }, {}]) {
+      expect((await patch(app, v4('iphone'), { expectedRevision: start.revision, live })).statusCode).toBe(400);
+    }
+    expect((await patch(app, v3('iphone'), { expectedRevision: start.revision, live: { voice: 'cedar' } })).statusCode).toBe(400);
+    const stale = await patch(app, v4('iphone'), { expectedRevision: 'f'.repeat(64), live: { voice: 'cedar' } });
+    expect(stale.statusCode).toBe(409);
+    expect(isVoiceSettingsResponseV4(stale.json().current)).toBe(true);
+    expect(writeSpy).not.toHaveBeenCalled();
+
+    // Without the Live route no effort is on offer, so none can be saved.
+    const without = buildSettingsApp(createMemorySettingsStore().store, false, backendCatalogue);
+    const unavailable = await read(without, v4('iphone'));
+    expect(unavailable.options.live.reasoningEfforts).toEqual([]);
+    expect((await patch(without, v4('iphone'), { expectedRevision: unavailable.revision, live: { reasoningEffort: 'low' } })).statusCode).toBe(422);
+  });
+
   it('refuses Live while it is unavailable, saves nothing, and never reports a stored Live choice as Realtime', async () => {
     const { store, map, writeSpy } = createMemorySettingsStore();
     const app = buildSettingsApp(store, false);
@@ -761,7 +841,7 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(v2).not.toHaveProperty('voiceModel');
     expect(v1.options).not.toHaveProperty('voiceModels');
 
-    for (const url of ['/settings/voice?version=3', '/settings/voice?scope=shared&version=3', '/settings/voice?scope=windows&version=4']) {
+    for (const url of ['/settings/voice?version=3', '/settings/voice?scope=shared&version=3', '/settings/voice?scope=windows&version=5', '/settings/voice?version=4', '/settings/voice?scope=shared&version=4']) {
       expect((await plainApp.inject({ method: 'GET', url, headers: ownerHeaders })).statusCode).toBe(400);
     }
     expect((await patch(plainApp, '/settings/voice?scope=shared&version=3', { expectedRevision: v1.revision, voiceModel: 'live' })).statusCode).toBe(400);
