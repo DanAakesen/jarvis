@@ -388,6 +388,45 @@ final class FactoryOverviewTests: XCTestCase {
         try check(current, after: 31 * 60, line: old)
     }
 
+    func testFailedAndPausedTasksNeverReadAsQuietAndAreCountedBeyondTheFiveRows() throws {
+        func factory(_ records: [FactoryTaskRecord]) -> JarvisFactoryWidgetData {
+            JarvisWidgetBuilder.factory(
+                now: checkedAt, calendar: .current, language: .default, tasks: records, confirmations: [],
+                decisions: JarvisDeliveryWidgetData(
+                    generatedAt: checkedAt, needsDan: 0, working: 0, queued: 0, done: 0, items: []
+                )
+            )
+        }
+        func line(_ data: JarvisFactoryWidgetData, asOf: String? = nil) -> String? {
+            JarvisWidgetPhrase.factoryAttention(data, asOf: asOf, language: .default)
+        }
+        let paused = try (1...6).map { try task("paused\($0)", state: "Paused") }
+        let crashed = try task("crashed", state: "NeedsAttention", ended: "\"crashed\"")
+
+        var data = factory(paused)
+        XCTAssertEqual(data.tasks.count, 5)
+        XCTAssertEqual(data.count(.waiting), 6)
+        XCTAssertEqual(line(data), "6 waiting")
+
+        data = factory(paused + [crashed])
+        XCTAssertEqual(line(data), "1 failed")
+        XCTAssertEqual(line(data, asOf: "As of 12:00"), "1 failed \u{00b7} As of 12:00")
+        data.awaiting = 2
+        XCTAssertEqual(line(data), "2 need you")
+        XCTAssertNil(line(factory([])))
+
+        // A snapshot stored before the total existed still decodes and counts its rows.
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(factory(paused))) as? [String: Any]
+        )
+        object["waiting"] = nil
+        let old = try JSONDecoder().decode(
+            JarvisFactoryWidgetData.self, from: JSONSerialization.data(withJSONObject: object)
+        )
+        XCTAssertNil(old.waiting)
+        XCTAssertEqual(line(old), "5 waiting")
+    }
+
     func testASnapshotWrittenBeforeTheDeliverySectionStillDecodes() throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

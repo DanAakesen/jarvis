@@ -205,6 +205,20 @@ public enum JarvisWidgetPhrase {
         return "\(needsYou(count, language: language)) \u{00b7} \(asOf)"
     }
 
+    /// The Factory's one line on the Lock Screen: decisions first, else failed tasks, else paused or stuck ones. Nil
+    /// only while the figures are current and there is none of the three.
+    public static func factoryAttention(
+        _ data: JarvisFactoryWidgetData, asOf: String?, language: JarvisAppLanguage
+    ) -> String? {
+        let decisions = data.count(.awaiting), failed = data.count(.failed), waiting = data.count(.waiting)
+        guard decisions == 0, failed + waiting > 0 else {
+            return decisionLine(decisions, asOf: asOf, language: language)
+        }
+        let name: JarvisWidgetCopy = failed > 0 ? .failed : .waiting
+        let line = "\(failed > 0 ? failed : waiting) \(name.text(language: language).lowercased())"
+        return asOf.map { "\(line) \u{00b7} \($0)" } ?? line
+    }
+
     /// The Home "Now" phrase: what needs you first, then runs in progress, otherwise "All quiet".
     public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
         if data.approvals > 0 { return needsYou(data.approvals, language: language) }

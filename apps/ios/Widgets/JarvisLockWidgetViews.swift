@@ -99,7 +99,7 @@ struct JarvisLockTasksWidgetView: View {
     }
 }
 
-/// The Factory: how many run, how many wait for you, and the pull request that is ready.
+/// The Factory: how many run, what needs attention, and the pull request that is ready.
 struct JarvisLockFactoryWidgetView: View {
     let entry: JarvisWidgetEntry
 
@@ -137,10 +137,10 @@ struct JarvisLockFactoryWidgetView: View {
         return "\(JarvisWidgetCopy.factory.text(language: language)) \u{00b7} \(data.count(.running)) \(running)"
     }
 
-    /// What waits for you; "All quiet" only while the figures are current.
+    /// "All quiet" only while the figures are current and nothing waits, failed or is stuck.
     private func second(_ data: JarvisFactoryWidgetData, stale: Bool) -> String {
         let age = JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
-        return JarvisWidgetPhrase.decisionLine(data.count(.awaiting), asOf: age, language: entry.language)
+        return JarvisWidgetPhrase.factoryAttention(data, asOf: age, language: entry.language)
             ?? JarvisWidgetCopy.allQuiet.text(language: entry.language)
     }
 }

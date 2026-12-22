@@ -257,6 +257,9 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     public var awaiting: Int
     public var review: Int
     public var failed: Int
+    /// Every paused or technically stopped task, also beyond the stored rows. Absent in snapshots written before it
+    /// was stored; those only have the rows to count.
+    public var waiting: Int?
     /// Tasks finished on each of the last seven days, oldest first.
     public var doneLast7Days: [Int]
     public var tasks: [Task]
@@ -269,6 +272,7 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         awaiting: Int,
         review: Int,
         failed: Int,
+        waiting: Int? = nil,
         doneLast7Days: [Int],
         tasks: [Task]
     ) {
@@ -280,6 +284,7 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         self.awaiting = max(awaiting, 0)
         self.review = max(review, 0)
         self.failed = max(failed, 0)
+        self.waiting = waiting.map { max($0, 0) }
         let tail = Array(doneLast7Days.map { max($0, 0) }.suffix(days))
         self.doneLast7Days = Array(repeating: 0, count: days - tail.count) + tail
         self.tasks = Array(tasks.prefix(5))
@@ -294,7 +299,7 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         case .awaiting: awaiting
         case .review: review
         case .failed: failed
-        case .waiting: tasks.filter { $0.status == .waiting }.count
+        case .waiting: waiting ?? tasks.filter { $0.status == .waiting }.count
         }
     }
 }

@@ -3,7 +3,7 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-private let statusOrder: [JarvisFactoryWidgetData.Status] = [.running, .awaiting, .review, .failed]
+private let statusOrder: [JarvisFactoryWidgetData.Status] = [.running, .awaiting, .review, .failed, .waiting]
 
 /// "As of 12:00" once the figures are not current.
 private func asOf(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry) -> String? {
@@ -27,14 +27,15 @@ private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy
     }
 }
 
-/// Status list (small): four rows with a dot, label and count.
+/// Status list (small): five rows with a dot, label and count.
 struct JarvisFactoryStatusWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
-            VStack(alignment: .leading, spacing: 6) {
+            // The rows spread over the height; the small gap lets all five fit the smallest widget.
+            VStack(alignment: .leading, spacing: 2) {
                 JarvisWidgetHeader(
                     title: JarvisWidgetCopy.factory.text(language: language),
                     trailing: asOf(data, stale: stale, entry: entry)

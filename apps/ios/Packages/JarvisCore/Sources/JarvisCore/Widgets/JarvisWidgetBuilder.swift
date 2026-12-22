@@ -117,7 +117,7 @@ public enum JarvisWidgetBuilder {
         func agentName(_ agent: FactoryAgent) -> String { agent == .codex ? "Codex" : "Copilot" }
 
         var rows: [JarvisFactoryWidgetData.Task] = []
-        var running = 0, awaiting = 0, review = 0, failed = 0
+        var running = 0, awaiting = 0, review = 0, failed = 0, waiting = 0
 
         for confirmation in confirmations {
             awaiting += 1
@@ -144,8 +144,10 @@ public enum JarvisWidgetBuilder {
                 // Its decision row already shows it, with what Dan has to do.
                 break
             case .needsAttention:
+                waiting += 1
                 rows.append(.init(id: task.id, title: task.title, detail: task.activity ?? text(.waiting), status: .waiting))
             case .paused:
+                waiting += 1
                 rows.append(.init(id: task.id, title: task.title, detail: task.activity ?? text(.paused), status: .waiting, action: .resume))
             case .running, .pauseRequested, .ready:
                 if let pullRequest = task.pullRequest {
@@ -185,6 +187,7 @@ public enum JarvisWidgetBuilder {
             awaiting: awaiting,
             review: review,
             failed: failed,
+            waiting: waiting,
             doneLast7Days: days.map { day in finished.filter { calendar.isDate($0, inSameDayAs: day) }.count },
             tasks: rows.enumerated().sorted {
                 let (left, right) = (order[$0.element.status] ?? 9, order[$1.element.status] ?? 9)
