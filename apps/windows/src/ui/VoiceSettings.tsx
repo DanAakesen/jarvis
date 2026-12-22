@@ -369,7 +369,7 @@ export function VoiceServerSettings({
   const currentNoiseUnavailable = noiseEditable && !noiseChoices.includes(state.noiseReduction);
   const onlyLiveVoice = liveOptions?.voices.length === 1 ? liveOptions.voices[0] : undefined;
   const speedOption = state.options.speed;
-  const saveLabel = view.saving || hasDraft ? "Saving…" : view.error ? "Last change not confirmed" : view.replaced ? "A change was not saved" : "Saved automatically";
+  const saveLabel = view.saving || hasDraft ? "Saving…" : view.error ? "A change was not confirmed" : view.replaced ? "A change was not saved" : "Saved automatically";
   const problem = view.error || readError;
   const shares = state.voiceModelShared !== undefined;
   const locked = refreshing || !shares;

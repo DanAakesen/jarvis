@@ -684,6 +684,42 @@ test("A choice queued behind a lost answer keeps what iPhone saved, and is sent 
   }
 });
 
+test("A failed save blocks only the settings it sent: other queued picks are saved, and nothing more is written for the failed ones", async () => {
+  const failed = name => `^Not saved: Voice → ${name}\\. Jarvis returned HTTP 500\\.`;
+  const speed = ["speed", 1.25];
+  for (const [queued, phone, failures, sent, shown, error, replaced] of [
+    [[speed], null, 1, [{ voice: "marin" }, { speed: 1.25 }], ["marin", 1.25], `${failed("Marin")}$`, /^$/],
+    [[speed], { speed: 1.5 }, 1, [{ voice: "marin" }], ["marin", 1.5], failed("Marin"), /Speed/],
+    [[speed], null, 2, [{ voice: "marin" }, { speed: 1.25 }], ["marin", 1], `${failed("Marin")} Not saved: Speed → 1\\.25×\\. `, /^$/],
+    // A newer pick for the failed setting is not written while the first save is uncertain; it is the one named.
+    [[["voice", "cedar"]], null, 1, [{ voice: "marin" }], ["marin", 1], failed("Cedar"), /^$/],
+    [[["voice", "cedar"], speed], null, 1, [{ voice: "marin" }, { speed: 1.25 }], ["marin", 1.25], `${failed("Cedar")}$`, /^$/],
+  ]) {
+    const patches = [];
+    let saver, server;
+    ({ server, saver } = autoSave(v4State, {
+      iphone: ["voice"],
+      request: async (answering, operation, input) => {
+        if (operation !== "saveVoiceSettings") return answering.request(operation, input);
+        const { expectedRevision: _revision, version: _version, ...patch } = input;
+        patches.push(patch);
+        if (patches.length > failures) return answering.request(operation, input);
+        await null;
+        if (patches.length === 1) {
+          for (const pick of queued) saver.edit(...pick);
+          if (phone) answering.elsewhere(phone);
+        }
+        throw new Error("Jarvis returned HTTP 500.");
+      },
+    }));
+    saver.edit("voice", "marin");
+    await saver.settled();
+    assert.deepEqual([patches, server.get().voice, server.get().speed], [sent, ...shown]);
+    assert.match(saver.get().error, new RegExp(error));
+    assert.match(saver.get().replaced, replaced);
+  }
+});
+
 test("A pick queued behind a reselection that was never accepted keeps what iPhone shared, at the value shown here", async () => {
   const separateModel = { ...v4State, voiceModelShared: false };
   for (const [initial, first, later, shared, notice] of [

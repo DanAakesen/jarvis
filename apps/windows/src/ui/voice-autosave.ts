@@ -87,6 +87,11 @@ export function createVoiceAutoSave(options: {
     update({ profile });
   }
 
+  /** Adds to what is already reported, so a later save cannot hide an earlier failure. A new pick clears it. */
+  function report(error: string) {
+    update({ error: view.error ? `${view.error} ${error}` : error });
+  }
+
   function reset(error = "") {
     generation++;
     clearTimeout(timer);
@@ -111,7 +116,7 @@ export function createVoiceAutoSave(options: {
     const profile = view.profile;
     const names = profile ? describeStagedVoiceChanges(profile, { ...draft.get(), baseRevision: profile.revision }) : "";
     draft.set({});
-    update({ error: names ? `${label}: ${names}. ${reason}` : reason });
+    report(names ? `${label}: ${names}. ${reason}` : reason);
   }
 
   /** Removes delivered or refused changes, keeping a setting that was changed again meanwhile. */
@@ -163,7 +168,7 @@ export function createVoiceAutoSave(options: {
       }
       if (unsupported.length) {
         forget(unsaved, unsupported);
-        update({ error: `Not saved. ${[...new Set(reasons)].join(" ")}` });
+        report(`Not saved. ${[...new Set(reasons)].join(" ")}`);
       }
       const { payload } = buildVoiceSavePayload(profile, sending);
       if (!payload) continue;
@@ -201,7 +206,7 @@ export function createVoiceAutoSave(options: {
         if (field && fields.includes(field)) {
           forget(sending, [field]);
           rebase(latest);
-          update({ error: `${message} That change was not saved.` });
+          report(`${message} That change was not saved.`);
           continue;
         }
         confirm(latest);
@@ -245,15 +250,21 @@ export function createVoiceAutoSave(options: {
         const unsure = fields.filter(field => readDifferently(profile, field) && queued[field] !== undefined);
         if (unsure.length) {
           const picks: VoiceSettingsDraft = Object.fromEntries(unsure.map(field => [field, queued[field]]));
-          update({ error: `Not saved: ${describeStagedVoiceChanges(latest, picks)}. Jarvis did not confirm the save before it, so pick it again.` });
+          report(`Not saved: ${describeStagedVoiceChanges(latest, picks)}. Jarvis did not confirm the save before it, so pick it again.`);
           forget(queued, unsure);
         }
         // The readback may also hold newer choices from iPhone; this PC's own write is not one of them.
         rebase(latest, applyVoicePayload(profile, payload));
         continue;
       }
-      confirm(latest);
-      return abandon(outcome.error, outcome.label);
+      // A sent setting may not be settled, so nothing more is written for it, including a newer pick. Other picks are still saved.
+      const picks = draft.get();
+      const failed = describeStagedVoiceChanges(latest, Object.fromEntries(fields.map(field => [field, picks[field]])));
+      forget(picks, fields);
+      // The full readback text names every value, which those later saves may change.
+      const reason = changedVoiceFields(latest, draft.get()).length ? message : outcome.error;
+      report(failed ? `${outcome.label}: ${failed}. ${reason}` : reason);
+      rebase(latest, profile);
     }
   }
 
