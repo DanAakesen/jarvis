@@ -16,7 +16,7 @@
 // (all work, one uniquely named item) go through the page's `jarvisLive` controls, and a line whose name is shared offers no single stop: only Stop all names it. The microphone is
 // the only mute (`mute`): it disables the outgoing track on this device and nothing else, so Jarvis's voice keeps playing, typing keeps reaching the call and no work is touched.
 import { deviceEffects, executorOf } from "./live-wire.mjs";
-import { briefingCallRefusals } from "./home-briefing-wire.mjs";
+import { briefingCallNotices, briefingCallRefusals } from "./home-briefing-wire.mjs";
 import { lateReceiptType, refusals, validReady, validReplyUnavailable } from "./voice-text-wire.mjs";
 
 export const liveMessages = Object.freeze({
@@ -26,8 +26,8 @@ export const liveMessages = Object.freeze({
   ending: "Live is still ending the last call. Try again in a moment.",
   ended: "The Live call ended unexpectedly.",
   // The call about a Home message is open and the host withheld the FIRST question it met, before Jarvis answered: the call stays up, and the next question is asked without the message.
-  briefingStale: "That Home message has changed, so Jarvis did not answer. Ask again to go on without it, or start a call from Home.",
-  briefingUnavailable: "Jarvis cannot use that Home message right now, so it did not answer. Ask again to go on without it, or start a call from Home.",
+  briefingStale: briefingCallNotices.stale,
+  briefingUnavailable: briefingCallNotices.unavailable,
   // Another device started its own Live call, which the server allows once per person. A calm notice, never an error.
   replaced: "Live moved to your other device, so this call ended here.",
   confirm: "Could not confirm the end of voice.",
