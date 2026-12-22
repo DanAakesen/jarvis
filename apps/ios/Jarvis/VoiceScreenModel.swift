@@ -129,6 +129,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// True after a start was refused (Live 1.2 chosen but not available, or the setting could not be read). Coming back
     /// to the app never retries it: a start is only ever Dan's tap, with a fresh read.
     private var startRefused = false
+    /// True when that refused start had a Home message staged and dropped it. The screen's Start voice again then says it
+    /// starts without the message (`retryStartsWithoutHomeMessage`) instead of implying the message is still waiting.
+    private var refusedStartDroppedHomeMessage = false
     /// True from Dan's End until the next start of his own. A recovery that was decided before End arrived, or a
     /// screen that comes back to the front afterwards, starts nothing (`VoiceRecovery`).
     private var endedByDan = false
@@ -187,9 +190,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// is ever inferred for it later.
     private var stagedLaunchOrigin: VoiceHeldPress.LaunchOrigin?
     /// The Home message Dan opened Voice from, staged by Home just before it opens Voice and taken once by a Live call's
-    /// start: its id and revision, never its text. A Realtime call, the Watch and CarPlay never take it. A start that was
-    /// refused before any call kept it for Start voice again, as for the originating Chat; a Live start that took it has
-    /// spent it. Leaving Voice or the session, or Dan's End, drops it, so it is never offered later or to another call.
+    /// start: its id and revision, never its text, and only the message Home was showing as selected and current. A
+    /// Realtime call, the Watch and CarPlay never take it. A start that was refused before any call spends it too, as does
+    /// a Live start that took it: Start voice again is a plain call and says so, because the message may be another by
+    /// then. Leaving Voice or the session, or Dan's End, drops it, so it is never offered later or to another call.
     private var stagedHomeBriefing: JarvisHomeBriefingRef?
     /// The originating Chat of the running call, copied onto every press made in it.
     private var callLaunchOrigin: VoiceHeldPress.LaunchOrigin?
@@ -507,6 +511,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal or a
         // failed read starts no call at all: nothing falls back to the other voice.
         startRefused = false
+        refusedStartDroppedHomeMessage = false
         if !fromCarPlay && resolvingModel {
             let route = await startResolver.resolve(read: { try await Self.readVoiceSettings() })
             // nil: another tap is already waiting for the answer, or End came first. The answer belongs to no start.
@@ -659,11 +664,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// No call starts: the screen says why, offers Start voice again (which reads the setting again), and no provider is
     /// opened and no microphone is taken. Dan chooses the other voice in Settings or tries again. The Chat that opened
     /// Voice stays staged for that retry; a camera chosen for the call does not, because sharing is only ever chosen for
-    /// the call that starts.
+    /// the call that starts, and neither does a Home message: the retry reads the setting afresh, can come much later, and
+    /// is a plain call that says so (`retryStartsWithoutHomeMessage`).
     private func refuseStart(_ reason: VoiceStartRefusal) {
         callModel = .realtime
         liveTracking = false
         startRefused = true
+        refusedStartDroppedHomeMessage = stagedHomeBriefing != nil
+        stagedHomeBriefing = nil
         startsWithCamera = false
         errorMessage = switch reason {
         case .liveUnavailable: VoiceModelCopy.startLiveUnavailable
@@ -929,6 +937,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             microphoneFailed: microphoneDenied, microphoneAccessOff: microphoneAccessOff, signInRequired: signInRequired)
     }
 
+    /// The failure's Start voice again opens a plain call, without the Home message Dan opened Voice for: the host refused
+    /// that message, or the start was refused with it staged and dropped it. The screen says so on the button, so no other
+    /// start (a Realtime call, CarPlay, a fresh tap, any other failure) implies it carries a message.
+    var retryStartsWithoutHomeMessage: Bool {
+        voiceState == .failed && ((callModel == .live && live.refusedHomeBriefing) || refusedStartDroppedHomeMessage)
+    }
+
     func toggleSpeaker() {
         guard isAudioReady, canUseControls else { return }
         let session = AVAudioSession.sharedInstance()
@@ -1056,6 +1071,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         microphoneDenied = false
         signInRequired = false
         startRefused = false
+        refusedStartDroppedHomeMessage = false
         voiceState = .idle
         refreshMicrophonePermissionState()
     }
@@ -1089,6 +1105,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let cancelledStart = isStarting || cancelledResolution || startRefused
         if startRefused {
             startRefused = false
+            refusedStartDroppedHomeMessage = false
             errorMessage = nil
         }
         sessionGeneration += 1
@@ -1554,11 +1571,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// What Voice says about the camera or screen Dan asked for last in a Live call, when something needs saying.
     var liveSourceNotice: LiveVoiceSourceNotice? { callModel == .live ? live.sourceNotice : nil }
 
-    /// The Home message this Live call was opened for changed or went before Dan's first ask, so the host withheld that
-    /// ask. Shown while the call is open, until he dismisses it; nothing asks again or replays the message.
+    /// The Home message this Live call was opened for changed or went, and the host said so for Dan's first ask: it was
+    /// withheld before it was sent, or it was sent and got no answer. Shown while the call is open, until he dismisses it;
+    /// nothing asks again, replays the message or swaps another in.
     var liveBriefingNotice: String? {
-        guard callModel == .live, live.isRunning, let status = live.briefingNotice else { return nil }
-        return LiveVoiceCopy.briefingNotice(status)
+        guard callModel == .live, live.isRunning, let notice = live.briefingNotice else { return nil }
+        return LiveVoiceCopy.briefingNotice(notice)
     }
 
     func dismissLiveBriefingNotice() {

@@ -75,22 +75,30 @@ enum LiveVoiceCopy {
         case .replaced: "A newer Live call took this call's place. Start again to continue."
         case .dropped: "The connection dropped. Start again to continue."
         case .ended: "The call ended."
-        case .briefingStale: "That Home message changed, so no call started. Start voice again for a call without it."
-        case .briefingUnavailable:
-            "That Home message is not available, so no call started. Start voice again for a call without it."
+        case .briefingStale: "That Home message changed, so no call started."
+        case .briefingUnavailable: "That Home message is not available, so no call started."
         }
     }
 
+    /// The action under a refused Home message, and under a start that was refused with one staged: Start voice again
+    /// would open a plain call, and the label says so.
+    static let startWithoutMessage = "Start without the message"
+
     static let dismissNotice = "Dismiss"
 
-    /// The host withheld Dan's first ask because the Home message the call was opened for changed or went. The call is
-    /// open and listening; what he asked was not sent, and only a new call from Home gets the message back. A message
-    /// that was taken has nothing to say.
-    static func briefingNotice(_ status: VoiceHomeBriefingStatus) -> String? {
-        switch status {
-        case .bound: nil
-        case .stale: "Your question was not sent: that Home message changed. Start a new call from Home for the current one."
-        case .unavailable: "Your question was not sent: that Home message is not available. Start a new call from Home."
+    /// The call is open and listening, and what Dan asked first did not get the Home message the call was opened for,
+    /// because it changed or went. Which of the two it was matters: a question that was not sent can simply be asked
+    /// again, one that was sent got no answer. The next ask runs without the message, and only a new call from Home gets
+    /// a current one. A message that was taken has nothing to say.
+    static func briefingNotice(_ notice: LiveBriefingNotice) -> String? {
+        switch notice {
+        case .notSent(.bound), .interrupted(.bound): nil
+        case .notSent(.stale): "Your question was not sent: that Home message changed. Start a new call from Home for the current one."
+        case .notSent(.unavailable): "Your question was not sent: that Home message is not available. Start a new call from Home."
+        case .interrupted(.stale):
+            "Your question was sent, but that Home message changed, so it was not answered. Ask again without it, or start a new call from Home."
+        case .interrupted(.unavailable):
+            "Your question was sent, but that Home message is not available, so it was not answered. Ask again without it, or start a new call from Home."
         }
     }
 }

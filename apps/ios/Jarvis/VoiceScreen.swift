@@ -607,7 +607,7 @@ struct VoiceScreenView: View {
     private var errorActionTitle: String? {
         switch model.failureAction {
         case .openSettings: return voice(.openSettings)
-        case .startAgain: return voice(.startVoiceAgain)
+        case .startAgain: return model.retryStartsWithoutHomeMessage ? LiveVoiceCopy.startWithoutMessage : voice(.startVoiceAgain)
         case .none: return nil
         }
     }

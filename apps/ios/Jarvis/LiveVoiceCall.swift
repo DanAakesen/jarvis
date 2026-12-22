@@ -22,6 +22,13 @@ struct LiveVoiceSourceNotice: Equatable {
     let isProblem: Bool
 }
 
+/// The Home message a running Live call was opened for is lost, and where Dan's first ask stood when it was: `notSent` is
+/// that ask withheld before it left, `interrupted` is that ask already sent and given no answer. The status is why.
+enum LiveBriefingNotice: Equatable {
+    case notSent(VoiceHomeBriefingStatus)
+    case interrupted(VoiceHomeBriefingStatus)
+}
+
 /// The Live 1.2 call behind the Voice screen, used when the server's Voice model is Live. It is the same call Voice
 /// always starts: nothing connects until the usual Voice button is pressed, a fall back never starts Realtime, and a
 /// Realtime call is never running beside it. The model owns the one `LiveEntryCall`, the host's receipt timer, the check
@@ -49,9 +56,10 @@ final class LiveVoiceCall {
     private(set) var failure: LiveVoiceFailure?
     private(set) var isPreparing = false
     private(set) var movedToChat = false
-    /// The Home message the call was opened for had changed or gone by Dan's first ask, so the host withheld that ask. Set
-    /// from the host's own frame, until Dan dismisses it or the next call starts. A message that was taken shows nothing.
-    private(set) var briefingNotice: VoiceHomeBriefingStatus?
+    /// The Home message the call was opened for had changed or gone, and the host said so for Dan's first ask: either that
+    /// ask was withheld before it was sent, or it was sent and then interrupted (`LiveBriefingNotice`). Set from the host's
+    /// own frames, the first loss only, until Dan dismisses it or the next call starts. A message that was taken shows nothing.
+    private(set) var briefingNotice: LiveBriefingNotice?
     /// Moves each time the system's broadcast sheet is asked for; Voice presents it.
     private(set) var broadcastPickerToken = 0
     private var revision = 0
@@ -334,7 +342,8 @@ final class LiveVoiceCall {
         refresh(force: true)
     }
 
-    /// Dan dismisses the notice that his first ask was withheld. The call goes on, and the message does not come back.
+    /// Dan dismisses the notice that his first ask was withheld or interrupted. The call goes on, and the message does not
+    /// come back.
     func dismissBriefingNotice() {
         guard briefingNotice != nil else { return }
         briefingNotice = nil
@@ -501,7 +510,11 @@ final class LiveVoiceCall {
         case .homeBriefing(let status):
             // The host answers the first ask once. A message that was taken says nothing. One that changed or went by then
             // withheld the ask, and the call stays open: the notice stays until Dan dismisses it, and the message is spent.
-            if status != .bound { briefingNotice = status }
+            if status != .bound { briefingNotice = .notSent(status) }
+        case .homeBriefingInterrupted(let status):
+            // The ask was sent with the message and the message went while it ran: the call stays open and usable, nothing
+            // is asked again or swapped, and Dan is told that his question got no answer.
+            briefingNotice = .interrupted(status)
         case .releaseShare(.screen), .shareRefused(.screen, _):
             // The share is over for any reason: the frames stop, and the system's recording ends with them. A request for
             // the screen that Dan has made since, and that is still being made ready, is not touched.

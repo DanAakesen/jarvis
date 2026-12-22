@@ -251,9 +251,13 @@ public enum LivePeerEvent: Equatable, Sendable {
     case stopResult(LiveStopTarget, LiveControlResult)
     /// The relay saved a typed message. Saved only: it says nothing about Jarvis hearing or answering it.
     case typedSaved(text: String, messageID: String)
-    /// What the host did with the Home message the call was opened with, said once with Dan's first ask. See
-    /// `LivePeerSession.homeBriefingStatus`.
+    /// What the host did with the Home message the call was opened with, said once with Dan's first ask. `stale` or
+    /// `unavailable` here means that ask was withheld before it was sent. See `LivePeerSession.homeBriefingStatus`.
     case homeBriefing(VoiceHomeBriefingStatus)
+    /// The host handed Dan's first ask over with the message (`homeBriefing(.bound)`) and then lost the message while that
+    /// ask was running: the question was sent and got no answer, the model said nothing and the call goes on. Told once,
+    /// only ever as `stale` or `unavailable`, and only after `bound`.
+    case homeBriefingInterrupted(VoiceHomeBriefingStatus)
     /// Live received a saved message. Only the host's `typedReachedLive` evidence produces this; a receipt never does.
     case typedReachedLive(messageID: String)
 }
@@ -331,11 +335,15 @@ public final class LivePeerSession {
     /// told, one per message, each under its own conversation. A notice outlives the call that told it and leaves only by
     /// `supersedeReplyNotice` or `dismissReplyNotice`; a later press, an edit, a new call and speech never remove or move it.
     public private(set) var typedReplyNotices: [LiveReplyNotice] = []
-    /// The Home message this call's offer named, by id and revision, once the host answered it. It is nil for a call that
-    /// was not opened for one, and it is never sent again: a reconnect or a new call starts with none.
+    /// The Home message this call's offer named, by id and revision, while the host may still say something about it. It
+    /// is nil for a call that was not opened for one, and it is never sent again: a reconnect or a new call starts with
+    /// none. It is cleared when the host says the message is lost (`stale` or `unavailable`, however late), so nothing
+    /// later can replay or replace it.
     public private(set) var homeBriefing: JarvisHomeBriefingRef?
-    /// What the host said of that message with Dan's first ask, told once. `stale` and `unavailable` mean the ask ran
-    /// without it and the model said nothing; the ref is spent, and only a new call from a current message gets it back.
+    /// What the host last said of that message, told for Dan's first ask. `bound` is the first ask handed over with it.
+    /// `stale` and `unavailable` are final and the first one stands: before the ask was sent the ask was withheld, and
+    /// after `bound` (the host's late word) the ask was interrupted. Either way the model said nothing, the call goes on
+    /// and only a new call from a current message gets the message back.
     public private(set) var homeBriefingStatus: VoiceHomeBriefingStatus?
     /// Lookups whose finish never arrived and whose own Stop was answered `nothing_running`: no longer running, outcome
     /// unknown, oldest first. Not in `hostLookups` and not in `retainedWork`.
@@ -576,7 +584,8 @@ public final class LivePeerSession {
                 }
                 stagedLaunchOrigin = nil
                 // The message Dan opened this conversation for stays with the conversation: a call resumed on the same host
-                // session (the offer of a reconnect carries none) still owes him the notice if the first ask finds it spent.
+                // session (the offer of a reconnect carries none) still owes him the notice if the first ask finds it spent, and
+                // that also holds when the host says it after `bound`. A message already lost stays cleared and its word stands.
                 let resumedBriefing = briefing == nil && knownSession == ready.jarvisSessionId
                 // From here the call's end, if resumable, stays open until the host gives up resuming.
                 endOffered = false
@@ -789,11 +798,22 @@ public final class LivePeerSession {
             // is never forwarded, and the speech stays unknown.
             onEvent(.replyUnavailable(typedReplyNotices[typedReplyNotices.count - 1]))
         case let .homeBriefing(status):
-            // Only a call that was opened with a message hears of it, once: the host sends nothing for a call that carried
-            // none, and a second word would only repeat the first. The notice for a spent message is the app's to show.
-            guard homeBriefing != nil, homeBriefingStatus == nil else { return }
-            homeBriefingStatus = status
-            onEvent(.homeBriefing(status))
+            // Only a call that was opened with a message, and whose message is not yet lost, hears of it: the host sends
+            // nothing for a call that carried none, and a word after the first loss only repeats it. `bound` is not final:
+            // a message that goes after the ask was handed over arrives as `stale` or `unavailable` right behind it, also
+            // on a call resumed since, and supersedes it exactly once. The notice is the app's to show.
+            guard homeBriefing != nil else { return }
+            switch status {
+            case .bound:
+                guard homeBriefingStatus == nil else { return }
+                homeBriefingStatus = .bound
+                onEvent(.homeBriefing(.bound))
+            case .stale, .unavailable:
+                let afterDispatch = homeBriefingStatus == .bound
+                homeBriefingStatus = status
+                homeBriefing = nil
+                onEvent(afterDispatch ? .homeBriefingInterrupted(status) : .homeBriefing(status))
+            }
         case let .inputTextReceipt(clientMessageID, status):
             typed.receive(message)
             // Only a press of this call settles: a hold carries the call it was pressed in.

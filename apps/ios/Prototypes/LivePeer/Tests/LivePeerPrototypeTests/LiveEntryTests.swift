@@ -459,6 +459,104 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertFalse(plain.events.contains { if case .homeBriefing = $0 { true } else { false } })
     }
 
+    private func briefingFrame(_ status: String) -> String {
+        #"{"type":"jarvis.voice.home_briefing","status":"\#(status)"}"#
+    }
+
+    private func briefingEvents(_ rig: Rig) -> [LivePeerEvent] {
+        rig.events.filter {
+            switch $0 {
+            case .homeBriefing, .homeBriefingInterrupted: true
+            default: false
+            }
+        }
+    }
+
+    /// `losses` is how many times the connection was lost and resumed: each reports a resumable end and the call goes on.
+    private func callStaysOpen(_ rig: Rig, _ why: String, losses: Int = 0) {
+        XCTAssertEqual(rig.session.phase, .live, why)
+        XCTAssertEqual(rig.events.filter { if case .ended = $0 { true } else { false } }.count, losses, why)
+        XCTAssertFalse(rig.events.contains { if case .fellBack = $0 { true } else { false } }, why)
+    }
+
+    func testAMessageThatGoesAfterTheAskWasSentIsToldOnceAsInterruptedAndTheCallStaysOpen() async {
+        let ref = JarvisHomeBriefingRef(id: "brief-1", revision: "r7")
+        for late: VoiceHomeBriefingStatus in [.stale, .unavailable] {
+            let name = late.rawValue
+            let other: VoiceHomeBriefingStatus = late == .stale ? .unavailable : .stale
+            let rig = await Rig.live(homeBriefing: ref)
+            rig.deliverTyped(briefingFrame("bound"))
+            XCTAssertEqual(rig.session.homeBriefingStatus, .bound, name)
+            XCTAssertEqual(rig.session.homeBriefing, ref, "\(name): bound is not final, the host may still say more")
+
+            rig.deliverTyped(briefingFrame(name))
+            XCTAssertEqual(rig.session.homeBriefingStatus, late, name)
+            XCTAssertNil(rig.session.homeBriefing, "\(name): the message is spent")
+
+            // Duplicates, the other loss and a later bound all repeat or contradict the first terminal word: none is told.
+            rig.deliverTyped(briefingFrame(name))
+            rig.deliverTyped(briefingFrame(other.rawValue))
+            rig.deliverTyped(briefingFrame("bound"))
+            XCTAssertEqual(rig.session.homeBriefingStatus, late, "\(name): the first terminal word stands")
+            XCTAssertEqual(briefingEvents(rig), [.homeBriefing(.bound), .homeBriefingInterrupted(late)], name)
+            callStaysOpen(rig, name)
+            XCTAssertEqual(rig.broker.briefings.count, 1, "\(name): nothing is offered again")
+        }
+    }
+
+    func testAMessageThatGoesAfterTheAskWasSentIsToldOnceEvenWhenTheCallWasResumedInBetween() async {
+        let ref = JarvisHomeBriefingRef(id: "brief-1", revision: "r7")
+        for late: VoiceHomeBriefingStatus in [.stale, .unavailable] {
+            let name = late.rawValue
+            let rig = await Rig.live(homeBriefing: ref)
+            let before = rig.binding
+            rig.deliverTyped(briefingFrame("bound"))
+            rig.session.transportLost()
+            rig.broker.replies = [Rig.ready(epoch: 2)]
+            await rig.session.start()
+            XCTAssertEqual(rig.broker.briefings.count, 2, name)
+            XCTAssertNil(rig.broker.briefings[1], "\(name): the resumed offer carries no message, never a replay or another")
+            XCTAssertEqual(rig.session.homeBriefing, ref, name)
+            XCTAssertEqual(rig.session.homeBriefingStatus, .bound, name)
+
+            // The word of the connection that was lost is not the resumed call's.
+            rig.deliverTyped(briefingFrame(name), binding: before)
+            XCTAssertEqual(rig.session.homeBriefingStatus, .bound, name)
+
+            rig.deliverTyped(briefingFrame(name))
+            rig.deliverTyped(briefingFrame(name))
+            XCTAssertEqual(rig.session.homeBriefingStatus, late, name)
+            XCTAssertNil(rig.session.homeBriefing, name)
+            XCTAssertEqual(briefingEvents(rig), [.homeBriefing(.bound), .homeBriefingInterrupted(late)], name)
+            callStaysOpen(rig, name, losses: 1)
+
+            // A call resumed after the loss was told carries no message and owes nothing: a later word is not told again.
+            rig.session.transportLost()
+            rig.broker.replies = [Rig.ready(epoch: 3)]
+            await rig.session.start()
+            rig.deliverTyped(briefingFrame(name))
+            rig.deliverTyped(briefingFrame("bound"))
+            XCTAssertEqual(rig.session.homeBriefingStatus, late, "\(name): the first terminal word stands across resumes")
+            XCTAssertNil(rig.session.homeBriefing, name)
+            XCTAssertEqual(briefingEvents(rig), [.homeBriefing(.bound), .homeBriefingInterrupted(late)], name)
+            callStaysOpen(rig, name, losses: 2)
+        }
+    }
+
+    func testAMessageTheHostWithheldBeforeTheAskIsNeverToldAsInterrupted() async {
+        let ref = JarvisHomeBriefingRef(id: "brief-1", revision: "r7")
+        for late: VoiceHomeBriefingStatus in [.stale, .unavailable] {
+            let rig = await Rig.live(homeBriefing: ref)
+            rig.deliverTyped(briefingFrame(late.rawValue))
+            rig.deliverTyped(briefingFrame("bound"))
+            rig.deliverTyped(briefingFrame(late.rawValue))
+            XCTAssertEqual(briefingEvents(rig), [.homeBriefing(late)], "\(late): not sent, and told once")
+            XCTAssertEqual(rig.session.homeBriefingStatus, late)
+            XCTAssertNil(rig.session.homeBriefing)
+            callStaysOpen(rig, late.rawValue)
+        }
+    }
+
     func testStoppingTheChosenSourceWritesTheStoppedFrameForThatSourceAndOnlyThatSourceCanStartAgain() async throws {
         let rig = EntryRig()
         rig.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]

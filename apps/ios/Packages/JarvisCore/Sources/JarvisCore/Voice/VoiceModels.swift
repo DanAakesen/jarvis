@@ -156,8 +156,10 @@ public enum VoiceReplyUnavailableReason: String, Equatable, Sendable {
     case ambiguous
 }
 
-/// What became of the Home message a Live call was opened with, said once with Dan's first ask. `stale` and
-/// `unavailable` mean the message was not used for that ask and the model said nothing, so the phone tells him.
+/// What became of the Home message a Live call was opened with, said with Dan's first ask. `bound` is the ask handed over
+/// with the message. `stale` and `unavailable` mean the message was not used for that ask and the model said nothing, so
+/// the phone tells him: said alone, the ask was withheld before it was sent; said after `bound`, it was sent and got no
+/// answer.
 public enum VoiceHomeBriefingStatus: String, Equatable, Sendable {
     case bound
     case stale
