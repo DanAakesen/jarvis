@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { isFactoryOverview, type FactoryOverview } from '@jarvis/contracts';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardIssue, type FactoryBoardPullRequestSource } from './board.js';
+import type { DeployNeed } from './deploy-need.js';
 import { buildFactoryOverview, issuesNeedingEvidence, type IssueEvidence } from './overview.js';
 import { resolveRollout, rolloutGraceMs } from './rollout.js';
 import type { ReleaseViewRecords } from './release-view.js';
@@ -38,6 +39,7 @@ function overviewOf(options: {
   records?: ReleaseViewRecords;
   evidence?: Map<number, IssueEvidence>;
   actions?: Map<string, GitHubActionsDeploymentRun | null>;
+  deployNeeds?: Map<string, DeployNeed>;
   at?: number;
 }) {
   const clock = options.at ?? now;
@@ -48,6 +50,7 @@ function overviewOf(options: {
     ...buildFactoryOverview({
       board, milestones: new Map(), tasks: new Map(tasks.map((record) => [record.id, record])),
       evidence: options.evidence ?? new Map(), actions: options.actions ?? new Map(),
+      deployNeeds: options.deployNeeds ?? new Map(), defaultBranch: 'main',
       records: options.records ?? emptyRecords, now: clock, reason: 'request', reconciledAt: null,
     }),
     board,
@@ -64,8 +67,12 @@ function itemFor(overview: FactoryOverview, number: number) {
   return item;
 }
 
-const mergedEvidence = (readAt = now, mergedAt?: string): IssueEvidence => ({
-  pull: { number: 77, url: 'https://github.com/acme/app/pull/77', mergeSha: sha, ...(mergedAt ? { mergedAt } : {}) }, readAt, failed: false,
+const mergedEvidence = (readAt = now, mergedAt?: string, baseBranch: string | undefined = 'main'): IssueEvidence => ({
+  pull: {
+    number: 77, url: 'https://github.com/acme/app/pull/77', mergeSha: sha,
+    ...(mergedAt ? { mergedAt } : {}), ...(baseBranch ? { baseBranch } : {}),
+  },
+  readAt, failed: false,
 });
 
 describe('Factory overview tones and Dan actions', () => {
@@ -163,7 +170,7 @@ describe('Factory overview tones and Dan actions', () => {
     // Cancelled, stopped, expired, closed-pull-request and retries-used-up work is waiting on an agent: grey, honest and never dispatchable.
     for (const [number, headline] of [
       [1, 'The task was cancelled'], [2, 'Agent stopped without a pull request'], [3, 'Session expired'],
-      [4, 'Pull request closed without merging'], [6, 'Checks keep failing after the agent retried'],
+      [4, 'Pull request closed without merging'], [6, 'Checks are failing and the agent stopped'],
     ] as const) {
       expect(itemFor(overview, number)).toMatchObject({ tone: 'queued', headline, action: null });
       expect(column('ready')).not.toContain(number);
@@ -296,18 +303,68 @@ describe('Factory overview delivery', () => {
       .overview.items[0]!.stale).toBe(false);
   });
 
-  it('asks GitHub Actions once for a quiet merge, then reports no deployment needed or the run it finds', () => {
+  it('asks for the run and then the changed files of a quiet merge, and goes green only when the files need no deploy', () => {
     const quiet = issue(21, { state: 'closed', closedAt: at(-rolloutGraceMs - minutes(5)), updatedAt: at(-minutes(40)) });
     const evidence = new Map([[21, mergedEvidence()]]);
     const first = overviewOf({ issues: [quiet], evidence });
     expect(first.actionsLookups).toEqual([sha]);
     expect(itemFor(first.overview, 21)).toMatchObject({ tone: 'queued', rollout: { status: 'unknown', basis: 'no_deploy_run' } });
 
-    const none = overviewOf({ issues: [quiet], evidence, actions: new Map([[sha, null]]) });
-    expect(itemFor(none.overview, 21)).toMatchObject({
+    const noRun = overviewOf({ issues: [quiet], evidence, actions: new Map([[sha, null]]) });
+    expect(noRun.deployNeedLookups).toEqual([{ sha, number: 77 }]);
+    expect(itemFor(noRun.overview, 21).tone).toBe('queued');
+
+    for (const [need, detail] of [
+      ['needed', 'A changed file needs a deployment but no Deploy run was found'],
+      ['unknown', 'Could not confirm that no deployment was needed'],
+    ] as const) {
+      const built = overviewOf({ issues: [quiet], evidence, actions: new Map([[sha, null]]), deployNeeds: new Map([[sha, need]]) });
+      expect(itemFor(built.overview, 21)).toMatchObject({
+        tone: 'queued', headline: 'Merged — deployment not confirmed yet', rollout: { status: 'unknown', detail },
+      });
+      expect(built.overview.counts.done).toBe(0);
+      expect(built.deployNeedLookups).toEqual([]);
+    }
+
+    const docsOnly = overviewOf({ issues: [quiet], evidence, actions: new Map([[sha, null]]), deployNeeds: new Map([[sha, 'not_needed']]) });
+    expect(itemFor(docsOnly.overview, 21)).toMatchObject({
       tone: 'done', headline: 'Merged, no deployment needed — PR #77', rollout: { status: 'not_required' },
     });
-    expect(none.actionsLookups).toEqual([]);
+    expect(docsOnly.actionsLookups).toEqual([]);
+  });
+
+  it('never calls a merge into a round branch delivered, whatever the changed files say', () => {
+    const quiet = issue(21, { state: 'closed', closedAt: at(-rolloutGraceMs - minutes(5)), updatedAt: at(-minutes(40)) });
+    for (const base of ['round/windows-1', undefined]) {
+      const built = overviewOf({
+        issues: [quiet], evidence: new Map([[21, mergedEvidence(now, undefined, base ?? '')]]),
+        actions: new Map([[sha, null]]), deployNeeds: new Map([[sha, 'not_needed']]),
+      });
+      expect(itemFor(built.overview, 21)).toMatchObject({
+        tone: 'queued', rollout: { status: 'unknown' },
+        headline: base ? `PR #77 merged into ${base} — not in main yet` : 'PR #77 merged — delivery not confirmed',
+      });
+      expect(built.overview.counts.done).toBe(0);
+      expect(built.actionsLookups).toEqual([]);
+      expect(built.deployNeedLookups).toEqual([]);
+    }
+  });
+
+  it('shows a blocked label and blocked-by links grey with the reason, and red only for an open decision', () => {
+    const { overview, board } = overviewOf({
+      issues: [
+        issue(1, { labels: ['blocked'] }),
+        issue(2, { labels: ['CopilotLocal'], blockedBy: [1], blockedByCount: 1 }),
+        issue(3, { labels: ['blocked', 'needs-decision'] }),
+      ],
+      tasks: [task({ id: '2', issueNumber: 2, state: 'Cancelled', activity: 'Cancelled' })],
+    });
+    expect(itemFor(overview, 1)).toMatchObject({ tone: 'queued', headline: 'Labelled blocked', action: null });
+    expect(itemFor(overview, 2)).toMatchObject({ tone: 'queued', headline: 'The task was cancelled', action: null });
+    expect(itemFor(overview, 3)).toMatchObject({ tone: 'needs_dan' });
+    const column = (number: number) => board.columns.find((entry) => entry.cards.some((card) => card.issue.number === number))!.id;
+    expect([column(1), column(2), column(3)]).toEqual(['backlog', 'backlog', 'needs_dan']);
+    expect(overview.counts.needsDan).toBe(1);
   });
 
   it('counts a later live release as delivery when a newer deploy cancelled this merge', () => {
@@ -321,19 +378,24 @@ describe('Factory overview delivery', () => {
       workflowRuns: [{ ...deploying.workflowRuns[0]!, status: 'completed', conclusion: 'cancelled' }],
       deployments: [{ id: 'd2', releaseId: 'r2', environment: 'production', status: 'success', at: at(-minutes(1)) }],
     };
-    expect(resolveRollout({ mergeSha: sha, mergedAt: Date.parse(closedAt), now, records })).toMatchObject({
+    const onMain = { baseBranch: 'main', defaultBranch: 'main' };
+    expect(resolveRollout({ mergeSha: sha, mergedAt: Date.parse(closedAt), now, records, ...onMain })).toMatchObject({
       status: 'verified', basis: 'later_release', sha: later,
     });
+    // A later release on main says nothing about a commit that was merged into another branch.
+    expect(resolveRollout({
+      mergeSha: sha, mergedAt: Date.parse(closedAt), now, records, baseBranch: 'round/windows-1', defaultBranch: 'main',
+    })).not.toMatchObject({ status: 'verified' });
 
     const notLive: ReleaseViewRecords = { ...records, releases: [records.releases[0]!], deployments: [] };
     const newer = { ...deploying.workflowRuns[0]!, id: 'w2', headSha: later, startedAt: at(-minutes(2)) };
     expect(resolveRollout({
       mergeSha: sha, mergedAt: Date.parse(closedAt), now,
-      records: { ...notLive, workflowRuns: [records.workflowRuns[0]!, newer] },
+      records: { ...notLive, workflowRuns: [records.workflowRuns[0]!, newer] }, ...onMain,
     })).toMatchObject({ status: 'pending', basis: 'later_release' });
     expect(resolveRollout({
       mergeSha: sha, mergedAt: Date.parse(closedAt), now,
-      records: { ...notLive, workflowRuns: [records.workflowRuns[0]!, { ...newer, status: 'completed', conclusion: 'failure' }] },
+      records: { ...notLive, workflowRuns: [records.workflowRuns[0]!, { ...newer, status: 'completed', conclusion: 'failure' }] }, ...onMain,
     })).toMatchObject({ status: 'failed', basis: 'later_release' });
   });
 
@@ -346,7 +408,9 @@ describe('Factory overview delivery', () => {
         completedAt: at(-rolloutGraceMs - minutes(1)),
       }],
     };
-    const input = { mergeSha: sha, mergedAt: now - rolloutGraceMs - minutes(10), now, records: lost };
+    const input = {
+      mergeSha: sha, mergedAt: now - rolloutGraceMs - minutes(10), now, records: lost, baseBranch: 'main', defaultBranch: 'main',
+    };
     expect(resolveRollout(input)).toMatchObject({ status: 'unknown', needsActionsLookup: true });
     const run = (conclusion: 'success' | 'failure') => ({ status: 'completed', conclusion }) as GitHubActionsDeploymentRun;
     expect(resolveRollout({ ...input, actionsRun: run('success') })).toMatchObject({

@@ -8,6 +8,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 import type { TaskRecord } from './task-store.js';
 import { boardReadError, FactoryBoardReadError, readBoardStage } from './board-errors.js';
+import { evaluateDeployNeed, type DeployNeed } from './deploy-need.js';
 
 const githubApi = 'https://api.github.com';
 const repositoryPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
@@ -32,6 +33,7 @@ const claimLabels: readonly string[] = [...workerLabels, 'CopilotLocal'];
 const linkedIssuePattern = /\b(?:fixes|closes|resolves)\s+(?:#(\d+)|([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\b/giu;
 const decisionLabel = 'needs-decision';
 const deferredLabel = 'deferred';
+const blockedLabel = 'blocked';
 /** The task text the board shows when work stopped without a live pull request; the overview words the same stops. */
 export const boardStopActivity = {
   closedPullRequest: 'Pull request closed without merging',
@@ -46,6 +48,20 @@ const hasDecisionLabel = (labels: readonly string[]) => labels.some((label) => l
  */
 export function awaitsDanDecision(issue: { readonly state: 'open' | 'closed'; readonly labels: readonly string[] }): boolean {
   return issue.state === 'open' && hasDecisionLabel(issue.labels);
+}
+/**
+ * Why work waits on something technical: its open blocked-by links, else the `blocked` label. The board, the delivery overview and
+ * `get_work_status` all read this; it is never a request for Dan.
+ */
+export function blockedReason(issue: { readonly labels: readonly string[]; readonly blockedBy: readonly number[] }): string | null {
+  if (issue.blockedBy.length) return `Blocked by #${issue.blockedBy.join(', #')}`;
+  return issue.labels.some((label) => label.toLowerCase() === blockedLabel) ? 'Labelled blocked' : null;
+}
+/** A Factory agent is working now; only that outranks a technical block. */
+export function activelyWorked(
+  task: { readonly state: string; readonly latestSessionEndReason?: string | null } | null | undefined,
+): boolean {
+  return task?.state === 'Running' && task.latestSessionEndReason !== 'idle_expired';
 }
 const closedIssueWindowMs = 14 * 24 * 60 * 60 * 1000;
 type FactoryBoardStage = 'project' | 'token' | 'source' | 'task' | 'release' | 'response';
@@ -118,6 +134,11 @@ export interface FactoryBoardReader {
   searchIssues?(repository: string, token: string, query: string, field?: 'title' | 'body'): Promise<{ numbers: number[]; incomplete: boolean }>;
   issuePullRequests?(repository: string, token: string, issue: number): Promise<number[]>;
   readPullRequest?(repository: string, token: string, number: number): Promise<WorkPullRequest>;
+  /** Whether the files a merged pull request changed on the default branch should have started a Deploy workflow. */
+  readDeployNeed?(repository: string, token: string,
+    merge: { readonly number: number; readonly mergeSha: string; readonly defaultBranch: string }): Promise<DeployNeed>;
+  /** The open issues an issue is blocked by. */
+  readBlockedBy?(repository: string, token: string, issue: number): Promise<number[]>;
   readIssue?(repository: string, token: string, number: number): Promise<WorkIssue>;
   readBranch?(repository: string, token: string, branch: string): Promise<WorkBranch>;
   listBranches?(repository: string, token: string): Promise<readonly string[]>;
@@ -598,6 +619,18 @@ async function readTogether<T extends readonly unknown[]>(
   return results.map((result) => (result as PromiseFulfilledResult<T[number]>).value) as unknown as T;
 }
 
+/** The open blockers of a `dependencies/blocked_by` list, which also returns closed ones. */
+function openBlockers(dependencies: readonly unknown[]): number[] {
+  return dependencies.flatMap((dependency) => {
+    const blockedIssue = record(dependency);
+    if (!blockedIssue || !Number.isSafeInteger(blockedIssue.number) || (blockedIssue.number as number) < 1 ||
+        (blockedIssue.state !== 'open' && blockedIssue.state !== 'closed')) {
+      throw new FactoryBoardReadError('source', 'invalid_response');
+    }
+    return blockedIssue.state === 'open' ? [blockedIssue.number as number] : [];
+  });
+}
+
 export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch): FactoryBoardReader {
   function root(repository: string): string {
     if (!repositoryPattern.test(repository)) throw new Error('Invalid repository');
@@ -868,6 +901,46 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       }
       return result;
     },
+    async readBlockedBy(repository, token, issue) {
+      return openBlockers(await readPages(
+        createRequestLimiter(fetchImpl, token),
+        `${root(repository)}/issues/${issue}/dependencies/blocked_by`,
+        AbortSignal.timeout(25_000),
+      ));
+    },
+    async readDeployNeed(repository, token, { number, mergeSha, defaultBranch }) {
+      const path = root(repository);
+      if (!/^[a-f0-9]{40}$/iu.test(mergeSha)) throw new Error('Invalid merge commit');
+      const pull = record(await get(`${path}/pulls/${number}`, token));
+      const total = pull?.changed_files;
+      // Only a merge into the default branch, with its complete file list, can be evidence.
+      if (pull?.merged !== true || typeof pull.merge_commit_sha !== 'string' ||
+          pull.merge_commit_sha.toLowerCase() !== mergeSha.toLowerCase() || record(pull.base)?.ref !== defaultBranch ||
+          !Number.isSafeInteger(total) || (total as number) < 1 || (total as number) > maxPages * pageSize) return 'unknown';
+      const files = await readPages(createRequestLimiter(fetchImpl, token), `${path}/pulls/${number}/files`,
+        AbortSignal.timeout(25_000));
+      if (files.length !== total) return 'unknown';
+      const paths: string[] = [];
+      for (const value of files) {
+        const file = record(value);
+        if (typeof file?.filename !== 'string') return 'unknown';
+        paths.push(file.filename);
+        if (typeof file.previous_filename === 'string') paths.push(file.previous_filename);
+      }
+      const listing = await get(`${path}/contents/.github/workflows?ref=${mergeSha}`, token);
+      const names = (Array.isArray(listing) ? listing : []).flatMap((value) => {
+        const entry = record(value);
+        return entry?.type === 'file' && typeof entry.name === 'string' && /deploy[^/]*\.ya?ml$/iu.test(entry.name)
+          ? [entry.name] : [];
+      });
+      if (!names.length || names.length > 10) return 'unknown';
+      const workflows = await Promise.all(names.map(async (name) => {
+        const file = record(await get(`${path}/contents/.github/workflows/${encodeURIComponent(name)}?ref=${mergeSha}`, token));
+        return file?.encoding === 'base64' && typeof file.content === 'string'
+          ? Buffer.from(file.content, 'base64').toString('utf8') : '';
+      }));
+      return evaluateDeployNeed(workflows, paths, defaultBranch);
+    },
     async readBranch(repository, token, branch) {
       if (!branch || branch.length > 255 || /[\r\n\0\s]/u.test(branch)) throw new Error('Invalid branch');
       const encoded = branch.split('/').map(encodeURIComponent).join('/');
@@ -928,15 +1001,7 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
           readSignal,
         );
         // The summary's blocked_by counts OPEN blockers only, while the list also returns closed ones.
-        const blockedBy = dependencies.flatMap((dependency) => {
-          const blockedIssue = record(dependency);
-          if (!blockedIssue || !Number.isSafeInteger(blockedIssue.number) ||
-              (blockedIssue.number as number) < 1 ||
-              (blockedIssue.state !== 'open' && blockedIssue.state !== 'closed')) {
-            throw new FactoryBoardReadError('source', 'invalid_response');
-          }
-          return blockedIssue.state === 'open' ? [blockedIssue.number as number] : [];
-        });
+        const blockedBy = openBlockers(dependencies);
         if (blockedBy.length !== issue.blockedByCount) throw new FactoryBoardReadError('source', 'incomplete_response');
         return { ...issue, blockedBy };
       }), signal);
@@ -1449,7 +1514,7 @@ export function desiredFactoryBoardStatus(
   const labels = new Set(issue.labels);
   if (issue.labels.some((label) => claimLabels.includes(label))) return 'In progress';
   if (linked.length > 0) return 'In progress';
-  if (labels.has(deferredLabel) ||
+  if (labels.has(deferredLabel) || issue.labels.some((label) => label.toLowerCase() === blockedLabel) ||
       (typeof issue.blockedBy !== 'number' && issue.blockedBy.length > 0) ||
       typeof issue.blockedBy === 'number' && issue.blockedBy > 0) return 'Backlog';
   return 'Ready';
@@ -1580,7 +1645,8 @@ export function createFactoryBoard(
       ? 'done'
       : awaitsDanDecision(issue)
         ? 'needs_dan'
-        : stoppedWork
+        // A technical block with no agent on it waits in Backlog too, even when a claim label or a pull request is left over.
+        : stoppedWork || (blockedReason(issue) && !activelyWorked(task))
           ? 'backlog'
           : boardColumns.find(({ label }) => label === desiredFactoryBoardStatus(issue, linked))!.id;
     const primaryPullRequest = linkedTask ?? linkedPullRequests[0];

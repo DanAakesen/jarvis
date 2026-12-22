@@ -4,8 +4,9 @@ import type { WorkStatus, WorkStatusInput } from '@jarvis/contracts';
 import type { GitHubIssue } from '../github/issues.js';
 import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { resolveRollout } from './rollout.js';
+import type { DeployNeed } from './deploy-need.js';
 import type { TaskRecord } from './task-store.js';
-import type { WorkPullRequest } from './board.js';
+import { activelyWorked, blockedReason, type WorkPullRequest } from './board.js';
 import type { Project } from './projects.js';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { projectSelectorSchema, resolveProjectFromList } from './project-context.js';
@@ -224,15 +225,22 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const deliveryMerged = merged.filter((pull) => pull.linkedIssues.includes(issueNumber ?? 0) ||
     matched.some((task) => task.issueNumber === issueNumber && (task.pullRequest?.number === pull.number ||
       records?.pullRequests.some((record) => record.number === pull.number && record.taskId === task.id))));
+  // A merge into another branch is not delivery, and stops counting once a later default-branch merge covers the issue.
+  const elsewhere = (pull: WorkPullRequest) => pull.baseBranch !== undefined && pull.baseBranch !== project.default_branch;
+  const superseded = (pull: WorkPullRequest) => elsewhere(pull) && deliveryMerged.some((other) =>
+    other.baseBranch === project.default_branch && Date.parse(other.mergedAt ?? '') >= Date.parse(pull.mergedAt ?? ''));
+  const counted = merged.filter((pull) => !superseded(pull));
   const now = Date.now();
   for (const sha of [...new Set(merged.flatMap((pull) => pull.mergeSha ? [pull.mergeSha] : []))]) {
-    // One authority for "is this merge live": the same resolver the Factory overview shows (later live release, 30-minute grace, no Deploy run).
+    // One authority for "is this merge live": the same resolver the Factory overview shows (later live release, 30-minute grace, no Deploy run,
+    // changed files).
     const pull = merged.find((item) => item.mergeSha === sha)!;
     const mergedAt = Date.parse(pull.mergedAt ?? '');
-    const resolve = (actionsRun?: GitHubActionsDeploymentRun | null) => resolveRollout({
-      mergeSha: sha, mergedAt, now,
+    const resolve = (actionsRun?: GitHubActionsDeploymentRun | null, deployNeed?: DeployNeed) => resolveRollout({
+      mergeSha: sha, mergedAt, now, baseBranch: pull.baseBranch, defaultBranch: project.default_branch,
       records: records ?? { releases: [], pullRequests: [], workflowRuns: [], deployments: [] },
       ...(actionsRun !== undefined ? { actionsRun } : {}),
+      ...(deployNeed !== undefined ? { deployNeed } : {}),
     });
     // Without GitHub's merge time only a release of this commit can anchor the 30-minute grace; otherwise it stays unconfirmed.
     const hasRelease = Boolean(records?.releases.some((release) => release.sha.toLowerCase() === sha.toLowerCase()));
@@ -243,39 +251,64 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
         .latestDeployment(project.repo, project.default_branch, signal, sha) }), 'Exact-commit deployment lookup unavailable.');
       if (lookup) { run = lookup.run; rollout = resolve(run); }
     }
+    if (rollout?.needsDeployNeed && app.factoryBoardReader.readDeployNeed) {
+      const need = await read(async () => app.factoryBoardReader.readDeployNeed!(project.repo, await repositoryToken(),
+        { number: pull.number, mergeSha: sha, defaultBranch: project.default_branch }),
+      'Changed-file deployment check unavailable.');
+      if (need) rollout = resolve(run, need);
+    }
     result.deployments.push({ sha, status: rollout?.status ?? 'unknown',
       source: run || !rollout || rollout.basis === 'none' || rollout.basis === 'no_deploy_run' ? 'actions' : 'release',
       url: run?.url ?? null });
   }
+  const deploymentOf = (pull: WorkPullRequest) => result.deployments.find((deployment) =>
+    pull.mergeSha?.toLowerCase() === deployment.sha.toLowerCase())?.status;
+  const notInDefault = counted.filter((pull) => elsewhere(pull) && deploymentOf(pull) === 'unknown');
   if (issue?.state === 'closed') warnings.push('Issue is closed; do not restart without Dan confirmation.');
   if (merged.length) warnings.push('A linked pull request is merged; do not restart without Dan confirmation.');
   if (pulls.some((pull) => pull.state === 'closed')) warnings.push('A pull request was closed without merging; delivery is not verified.');
   if (result.deployments.some((deployment) => deployment.status === 'failed')) {
     warnings.push('Deployment of the exact merge commit failed.');
   }
+  for (const pull of notInDefault) {
+    warnings.push(`PR #${pull.number} merged into ${pull.baseBranch}, not ${project.default_branch}; it is not delivered.`);
+  }
   if (merged.some((pull) => !pull.mergeSha)) warn('Merged pull request has no verified merge commit SHA.');
-  if (result.deployments.some((deployment) => deployment.status === 'unknown')) {
+  if (counted.some((pull) => !elsewhere(pull) && deploymentOf(pull) === 'unknown')) {
     warn('No deployment evidence found for the exact merge commit.');
   }
-  const verified = deliveryMerged.length > 0 && deliveryMerged.every((pull) => pull.mergeSha &&
-    result.deployments.some((deployment) => (deployment.status === 'verified' || deployment.status === 'not_required') &&
-      pull.mergeSha!.toLowerCase() === deployment.sha.toLowerCase()));
+  const delivery = deliveryMerged.filter((pull) => !superseded(pull));
+  const verified = delivery.length > 0 && delivery.every((pull) => pull.mergeSha &&
+    ['verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
   // Red is Dan's alone: `needs_attention` means an explicit decision waits for him (the `needs-decision` label). A failure, a stopped agent
   // or missing evidence is told as it is (`waiting`, `unconfirmed`, or `in_progress` while the agent or a rollout is still working) and stays
   // visible in the typed evidence, the warnings and the health check, but it is never presented as a request for Dan.
-  const deploymentOf = (pull: WorkPullRequest) => result.deployments.find((deployment) =>
-    pull.mergeSha?.toLowerCase() === deployment.sha.toLowerCase())?.status;
-  const rollingOut = merged.some((pull) => deploymentOf(pull) === 'pending') &&
-    merged.every((pull) => ['pending', 'verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
+  const rollingOut = counted.some((pull) => deploymentOf(pull) === 'pending') &&
+    counted.every((pull) => ['pending', 'verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
   const labelled = (...names: string[]) => issue?.labels.some((label) => names.includes(label.toLowerCase())) ?? false;
   const openPull = pulls.some((pull) => pull.state === 'open');
-  const running = matched.some((task) => task.state === 'Running');
+  const running = matched.some(activelyWorked);
   // A verified merge is delivered even when the issue is still open: that is cleanup, unless a different open pull request is live work.
-  const delivered = Boolean(issue) && deliveryMerged.length > 0 && verified && !result.partial &&
+  const delivered = Boolean(issue) && delivery.length > 0 && verified && !result.partial &&
     (issue!.state === 'closed' || !openPull);
-  const stopped = matched.some((task) => task.state === 'NeedsAttention') || labelled('blocked') ||
-    (!openPull && (matched.some((task) => ['Cancelled', 'Paused', 'PauseRequested'].includes(task.state)) ||
-      pulls.some((pull) => pull.state === 'closed')));
+  // The same technical block the board and the overview show: an open issue with no agent on it right now.
+  let blocked: string | null = null;
+  if (issue?.state === 'open' && !delivered && !running && !labelled('needs-decision')) {
+    const links = app.factoryBoardReader.readBlockedBy
+      ? await read(async () => app.factoryBoardReader.readBlockedBy!(project.repo, await repositoryToken(), issueNumber!),
+        'Blocked-by links unavailable.')
+      : null;
+    blocked = blockedReason({ labels: issue.labels, blockedBy: links ?? [] });
+    if (blocked) warnings.push(links?.length ? `${blocked}.` : 'Blocked: the issue carries the blocked label.');
+  }
+  // A `Running` task that reaches this list has an expired session: `running` already took every live one.
+  const claimed = labelled('jarvis', 'copilot', 'copilotlocal', 'codex', 'dan');
+  // A claimed issue with no task-owned merge is still its worker's, as the board shows it; the warning above says what merged where.
+  const mergedElsewhere = notInDefault.length > 0 && (!claimed ||
+    notInDefault.some((pull) => matched.some((task) => task.pullRequest?.number === pull.number)));
+  const stopped = matched.some((task) => task.state === 'NeedsAttention') || (!openPull && (mergedElsewhere ||
+    matched.some((task) => ['Running', 'Cancelled', 'Paused', 'PauseRequested'].includes(task.state)) ||
+    pulls.some((pull) => pull.state === 'closed')));
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
@@ -288,10 +321,10 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   else if (result.deployments.some((deployment) => deployment.status === 'failed')) result.verdict = 'waiting';
   else if (issue?.state === 'closed' || (!merged.length && matched.some((task) => task.state === 'Done') && !openPull && !running)) {
     result.verdict = 'unconfirmed';
-  } else if (running) result.verdict = 'in_progress';
+  } else if (blocked) result.verdict = 'waiting';
+  else if (running) result.verdict = 'in_progress';
   else if (stopped) result.verdict = 'waiting';
-  else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) ||
-      labelled('jarvis', 'copilot', 'copilotlocal', 'codex', 'dan')) {
+  else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) || claimed) {
     result.verdict = 'in_progress';
   } else if (issue || matched.length) result.verdict = 'not_started';
   else warn('Work not found.');

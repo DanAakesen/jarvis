@@ -4,6 +4,7 @@ import type { FactoryOverview, FactoryOverviewItem } from '@jarvis/contracts';
 import { SystemHealthDiagnostics } from '../core/system-health.js';
 import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardIssue, type FactoryBoardPullRequestSource, type WorkPullRequest } from './board.js';
+import type { DeployNeed } from './deploy-need.js';
 import { buildFactoryOverview, type IssueEvidence } from './overview.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import { rolloutStuckMs } from './rollout.js';
@@ -27,6 +28,8 @@ interface Scenario {
   records: (mergedAt: number) => ReleaseViewRecords;
   /** What GitHub Actions answers for the exact commit: a run, none, or `down` when GitHub cannot be reached. */
   actions: 'none' | 'success' | 'down';
+  /** What the merge's changed files say about a missing Deploy run. */
+  deployNeed?: DeployNeed;
   rollout: 'verified' | 'not_required' | 'pending' | 'failed' | 'unknown';
   tone: FactoryOverviewItem['tone'];
   lookups: 0 | 1;
@@ -66,9 +69,19 @@ const scenarios: Scenario[] = [
     en: 'Deployment of the merged change: 1 verified.', da: 'Udrulning af den mergede ændring: 1 bekræftet.',
   },
   {
-    name: 'a merge that triggered no deployment', mergedAgo: 45, actions: 'none', rollout: 'not_required', tone: 'done', lookups: 1,
+    name: 'a documentation-only merge that triggered no deployment', mergedAgo: 45, actions: 'none', rollout: 'not_required', tone: 'done', lookups: 1,
     verdict: 'delivered', records: () => empty,
     en: 'Deployment of the merged change: 1 not needed.', da: 'Udrulning af den mergede ændring: 1 ikke nødvendig.',
+  },
+  {
+    name: 'a production change whose Deploy run is missing', mergedAgo: 45, actions: 'none', deployNeed: 'needed', rollout: 'unknown',
+    tone: 'queued', lookups: 1, verdict: 'unconfirmed', records: () => empty,
+    en: 'Deployment of the merged change: 1 not confirmed.', da: 'Udrulning af den mergede ændring: 1 ikke bekræftet.',
+  },
+  {
+    name: 'a merge whose changed files could not be checked completely', mergedAgo: 45, actions: 'none', deployNeed: 'unknown',
+    rollout: 'unknown', tone: 'queued', lookups: 1, verdict: 'unconfirmed', records: () => empty,
+    en: 'Deployment of the merged change: 1 not confirmed.', da: 'Udrulning af den mergede ændring: 1 ikke bekræftet.',
   },
   {
     name: 'a green deploy run whose production record was lost and GitHub confirms', mergedAgo: 45, actions: 'success', rollout: 'verified',
@@ -123,6 +136,11 @@ interface World {
   pull?: { state: WorkPullRequest['state']; checks: WorkPullRequest['checks'] } | null;
   /** GitHub cannot be read for the pull request. */
   unreadable?: boolean;
+  /** The branch the merged pull request went into; `main` when omitted. */
+  base?: string;
+  deployNeed?: DeployNeed;
+  /** Open blocked-by links, as both the board query and the status tool read them. */
+  blockedBy?: number[];
 }
 
 function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
@@ -140,6 +158,7 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
   const pull: WorkPullRequest = {
     number: 77, url: pullUrl, state, draft: false, checks: world.pull?.checks ?? 'passed',
     mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
+    ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
     ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
   };
   return {
@@ -159,6 +178,8 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
         if (world.unreadable) throw new Error('GitHub cannot be reached');
         return pull;
       },
+      readDeployNeed: async () => world.deployNeed ?? 'not_needed',
+      readBlockedBy: async () => world.blockedBy ?? [],
     },
     systemHealthDiagnostics: diagnostics,
   } as unknown as FastifyInstance;
@@ -169,31 +190,40 @@ async function readOverview(records: ReleaseViewRecords, mergedAt: number, answe
   const state = world.issue?.state ?? 'closed';
   const closedAt = state === 'closed' ? new Date(mergedAt).toISOString() : null;
   const tasks = world.tasks ?? [];
+  const blockedBy = world.blockedBy ?? [];
   const card: FactoryBoardIssue = {
     number: 20, url: 'https://github.com/acme/app/issues/20', title: 'Delivered work', taskCode: null,
     labels: world.issue?.labels ?? ['CopilotLocal'], worker: null, state, updatedAt: closedAt ?? at(-minutes(30)), closedAt,
-    blockedBy: [], blockedByCount: 0, body: null,
+    blockedBy, blockedByCount: blockedBy.length, body: null,
   };
   const evidence = new Map<number, IssueEvidence>();
   if (world.pull !== null && (world.pull?.state ?? 'merged') === 'merged') {
     evidence.set(20, world.unreadable
       ? { pull: null, readAt: now, failed: true }
-      : { pull: { number: 77, url: pullUrl, mergeSha: sha, mergedAt: new Date(mergedAt).toISOString() }, readAt: now, failed: false });
+      : {
+        pull: { number: 77, url: pullUrl, mergeSha: sha, mergedAt: new Date(mergedAt).toISOString(), baseBranch: world.base ?? 'main' },
+        readAt: now, failed: false,
+      });
   }
   const openPull: FactoryBoardPullRequestSource[] = world.pull?.state === 'open'
     ? [{ number: 77, body: 'Closes #20', url: pullUrl, draft: false }] : [];
   const board = createFactoryBoard('1', 'acme/app', { issues: [card], pullRequests: openPull }, tasks,
     openPull.length ? [{ number: 77, checks: world.pull!.checks, taskId: tasks[0]?.id ?? null }] : [], now);
-  const build = (actions: Map<string, GitHubActionsDeploymentRun | null>) => buildFactoryOverview({
-    board, milestones: new Map(), tasks: new Map(tasks.map((record) => [record.id, record])), evidence, actions, records, now,
-    reason: 'request', reconciledAt: null,
+  const build = (actions: Map<string, GitHubActionsDeploymentRun | null>, deployNeeds: Map<string, DeployNeed>) => buildFactoryOverview({
+    board, milestones: new Map(), tasks: new Map(tasks.map((record) => [record.id, record])), evidence, actions, deployNeeds,
+    defaultBranch: 'main', records, now, reason: 'request', reconciledAt: null,
   });
-  let built = build(new Map());
+  const actions = new Map<string, GitHubActionsDeploymentRun | null>();
+  let built = build(actions, new Map());
   if (built.actionsLookups.includes(sha)) {
     const client = createGitHubActionsRunClient({ issueForActions: async () => 'actions-token' } as never, actionsFetch(answer) as never);
     try {
-      built = build(new Map([[sha, await client.latestDeployment('acme/app', 'main', undefined, sha)]]));
+      actions.set(sha, await client.latestDeployment('acme/app', 'main', undefined, sha));
+      built = build(actions, new Map());
     } catch { /* an unreachable GitHub leaves the lookup unanswered, so the overview stays unconfirmed */ }
+  }
+  if (built.deployNeedLookups.some((lookup) => lookup.sha === sha)) {
+    built = build(actions, new Map([[sha, world.deployNeed ?? 'not_needed']]));
   }
   return { overview: built.overview, board };
 }
@@ -215,9 +245,9 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     const fetchStub = actionsFetch(scenario.actions);
     vi.stubGlobal('fetch', fetchStub);
 
-    const status = await getWorkStatus(statusApp(records, mergedAt), { issueNumber: 20 });
+    const status = await getWorkStatus(statusApp(records, mergedAt, undefined, { deployNeed: scenario.deployNeed }), { issueNumber: 20 });
     const lookupsForStatus = fetchStub.mock.calls.length;
-    const item = await overviewItem(records, mergedAt, scenario.actions);
+    const item = await overviewItem(records, mergedAt, scenario.actions, { deployNeed: scenario.deployNeed });
 
     expect(status.deployments).toHaveLength(1);
     expect(status.deployments[0]!.status).toBe(scenario.rollout);
@@ -351,6 +381,8 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       en: string[];
       da: string[];
       headline?: string;
+      records?: ReleaseViewRecords;
+      column?: 'backlog' | 'in_progress';
     }
     const toneOf = { delivered: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued', needs_attention: 'needs_dan' } as const;
     const stories: Story[] = [
@@ -424,15 +456,64 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         en: ['Here is what I could read for Jarvis.', 'Some of it could not be read, so this may be incomplete.'],
         da: ['Det her kunne jeg læse for Jarvis.', 'Noget kunne ikke læses, så det kan være ufuldstændigt.'],
       },
+      {
+        name: 'a blocked label and no agent working',
+        world: { issue: { state: 'open', labels: ['CopilotLocal', 'blocked'] }, pull: null },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Labelled blocked', column: 'backlog',
+        en: ['Status for Jarvis: waiting.', 'It is labelled blocked.'],
+        da: ['Status for Jarvis: venter.', 'Sagen har mærkatet blocked.'],
+      },
+      {
+        name: 'open blocked-by links on a claimed issue',
+        world: { issue: { state: 'open' }, pull: null, blockedBy: [3] },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Blocked by #3', column: 'backlog',
+        en: ['Status for Jarvis: waiting.', 'It is blocked by #3.'],
+        da: ['Status for Jarvis: venter.', 'Arbejdet er blokeret af #3.'],
+      },
+      {
+        name: 'a blocked label while an agent is actively working',
+        world: { issue: { state: 'open', labels: ['CopilotLocal', 'blocked'] }, pull: null, tasks: [task()] },
+        verdict: 'in_progress', tone: 'working', health: 'ok', headline: 'Writing code', column: 'in_progress',
+        en: ['Status for Jarvis: in progress.', '1 running'],
+        da: ['Status for Jarvis: i gang.', '1 kører'],
+      },
+      {
+        name: 'a merge into a round branch on an open issue',
+        world: {
+          issue: { state: 'open' }, base: 'round/windows-1',
+          tasks: [task({ state: 'Done', activity: 'Done', pullRequest: { ...pullRecord, state: 'merged' } })],
+        },
+        records: empty,
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'PR #77 merged into round/windows-1 — not in main yet',
+        en: ['Status for Jarvis: waiting.', 'Pull request #77 merged into another branch, so it is not delivered.'],
+        da: ['Status for Jarvis: venter.', 'Pull request #77 er merget til en anden branch, så den er ikke leveret.'],
+      },
+      {
+        name: 'a merge into a round branch on an issue its worker still holds',
+        world: { issue: { state: 'open' }, base: 'round/windows-1' },
+        records: empty,
+        verdict: 'in_progress', tone: 'working', health: 'ok', headline: 'Working on it', column: 'in_progress',
+        en: ['Status for Jarvis: in progress.', 'Pull request #77 merged into another branch, so it is not delivered.'],
+        da: ['Status for Jarvis: i gang.', 'Pull request #77 er merget til en anden branch, så den er ikke leveret.'],
+      },
+      {
+        name: 'a merge into a round branch on a closed issue',
+        world: { base: 'round/windows-1' },
+        records: empty,
+        verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'PR #77 merged into round/windows-1 — not in main yet',
+        en: ['Pull request #77 merged into another branch, so it is not delivered.'],
+        da: ['Pull request #77 er merget til en anden branch, så den er ikke leveret.'],
+      },
     ];
 
     it.each(stories)('$name', async (story) => {
       vi.stubGlobal('fetch', actionsFetch('none'));
       const health = new SystemHealthDiagnostics(() => now);
-      const status = await getWorkStatus(statusApp(live, mergedAt, health, story.world), { issueNumber: 20 });
-      const { overview, board } = await readOverview(live, mergedAt, 'none', story.world);
+      const status = await getWorkStatus(statusApp(story.records ?? live, mergedAt, health, story.world), { issueNumber: 20 });
+      const { overview, board } = await readOverview(story.records ?? live, mergedAt, 'none', story.world);
       const item = overview.items[0]!;
 
+      if (story.column) expect(board.columns.find((column) => column.cards.length > 0)!.id).toBe(story.column);
       expect(status.verdict).toBe(story.verdict);
       expect(item.tone).toBe(story.tone);
       expect(toneOf[status.verdict]).toBe(item.tone);

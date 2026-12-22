@@ -1,8 +1,14 @@
+import { Writable } from 'node:stream';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isFactoryOverview, type FactoryOverview } from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { AuthenticationDenied } from '../auth/verify.js';
+import { loadConfig } from '../config.js';
 import { createEventHub } from '../core/event-hub.js';
+import { createLogger } from '../logging.js';
 import type { FactoryBoardIssue, FactoryBoardSource, WorkPullRequest } from './board.js';
+import type { DeployNeed } from './deploy-need.js';
 import { createFactoryOverviewService, registerFactoryOverview, type FactoryOverviewDeps } from './overview-service.js';
 import type { Project } from './projects.js';
 import type { ReleaseViewRecords } from './release-view.js';
@@ -44,7 +50,7 @@ function issue(number: number, overrides: Partial<FactoryBoardIssue> = {}): Fact
 function merged(number: number, linked: number, mergeSha: string | null = sha): WorkPullRequest {
   return {
     number, url: `https://github.com/acme/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed',
-    mergeSha, linkedIssues: [linked],
+    mergeSha, baseBranch: 'main', linkedIssues: [linked],
   };
 }
 
@@ -59,6 +65,8 @@ function harness() {
     pullReadFails: false,
     readGate: null as Promise<void> | null,
     action: null as Awaited<ReturnType<FactoryOverviewDeps['deployments']['latestDeployment']>>,
+    deployNeed: 'not_needed' as DeployNeed,
+    deployNeedFails: false,
   };
   const read = vi.fn(async (): Promise<FactoryBoardSource> => {
     const issues = world.issues;
@@ -76,19 +84,23 @@ function harness() {
     return pull;
   });
   const latestDeployment = vi.fn(async () => world.action);
+  const readDeployNeed = vi.fn(async () => {
+    if (world.deployNeedFails) throw new Error('rate limited');
+    return world.deployNeed;
+  });
   const announce = vi.fn();
   const service = createFactoryOverviewService({
     now: () => now,
     projects: { list: async () => [project, { ...project, id: '3', active: false }] },
     tasks: { list: async () => world.tasks },
     releases: { read: async () => world.records },
-    reader: { read, issuePullRequests, readPullRequest },
+    reader: { read, issuePullRequests, readPullRequest, readDeployNeed },
     tokens: { issueForRepositoryRead: async () => 'token' },
     deployments: { latestDeployment },
     announce,
   });
   return {
-    service, world, read, issuePullRequests, readPullRequest, latestDeployment, announce,
+    service, world, read, issuePullRequests, readPullRequest, latestDeployment, readDeployNeed, announce,
     advance: (ms: number) => { now += ms; },
     item: (overview: FactoryOverview, number: number) => overview.items.find((candidate) => candidate.issue.number === number)!,
   };
@@ -198,6 +210,39 @@ describe('Factory overview service', () => {
     await h.service.get(project);
     expect(h.latestDeployment).toHaveBeenCalledTimes(1);
     expect(h.latestDeployment).toHaveBeenCalledWith('acme/app', 'main', undefined, sha);
+    expect(h.readDeployNeed).toHaveBeenCalledTimes(1);
+    expect(h.readDeployNeed).toHaveBeenCalledWith('acme/app', 'token', { number: 78, mergeSha: sha, defaultBranch: 'main' });
+  });
+
+  it('keeps a merge with no run unconfirmed when its changed files cannot be read, and retries', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(40)).toISOString();
+    h.world.issues = [issue(21, { state: 'closed', closedAt, updatedAt: closedAt })];
+    h.world.pulls.set(21, merged(78, 21));
+    h.world.deployNeedFails = true;
+    const unread = await h.service.get(project);
+    expect(h.item(unread, 21)).toMatchObject({ tone: 'queued', rollout: { status: 'unknown' } });
+    expect(unread.counts.done).toBe(0);
+
+    h.world.deployNeedFails = false;
+    h.advance(seconds(61));
+    expect(h.item(await h.service.get(project), 21)).toMatchObject({ tone: 'done', rollout: { status: 'not_required' } });
+    expect(h.readDeployNeed).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets a later merge into main replace a round-branch merge as the delivery evidence', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(40)).toISOString();
+    h.world.issues = [issue(24, { state: 'closed', closedAt, updatedAt: closedAt })];
+    h.world.pulls.set(24, { ...merged(81, 24), baseBranch: 'round/windows-1', mergedAt: closedAt });
+    const branchOnly = await h.service.get(project);
+    expect(h.item(branchOnly, 24)).toMatchObject({ tone: 'queued', headline: 'PR #81 merged into round/windows-1 — not in main yet' });
+
+    const onMain = { ...merged(82, 24, 'd'.repeat(40)), mergedAt: new Date(start - minutes(38)).toISOString() };
+    h.issuePullRequests.mockResolvedValue([81, 82]);
+    h.readPullRequest.mockImplementation(async (_repo, _token, number) => number === 82 ? onMain : h.world.pulls.get(24)!);
+    h.advance(minutes(16));
+    expect(h.item(await h.service.get(project), 24)).toMatchObject({ tone: 'done', rollout: { status: 'not_required' } });
   });
 
   it('keeps a delivery that cannot be read grey and stale, and retries it', async () => {
@@ -293,6 +338,40 @@ describe('GET /factory/overview', () => {
     apps.push(app);
     return { app, read, hub };
   }
+
+  it('refuses a caller who is not the owner before reading any project or GitHub data', async () => {
+    const config = loadConfig({});
+    const sink = { trackTrace: vi.fn(), flush: vi.fn(async () => {}), shutdown: vi.fn(async () => {}) };
+    const quiet = new Writable({ write(_chunk, _encoding, done) { done(); } });
+    const read = vi.fn(async () => ({ issues: [issue(1)], pullRequests: [] }));
+    const list = vi.fn(async () => [project]);
+    let owner = false;
+    const app = buildApp(config, createLogger(config, sink, quiet), {
+      auth: async () => {
+        if (!owner) throw new AuthenticationDenied(403);
+        return { objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Dan Aakesen' };
+      },
+      projectStore: { list } as never,
+      taskStore: { list: async () => [] } as never,
+      releaseViewStore: { read: async () => emptyRecords } as never,
+      factoryBoardReader: { read, issuePullRequests: async () => [], readPullRequest: vi.fn() } as never,
+      githubAppTokenIssuer: { issueForRepositoryRead: async () => 'token' } as never,
+    });
+    apps.push(app as unknown as ReturnType<typeof Fastify>);
+    await app.ready();
+    list.mockClear();
+    const request = (headers: Record<string, string>) =>
+      app.inject({ method: 'GET', url: '/factory/overview?project=2', headers });
+
+    expect((await request({})).statusCode).toBe(401);
+    expect((await request({ authorization: 'Bearer someone.else.token' })).statusCode).toBe(403);
+    expect(read).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+
+    owner = true;
+    expect((await request({ authorization: 'Bearer owner.signed.token' })).statusCode).toBe(200);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
 
   it('returns a validated, uncached overview and refreshes on a board event', async () => {
     const { app, read, hub } = await route();

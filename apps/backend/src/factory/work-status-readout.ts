@@ -42,6 +42,20 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const known = (words: Words, key: unknown): key is string => typeof key === 'string' && Object.hasOwn(words, key);
 const number = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
+/** Why the work waits, rebuilt from the tool's own warnings: only their issue and pull request numbers are read, never their text. */
+function waitReasons(warnings: unknown, language: ReadoutLanguage): string[] {
+  if (!Array.isArray(warnings)) return [];
+  const words = wording[language];
+  return warnings.flatMap((warning) => {
+    if (typeof warning !== 'string') return [];
+    const links = /^Blocked by (#\d+(?:, #\d+)*)\.$/u.exec(warning)?.[1];
+    if (links) return [words.blockedBy(links)];
+    if (warning === 'Blocked: the issue carries the blocked label.') return [words.blockedLabel];
+    const elsewhere = /^PR #(\d+) merged into .+; it is not delivered\.$/u.exec(warning)?.[1];
+    return elsewhere ? [words.otherBranch(Number(elsewhere))] : [];
+  });
+}
+
 /** "2 running, 1 done": how many of the values are in each known state, in the order the words are declared. */
 function tally(values: readonly unknown[], words: Words, language: ReadoutLanguage): string {
   const counts = new Map<string, number>();
@@ -73,6 +87,9 @@ const wording = {
     pull: (pull: number, state: string, checks: string | undefined) => `Pull request #${pull}: ${state}${checks ? `, ${checks}` : ''}.`,
     morePulls: (rest: number) => `${rest} more pull ${rest === 1 ? 'request is' : 'requests are'} not listed.`,
     deployments: (count: number, tallied: string) => `${count === 1 ? 'Deployment of the merged change' : 'Deployments of the merged changes'}: ${tallied}.`,
+    blockedBy: (issues: string) => `It is blocked by ${issues}.`,
+    blockedLabel: 'It is labelled blocked.',
+    otherBranch: (pull: number) => `Pull request #${pull} merged into another branch, so it is not delivered.`,
     incomplete: 'Some of it could not be read, so this may be incomplete.',
   },
   da: {
@@ -86,6 +103,9 @@ const wording = {
     pull: (pull: number, state: string, checks: string | undefined) => `Pull request #${pull}: ${state}${checks ? `, ${checks}` : ''}.`,
     morePulls: (rest: number) => `${rest} ${rest === 1 ? 'pull request' : 'pull requests'} mere er ikke nævnt.`,
     deployments: (count: number, tallied: string) => `Udrulning af ${count === 1 ? 'den mergede ændring' : 'de mergede ændringer'}: ${tallied}.`,
+    blockedBy: (issues: string) => `Arbejdet er blokeret af ${issues}.`,
+    blockedLabel: 'Sagen har mærkatet blocked.',
+    otherBranch: (pull: number) => `Pull request #${pull} er merget til en anden branch, så den er ikke leveret.`,
     incomplete: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',
   },
 };
@@ -93,7 +113,8 @@ const wording = {
 /**
  * What Dan is told from a finished `get_work_status` read when the model wrote no answer: the verdict and the typed evidence under it (the
  * issue's number and state, how many Factory tasks are in each state, each pull request's state and checks, the merged change's
- * deployment: verified live, not needed, pending, failed or not confirmed), never a title, a label, an activity text, a warning, a link or a commit id, which are untrusted or raw. The tool's verdict is
+ * deployment: verified live, not needed, pending, failed or not confirmed) and why it waits (blocked-by numbers, the blocked label, a merge
+ * into another branch), never a title, a label, an activity text, a warning's text, a link or a commit id, which are untrusted or raw. The tool's verdict is
  * never stronger than what was read: when `partial` is set, or `delivered` is not backed by a merged pull request and a verified (or not
  * needed) deployment, the status is told as incomplete, with no verdict, and a status that read nothing never says "none" or "not started". A failure is
  * told by the typed evidence ("checks failed", "Deployment of the merged change: 1 failed") and never as a request: only `needs_attention`, which the
@@ -124,6 +145,7 @@ export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _i
     issueNumber === undefined ? undefined : result.verdict === 'delivered' && !incomplete && issueState === 'open'
       ? words.deliveredIssueOpen(issueNumber)
       : words.issue(issueNumber, issueState ? issueStates[issueState]![lang] : undefined),
+    ...waitReasons(result.warnings, lang),
     tasks.length > 0
       ? words.tasks(tasks.length, tally(tasks.map(task => isRecord(task) ? task.state : undefined), taskStateWords, lang))
       : incomplete ? undefined : words.noTask,

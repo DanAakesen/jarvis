@@ -1,11 +1,60 @@
+import { readFile } from 'node:fs/promises';
 import { expect, it } from 'vitest';
 import { isFactoryBoard } from '@jarvis/contracts';
 import { createFactoryBoard, createGitHubFactoryBoardReader } from './board.js';
+import { evaluateDeployNeed } from './deploy-need.js';
 
 const head = 'a'.repeat(40);
 function response(value: unknown): Response {
   return new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 }
+
+// This repository's own Deploy workflows: a rewrite the evaluator cannot read fails here instead of leaving every merge unconfirmed.
+const mergeSha = 'c'.repeat(40);
+const workflow = (name: string) => readFile(new URL(`../../../../.github/workflows/${name}`, import.meta.url), 'utf8');
+
+it.each([
+  { name: 'documentation and client changes', files: ['README.md', 'docs/runbook.md', 'apps/ios/Jarvis/App.swift'], need: 'not_needed' },
+  { name: 'a production change among documentation', files: ['docs/runbook.md', 'apps/backend/src/app.ts'], need: 'needed' },
+  { name: 'a Runner change', files: ['runner/src/runner.ts'], need: 'needed' },
+  { name: 'Markdown that Deploy takes explicitly', files: ['docs/features.md'], need: 'needed' },
+  { name: 'a file renamed out of production', files: ['docs/old.ts'], previous: 'apps/backend/src/old.ts', need: 'needed' },
+  { name: 'an incomplete changed-file list', files: ['docs/runbook.md'], total: 2, need: 'unknown' },
+  { name: 'more changed files than can be listed', files: ['docs/runbook.md'], total: 5000, need: 'unknown' },
+  { name: 'a merge into a round branch', files: ['docs/runbook.md'], base: 'round/windows-1', need: 'unknown' },
+  { name: 'a pull request that is not merged', files: ['docs/runbook.md'], merged: false, need: 'unknown' },
+])('reads whether a merge needed a deployment from $name', async ({ files, previous, total, base, merged, need }) => {
+  const contents = new Map(await Promise.all(['deploy.yml', 'runner-deploy.yml']
+    .map(async (name) => [name, Buffer.from(await workflow(name)).toString('base64')] as const)));
+  const reader = createGitHubFactoryBoardReader(async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/pulls/7')) return response({
+      number: 7, merged: merged ?? true, merge_commit_sha: mergeSha, base: { ref: base ?? 'main' }, changed_files: total ?? files.length,
+    });
+    if (url.pathname.endsWith('/pulls/7/files')) {
+      return response(files.map((filename) => ({ filename, ...(previous ? { previous_filename: previous } : {}) })));
+    }
+    if (url.pathname.endsWith('/contents/.github/workflows')) {
+      return response(['ci.yml', ...contents.keys()].map((name) => ({ type: 'file', name })));
+    }
+    const content = contents.get(url.pathname.split('/').at(-1)!);
+    if (content && url.searchParams.get('ref') === mergeSha) return response({ encoding: 'base64', content });
+    throw new Error(`Unexpected GitHub request: ${url.href}`);
+  });
+
+  await expect(reader.readDeployNeed!('acme/app', 'token', { number: 7, mergeSha, defaultBranch: 'main' })).resolves.toBe(need);
+});
+
+it('never answers that no deployment was needed when a Deploy trigger cannot be read', async () => {
+  const deploy = await workflow('deploy.yml');
+  for (const unreadable of [
+    'on: [push]\n', 'on:\n  workflow_run:\n    workflows: [CI]\n', 'on:\n  push:\n    paths-ignore:\n      - docs/**\n',
+  ]) {
+    expect(evaluateDeployNeed([deploy, unreadable], ['docs/runbook.md'], 'main')).toBe('unknown');
+  }
+  expect(evaluateDeployNeed(['on:\n  push:\n    branches: [main]\n'], ['docs/runbook.md'], 'main')).toBe('needed');
+  expect(evaluateDeployNeed(['on:\n  workflow_dispatch:\n'], ['docs/runbook.md'], 'main')).toBe('unknown');
+});
 
 it('keeps required checks pending and reports rules, review, and live queue evidence for the PR head', async () => {
   const reader = createGitHubFactoryBoardReader(async (input) => {

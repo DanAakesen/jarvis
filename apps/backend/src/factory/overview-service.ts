@@ -6,8 +6,9 @@ import type { GitHubAppTokenIssuer } from '../github-app.js';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardReader } from './board.js';
+import type { DeployNeed } from './deploy-need.js';
 import {
-  buildFactoryOverview, issuesNeedingEvidence, overviewDoneWindowMs, type IssueEvidence,
+  buildFactoryOverview, issuesNeedingEvidence, overviewDoneWindowMs, type DeployNeedLookup, type IssueEvidence,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseViewStore } from './release-view.js';
@@ -24,6 +25,7 @@ const settledActionsTtlMs = 10 * 60_000;
 const runningActionsTtlMs = 60_000;
 const maxEvidenceReads = 40;
 const maxActionsLookups = 5;
+const maxDeployNeedReads = 5;
 const evidenceConcurrency = 4;
 const maxMissedEvents = 10;
 const maxCatchUpPasses = 3;
@@ -35,7 +37,7 @@ export interface FactoryOverviewDeps {
   readonly projects: Pick<ProjectStore, 'list'>;
   readonly tasks: Pick<TaskStore, 'list'>;
   readonly releases: Pick<ReleaseViewStore, 'read'>;
-  readonly reader: Pick<FactoryBoardReader, 'read' | 'issuePullRequests' | 'readPullRequest'>;
+  readonly reader: Pick<FactoryBoardReader, 'read' | 'issuePullRequests' | 'readPullRequest' | 'readDeployNeed'>;
   readonly tokens: Pick<GitHubAppTokenIssuer, 'issueForRepositoryRead'>;
   readonly deployments: {
     latestDeployment(repository: string, branch: string, signal?: AbortSignal, sha?: string): Promise<GitHubActionsDeploymentRun | null>;
@@ -71,6 +73,8 @@ interface ProjectState {
   pending: Pending | null;
   evidence: Map<string, { readonly entry: IssueEvidence; readonly expiresAt: number | null }>;
   actions: Map<string, { readonly run: GitHubActionsDeploymentRun | null; readonly expiresAt: number }>;
+  /** A positive answer about a commit never changes; "unknown" ages out and is read again. */
+  deployNeeds: Map<string, { readonly need: DeployNeed; readonly expiresAt: number | null }>;
   missed: { readonly drift: FactoryOverviewDrift; readonly until: number }[];
   reconciledAt: number | null;
 }
@@ -119,7 +123,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     if (!state) {
       state = {
         generation: 0, events: 0, snapshot: null, pending: null,
-        evidence: new Map(), actions: new Map(), missed: [], reconciledAt: null,
+        evidence: new Map(), actions: new Map(), deployNeeds: new Map(), missed: [], reconciledAt: null,
       };
       states.set(projectId, state);
     }
@@ -132,22 +136,39 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const issue = card.issue.number;
     const { reader } = deps;
     if (!reader.readPullRequest || !reader.issuePullRequests) return { pull: null, readAt: now, failed: true };
-    const delivered = (pull: Awaited<ReturnType<NonNullable<typeof reader.readPullRequest>>>): IssueEvidence => ({
-      pull: { number: pull.number, url: pull.url, mergeSha: pull.mergeSha, ...(pull.mergedAt ? { mergedAt: pull.mergedAt } : {}) },
+    type Pull = Awaited<ReturnType<NonNullable<typeof reader.readPullRequest>>>;
+    const delivered = (pull: Pull): IssueEvidence => ({
+      pull: {
+        number: pull.number, url: pull.url, mergeSha: pull.mergeSha,
+        ...(pull.mergedAt ? { mergedAt: pull.mergedAt } : {}), ...(pull.baseBranch ? { baseBranch: pull.baseBranch } : {}),
+      },
       readAt: now, failed: false,
     });
+    // A merge into another branch is not delivery: a default-branch merge of the issue wins unless that one is newer.
+    let elsewhere: Pull | null = null;
+    const notBefore = (pull: Pull, other: Pull) => Date.parse(pull.mergedAt ?? '') >= Date.parse(other.mergedAt ?? '');
+    const consider = (pull: Pull): IssueEvidence | null => {
+      if (pull.state !== 'merged') return null;
+      if (pull.baseBranch === project.default_branch) {
+        return delivered(elsewhere && !notBefore(pull, elsewhere) ? elsewhere : pull);
+      }
+      if (!elsewhere || notBefore(pull, elsewhere)) elsewhere = pull;
+      return null;
+    };
     const hint = task?.pullRequest?.number;
     if (hint) {
-      const pull = await reader.readPullRequest(project.repo, token, hint);
-      if (pull.state === 'merged') return delivered(pull);
+      const found = consider(await reader.readPullRequest(project.repo, token, hint));
+      if (found) return found;
     }
     const candidates = (await reader.issuePullRequests(project.repo, token, issue))
       .filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
     for (const number of candidates) {
       const pull = await reader.readPullRequest(project.repo, token, number);
-      if (pull.state === 'merged' && pull.linkedIssues.includes(issue)) return delivered(pull);
+      if (!pull.linkedIssues.includes(issue)) continue;
+      const found = consider(pull);
+      if (found) return found;
     }
-    return { pull: null, readAt: now, failed: false };
+    return elsewhere ? delivered(elsewhere) : { pull: null, readAt: now, failed: false };
   }
 
   /** Returns true when some closed issue could not be read yet, so the snapshot should be retried soon. */
@@ -171,7 +192,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       } catch {
         entry = { pull: null, readAt: deps.now(), failed: true };
       }
-      const expiresAt = entry.failed ? now + failedReadTtlMs : entry.pull ? null : now + noPullRequestTtlMs;
+      // Only a default-branch merge is final; "not found" and "merged elsewhere" can still change.
+      const expiresAt = entry.failed ? now + failedReadTtlMs
+        : entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
       state.evidence.set(keyOf(card), { entry, expiresAt });
     });
     const evidence = new Map<number, IssueEvidence>();
@@ -204,6 +227,34 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
           run,
           expiresAt: now + (run && run.status !== 'completed' ? runningActionsTtlMs : settledActionsTtlMs),
         });
+      } catch {
+        unresolved = true;
+      }
+    });
+    return unresolved;
+  }
+
+  function currentDeployNeeds(state: ProjectState, now: number): Map<string, DeployNeed> {
+    const needs = new Map<string, DeployNeed>();
+    for (const [sha, cached] of state.deployNeeds) {
+      if (cached.expiresAt === null || cached.expiresAt > now) needs.set(sha, cached.need);
+      else state.deployNeeds.delete(sha);
+    }
+    return needs;
+  }
+
+  async function readDeployNeeds(
+    state: ProjectState, project: Project, token: string, lookups: readonly DeployNeedLookup[],
+  ): Promise<boolean> {
+    const { reader } = deps;
+    if (!reader.readDeployNeed) return false;
+    let unresolved = lookups.length > maxDeployNeedReads;
+    await mapLimited(lookups.slice(0, maxDeployNeedReads), evidenceConcurrency, async ({ sha, number }) => {
+      try {
+        const need = await reader.readDeployNeed!(project.repo, token, {
+          number, mergeSha: sha, defaultBranch: project.default_branch,
+        });
+        state.deployNeeds.set(sha, { need, expiresAt: need === 'unknown' ? deps.now() + settledActionsTtlMs : null });
       } catch {
         unresolved = true;
       }
@@ -260,7 +311,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       state.missed = state.missed.filter((entry) => entry.until > now);
       const reconciledAt = reason === 'reconcile' ? now : state.reconciledAt;
       const assemble = () => buildFactoryOverview({
-        board, milestones, tasks: taskMap, evidence, actions: currentActions(state, now), records, now,
+        board, milestones, tasks: taskMap, evidence, actions: currentActions(state, now),
+        deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
         reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift),
       });
       let built = assemble();
@@ -268,6 +320,12 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const wanted = built.actionsLookups.filter((sha) => !currentActions(state, now).has(sha));
       if (wanted.length > 0) {
         lookupsIncomplete = await lookUpDeployments(state, project, wanted);
+        built = assemble();
+      }
+      // Changed files are read only once it is known that there is no Deploy run.
+      const unread = built.deployNeedLookups.filter(({ sha }) => !currentDeployNeeds(state, now).has(sha));
+      if (unread.length > 0) {
+        lookupsIncomplete = await readDeployNeeds(state, project, token, unread) || lookupsIncomplete;
         built = assemble();
       }
       const { overview } = built;
