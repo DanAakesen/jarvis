@@ -327,8 +327,11 @@ export interface LiveWindowsOriginPort {
 export interface LiveEntryHostOptions {
   /** Provider ports. Loopback only unless the host that built them opted out; this module never builds them. */
   readonly ports: LiveFoundryTrialPorts;
-  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. Read once per call. */
-  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
+  /**
+   * Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. `windows` says the first offer named a
+   * Windows origin this host verified. It may read a saved setting first. Read once per call.
+   */
+  readonly sessionConfig: (grant: LiveCallGrant, call: { readonly windows: boolean }) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
   /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
   readonly bindContext?: (context: LiveTypedContext) => string | undefined;
@@ -1224,7 +1227,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           sideband,
           clock,
           bounds,
-          sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant),
+          sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant, { windows: windowsContext !== undefined }),
           client: frame => { hold(() => { send(frame); }); },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
           onLifecycle: event => {

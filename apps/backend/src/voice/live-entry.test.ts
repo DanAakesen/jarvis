@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
@@ -13,6 +14,7 @@ import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
 import { registerUsageRoutes, type UsageStore } from '../core/usage.js';
 import { defaultSettings, type SettingsStore } from '../core/settings.js';
+import { workspaceCommandTool } from '../core/workspace-commands.js';
 import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
@@ -26,7 +28,7 @@ import { saveTypedAnswer, saveVoicePress, voicePressContext } from '../core/voic
 import { registerNowRoutes } from '../core/now.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
-import { registerWindowsBrowserReceipt } from '../core/windows-browser.js';
+import { registerWindowsBrowserReceipt, type WindowsBrowserFrame } from '../core/windows-browser.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
@@ -5308,6 +5310,50 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect((await app.inject({ method: 'GET', url: '/voice/live?scope=iphone', headers: { authorization: `Bearer ${iphoneToken}` } })).statusCode).toBe(404);
   });
 
+  /** A connected Windows desktop on the app's own workspace channel, which acknowledges each command as the client does. */
+  function connectWindowsApp(app: ReturnType<typeof buildApp>, options: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab }) {
+    const lease = randomUUID();
+    const connection: { sessionId: string } = app.workspaceCommands.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        options.commands.push(data.command as unknown as Record<string, unknown>);
+        setImmediate(() => app.workspaceCommands.acknowledge(ownerId, connection.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, lease);
+    const shared = options.shared;
+    app.workspaceCommands.updateSnapshot(ownerId, connection.sessionId, {
+      device: { kind: 'desktop' }, windows: shared ? [{ viewId: shared.tabId, title: 'News', state: 'open' }] : [], contextPanelOpen: false, view: { page: 'home' },
+    } as never, lease);
+    if (!shared) return { context: { windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' } } };
+    // The app's browser channel: each frame gets the receipt the client would send.
+    app.workspaceCommands.windowsBrowser.connect(ownerId, connection.sessionId, frame => {
+      if (frame.kind === 'cancel') return true;
+      shared.frames.push(frame);
+      setImmediate(() => app.workspaceCommands.windowsBrowser.receipt(ownerId, connection.sessionId, frame.id, frame.tabId, true,
+        { acted: true, action: 'scroll', scrollState: frame.kind === 'act' && frame.input.mode === 'stop' ? 'stopped' : 'running' }));
+      return true;
+    });
+    const origin: WindowsTurnOrigin = { ownerId, clientId: lease, surface: 'browser', tabId: shared.tabId, grant: shared.grant };
+    return {
+      context: { windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId: shared.tabId }, windowsTabGrant: shared.grant },
+      /** A continuous scroll on the shared tab, started as `browser_do` starts it. */
+      scroll: async () => {
+        app.workspaceCommands.recordWindowsBrowserSnapshot(origin, shared.tabId, { supportsContinuousScroll: true, snapshotId: 'snap-scroll', url: 'https://www.dr.dk/' });
+        await app.workspaceCommands.requestWindowsBrowser(origin, {
+          kind: 'act', tabId: shared.tabId,
+          input: { tabId: shared.tabId, snapshotId: 'snap-scroll', elementIndex: 0, action: 'scroll', direction: 'down', mode: 'continuous' },
+        }, new AbortController().signal);
+      },
+    };
+  }
+
+  interface SharedWindowsTab {
+    readonly tabId: string;
+    readonly grant: string;
+    /** Every frame the browser channel received. */
+    readonly frames: WindowsBrowserFrame[];
+  }
+
   /** The app's own wiring for one authenticated iPhone call: the real executor over the real PI turns, a simulated provider and a fake Foundry. */
   async function startTrialCall(options: {
     readonly proactiveRead?: (owner: string) => Promise<string | undefined>;
@@ -5324,6 +5370,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly scope?: 'iphone' | 'windows';
     readonly modelCatalogue?: NonNullable<Parameters<typeof buildApp>[2]>['modelCatalogue'];
     readonly backendDeployment?: string;
+    /** A connected Windows app that the Windows offer names (its desktop, or the shared tab); it receives and acknowledges each command. */
+    readonly windowsApp?: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab };
+    readonly reflexClassifier?: ReflexClassifier;
   } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
@@ -5342,7 +5391,18 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ...(options.usageStore ? { usageStore: options.usageStore } : {}),
       ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
       ...(options.modelCatalogue ? { modelCatalogue: options.modelCatalogue } : {}),
+      ...(options.reflexClassifier ? { reflexClassifier: options.reflexClassifier } : {}),
+      // A device action is audited before it is sent, as in production.
+      ...(options.windowsApp ? { toolCallStore: { record: async () => undefined } as never } : {}),
       modules: [
+        // The app's own workspace and browser tools, as production registers them, so a Windows call's fast path has its targets.
+        ...(options.windowsApp ? [
+          { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+          createBrowserAgentModule(createBrowserAgent(
+            { decide: async () => ({ operation: 'done' as const, confidence: 1 }) },
+            { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
+          )),
+        ] : []),
         createLiveTrialModule({
           trial: { deployment: 'gpt-live-1.2', backendDeployment: options.backendDeployment ?? 'fake-backend-deployment' },
           ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
@@ -5355,6 +5415,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
     if (options.briefing) app.homeBriefing = options.briefing.port;
     await app.listen({ port: 0, host: '127.0.0.1' });
+    const windows = options.windowsApp ? connectWindowsApp(app, options.windowsApp) : undefined;
     // The authenticated device enters and the call is up: the real app minted the grant from the owner-session socket.
     const dial = async (answered = (asked: LiveDevice) => asked.state() === 'live') => {
       const device = connectLiveDevice({
@@ -5366,7 +5427,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       });
       cleanups.push(async () => { device.close(); });
       await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-      const offerContext = { ...(options.shareCamera ? { share: 'camera' } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}) };
+      const offerContext = { ...(options.shareCamera ? { share: 'camera' } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}), ...windows?.context };
       device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
       await device.waitFor(() => answered(device), 'the answer to the offer');
       return device;
@@ -5379,7 +5440,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const device = await dial();
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
-    return { app, service, store, provider, device, dial, sessionId, clock, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
+    return { app, service, store, provider, device, dial, sessionId, clock, windows, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
   }
 
   it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
@@ -6141,6 +6202,72 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       responses: String((session.delegation as { responses: { instructions: string } }).responses.instructions),
     });
     const baseline = buildRealtimeInstructions({ language: 'en' });
+
+    it('offers control_windows only to a call whose first offer names a verified Windows desktop, and a spoken navigation reaches it with no PI turn', async () => {
+      const commands: Array<Record<string, unknown>> = [];
+      const decided: string[] = [];
+      const { app, service, provider, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            decided.push(text);
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: targets.find(({ arguments: args }) => args.operation === 'navigate' && args.page === 'notes') ?? null };
+          },
+        },
+      });
+      const session = service.creates[0]!.session;
+      expect(toolNames(session)).toEqual(['ask_jarvis', 'control_windows', LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]);
+      expect(instructionsOf(session).live.startsWith(buildRealtimeInstructions({ language: 'en', windowsControlAvailable: true }))).toBe(true);
+      expect(app.workspaceCommands.isConnected(ownerId)).toBe(true);
+
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'Open Notes.', start_ms: 0, end_ms: 900 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 1_000, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+      const output = () => service.received(sessionId).find(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+      await until(() => output() !== undefined, 'the control result');
+      expect(JSON.parse(String((output()!.item as { output: unknown }).output))).toMatchObject({ ok: true, status: 'completed' });
+      expect(commands).toHaveLength(1);
+      expect(commands[0]).toMatchObject({ operation: 'navigate', page: 'notes' });
+      expect(decided).toEqual(['Open Notes.']);
+      expect(provider.runs).toEqual([]);
+    });
+
+    it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {
+      const commands: Array<Record<string, unknown>> = [];
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const { service, provider, sessionId, windows } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands, shared },
+        reflexClassifier: {
+          classify: async (_text, targets) => ({ addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null }),
+        },
+      });
+      await windows!.scroll!();
+      const call = (delegation: number, offset: number, name: string, words: string) => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${delegation}`, type: 'delegation', target: 'responses', response_id: `resp_${delegation}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${delegation}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${delegation}`, name, arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${delegation}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+        .map(frame => frame.item as { call_id: string; output: string });
+
+      call(1, 1_000, 'ask_jarvis', 'Who organized yesterday\'s meeting?');
+      await until(() => provider.runs.length === 1, 'the running lookup');
+      call(2, 3_000, 'control_windows', 'Stop scrolling.');
+      await until(() => outputs().length === 1, 'the stop answered while the lookup runs');
+      expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(['continuous', 'stop']);
+      expect(outputs()[0]!.call_id).toBe('call-2');
+      expect(JSON.parse(outputs()[0]!.output)).toMatchObject({ ok: true, status: 'completed' });
+      expect(provider.runs[0]!.aborted).toBe(false);
+      expect(provider.runs).toHaveLength(1);
+
+      provider.runs[0]!.finish('Maja Hansen organized it.');
+      await until(() => outputs().length === 2, 'the lookup answer');
+      expect(outputs()[1]).toMatchObject({ call_id: 'call-1', output: expect.stringContaining('Maja Hansen') as string });
+    });
 
     it('offers both tools beside the three Voice tools and the default Instructions text in both places, with no Settings stored', async () => {
       const { service } = await startTrialCall({ settingsStore: settingsWith({}) });
