@@ -54,6 +54,9 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       if (!parsed.success) throw new ToolRefusal('Send change with operation log_estimate (food: mealName plus energyKcal or referenceComponents), lookup_components (components), confirm_estimate (optional mealDates), correct (idempotencyKey, expectedRevision, changes) or delete (idempotencyKey, expectedRevision), and no other field.');
       const change = structuredClone(parsed.data.change);
       const interactivePi = isInteractivePiTurn(request);
+      if (change.operation === 'confirm_estimate' && change.mealDates && !interactivePi) {
+        throw new ToolRefusal('Only the current chat or voice turn can choose the days. Nothing was saved.');
+      }
       const source = structuredClone(await foodSourceMessage(request, signal));
       const identity = foodMessageIdentity(owner, source);
       if (change.operation === 'lookup_components') {
@@ -74,20 +77,27 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           foodReceipt(saved, key, origin.sourceFingerprint, origin.operation, origin.proposalFingerprint);
         const first = receipt(row, meal.idempotencyKey);
         const receipts = [first];
+        const notSaved: string[] = [];
         for (const day of mealDates ?? []) {
           if (day === first.record.meal_date) continue;
           const { idempotencyKey } = mealCopy(meal, day);
-          receipts.push(receipt((await store.intake(idempotencyKey, signal))!, idempotencyKey));
+          const copy = await store.intake(idempotencyKey, signal);
+          if (copy) receipts.push(receipt(copy, idempotencyKey));
+          else notSaved.push(day);
         }
-        return receipts.length === 1 ? first : { ...first, records: receipts.map(entry => entry.record),
-          presentation: receipts.map(entry => entry.presentation).join('\n\n') };
+        if (receipts.length === 1 && !notSaved.length) return first;
+        return { ...first, ...(receipts.length > 1 ? { records: receipts.map(entry => entry.record) } : {}),
+          ...(notSaved.length ? { notSaved } : {}),
+          presentation: [...receipts.map(entry => entry.presentation),
+            ...(notSaved.length ? [`Not logged: ${notSaved.join(', ')}.`] : [])].join('\n\n') };
       };
       if (offerModel && (change.operation === 'confirm_estimate' || (!interactivePi && change.operation === 'log_estimate'))) {
         const session = await activeFoodSession(request, source, signal, now());
         const store = nutrition(request);
         const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
         if (draft?.decision) {
-          const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, draft.decision, signal, undefined, mealDates);
+          // A replay returns what this reply already saved; it never adds days.
+          const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, draft.decision, signal);
           if (!row) {
             return draft.decision === 'approve'
               ? {
@@ -115,8 +125,9 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             return { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
           }
           if (answer.status === 'approved') {
-            if (mealDates && answer.requestedDate && !mealDates.includes(answer.requestedDate)) {
-              return { status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged. Clarify which days to log it on.' };
+            // The PI turn owns the set of days. This model reads only one day, so it can contradict only a one-day set.
+            if (mealDates?.length === 1 && answer.requestedDate && answer.requestedDate !== mealDates[0]) {
+              return { status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged. Clarify which day to log it on.' };
             }
             const offer = history.messages.find(message => message.role === 'jarvis' && message.id === answer.offerMessageId);
             let evidence: EstimateResolutionEvidence;
@@ -198,7 +209,8 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         }
         const scheduled = onRequestedDay(meal);
         const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, verdict, signal,
-          !draft.decision && scheduled !== meal ? { expectedMeal: meal, scheduledMeal: scheduled } : undefined, mealDates);
+          !draft.decision && scheduled !== meal ? { expectedMeal: meal, scheduledMeal: scheduled } : undefined,
+          draft.decision ? undefined : mealDates);
         if (row === null) {
           return verdict === 'approve'
             ? {
