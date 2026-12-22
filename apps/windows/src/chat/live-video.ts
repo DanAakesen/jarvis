@@ -37,7 +37,7 @@ export function watchFeeds(listener:Listener){
 
 /**
  * Whether a Live call is on, from its press until the host let go of everything it took. The host says so (shared/live-voice.mjs `video.began` and `video.over`), however the call ends,
- * so a choice Dan was still making for the call (the picker, the permission, the start) ends with it and never leaves a capture running; a feed he chose before the call is left alone.
+ * so a choice Dan was still making for the call (the picker, the permission, the start) ends with it and never leaves a capture running; a feed he chose before the call survives a call that fails or drops, and ends when he presses End (`stopAllCaptures`).
  * Each call has its own number, and a choice carries the number of the call it was made in (0: no call, an ordinary Chat capture), so a permission that arrives after End, or after the next call began, is
  * recognised as another call's and its tracks are released, never kept as a preview.
  */
@@ -64,6 +64,16 @@ export function callOver(){
 export function watchCallEnd(end:(call:number)=>void){
   callEnds.add(end);
   return ()=>{callEnds.delete(end);};
+}
+
+/** Dan pressed End: every capture stops, pending or running, including one asked for or chosen before the call. */
+const stopAlls=new Set<()=>void>();
+export function stopAllCaptures(){
+  for(const stop of [...stopAlls])stop();
+}
+export function watchStopAll(stop:()=>void){
+  stopAlls.add(stop);
+  return ()=>{stopAlls.delete(stop);};
 }
 
 /**

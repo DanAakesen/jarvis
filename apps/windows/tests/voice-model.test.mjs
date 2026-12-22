@@ -4,7 +4,6 @@ import {
   createVoiceModelStore,
   createVoicePress,
   planVoiceStart,
-  voiceModelCallNote,
   voiceModelChoice,
   voiceModelMessages,
 } from "../src/chat/voice-model.ts";
@@ -37,15 +36,15 @@ const olderServer = { ...olderRest, options: olderOptions };
 
 const host = { liveHost: true };
 
-test("Realtime 2.1 is the default; where the server offers no choice it is named as the available choice, and an explicit Realtime choice carries no label", () => {
+test("The chosen model is what starts; where the server offers no choice nothing starts, so no model stands in for another", () => {
   assert.deepEqual(voiceModelChoice(olderServer), { offered: false });
-  assert.deepEqual(planVoiceStart({ offered: false }, host), { route: "realtime", note: voiceModelCallNote });
-  assert.match(voiceModelCallNote, /^Realtime 2\.1 \(available choice\)$/);
-  assert.match(voiceModelMessages.realtimeOnly, /Realtime 2\.1 is the available choice, and your saved choice is not changed/);
+  const none = { route: "refuse", message: voiceModelMessages.noChoice };
+  assert.deepEqual(planVoiceStart({ offered: false }, host), none);
+  assert.match(voiceModelMessages.noChoice, /Nothing started, and your saved choice is not changed/);
   assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), host), { route: "realtime" });
   // Realtime still works in a build that has no Live.
   assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), { liveHost: false }), { route: "realtime" });
-  assert.deepEqual(planVoiceStart({ offered: false }, { liveHost: false }), { route: "realtime", note: voiceModelCallNote });
+  assert.deepEqual(planVoiceStart({ offered: false }, { liveHost: false }), none);
 });
 
 test("Live starts only when this device chose it and it is available; every other case names the reason and starts nothing", () => {
@@ -96,6 +95,33 @@ test("Every press reads the server again, so switching the model applies from th
   assert.equal((await store.resolve()).model, "realtime");
   assert.deepEqual(await store.resolve(), { offered: true, model: "live", liveAvailable: false });
   assert.equal(reads.length, 3);
+});
+
+test("A model saved on iPhone decides the next press here, both to Live and back, while a running call is untouched", async () => {
+  // One shared profile as the server holds it; only the other device writes it.
+  let server = profile("realtime");
+  const store = createVoiceModelStore({ wait: () => new Promise(() => {}) });
+  store.bind("dan", async () => server);
+  const calls = [];
+  let liveActive = false;
+  const press = createVoicePress({
+    choice: () => store.resolve(),
+    liveHost: () => true,
+    liveActive: () => liveActive,
+    realtime: async () => { calls.push("realtime"); },
+    live: async () => { calls.push("live"); liveActive = true; },
+    refuse: message => { calls.push(message); },
+  });
+  await press.start();
+  server = profile("live");
+  await press.start();
+  server = profile("realtime");
+  await press.start();
+  assert.equal(liveActive, true);
+  assert.deepEqual(calls, ["realtime", "live"], "a running Live call keeps running after iPhone switches back");
+  liveActive = false;
+  await press.start();
+  assert.deepEqual(calls, ["realtime", "live", "realtime"]);
 });
 
 test("A read that fails, is slow or comes back unusable is null: the press is refused, never guessed", async () => {
@@ -152,7 +178,7 @@ function pressWith(choice, overrides = {}) {
     choice: async () => { await gate; return choice; },
     liveHost: () => true,
     liveActive: () => false,
-    realtime: async (briefing, note) => { calls.push(note ? ["realtime", briefing?.id, note] : ["realtime", briefing?.id]); },
+    realtime: async briefing => { calls.push(["realtime", briefing?.id]); },
     live: async briefing => { calls.push(briefing ? ["live", briefing.id] : ["live"]); },
     refuse: message => { calls.push(["refuse", message]); },
     ...overrides,
@@ -168,6 +194,36 @@ test("One Voice press starts one call: a second press or a wake word while choos
   release();
   await Promise.all([first, second, wake]);
   assert.deepEqual(calls, [["live"]]);
+});
+
+test("A press says it is starting only while it asks which model to use, so a failure or a connecting call never keeps saying it", async () => {
+  const seen = [];
+  const choosing = active => seen.push(active);
+  const down = pressWith(null, { choosing, refuse: () => seen.push("refuse") });
+  const refused = down.press.start();
+  assert.deepEqual(seen, [true]);
+  down.release();
+  await refused;
+  assert.deepEqual(seen, [true, false, "refuse"]);
+
+  seen.length = 0;
+  let connected;
+  const live = pressWith(voiceModelChoice(profile("live")), { choosing, live: () => { seen.push("live"); return new Promise(resolve => { connected = resolve; }); } });
+  const call = live.press.start();
+  live.release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, [true, "live", false]);
+  connected();
+  await call;
+
+  seen.length = 0;
+  const ended = pressWith(voiceModelChoice(profile("live")), { choosing });
+  const pending = ended.press.start();
+  ended.press.cancel();
+  assert.deepEqual(seen, [true, false]);
+  ended.release();
+  await pending;
+  assert.deepEqual(seen, [true, false]);
 });
 
 test("The standard press starts Realtime or Live from the choice and carries the Home message to whichever it starts", async () => {
@@ -187,11 +243,11 @@ test("The standard press starts Realtime or Live from the choice and carries the
   await plain.press.start();
   assert.deepEqual(plain.calls, [["live"]]);
 
-  // A server with no choice (a rollback to the legacy version) still starts Realtime, and the call is named as the available choice.
+  // A server with no choice (a rollback to the legacy version) starts nothing.
   const legacy = pressWith({ offered: false });
   legacy.release();
   await legacy.press.start({ id: "brief", revision: "r1" });
-  assert.deepEqual(legacy.calls, [["realtime", "brief", voiceModelCallNote]]);
+  assert.deepEqual(legacy.calls, [["refuse", voiceModelMessages.noChoice]]);
 });
 
 test("Unavailable Live and an unreadable choice start nothing, and a call that is already running is left alone", async () => {
@@ -231,7 +287,7 @@ test("A Settings change or a rolled-back server never starts, ends or swaps a ru
     choice: () => store.resolve(),
     liveHost: () => true,
     liveActive: () => active,
-    realtime: async (_briefing, note) => { calls.push(note ?? "realtime"); },
+    realtime: async () => { calls.push("realtime"); },
     live: async () => { active = true; calls.push("live"); },
     refuse: message => { calls.push(message); },
   });
@@ -240,10 +296,10 @@ test("A Settings change or a rolled-back server never starts, ends or swaps a ru
   // Dan saves Realtime and then the server rolls back to a version with no choice: the Live call is untouched, and a press while it runs is ignored before any read.
   await press.start();
   assert.deepEqual(calls, ["live"]);
-  // After the call ends, the next press reads the legacy refusal and says which model starts.
+  // After the call ends, the next press reads the legacy refusal, starts nothing and says why.
   active = false;
   await press.start();
-  assert.deepEqual(calls, ["live", voiceModelCallNote]);
+  assert.deepEqual(calls, ["live", voiceModelMessages.noChoice]);
 });
 
 test("A Live start that fails is never retried on Realtime, and the next press starts normally", async () => {
@@ -296,9 +352,9 @@ test("When another device takes the one Live call, this call ends with a plain n
   assert.equal(replaced.patches.at(-1).voice, false);
   // Without a notice channel the same words reach the error slot: the call never ends silently.
   assert.deepEqual((await liveCallThatEnds("replaced", { withNotice: false })).errors, [liveMessages.replaced]);
-  for (const reason of ["disconnected", "server_error"]) {
+  for (const [reason, said] of [["disconnected", liveMessages.lost], ["session_lost", liveMessages.lost], ["server_error", liveMessages.ended]]) {
     const other = await liveCallThatEnds(reason);
-    assert.deepEqual({ errors: other.errors, notices: other.notices, ended: other.ended }, { errors: [liveMessages.ended], notices: [], ended: 1 }, reason);
+    assert.deepEqual({ errors: other.errors, notices: other.notices, ended: other.ended }, { errors: [said], notices: [], ended: 1 }, reason);
   }
   for (const reason of ["end", "hangup", "signed_out"]) {
     const deliberate = await liveCallThatEnds(reason);
@@ -342,4 +398,72 @@ test("Every way a Live call ends tells the page the call is over, so a late came
   const refused = [];
   assert.equal(await callWith(refused, { status: "refused", unavailable: true }).start(), "failed");
   assert.deepEqual(refused, ["began", "over"]);
+});
+
+// The answer's video section as Chromium reports it: `inactive` means replaceTrack still resolves and no frame ever leaves this PC.
+async function liveCallWithVideoAnswer(direction) {
+  const { createLivePeer, createLiveVoice } = await import("../shared/live-voice.mjs");
+  class Pc {
+    iceGatheringState = "complete";
+    lines = [];
+    addEventListener() {}
+    addTransceiver(kind) {
+      const line = { kind: typeof kind === "string" ? kind : kind.kind, currentDirection: null, sender: { replaceTrack: async () => {} } };
+      this.lines.push(line);
+      return line;
+    }
+    createDataChannel() { return { close() {} }; }
+    async createOffer() { return { sdp: "v=0\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n" }; }
+    async setLocalDescription(description) { this.localDescription = description; }
+    async setRemoteDescription() { for (const line of this.lines) line.currentDirection = line.kind === "video" ? direction : "sendrecv"; }
+    getReceivers() { return []; }
+    close() {}
+  }
+  const track = kind => ({ kind, readyState: "live", enabled: true, stop() { this.readyState = "ended"; } });
+  const capture = () => {
+    const video = track("video");
+    const feed = { source: "camera", label: "Camera", stream: { getVideoTracks: () => [video] }, stopped: false, stop() { this.stopped = true; video.stop(); } };
+    return feed;
+  };
+  const shares = [], notes = [], patches = [];
+  let peer, feed = capture();
+  const control = createLiveVoice({
+    live: {
+      providePeer(value) { peer = value; },
+      start: async () => {
+        const offer = await peer.createOffer({ shares: ["camera"], reserveVideo: true });
+        await peer.applyAnswer("v=0", { video: true });
+        return { status: "started", mode: "live", video: true, share: offer.share, reserved: ["camera"] };
+      },
+      share: async (source, state) => { shares.push(`${source}:${state}`); return { status: "applied" }; },
+      state: async () => ({ mode: "idle" }),
+      stop: async () => {},
+      settleFromHistory: async () => ({ verdicts: [], answers: [] }),
+    },
+    prepareMicrophone: async () => null,
+    openMicrophone: async () => { const mic = track("audio"); return { getTracks: () => [mic], getAudioTracks: () => [mic] }; },
+    createPeer: (stream, picture) => createLivePeer({ RTCPeerConnection: Pc, stream, onRemote() {}, after: () => () => {}, video: picture }),
+    video: { current: () => feed },
+    callbacks: { patch: values => { patches.push(values); if (values.liveNote) notes.push(values.liveNote); }, status() {}, error() {}, ended() {} },
+  });
+  assert.equal(await control.start(), "live");
+  const first = feed;
+  const shared = patches.map(values => values.liveShare).filter(Boolean).at(-1) ?? null;
+  if (direction === "inactive") {
+    feed = capture();
+    await control.startVideo(feed);
+  }
+  return { shares, notes, shared, first, later: feed };
+}
+
+test("A video answer that receives nothing is never shown as shared, and a later camera choice is stopped without telling the host it started", async () => {
+  const { liveMessages } = await import("../shared/live-voice.mjs");
+  const deaf = await liveCallWithVideoAnswer("inactive");
+  assert.equal(deaf.shared, null);
+  assert.deepEqual(deaf.shares, ["camera:stopped"]);
+  assert.deepEqual(deaf.notes, [liveMessages.videoNotTaken, liveMessages.videoNotTaken]);
+  assert.deepEqual([deaf.first.stopped, deaf.later.stopped], [true, true]);
+  const heard = await liveCallWithVideoAnswer("sendonly");
+  assert.equal(heard.shared.state, "running");
+  assert.deepEqual({ shares: heard.shares, notes: heard.notes, stopped: heard.first.stopped }, { shares: [], notes: [], stopped: false });
 });

@@ -152,7 +152,7 @@ export function taskOverrides(report:SettingsReport|undefined,agent:string,model
 }
 
 export type Assignment={key:string;label:string;section:"decisions"|"coding"|"specialist"|"advanced";model:Field;effort?:Field};
-const specialistOrder=["voice","vision","image","embedding"];
+const specialistOrder=["vision","image","embedding"];
 /** One authoritative row per assignment. A role the server exposes under roles.* is edited there; older servers use the legacy paths. */
 export function assignmentsFor(report:SettingsReport):Assignment[]{
   const has=(path:string)=>getPath(report.settings,path)!==undefined;
@@ -163,7 +163,8 @@ export function assignmentsFor(report:SettingsReport):Assignment[]{
     if(fallback&&has(fallback[0]))return [{key,label,section,model:legacy(fallback[0]),effort:fallback[1]&&has(fallback[1])?legacy(fallback[1]):undefined}];
     return [];
   };
-  const named=["chat","codex","copilot","research","transcription"];
+  // The Voice model is chosen in Settings → Voice; the server's Voice role is pinned and decides nothing.
+  const named=["chat","codex","copilot","research","transcription","voice"];
   const others=Object.keys(report.settings.roles??{}).filter(key=>!named.includes(key)&&getPath(report.options,"roles."+key+".readOnly")!==true&&/^[\w-]+$/.test(key))
     .sort((a,b)=>{const rank=(key:string)=>specialistOrder.includes(key)?specialistOrder.indexOf(key):specialistOrder.length;return rank(a)-rank(b)||a.localeCompare(b);});
   return [

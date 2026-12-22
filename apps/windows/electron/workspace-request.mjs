@@ -25,8 +25,8 @@ function query(path, input, keys) {
   }
   return params.size ? path + "?" + params : path;
 }
-// Version 2 adds englishStyle to the same flat profile, version 3 adds the Voice model on top. Version 1 is the exact scope-only route.
-const voiceSettingsPath=version=>"/settings/voice?scope=windows"+(version===2||version===3?"&version="+version:"");
+// Version 2 adds englishStyle to the same flat profile, version 3 adds the Voice model on top and version 4 the Live 1.2 preferences. Version 1 is the exact scope-only route.
+const voiceSettingsPath=version=>"/settings/voice?scope=windows"+(version===2||version===3||version===4?"&version="+version:"");
 // A thumb on a message and on its linked suggestion is one vote. An older server saves the message first and answers 503
 // linked_feedback_unavailable when only the mirror fails: the first write is kept, so the page treats it as a partial save that needs an
 // explicit retry. The current server writes both in one step: 503 feedback_write_unavailable means nothing was saved, and 409
@@ -65,20 +65,22 @@ export function checkNowRefusal(operation, status, said) {
   const run=code==="already_running"&&said?.run&&typeof said.run==="object"&&typeof said.run.id==="string"&&said.run.id.length<=100?{run:{id:said.run.id}}:{};
   return {refused:{status,message:code,...run}};
 }
-// A Voice model the server cannot offer right now (HTTP 422 voice_model_unavailable) saved nothing. The refusal names the model and carries the profile as the server has it,
-// so the page shows what is stored without another read. Any other 422 is not an answer the page can act on.
+// A Voice model the server cannot offer right now (HTTP 422 voice_model_unavailable) or a Live preference it cannot apply (voice_setting_unavailable) saved nothing.
+// The refusal names the model or setting and carries the profile as the server has it, so the page shows what is stored without another read. Any other 422 is not an answer the page can act on.
 export function voiceSettingsRefusal(operation, status, said) {
-  if(operation!=="saveVoiceSettings"||status!==422||said?.error!=="voice_model_unavailable")return null;
-  const model=said.model==="live"||said.model==="realtime"?{model:said.model}:{};
+  if(operation!=="saveVoiceSettings"||status!==422||(said?.error!=="voice_model_unavailable"&&said?.error!=="voice_setting_unavailable"))return null;
+  const named=said.error==="voice_model_unavailable"
+    ?(said.model==="live"||said.model==="realtime"?{model:said.model}:{})
+    :(["live.reasoningEffort","live.verbosity","live.startupGreetingEnabled"].includes(said.setting)?{setting:said.setting}:{});
   const current=said.current&&typeof said.current==="object"&&!Array.isArray(said.current)?{current:said.current}:{};
-  return {refused:{status:422,message:"voice_model_unavailable",...model,...current}};
+  return {refused:{status:422,message:said.error,...named,...current}};
 }
 export function workspaceRequest(operation, input={}) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid workspace input.");
   if(operation==="voiceSettings"){
     const keys=Object.keys(input);
     if(keys.some(k=>k!=="fresh"&&k!=="version")||(Object.hasOwn(input,"fresh")&&typeof input.fresh!=="boolean")||
-      (Object.hasOwn(input,"version")&&input.version!==1&&input.version!==2&&input.version!==3)){
+      (Object.hasOwn(input,"version")&&![1,2,3,4].includes(input.version))){
       throw new Error("Invalid voice settings request.");
     }
     const path=voiceSettingsPath(input.version);
@@ -347,10 +349,19 @@ export function workspaceRequest(operation, input={}) {
     case "saveVoiceSettings": {
       const keys = Object.keys(input);
       const { expectedRevision, version, ...changes } = input;
-      if (Object.hasOwn(input, "version") && version !== 1 && version !== 2 && version !== 3) throw new Error("Invalid voice settings.");
+      if (Object.hasOwn(input, "version") && ![1, 2, 3, 4].includes(version)) throw new Error("Invalid voice settings.");
       const changeKeys = Object.keys(changes);
-      const allowedKeys = ["voice", "turnDetectionEagerness", "startupGreetingEnabled", "noiseReduction", "interruptResponse", "speed", ...(version === 2 || version === 3 ? ["englishStyle"] : []), ...(version === 3 ? ["voiceModel"] : [])];
+      const allowedKeys = ["voice", "turnDetectionEagerness", "startupGreetingEnabled", "noiseReduction", "interruptResponse", "speed", ...(version >= 2 ? ["englishStyle"] : []), ...(version >= 3 ? ["voiceModel"] : []), ...(version === 4 ? ["live"] : [])];
       const validVoice = value => typeof value === "string" && value.length > 0 && value.length <= 128 && value.trim() === value && !/[\x00-\x1f]/.test(value);
+      const validLive = value => {
+        if (!value || typeof value !== "object" || Array.isArray(value) || !Object.keys(value).length) return false;
+        return Object.entries(value).every(([key, item]) => {
+          if (key === "voice") return item === null || validVoice(item);
+          if (key === "startupGreetingEnabled") return item === null || typeof item === "boolean";
+          if (key === "reasoningEffort" || key === "verbosity") return item === null || (validVoice(item) && item.length <= 64);
+          return false;
+        });
+      };
       if (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision) ||
           !changeKeys.length || keys.some(k => k !== "expectedRevision" && k !== "version" && !allowedKeys.includes(k))) {
         throw new Error("Invalid voice settings.");
@@ -382,6 +393,9 @@ export function workspaceRequest(operation, input={}) {
         } else if (key === "voiceModel") {
           if (value !== null && !["realtime", "live"].includes(value)) throw new Error("Invalid voice settings.");
           body.voiceModel = value;
+        } else if (key === "live") {
+          if (!validLive(value)) throw new Error("Invalid voice settings.");
+          body.live = { ...value };
         }
       }
       return { method: "PATCH", path: voiceSettingsPath(version), body };

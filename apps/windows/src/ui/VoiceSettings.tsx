@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowClockwise, ArrowsClockwise, Check, Desktop, WarningCircle } from "@phosphor-icons/react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from "react";
+import { ArrowClockwise, ArrowsClockwise, Desktop, WarningCircle } from "@phosphor-icons/react";
 import { Loading } from "../design/Loading";
 import { Range, Row, Section, Toggle } from "../settings/parts";
 import { voiceModelMessages } from "../chat/voice-model";
@@ -16,7 +16,6 @@ import {
   advertisedNoiseReduction,
   advertisedVoiceModels,
   advertisedVoices,
-  buildVoiceSavePayload,
   canEditEagerness,
   canEditEnglishStyle,
   canEditInterruptResponse,
@@ -24,12 +23,10 @@ import {
   canEditSpeed,
   canEditVoiceChoice,
   canEditVoiceModel,
-  conflictCurrentProfile,
   DEFAULT_ENGLISH_STYLE,
-  describeStagedVoiceChanges,
-  describeVoiceProfile,
   effectiveVoiceSelection,
   formatEnglishStyle,
+  formatLiveChoice,
   formatVoiceEagerness,
   formatVoiceModel,
   formatVoiceName,
@@ -37,52 +34,45 @@ import {
   formatVoiceSpeed,
   friendlyVoiceError,
   hasVoiceScopeMismatch,
-  isHttp404Error,
-  isHttp409Error,
-  isVoiceConflict,
-  isVoiceModelRefusal,
   isVoiceSettings,
-  normalizeVoiceProfile,
   readVoiceProfile,
-  reconcileVoiceConflict,
-  reconcileVoiceReadback,
-  saveVoiceReceiptMatches,
-  stageEnglishStyleReset,
-  stageVoiceField,
   voiceResponseValidationError,
-  voiceWireVersion,
+  type VoiceEditableField,
+  type VoiceFieldValues,
   type VoiceNoiseReduction,
-  type VoiceSavePayload,
   type VoiceSettingsDraft,
+  type VoiceModel,
   type VoiceSettingsState,
   type VoiceTurnDetectionEagerness,
 } from "./voice-settings";
+import { createVoiceAutoSave, type VoiceAutoSave } from "./voice-autosave";
 
 export type VoiceDraftStore = ReturnType<typeof settingsDraft<VoiceSettingsDraft>>;
 
-type ConflictNotice = {
-  attemptedSummary: string;
-  refreshed: VoiceSettingsState;
-  /** Set when the page re-staged the user's change on the newer settings; absent for a plain refresh that dropped the draft. */
-  kept?: string;
-  dropped?: string;
-};
+/** One saver per account's draft, so a save keeps running while Settings is closed and is found again on return. */
+const savers = new WeakMap<VoiceDraftStore, VoiceAutoSave>();
 
-function conflictText(notice: ConflictNotice): string {
-  if (notice.kept === undefined) return notice.attemptedSummary ? ` Your staged changes (${notice.attemptedSummary}) were not saved.` : "";
-  const parts = [
-    notice.kept && `Your change (${notice.kept}) is staged again on the newer settings. Save to apply it.`,
-    notice.dropped && `Not staged again, because the server already holds a newer value: ${notice.dropped}.`,
-    !notice.kept && !notice.dropped && notice.attemptedSummary && `Your change (${notice.attemptedSummary}) is already set.`,
-  ].filter(Boolean);
-  return parts.length ? ` ${parts.join(" ")}` : "";
+function voiceSaver(account: string | null, draft: VoiceDraftStore): VoiceAutoSave {
+  let saver = savers.get(draft);
+  if (!saver) {
+    saver = createVoiceAutoSave({
+      draft,
+      request: (operation, input) => {
+        const api = window.jarvisWindow;
+        return api ? api.workspace<unknown>(operation, input) : Promise.reject(new Error("Sign in from the Windows app to change Jarvis’s voice."));
+      },
+      owns: async () => (await window.jarvisWindow?.account())?.name === account,
+    });
+    savers.set(draft, saver);
+  }
+  return saver;
 }
 
-function WindowsProfileTag() {
+function ProfileTag({ state }: { state: VoiceSettingsState | null }) {
   return (
     <span className="jv-tag">
       <ArrowsClockwise />
-      Windows profile · Next session
+      {state && state.voiceModelShared === undefined ? "Windows profile · Next call" : "Next call"}
     </span>
   );
 }
@@ -96,115 +86,207 @@ function LocalTag() {
   );
 }
 
+const SLIDER_KEYS = /^(Arrow|Page)|^(Home|End)$/;
+
+/** A native select reports nothing when the shown choice is picked again, so that pick is read from the option itself. */
+function VoiceSelect({ name, value, choices, disabled, onPick }: {
+  name: string;
+  value: string;
+  choices: { value: string; label: string; disabled?: boolean }[];
+  disabled: boolean;
+  onPick: (value: string) => void;
+}) {
+  // A mouse pick of another choice reports the change and then, in the same task, a click on what is now shown.
+  const justChanged = useRef(false);
+  function repick(target: EventTarget) {
+    const option = (target as Element).closest("option");
+    if (!justChanged.current && option && !option.disabled && option.value === value) onPick(value);
+  }
+  return (
+    <select
+      className="jv-select"
+      name={name}
+      value={value}
+      disabled={disabled}
+      onChange={e => {
+        justChanged.current = true;
+        setTimeout(() => { justChanged.current = false; });
+        onPick(e.target.value);
+      }}
+      onClick={(e: MouseEvent<HTMLSelectElement>) => repick(e.target)}
+      onKeyDown={(e: KeyboardEvent<HTMLSelectElement>) => {
+        if (e.key === "Enter" || e.key === " ") repick(e.target);
+      }}
+    >
+      {choices.map(choice => (
+        <option key={choice.value} value={choice.value} disabled={choice.disabled}>{choice.label}</option>
+      ))}
+    </select>
+  );
+}
+
+/** Both positions are offered, so the one already shown can be chosen for iPhone too. */
+function SwitchRow({ label, help, checked, dirty, disabled, onChange }: {
+  label: string;
+  help: string;
+  checked: boolean;
+  dirty: boolean;
+  disabled: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <Row plain label={label} help={help} dirty={dirty}>
+      <div className="jv-seg" role="group" aria-label={label}>
+        {[false, true].map(on => (
+          <button type="button" key={String(on)} aria-pressed={checked === on} disabled={disabled} onClick={() => onChange(on)}>
+            {on ? "On" : "Off"}
+          </button>
+        ))}
+      </div>
+    </Row>
+  );
+}
+
+function LiveChoiceRow({ label, name, help, choices, value, dirty, disabled, onChange }: {
+  label: string;
+  name: string;
+  help: string;
+  choices: string[];
+  value: string | null;
+  dirty: boolean;
+  disabled: boolean;
+  onChange: (value: string | null) => void;
+}) {
+  if (!choices.length) return null;
+  return (
+    <Row label={label} help={help} dirty={dirty}>
+      <VoiceSelect
+        name={name}
+        value={value ?? ""}
+        choices={["", ...choices].map(choice => ({ value: choice, label: formatLiveChoice(choice || null) }))}
+        disabled={disabled}
+        onPick={picked => onChange(picked || null)}
+      />
+    </Row>
+  );
+}
+
 export function VoiceServerSettings({
   account,
   draft,
   refreshToken,
+  onModel,
 }: {
   account: string | null;
   draft: VoiceDraftStore;
   refreshToken: number;
+  onModel?: (model: VoiceModel | undefined) => void;
 }) {
   const staged = useSyncExternalStore(draft.subscribe, draft.get);
-  const [state, setState] = useState<VoiceSettingsState | null>(null);
+  const saver = useMemo(() => voiceSaver(account, draft), [account, draft]);
+  const view = useSyncExternalStore(saver.subscribe, saver.get);
+  const state = view.profile;
   const [initialLoading, setInitialLoading] = useState<boolean>(() => !!window.jarvisWindow && !!account);
   const [loadError, setLoadError] = useState("");
-  const [busy, setBusy] = useState<"saving" | "verifying" | "refreshing" | null>(null);
-  const [error, setError] = useState("");
-  const [status, setStatus] = useState("");
-  const [conflict, setConflict] = useState<ConflictNotice | null>(null);
+  const [readError, setReadError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [checkFailed, setCheckFailed] = useState(false);
   const sequence = useRef(0);
-  const hasStateRef = useRef(false);
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
+  const refreshingRef = useRef(refreshing);
+  refreshingRef.current = refreshing;
 
+  // A quiet read (this window came back) never disables the page or shows a spinner. Reading never writes.
   const loadVoice = useCallback(
-    async (fresh: boolean) => {
+    async (fresh: boolean, quiet = false) => {
       const api = window.jarvisWindow;
       if (!api || !account) {
         setInitialLoading(false);
-        setState(null);
-        hasStateRef.current = false;
+        saver.reset();
         setLoadError("");
         return;
       }
       const run = ++sequence.current;
-      if (!hasStateRef.current) setInitialLoading(true);
-      else setBusy("refreshing");
-      setLoadError("");
+      const mark = saver.mark();
+      if (!quiet) {
+        if (!saver.get().profile) setInitialLoading(true);
+        else setRefreshing(true);
+        setLoadError("");
+        setReadError("");
+      }
       try {
         const result = await readVoiceProfile(input => api.workspace<unknown>("voiceSettings", input), fresh);
-        if (run !== sequence.current) return;
+        // A save that overlapped this read holds the newer profile.
+        if (run !== sequence.current || saver.stale(mark)) return;
         if (!isVoiceSettings(result)) {
-          const reason = voiceResponseValidationError(result, "load") ?? "Jarvis returned an incomplete Windows voice settings response. Refresh to try again.";
+          const reason = voiceResponseValidationError(result, "load") ?? "Jarvis returned an incomplete voice settings response. Refresh to try again.";
           if (hasVoiceScopeMismatch(result)) {
-            setState(null);
-            hasStateRef.current = false;
-            draft.set({});
-            setStatus("");
-            setConflict(null);
-            setError("");
+            saver.reset();
             setLoadError(reason);
             return;
           }
           throw new Error(reason);
         }
-        setState(result);
-        hasStateRef.current = true;
-        const currentDraft = draft.get();
-        if (currentDraft.baseRevision && currentDraft.baseRevision !== result.revision) {
-          const remaining = effectiveVoiceSelection(result, currentDraft).changed;
-          if (!remaining.length) {
-            draft.set({});
-          } else {
-            const summary = describeStagedVoiceChanges(result, currentDraft);
-            draft.set({});
-            setConflict({
-              attemptedSummary: summary,
-              refreshed: result,
-            });
-          }
-        }
+        saver.adopt(result);
+        setLoadError("");
+        setReadError("");
+        setCheckFailed(false);
       } catch (err) {
         if (run !== sequence.current) return;
-        const message = friendlyVoiceError(err, "Could not load Windows voice settings.");
-        if (!hasStateRef.current) setLoadError(message);
-        else setError(message);
+        const message = friendlyVoiceError(err, "Could not load voice settings.");
+        if (!saver.get().profile) setLoadError(message);
+        else if (quiet) setCheckFailed(true);
+        else setReadError(message);
       } finally {
         if (run === sequence.current) {
           setInitialLoading(false);
-          setBusy(current => (current === "refreshing" ? null : current));
+          setRefreshing(false);
         }
       }
     },
-    [account, draft]
+    [account, saver]
   );
 
   useEffect(() => {
-    hasStateRef.current = false;
-    setState(null);
-    setError("");
-    setStatus("");
-    setConflict(null);
+    setReadError("");
     setLoadError("");
-    void loadVoice(false);
-  }, [account, loadVoice]);
+    setCheckFailed(false);
+    const current = saver.get();
+    // Nothing still saving or waiting to be seen: read again rather than show an older copy.
+    if (!current.saving && !Object.keys(draft.get()).length && !current.error && !current.replaced) saver.reset();
+    void loadVoice(true);
+  }, [saver, draft, loadVoice]);
 
   const previousRefreshToken = useRef(refreshToken);
   useEffect(() => {
     if (refreshToken === previousRefreshToken.current) return;
     previousRefreshToken.current = refreshToken;
-    if (busyRef.current || Object.keys(draft.get()).length > 0) return;
-    setError("");
-    setStatus("");
-    setConflict(null);
-    void loadVoice(true);
-  }, [refreshToken, draft, loadVoice]);
+    if (refreshingRef.current) return;
+    void loadVoice(true, true);
+  }, [refreshToken, loadVoice]);
+
+  // The model and shared preferences can change on iPhone, so coming back to this window reads them again.
+  useEffect(() => {
+    const check = () => {
+      if (document.visibilityState !== "hidden" && !refreshingRef.current) void loadVoice(true, true);
+    };
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [loadVoice]);
+
+  // The model this page shows as chosen (saving, else saved), so the settings outside this list match it.
+  const shownModel = state ? staged.voiceModel ?? state.voiceModel : undefined;
+  useEffect(() => {
+    onModel?.(shownModel);
+  }, [onModel, shownModel]);
 
   const title = (
     <>
       <span>Jarvis’s voice</span>
-      <WindowsProfileTag />
+      <ProfileTag state={state} />
     </>
   );
 
@@ -233,12 +315,12 @@ export function VoiceServerSettings({
           <Row
             plain
             label="Jarvis’s voice settings are unavailable"
-            help={<span role="alert">{`${loadError || "Jarvis could not be reached."} This PC’s audio below still works.`}</span>}
+            help={<span role="alert">{`${loadError || view.error || "Jarvis could not be reached."} This PC’s audio below still works.`}</span>}
           >
             <button
               type="button"
               className="jv-btn jv-btn--sm"
-              disabled={busy !== null}
+              disabled={refreshing}
               onClick={() => void loadVoice(true)}
             >
               <ArrowClockwise />
@@ -260,14 +342,20 @@ export function VoiceServerSettings({
   const liveListed = modelChoices.find(option => option.id === "live");
   // Live is selectable only where the server offers it now and this app can start it; the reason is always written out next to the choice.
   const liveHost = !!window.jarvisLive;
-  const modelHelp = `Applies from your next call. Changing it never starts or ends a call.${
+  // Each model shows only what its calls read; the other model's settings stay stored.
+  const live = selection.voiceModel === "live";
+  const liveOptions = state.live ? state.options.live : undefined;
+  const modelsDiffer = state.voiceModelShared === false;
+  const modelHelp = `${state.voiceModelShared ? "Used by this PC and iPhone. " : ""}Applies from your next call. Changing it never starts or ends a call.${
     liveListed && !liveListed.available
       ? state.voiceModel === "live"
         ? " Live 1.2 is selected but not available right now, so Voice will not start until you choose Realtime 2.1 here."
         : " Live 1.2 is not available right now."
       : liveListed && !liveHost
         ? " This Windows app cannot start Live 1.2 yet."
-        : ""
+        : live
+          ? " Live 1.2 has its own voice; your Realtime 2.1 settings are kept."
+          : ""
   }`;
   const englishChoices = advertisedEnglishStyles(state);
   const englishEditable = canEditEnglishStyle(state);
@@ -275,218 +363,37 @@ export function VoiceServerSettings({
   const eagernessEditable = canEditEagerness(state);
   const noiseEditable = canEditNoiseReduction(state);
   const interruptEditable = canEditInterruptResponse(state);
-  const validation = buildVoiceSavePayload(state, staged);
   const hasDraft = selection.dirty;
-  const saveReady = !busy && !!validation.payload;
   const currentVoiceUnavailable = voiceEditable && !voices.includes(state.voice);
   const currentEagernessUnavailable = eagernessEditable && !eagernessChoices.includes(state.turnDetectionEagerness);
   const currentNoiseUnavailable = noiseEditable && !noiseChoices.includes(state.noiseReduction);
-  const stagedSummary = hasDraft ? describeStagedVoiceChanges(state, staged) : "";
-
-  function stage<K extends keyof VoiceSettingsDraft>(
-    field: Exclude<K, "baseRevision">,
-    value: VoiceSettingsState[Exclude<K, "baseRevision">]
-  ) {
-    if (!state || busy) return;
-    setError("");
-    setStatus("");
-    setConflict(null);
-    draft.set(current => stageVoiceField(state, current, field, value));
-  }
-
-  function handleDiscard() {
-    if (busy) return;
-    draft.set({});
-    setError("");
-    setStatus("");
-    setConflict(null);
-  }
-
-  // A stale save is answered with the server's current profile, which is adopted as it is; only when the answer carries none is it read once. Only the user's own change is staged
-  // again on it, and a setting the server changed meanwhile keeps its newer value. Nothing is saved here.
-  async function refreshAfterConflict(previous: VoiceSettingsState, attemptedDraft: VoiceSettingsDraft, carried?: unknown) {
-    const api = window.jarvisWindow;
-    if (!api) return;
-    setBusy("verifying");
-    const attemptedSummary = describeStagedVoiceChanges(previous, attemptedDraft);
-    try {
-      const offered = normalizeVoiceProfile(carried);
-      const latest = isVoiceSettings(offered)
-        ? offered
-        : await readVoiceProfile(input => api.workspace<unknown>("voiceSettings", input), true, voiceWireVersion(previous));
-      if (!isVoiceSettings(latest)) {
-        const reason =
-          voiceResponseValidationError(latest, "readback") ??
-          "Incomplete Windows voice settings response during refresh.";
-        if (hasVoiceScopeMismatch(latest)) {
-          setState(null);
-          hasStateRef.current = false;
-          draft.set({});
-          setStatus("");
-          setConflict(null);
-          setError("");
-          setLoadError(reason);
-          return;
-        }
-        throw new Error(reason);
-      }
-      setState(latest);
-      hasStateRef.current = true;
-      const outcome = reconcileVoiceConflict(previous, attemptedDraft, latest);
-      draft.set(outcome.nextDraft);
-      setConflict({
-        attemptedSummary,
-        refreshed: latest,
-        kept: outcome.kept,
-        dropped: outcome.dropped,
-      });
-    } catch {
-      setError("Windows voice settings changed elsewhere, and Jarvis could not refresh the latest values. Refresh before trying again.");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function readbackAfterUncertain(
-    previous: VoiceSettingsState,
-    attempted: VoiceSavePayload,
-    originalError: unknown,
-    originalMessage: string
-  ) {
-    const api = window.jarvisWindow;
-    if (!api) return;
-    setBusy("verifying");
-    try {
-      const latest = await readVoiceProfile(input => api.workspace<unknown>("voiceSettings", input), true, voiceWireVersion(previous));
-      if (!isVoiceSettings(latest)) {
-        const reason =
-          voiceResponseValidationError(latest, "readback") ??
-          "Incomplete Windows voice settings response during readback.";
-        if (hasVoiceScopeMismatch(latest)) {
-          setState(null);
-          hasStateRef.current = false;
-          draft.set({});
-          setStatus("");
-          setConflict(null);
-          setError("");
-          setLoadError(`${originalMessage} ${reason}`);
-          return;
-        }
-        throw new Error(reason);
-      }
-      setState(latest);
-      hasStateRef.current = true;
-      const outcome = reconcileVoiceReadback(previous, attempted, latest, originalMessage);
-      draft.set(outcome.nextDraft);
-      setStatus(outcome.status);
-      setError(outcome.error);
-    } catch (readbackError) {
-      if (isHttp404Error(originalError) || isHttp404Error(readbackError)) {
-        setError("This server does not offer Windows voice settings. Nothing was saved.");
-      } else {
-        const readbackReason =
-          readbackError instanceof Error && readbackError.message
-            ? readbackError.message
-            : "Could not read back current Windows voice settings.";
-        setError(`${originalMessage} Readback also failed (${readbackReason}). Refresh before trying again.`);
-      }
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleSave() {
-    if (!state || busy) return;
-    const api = window.jarvisWindow;
-    if (!api) return;
-    const checked = buildVoiceSavePayload(state, staged);
-    if (!checked.payload) {
-      setError(checked.reason ?? "Choose a supported voice setting before saving.");
-      return;
-    }
-    const previous = state;
-    const submittedDraft = staged;
-    const payload = checked.payload;
-    setBusy("saving");
-    setError("");
-    setStatus("");
-    setConflict(null);
-    try {
-      const response = await api.workspace<unknown>("saveVoiceSettings", payload);
-      if (isVoiceModelRefusal(response)) {
-        const model = response.refused.model ?? payload.voiceModel;
-        const message = `${model ? formatVoiceModel(model) : "That Voice model"} is not available right now. Nothing was saved.`;
-        // The refusal carries the profile as the server holds it (a stored Live stays Live): show that, keep only the other edits staged, and never switch the model on the user's behalf.
-        const held = normalizeVoiceProfile(response.refused.current);
-        if (isVoiceSettings(held)) {
-          setState(held);
-          hasStateRef.current = true;
-          draft.set(reconcileVoiceConflict(previous, submittedDraft, held).nextDraft);
-          setError(held.revision === previous.revision ? message : `${message} Your Windows voice profile also changed on the server. Review it before saving again.`);
-        } else {
-          await readbackAfterUncertain(previous, payload, null, message);
-        }
-        return;
-      }
-      if (isVoiceConflict(response)) {
-        await refreshAfterConflict(previous, submittedDraft, conflictCurrentProfile(response.conflict));
-        return;
-      }
-      const receipt = normalizeVoiceProfile(response);
-      if (saveVoiceReceiptMatches(receipt, payload)) {
-        setState(receipt);
-        hasStateRef.current = true;
-        draft.saved(submittedDraft);
-        setStatus("Saved. Applies from your next Windows Voice session.");
-        return;
-      }
-      await readbackAfterUncertain(
-        previous,
-        payload,
-        null,
-        voiceResponseValidationError(response, "receipt") ?? "The save response could not be confirmed."
-      );
-    } catch (err) {
-      if (isHttp409Error(err)) {
-        await refreshAfterConflict(previous, submittedDraft);
-      } else {
-        await readbackAfterUncertain(previous, payload, err, friendlyVoiceError(err, "Could not confirm whether Windows voice settings were saved."));
-      }
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  const actionLabel =
-    busy === "saving"
-      ? "Saving…"
-      : busy === "verifying"
-        ? "Verifying…"
-        : busy === "refreshing"
-          ? "Refreshing…"
-          : hasDraft
-            ? validation.payload
-              ? `${selection.changed.length} unsaved ${selection.changed.length === 1 ? "change" : "changes"}`
-              : "Cannot be saved"
-            : "Saved";
-
-  const actionHelp =
-    busy !== null
-      ? undefined
-      : hasDraft
-        ? validation.payload
-          ? stagedSummary
-          : validation.reason
-        : "Applies from your next Windows Voice session.";
-
+  const onlyLiveVoice = liveOptions?.voices.length === 1 ? liveOptions.voices[0] : undefined;
   const speedOption = state.options.speed;
+  const saveLabel = view.saving || hasDraft ? "Saving…" : view.error ? "A change was not confirmed" : view.replaced ? "A change was not saved" : "Saved automatically";
+  const problem = view.error || readError;
+  const shares = state.voiceModelShared !== undefined;
+  const locked = refreshing || !shares;
+
+  // Every deliberate change is saved at once; the values shown are the server's once it answers.
+  function change<K extends VoiceEditableField>(field: K, value: VoiceFieldValues[K], delayMs = 0) {
+    if (refreshing) return;
+    setReadError("");
+    setCheckFailed(false);
+    saver.edit(field, value, delayMs);
+  }
 
   return (
     <div className="jv-setsec" data-voice-settings="ready">
       <Section title={title} className="voice-settings">
+        {!shares && (
+          <Row plain label="Shared with iPhone" help="This server cannot share Voice settings, so only noise reduction and English delivery can be changed here.">
+            <span>Unavailable</span>
+          </Row>
+        )}
+
         {state.voiceModel === undefined ? (
-          <Row plain label="Voice model" help={voiceModelMessages.realtimeOnly}>
-            <span>{formatVoiceModel("realtime")}</span>
+          <Row plain label="Voice model" help={voiceModelMessages.noChoice}>
+            <span>Unavailable</span>
           </Row>
         ) : (
           <Row plain label="Voice model" help={modelHelp} dirty={selection.changed.includes("voiceModel")}>
@@ -497,11 +404,13 @@ export function VoiceServerSettings({
                   key={option.id}
                   aria-pressed={selection.voiceModel === option.id}
                   disabled={
-                    busy !== null ||
+                    locked ||
                     !modelEditable ||
-                    (selection.voiceModel !== option.id && (!option.available || (option.id === "live" && !liveHost)))
+                    ((modelsDiffer || selection.voiceModel !== option.id) && (!option.available || (option.id === "live" && !liveHost)))
                   }
-                  onClick={() => stage("voiceModel", option.id)}
+                  onClick={() => {
+                    if (option.available && (option.id !== "live" || liveHost)) change("voiceModel", option.id);
+                  }}
                 >
                   {formatVoiceModel(option.id)}
                 </button>
@@ -510,30 +419,87 @@ export function VoiceServerSettings({
           </Row>
         )}
 
+        {live && <>
+          {liveOptions ? <>
+            {liveOptions.voices.length > 1 ? (
+              <Row label="Voice" help="If the service refuses a voice, that call fails." dirty={selection.changed.includes("liveVoice")}>
+                <VoiceSelect
+                  name="live.voice"
+                  value={selection.liveVoice ?? ""}
+                  choices={liveOptions.voices.map(voice => ({ value: voice.id, label: voice.detail ? `${voice.label} — ${voice.detail}` : voice.label }))}
+                  disabled={locked}
+                  onPick={value => change("liveVoice", value)}
+                />
+              </Row>
+            ) : onlyLiveVoice && (
+              <Row plain label="Voice" help={onlyLiveVoice.id === "marin" ? "Azure only confirms Marin." : "Only voice offered."}>
+                <span>{onlyLiveVoice.label}</span>
+              </Row>
+            )}
+            {liveOptions.startupGreeting && (
+              <SwitchRow
+                label="Opening greeting"
+                help="Jarvis speaks first when a call starts."
+                checked={!!selection.liveStartupGreetingEnabled}
+                dirty={selection.changed.includes("liveStartupGreetingEnabled")}
+                disabled={locked}
+                onChange={value => change("liveStartupGreetingEnabled", value)}
+              />
+            )}
+            <LiveChoiceRow
+              label="Reasoning effort (backend)"
+              name="live.reasoningEffort"
+              help="How hard the backend thinks about what Live hands it. Not how Live talks."
+              choices={liveOptions.reasoningEfforts}
+              value={selection.liveReasoningEffort}
+              dirty={selection.changed.includes("liveReasoningEffort")}
+              disabled={locked}
+              onChange={value => change("liveReasoningEffort", value)}
+            />
+            <LiveChoiceRow
+              label="Answer length (backend)"
+              name="live.verbosity"
+              help="Length of the backend’s written answers, not how long Live speaks."
+              choices={liveOptions.verbosities}
+              value={selection.liveVerbosity}
+              dirty={selection.changed.includes("liveVerbosity")}
+              disabled={locked}
+              onChange={value => change("liveVerbosity", value)}
+            />
+          </> : (
+            <Row plain label="Live 1.2 settings" help="This server does not offer them.">
+              <span>Unavailable</span>
+            </Row>
+          )}
+          {/* The one editable instruction a Live session reads. */}
+          <Row plain label="Camera and screen instructions" help="What Live 1.2 follows while you share. Edited under Instructions.">
+            <button
+              type="button"
+              className="jv-btn jv-btn--sm"
+              onClick={() => window.dispatchEvent(new CustomEvent("jarvis-settings-category", { detail: "Instructions" }))}
+            >
+              Open Instructions
+            </button>
+          </Row>
+        </>}
+
+        {!live && <>
         {voiceEditable ? (
           <Row
             label="Voice"
             help={`${voices.length} offered`}
-            dirty={selection.voice !== state.voice}
+            dirty={selection.changed.includes("voice")}
           >
-            <select
-              className="jv-select"
+            <VoiceSelect
               name="voice.voice"
               value={selection.voice}
-              disabled={busy !== null}
-              onChange={e => stage("voice", e.target.value)}
-            >
-              {currentVoiceUnavailable && (
-                <option value={state.voice} disabled>
-                  {formatVoiceName(state.voice)} (not offered now)
-                </option>
-              )}
-              {voices.map(voice => (
-                <option key={voice} value={voice}>
-                  {formatVoiceName(voice)}
-                </option>
-              ))}
-            </select>
+              choices={[
+                ...(currentVoiceUnavailable ? [{ value: state.voice, label: `${formatVoiceName(state.voice)} (not offered now)`, disabled: true }] : []),
+                ...voices.map(voice => ({ value: voice, label: formatVoiceName(voice) })),
+              ]}
+              disabled={locked}
+              onPick={value => change("voice", value)}
+            />
           </Row>
         ) : (
           <Row plain label="Voice" help={voices.length === 1 ? "Only voice offered" : "Not adjustable"}>
@@ -549,7 +515,7 @@ export function VoiceServerSettings({
           <Row
             plain
             label="English delivery"
-            help="English only, from the next Windows session. A style request, not a guaranteed accent."
+            help="English only, from your next call. A style request, not a guaranteed accent. Kept for this PC."
             dirty={selection.changed.includes("englishStyle")}
           >
             <div className="jv-seg" role="group" aria-label="English delivery">
@@ -558,8 +524,8 @@ export function VoiceServerSettings({
                   type="button"
                   key={style}
                   aria-pressed={selection.englishStyle === style}
-                  disabled={busy !== null}
-                  onClick={() => stage("englishStyle", style)}
+                  disabled={refreshing}
+                  onClick={() => change("englishStyle", style)}
                 >
                   {formatEnglishStyle(style)}
                 </button>
@@ -569,42 +535,44 @@ export function VoiceServerSettings({
               <button
                 type="button"
                 className="jv-btn jv-btn--sm"
-                disabled={busy !== null}
-                title={`Return to the server default, ${formatEnglishStyle(DEFAULT_ENGLISH_STYLE)}. Applies when you save.`}
-                onClick={() => {
-                  if (busy) return;
-                  setError("");
-                  setStatus("");
-                  setConflict(null);
-                  draft.set(current => stageEnglishStyleReset(state, current));
-                }}
+                disabled={refreshing}
+                title={`Return to the server default, ${formatEnglishStyle(DEFAULT_ENGLISH_STYLE)}. Applies from your next call.`}
+                onClick={() => change("englishStyle", null)}
               >
                 Use default
               </button>
             )}
           </Row>
         ) : (
-          <Row plain label="English delivery" help="English only, from the next Windows session.">
+          <Row plain label="English delivery" help="English only, from your next call. Kept for this PC.">
             <span>{formatEnglishStyle(state.englishStyle)}</span>
           </Row>
         )}
 
 
         {speedEditable && speedOption ? (
+          // Plain: a label row would pass a click on its text to the slider, which counts as picking the value.
           <Row
+            plain
             label="Speaking speed"
             help="Slower to faster. Separate from the pause before a reply."
             dirty={selection.changed.includes("speed")}
           >
             <Range
+              aria-label="Speaking speed"
               name="voice.speed"
               min={speedOption.min}
               max={speedOption.max}
               step={speedOption.step}
               value={selection.speed}
               displayValue={formatVoiceSpeed(selection.speed)}
-              disabled={busy !== null}
-              onChange={e => stage("speed", Number(e.target.value))}
+              disabled={locked}
+              onChange={e => change("speed", Number(e.target.value), 400)}
+              // Pressing the slider where it already is fires no change.
+              onClick={(e: MouseEvent<HTMLInputElement>) => change("speed", Number(e.currentTarget.value), 400)}
+              onKeyUp={(e: KeyboardEvent<HTMLInputElement>) => {
+                if (SLIDER_KEYS.test(e.key)) change("speed", Number(e.currentTarget.value), 400);
+              }}
             />
           </Row>
         ) : (
@@ -617,26 +585,20 @@ export function VoiceServerSettings({
           <Row
             label="Pause before reply"
             help="How soon Jarvis answers after you stop talking."
-            dirty={selection.turnDetectionEagerness !== state.turnDetectionEagerness}
+            dirty={selection.changed.includes("turnDetectionEagerness")}
           >
-            <select
-              className="jv-select"
+            <VoiceSelect
               name="voice.turnDetectionEagerness"
               value={selection.turnDetectionEagerness}
-              disabled={busy !== null}
-              onChange={e => stage("turnDetectionEagerness", e.target.value as VoiceTurnDetectionEagerness)}
-            >
-              {currentEagernessUnavailable && (
-                <option value={state.turnDetectionEagerness} disabled>
-                  {formatVoiceEagerness(state.turnDetectionEagerness)} (not offered now)
-                </option>
-              )}
-              {eagernessChoices.map(option => (
-                <option key={option} value={option}>
-                  {formatVoiceEagerness(option)}
-                </option>
-              ))}
-            </select>
+              choices={[
+                ...(currentEagernessUnavailable
+                  ? [{ value: state.turnDetectionEagerness, label: `${formatVoiceEagerness(state.turnDetectionEagerness)} (not offered now)`, disabled: true }]
+                  : []),
+                ...eagernessChoices.map(option => ({ value: option, label: formatVoiceEagerness(option) })),
+              ]}
+              disabled={locked}
+              onPick={value => change("turnDetectionEagerness", value as VoiceTurnDetectionEagerness)}
+            />
           </Row>
         ) : (
           <Row plain label="Pause before reply" help="Not adjustable">
@@ -647,15 +609,15 @@ export function VoiceServerSettings({
         {noiseEditable ? (
           <Row
             label="Noise reduction"
-            help="Filters background sound from your microphone."
+            help="Filters background sound from your microphone. Kept for this PC."
             dirty={selection.noiseReduction !== state.noiseReduction}
           >
             <select
               className="jv-select"
               name="voice.noiseReduction"
               value={selection.noiseReduction}
-              disabled={busy !== null}
-              onChange={e => stage("noiseReduction", e.target.value as VoiceNoiseReduction)}
+              disabled={refreshing}
+              onChange={e => change("noiseReduction", e.target.value as VoiceNoiseReduction)}
             >
               {currentNoiseUnavailable && (
                 <option value={state.noiseReduction} disabled>
@@ -676,108 +638,78 @@ export function VoiceServerSettings({
         )}
 
         {interruptEditable ? (
-          <Row
+          <SwitchRow
             label="Allow interruptions"
             help="Your voice can cut in while Jarvis speaks."
-            dirty={selection.interruptResponse !== state.interruptResponse}
-          >
-            <Toggle
-              name="voice.interruptResponse"
-              checked={selection.interruptResponse}
-              disabled={busy !== null}
-              onChange={e => stage("interruptResponse", e.target.checked)}
-            />
-          </Row>
+            checked={selection.interruptResponse}
+            dirty={selection.changed.includes("interruptResponse")}
+            disabled={locked}
+            onChange={value => change("interruptResponse", value)}
+          />
         ) : (
           <Row plain label="Allow interruptions" help="Not adjustable">
             <span>{state.interruptResponse ? "On" : "Off"}</span>
           </Row>
         )}
 
-        <Row
+        <SwitchRow
           label="Startup greeting"
           help="Jarvis greets you when a session opens."
-          dirty={selection.startupGreetingEnabled !== state.startupGreetingEnabled}
-        >
-          <Toggle
-            name="voice.startupGreetingEnabled"
-            checked={selection.startupGreetingEnabled}
-            disabled={busy !== null}
-            onChange={e => stage("startupGreetingEnabled", e.target.checked)}
-          />
-        </Row>
+          checked={selection.startupGreetingEnabled}
+          dirty={selection.changed.includes("startupGreetingEnabled")}
+          disabled={locked}
+          onChange={value => change("startupGreetingEnabled", value)}
+        />
+        </>}
 
-        <Row plain label={actionLabel} help={actionHelp}>
+        <Row plain label={saveLabel} help="Applies from your next call.">
           <button
             type="button"
             className="jv-btn jv-btn--sm"
-            disabled={busy !== null || !hasDraft}
-            onClick={handleDiscard}
-          >
-            Discard
-          </button>
-          <button
-            type="button"
-            className="jv-btn jv-btn--sm"
-            disabled={busy !== null || (hasDraft && !error)}
+            disabled={refreshing}
             onClick={() => {
-              setError("");
-              setStatus("");
-              setConflict(null);
+              saver.dismiss();
+              setReadError("");
               void loadVoice(true);
             }}
           >
             <ArrowClockwise />
             Refresh
           </button>
-          <button
-            type="button"
-            className="jv-btn jv-btn--sm jv-btn--primary"
-            disabled={!saveReady}
-            onClick={() => void handleSave()}
-          >
-            <Check />
-            {busy === "saving" ? "Saving…" : "Save voice settings"}
-          </button>
         </Row>
       </Section>
 
-      {conflict && (
+      {view.replaced && (
         <section className="jv-conflict voice-conflict" role="alert" aria-label="Voice settings conflict">
           <ArrowsClockwise />
           <span className="jv-grow">
-            <b>Voice settings changed elsewhere</b>
-            <small>
-              Refreshed to {describeVoiceProfile(conflict.refreshed)}.{conflictText(conflict)}
-            </small>
+            <b>Changed on another device</b>
+            <small>Not saved: {view.replaced}. The newer value is shown.</small>
           </span>
-          <button
-            type="button"
-            className="jv-btn jv-btn--sm"
-            onClick={() => setConflict(null)}
-          >
+          <button type="button" className="jv-btn jv-btn--sm" onClick={() => saver.dismiss()}>
             Dismiss
           </button>
         </section>
       )}
 
-      {error && (
+      {problem && (
         <p className="jv-setalert voice-alert" role="alert">
           <WarningCircle />
-          {error}
+          {problem}
         </p>
       )}
 
-      {status && !error && (
-        <p className="jv-setnote voice-status" role="status" aria-live="polite">
-          {status}
+      {checkFailed && !problem && (
+        <p className="jv-setnote voice-stale" role="status">
+          <WarningCircle />
+          Could not check for changes made on another device. These are the last values this PC read.
         </p>
       )}
     </div>
   );
 }
 
-export function VoiceLocalSettings() {
+export function VoiceLocalSettings({ live = false }: { live?: boolean }) {
   const settings = useDevicePreferences();
   const captions = useVoiceCaptions();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -883,19 +815,20 @@ export function VoiceLocalSettings() {
       <Section
         title={
           <>
-            <span>Captions and dictation</span>
+            <span>{live ? "Dictation" : "Captions and dictation"}</span>
             <LocalTag />
           </>
         }
         className="voice-local-settings"
       >
-        <Row label="Live captions" help="Shows the Voice transcript on screen, like the CC button.">
+        {/* Live 1.2 sends no transcript, so there are no captions to show; the saved preference is kept. */}
+        {!live && <Row label="Live captions" help="Shows the Voice transcript on screen, like the CC button.">
           <Toggle
             name="local.voiceCaptions"
             checked={captions}
             onChange={e => setVoiceCaptions(e.target.checked)}
           />
-        </Row>
+        </Row>}
 
         <Row
           label="Dictation language"
