@@ -616,6 +616,7 @@ test("A pick queued behind a save that is refused and resent keeps what iPhone s
         if (operation === "saveVoiceSettings") {
           if (!queued) {
             queued = true;
+            await null;
             saver.edit(...pick);
           }
           const change = saves.shift();
@@ -653,13 +654,13 @@ test("A failed save of a setting iPhone still reads differently is not reported 
   assert.equal(saveVoiceReceiptMatches(still, { expectedRevision: REV_1, speed: 1 }), true);
 });
 
-test("A choice queued behind a lost answer keeps what iPhone saved after this PC's write, and still saves over that write", async () => {
-  for (const [first, queued, phone, writes] of [
-    [["speed", 1.1], ["voice", "cedar"], { voice: "ash" }, [{ speed: 1.1 }]],
-    [["speed", 1.1], ["speed", 1.2], null, [{ speed: 1.1 }, { speed: 1.2 }]],
-    // This PC's own write is what shares the setting; that is not another device's change.
-    [["voice", "marin"], ["voice", "cedar"], null, [{ voice: "marin" }, { voice: "cedar" }]],
-    [["voiceModel", "realtime"], ["voiceModel", "live"], null, [{ voiceModel: "realtime" }, { voiceModel: "live" }]],
+test("A choice queued behind a lost answer keeps what iPhone saved, and is sent only where this PC's save cannot be iPhone's", async () => {
+  for (const [first, queued, phone, writes, error, replaced] of [
+    [["speed", 1.1], ["voice", "cedar"], { voice: "ash" }, [{ speed: 1.1 }], /^$/, /Voice → Cedar/],
+    [["speed", 1.1], ["speed", 1.2], null, [{ speed: 1.1 }, { speed: 1.2 }], /^$/, /^$/],
+    // The setting was apart: iPhone choosing the same value would read exactly like this PC's own write.
+    [["voice", "marin"], ["voice", "cedar"], null, [{ voice: "marin" }], /^Not saved: Voice → Cedar\. .*pick it again/, /^$/],
+    [["voiceModel", "realtime"], ["voiceModel", "live"], null, [{ voiceModel: "realtime" }], /Live.*pick it again/, /^$/],
   ]) {
     let lost = false;
     let server, saver;
@@ -677,8 +678,47 @@ test("A choice queued behind a lost answer keeps what iPhone saved after this PC
     saver.edit(...first);
     await saver.settled();
     assert.deepEqual(server.writes, writes);
-    if (phone) assert.deepEqual([server.get().voice, /Voice → Cedar/.test(saver.get().replaced)], ["ash", true]);
-    else assert.deepEqual([saver.get().error, saver.get().replaced], ["", ""]);
+    assert.match(saver.get().error, error);
+    assert.match(saver.get().replaced, replaced);
+    if (phone) assert.equal(server.get().voice, "ash");
+  }
+});
+
+test("A pick queued behind a reselection that was never accepted keeps what iPhone shared, at the value shown here", async () => {
+  const separateModel = { ...v4State, voiceModelShared: false };
+  for (const [initial, first, later, shared, notice] of [
+    [v4State, ["voice", "marin"], ["voice", "cedar"], { voice: "marin" }, /Voice → Cedar/],
+    [separateModel, ["voiceModel", "realtime"], ["voiceModel", "live"], { voiceModel: "realtime" }, /Live/],
+  ]) {
+    // Refused as stale, or never answered; each alone, with a speed sent along, and with a greeting picked later.
+    for (const lost of [false, true]) {
+      for (const [speed, greeting] of [[false, false], [true, false], [false, true]]) {
+        let saver, server, draft;
+        let held = false;
+        ({ server, draft, saver } = autoSave(initial, {
+          iphone: ["voice"],
+          request: async (answering, operation, input) => {
+            if (operation === "saveVoiceSettings" && !held) {
+              held = true;
+              // A real pick arrives once the save is under way, not inside the call that starts it.
+              await null;
+              saver.edit(...later);
+              if (greeting) saver.edit("startupGreetingEnabled", false);
+              answering.elsewhere(shared);
+              if (lost) throw new Error("Jarvis returned HTTP 500.");
+            }
+            return answering.request(operation, input);
+          },
+        }));
+        if (speed) saver.edit("speed", 1.25, 1);
+        saver.edit(...first);
+        await saver.settled();
+        const writes = [...(speed && !lost ? [{ speed: 1.25 }] : []), ...(greeting ? [{ startupGreetingEnabled: false }] : [])];
+        const label = `${first[0]} lost=${lost} speed=${speed} greeting=${greeting}`;
+        assert.deepEqual([server.writes, server.get().voice, server.get().voiceModel, draft.get()], [writes, "marin", "realtime", {}], label);
+        assert.match(saver.get().replaced + saver.get().error, notice, label);
+      }
+    }
   }
 });
 

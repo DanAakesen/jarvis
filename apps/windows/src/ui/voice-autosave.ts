@@ -16,6 +16,7 @@ import {
   LOCAL_VOICE_FIELDS,
   normalizeVoiceProfile,
   normalizeVoiceSpeed,
+  readDifferently,
   readVoiceProfile,
   reconcileVoiceConflict,
   reconcileVoiceReadback,
@@ -239,6 +240,14 @@ export function createVoiceAutoSave(options: {
       const outcome = reconcileVoiceReadback(profile, payload, latest, message);
       if (outcome.verified) {
         forget(sending, fields);
+        // A setting that was apart reads the same whether this save or iPhone shared it, so a newer pick for it cannot follow.
+        const queued = draft.get();
+        const unsure = fields.filter(field => readDifferently(profile, field) && queued[field] !== undefined);
+        if (unsure.length) {
+          const picks: VoiceSettingsDraft = Object.fromEntries(unsure.map(field => [field, queued[field]]));
+          update({ error: `Not saved: ${describeStagedVoiceChanges(latest, picks)}. Jarvis did not confirm the save before it, so pick it again.` });
+          forget(queued, unsure);
+        }
         // The readback may also hold newer choices from iPhone; this PC's own write is not one of them.
         rebase(latest, applyVoicePayload(profile, payload));
         continue;

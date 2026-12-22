@@ -164,7 +164,7 @@ const shownVoiceValue = (state: VoiceSettingsState, field: VoiceEditableField): 
   isLiveField(field) ? state.live?.[LIVE_FIELDS[field]] : state[field];
 
 /** True while iPhone still holds another value, so the one shown here is this PC's alone. */
-function readDifferently(state: VoiceSettingsState, field: string): boolean {
+export function readDifferently(state: VoiceSettingsState, field: string): boolean {
   return field === "voiceModel" ? state.voiceModelShared === false : !!state.unsharedSettings?.includes(field);
 }
 
