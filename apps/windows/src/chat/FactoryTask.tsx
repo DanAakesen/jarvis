@@ -156,10 +156,11 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
   const unavailable = !overview.data && !!failure.current;
   const lastRead = overview.data && freshness(overview.data, !!overview.error) ? freshLabel(overview.data, !!overview.error, !window.jarvisWindow) : "";
   // A Running task whose agent session has ended is not shown as running, and a task waiting for a test is not shown as worked on.
-  const ended = task.state === "Running" && !agentRunning(task), live = agentRunning(task) && waiting?.tone !== "test";
+  const testing = waiting?.tone === "test", ended = task.state === "Running" && !agentRunning(task), live = agentRunning(task) && !testing;
   return <article className="jv-panel jv-ftask" aria-label={"Task " + task.title} data-factory-task={task.id} data-focused-issue={task.issueNumber}>
     <header className="jv-panel__head">{task.issueNumber ? <span className="jv-sub jv-num">#{task.issueNumber}</span> : null}<h2 className="jv-trunc" title={task.title}>{task.title}</h2><span className="jv-grow" />
-      <span className={"jv-status jv-status--" + (ended ? "idle" : stateTone(task.state)) + (live ? " jv-status--live" : "")}><i className="jv-led" />{ended ? "Session ended" : stateName(task.state)}</span>
+      {/* The record of a finished agent ("Needs attention", "Session ended") would read as a failure of work that only waits for a test. */}
+      {!testing && <span className={"jv-status jv-status--" + (ended ? "idle" : stateTone(task.state)) + (live ? " jv-status--live" : "")}><i className="jv-led" />{ended ? "Session ended" : stateName(task.state)}</span>}
       <CopyAction label="Factory task" disabled={loading} value={() => copyTasks([task], labels)} />
       {onOpen && <button type="button" className="jv-btn jv-btn--sm" aria-label="Open the task in full" onClick={onOpen}>Open</button>}</header>
     <div className="jv-fac-facts">{facts.map(([name, value]) => <div key={name}><span>{name}</span><b className={name === "Branch" ? "jv-mono" : undefined}>{value}</b></div>)}
@@ -170,7 +171,7 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
         <div className="jv-row jv-wrap"><span className={"jv-status jv-status--" + (decision ? "decision" : waiting?.tone === "test" ? "test" : "idle")} title={failure.current?.error ?? overview.labelsError}><i className="jv-led" />{waiting ? toneNames[waiting.tone] : unavailable ? "Decision status unavailable" : overview.labelsError ? "Test status unavailable" : "No decision open"}</span>
           {lastRead && <span className="jv-fresh is-stale">{lastRead}</span>}
           {(unavailable || lastRead || overview.labelsError) && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="Retry decision status" disabled={overview.loading} onClick={overview.refresh}>Retry</button>}</div>
-        {waiting && <p>{waiting.action}</p>}</section>}
+        {waiting && <p>{testing && waiting.rollout?.status === "failed" ? waiting.headline + ". " : ""}{waiting.action}</p>}</section>}
       {stuck && <section className="jv-ftask__part jv-ftask__stuck" aria-label="What happened"><h3>{stuck.headline}</h3><p className="jv-muted">{stuck.text}</p>
         <div className="jv-row">{actions.filter(action => action !== "steer").map(action => <button type="button" key={action} className={"jv-btn jv-btn--sm" + (action === "cancel" ? " jv-btn--danger" : " jv-btn--primary")} disabled={busy || !!choice}
           onClick={() => begin(action)}>{actionName(action)}</button>)}</div></section>}

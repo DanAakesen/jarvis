@@ -74,7 +74,9 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
         </div>
         {widget.chart !== "numbers" && <div className="jv-scroll jv-ruled"><Columns id="workwidgets.1"><table className="jv-table"><thead><tr><th>Task</th><th>Labels</th><th>State</th><th>Agent</th><th>Checks</th><th className="is-num">Updated</th></tr></thead><tbody>
           {rows.map(item => {
-            const name = "#" + item.issue.number + " " + item.issue.title, note = (item.stale ? "Stale · " : "") + (item.action ?? item.headline);
+            // A failed deployment is said even where a test asks for something else.
+            const failedTest = item.tone === "test" && item.rollout?.status === "failed";
+            const name = "#" + item.issue.number + " " + item.issue.title, note = (item.stale ? "Stale · " : "") + (failedTest ? item.headline : item.action ?? item.headline);
             return <tr key={item.issue.number} title={"Evidence " + evidenceAge(item) + (item.rollout ? ". " + item.rollout.detail : "")} onClick={() => go(item)}>
               <td className="is-main"><button type="button" className="jv-link" title={name} onClick={e => { e.stopPropagation(); go(item); }}><span className="is-dim jv-mono">#{item.issue.number}</span> {item.issue.title}</button><small title={note}>{note}</small></td>
               <td><IssueLabels labels={read.labels.get(item.issue.number)} compact /></td><td><State item={item} /></td>

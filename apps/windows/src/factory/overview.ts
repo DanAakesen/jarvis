@@ -19,12 +19,16 @@ export type OverviewTone = FactoryOverviewTone;
 /** What Windows shows: also a test for Dan, and a wait whose labels could not be read, so test and decision are not told apart. */
 export type ShownTone = OverviewTone | "test" | "needs_you";
 export type ShownItem = Omit<OverviewItem, "tone"> & { tone: ShownTone; running?: boolean };
-export type ShownOverview = Omit<Overview, "items" | "counts"> & { items: ShownItem[]; counts: Overview["counts"] & { tests?: number; unverified?: number } };
+export type ShownOverview = Omit<Overview, "items" | "counts"> & { items: ShownItem[]; counts: Omit<Overview["counts"], "awaitingTest"> & { tests?: number; unverified?: number } };
 
 export const toneNames: Record<ShownTone, string> = { needs_dan: "To decide", test: "Awaiting test", needs_you: "Needs you", working: "Working", queued: "Queued", done: "Done" };
 /** The issue label of a routine test for Dan. It wins over a needs-decision label on the same issue. */
 export const testLabel = "awaiting-test";
 export const needsTest = (issue: { state: string; labels: string[] }) => issue.state === "open" && issue.labels.some(label => label.toLowerCase() === testLabel);
+/** What Dan is asked to do about a test, in the server's words. */
+export const testAction = "Try it and say whether it works";
+/** A server that tells tests from decisions counts its tests. An older one does not, and only the issue labels can then tell them apart. */
+export const testsSorted = (overview: Overview) => overview.counts.awaitingTest !== undefined;
 /** Waits on Dan: a decision, a test, or one of the two when the labels are unknown. */
 export const forDan = (tone: ShownTone) => tone === "needs_dan" || tone === "test" || tone === "needs_you";
 /** The one "Needs you" total: every decision, test and unsorted wait. */
@@ -69,28 +73,31 @@ export function evidenceAge(item: Pick<ShownItem, "evidenceAt" | "stale">, now =
 const countKey = { needs_dan: "needsDan", test: "tests", needs_you: "unverified", working: "working", queued: "queued", done: "done" } as const;
 const rank = (tone: ShownTone) => tone === "needs_dan" || tone === "needs_you" ? 0 : tone === "test" ? 1 : 2;
 
-/** Applies the issue labels of the board to the report. An open awaiting-test issue is a test, whatever the backend counted it as.
- *  Without its labels, a decision is only "needs you". A closed issue holds no decision, so an older report cannot turn a tried test red.
- *  A claim with no running task is not said to be working on it. */
+/** The report as Windows shows it. The server's split is the base: decisions are needsDan minus awaitingTest. The issue labels of the board
+ *  then win where they are newer or the server is older: an open awaiting-test issue is a test, whatever the report counted it as.
+ *  With an older server and no labels, a decision is only "needs you". A closed issue holds no decision, so an older report cannot turn a
+ *  tried test red. A claim with no running task is not said to be working on it. */
 export function classifyOverview(overview: Overview, board?: Board): ShownOverview {
   const cards = new Map(board?.columns.flatMap(column => column.cards.map(card => [card.issue.number, card] as const)));
-  const counts: ShownOverview["counts"] = { ...overview.counts };
+  const sorted = testsSorted(overview), { awaitingTest = 0, ...reported } = overview.counts;
+  const counts: ShownOverview["counts"] = { ...reported, needsDan: reported.needsDan - awaitingTest, ...(awaitingTest > 0 && { tests: awaitingTest }) };
   const items = overview.items.map((item): ShownItem => {
-    const card = cards.get(item.issue.number);
+    const card = cards.get(item.issue.number), from: ShownTone = item.awaitingTest ? "test" : item.tone;
     const closed = card?.issue.state === "closed" && item.tone === "needs_dan";
-    const tone: ShownTone = closed ? "done" : card && needsTest(card.issue) ? "test" : !card && item.tone === "needs_dan" ? "needs_you" : item.tone;
+    const tone: ShownTone = closed ? "done" : card && needsTest(card.issue) ? "test" : !card && !sorted && from === "needs_dan" ? "needs_you" : from;
     const running = !!card?.task && (agentRunning(card.task) || card.task.state === "PauseRequested");
-    if (tone === item.tone) {
+    if (tone === from) {
+      if (item.awaitingTest) return { ...item, tone, running: false };
       const claimed = card && !running && tone === "working" && item.headline === "Working on it";
       return { ...item, running, ...(claimed && { headline: "Claimed by " + (item.worker ?? "an agent") }) };
     }
-    counts[countKey[item.tone]]--;
+    counts[countKey[from]] = (counts[countKey[from]] ?? 0) - 1;
     counts[countKey[tone]] = (counts[countKey[tone]] ?? 0) + 1;
     const releasing = item.rollout?.status === "pending" || item.rollout?.status === "failed";
     return {
       ...item, tone, running: false,
       headline: tone === "needs_you" ? "Waiting for you" : closed ? "Closed" : releasing ? item.headline : "Ready for your test",
-      action: tone === "needs_you" ? "Open the issue to see what it asks" : closed ? null : "Try it and say how it went",
+      action: tone === "needs_you" ? "Open the issue to see what it asks" : closed ? null : testAction,
       steps: item.steps.map(step => step.state === "needs_dan" ? { ...step, state: "pending", detail: null } : step),
     };
   }).sort((a, b) => rank(a.tone) - rank(b.tone));

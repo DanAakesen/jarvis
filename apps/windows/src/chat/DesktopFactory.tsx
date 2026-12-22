@@ -65,7 +65,7 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
         <header className="jv-panel__head"><h3>{name}</h3><span className="jv-count">{cards.length}</span><span className="jv-grow" />
           <CopyAction label={name + " issues"} disabled={!cards.length} value={() => copyIssues(cards.map(card => ({ card, lane: id })))} /></header>
         <div className="jv-kb__list jv-scroll">
-          {testing > 0 && <div className="jv-row jv-wrap">{deciding > 0 && <Status state="decision">{deciding} to decide</Status>}<Status state="test">{testing} awaiting test</Status></div>}
+          {testing > 0 && <div className="jv-row jv-wrap"><Status state={deciding ? "decision" : "idle"}>{deciding} to decide</Status><Status state="test">{testing} awaiting test</Status></div>}
           {cards.map(({ issue, pr, task }) => {
             const test = needsTest(issue), decide = !test && id === "needs_dan", running = !test && !!task && agentRunning(task);
             return <article key={issue.number} className={"jv-kb__card" + (test ? " is-test" : decide ? " is-you" : running ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>

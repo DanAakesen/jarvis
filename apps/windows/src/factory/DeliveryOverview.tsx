@@ -6,7 +6,7 @@ import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { useFactoryBoard } from "./FactoryIssues";
 import {
   areaSourceNames, checkNames, classifyOverview, clockTime, doneWindow, evidenceAge, facts, forDan, freshLabel, freshness, nowLine, priorityNames, progress, rolloutNames, sampleOverview, stepName, stepStateName,
-  toneCounts, toneNames, validOverview, type Overview, type ShownItem, type ShownTone,
+  toneCounts, testsSorted, toneNames, validOverview, type Overview, type ShownItem, type ShownTone,
 } from "./overview";
 
 type OverviewRead = ReturnType<typeof useFactoryOverview>;
@@ -28,7 +28,8 @@ export function useFactoryOverview(account: string | null, project: string, enab
   const labels = useMemo(() => new Map(board.data?.columns.flatMap(column => column.cards.map(({ issue }) => [issue.number, issue.labels] as const))), [board.data]);
   return {
     key: report.key, data, labels, error: report.error, loading: report.loading || board.loading,
-    labelsError: !board.data && board.error ? labelsLost : undefined,
+    // A report that has sorted its tests is complete without the labels, so their loss leaves nothing unsorted.
+    labelsError: !board.data && board.error && !(report.data && testsSorted(report.data)) ? labelsLost : undefined,
     refresh: () => { report.refresh(); board.refresh(); },
   };
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeStep, ago, classifyOverview, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingFor } from "../src/factory/overview.ts";
+import { activeStep, ago, classifyOverview, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
 import { calm } from "../src/factory/delivery.ts";
 
 const item = (overview, number) => overview.items.find(entry => entry.issue.number === number);
@@ -80,7 +80,7 @@ test("Three issues labelled awaiting-test are three tests, not decisions, failur
   const report = classifyOverview(overview, board(...tests.map(number => card(number, ["needs-decision", "Awaiting-Test"]))));
   assert.deepEqual(counted(report), { needs_dan: 0, test: 3, working: 0, queued: 0, done: 0 });
   assert.equal(report.items.filter(entry => forDan(entry.tone)).length, 3);
-  assert.deepEqual(report.items.map(entry => [entry.tone, entry.headline, entry.action, entry.running]), tests.map(() => ["test", "Ready for your test", "Try it and say how it went", false]));
+  assert.deepEqual(report.items.map(entry => [entry.tone, entry.headline, entry.action, entry.running]), tests.map(() => ["test", "Ready for your test", "Try it and say whether it works", false]));
   assert.equal(report.items.some(entry => entry.steps.some(step => step.state === "needs_dan")), false, "no red mark inside a test");
   assert.deepEqual(openTarget(waitingFor(report, { id: "2729", issueNumber: 2729 })), { taskId: "2729" });
   const tried = classifyOverview(overview, board(...tests.map(number => { const entry = card(number); entry.issue.state = "closed"; return entry; })));
@@ -96,6 +96,39 @@ test("A mixed report keeps decisions red and first, and unread labels are never 
   const unread = classifyOverview(sampleOverview());
   assert.deepEqual(counted(unread), { needs_dan: 0, test: 0, needs_you: 1, working: 2, queued: 2, done: 1 });
   assert.equal(item(unread, 42).headline, "Waiting for you");
+});
+
+// A server that tells tests apart: a test keeps the needs_dan tone, carries awaitingTest and is counted.
+const serverReport = (decisions, tests, rest = {}) => {
+  const entry = (number, change) => ({ ...item(sampleOverview(), 42), taskId: String(number), issue: { number, url: "https://github.com/example/jarvis/issues/" + number, title: "Issue " + number }, ...change });
+  const tested = { headline: "Ready for your test", action: "Try it and say whether it works", worker: null, steps: [], awaitingTest: true };
+  return { ...sampleOverview(), items: [...decisions.map(number => entry(number)), ...tests.map(number => entry(number, tested))],
+    counts: { needsDan: decisions.length + tests.length, awaitingTest: tests.length, working: 0, queued: 0, done: 0, total: decisions.length + tests.length }, ...rest };
+};
+
+test("A server that counts its tests gives three tests and zero decisions, also without the issue labels", () => {
+  const overview = serverReport([], [2716, 2729, 2730]);
+  overview.items[0].headline = "Ready for your test — the deployment failed";
+  assert.equal(validOverview(overview, "1"), true);
+  const report = classifyOverview(overview);
+  assert.deepEqual(counted(report), { needs_dan: 0, test: 3, working: 0, queued: 0, done: 0 });
+  assert.equal(waitingCount(report.counts), 3);
+  assert.equal(report.items[0].headline, "Ready for your test — the deployment failed", "a failed deployment stays said");
+  assert.equal(report.items[0].pr.checks, "failing", "a failed check stays visible");
+});
+
+test("A server's decisions stay decisions without labels, its cut list keeps the full counts, and newer labels still win", () => {
+  const mixed = classifyOverview(serverReport([42], [2716, 2729]));
+  assert.deepEqual(mixed.items.map(entry => [entry.issue.number, entry.tone]), [[42, "needs_dan"], [2716, "test"], [2729, "test"]]);
+  assert.deepEqual(counted(mixed), { needs_dan: 1, test: 2, working: 0, queued: 0, done: 0 });
+  const cut = serverReport([], [2716], { truncated: true, counts: { needsDan: 5, awaitingTest: 4, working: 0, queued: 0, done: 0, total: 5 } });
+  assert.equal(validOverview(cut, "1"), true);
+  assert.deepEqual([classifyOverview(cut).counts.needsDan, classifyOverview(cut).counts.tests], [1, 4]);
+  const closed = card(2716);
+  closed.issue.state = "closed";
+  const newer = classifyOverview(serverReport([42], [2716]), board(card(42, ["awaiting-test", "needs-decision"]), closed));
+  assert.deepEqual(newer.items.map(entry => [entry.issue.number, entry.tone]), [[42, "test"], [2716, "done"]]);
+  assert.deepEqual(counted(newer), { needs_dan: 0, test: 1, working: 0, queued: 0, done: 1 });
 });
 
 test("A claim whose agent session has ended is only claimed", () => {
