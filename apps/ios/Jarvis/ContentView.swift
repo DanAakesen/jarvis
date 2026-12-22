@@ -373,13 +373,11 @@ struct ContentView: View {
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
                         pendingNotePath = nil
-                        await voiceModel.end(returnToChat: false)
+                        await voiceModel.resetForNewSession()
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
-                        if navigation.currentDestination == .voice {
-                            workspaceRuntime.beginVoiceVisuals()
-                            await voiceModel.start()
-                        }
+                        // A new session never starts a call by itself, whichever page is open: on Voice the screen rests
+                        // and offers Start voice (`VoiceScreenModel.awaitsStart`), so nothing connects behind Face ID.
                     }
                     guard !Task.isCancelled else { return }
                     workspaceRuntime.mapVoice = voiceModel
@@ -898,6 +896,8 @@ struct ContentView: View {
             // drops stale content when it starts (VoiceScreenView).
             workspaceRuntime.reportActive()
             voiceModel.restore()
+            // Only a page change into Voice is Dan's opening. A screen built again for a new session is not.
+            if previous != .voice { voiceModel.voiceOpened() }
         } else if previous == .voice {
             // Minimising keeps the Voice carousel in the session, not in the destination's sheet.
             if voiceModel.isSessionActive { voiceModel.minimize() }

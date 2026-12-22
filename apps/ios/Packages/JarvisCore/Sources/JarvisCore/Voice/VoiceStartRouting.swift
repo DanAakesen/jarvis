@@ -112,13 +112,38 @@ public enum VoiceFailureAction: Equatable, Sendable {
     }
 }
 
-/// The one start the Voice screen makes by itself: the first time it is open and uncovered. It waits while the gate or
-/// the privacy cover is up (the lock screen, the Face ID prompt, Control Center) and is spent by the start, so
-/// leaving and coming back never makes a second one.
+/// The one start the Voice screen makes by itself: for Dan's own opening of Voice (the Voice button, a Voice link, Home),
+/// the first time the screen is uncovered. It waits while the gate or the privacy cover is up (the lock screen, the Face
+/// ID prompt, Control Center) and is spent by the start, so leaving and coming back never makes a second one.
+///
+/// It lives with the Voice model, not with the screen, because the screen is built again for every new session: a
+/// screen that exists only because Dan signed in again is not an opening of his. A session change (expiry, sign-out,
+/// sign-in) takes the pending start away and holds the screen at rest, offering Start voice, until Dan taps it. Nothing
+/// that follows (the cover lifting after Face ID, an unlock, another screen being built) starts a call.
 public struct VoiceAutomaticStart: Equatable, Sendable {
+    /// One start is owed to Dan's opening, once the screen is uncovered.
     public private(set) var isPending = true
+    /// A session change took the start from a screen that was open: it rests until Dan's own tap.
+    public private(set) var isHeld = false
 
     public init() {}
+
+    /// Dan opened Voice from another page: one start is owed again, and nothing is held.
+    public mutating func opened() {
+        isPending = true
+        isHeld = false
+    }
+
+    /// The signed-in session changed. The screen that is open stays as it is and starts nothing by itself.
+    public mutating func sessionChanged() {
+        isPending = false
+        isHeld = true
+    }
+
+    /// A call is starting, whoever asked (Dan's tap, CarPlay): nothing is held any more.
+    public mutating func started() {
+        isHeld = false
+    }
 
     /// True once, when the screen is uncovered.
     public mutating func claim(isCovered: Bool) -> Bool {

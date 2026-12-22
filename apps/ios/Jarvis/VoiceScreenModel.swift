@@ -132,6 +132,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// True from Dan's End until the next start of his own. A recovery that was decided before End arrived, or a
     /// screen that comes back to the front afterwards, starts nothing (`VoiceRecovery`).
     private var endedByDan = false
+    /// The screen's one automatic start, owed to Dan's opening of Voice. It is kept here, not in the screen, because the
+    /// screen is built again for every new session: signing in again is not an opening, so after a session change the
+    /// screen rests and offers Start voice (`awaitsStart`) until Dan taps it (`VoiceAutomaticStart`).
+    private var automaticStart = VoiceAutomaticStart()
     private var connectionPresentationMachine = VoiceConnectionPresentationStateMachine()
     private var interruptionMachine = VoiceAudioInterruptionStateMachine()
     private var isAudioInterrupted = false
@@ -343,6 +347,22 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         screenshotConnectionLost
     }
 
+    /// Dan opened Voice from another page (the Voice button, a Voice link, Home): the screen makes its one start.
+    func voiceOpened() {
+        automaticStart.opened()
+    }
+
+    /// The screen's one automatic start, taken at most once per opening and never while the cover is up.
+    func claimAutomaticStart(isCovered: Bool) -> Bool {
+        automaticStart.claim(isCovered: isCovered)
+    }
+
+    /// A session change (expiry, sign-out, sign-in) left the screen open with no call: it says so and offers Start
+    /// voice. Only Dan's tap on it starts a call, and that start reads the server's setting like any other.
+    var awaitsStart: Bool {
+        automaticStart.isHeld && (voiceState == .idle || voiceState == .ended)
+    }
+
     var showsConnectionRecovery: Bool {
         connectionPresentationState == .lost || connectionPresentationState == .retrying
     }
@@ -476,6 +496,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             return
         }
         guard canBeginStart else { return }
+        automaticStart.started()
         if recovering {
             guard !endedByDan else { return }
         } else {
@@ -1022,6 +1043,21 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard returnToChatRequested else { return false }
         returnToChatRequested = false
         return true
+    }
+
+    /// A new session (sign-in, sign-out, an expired session): any call is over, and so is what the last session left on
+    /// the screen: a failed end, a refused start, "sign in required", a microphone notice. The screen rests at idle with
+    /// nothing wrong and offers Start voice (`awaitsStart`); only Dan's tap starts the next call, with a fresh read of
+    /// the server's setting. Nothing here starts a call.
+    func resetForNewSession() async {
+        await end(returnToChat: false)
+        guard !isEnding, !isStarting, sessionClient == nil, !live.isPreparing, !live.isRunning else { return }
+        errorMessage = nil
+        microphoneDenied = false
+        signInRequired = false
+        startRefused = false
+        voiceState = .idle
+        refreshMicrophonePermissionState()
     }
 
     func end(returnToChat: Bool = true) async {
@@ -1632,6 +1668,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Called synchronously, before the shell is replaced, so no end or failure path can slip a handoff in later.
     func invalidateTypedHandoff() {
         typedHandoffInbox.invalidate()
+        automaticStart.sessionChanged()
         sessionHandoffEpoch = nil
         stagedLaunchOrigin = nil
         stagedHomeBriefing = nil
@@ -1661,9 +1698,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         stagedHomeBriefing = nil
     }
 
-    /// The shell moved to a new session epoch (sign-in or sign-out finished). Calls started earlier stay refused.
+    /// The shell moved to a new session epoch (sign-in or sign-out finished). Calls started earlier stay refused. The
+    /// Voice screen is built again for the new epoch, and that is not an opening of Dan's: it starts nothing itself.
     func activateTypedHandoff(epoch: Int) {
         typedHandoffInbox.activate(epoch: epoch)
+        automaticStart.sessionChanged()
     }
 
     private func receive(_ message: VoiceServerMessage) {

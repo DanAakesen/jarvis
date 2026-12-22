@@ -144,6 +144,44 @@ final class VoiceModelChoiceTests: XCTestCase {
         XCTAssertTrue(opened.claim(isCovered: false), "an open that is uncovered from the start is not delayed")
     }
 
+    func testSigningInAgainOnVoiceStartsNothingUntilDansTap() {
+        // Dan opens Voice, the call runs, and the session expires on that page.
+        var start = VoiceAutomaticStart()
+        start.opened()
+        XCTAssertTrue(start.claim(isCovered: false), "his own opening starts the call once")
+
+        // Expiry and sign-in each change the session while the destination stays Voice.
+        start.sessionChanged()
+        start.sessionChanged()
+        XCTAssertTrue(start.isHeld, "the screen rests and offers Start voice")
+
+        // The Voice screen is built again for the new session behind the lock, then Face ID, then the unlock.
+        XCTAssertFalse(start.claim(isCovered: true), "nothing starts under the lock or the Face ID prompt")
+        XCTAssertFalse(start.claim(isCovered: false), "the unlocked screen is not an opening of Dan's")
+        XCTAssertFalse(start.claim(isCovered: false), "a screen built again for the same session is not either")
+        XCTAssertTrue(start.isHeld, "nothing but his tap clears the rest")
+
+        // His tap starts a call, whoever else asks later; it does not arm another automatic start.
+        start.started()
+        XCTAssertFalse(start.isHeld)
+        XCTAssertFalse(start.claim(isCovered: false))
+    }
+
+    func testAnExpiryBeforeTheFirstStartWithholdsItAndANewOpeningOwesOneAgain() {
+        var start = VoiceAutomaticStart()
+        start.opened()
+        XCTAssertFalse(start.claim(isCovered: true), "Voice opened while the cover was up")
+        start.sessionChanged()
+        XCTAssertFalse(start.claim(isCovered: false), "the session changed before the first start: it waits for his tap")
+        XCTAssertTrue(start.isHeld)
+
+        start.opened()
+        XCTAssertFalse(start.isHeld, "opening Voice from another page ends the rest")
+        XCTAssertFalse(start.claim(isCovered: true), "a deliberate open still waits for the cover")
+        XCTAssertTrue(start.claim(isCovered: false), "and then starts once")
+        XCTAssertFalse(start.claim(isCovered: false))
+    }
+
     @MainActor
     func testARetryAfterEndOrWhileTheSettingIsReadStartsNothing() async throws {
         let live = try settings(model: "live")

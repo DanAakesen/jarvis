@@ -54,8 +54,6 @@ struct VoiceScreenView: View {
     @State private var windowPresent = false
     @State private var showsPlus = false
     @State private var hasEntered = false
-    /// Spent by the screen's first start, so coming back to the app never starts another (`startOnce`).
-    @State private var automaticStart = VoiceAutomaticStart()
     /// The control row's measured block (its gap above, the row and its margin to the bottom safe area), so the
     /// stage, captions included, ends above it at any text size (#2436).
     @State private var controlsBlock: CGFloat?
@@ -216,7 +214,7 @@ struct VoiceScreenView: View {
     // MARK: State
 
     private var isError: Bool {
-        model.voiceState == .failed || model.microphoneDenied || model.signInRequired
+        model.voiceState == .failed || model.microphoneDenied || model.signInRequired || model.awaitsStart
     }
 
     private var isReconnecting: Bool {
@@ -225,7 +223,16 @@ struct VoiceScreenView: View {
     }
 
     /// A Live call that a newer call replaced is a caution, not a fault; every other end that is not Dan's is critical.
-    private var endTone: VoiceTone { model.liveWasReplaced ? .caution : .critical }
+    /// A screen that rests after a session change, with no call and nothing wrong, is a caution too.
+    private var endTone: VoiceTone { model.liveWasReplaced || model.awaitsStart ? .caution : .critical }
+
+    /// What the message box says: the failure's own words, else why the microphone failed, else that voice is not
+    /// running. The microphone words go away once the system's permission is on again, so a Start voice again that
+    /// reads "Microphone unavailable" never stays after Dan has fixed it.
+    private var failureText: String {
+        if let message = model.errorMessage { return message }
+        return model.failureAction == .openSettings ? voice(.microphoneUnavailable) : voice(.voiceStopped)
+    }
 
     private var showsCaptionsArea: Bool {
         model.isCaptionsEnabled && !isError && !expandedWindow
@@ -440,11 +447,12 @@ struct VoiceScreenView: View {
         await model.start()
     }
 
-    /// The screen's one automatic start, for the open that Dan asked for (the Voice button, a Voice link). It waits
+    /// The screen's one automatic start, for the open that Dan asked for (the Voice button, a Voice link, Home). It waits
     /// while the gate or the privacy cover is up, so no call, and no system microphone prompt, begins behind the Face ID
-    /// prompt, and it is spent by the first start: Control Center, Settings or another app never start a second one.
+    /// prompt. The model spends it with the first start and withholds it after a session change, so Control Center,
+    /// Settings, another app, or this screen being built again for a new session never start a call (`VoiceAutomaticStart`).
     private func startOnce(isCovered covered: Bool) async {
-        guard !fixtureMode, automaticStart.claim(isCovered: covered) else { return }
+        guard !fixtureMode, model.claimAutomaticStart(isCovered: covered) else { return }
         if model.voiceState.canStartSession, !model.skipsAutomaticStart {
             #if targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") { return }
@@ -571,7 +579,7 @@ struct VoiceScreenView: View {
         if isError {
             VoiceMessageBox(
                 tone: endTone,
-                text: model.errorMessage ?? voice(.microphoneUnavailable),
+                text: failureText,
                 actionTitle: errorActionTitle,
                 actionIdentifier: "voice.restart",
                 action: errorAction,
