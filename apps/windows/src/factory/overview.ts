@@ -21,6 +21,18 @@ export const rolloutNames: Record<OverviewRollout["status"], string> = { verifie
 export const stepStateNames: Record<OverviewStepState, string> = { complete: "Done", current: "In progress", pending: "Not yet", needs_dan: "Needs you", unknown: "Unknown" };
 export const checkNames = { none: "No checks", pending: "Checks running", passing: "Checks passing", failing: "Checks failing" } as const;
 export const areaSourceNames = { label: "from the label", branch: "from the branch", title: "from the title" } as const;
+/** Work that only waits for Dan's test: blue, never a red decision. */
+export const awaitsTest = (item: OverviewItem) => item.awaitingTest === true;
+export const testCount = (overview: Overview) => overview.counts.awaitingTest ?? 0;
+/** The rest of the one "Needs you" total: the real decisions. */
+export const decisionCount = (overview: Overview) => overview.counts.needsDan - testCount(overview);
+export const testWords = (count: number) => count + " awaiting test";
+export const decisionWords = (count: number) => count + (count === 1 ? " decision" : " decisions");
+/** Red while a decision is open, blue when only tests wait. */
+export const needsTone = (overview: Overview) => decisionCount(overview) > 0 ? "critical" : testCount(overview) > 0 ? "info" : "idle";
+export const toneLabel = (item: OverviewItem) => awaitsTest(item) ? "Awaiting test" : toneNames[item.tone];
+/** The style an item is drawn in: its tone, except that a test is not drawn as a decision. */
+export const look = (item: OverviewItem) => awaitsTest(item) ? "test" as const : item.tone;
 const unfinishedNames: Partial<Record<OverviewStepId, string>> = { pull_request: "Pull request", merged: "Merge", released: "Release" };
 
 /** A report that breaks the shared contract, or is for another project, is never drawn as if it were true. */
@@ -58,9 +70,12 @@ export function openSummary(overview: Overview) {
   const shown = openItems(overview).length, all = overview.counts.total - overview.counts.done;
   return (shown < all ? shown + " of " + all : shown) + " open";
 }
+type TaskRef = { id: string; issueNumber?: number };
+const about = (item: OverviewItem, task: TaskRef) => item.taskId === task.id || item.issue.number === task.issueNumber;
 /** The decision that waits on Dan about a task or its issue. Nothing else makes a task red. */
-export const decisionFor = (overview: Overview | undefined, task: { id: string; issueNumber?: number }) =>
-  overview?.items.find(item => item.tone === "needs_dan" && (item.taskId === task.id || item.issue.number === task.issueNumber));
+export const decisionFor = (overview: Overview | undefined, task: TaskRef) =>
+  overview?.items.find(item => item.tone === "needs_dan" && !awaitsTest(item) && about(item, task));
+export const testFor = (overview: Overview | undefined, task: TaskRef) => overview?.items.find(item => awaitsTest(item) && about(item, task));
 export type Failure = { key: string; error: string } | null;
 /** A failed read stays failed while it is retried: only a report that lands clears it. */
 export const keepFailure = (previous: Failure, read: { key: string; loading: boolean; error?: string }): Failure =>
@@ -87,10 +102,10 @@ export const facts = (item: OverviewItem) => [
   item.priority ? priorityNames[item.priority] + " priority" : null, item.area?.name ?? null, item.worker, item.phase, item.milestone,
 ].filter((part): part is string => !!part);
 /** The words next to the tone: what Dan must do, else how far the work is. */
-export const nowLine = (item: OverviewItem) => item.action ?? progress(item) ?? toneNames[item.tone];
+export const nowLine = (item: OverviewItem) => item.action ?? progress(item) ?? toneLabel(item);
 
-/** A sample for the preview without the desktop host: it covers every tone and the states that matter (deploying after the worker exited, a failed
- *  deployment, stale evidence). */
+/** A sample for the preview without the desktop host: it covers every tone and the states that matter (a decision and a test, deploying after the
+ *  worker exited, a failed deployment, stale evidence). */
 export function sampleOverview(): Overview {
   const now = Date.now(), at = (minutes: number) => new Date(now - minutes * 60000).toISOString();
   const steps = (current: number, extra: Partial<Record<number, OverviewStepState>> = {}): OverviewStep[] => factoryOverviewStepIds.map((id, index) => ({
@@ -102,6 +117,8 @@ export function sampleOverview(): Overview {
   const items = [
     item(42, "Polish the calendar transition", "needs_dan", "Waiting for your decision", { taskId: "32", worker: "Copilot", priority: "high", area: { name: "windows", source: "label" }, action: "Answer the open question in the issue",
       steps: steps(3, { 3: "needs_dan" }), pr: { number: 48, url: "https://github.com/example/jarvis/pull/48", draft: false, checks: "failing" } }),
+    item(57, "Show what changed after an update", "needs_dan", "Ready for your test", { priority: "normal", area: { name: "windows", source: "label" }, action: "Try it and say whether it works",
+      awaitingTest: true, steps: steps(4), pr: { number: 58, url: "https://github.com/example/jarvis/pull/58", draft: false, checks: "passing" } }),
     item(37, "Restore keyboard focus", "working", "Agent is retrying a failing check", { taskId: "31", worker: "CopilotLocal", priority: "high", area: { name: "windows", source: "branch" }, steps: steps(3),
       pr: { number: 37, url: "https://github.com/example/jarvis/pull/37", draft: false, checks: "pending" } }),
     item(51, "Remember the side panel width", "working", "Merged — deploying to production", { taskId: "34", worker: "Codex", priority: "normal", area: { name: "windows", source: "label" }, steps: steps(6),
@@ -113,5 +130,5 @@ export function sampleOverview(): Overview {
       pr: { number: 30, url: "https://github.com/example/jarvis/pull/30", draft: false, checks: "passing" }, rollout: { status: "verified", basis: "exact", sha, detail: "Release 0.1.0 is live." } }),
   ];
   return { project: { id: "1", repo: "example/jarvis" }, generatedAt: at(1), reconciledAt: at(6), reason: "event", stale: false, doneWindowHours: 48,
-    counts: { needsDan: 1, working: 2, queued: 2, done: 1, total: 6 }, items, truncated: false, drift: [] };
+    counts: { needsDan: 2, awaitingTest: 1, working: 2, queued: 2, done: 1, total: 7 }, items, truncated: false, drift: [] };
 }

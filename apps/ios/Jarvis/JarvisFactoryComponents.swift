@@ -146,9 +146,9 @@ struct FactoryRowLabel: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if showsNote {
-                Text(copy.note(row.note))
+                Text(row.awaitsTest ? JarvisWidgetCopy.awaitingTest.text(language: copy.language) : copy.note(row.note))
                     .font(JarvisFont.font(size: 12, weight: .medium))
-                    .foregroundStyle(noteColor)
+                    .foregroundStyle(row.awaitsTest ? palette.info : noteColor)
                     .multilineTextAlignment(.trailing)
                     .lineLimit(2)
                     .frame(maxWidth: JarvisFactoryLayout.noteWidth, alignment: .trailing)
@@ -256,6 +256,11 @@ struct FactoryKpiCell: Identifiable {
     let value: String
     let detail: String
     var isAlert = false
+    /// Blue: only his tests wait.
+    var isInfo = false
+    /// The tests (blue) and decisions (red) that make up a total with both, above the detail.
+    var testNote: String?
+    var decisionNote: String?
 }
 
 struct FactoryKpiStrip: View {
@@ -276,9 +281,23 @@ struct FactoryKpiStrip: View {
                             .minimumScaleFactor(0.8)
                         Text(cell.value)
                             .jarvisType(.numMD)
-                            .foregroundStyle(cell.isAlert ? palette.critical : palette.ink)
+                            .foregroundStyle(cell.isAlert ? palette.critical : cell.isInfo ? palette.info : palette.ink)
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
+                        if let testNote = cell.testNote {
+                            Text(testNote)
+                                .jarvisType(.micro)
+                                .foregroundStyle(palette.info)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                        }
+                        if let decisionNote = cell.decisionNote {
+                            Text(decisionNote)
+                                .jarvisType(.micro)
+                                .foregroundStyle(palette.critical)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                        }
                         Text(cell.detail)
                             .jarvisType(.micro)
                             .foregroundStyle(palette.inkFaint)

@@ -28,11 +28,13 @@ enum JarvisWidgetSamples {
         return JarvisFactoryWidgetData(
             generatedAt: now,
             lastDay: calendar.startOfDay(for: now),
-            running: 2, awaiting: 1, review: 1, failed: 1,
+            running: 2, awaiting: 3, awaitingTest: 2, review: 1, failed: 1,
             doneLast7Days: [2, 4, 1, 3, 5, 2, 3],
             tasks: [
                 .init(id: "c1", title: "Merge release PR",
                       detail: "Expires at 17:47", status: .awaiting, action: .approve),
+                .init(id: "d1", title: "Watch complications",
+                      detail: "Try it and say whether it works", status: .awaiting, awaitingTest: true),
                 .init(id: "t1", title: "Home screen widgets",
                       detail: "Copilot · Writing tests", status: .running, action: .pause),
                 .init(id: "t2", title: "Fix sync bug",
@@ -40,8 +42,6 @@ enum JarvisWidgetSamples {
                       status: .failed, action: .retry),
                 .init(id: "t3", title: "Update dependencies",
                       detail: "PR 134 · checks running", status: .review),
-                .init(id: "t4", title: "Tidy logs",
-                      detail: "Codex · Reading code", status: .running, action: .pause),
             ]
         )
     }
@@ -69,21 +69,22 @@ enum JarvisWidgetSamples {
     }
 
     static var home: JarvisHomeWidgetData {
-        JarvisHomeWidgetData(generatedAt: now, approvals: 1, running: 2)
+        JarvisHomeWidgetData(generatedAt: now, approvals: 3, awaitingTest: 2, running: 2)
     }
 
-    /// One item that waits for Dan and two being worked, as the Delivery widget draws them.
+    /// One decision and one test that wait for Dan and two being worked, as the Delivery widget draws them.
     static var delivery: JarvisDeliveryWidgetData {
         JarvisDeliveryWidgetData(
-            generatedAt: now, needsDan: 1, working: 4, queued: 2, done: 3,
+            generatedAt: now, needsDan: 2, awaitingTest: 1, working: 4, queued: 2, done: 3,
             items: [
                 .init(id: 2688, title: "Factory project overview", tone: .needsDan,
                       line: "Decide the priority and area labels", area: "Factory", priority: .high,
                       stepsDone: 2, stepCount: 7, stepName: "PR open"),
+                .init(id: 2716, title: "Watch complications", tone: .needsDan,
+                      line: "Try it and say whether it works", area: "iPhone", stepsDone: 6, stepCount: 7,
+                      stepName: "Released", awaitingTest: true),
                 .init(id: 2689, title: "Home layout", tone: .working, line: "Checks running",
                       area: "iPhone", stepsDone: 3, stepCount: 7, stepName: "Checks"),
-                .init(id: 2686, title: "Windows integration", tone: .working, line: "Deploy is running",
-                      area: "Windows", stepsDone: 6, stepCount: 7, stepName: "Released"),
             ]
         )
     }

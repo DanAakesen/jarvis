@@ -18,10 +18,15 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         public var stepCount: Int
         /// "Checks": the step the work is at.
         public var stepName: String?
+        /// A needs-Dan item that only waits for his test. Absent in snapshots written before it was stored.
+        public var awaitingTest: Bool?
+
+        public var awaitsTest: Bool { awaitingTest == true }
 
         public init(
             id: Int, title: String, tone: FactoryOverviewTone, line: String, area: String? = nil,
-            priority: FactoryOverviewPriority? = nil, stepsDone: Int = 0, stepCount: Int = 0, stepName: String? = nil
+            priority: FactoryOverviewPriority? = nil, stepsDone: Int = 0, stepCount: Int = 0, stepName: String? = nil,
+            awaitingTest: Bool? = nil
         ) {
             self.id = id
             self.title = String(title.prefix(Self.maxTitle))
@@ -33,6 +38,7 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
             self.stepCount = total
             self.stepsDone = min(max(stepsDone, 0), total)
             self.stepName = stepName
+            self.awaitingTest = awaitingTest
         }
 
         static let maxTitle = 80
@@ -46,6 +52,8 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
     /// The backend could not recheck GitHub on its last attempt.
     public var isStale: Bool
     public var needsDan: Int
+    /// The part of `needsDan` that only waits for his test. Absent in snapshots written before it was stored.
+    public var awaitingTest: Int?
     public var working: Int
     public var queued: Int
     public var done: Int
@@ -53,11 +61,13 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
     public var items: [Item]
 
     public init(
-        generatedAt: Date, isStale: Bool = false, needsDan: Int, working: Int, queued: Int, done: Int, items: [Item]
+        generatedAt: Date, isStale: Bool = false, needsDan: Int, awaitingTest: Int? = nil, working: Int, queued: Int,
+        done: Int, items: [Item]
     ) {
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.needsDan = max(needsDan, 0)
+        self.awaitingTest = awaitingTest.map { min(max($0, 0), max(needsDan, 0)) }
         self.working = max(working, 0)
         self.queued = max(queued, 0)
         self.done = max(done, 0)
@@ -65,6 +75,9 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
     }
 
     public var isEmpty: Bool { needsDan + working + queued + done == 0 }
+
+    public var tests: Int { min(max(awaitingTest ?? 0, 0), needsDan) }
+    public var decisions: Int { needsDan - tests }
 
     public func count(_ tone: FactoryOverviewTone) -> Int {
         switch tone {
@@ -81,7 +94,8 @@ public extension JarvisWidgetBuilder {
     /// the oldest of them, so one project that stopped rechecking cannot hide behind a fresh one.
     static func delivery(now: Date, overviews: [FactoryOverview]) -> JarvisDeliveryWidgetData {
         func toneRank(_ tone: FactoryOverviewTone) -> Int { FactoryOverviewTone.allCases.firstIndex(of: tone) ?? 0 }
-        // Same order as the backend: an item with no priority sits between normal and low.
+        // Same order as the backend: decisions before tests inside a tone, and an item with no priority sits between
+        // normal and low.
         func priorityRank(_ priority: FactoryOverviewPriority?) -> Int {
             switch priority {
             case .high: 0
@@ -91,8 +105,8 @@ public extension JarvisWidgetBuilder {
             }
         }
         let ranked = overviews.flatMap(\.items).enumerated().sorted { lhs, rhs in
-            let left = (toneRank(lhs.element.tone), priorityRank(lhs.element.priority), lhs.offset)
-            let right = (toneRank(rhs.element.tone), priorityRank(rhs.element.priority), rhs.offset)
+            let left = (toneRank(lhs.element.tone), lhs.element.awaitsTest ? 1 : 0, priorityRank(lhs.element.priority), lhs.offset)
+            let right = (toneRank(rhs.element.tone), rhs.element.awaitsTest ? 1 : 0, priorityRank(rhs.element.priority), rhs.offset)
             return left < right
         }
         let open = ranked.map(\.element).filter { $0.tone != .done }
@@ -106,7 +120,8 @@ public extension JarvisWidgetBuilder {
                 priority: item.priority,
                 stepsDone: item.completedSteps,
                 stepCount: item.steps.count,
-                stepName: item.activeStep.map { FactoryOverviewCopy.step($0.id) }
+                stepName: item.activeStep.map { FactoryOverviewCopy.step($0.id) },
+                awaitingTest: item.awaitingTest
             )
         }
         let generated = overviews.compactMap { FactoryOverviewTime.date($0.generatedAt) }.min() ?? now
@@ -114,6 +129,7 @@ public extension JarvisWidgetBuilder {
             generatedAt: min(generated, now),
             isStale: overviews.contains { $0.stale },
             needsDan: overviews.reduce(0) { $0 + $1.counts.needsDan },
+            awaitingTest: overviews.reduce(0) { $0 + $1.counts.tests },
             working: overviews.reduce(0) { $0 + $1.counts.working },
             queued: overviews.reduce(0) { $0 + $1.counts.queued },
             done: overviews.reduce(0) { $0 + $1.counts.done },

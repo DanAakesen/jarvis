@@ -56,17 +56,22 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
     <div className="jv-kb">{Object.entries(columns).map(([id, name]) => {
       const all = board.columns.find(c => c.id === id)?.cards ?? [];
       const cards = all.filter(c => /^#\d+$/.test(search) ? search === "#" + c.issue.number : !search || c.issue.title.toLowerCase().includes(search) || String(c.issue.number) === search.replace(/^#/, ""));
-      return <section className="jv-panel jv-kb__col" key={id} data-stage={id} aria-label={name}>
+      // In Needs Dan a card that only waits for his test is blue; red stays for decisions.
+      const testing = (labels: string[]) => id === "needs_dan" && labels.some(label => label.toLowerCase() === "awaiting-test");
+      const needs = id !== "needs_dan" || cards.some(c => !testing(c.issue.labels)) ? undefined : cards.length ? "info" : "idle";
+      return <section className="jv-panel jv-kb__col" key={id} data-stage={id} data-needs={needs} aria-label={name}>
         <header className="jv-panel__head"><h3>{name}</h3><span className="jv-count">{cards.length}</span><span className="jv-grow" />
           <CopyAction label={name + " issues"} disabled={!cards.length} value={() => copyIssues(cards.map(card => ({ card, lane: id })))} /></header>
         <div className="jv-kb__list jv-scroll">
           {cards.map(({ issue, pr, task }) => {
-            return <article key={issue.number} className={"jv-kb__card" + (id === "needs_dan" ? " is-you" : task?.state === "Running" ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
+            const test = testing(issue.labels), yours = id === "needs_dan" && !test;
+            return <article key={issue.number} className={"jv-kb__card" + (test ? " is-test" : yours ? " is-you" : task?.state === "Running" ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
               <div className="jv-row"><em>#{issue.number}</em>{task && <span className="jv-fac-tag">{titleCase(task.agent)}</span>}<span className="jv-grow" />
                 <GitHubLink repo={project.repo} kind="issues" id={issue.number} />{pr && <GitHubLink repo={project.repo} kind="pull" id={pr.number} />}</div>
               {task ? <button type="button" className="jv-link" aria-label={"Open task " + issue.title} onClick={() => onOpen(task.id)}><b>{issue.title}</b></button> : <b>{issue.title}</b>}
+              {test && <small><Status state="info">Awaiting test</Status></small>}
               {task?.activity && <small className={task.state === "Running" ? "jv-wait" : undefined}>{task.activity}</small>}
-              {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={id === "needs_dan" ? tone(pr.checks) : calm(tone(pr.checks))}>{pr.checks}</Status></small>}
+              {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={yours ? tone(pr.checks) : calm(tone(pr.checks))}>{pr.checks}</Status></small>}
               {issue.blockedBy.length > 0 && <small><Warning size={12} aria-hidden="true" />Blocked by {issue.blockedBy.map(n => "#" + n).join(", ")}</small>}
               {issue.labels.length > 0 && <IssueLabels labels={issue.labels} />}
             </article>;

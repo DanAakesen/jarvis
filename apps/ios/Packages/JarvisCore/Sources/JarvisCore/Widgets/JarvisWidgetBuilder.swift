@@ -128,7 +128,10 @@ public enum JarvisWidgetBuilder {
         }
         awaiting += decisions.needsDan
         for (offset, item) in decisions.items.filter({ $0.tone == .needsDan }).enumerated() {
-            rows.append(.init(id: "decision-\(offset)", title: "#\(item.id) \(item.title)", detail: item.line, status: .awaiting))
+            rows.append(.init(
+                id: "decision-\(offset)", title: "#\(item.id) \(item.title)", detail: item.line, status: .awaiting,
+                awaitingTest: item.awaitingTest
+            ))
         }
         let decisionIssues = Set(decisions.items.filter { $0.tone == .needsDan }.map(\.id))
         func pullRequestLine(_ number: Int, _ checks: JarvisWidgetCopy?) -> String {
@@ -206,6 +209,7 @@ public enum JarvisWidgetBuilder {
             lastDay: today,
             running: running,
             awaiting: awaiting,
+            awaitingTest: decisions.tests,
             review: review,
             failed: failed,
             waiting: waiting,
@@ -255,7 +259,7 @@ public enum JarvisWidgetBuilder {
     /// What needs the user (approvals and decisions) and what is running, taken from the Factory numbers so both always agree.
     public static func home(factory: JarvisFactoryWidgetData) -> JarvisHomeWidgetData {
         JarvisHomeWidgetData(generatedAt: factory.generatedAt, isStale: factory.isStale == true,
-                             approvals: factory.awaiting, running: factory.running)
+                             approvals: factory.awaiting, awaitingTest: factory.awaitingTest, running: factory.running)
     }
 
     /// The calendar entries that touch today or tomorrow, from a list the app already loaded. With the calendars the

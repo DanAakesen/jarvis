@@ -40,6 +40,10 @@ public struct FactoryFloorRow: Identifiable, Equatable, Sendable {
 
     public var id: Int { card.issue.number }
     public var needsYou: Bool { column == .needsDan }
+    /// In Needs Dan only because it waits for his test, the label rule the backend uses. Drawn blue, not red.
+    public var awaitsTest: Bool {
+        needsYou && card.issue.labels.contains { $0.caseInsensitiveCompare("awaiting-test") == .orderedSame }
+    }
     public var checks: FactoryChecksOutcome { FactoryChecksOutcome(card.pr?.checks) }
 
     /// How far a task has got: review beats progress, then no pull request, an open one, running checks and
@@ -94,8 +98,12 @@ public struct FactoryFloorSummary: Equatable, Sendable {
     public let running: Int
     public let coding: Int
     public let needsYou: Int
+    /// The part of `needsYou` that only waits for his test.
+    public let tests: Int
     public let failing: Int
     public let mergedToday: Int
+
+    public var decisions: Int { needsYou - tests }
 }
 
 /// Which project a New task draft starts in when the card opens. A kept draft never silently stays on a project
@@ -175,6 +183,7 @@ public enum FactoryFloor {
             running: running.count,
             coding: running.filter { $0.card.pr == nil }.count,
             needsYou: needs.count,
+            tests: needs.filter(\.awaitsTest).count,
             failing: failing.count,
             mergedToday: merged.count
         )

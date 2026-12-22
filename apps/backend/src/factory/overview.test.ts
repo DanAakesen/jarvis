@@ -240,7 +240,7 @@ describe('Factory overview tests that wait for Dan', () => {
       issues: [
         // A claim label, a leftover task and an open block must not turn a test into running or waiting work.
         issue(2716, { labels: [...both, 'CopilotLocal'], worker: 'CopilotLocal', blockedBy: [1], blockedByCount: 1 }),
-        issue(2729, { labels: both }),
+        issue(2729, { labels: ['awaiting-test'] }),
         issue(2730, { labels: ['Awaiting-Test', 'needs-decision'] }),
         issue(2731, { state: 'closed', closedAt: at(-minutes(5)), updatedAt: at(-minutes(5)), labels: both }),
       ],

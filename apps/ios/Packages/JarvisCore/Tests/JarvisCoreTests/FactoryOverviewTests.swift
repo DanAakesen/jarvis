@@ -9,24 +9,28 @@ final class FactoryOverviewTests: XCTestCase {
 
     private func item(
         _ number: Int, tone: String, action: String? = nil, priority: String = "null", steps stepList: String? = nil,
-        rollout: String = "null", area: String = "null"
+        rollout: String = "null", area: String = "null", awaitingTest: Bool = false
     ) -> String {
         let actionJSON = action.map { "\"\($0)\"" } ?? "null"
         let stepJSON = stepList ?? steps(Array(repeating: "pending", count: 7))
+        let testJSON = awaitingTest ? #""awaitingTest":true,"# : ""
         return """
         {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)","title":"Issue \(number)"},\
         "taskId":null,"worker":"CopilotLocal","priority":\(priority),"area":\(area),"milestone":null,"phase":null,\
-        "tone":"\(tone)","headline":"Headline \(number)","action":\(actionJSON),"steps":\(stepJSON),"pr":null,\
+        "tone":"\(tone)",\(testJSON)"headline":"Headline \(number)","action":\(actionJSON),"steps":\(stepJSON),"pr":null,\
         "rollout":\(rollout),"updatedAt":"2026-03-10T12:00:00Z","evidenceAt":"2026-03-10T12:00:00Z","stale":false}
         """
     }
 
-    private func overview(items: [String], counts: (Int, Int, Int, Int), total declaredTotal: Int? = nil) -> Data {
+    private func overview(
+        items: [String], counts: (Int, Int, Int, Int), total declaredTotal: Int? = nil, tests: Int? = nil
+    ) -> Data {
         let total = declaredTotal ?? counts.0 + counts.1 + counts.2 + counts.3
+        let testsJSON = tests.map { #""awaitingTest":\#($0),"# } ?? ""
         return Data("""
         {"project":{"id":"1","repo":"example/example"},"generatedAt":"2026-03-10T12:00:00Z","reconciledAt":null,\
         "reason":"request","stale":false,"doneWindowHours":72,\
-        "counts":{"needsDan":\(counts.0),"working":\(counts.1),"queued":\(counts.2),"done":\(counts.3),"total":\(total)},\
+        "counts":{"needsDan":\(counts.0),\(testsJSON)"working":\(counts.1),"queued":\(counts.2),"done":\(counts.3),"total":\(total)},\
         "items":[\(items.joined(separator: ","))],"truncated":false,"drift":[]}
         """.utf8)
     }
@@ -92,6 +96,114 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued")], counts: (0, 0, 2, 0))))
         let body = String(decoding: overview(items: [], counts: (0, 0, 0, 0)), as: UTF8.self)
         XCTAssertThrowsError(try parse(Data(body.replacingOccurrences(of: ":72,", with: ":400,").utf8)))
+    }
+
+    // MARK: Tests and decisions (#2688)
+
+    private func awaitingItem(_ number: Int, priority: String = "null") -> String {
+        item(number, tone: "needs_dan", action: "Try it and say whether it works", priority: priority, awaitingTest: true)
+    }
+
+    private func decisionItem(_ number: Int) -> String {
+        item(number, tone: "needs_dan", action: "Decide the label names")
+    }
+
+    private func widgets(_ value: FactoryOverview) -> (
+        delivery: JarvisDeliveryWidgetData, factory: JarvisFactoryWidgetData, home: JarvisHomeWidgetData
+    ) {
+        let delivery = JarvisWidgetBuilder.delivery(now: checkedAt, overviews: [value])
+        let factory = JarvisWidgetBuilder.factory(
+            now: checkedAt, calendar: .current, language: .default, tasks: [], confirmations: [], decisions: delivery
+        )
+        return (delivery, factory, JarvisWidgetBuilder.home(factory: factory))
+    }
+
+    func testThreeTestsAndNoDecisionNeedDanWithoutADecisionInAnyWidget() throws {
+        let value = try parse(overview(
+            items: [awaitingItem(1), awaitingItem(2), awaitingItem(3)], counts: (3, 0, 0, 0), tests: 3
+        ))
+        XCTAssertEqual([value.counts.tests, value.counts.decisions], [3, 0])
+        let (delivery, factory, home) = widgets(value)
+        XCTAssertEqual([delivery.needsDan, delivery.tests, delivery.decisions], [3, 3, 0])
+        XCTAssertEqual(delivery.items.map(\.awaitsTest), [true, true, true])
+        XCTAssertEqual([factory.awaiting, factory.tests, factory.decisions], [3, 3, 0])
+        XCTAssertEqual(factory.tasks.map(\.awaitsTest), [true, true, true])
+        XCTAssertEqual([home.approvals, home.tests, home.decisions], [3, 3, 0])
+        XCTAssertEqual(
+            JarvisWidgetPhrase.factoryAttention(factory, asOf: nil, language: .default),
+            "3 need you \u{00b7} 3 to test"
+        )
+    }
+
+    func testAMixedListPutsTheDecisionFirstAndCountsTheRestAsTests() throws {
+        let value = try parse(overview(
+            items: [awaitingItem(1, priority: "\"high\""), decisionItem(2), awaitingItem(3)],
+            counts: (3, 0, 0, 0), tests: 2
+        ))
+        let (delivery, factory, home) = widgets(value)
+        XCTAssertEqual(delivery.items.map(\.id), [2, 1, 3])
+        XCTAssertEqual([delivery.needsDan, delivery.tests, delivery.decisions], [3, 2, 1])
+        XCTAssertEqual(factory.tasks.map(\.awaitsTest), [false, true, true])
+        XCTAssertEqual([home.approvals, home.tests, home.decisions], [3, 2, 1])
+        XCTAssertEqual(JarvisWidgetPhrase.awaitingTest(delivery.tests, language: .default), "2 awaiting test")
+        XCTAssertEqual(JarvisWidgetPhrase.decisions(delivery.decisions, language: .default), "1 decision")
+    }
+
+    func testARefreshKeepsTheSplitWhileOfflineAndReplacesItOnceDanHasTested() throws {
+        var snapshot = JarvisWidgetSnapshot()
+        func refresh(_ value: FactoryOverview, _ status: JarvisWidgetSnapshot.Section<JarvisDeliveryWidgetData>.Status) {
+            snapshot.delivery = .init(status: status, value: widgets(value).delivery)
+            snapshot.updateFactory(
+                now: checkedAt, calendar: .current, language: .default, tasks: [], confirmations: []
+            )
+        }
+        func split() throws -> [Int] {
+            let home = try XCTUnwrap(snapshot.home.value)
+            return [home.approvals, home.tests, home.decisions]
+        }
+        let waiting = try parse(overview(
+            items: [awaitingItem(1), awaitingItem(2), decisionItem(3)], counts: (3, 0, 0, 0), tests: 2
+        ))
+        refresh(waiting, .ok)
+        refresh(waiting, .offline)
+        XCTAssertEqual(snapshot.home.status, .offline)
+        XCTAssertEqual(try split(), [3, 2, 1])
+        XCTAssertEqual(
+            JarvisWidgetPhrase.factoryAttention(
+                try XCTUnwrap(snapshot.factory.value), asOf: "As of 12:00", language: .default
+            ),
+            "3 need you \u{00b7} As of 12:00"
+        )
+
+        refresh(try parse(overview(items: [decisionItem(3)], counts: (1, 0, 0, 0), tests: 0)), .ok)
+        XCTAssertEqual(snapshot.home.status, .ok)
+        XCTAssertEqual(try split(), [1, 0, 1])
+
+        refresh(try parse(overview(items: [], counts: (0, 0, 0, 0), tests: 0)), .ok)
+        XCTAssertEqual(try split(), [0, 0, 0])
+        let empty = try XCTUnwrap(snapshot.factory.value)
+        XCTAssertTrue(empty.isEmpty)
+        XCTAssertNil(JarvisWidgetPhrase.factoryAttention(empty, asOf: nil, language: .default))
+    }
+
+    func testTestMarksMustAgreeWithTheCountsAndOlderDataReadsAsDecisions() throws {
+        XCTAssertThrowsError(try parse(overview(items: [awaitingItem(1)], counts: (1, 0, 0, 0), tests: 0)))
+        XCTAssertThrowsError(try parse(overview(items: [awaitingItem(1)], counts: (1, 0, 0, 0), tests: 2)))
+        XCTAssertThrowsError(try parse(overview(
+            items: [item(1, tone: "queued", awaitingTest: true)], counts: (0, 0, 1, 0), tests: 0
+        )))
+
+        // A backend that does not send the split, and a snapshot stored before it existed, show no tests.
+        let value = try parse(overview(items: [decisionItem(1)], counts: (1, 0, 0, 0)))
+        XCTAssertEqual([value.counts.tests, value.counts.decisions], [0, 1])
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(widgets(value).home)) as? [String: Any]
+        )
+        object["awaitingTest"] = nil
+        let old = try JSONDecoder().decode(
+            JarvisHomeWidgetData.self, from: JSONSerialization.data(withJSONObject: object)
+        )
+        XCTAssertEqual([old.approvals, old.tests, old.decisions], [1, 0, 1])
     }
 
     // MARK: Home delivery (#2688)

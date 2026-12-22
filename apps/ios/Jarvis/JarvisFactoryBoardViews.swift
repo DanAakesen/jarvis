@@ -41,6 +41,8 @@ struct FactoryBoardView: View {
 
     private var strip: some View {
         let palette = design.palette
+        let summary = FactoryFloor.summary(from: board)
+        let onlyTests = summary.tests > 0 && summary.decisions == 0
         return JarvisPanel(isFlush: true) {
             HStack(spacing: 0) {
                 ForEach(FactoryFloor.columnCounts(board), id: \.column) { item in
@@ -48,7 +50,10 @@ struct FactoryBoardView: View {
                         VStack(spacing: theme.spacing.xxSmall) {
                             Text("\(item.count)")
                                 .jarvisType(.numMD)
-                                .foregroundStyle(item.column == .needsDan && item.count > 0 ? palette.accentInk : palette.ink)
+                                .foregroundStyle(
+                                    item.column == .needsDan && item.count > 0
+                                        ? (onlyTests ? palette.info : palette.accentInk) : palette.ink
+                                )
                             Text(title(item.column))
                                 .jarvisType(.micro)
                                 .foregroundStyle(palette.inkMuted)
@@ -58,7 +63,7 @@ struct FactoryBoardView: View {
                         .padding(.vertical, theme.spacing.small)
                         .frame(maxWidth: .infinity, minHeight: JarvisFactoryLayout.stageHit)
                         .background(
-                            item.column == .needsDan && item.count > 0 ? palette.accentSoft : Color.clear
+                            item.column == .needsDan && item.count > 0 && !onlyTests ? palette.accentSoft : Color.clear
                         )
                         .contentShape(Rectangle())
                     }
@@ -79,7 +84,10 @@ struct FactoryBoardView: View {
                 if collapsedColumns.contains(id) { collapsedColumns.remove(id) } else { collapsedColumns.insert(id) }
             } label: {
                 HStack(spacing: theme.spacing.small) {
-                    JarvisGroupHeading(title: title(id), count: rows.count, isLate: id == .needsDan)
+                    JarvisGroupHeading(
+                        title: title(id), count: rows.count,
+                        isLate: id == .needsDan && rows.contains { !$0.awaitsTest }
+                    )
                     Image(systemName: expanded ? JarvisFactoryGlyph.chevronDown : JarvisFactoryGlyph.chevronRight)
                         .font(JarvisFont.font(size: 11, weight: .semibold))
                         .foregroundStyle(design.palette.inkFaint)

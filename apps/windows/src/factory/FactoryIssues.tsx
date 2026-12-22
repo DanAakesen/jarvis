@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { useFactoryRefresh } from "../chat/FactoryReadStatus";
 import { columns, sampleBoard, titleCase, validTasks, type Board, type BoardCard, type Job } from "../chat/factory-data";
-import { checkNames, toneNames, type OverviewItem } from "./overview";
+import { checkNames, toneLabel, type OverviewItem } from "./overview";
 
 const validLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every(label => typeof label === "string");
 
@@ -47,10 +47,13 @@ export function copyIssues(rows: { card: BoardCard; lane: string }[]) {
   ])).join("\n");
 }
 export function copyOverview(items: OverviewItem[], labels: (number: number) => string[] | undefined) {
-  return items.map(({ issue, tone, headline, action, worker, pr, evidenceAt, stale }) => item(issue.number, issue.title, labels(issue.number), [
-    toneNames[tone], headline, action, worker, pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr && checkNames[pr.checks],
-    "Evidence " + evidenceAt + (stale ? " (stale)" : ""),
-  ])).join("\n");
+  return items.map(entry => {
+    const { issue, headline, action, worker, pr, evidenceAt, stale } = entry;
+    return item(issue.number, issue.title, labels(issue.number), [
+      toneLabel(entry), headline, action, worker, pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr && checkNames[pr.checks],
+      "Evidence " + evidenceAt + (stale ? " (stale)" : ""),
+    ]);
+  }).join("\n");
 }
 export function copyTasks(tasks: Job[], labels: (task: Job) => string[] | undefined) {
   return tasks.map(t => item(t.issueNumber, t.title, labels(t), [

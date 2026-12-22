@@ -283,7 +283,7 @@ enum JarvisFactoryFixtureScenario {
         let counts = empty ? (0, 0, 0, 0) : (1, 4, 2, 1)
         return #"""
         {
-          "method":"GET","path":"/api/factory/overview","query":{"project":"7"},
+          "method":"GET","path":"/api/factory/overview","query":{"project":"7","include":"tests"},
           "response":{"statusCode":200,"body":{
             "project":{"id":"7","repo":"example/example"},
             "generatedAt":"2026-10-30T10:00:00Z","reconciledAt":"2026-10-30T10:00:00Z","reason":"reconcile",

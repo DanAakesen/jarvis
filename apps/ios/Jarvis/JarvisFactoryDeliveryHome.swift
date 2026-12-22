@@ -133,7 +133,8 @@ struct FactoryDeliveryHomeCard: View {
     @ViewBuilder
     private func summary(_ data: JarvisDeliveryWidgetData, isStale: Bool) -> some View {
         FactoryDeliveryCounts(
-            needsDan: data.needsDan, working: data.working, queued: data.queued, done: data.done, wraps: true
+            needsDan: data.needsDan, tests: data.tests, working: data.working, queued: data.queued, done: data.done,
+            wraps: true
         )
         if let item = data.items.first {
             attention(item)
@@ -154,7 +155,7 @@ struct FactoryDeliveryHomeCard: View {
                 .lineLimit(2)
             Text(item.line)
                 .font(JarvisFont.font(size: 12.5, weight: needsDan ? .medium : .regular))
-                .foregroundStyle(needsDan ? palette.critical : palette.inkMuted)
+                .foregroundStyle(needsDan ? (item.awaitsTest ? palette.info : palette.critical) : palette.inkMuted)
                 .multilineTextAlignment(.leading)
                 .lineLimit(2)
             if item.stepCount > 0 {

@@ -7,7 +7,7 @@ import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryT
 import { Menu, MenuRow } from "../design/Menu";
 import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "../chat/FactoryReadStatus";
-import { freshLabel, freshness } from "./overview";
+import { decisionCount, decisionWords, freshLabel, freshness, testCount, testWords } from "./overview";
 import { refreshDim, refreshLine } from "../design/Loading";
 import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
@@ -114,6 +114,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
   const agents = [...new Set(working.map(row => row.task.agent))].map(agent => working.filter(row => row.task.agent === agent).length + " " + agent).join(" · ");
   const lastLine = floor.error && floor.at ? "Last available · " + clock(floor.at) : undefined;
   const decisions = overview.data?.counts.needsDan;
+  const tests = overview.data ? testCount(overview.data) : 0, red = overview.data ? decisionCount(overview.data) : 0;
   const asks = overview.data?.items.filter(item => item.tone === "needs_dan").map(item => "#" + item.issue.number).join(" · ");
   const costs = rows.map(row => row.task.usageSummary?.costDkk).filter((cost): cost is number => typeof cost === "number");
   const more = floor.capped ? "+" : "";
@@ -129,7 +130,9 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
         <div className="jv-kpi__foot"><span>{agents || "No agent is running"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Warning aria-hidden="true" />Needs you<span className="jv-grow" />{overview.data && freshness(overview.data, !!overview.error) && <span className="jv-fresh is-stale" title={overview.error}>{freshLabel(overview.data, !!overview.error, !window.jarvisWindow)}</span>}</div>
         <div className="jv-kpi__value"><span className="num-lg">{decisions === undefined ? "–" : <Roll>{decisions}</Roll>}</span><span className="jv-unit">{decisions === 1 ? "issue" : "issues"}</span></div>
-        <div className="jv-kpi__foot"><span className="jv-trunc">{asks === undefined ? "–" : asks || "No decision open"}</span></div></div>
+        <div className="jv-kpi__foot jv-wrap">{tests > 0 && <span className="jv-status jv-status--info"><i className="jv-led" aria-hidden="true" />{testWords(tests)}</span>}
+          {tests > 0 && red > 0 && <span className="jv-status jv-status--critical"><i className="jv-led" aria-hidden="true" />{decisionWords(red)}</span>}
+          <span className="jv-trunc">{asks === undefined ? "–" : asks || "No decision open"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Timer aria-hidden="true" />Waiting on GitHub</div>
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{count(row => row.ball === "wait" && row.step !== "queued")}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>Checks, review or merge queue</span></div></div>

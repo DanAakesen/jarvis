@@ -37,6 +37,7 @@ export function sampleBoard():Board{
     const col=j.state==="Running"?"in_progress":j.state==="NeedsAttention"?"needs_dan":j.state==="Done"?"done":"ready";
     result.columns.find(c=>c.id===col)!.cards.push({issue:{number:j.issueNumber!,title:j.title,labels:labels[j.issueNumber!]??[],state:"open",updatedAt:iso,blockedBy:[]},task:j});
   }
+  result.columns.find(c=>c.id==="needs_dan")!.cards.push({issue:{number:57,title:"Show what changed after an update",labels:["awaiting-test"],state:"open",updatedAt:iso,blockedBy:[]},pr:{number:58,draft:false,checks:"passing"}});
   result.columns.find(c=>c.id==="in_review")!.cards.push({issue:{number:45,title:"Refine the navigation rail",labels:["desktop"],state:"open",updatedAt:iso,blockedBy:[]},pr:{number:48,draft:false,checks:"passing"}});
   return result;
 }

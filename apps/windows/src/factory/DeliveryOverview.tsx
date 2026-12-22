@@ -4,8 +4,8 @@ import { FactoryState, useFactoryRefresh, useLastAvailable } from "../chat/Facto
 import { refreshDim, refreshLine } from "../design/Loading";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import {
-  areaSourceNames, checkNames, clockTime, doneWindow, evidenceAge, facts, freshLabel, freshness, nowLine, priorityNames, progress, rolloutNames, sampleOverview, stepName, stepStateName,
-  toneCounts, toneNames, validOverview, type Overview, type OverviewItem, type OverviewTone,
+  areaSourceNames, checkNames, clockTime, decisionCount, decisionWords, doneWindow, evidenceAge, facts, freshLabel, freshness, look, needsTone, nowLine, priorityNames, progress, rolloutNames,
+  sampleOverview, stepName, stepStateName, testCount, testWords, toneCounts, toneLabel, toneNames, validOverview, type Overview, type OverviewItem, type OverviewTone,
 } from "./overview";
 
 type OverviewRead = ReturnType<typeof useFactoryOverview>;
@@ -18,14 +18,14 @@ export function useFactoryOverview(account: string | null, project: string, enab
   return read;
 }
 
-const dot = (tone: OverviewTone) => <i className={"jv-dlv__dot is-" + tone} aria-hidden="true" />;
-const statusClass = { needs_dan: "critical", working: "caution", queued: "idle", done: "positive" } as const;
-const Tone = ({ tone }: { tone: OverviewTone }) => <span className={"jv-status jv-status--" + statusClass[tone]}>{dot(tone)}{toneNames[tone]}</span>;
+const dot = (tone: OverviewTone | "test") => <i className={"jv-dlv__dot is-" + tone} aria-hidden="true" />;
+const statusClass = { needs_dan: "critical", test: "info", working: "caution", queued: "idle", done: "positive" } as const;
+const Tone = ({ item }: { item: OverviewItem }) => <span className={"jv-status jv-status--" + statusClass[look(item)]}>{dot(look(item))}{toneLabel(item)}</span>;
 
 /** The seven steps as one small track. Done is green, the step in progress takes the colour of the item, a step that needs Dan is red with a diamond. */
 function Track({ item }: { item: OverviewItem }) {
   if (!item.steps.length) return <span className="jv-dlv__track is-none" aria-hidden="true" />;
-  return <span className={"jv-dlv__track is-" + item.tone} role="img" aria-label={progress(item) ?? toneNames[item.tone]}>
+  return <span className={"jv-dlv__track is-" + look(item)} role="img" aria-label={progress(item) ?? toneLabel(item)}>
     {item.steps.map(step => <i key={step.id} className={"is-" + step.state} title={stepName(step) + ": " + stepStateName(step, item.tone) + (step.detail ? ". " + step.detail : "")} />)}
   </span>;
 }
@@ -61,12 +61,12 @@ function Detail({ item, id, onOpen, link }: { item: OverviewItem; id: string; on
 
 function Row({ item, open, toggle, onOpen, link }: { item: OverviewItem; open: boolean; toggle: () => void; onOpen: (taskId: string) => void; link: (url: string) => void }) {
   const detail = useId(), about = facts(item);
-  return <div className={"jv-dlv__item is-" + item.tone + (open ? " is-open" : "")}>
+  return <div className={"jv-dlv__item is-" + look(item) + (open ? " is-open" : "")}>
     <button type="button" className="jv-dlv__row" aria-expanded={open} aria-controls={detail}
-      aria-label={"#" + item.issue.number + " " + item.issue.title + ", " + toneNames[item.tone] + ", " + item.headline + (item.action ? ", " + item.action : "")} onClick={toggle}>
+      aria-label={"#" + item.issue.number + " " + item.issue.title + ", " + toneLabel(item) + ", " + item.headline + (item.action ? ", " + item.action : "")} onClick={toggle}>
       <span className="jv-dlv__t"><b><em>#{item.issue.number}</em> {item.issue.title}</b><small title={about.join(" · ")}>{about.length ? about.join(" · ") : "No priority or area yet"}</small></span>
       <Track item={item} />
-      <span className="jv-dlv__s"><span className="jv-dlv__tone"><Tone tone={item.tone} />{item.stale && <span className="jv-fac-tag" title="GitHub could not be read again for this item">Stale</span>}</span>
+      <span className="jv-dlv__s"><span className="jv-dlv__tone"><Tone item={item} />{item.stale && <span className="jv-fac-tag" title="GitHub could not be read again for this item">Stale</span>}</span>
         <b title={item.headline}>{item.headline}</b><small title={nowLine(item)}>{nowLine(item)}</small></span>
       <span className="jv-dlv__caret" aria-hidden="true">{open ? <CaretDown /> : <CaretRight />}</span>
     </button>
@@ -80,6 +80,8 @@ export function DeliveryPanel({ read, onOpen }: { read: OverviewRead; onOpen: (t
   const overview = read.data, sample = !window.jarvisWindow;
   const link = (url: string) => { setLinkError(""); void window.jarvisWindow?.openWebLink(url).catch(() => setLinkError("Could not open GitHub.")); };
   const shown = overview ? overview.items.filter(item => !filter || item.tone === filter) : [];
+  const tests = overview ? testCount(overview) : 0, decisions = overview ? decisionCount(overview) : 0;
+  const chipDot = (tone: OverviewTone) => dot(tone === "needs_dan" && overview && needsTone(overview) === "info" ? "test" : tone);
   return <section className="jv-panel jv-dlvpanel" aria-label="Delivery">
     <header className={"jv-panel__head" + (read.loading && overview ? refreshLine : "")}><h3>Delivery</h3>
       {overview && <span className="jv-sub">{overview.counts.total} issues · finished work stays for {doneWindow(overview.doneWindowHours)}</span>}<span className="jv-grow" />
@@ -88,7 +90,9 @@ export function DeliveryPanel({ read, onOpen }: { read: OverviewRead; onOpen: (t
     {!overview ? <FactoryState read={read} what="the delivery overview" /> : <>
       {read.error && <FactoryState read={read} what="the delivery overview" />}
       <div className="jv-dlv__counts" role="group" aria-label="Show">
-        {toneCounts(overview).map(({ tone, name, count }) => <button type="button" key={tone} className="jv-chip" aria-pressed={filter === tone} onClick={() => setFilter(filter === tone ? null : tone)}>{dot(tone)}{name}<b>{count}</b></button>)}
+        {toneCounts(overview).map(({ tone, name, count }) => <button type="button" key={tone} className="jv-chip" aria-pressed={filter === tone} onClick={() => setFilter(filter === tone ? null : tone)}>{chipDot(tone)}{name}<b>{count}</b></button>)}
+        {tests > 0 && <span className="jv-dlv__split"><span className="jv-status jv-status--info">{dot("test")}{testWords(tests)}</span>
+          {decisions > 0 && <span className="jv-status jv-status--critical">{dot("needs_dan")}{decisionWords(decisions)}</span>}</span>}
       </div>
       <div className={"jv-dlv__rows jv-scroll" + (read.loading ? refreshDim : "")}>
         {shown.map(item => <Row key={item.issue.number} item={item} open={opened === item.issue.number} toggle={() => setOpened(opened === item.issue.number ? null : item.issue.number)} onOpen={onOpen} link={link} />)}
