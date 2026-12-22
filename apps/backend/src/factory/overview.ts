@@ -5,6 +5,7 @@ import type {
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import type { TaskRecord } from './task-store.js';
+import { awaitsDanDecision, boardStopActivity } from './board.js';
 import { resolveRollout } from './rollout.js';
 
 export const overviewDoneWindowMs = 48 * 60 * 60 * 1000;
@@ -105,21 +106,27 @@ function truncate(text: string, limit = 200): string {
 
 interface Attention { readonly headline: string; readonly action: string }
 
-/** Red is Dan's alone: only an explicit decision he has to make, with the concrete step he takes, is `needs_dan`. */
+/**
+ * Red is Dan's alone: only an explicit decision he has to make, with the concrete step he takes, is `needs_dan`. It is the same predicate
+ * the board's Needs Dan column uses, so the two always count the same issues.
+ */
 function decisionOf(card: BoardCard): Attention | null {
-  if (card.issue.state === 'closed' || !card.issue.labels.includes('needs-decision')) return null;
+  if (!awaitsDanDecision(card.issue)) return null;
   return { headline: 'Waiting for your decision', action: 'Answer the open question in the issue' };
 }
 
 /**
  * A technical stop with no live recovery (cancelled, expired, stopped, retries used up, pull request closed): the work is waiting, but
- * nothing here is Dan's to decide, so it is queued with the plain failure text and no action.
+ * nothing here is Dan's to decide, so it is queued with the plain failure text and no action. The board files the same stops under Backlog.
  */
-function stopOf(card: BoardCard, column: string, task: TaskRecord | undefined): string | null {
+function stopOf(card: BoardCard, task: TaskRecord | undefined): string | null {
   if (card.issue.state === 'closed') return null;
   const activity = card.task?.activity ?? null;
-  if (column === 'needs_dan') {
-    return activity === 'Cancelled' ? 'The task was cancelled' : truncate(activity ?? 'The work stopped');
+  if (!card.pr && card.task && task?.pullRequest?.state !== 'merged' && (
+    card.task.state === 'NeedsAttention' || card.task.state === 'Cancelled' ||
+    activity === boardStopActivity.closedPullRequest || activity === boardStopActivity.sessionExpired
+  )) {
+    return activity === boardStopActivity.cancelled ? 'The task was cancelled' : truncate(activity ?? 'The work stopped');
   }
   if (card.pr && task?.state === 'NeedsAttention') {
     return card.pr.checks === 'failing' ? 'Checks keep failing after the agent retried' : 'The agent stopped and the pull request is waiting';
@@ -218,13 +225,13 @@ function deriveClosed(
 
 function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefined): Derived {
   const decision = decisionOf(card);
-  const stop = stopOf(card, column, task);
+  const stop = stopOf(card, task);
   const { pr } = card;
   const claimed = card.issue.worker !== null || card.issue.labels.includes('CopilotLocal') ||
     Boolean(card.task) || column === 'in_progress';
   const paused = card.task?.state === 'Paused' || card.task?.state === 'PauseRequested';
   const base = { rollout: null, lookup: null } as const;
-  const closedPr = card.task?.activity === 'Pull request closed without merging';
+  const closedPr = card.task?.activity === boardStopActivity.closedPullRequest;
   const stoppedAt = pr ? 3 : closedPr ? 2 : card.task ? 1 : 0;
   if (decision) {
     return { tone: 'needs_dan', headline: decision.headline, action: decision.action, steps: stepsAt(stoppedAt, 'needs_dan', decision.headline), ...base };
@@ -258,15 +265,12 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
 /**
  * An open issue whose task merged its pull request is told by the delivery evidence, the same reading as a closed issue: delivered stays
  * delivered while the issue cleanup is pending, and a rollout that is running, failed or unconfirmed is told as it is. Only an explicit
- * decision label outranks a delivery that is not complete.
+ * decision label outranks it, because the issue is then waiting for Dan whatever shipped.
  */
 function deriveOpenWithEvidence(
   card: BoardCard, column: string, task: TaskRecord | undefined, evidence: IssueEvidence | undefined, input: OverviewInput,
 ): Derived {
-  if (task?.pullRequest?.state === 'merged' && evidence?.pull) {
-    const delivery = deriveClosed(card, evidence, input);
-    if (delivery.tone === 'done' || !decisionOf(card)) return delivery;
-  }
+  if (task?.pullRequest?.state === 'merged' && evidence?.pull && !decisionOf(card)) return deriveClosed(card, evidence, input);
   return deriveOpen(card, column, task);
 }
 

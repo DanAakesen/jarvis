@@ -117,7 +117,7 @@ it('places every worker-claimed issue in In progress, including CopilotLocal, on
   expect(cards.find((card) => card.issue.number === 3)!.issue.worker).toBe('Copilot');
 });
 
-it('keeps closed-unmerged PR, expired session, stopped-without-PR, and cancelled tasks in Needs Dan until the GitHub issue closes', () => {
+it('files technical stops under Backlog and only an open needs-decision issue under Needs Dan, whatever else is on the issue', () => {
   const mkIssue = (number: number, state: 'open' | 'closed', labels: string[] = ['Jarvis']) => ({
     number, url: `https://github.com/acme/app/issues/${number}`, title: `Issue ${number}`,
     taskCode: null, labels, worker: null, state,
@@ -146,9 +146,15 @@ it('keeps closed-unmerged PR, expired session, stopped-without-PR, and cancelled
         mkIssue(13, 'open', []),
         mkIssue(14, 'closed', []),
         mkIssue(15, 'open', ['Jarvis']),
+        mkIssue(16, 'open', ['CopilotLocal', 'needs-decision']),
+        mkIssue(17, 'open', ['Jarvis', 'needs-decision']),
+        mkIssue(18, 'open', ['needs-decision']),
+        mkIssue(19, 'closed', ['needs-decision']),
+        mkIssue(20, 'open', ['Jarvis', 'needs-decision']),
       ],
       pullRequests: [
         { number: 75, body: 'Closes #15', url: 'https://github.com/acme/app/pull/75', draft: false, headBranch: 'jarvis/task-105' },
+        { number: 77, body: 'Closes #17', url: 'https://github.com/acme/app/pull/77', draft: false, headBranch: 'jarvis/task-107' },
       ],
     },
     [
@@ -165,25 +171,36 @@ it('keeps closed-unmerged PR, expired session, stopped-without-PR, and cancelled
         latestSessionEndReason: 'idle_expired',
         pullRequest: { number: 75, url: 'https://github.com/acme/app/pull/75', state: 'open' },
       }),
+      mkTask({ id: '106', issueNumber: 16, state: 'Cancelled' }),
+      mkTask({
+        id: '107', issueNumber: 17, state: 'Running', activity: 'Waiting for checks',
+        pullRequest: { number: 77, url: 'https://github.com/acme/app/pull/77', state: 'open' },
+      }),
+      mkTask({ id: '108', issueNumber: 20, state: 'NeedsAttention', workerFinished: true, latestSessionEndReason: 'done' }),
     ],
     [
       { number: 70, checks: 'passed', taskId: '100', state: 'closed' },
       { number: 75, checks: 'pending', taskId: '105', state: 'open' },
+      { number: 77, checks: 'pending', taskId: '107', state: 'open' },
     ],
     Date.parse('2026-01-02T00:00:00Z'),
   );
 
   expect(isFactoryBoard(board)).toBe(true);
-  const needsDan = board.columns.find((column) => column.id === 'needs_dan')!.cards;
-  const inReview = board.columns.find((column) => column.id === 'in_review')!.cards;
-  const done = board.columns.find((column) => column.id === 'done')!.cards;
-  expect(needsDan.map((card) => card.issue.number).sort((a, b) => a - b)).toEqual([10, 11, 12, 13]);
-  expect(needsDan.find((card) => card.issue.number === 10)?.task?.activity).toBe('Pull request closed without merging');
-  expect(needsDan.find((card) => card.issue.number === 11)?.task?.activity).toBe('Session expired');
-  expect(needsDan.find((card) => card.issue.number === 12)?.task?.activity).toBe('Agent stopped without a pull request');
-  expect(needsDan.find((card) => card.issue.number === 13)?.task?.activity).toBe('Cancelled');
-  expect(inReview.find((card) => card.issue.number === 15)?.task?.activity).toBe('Waiting for checks');
-  expect(done.map((card) => card.issue.number)).toEqual([14]);
+  const column = (id: string) => board.columns.find((candidate) => candidate.id === id)!.cards;
+  const numbers = (id: string) => column(id).map((card) => card.issue.number).sort((a, b) => a - b);
+  const backlog = column('backlog');
+  // Only the explicit label is Dan's: a worker label, an open pull request, a cancelled or a stopped agent do not hide or replace it.
+  expect(numbers('needs_dan')).toEqual([16, 17, 18, 20]);
+  expect(numbers('backlog')).toEqual([10, 11, 12, 13]);
+  expect(backlog.find((card) => card.issue.number === 10)?.task?.activity).toBe('Pull request closed without merging');
+  expect(backlog.find((card) => card.issue.number === 11)?.task?.activity).toBe('Session expired');
+  expect(backlog.find((card) => card.issue.number === 12)?.task?.activity).toBe('Agent stopped without a pull request');
+  expect(backlog.find((card) => card.issue.number === 13)?.task?.activity).toBe('Cancelled');
+  expect(numbers('ready')).toEqual([]);
+  expect(numbers('in_review')).toEqual([15]);
+  expect(column('in_review').find((card) => card.issue.number === 15)?.task?.activity).toBe('Waiting for checks');
+  expect(numbers('done')).toEqual([14, 19]);
 });
 
 it('lists repository branches in one paginated read and preserves PR headBranch', async () => {

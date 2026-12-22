@@ -1879,9 +1879,10 @@ export interface FactoryCleanupResponse {
 
 export interface WorkStatus {
   /**
-   * `needs_attention` is reserved for an explicit decision Dan has to make (the `needs-decision` label). A failure, a stopped agent, a
-   * missing deployment record or a verified merge with the issue still open never use it: those are `waiting`, `unconfirmed`,
-   * `in_progress` or `delivered`, and the failure itself stays in `pullRequests`, `deployments` and `warnings`.
+   * `needs_attention` is reserved for an explicit decision Dan has to make: an open issue with the `needs-decision` label, whatever else is true
+   * of it (the Factory board's Needs Dan column counts the same issues). A failure, a stopped agent, a missing deployment record or a verified
+   * merge with the issue still open never use it on their own: those are `waiting`, `unconfirmed`, `in_progress` or `delivered`, and the
+   * failure itself stays in `pullRequests`, `deployments` and `warnings`.
    */
   verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'not_started';
   project: { id: string; name: string; repo: string } | null;

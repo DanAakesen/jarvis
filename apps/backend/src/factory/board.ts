@@ -32,6 +32,21 @@ const claimLabels: readonly string[] = [...workerLabels, 'CopilotLocal'];
 const linkedIssuePattern = /\b(?:fixes|closes|resolves)\s+(?:#(\d+)|([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\b/giu;
 const decisionLabel = 'needs-decision';
 const deferredLabel = 'deferred';
+/** The task text the board shows when work stopped without a live pull request; the overview words the same stops. */
+export const boardStopActivity = {
+  closedPullRequest: 'Pull request closed without merging',
+  cancelled: 'Cancelled',
+  sessionExpired: 'Session expired',
+  stoppedWithoutPullRequest: 'Agent stopped without a pull request',
+} as const;
+const hasDecisionLabel = (labels: readonly string[]) => labels.some((label) => label.toLowerCase() === decisionLabel);
+/**
+ * The one definition of "Dan has to decide": an open issue that carries the `needs-decision` label, whatever else is going on with it. The board's
+ * Needs Dan column, the delivery overview's red and `get_work_status` all read this, so they always count the same issues.
+ */
+export function awaitsDanDecision(issue: { readonly state: 'open' | 'closed'; readonly labels: readonly string[] }): boolean {
+  return issue.state === 'open' && hasDecisionLabel(issue.labels);
+}
 const closedIssueWindowMs = 14 * 24 * 60 * 60 * 1000;
 type FactoryBoardStage = 'project' | 'token' | 'source' | 'task' | 'release' | 'response';
 type FactoryBoardCachePath = 'cache_hit' | 'shared_wait' | 'source_load';
@@ -1427,12 +1442,13 @@ export function desiredFactoryBoardStatus(
   issue: Pick<FactoryBoardIssue, 'number' | 'labels'> & { blockedBy: number | readonly number[] },
   linkedPullRequests: readonly Pick<FactoryBoardPullRequestSource, 'body' | 'draft'>[],
 ): 'Backlog' | 'Needs Dan' | 'Ready' | 'In progress' | 'In review' {
+  // An open decision comes first: a worker label or a pull request on the issue does not hide that Dan has to answer.
+  if (hasDecisionLabel(issue.labels)) return 'Needs Dan';
   const linked = linkedPullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
   if (linked.some((pullRequest) => !pullRequest.draft)) return 'In review';
   const labels = new Set(issue.labels);
   if (issue.labels.some((label) => claimLabels.includes(label))) return 'In progress';
-  if (linked.length > 0 && !labels.has(decisionLabel)) return 'In progress';
-  if (labels.has(decisionLabel)) return 'Needs Dan';
+  if (linked.length > 0) return 'In progress';
   if (labels.has(deferredLabel) ||
       (typeof issue.blockedBy !== 'number' && issue.blockedBy.length > 0) ||
       typeof issue.blockedBy === 'number' && issue.blockedBy > 0) return 'Backlog';
@@ -1444,13 +1460,13 @@ function taskOverlay(
   overlay: { hasClosedUnmergedPr: boolean; sessionExpired: boolean; stoppedWithoutPr: boolean },
 ): FactoryBoardTask {
   const activity = overlay.hasClosedUnmergedPr
-    ? 'Pull request closed without merging'
+    ? boardStopActivity.closedPullRequest
     : task.state === 'Cancelled'
-      ? 'Cancelled'
+      ? boardStopActivity.cancelled
       : overlay.sessionExpired
-        ? 'Session expired'
+        ? boardStopActivity.sessionExpired
         : overlay.stoppedWithoutPr
-          ? 'Agent stopped without a pull request'
+          ? boardStopActivity.stoppedWithoutPullRequest
           : task.activity;
   return {
     id: task.id,
@@ -1552,7 +1568,9 @@ export function createFactoryBoard(
       !task.pullRequest &&
       (task.workerFinished === true || task.latestSessionEndReason === 'done'),
     );
-    const needsOwnerFromTask = Boolean(task && linked.length === 0 && !hasMergedPr && (
+    // Work that stopped without a live pull request is waiting on an agent, not on Dan: it sits in Backlog (neither running nor dispatchable
+    // `Ready`) and never enters a restart path by being listed. Only an open `needs-decision` issue is "Needs Dan".
+    const stoppedWork = Boolean(task && linked.length === 0 && !hasMergedPr && (
       hasClosedUnmergedPr ||
       sessionExpired ||
       task.state === 'NeedsAttention' ||
@@ -1560,9 +1578,11 @@ export function createFactoryBoard(
     ));
     const status = issue.state === 'closed'
       ? 'done'
-      : needsOwnerFromTask
+      : awaitsDanDecision(issue)
         ? 'needs_dan'
-        : boardColumns.find(({ label }) => label === desiredFactoryBoardStatus(issue, linked))!.id;
+        : stoppedWork
+          ? 'backlog'
+          : boardColumns.find(({ label }) => label === desiredFactoryBoardStatus(issue, linked))!.id;
     const primaryPullRequest = linkedTask ?? linkedPullRequests[0];
     const checks = primaryPullRequest?.record?.checks;
     const card: BoardCard = {

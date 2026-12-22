@@ -164,8 +164,8 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
   } as unknown as FastifyInstance;
 }
 
-/** The overview of the same evidence, asking GitHub Actions the way the service does: build, look up what it names, build again. */
-async function overviewOf(records: ReleaseViewRecords, mergedAt: number, answer: Scenario['actions'], world: World = {}): Promise<FactoryOverview> {
+/** The overview and the board it is built from, asking GitHub Actions the way the service does: build, look up what it names, build again. */
+async function readOverview(records: ReleaseViewRecords, mergedAt: number, answer: Scenario['actions'], world: World = {}) {
   const state = world.issue?.state ?? 'closed';
   const closedAt = state === 'closed' ? new Date(mergedAt).toISOString() : null;
   const tasks = world.tasks ?? [];
@@ -195,8 +195,13 @@ async function overviewOf(records: ReleaseViewRecords, mergedAt: number, answer:
       built = build(new Map([[sha, await client.latestDeployment('acme/app', 'main', undefined, sha)]]));
     } catch { /* an unreachable GitHub leaves the lookup unanswered, so the overview stays unconfirmed */ }
   }
-  return built.overview;
+  return { overview: built.overview, board };
 }
+
+const overviewOf = async (...args: Parameters<typeof readOverview>): Promise<FactoryOverview> => (await readOverview(...args)).overview;
+/** How many cards the board's Needs Dan column holds: the decision count every client shows when it opens Factory. */
+const needsDanColumn = (board: Awaited<ReturnType<typeof readOverview>>['board']) =>
+  board.columns.find((column) => column.id === 'needs_dan')!.cards.length;
 
 const overviewItem = async (...args: Parameters<typeof overviewOf>): Promise<FactoryOverviewItem> => (await overviewOf(...args)).items[0]!;
 
@@ -387,6 +392,32 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         en: ['Status for Jarvis: needs your decision.'], da: ['Status for Jarvis: kræver din beslutning.'],
       },
       {
+        name: 'an explicit decision on an issue that also has a live pull request',
+        world: {
+          issue: { state: 'open', labels: ['CopilotLocal', 'needs-decision'] }, pull: { state: 'open', checks: 'passed' },
+          tasks: [task({ pullRequest: { ...pullRecord, state: 'open' } })],
+        },
+        verdict: 'needs_attention', tone: 'needs_dan', health: 'degraded', headline: 'Waiting for your decision',
+        en: ['Status for Jarvis: needs your decision.', 'Pull request #77: open, checks passed.'],
+        da: ['Status for Jarvis: kræver din beslutning.', 'Pull request #77: åben, checks bestået.'],
+      },
+      {
+        name: 'an explicit decision on a cancelled task',
+        world: { issue: { state: 'open', labels: ['needs-decision'] }, pull: null, tasks: [task({ state: 'Cancelled', activity: 'Cancelled' })] },
+        verdict: 'needs_attention', tone: 'needs_dan', health: 'degraded', headline: 'Waiting for your decision',
+        en: ['Status for Jarvis: needs your decision.', '1 cancelled'], da: ['Status for Jarvis: kræver din beslutning.', '1 annulleret'],
+      },
+      {
+        name: 'an explicit decision on a change that is already delivered',
+        world: {
+          issue: { state: 'open', labels: ['CopilotLocal', 'needs-decision'] },
+          tasks: [task({ state: 'Done', activity: 'Done', pullRequest: { ...pullRecord, state: 'merged' } })],
+        },
+        verdict: 'needs_attention', tone: 'needs_dan', health: 'degraded', headline: 'Waiting for your decision',
+        en: ['Status for Jarvis: needs your decision.', 'Pull request #77: merged.', 'Deployment of the merged change: 1 verified.'],
+        da: ['Status for Jarvis: kræver din beslutning.', 'Pull request #77: merget.', 'Udrulning af den mergede ændring: 1 bekræftet.'],
+      },
+      {
         name: 'delivery evidence that cannot be read',
         world: { unreadable: true },
         verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'Closed — checking how it was delivered',
@@ -399,7 +430,7 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       vi.stubGlobal('fetch', actionsFetch('none'));
       const health = new SystemHealthDiagnostics(() => now);
       const status = await getWorkStatus(statusApp(live, mergedAt, health, story.world), { issueNumber: 20 });
-      const overview = await overviewOf(live, mergedAt, 'none', story.world);
+      const { overview, board } = await readOverview(live, mergedAt, 'none', story.world);
       const item = overview.items[0]!;
 
       expect(status.verdict).toBe(story.verdict);
@@ -411,6 +442,8 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       expect(item.tone === 'needs_dan').toBe(status.verdict === 'needs_attention');
       expect(item.action !== null).toBe(item.tone === 'needs_dan');
       expect(overview.counts.needsDan).toBe(story.tone === 'needs_dan' ? 1 : 0);
+      // Opening Factory shows the same decision count: the board's Needs Dan column, the overview and the tool's verdict agree.
+      expect(needsDanColumn(board)).toBe(overview.counts.needsDan);
       expect(item.steps.some((step) => step.state === 'needs_dan')).toBe(story.tone === 'needs_dan');
 
       const english = workStatusReadout(status, {}, 'en') as string;

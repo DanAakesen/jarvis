@@ -44,12 +44,19 @@ function overviewOf(options: {
   const tasks = options.tasks ?? [];
   const board = createFactoryBoard('1', 'acme/app', { issues: options.issues, pullRequests: options.pulls ?? [] }, tasks,
     options.prRecords ?? [], clock);
-  return buildFactoryOverview({
-    board, milestones: new Map(), tasks: new Map(tasks.map((record) => [record.id, record])),
-    evidence: options.evidence ?? new Map(), actions: options.actions ?? new Map(),
-    records: options.records ?? emptyRecords, now: clock, reason: 'request', reconciledAt: null,
-  });
+  return {
+    ...buildFactoryOverview({
+      board, milestones: new Map(), tasks: new Map(tasks.map((record) => [record.id, record])),
+      evidence: options.evidence ?? new Map(), actions: options.actions ?? new Map(),
+      records: options.records ?? emptyRecords, now: clock, reason: 'request', reconciledAt: null,
+    }),
+    board,
+  };
 }
+
+/** The cards in the board's Needs Dan column: the number every client's decision badge shows. */
+const needsDanCards = (board: ReturnType<typeof overviewOf>['board']) =>
+  board.columns.find((column) => column.id === 'needs_dan')!.cards.map((card) => card.issue.number).sort((a, b) => a - b);
 
 function itemFor(overview: FactoryOverview, number: number) {
   const item = overview.items.find((candidate) => candidate.issue.number === number);
@@ -119,6 +126,56 @@ describe('Factory overview tones and Dan actions', () => {
     expect(itemFor(overview, 11).steps.some((step) => step.state === 'needs_dan')).toBe(false);
     expect(itemFor(overview, 12)).toMatchObject({ tone: 'needs_dan', action: 'Answer the open question in the issue' });
     expect(overview.counts.needsDan).toBe(1);
+  });
+
+  it('counts the same decisions in the board column and the overview, and keeps stopped work out of Needs Dan and out of Ready', () => {
+    const pull = (number: number, issueNumber: number) => ({
+      number, body: `Closes #${issueNumber}`, url: `https://github.com/acme/app/pull/${number}`, draft: false,
+    });
+    const pulls = [pull(50, 6), pull(51, 7)];
+    const tasks = [
+      task({ id: '1', issueNumber: 1, state: 'Cancelled', activity: 'Cancelled' }),
+      task({ id: '2', issueNumber: 2, state: 'NeedsAttention', activity: 'Gave up', workerFinished: true, latestSessionEndReason: 'done' }),
+      task({ id: '3', issueNumber: 3, state: 'Running', latestSessionEndReason: 'idle_expired' }),
+      task({ id: '4', issueNumber: 4, state: 'NeedsAttention', pullRequest: { number: 40, url: 'https://github.com/acme/app/pull/40', state: 'closed' } }),
+      task({ id: '5', issueNumber: 5, state: 'Running' }),
+      task({ id: '6', issueNumber: 6, state: 'NeedsAttention', pullRequest: { number: 50, url: pulls[0]!.url, state: 'open' } }),
+      task({ id: '7', issueNumber: 7, state: 'Running', pullRequest: { number: 51, url: pulls[1]!.url, state: 'open' } }),
+      task({ id: '8', issueNumber: 8, state: 'Cancelled', activity: 'Cancelled' }),
+    ];
+    const { overview, board } = overviewOf({
+      issues: [
+        issue(1, { labels: ['CopilotLocal'] }), issue(2, { labels: ['CopilotLocal'] }), issue(3, { labels: ['CopilotLocal'] }),
+        issue(4, { labels: ['Jarvis'] }), issue(5, { labels: ['CopilotLocal', 'needs-decision'] }),
+        issue(6, { labels: ['CopilotLocal'] }), issue(7, { labels: ['CopilotLocal', 'needs-decision'] }),
+        issue(8, { labels: ['needs-decision'] }), issue(9, { labels: ['needs-decision'] }),
+        issue(10, { state: 'closed', closedAt: at(-minutes(5)), updatedAt: at(-minutes(5)), labels: ['needs-decision'] }),
+      ],
+      pulls, tasks,
+      prRecords: [{ number: 50, checks: 'failed', taskId: '6' }, { number: 51, checks: 'pending', taskId: '7' }],
+      evidence: new Map([[10, { pull: null, readAt: now, failed: false }]]),
+    });
+    const column = (id: string) => board.columns.find((candidate) => candidate.id === id)!.cards.map((card) => card.issue.number).sort((a, b) => a - b);
+    const decisions = [5, 7, 8, 9];
+    expect(needsDanCards(board)).toEqual(decisions);
+    expect(overview.counts.needsDan).toBe(decisions.length);
+    expect(overview.items.filter((item) => item.tone === 'needs_dan').map((item) => item.issue.number).sort((a, b) => a - b)).toEqual(decisions);
+    // Cancelled, stopped, expired, closed-pull-request and retries-used-up work is waiting on an agent: grey, honest and never dispatchable.
+    for (const [number, headline] of [
+      [1, 'The task was cancelled'], [2, 'Agent stopped without a pull request'], [3, 'Session expired'],
+      [4, 'Pull request closed without merging'], [6, 'Checks keep failing after the agent retried'],
+    ] as const) {
+      expect(itemFor(overview, number)).toMatchObject({ tone: 'queued', headline, action: null });
+      expect(column('ready')).not.toContain(number);
+      expect(column('needs_dan')).not.toContain(number);
+    }
+    expect(column('backlog')).toEqual([1, 2, 3, 4]);
+    expect(column('ready')).toEqual([]);
+    // Closed work stays out of both counts, even with the label left on it; closing the issue is not deployment proof.
+    expect(column('done')).toEqual([10]);
+    expect(itemFor(overview, 10)).toMatchObject({ tone: 'done', headline: 'Closed without a merged pull request', rollout: null, steps: [] });
+    expect(tasks.map((record) => record.state)).toEqual(
+      ['Cancelled', 'NeedsAttention', 'Running', 'NeedsAttention', 'Running', 'NeedsAttention', 'Running', 'Cancelled']);
   });
 
   it('orders by tone, then explicit priority, and reads area and phase from labels, the round branch or the title', () => {
@@ -212,8 +269,12 @@ describe('Factory overview delivery', () => {
     expect(itemFor(unread, 22).tone).not.toBe('needs_dan');
 
     const decided = issue(22, { labels: ['CopilotLocal', 'needs-decision'] });
-    expect(itemFor(overviewOf({ issues: [decided], tasks: [merged], evidence, records: live }).overview, 22).tone).toBe('done');
-    expect(itemFor(overviewOf({ issues: [decided], tasks: [merged], evidence, records: deploying }).overview, 22).tone).toBe('needs_dan');
+    // The decision label outranks a verified delivery: Dan still has to answer the open issue.
+    for (const records of [live, deploying]) {
+      const { overview, board } = overviewOf({ issues: [decided], tasks: [merged], evidence, records });
+      expect(itemFor(overview, 22)).toMatchObject({ tone: 'needs_dan', action: 'Answer the open question in the issue' });
+      expect(needsDanCards(board)).toEqual([22]);
+    }
   });
 
   it('never goes green on unread, failed or capped delivery evidence and says the answer is stale', () => {

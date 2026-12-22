@@ -97,7 +97,7 @@ const wording = {
  * never stronger than what was read: when `partial` is set, or `delivered` is not backed by a merged pull request and a verified (or not
  * needed) deployment, the status is told as incomplete, with no verdict, and a status that read nothing never says "none" or "not started". A failure is
  * told by the typed evidence ("checks failed", "Deployment of the merged change: 1 failed") and never as a request: only `needs_attention`, which the
- * tool gives for an explicit `needs-decision` label, says it needs Dan. A verified delivery with its issue still open is told as delivered.
+ * tool gives for an explicit `needs-decision` label on an open issue (even when its change is delivered), says it needs Dan. A verified delivery with its issue still open and no such label is told as delivered.
  */
 export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _input, language) => {
   const lang: ReadoutLanguage = language === 'da' ? 'da' : 'en';
