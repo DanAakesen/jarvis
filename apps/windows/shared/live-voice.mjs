@@ -92,7 +92,7 @@ const END_WAIT_MS = 2000;
 const windowsContextReason = "windows_context_unavailable";
 // The refusals of a call about a Home message, as the trial reports them (electron/live-trial.mjs `briefing_capability`, the host's own `stale_briefing` and `briefing_unavailable`). Each ends the press with nothing started, in the words Realtime uses for the same cause.
 const briefingRefusals = Object.freeze({ briefing_capability: briefingCallRefusals.capability, stale_briefing: briefingCallRefusals.stale, briefing_unavailable: briefingCallRefusals.unavailable });
-const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceNote: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null, liveVideo: null });
+const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null, liveVideo: null });
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 /** The host's answer to a stop in the words of what it said, never of what happened. */
@@ -392,7 +392,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     video?.began?.();
     callbacks.error("");
     callbacks.began?.();
-    callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", voiceNote: null, muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null, liveVideo: null });
+    callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null, liveVideo: null });
     callbacks.status("Opening microphone…");
     try {
       await leaving;

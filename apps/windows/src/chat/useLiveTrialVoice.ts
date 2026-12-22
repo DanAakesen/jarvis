@@ -4,6 +4,7 @@ import { createLivePeer, createLiveVoice, liveMessages } from "../../shared/live
 import { callBegan, callOver, currentFeed, stopAllCaptures, watchFeeds } from "./live-video";
 import { notify } from "../design/Feedback";
 import { createVoicePress, voiceModelMessages, voiceModels } from "./voice-model";
+import { voiceSavesSettled } from "../ui/voice-autosave";
 import type { useDesktopVoice } from "./useDesktopVoice";
 
 type Realtime=ReturnType<typeof useDesktopVoice>;
@@ -17,9 +18,9 @@ export type LiveControls={stopAll:()=>Promise<unknown>;stopOne:(key:string)=>Pro
 const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);return ()=>window.clearTimeout(timer);};
 
 /**
- * The shared Voice controls, with Live 1.2 as the device's own choice beside Realtime 2.1. The one Voice button (`start`, also the wake word) reads the Voice model this device chose
- * in Settings → Voice (the server's per-device profile, read fresh on every press, `voice-model.ts`) and starts exactly that one: Realtime 2.1 by default, and for an older server (or one rolled
- * back) that answers the read with the legacy unsupported-version refusal, where the call is labelled "Realtime 2.1 (available choice)" and the saved choice is left alone; Live only when chosen, once. It never changes provider on its own: a choice that cannot be read, a build with no Live and a Live
+ * The shared Voice controls, with Live 1.2 as a choice beside Realtime 2.1. The one Voice button (`start`, also the wake word) reads the Voice model chosen
+ * in Settings → Voice on this PC or iPhone (the server's profile, read fresh on every press, `voice-model.ts`) and starts exactly that one: Realtime 2.1 by default, Live only when chosen, once. It never
+ * changes provider on its own: a choice that cannot be read or that the server does not offer (an older or rolled-back one), a build with no Live and a Live
  * the server says is unavailable all stop with a plain message and start nothing. A press from Home's "Talk about this" carries that Home message to whichever model starts: Realtime 2.1 sends it with its first audio, and Live 1.2 sends its id and revision with its one offer, and the Live host
  * says in words when the message has changed or cannot be read (shared/live-voice.mjs), never replacing the call with another. Changing the setting never starts or ends a call;
  * it applies from the next press. `window.jarvisLive` is the Live host that every package ships (electron/live-trial-preload.cjs); without it (a plain page) the Realtime controls are unchanged
@@ -40,10 +41,11 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
   const press=useMemo(()=>createVoicePress({
     // An earlier failure's message would read as this press's answer, so a new press clears it at once.
     choosing:active=>{setStarting(active);if(active)sink.current.error("");},
-    choice:()=>voiceModels.resolve(),
+    // A change still on its way from Settings is written first, so this call reads it.
+    choice:()=>voiceSavesSettled().then(()=>voiceModels.resolve()),
     liveHost:()=>!!controllerRef.current,
     liveActive:()=>!!controllerRef.current?.control.active(),
-    realtime:(briefing,note)=>shipped.current.start(briefing,note),
+    realtime:briefing=>shipped.current.start(briefing),
     live:async briefing=>{
       const host=controllerRef.current;
       if(!host)return;
@@ -126,7 +128,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     stopAll:()=>controller.control.stopAll(),stopOne:key=>controller.control.stopOne(key),stopVideo:()=>controller.control.stopVideo()
   }:null,[controller]);
   controllerRef.current=controller;
-  /** The usual Voice press: the device's chosen Voice model, started once (see the hook's comment). */
+  /** The usual Voice press: the chosen Voice model, started once (see the hook's comment). */
   async function start(homeBriefingRef?:{id:string;revision:string}){
     // Without the app bridge or an owner the shipped start does nothing; that stays exactly so.
     if(!api||!owner)return shipped.current.start(homeBriefingRef);

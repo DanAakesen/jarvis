@@ -433,7 +433,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const realtimeVoice=useDesktopVoice(owner,voiceCallbacks);
   // Only a Live press can be in doubt about a reply (shared/chat.mjs): its notices are marked, the Realtime ones above are not.
   const liveCallbacks={...voiceCallbacks,unavailable:(notice:ReplyUnavailable)=>reduce({type:"native-unavailable",...notice,live:true})};
-  // The shipped Realtime controls. Where the Live host is present (window.jarvisLive) the one Voice press starts the Voice model this device chose, Realtime 2.1 or Live 1.2 (`useLiveTrialVoice`).
+  // The shipped Realtime controls. Where the Live host is present (window.jarvisLive) the one Voice press starts the chosen Voice model, Realtime 2.1 or Live 1.2 (`useLiveTrialVoice`).
   const voice=useLiveTrialVoice(owner,liveCallbacks,realtimeVoice);
   /** What the call shows for typed messages: one is on its way, or some are still unconfirmed, or none. */
   const voiceState=(sending:boolean)=>reduce({type:"native-patch",patch:{voiceSend:sending?"sending":presses.count?"unconfirmed":null}});
@@ -885,6 +885,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       :!files?"Its files are no longer attached here.":"";
     return {id:mine.id,kind:mine.kind,text:keptExcerpt(mine.raw),files:mine.names??[],context:mine.brief?"Home message":mine.mail?"Mail message":null,canRetry:!!api&&!why,why};
   }):[];
-  return { state, dispatch, voiceStarting:voice.starting, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:(activity || status)+(state.voice&&state.voiceNote?" · "+state.voiceNote:""), error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  return { state, dispatch, voiceStarting:voice.starting, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;

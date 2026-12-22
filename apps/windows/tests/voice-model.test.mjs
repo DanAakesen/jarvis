@@ -4,7 +4,6 @@ import {
   createVoiceModelStore,
   createVoicePress,
   planVoiceStart,
-  voiceModelCallNote,
   voiceModelChoice,
   voiceModelMessages,
 } from "../src/chat/voice-model.ts";
@@ -37,15 +36,15 @@ const olderServer = { ...olderRest, options: olderOptions };
 
 const host = { liveHost: true };
 
-test("Realtime 2.1 is the default; where the server offers no choice it is named as the available choice, and an explicit Realtime choice carries no label", () => {
+test("The chosen model is what starts; where the server offers no choice nothing starts, so no model stands in for another", () => {
   assert.deepEqual(voiceModelChoice(olderServer), { offered: false });
-  assert.deepEqual(planVoiceStart({ offered: false }, host), { route: "realtime", note: voiceModelCallNote });
-  assert.match(voiceModelCallNote, /^Realtime 2\.1 \(available choice\)$/);
-  assert.match(voiceModelMessages.realtimeOnly, /Realtime 2\.1 is the available choice, and your saved choice is not changed/);
+  const none = { route: "refuse", message: voiceModelMessages.noChoice };
+  assert.deepEqual(planVoiceStart({ offered: false }, host), none);
+  assert.match(voiceModelMessages.noChoice, /Nothing started, and your saved choice is not changed/);
   assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), host), { route: "realtime" });
   // Realtime still works in a build that has no Live.
   assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), { liveHost: false }), { route: "realtime" });
-  assert.deepEqual(planVoiceStart({ offered: false }, { liveHost: false }), { route: "realtime", note: voiceModelCallNote });
+  assert.deepEqual(planVoiceStart({ offered: false }, { liveHost: false }), none);
 });
 
 test("Live starts only when this device chose it and it is available; every other case names the reason and starts nothing", () => {
@@ -96,6 +95,33 @@ test("Every press reads the server again, so switching the model applies from th
   assert.equal((await store.resolve()).model, "realtime");
   assert.deepEqual(await store.resolve(), { offered: true, model: "live", liveAvailable: false });
   assert.equal(reads.length, 3);
+});
+
+test("A model saved on iPhone decides the next press here, both to Live and back, while a running call is untouched", async () => {
+  // One shared profile as the server holds it; only the other device writes it.
+  let server = profile("realtime");
+  const store = createVoiceModelStore({ wait: () => new Promise(() => {}) });
+  store.bind("dan", async () => server);
+  const calls = [];
+  let liveActive = false;
+  const press = createVoicePress({
+    choice: () => store.resolve(),
+    liveHost: () => true,
+    liveActive: () => liveActive,
+    realtime: async () => { calls.push("realtime"); },
+    live: async () => { calls.push("live"); liveActive = true; },
+    refuse: message => { calls.push(message); },
+  });
+  await press.start();
+  server = profile("live");
+  await press.start();
+  server = profile("realtime");
+  await press.start();
+  assert.equal(liveActive, true);
+  assert.deepEqual(calls, ["realtime", "live"], "a running Live call keeps running after iPhone switches back");
+  liveActive = false;
+  await press.start();
+  assert.deepEqual(calls, ["realtime", "live", "realtime"]);
 });
 
 test("A read that fails, is slow or comes back unusable is null: the press is refused, never guessed", async () => {
@@ -152,7 +178,7 @@ function pressWith(choice, overrides = {}) {
     choice: async () => { await gate; return choice; },
     liveHost: () => true,
     liveActive: () => false,
-    realtime: async (briefing, note) => { calls.push(note ? ["realtime", briefing?.id, note] : ["realtime", briefing?.id]); },
+    realtime: async briefing => { calls.push(["realtime", briefing?.id]); },
     live: async briefing => { calls.push(briefing ? ["live", briefing.id] : ["live"]); },
     refuse: message => { calls.push(["refuse", message]); },
     ...overrides,
@@ -217,11 +243,11 @@ test("The standard press starts Realtime or Live from the choice and carries the
   await plain.press.start();
   assert.deepEqual(plain.calls, [["live"]]);
 
-  // A server with no choice (a rollback to the legacy version) still starts Realtime, and the call is named as the available choice.
+  // A server with no choice (a rollback to the legacy version) starts nothing.
   const legacy = pressWith({ offered: false });
   legacy.release();
   await legacy.press.start({ id: "brief", revision: "r1" });
-  assert.deepEqual(legacy.calls, [["realtime", "brief", voiceModelCallNote]]);
+  assert.deepEqual(legacy.calls, [["refuse", voiceModelMessages.noChoice]]);
 });
 
 test("Unavailable Live and an unreadable choice start nothing, and a call that is already running is left alone", async () => {
@@ -261,7 +287,7 @@ test("A Settings change or a rolled-back server never starts, ends or swaps a ru
     choice: () => store.resolve(),
     liveHost: () => true,
     liveActive: () => active,
-    realtime: async (_briefing, note) => { calls.push(note ?? "realtime"); },
+    realtime: async () => { calls.push("realtime"); },
     live: async () => { active = true; calls.push("live"); },
     refuse: message => { calls.push(message); },
   });
@@ -270,10 +296,10 @@ test("A Settings change or a rolled-back server never starts, ends or swaps a ru
   // Dan saves Realtime and then the server rolls back to a version with no choice: the Live call is untouched, and a press while it runs is ignored before any read.
   await press.start();
   assert.deepEqual(calls, ["live"]);
-  // After the call ends, the next press reads the legacy refusal and says which model starts.
+  // After the call ends, the next press reads the legacy refusal, starts nothing and says why.
   active = false;
   await press.start();
-  assert.deepEqual(calls, ["live", voiceModelCallNote]);
+  assert.deepEqual(calls, ["live", voiceModelMessages.noChoice]);
 });
 
 test("A Live start that fails is never retried on Realtime, and the next press starts normally", async () => {

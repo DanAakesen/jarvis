@@ -22,7 +22,7 @@ void app.whenReady().then(async () => {
   wc.on("console-message", (_event, level, message) => {
     if (level >= 3 && !/onMediaStop|jarvisWindow\.notify/.test(message)) console.error("renderer:", message.slice(0, 400));
   });
-  await win.loadURL("http://127.0.0.1:5178/");
+  await win.loadURL(`http://127.0.0.1:${process.env.JARVIS_PREVIEW_PORT || 5178}/`);
   const failure = await wc.executeJavaScript(`(async () => { try {
     const dep = name => performance.getEntriesByType("resource").find(r => r.name.includes("/deps/" + name + ".js"))?.name;
     const { default: React } = await import(dep("react"));
@@ -130,7 +130,7 @@ void app.whenReady().then(async () => {
         if (/unavailable\\)/.test(body)) throw Error("A missing catalogue was labelled as an unavailable choice");
         if (!button("Refresh choices", row("Codex"))) throw Error("No Refresh choices for Codex");
         for (const label of ["Decisions", "Codex", "Copilot", "Voice", "Vision", "Image", "Transcription"]) if (!row(label)) throw Error("Missing assignment row " + label);
-        if (find('[data-field="roles.voice.model"] select') === null) throw Error("Voice has no selector");
+        if (find('[data-field="roles.voice.model"]')) throw Error("The Voice model must not be chosen on Models");
         if (count(body, "Decisions") !== 1 || [...host.querySelectorAll("h4")].some(h => h.textContent === "Decisions")) throw Error("Decisions is labelled more than once");
         if (find('[data-pi-settings="unavailable"] .jv-setalert')) throw Error("PI failure repeated as a second alert");
         if (!/Read only/.test(row("Transcription").textContent)) throw Error("Transcription is not read only");
@@ -138,6 +138,11 @@ void app.whenReady().then(async () => {
         if (count(body, "Legacy Chat") !== 1) throw Error("Legacy fallback repeats");
         for (const word of ["Role models", "Current setting", "Saved setting"]) if (body.includes(word)) throw Error("Duplicate vocabulary " + word);
         noDeadSelects("missing");
+        // Voice is chosen in Settings → Voice; Models only links there.
+        await press("Open Voice", row("Voice"));
+        await wait(() => find('select[name="local.microphone"]'), "Voice settings opened from Models");
+        await open("Assignments");
+        await wait(() => find('[data-assignment-saved="codex"]'), "back on Assignments");
       },
       async sources() {
         // Each published reason is explained in plain words; the saved model and effort, and a draft elsewhere, stay put.
