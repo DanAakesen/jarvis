@@ -313,20 +313,29 @@ describe('Factory overview tests that wait for Dan', () => {
   it('does not invite a test while checks fail or the deployment is pending or unread, with or without a Factory task', () => {
     const labels = ['awaiting-test'];
     const { overview, board } = overviewOf({
-      issues: [issue(1, { labels }), issue(2, { labels }), issue(3, { labels })],
-      pulls: [{ number: 60, body: 'Closes #1', url: pullUrl(60), draft: false }],
-      tasks: [task({ id: '1', issueNumber: 1, pullRequest: { number: 60, url: pullUrl(60), state: 'open' } })],
-      prRecords: [{ number: 60, checks: 'failed', taskId: '1' }],
+      issues: [issue(1, { labels }), issue(2, { labels }), issue(3, { labels }), issue(4, { labels })],
+      pulls: [
+        { number: 60, body: 'Closes #1', url: pullUrl(60), draft: false },
+        { number: 61, body: 'Closes #4', url: pullUrl(61), draft: false },
+      ],
+      tasks: [
+        task({ id: '1', issueNumber: 1, pullRequest: { number: 60, url: pullUrl(60), state: 'open' } }),
+        // An earlier pull request merged and a green follow-up is open: the release is still not confirmed.
+        task({ id: '4', issueNumber: 4, pullRequest: { number: 59, url: pullUrl(59), state: 'merged' } }),
+      ],
+      prRecords: [{ number: 60, checks: 'failed', taskId: '1' }, { number: 61, checks: 'passed', taskId: '4' }],
       evidence: new Map([[2, mergedEvidence(now, at(-minutes(5)))], [3, { pull: null, readAt: now, failed: true }]]),
     });
 
     expect(issuesNeedingEvidence(board, new Map(), now).map((card) => card.issue.number).sort()).toEqual([2, 3]);
-    expect([1, 2, 3].map((number) => itemFor(overview, number).action)).toEqual([
+    expect([1, 2, 3, 4].map((number) => itemFor(overview, number).action)).toEqual([
       'Nothing to try yet — checks are failing',
       'Nothing to try yet — still deploying',
       'Nothing to try yet — deployment not confirmed',
+      'Nothing to try yet — deployment not confirmed',
     ]);
-    expect(overview.counts).toMatchObject({ needsDan: 3, awaitingTest: 3 });
+    expect(overview.counts).toMatchObject({ needsDan: 4, awaitingTest: 4 });
+    expect(itemFor(overview, 4).steps.find((step) => step.state === 'current')?.detail).toBe('deployment not confirmed');
     expect(board.columns.flatMap((column) => column.cards).find((card) => card.issue.number === 1)!.task?.activity)
       .toBe('Not ready for your test — checks are failing');
   });

@@ -98,6 +98,17 @@ test("A mixed report keeps decisions red and first, and unread labels are never 
   assert.equal(item(unread, 42).headline, "Waiting for you");
 });
 
+test("A test the server says is blocked is never offered to try, and hidden tests still count as tests", () => {
+  const overview = sampleOverview();
+  Object.assign(item(overview, 42), { awaitingTest: true, headline: "Not ready for your test", action: "Nothing to try yet — still deploying" });
+  Object.assign(overview.counts, { needsDan: 3, awaitingTest: 3, total: 8 });
+  overview.truncated = true;
+  assert.equal(validOverview(overview, "1"), true);
+  const report = classifyOverview(overview, board(card(42, ["awaiting-test"])));
+  assert.deepEqual([item(report, 42).tone, item(report, 42).headline, item(report, 42).action], ["test", "Not ready for your test", "Nothing to try yet — still deploying"]);
+  assert.deepEqual([report.counts.needsDan, report.counts.tests], [0, 3]);
+});
+
 test("A claim whose agent session has ended is only claimed", () => {
   const overview = sampleOverview();
   item(overview, 37).headline = "Working on it";

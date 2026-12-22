@@ -69,7 +69,8 @@ export function evidenceAge(item: Pick<ShownItem, "evidenceAt" | "stale">, now =
 const countKey = { needs_dan: "needsDan", test: "tests", needs_you: "unverified", working: "working", queued: "queued", done: "done" } as const;
 const rank = (tone: ShownTone) => tone === "needs_dan" || tone === "needs_you" ? 0 : tone === "test" ? 1 : 2;
 
-/** Applies the issue labels of the board to the report. An open awaiting-test issue is a test, whatever the backend counted it as.
+/** Applies the report's test flags, or for an older server the issue labels of the board. An open awaiting-test issue is a test,
+ *  and a flagged one keeps the server's words, which say when there is nothing to try yet.
  *  Without its labels, a decision is only "needs you". A closed issue holds no decision, so an older report cannot turn a tried test red.
  *  A claim with no running task is not said to be working on it. */
 export function classifyOverview(overview: Overview, board?: Board): ShownOverview {
@@ -78,7 +79,8 @@ export function classifyOverview(overview: Overview, board?: Board): ShownOvervi
   const items = overview.items.map((item): ShownItem => {
     const card = cards.get(item.issue.number);
     const closed = card?.issue.state === "closed" && item.tone === "needs_dan";
-    const tone: ShownTone = closed ? "done" : card && needsTest(card.issue) ? "test" : !card && item.tone === "needs_dan" ? "needs_you" : item.tone;
+    const flagged = item.awaitingTest === true;
+    const tone: ShownTone = closed ? "done" : flagged || card && needsTest(card.issue) ? "test" : !card && item.tone === "needs_dan" ? "needs_you" : item.tone;
     const running = !!card?.task && (agentRunning(card.task) || card.task.state === "PauseRequested");
     if (tone === item.tone) {
       const claimed = card && !running && tone === "working" && item.headline === "Working on it";
@@ -89,11 +91,17 @@ export function classifyOverview(overview: Overview, board?: Board): ShownOvervi
     const releasing = item.rollout?.status === "pending" || item.rollout?.status === "failed";
     return {
       ...item, tone, running: false,
-      headline: tone === "needs_you" ? "Waiting for you" : closed ? "Closed" : releasing ? item.headline : "Ready for your test",
-      action: tone === "needs_you" ? "Open the issue to see what it asks" : closed ? null : "Try it and say how it went",
+      headline: tone === "needs_you" ? "Waiting for you" : closed ? "Closed" : flagged || releasing ? item.headline : "Ready for your test",
+      action: tone === "needs_you" ? "Open the issue to see what it asks" : closed ? null : flagged ? item.action : "Try it and say how it went",
       steps: item.steps.map(step => step.state === "needs_dan" ? { ...step, state: "pending", detail: null } : step),
     };
   }).sort((a, b) => rank(a.tone) - rank(b.tone));
+  // The server's test figure also covers items left out of a cut list.
+  const hidden = (counts.awaitingTest ?? 0) - overview.items.filter(item => item.awaitingTest).length;
+  if (hidden > 0) {
+    counts.needsDan -= hidden;
+    counts.tests = (counts.tests ?? 0) + hidden;
+  }
   return { ...overview, stale: overview.stale || !!board?.stale, counts, items };
 }
 /** What is not done: decisions, then tests, then the backend's order. */

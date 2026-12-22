@@ -204,6 +204,11 @@ function asTest(derived: Derived, blocker: string | null): Derived {
     tone: 'needs_dan',
     headline: blocker ? 'Not ready for your test' : awaitingTestActivity,
     action: blocker ? `Nothing to try yet — ${blocker}` : 'Try it and say whether it works',
+    // The current step names the blocker when it says nothing else: clients draw it as the test's step.
+    steps: blocker
+      ? derived.steps.map((entry) => entry.state === 'current' && (entry.detail === null || entry.detail === awaitingTestActivity)
+        ? step(entry.id, 'current', blocker) : entry)
+      : derived.steps,
     awaitingTest: true,
   };
 }

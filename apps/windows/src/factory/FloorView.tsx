@@ -163,8 +163,9 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
             const { task, status } = row;
             const test = row.ball === "test";
             const stuck = test ? null : advice(task, status);
-            const headline = test ? "Ready for your test" : stuck?.headline ?? status?.headline ?? (task.state === "Running" && !agentRunning(task) ? "Session ended" : stateName(task.state));
-            const detail = test ? "Try it and say how it went" : stuck?.text ?? (status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable");
+            const waiting = test ? waitingFor(overview.data, task) : undefined;
+            const headline = test ? waiting?.headline ?? "Ready for your test" : stuck?.headline ?? status?.headline ?? (task.state === "Running" && !agentRunning(task) ? "Session ended" : stateName(task.state));
+            const detail = test ? waiting?.action ?? "Try it and say how it went" : stuck?.text ?? (status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable");
             return <button type="button" key={task.id} className={"jv-floor__row is-" + row.ball + (selected?.task.id === task.id ? " is-selected" : "")} aria-pressed={selected?.task.id === task.id}
               aria-label={(task.issueNumber ? "#" + task.issueNumber + " " : "") + task.title + ", " + stageNames[row.step] + ", " + ballNames[row.ball]} onClick={() => setChosen(task.id)} onDoubleClick={() => onOpen(task.id)}
               onContextMenu={event => { event.preventDefault(); setChosen(task.id); setMenu({ row, anchor: event.currentTarget, point: menuPoint(event.nativeEvent, event.currentTarget.getBoundingClientRect()) }); }}
