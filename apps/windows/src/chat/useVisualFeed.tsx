@@ -4,7 +4,7 @@ import { Button, IconButton } from "../design/Buttons";
 import { notify } from "../design/Feedback";
 import { devicePreferences } from "../ui/device-preferences";
 import { capturedMatches } from "../../shared/capture-source.mjs";
-import { captureHeld, captureState, currentCall, holdCapture, publishFeed, watchCallEnd, watchCaptures } from "./live-video";
+import { captureHeld, captureState, currentCall, holdCapture, publishFeed, watchCallEnd, watchCaptures, watchStopAll } from "./live-video";
 import { SharePreview, shareIcons } from "./SharePreview";
 import type { PreviewChat } from "./usePreviewChat";
 
@@ -104,11 +104,13 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
     const off = api?.onMediaStop(stop);
     // A choice or capture made during a Live call ends with it, so a late grant never leaves the camera or screen running.
     const over = watchCallEnd(call => { if (bound.current === call) stop(); });
+    const ended = watchStopAll(stop);
     const hide = () => { if (document.hidden) stop(); };
     document.addEventListener("visibilitychange", hide);
     return () => {
       off?.();
       over();
+      ended();
       document.removeEventListener("visibilitychange", hide);
       attempt.current++;
       drop();

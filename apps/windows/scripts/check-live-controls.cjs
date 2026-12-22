@@ -746,6 +746,23 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       await until(async()=>await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the ordinary Live call");
       await expect("a call whose host reserved nothing offers no camera or screen in +, and tells the host nothing",async()=>({list:await items(),sent:shares().length-sent}),s=>s.list.join("|")===plain.join("|")&&s.sent===0);
       await press("End voice and return to typing",dockControls);
+      // End stops what began before the call too: a share the call never took, and a capture whose permission is still being asked for.
+      const alive=async()=>(await capture("tracks")).filter(t=>t==="live").length;
+      const onScreen=()=>wc.executeJavaScript("document.querySelectorAll('.visual-feed,.share-preview').length");
+      const start=async()=>{await p("type","");await pressVoice();await until(async()=>await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"a call after a Chat capture");};
+      await pick("Live camera");
+      await until(async()=>(await previews()).shown===1,"the Chat camera preview");
+      await start();
+      await press("End voice and return to typing",dockControls);
+      await expect("End stops a camera shared before the call: no preview and no live track",async()=>({alive:await alive(),shown:await onScreen()}),s=>s.alive===0&&s.shown===0);
+      await wc.executeJavaScript("(()=>{const devices=navigator.mediaDevices,real=devices.getDisplayMedia;devices.getDisplayMedia=()=>new Promise(resolve=>window.__grant=()=>{devices.getDisplayMedia=real;resolve(real());});return true;})()");
+      await pick("Share entire screen");
+      await until(async()=>await wc.executeJavaScript("!!window.__grant"),"the pending screen permission");
+      await start();
+      await press("End voice and return to typing",dockControls);
+      await wc.executeJavaScript("window.__grant();window.__grant=null;true");
+      await sleep(400);
+      await is("a screen permission granted after End starts no share: no preview, no live track and nothing told to the host",{alive:await alive(),shown:await onScreen(),sent:shares().length-sent},s=>s.alive===0&&s.shown===0&&s.sent===0);
     }finally{
       live.reserved=false;
       live.secondDisplay=false;

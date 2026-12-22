@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
 import { createLivePeer, createLiveVoice, liveMessages } from "../../shared/live-voice.mjs";
-import { callBegan, callOver, currentFeed, watchFeeds } from "./live-video";
+import { callBegan, callOver, currentFeed, stopAllCaptures, watchFeeds } from "./live-video";
 import { notify } from "../design/Feedback";
 import { createVoicePress, voiceModelMessages, voiceModels } from "./voice-model";
 import type { useDesktopVoice } from "./useDesktopVoice";
@@ -136,6 +136,8 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     // End also ends a press that is still asking which model to use: it never starts afterwards.
     press.cancel();
     if(controller?.control.active())controller.control.stop();else shipped.current.stop();
+    // After the call is down, so releasing a capture tells the host nothing more.
+    stopAllCaptures();
   }
   if(!controller)return {...realtime,start,stop,controls:null,starting};
   const {control}=controller;

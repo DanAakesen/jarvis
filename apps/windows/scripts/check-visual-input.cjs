@@ -65,6 +65,17 @@ void app.whenReady().then(async()=>{
    check(photo.type==="image/jpeg"&&image.width===640&&image.height===360,"invalid capture");
    image.close();
 
+   const call=await import('/src/chat/live-video.ts');
+   // End closes the photo camera too, also while its permission is still being asked for.
+   let closed=0;
+   const openPhoto=()=>root.render(React.createElement(CameraCapture,{onPhoto:()=>{},onClose:()=>{closed++;root.render(null)}}));
+   openPhoto();await wait(()=>button("Take photo")&&!button("Take photo").disabled);
+   call.stopAllCaptures();await wait(()=>closed===1&&track.readyState==="ended"&&!button("Take photo"));
+   let allow;navigator.mediaDevices.getUserMedia=o=>new Promise(resolve=>allow=()=>resolve(stream(o)));
+   const earlier=track;openPhoto();await wait(()=>allow);call.stopAllCaptures();allow();
+   await wait(()=>closed===2&&track!==earlier&&track.readyState==="ended"&&!button("Take photo"));
+   navigator.mediaDevices.getUserMedia=async o=>stream(o);
+
    function Probe(){feed=useVisualFeed();return null;}
    root.render(React.createElement(VisualShareProvider,null,React.createElement(Probe),React.createElement(ShareStatus)));
    await wait(()=>feed&&feed.actions.length===3);
@@ -132,8 +143,7 @@ void app.whenReady().then(async()=>{
      check(!feed.sample(),"late permission leaked");
    };
    await late(()=>feed.stop());
-   // A choice made during a Live call ends with it, so a permission that arrives after End never leaves the camera on; a feed chosen before the call is left alone.
-   const call=await import('/src/chat/live-video.ts');
+   // A choice made during a Live call ends with it, so a late permission never leaves the camera on; a call that only fails or drops leaves a feed chosen before it alone.
    call.callBegan();
    await late(()=>call.callOver());
    call.callBegan();screenAction();await wait(()=>feed.picking);
@@ -194,6 +204,40 @@ void app.whenReady().then(async()=>{
    call.callBegan();call.callOver();await new Promise(r=>setTimeout(r,60));
    check(liveTracks()===1&&!!feed.sample(),"a Chat capture was stopped by a call");
    feed.stop();await gone("Chat Stop");
+
+   // Switching source ends the old capture, and a screen list that answers after a newer choice opens nothing.
+   cameraAction();await wait(playing);
+   screenAction();await wait(()=>feed.picking);feed.chooseMonitor(second);
+   await wait(()=>playing()&&feed.feed.label===second.name);
+   check(liveTracks()===1,"switching source left the old capture on");
+   let answer;window.jarvisWindow.listDisplays=()=>new Promise(resolve=>answer=()=>resolve(choices));
+   screenAction();await wait(()=>answer);
+   cameraAction();await wait(()=>playing()&&feed.feed.label==="Camera");
+   answer();await new Promise(r=>setTimeout(r,150));
+   check(!feed.picking&&!feed.starting&&liveTracks()===1&&feed.feed.label==="Camera","a late screen list took over a newer choice");
+   window.jarvisWindow.listDisplays=async()=>choices;
+   feed.stop();await gone("Stop after switching");
+
+   // End stops everything this PC is capturing or still asking for, including what was chosen before the call.
+   const end=()=>{call.callOver();call.stopAllCaptures();};
+   const quiet=what=>check(!preview()&&liveTracks()===0&&!feed.picking&&!feed.starting,what);
+   // Moving to another composer (widget to Chat) keeps the one preview on the same live track.
+   cameraAction();await wait(playing);
+   const shared=track;
+   root.render(React.createElement(VisualShareProvider,{chat:{state:{liveCall:false,liveShare:null},live:false}},React.createElement(Probe),React.createElement(ShareStatus,{key:"chat"})));
+   await new Promise(r=>setTimeout(r,60));
+   check(shared.readyState==="live"&&host.querySelector(".share-preview video").srcObject.getVideoTracks()[0]===shared&&!!feed.sample(),"moving to another composer left a dead preview");
+   call.callBegan();end();await gone("End of a share chosen before the call");
+   shared.dispatchEvent(new Event("ended"));await new Promise(r=>setTimeout(r,60));
+   check(!feed.error&&!preview(),"a stale track spoke after End");
+   await late(()=>{call.callBegan();end();});
+   let listed;window.jarvisWindow.listDisplays=()=>new Promise(resolve=>listed=()=>resolve(choices));
+   screenAction();await wait(()=>listed);call.callBegan();end();listed();await new Promise(r=>setTimeout(r,150));
+   quiet("a screen list that answered after End opened a choice or share");
+   window.jarvisWindow.listDisplays=async()=>choices;
+   screenAction();await wait(()=>feed.picking);call.callBegan();end();await wait(()=>!feed.picking);
+   quiet("End left a monitor choice open");
+   navigator.mediaDevices.getUserMedia=async o=>stream(o);
 
    screenAction();await wait(()=>feed.picking);feed.chooseMonitor(main);await wait(playing);
    window.__check={wait,preview,playing,stop:()=>feed.stop()};
