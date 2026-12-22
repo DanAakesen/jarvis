@@ -245,12 +245,7 @@ struct FactoryFloorView: View {
                 ),
                 FactoryKpiCell(
                     id: "needs", label: "Needs you", value: "\(summary.needsYou)",
-                    detail: "\(summary.failing) failing", isAlert: summary.decisions > 0,
-                    isInfo: summary.tests > 0 && summary.decisions == 0,
-                    testNote: summary.tests > 0
-                        ? JarvisWidgetPhrase.awaitingTest(summary.tests, language: copy.language) : nil,
-                    decisionNote: summary.tests > 0 && summary.decisions > 0
-                        ? JarvisWidgetPhrase.decisions(summary.decisions, language: copy.language) : nil
+                    detail: "\(summary.failing) failing", isAlert: summary.needsYou > 0
                 ),
                 FactoryKpiCell(
                     id: "merged", label: "Merged today", value: "\(summary.mergedToday)", detail: "Deploying —"
@@ -278,11 +273,7 @@ struct FactoryFloorView: View {
                 if shown.needsYou.isEmpty && shown.running.isEmpty {
                     FactoryQuietLine(text: copy.text(.noSearchResults))
                 } else {
-                    group(
-                        title: "Needs you", rows: shown.needsYou,
-                        emptyText: isFiltering ? nil : "Nothing is waiting on you.",
-                        isLate: shown.needsYou.contains { !$0.awaitsTest }
-                    )
+                    group(title: "Needs you", rows: shown.needsYou, emptyText: isFiltering ? nil : "Nothing is waiting on you.", isLate: true)
                     group(title: copy.text(.running), rows: shown.running, emptyText: isFiltering ? nil : "Nothing is running right now.")
                 }
                 let hidden = every.needsYou.count - shown.needsYou.count

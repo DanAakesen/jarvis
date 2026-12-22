@@ -11,17 +11,11 @@ struct JarvisHomeSmallWidgetView: View {
         VStack(spacing: 0) {
             JarvisWidgetHeader(
                 title: "Jarvis",
-                trailingText: JarvisWidgetAgenda.needsYou(entry)
+                trailing: JarvisWidgetAgenda.needsYou(entry),
+                trailingIsAccent: true
             )
             Spacer(minLength: 0)
             JarvisWidgetMark(size: 44)
-            if let split = JarvisWidgetAgenda.needsSplit(entry) {
-                split
-                    .font(JarvisWidgetType.text(11))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .padding(.top, 4)
-            }
             if let age = JarvisWidgetAgenda.decisionsAsOf(entry) {
                 Text(age)
                     .font(JarvisWidgetType.text(11.5))
@@ -120,7 +114,7 @@ struct JarvisHomeMediumWidgetView: View {
             }
             .frame(maxHeight: .infinity, alignment: .top)
             if let line = JarvisWidgetAgenda.decisionLine(entry) {
-                JarvisWidgetFooter(content: line)
+                JarvisWidgetFooter(text: line)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -186,26 +180,24 @@ struct JarvisHomeLargeWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        let split = JarvisWidgetAgenda.needsSplit(entry)
         VStack(alignment: .leading, spacing: 9) {
             // An old count is a longer line, so the date beside it is shortened.
             JarvisWidgetHeader(
                 title: JarvisWidgetAgenda.decisionsAsOf(entry) == nil
                     ? JarvisWidgetAgenda.longDay(entry.date, language: language)
                     : JarvisWidgetAgenda.shortDay(entry.date, language: language),
-                trailingText: JarvisWidgetAgenda.totalLine(entry)
+                trailing: JarvisWidgetAgenda.decisionLine(entry),
+                trailingIsAccent: true
             )
             JarvisWidgetDivider()
             JarvisAgendaSection(state: entry.agenda, language: language) { data in
-                // The split takes a line, so one entry less is listed.
-                events(data, limit: split == nil ? 5 : 4, language: language)
+                events(data, language: language)
             }
             .privacySensitive()
             JarvisWidgetDivider()
             tasks(language: language)
                 .privacySensitive()
             Spacer(minLength: 0)
-            if let split { JarvisWidgetFooter(content: split) }
             if let line = JarvisWidgetAgenda.healthLine(entry) {
                 JarvisWidgetFooter(text: line)
                     .privacySensitive()
@@ -215,8 +207,8 @@ struct JarvisHomeLargeWidgetView: View {
         .jarvisWidgetSurface()
     }
 
-    private func events(_ data: JarvisAgendaWidgetData, limit: Int, language: JarvisAppLanguage) -> some View {
-        let rows = JarvisWidgetAgenda.visibleEvents(data, at: entry.date, limit: limit)
+    private func events(_ data: JarvisAgendaWidgetData, language: JarvisAppLanguage) -> some View {
+        let rows = JarvisWidgetAgenda.visibleEvents(data, at: entry.date, limit: 5)
         return VStack(alignment: .leading, spacing: 8) {
             if rows.isEmpty {
                 Text(JarvisWidgetCopy.nothingMoreToday.text(language: language))

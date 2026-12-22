@@ -10,16 +10,11 @@ private func asOf(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWid
     JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
 }
 
-/// The line under the task rows: once the figures are not current, or when tests wait, the one "needs you" total with
-/// its split. While they are current and hold only decisions, the rows say it.
-private func needsLine(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry) -> Text? {
-    let age = asOf(data, stale: stale, entry: entry)
-    guard age != nil || data.tests > 0 else { return nil }
-    return JarvisWidgetNeeds.line(total: data.count(.awaiting), tests: data.tests, asOf: age, language: entry.language)
-}
-
-private func needsColour(_ data: JarvisFactoryWidgetData) -> Color {
-    JarvisWidgetNeeds.colour(decisions: data.decisions, tests: data.tests) ?? JarvisWidgetTone.inkFaint
+/// "0 need you · As of 12:00" under the task rows once the figures are not current. While they are, the rows say it.
+private func agedDecisionLine(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry) -> String? {
+    asOf(data, stale: stale, entry: entry).flatMap {
+        JarvisWidgetPhrase.decisionLine(data.count(.awaiting), asOf: $0, language: entry.language)
+    }
 }
 
 private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy {
@@ -46,34 +41,18 @@ struct JarvisFactoryStatusWidgetView: View {
                     trailing: asOf(data, stale: stale, entry: entry)
                 )
                 ForEach(statusOrder, id: \.self) { status in
-                    let count = data.count(status)
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(status == .awaiting ? needsColour(data) : JarvisWidgetPalette.status(status))
-                                .frame(width: 7, height: 7)
-                                .accessibilityHidden(true)
-                            Text(title(status).text(language: language))
-                                .font(JarvisWidgetType.text(12))
-                                .foregroundStyle(JarvisWidgetTone.ink)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                            Spacer(minLength: 2)
-                            Text("\(count)")
-                                .font(JarvisWidgetType.text(14, .semibold))
-                                .foregroundStyle(
-                                    status == .awaiting && count > 0 ? needsColour(data)
-                                        : status == .failed && count > 0 ? JarvisWidgetTone.critical : JarvisWidgetTone.ink
-                                )
-                        }
-                        if status == .awaiting,
-                           let split = JarvisWidgetNeeds.split(tests: data.tests, decisions: data.decisions, language: language) {
-                            split
-                                .font(JarvisWidgetType.text(10.5))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.7)
-                                .padding(.leading, 15)
-                        }
+                    HStack(spacing: 8) {
+                        Circle().fill(JarvisWidgetPalette.status(status)).frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        Text(title(status).text(language: language))
+                            .font(JarvisWidgetType.text(12))
+                            .foregroundStyle(JarvisWidgetTone.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 2)
+                        Text("\(data.count(status))")
+                            .font(JarvisWidgetType.text(14, .semibold))
+                            .foregroundStyle(status == .failed && data.count(status) > 0 ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
                     }
                     .frame(maxHeight: .infinity)
                     .accessibilityElement(children: .combine)
@@ -132,15 +111,14 @@ private struct JarvisFactoryTaskRow: View {
 
     /// "Needs you · Expires at 17:47": a task that waits on the user says so before its own line.
     private var stateLine: String {
-        let label = (task.awaitsTest ? JarvisWidgetCopy.awaitingTest : .awaiting).text(language: language)
+        let label = JarvisWidgetCopy.awaiting.text(language: language)
         guard task.status == .awaiting, task.detail != label else { return task.detail }
         return "\(label) \u{00b7} \(task.detail)"
     }
 
     var body: some View {
         HStack(spacing: 9) {
-            Circle().fill(task.awaitsTest ? JarvisWidgetTone.info : JarvisWidgetPalette.status(task.status))
-                .frame(width: 7, height: 7)
+            Circle().fill(JarvisWidgetPalette.status(task.status)).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(task.title)
@@ -209,8 +187,8 @@ struct JarvisFactoryMediumWidgetView: View {
                     }
                 }
                 Spacer(minLength: 0)
-                if let line = needsLine(data, stale: stale, entry: entry) {
-                    JarvisWidgetFooter(content: line)
+                if let line = agedDecisionLine(data, stale: stale, entry: entry) {
+                    JarvisWidgetFooter(text: line)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -250,9 +228,9 @@ struct JarvisFactoryLargeWidgetView: View {
                         .font(JarvisWidgetType.text(12))
                         .foregroundStyle(JarvisWidgetTone.ink)
                 }
-                if let line = needsLine(data, stale: stale, entry: entry) {
+                if let line = agedDecisionLine(data, stale: stale, entry: entry) {
                     Spacer(minLength: 0)
-                    JarvisWidgetFooter(content: line)
+                    JarvisWidgetFooter(text: line)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

@@ -124,14 +124,13 @@ button.jv-shiprow:hover { background: var(--fill-control); } .jv-shiprow .jv-mon
 .jv-kb:has([data-focused-issue]) { grid-template-columns: minmax(0, 440px); } .jv-kb:has([data-focused-issue]) .jv-kb__col:not(:has([data-focused-issue])) { display: none; }
 .jv-kb__col { min-height: 0; } .jv-kb__col .jv-panel__head { padding-right: var(--jv-pad); }
 .jv-kb__col h3::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--ink-faint); vertical-align: 1px; }
-.jv-kb__col[data-stage=needs_dan] h3::before { background: var(--critical); } .jv-kb__col[data-stage=in_progress] h3::before { background: var(--accent); } .jv-kb__col[data-stage=done] h3::before { background: var(--positive); }
-.jv-kb__col[data-needs=info] h3::before { background: var(--info); } .jv-kb__col[data-needs=idle] h3::before { background: var(--ink-faint); }
+.jv-kb__col[data-stage=needs_dan] h3::before { background: var(--caution); } .jv-kb__col[data-stage=in_progress] h3::before { background: var(--accent); } .jv-kb__col[data-stage=done] h3::before { background: var(--positive); }
 .jv-kb__list { display: flex; flex-direction: column; gap: 8px; padding: 8px; scrollbar-width: thin; } .jv-kb__list > p { padding: var(--space-1) var(--space-1); font-size: 12px; }
 .jv-kb__card { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line); min-width: 0; } .jv-kb__card:hover { box-shadow: inset 0 0 0 1px var(--line-strong); }
 .jv-kb__card em { font-style: normal; font-size: 11.5px; color: var(--ink-faint); font-variant-numeric: tabular-nums; } .jv-kb__card b { font-size: 12.5px; line-height: 17px; font-weight: 500; overflow-wrap: anywhere; } .jv-kb__card .jv-row { gap: 6px; }
 .jv-kb__card small { display: flex; align-items: center; gap: 4px; font-size: 11.5px; line-height: 15px; color: var(--ink-muted); overflow-wrap: anywhere; } .jv-kb__card small.jv-wait { display: block; }
 .jv-kb__card .jv-status { font-size: 11px; }
-.jv-kb__card.is-run { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); } .jv-kb__card.is-you { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--critical) 60%, transparent); } .jv-kb__card.is-test { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--info) 60%, transparent); }
+.jv-kb__card.is-run { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); } .jv-kb__card.is-you { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--caution) 60%, transparent); }
 
 /* Tasks */
 .jv-tasktable tbody tr { cursor: pointer; } .jv-tasktable td.is-main { min-width: 200px; } .jv-tasktable td.is-main .jv-link { display: block; max-width: 100%; font-weight: 500; }
@@ -199,14 +198,13 @@ html[data-motion=reduced] .jv-track b { display: none; }
 /* Delivery overview: one row per issue from queued to released, on the Floor.
    Done is green, working is yellow, queued is grey and red is only for what Dan must do or decide. Every state is a word as well as a colour and a shape. */
 .jv-dlv__item.is-needs_dan { --cur: var(--critical); } .jv-dlv__item.is-working { --cur: var(--caution); }
-.jv-dlv__item.is-queued { --cur: var(--ink-muted); } .jv-dlv__item.is-done { --cur: var(--positive); } .jv-dlv__item.is-test { --cur: var(--info); }
+.jv-dlv__item.is-queued { --cur: var(--ink-muted); } .jv-dlv__item.is-done { --cur: var(--positive); }
 .jv-dlv__dot { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--ink-faint)); }
-.jv-dlv__dot.is-needs_dan { --c: var(--critical); border-radius: 2px; transform: rotate(45deg); } .jv-dlv__dot.is-working { --c: var(--caution); } .jv-dlv__dot.is-done { --c: var(--positive); } .jv-dlv__dot.is-test { --c: var(--info); }
+.jv-dlv__dot.is-needs_dan { --c: var(--critical); border-radius: 2px; transform: rotate(45deg); } .jv-dlv__dot.is-working { --c: var(--caution); } .jv-dlv__dot.is-done { --c: var(--positive); }
 .jv-dlv__dot.is-queued { background: none; box-shadow: inset 0 0 0 1.5px var(--ink-faint); }
 .jv-floorview:not(.is-custom) > .jv-panel-slot > .jv-dlvpanel { flex: 0 0 auto; max-height: 460px; }
 .jv-dlv__counts { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 8px var(--jv-pad); border-bottom: 1px solid var(--line); }
 .jv-dlv__counts .jv-chip { gap: 6px; } .jv-dlv__counts .jv-chip b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
-.jv-dlv__split { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-left: auto; }
 .jv-dlv__rows { scrollbar-width: thin; }
 .jv-dlv__item { border-bottom: 1px solid var(--line); } .jv-dlv__item:last-child { border-bottom: 0; }
 .jv-dlv__row { display: grid; grid-template-columns: minmax(0, 1.25fr) 150px minmax(0, 1fr) 14px; align-items: center; gap: var(--space-3); width: 100%; min-height: 52px; padding: 6px var(--jv-pad); border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
@@ -216,7 +214,7 @@ html[data-motion=reduced] .jv-track b { display: none; }
 .jv-dlv__t b, .jv-dlv__s b { font-size: 13px; line-height: 18px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jv-dlv__t em { font-style: normal; font-weight: 500; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 .jv-dlv__t small, .jv-dlv__s small { min-height: 16px; font-size: 12px; line-height: 16px; color: var(--ink-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.jv-dlv__item.is-needs_dan .jv-dlv__s small { color: var(--critical); } .jv-dlv__item.is-test .jv-dlv__s small { color: var(--info); }
+.jv-dlv__item.is-needs_dan .jv-dlv__s small { color: var(--critical); }
 .jv-dlv__tone { display: flex; align-items: center; gap: var(--space-2); min-height: 18px; }
 .jv-dlv__caret { display: grid; place-items: center; color: var(--ink-faint); }
 .jv-dlv__track { position: relative; display: flex; align-items: center; justify-content: space-between; height: 16px; }

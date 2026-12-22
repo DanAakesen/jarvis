@@ -237,20 +237,13 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         public var detail: String
         public var status: Status
         public var action: Action?
-        /// An awaiting row that only waits for his test, drawn blue. Absent in snapshots written before it was stored.
-        public var awaitingTest: Bool?
 
-        public var awaitsTest: Bool { awaitingTest == true }
-
-        public init(
-            id: String, title: String, detail: String, status: Status, action: Action? = nil, awaitingTest: Bool? = nil
-        ) {
+        public init(id: String, title: String, detail: String, status: Status, action: Action? = nil) {
             self.id = id
             self.title = title
             self.detail = detail
             self.status = status
             self.action = action
-            self.awaitingTest = awaitingTest
         }
     }
 
@@ -262,8 +255,6 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     public var lastDay: Date
     public var running: Int
     public var awaiting: Int
-    /// The part of `awaiting` that only waits for his test. Absent in snapshots written before it was stored.
-    public var awaitingTest: Int?
     public var review: Int
     public var failed: Int
     /// Every paused or technically stopped task, also beyond the stored rows. Absent in snapshots written before it
@@ -279,7 +270,6 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         lastDay: Date,
         running: Int,
         awaiting: Int,
-        awaitingTest: Int? = nil,
         review: Int,
         failed: Int,
         waiting: Int? = nil,
@@ -292,7 +282,6 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         self.lastDay = lastDay
         self.running = max(running, 0)
         self.awaiting = max(awaiting, 0)
-        self.awaitingTest = awaitingTest.map { min(max($0, 0), max(awaiting, 0)) }
         self.review = max(review, 0)
         self.failed = max(failed, 0)
         self.waiting = waiting.map { max($0, 0) }
@@ -302,8 +291,6 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     }
 
     public var doneTotal: Int { doneLast7Days.reduce(0, +) }
-    public var tests: Int { min(max(awaitingTest ?? 0, 0), awaiting) }
-    public var decisions: Int { awaiting - tests }
     public var isEmpty: Bool { running + awaiting + review + failed == 0 && doneTotal == 0 && tasks.isEmpty }
 
     public func count(_ status: Status) -> Int {
@@ -389,20 +376,14 @@ public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
     public var generatedAt: Date
     public var isStale: Bool?
     public var approvals: Int
-    /// The part of `approvals` that only waits for his test. Absent in snapshots written before it was stored.
-    public var awaitingTest: Int?
     public var running: Int
 
-    public init(generatedAt: Date, isStale: Bool = false, approvals: Int, awaitingTest: Int? = nil, running: Int) {
+    public init(generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int) {
         self.generatedAt = generatedAt
         self.isStale = isStale
         self.approvals = max(approvals, 0)
-        self.awaitingTest = awaitingTest.map { min(max($0, 0), max(approvals, 0)) }
         self.running = max(running, 0)
     }
-
-    public var tests: Int { min(max(awaitingTest ?? 0, 0), approvals) }
-    public var decisions: Int { approvals - tests }
 }
 
 /// What the Up next and Today widgets show: the calendar entries of today and tomorrow, as display text and times only.

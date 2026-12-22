@@ -12,8 +12,8 @@ enum JarvisWidgetPalette {
 
     static func status(_ status: JarvisFactoryWidgetData.Status) -> Color {
         switch status {
-        case .running: JarvisWidgetTone.caution
-        case .awaiting: JarvisWidgetTone.critical
+        case .running: JarvisWidgetTone.data2
+        case .awaiting: JarvisWidgetTone.accent
         case .review, .waiting: JarvisWidgetTone.inkFaint
         case .failed: JarvisWidgetTone.critical
         }

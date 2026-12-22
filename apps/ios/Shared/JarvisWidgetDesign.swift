@@ -44,7 +44,6 @@ enum JarvisWidgetTone {
     static var positive: Color { palette.positive }
     static var critical: Color { palette.critical }
     static var caution: Color { palette.caution }
-    static var info: Color { palette.info }
     static var data1: Color { palette.data1 }
     static var data2: Color { palette.data2 }
 
@@ -166,38 +165,6 @@ struct JarvisWidgetHeader: View {
     }
 }
 
-/// How what waits on Dan is drawn: red while a decision is among it, blue while it is only his tests.
-enum JarvisWidgetNeeds {
-    /// Nil while nothing waits, so each caller keeps its own quiet colour.
-    static func colour(decisions: Int, tests: Int) -> Color? {
-        decisions > 0 ? JarvisWidgetTone.critical : tests > 0 ? JarvisWidgetTone.info : nil
-    }
-
-    /// "2 awaiting test · 1 decision", each part in its colour. Nil without a test to tell apart.
-    static func split(tests: Int, decisions: Int, language: JarvisAppLanguage) -> Text? {
-        guard tests > 0 else { return nil }
-        let testing = Text(verbatim: JarvisWidgetPhrase.awaitingTest(tests, language: language))
-            .foregroundStyle(JarvisWidgetTone.info)
-        guard decisions > 0 else { return testing }
-        let deciding = Text(verbatim: JarvisWidgetPhrase.decisions(decisions, language: language))
-            .foregroundStyle(JarvisWidgetTone.critical)
-        return Text("\(testing) \u{00b7} \(deciding)")
-    }
-
-    /// The one "needs you" total, its split and, once it is not current, its age. Nil while nothing waits and the
-    /// count is current.
-    static func line(total: Int, tests: Int, asOf: String?, language: JarvisAppLanguage) -> Text? {
-        guard total > 0 || asOf != nil else { return nil }
-        var line = Text(verbatim: JarvisWidgetPhrase.needsYou(total, language: language))
-            .foregroundStyle(colour(decisions: total - tests, tests: tests) ?? JarvisWidgetTone.ink)
-        if let split = split(tests: tests, decisions: total - tests, language: language) {
-            line = Text("\(line) \u{00b7} \(split)")
-        }
-        if let asOf { line = Text("\(line) \u{00b7} \(asOf)") }
-        return line
-    }
-}
-
 struct JarvisWidgetDivider: View {
     var body: some View {
         Rectangle().fill(JarvisWidgetTone.line).frame(height: 1)
@@ -206,15 +173,10 @@ struct JarvisWidgetDivider: View {
 }
 
 struct JarvisWidgetFooter: View {
-    private let content: Text
-
-    init(text: String) { content = Text(verbatim: text) }
-
-    /// A line with coloured parts.
-    init(content: Text) { self.content = content }
+    let text: String
 
     var body: some View {
-        content
+        Text(text)
             .font(JarvisWidgetType.text(11.5))
             .foregroundStyle(JarvisWidgetTone.ink)
             .lineLimit(1)

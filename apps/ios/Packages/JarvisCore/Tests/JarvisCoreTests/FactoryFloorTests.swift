@@ -4,10 +4,8 @@ import XCTest
 final class FactoryFloorTests: XCTestCase {
     private func card(
         _ number: Int, task: String? = nil, state: String = "Running", agent: String = "codex",
-        activity: String? = nil, ended: String? = nil, pr: String? = nil, closedAt: String? = nil,
-        labels: [String] = []
+        activity: String? = nil, ended: String? = nil, pr: String? = nil, closedAt: String? = nil
     ) -> String {
-        let labelsJSON = labels.map { "\"\($0)\"" }.joined(separator: ",")
         let activityJSON = activity.map { "\"\($0)\"" } ?? "null"
         let endedJSON = ended.map { "\"\($0)\"" } ?? "null"
         let taskJSON = task.map {
@@ -20,7 +18,7 @@ final class FactoryFloorTests: XCTestCase {
         let closedJSON = closedAt.map { "\"\($0)\"" } ?? "null"
         return """
         {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)","title":"Issue \(number)",\
-        "taskCode":null,"labels":[\(labelsJSON)],"worker":null,"state":"open","updatedAt":"2026-01-01T00:00:00Z",\
+        "taskCode":null,"labels":[],"worker":null,"state":"open","updatedAt":"2026-01-01T00:00:00Z",\
         "closedAt":\(closedJSON),"blockedBy":[]},"pr":\(prJSON),"task":\(taskJSON)}
         """
     }
@@ -67,7 +65,7 @@ final class FactoryFloorTests: XCTestCase {
             ]
         )
         let summary = FactoryFloor.summary(from: floorBoard, now: now, calendar: calendar)
-        XCTAssertEqual(summary, FactoryFloorSummary(running: 3, coding: 1, needsYou: 2, tests: 0, failing: 1, mergedToday: 1))
+        XCTAssertEqual(summary, FactoryFloorSummary(running: 3, coding: 1, needsYou: 2, failing: 1, mergedToday: 1))
         XCTAssertEqual(summary.running, FactoryFloor.floorRows(from: floorBoard).running.count)
 
         // A technical failure outside "Needs you" still counts as failing; a restarted task does not.
@@ -80,21 +78,6 @@ final class FactoryFloorTests: XCTestCase {
         )
         let figures = FactoryFloor.summary(from: mixed, now: now, calendar: calendar)
         XCTAssertEqual([figures.needsYou, figures.failing], [1, 1])
-    }
-
-    /// Only the label inside Needs Dan makes a test, whether or not the old red label is still on the issue.
-    func testSummarySplitsTestsFromDecisions() throws {
-        let mixed = try board(
-            needs: [
-                card(1, labels: ["awaiting-test"]),
-                card(2, labels: ["needs-decision", "Awaiting-Test"]),
-                card(3, labels: ["needs-decision"]),
-            ],
-            progress: [card(4, task: "40", labels: ["awaiting-test"])]
-        )
-        let summary = FactoryFloor.summary(from: mixed)
-        XCTAssertEqual([summary.needsYou, summary.tests, summary.decisions], [3, 2, 1])
-        XCTAssertEqual(FactoryFloor.floorRows(from: mixed).needsYou.map(\.awaitsTest), [true, true, false])
     }
 
     func testKeptDraftMovesToTheSelectedProjectAndSaysSoOnlyWhenItHadWords() {

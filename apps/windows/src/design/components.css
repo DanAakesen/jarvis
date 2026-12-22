@@ -113,7 +113,7 @@ html[data-motion=reduced] .jv-panel { transition: none; }
 .jv-chip[aria-pressed="true"] { background: var(--accent-soft); border-color: transparent; color: var(--ink); }
 .jv-status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; color: var(--ink); white-space: nowrap; }
 .jv-status svg { width: 14px; height: 14px; color: var(--c, var(--ink-faint)); }
-.jv-status--positive { --c: var(--positive); } .jv-status--caution { --c: var(--caution); } .jv-status--critical { --c: var(--critical); } .jv-status--info { --c: var(--info); } .jv-status--accent { --c: var(--accent-ink); } .jv-status--idle { color: var(--ink-muted); }
+.jv-status--positive { --c: var(--positive); } .jv-status--caution { --c: var(--caution); } .jv-status--critical { --c: var(--critical); } .jv-status--accent { --c: var(--accent-ink); } .jv-status--idle { color: var(--ink-muted); }
 .jv-status--live svg:not(.jv-live) { animation: jv-pulse calc(1.4s / max(var(--jv-motion), .01)) ease-in-out infinite; }
 /* Icons of something in progress (src/design/LiveIcon.tsx): each changes in a loop of its own. */
 .jv-live { flex: none; color: var(--accent); overflow: visible; --lt: calc(1 / max(var(--jv-motion, 1), .01)); }

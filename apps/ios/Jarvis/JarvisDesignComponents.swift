@@ -1390,10 +1390,9 @@ struct JarvisAppearanceRow<Control: View>: View {
 
 // MARK: - Operational rows, strips, key-values, share bars, open cards and tables
 
-/// A 7 pt status dot (`.jv-po-dot`): filled circle for ok/warn/bad/info/neutral/accent, hollow 1.5 pt ring for
-/// `.off`. `.info` is what waits for his test, which is not a warning.
+/// A 7 pt status dot (`.jv-po-dot`): filled circle for ok/warn/bad/neutral/accent, hollow 1.5 pt ring for `.off`.
 struct JarvisStatusDot: View {
-    enum Tone: Sendable { case ok, warn, bad, info, neutral, accent, off }
+    enum Tone: Sendable { case ok, warn, bad, neutral, accent, off }
 
     let tone: Tone
     @Environment(\.jarvisDesign) private var design
@@ -1405,7 +1404,6 @@ struct JarvisStatusDot: View {
             case .ok: Circle().fill(palette.positive)
             case .warn: Circle().fill(palette.caution)
             case .bad: Circle().fill(palette.critical)
-            case .info: Circle().fill(palette.info)
             case .neutral: Circle().fill(palette.inkFaint)
             case .accent: Circle().fill(palette.accent)
             case .off: Circle().strokeBorder(palette.inkFaint, lineWidth: 1.5)
@@ -1438,7 +1436,6 @@ struct JarvisStatusStrip: View {
         case .ok: palette.positive
         case .warn: palette.caution
         case .bad: palette.critical
-        case .info: palette.info
         case .accent: palette.accent
         case .neutral, .off: palette.inkFaint.opacity(0.35)
         }
@@ -1491,7 +1488,6 @@ struct JarvisKeyValueRow: View {
         switch tone {
         case .bad: palette.critical
         case .warn: palette.caution
-        case .info: palette.info
         default: palette.ink
         }
     }

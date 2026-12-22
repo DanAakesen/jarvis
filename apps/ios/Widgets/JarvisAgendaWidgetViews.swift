@@ -5,19 +5,12 @@ import WidgetKit
 /// Small pure helpers the calendar and task widgets share: what to list, what is late, and the short lines.
 enum JarvisWidgetAgenda {
     /// "1 needs you" when approvals or decisions wait, otherwise nothing. Once the count is not current it shows
-    /// even at zero. Red with a decision, blue when it is only tests.
-    static func needsYou(_ entry: JarvisWidgetEntry) -> Text? {
+    /// even at zero.
+    static func needsYou(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, _) = entry.home, data.approvals > 0 || decisionsAsOf(entry) != nil else {
             return nil
         }
-        return Text(verbatim: JarvisWidgetPhrase.needsYou(data.approvals, language: entry.language))
-            .foregroundStyle(JarvisWidgetNeeds.colour(decisions: data.decisions, tests: data.tests) ?? JarvisWidgetTone.ink)
-    }
-
-    /// "2 awaiting test · 1 decision" when a test is among what waits.
-    static func needsSplit(_ entry: JarvisWidgetEntry) -> Text? {
-        guard case .content(let data, _) = entry.home else { return nil }
-        return JarvisWidgetNeeds.split(tests: data.tests, decisions: data.decisions, language: entry.language)
+        return JarvisWidgetPhrase.needsYou(data.approvals, language: entry.language)
     }
 
     /// "As of 12:00" once the decision count is not current.
@@ -26,18 +19,10 @@ enum JarvisWidgetAgenda {
         return JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
     }
 
-    /// The count, its split and, when it is not current, its age, as one line.
-    static func decisionLine(_ entry: JarvisWidgetEntry) -> Text? {
+    /// The count and, when it is not current, its age, as one line.
+    static func decisionLine(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, _) = entry.home else { return nil }
-        return JarvisWidgetNeeds.line(
-            total: data.approvals, tests: data.tests, asOf: decisionsAsOf(entry), language: entry.language
-        )
-    }
-
-    /// The count and, when it is not current, its age, without the split.
-    static func totalLine(_ entry: JarvisWidgetEntry) -> Text? {
-        guard let total = needsYou(entry) else { return nil }
-        return decisionsAsOf(entry).map { Text("\(total) \u{00b7} \($0)") } ?? total
+        return JarvisWidgetPhrase.decisionLine(data.approvals, asOf: decisionsAsOf(entry), language: entry.language)
     }
 
     /// Today's timed entries, keeping one finished entry for context and the ones that are still to come.

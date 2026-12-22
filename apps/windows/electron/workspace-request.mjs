@@ -134,8 +134,7 @@ export function workspaceRequest(operation, input={}) {
       return {method:"POST",path:"/now/confirmations/"+input.id,body:{decision:input.decision}};
     }
     case "factoryBoard": return {method:"GET",path:query("/factory/board",{project:factoryId(input.project)},["project"])};
-    // include=tests asks for the awaiting-test split; without it the server reports tests as decisions.
-    case "factoryOverview": return {method:"GET",path:query("/factory/overview",{project:factoryId(input.project),include:"tests"},["project","include"])};
+    case "factoryOverview": return {method:"GET",path:query("/factory/overview",{project:factoryId(input.project)},["project"])};
     case "factoryTasks": return {method:"GET",path:query("/factory/tasks",{...input,projectId:factoryId(input.projectId)},["projectId","agent","state","offset","limit"])};
     case "factoryTask": return {method:"GET",path:query("/factory/tasks/"+factoryId(input.id),input,["eventLimit","eventOffset"])};
     case "factoryTaskStatus": return {method:"GET",path:"/factory/tasks/"+factoryId(input.id)+"/status"};

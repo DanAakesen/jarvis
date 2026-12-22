@@ -10,15 +10,10 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
 
     public struct Counts: Codable, Equatable, Sendable {
         public let needsDan: Int
-        /// The part of `needsDan` that only waits for his test; sent when the request asks for `include=tests`.
-        public let awaitingTest: Int?
         public let working: Int
         public let queued: Int
         public let done: Int
         public let total: Int
-
-        public var tests: Int { awaitingTest ?? 0 }
-        public var decisions: Int { max(0, needsDan - tests) }
     }
 
     public struct Drift: Codable, Equatable, Sendable {
@@ -52,10 +47,7 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
     /// The same checks `isFactoryOverview` runs in the contracts package, so a half-understood payload is an error
     /// and never a wrong figure.
     public var isConsistent: Bool {
-        let taggedTests = items.filter(\.awaitsTest).count
-        return [counts.needsDan, counts.working, counts.queued, counts.done].allSatisfy { (0...10_000).contains($0) }
-            && counts.tests >= 0 && counts.tests <= counts.needsDan
-            && taggedTests <= counts.tests && (truncated || taggedTests == counts.tests)
+        [counts.needsDan, counts.working, counts.queued, counts.done].allSatisfy { (0...10_000).contains($0) }
             && counts.needsDan + counts.working + counts.queued + counts.done == counts.total
             && (1...336).contains(doneWindowHours)
             && items.count <= Self.maximumItems
@@ -161,8 +153,6 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
     public let milestone: String?
     public let phase: String?
     public let tone: FactoryOverviewTone
-    /// Only ever `true`: this `needsDan` item waits for his test, so it is drawn blue instead of red.
-    public let awaitingTest: Bool?
     public let headline: String
     public let action: String?
     public let steps: [FactoryOverviewStep]
@@ -173,12 +163,10 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
     public let stale: Bool
 
     public var id: Int { issue.number }
-    public var awaitsTest: Bool { awaitingTest == true }
 
-    /// `action` exists exactly when the tone is `needsDan`, and only such an item can wait for his test.
+    /// Red is for what Dan must do or decide, so `action` exists exactly when the tone is `needsDan`.
     public var isConsistent: Bool {
         (tone == .needsDan) == (action != nil)
-            && (awaitingTest == nil || (awaitsTest && tone == .needsDan))
             && (steps.isEmpty || steps.map(\.id) == FactoryOverviewStepID.allCases)
     }
 

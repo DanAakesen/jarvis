@@ -243,12 +243,6 @@ public enum JarvisDesignTokens {
         return JarvisColorTokens(table[id] ?? table["orange-dark"] ?? [:])
     }
 
-    /// Blue for "waits for his test", which must never look like a red decision. It is the Orange theme's blue
-    /// second accent in every theme, so no theme can turn a test red.
-    public static func info(_ mode: JarvisThemeMode) -> JarvisRGBA {
-        colors(theme: .orange, mode: mode).accent2Ink
-    }
-
     // MARK: Type (Geist and Geist Mono)
 
     public static let fontFamily = "Geist"
