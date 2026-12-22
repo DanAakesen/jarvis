@@ -1153,16 +1153,20 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
-    it('S18h says the reply was not written, not the placeholder or a failed lookup, when the work-status read has no words of its own', async () => {
+    it.each([
+      ['English', 'What is the status of the Jarvis project?', 'Status for Jarvis: in progress. 1 Factory task: 1 running. Pull request #2004: merged. Deployment of the merged change: 1 pending.'],
+      ['Danish', 'Hvad er status på Jarvis-projektet?', 'Status for Jarvis: i gang. 1 Factory-opgave: 1 kører. Pull request #2004: merget. Udrulning af den mergede ændring: 1 afventer.'],
+    ])('S18h tells the verified work status in %s in both channels when the model wrote no answer, without the task title', async (language, question, words) => {
       const { rows, chat, voice } = await runBoth({
-        title: 'S18h: an accepted response is rate limited after loading work status',
-        ...sequence(['What is the status of the Jarvis project?']),
+        title: `S18h: an accepted response is rate limited after loading work status (${language})`,
+        ...sequence([question]),
         script: [{ steps: [find('work status'), call('get_work_status', { project: 'jarvis' })], failWith: 'rate_limit_exceeded' }],
       });
       for (const observation of [chat, voice]) {
-        expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: recoveryCopy.replyNotWritten.en });
-        expect(observation.turns[0]!.failure).not.toContain('I got the work status');
+        expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: words });
+        expect(observation.turns[0]!.reply).not.toContain('Keep chat and voice');
       }
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
       expectParity(rows);
     }, 60_000);
 
@@ -1523,7 +1527,7 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
     ['Calendar (read with a readout)', { google: syntheticGoogle }, calendarRead, undefined, 'What is on my calendar tomorrow?', { kind: 'receipt', told: ['Dentist', 'Lunch with Maja'], closes: false }],
     ['Mail (search evidence)', { google: syntheticGoogle }, mailRead, undefined, 'What did Maja email me about?', { kind: 'receipt', told: ['Invoice 4411 due Friday', 'Dentist confirmation'], closes: true }],
     ['Notes (search and read)', {}, noteRead, seedBluebird, 'Find my Bluebird plan note and tell me what is inside.', { kind: 'receipt', told: ['Bluebird plan'], closes: true }],
-    ['Jarvis work (read with no words of its own)', {}, [find('work status'), call('get_work_status', { project: 'jarvis' })], undefined, 'What is the status of the Jarvis project?', { kind: 'failure', told: [], closes: true }],
+    ['Jarvis work (read with a readout)', {}, [find('work status'), call('get_work_status', { project: 'jarvis' })], undefined, 'What is the status of the Jarvis project?', { kind: 'receipt', told: ['Status for Jarvis: in progress.', 'Pull request #2004: merged.', 'Deployment of the merged change: 1 pending.'], closes: false }],
   ] as const)('S26 missing model reply: %s', (source, world, steps, setup, question, expected) => {
     it.concurrent.each([
       ['no text after the read', {}],

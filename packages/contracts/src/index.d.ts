@@ -1616,8 +1616,61 @@ export interface FactoryBoardUpdate {
   projectId: string;
   version: number;
 }
+export const factoryOverviewTones: readonly ['needs_dan', 'working', 'queued', 'done'];
+export const factoryOverviewStepIds: readonly [
+  'queued', 'coding', 'pull_request', 'checks', 'review', 'merged', 'released',
+];
+export type FactoryOverviewTone = typeof factoryOverviewTones[number];
+export type FactoryOverviewStepId = typeof factoryOverviewStepIds[number];
+export interface FactoryOverviewStep {
+  id: FactoryOverviewStepId;
+  state: 'complete' | 'current' | 'pending' | 'needs_dan' | 'unknown';
+  detail: string | null;
+}
+export interface FactoryOverviewRollout {
+  status: 'verified' | 'pending' | 'failed' | 'unknown' | 'not_required';
+  basis: 'exact' | 'later_release' | 'no_deploy_run' | 'none';
+  sha: string | null;
+  detail: string;
+}
+export interface FactoryOverviewItem {
+  issue: { number: number; url: string; title: string };
+  taskId: string | null;
+  worker: 'Jarvis' | 'Copilot' | 'CopilotLocal' | 'Codex' | 'Dan' | null;
+  priority: 'high' | 'normal' | 'low' | null;
+  area: { name: string; source: 'label' | 'branch' | 'title' } | null;
+  milestone: string | null;
+  phase: string | null;
+  tone: FactoryOverviewTone;
+  headline: string;
+  action: string | null;
+  steps: FactoryOverviewStep[];
+  pr: { number: number; url: string; draft: boolean; checks: 'none' | 'pending' | 'passing' | 'failing' } | null;
+  rollout: FactoryOverviewRollout | null;
+  updatedAt: string;
+  evidenceAt: string;
+  stale: boolean;
+}
+export interface FactoryOverviewDrift {
+  kind: 'task_issue' | 'task_pull_request' | 'missed_event';
+  issue: number | null;
+  detail: string;
+}
+export interface FactoryOverview {
+  project: { id: string; repo: string };
+  generatedAt: string;
+  reconciledAt: string | null;
+  reason: 'request' | 'event' | 'reconcile';
+  stale: boolean;
+  doneWindowHours: number;
+  counts: { needsDan: number; working: number; queued: number; done: number; total: number };
+  items: FactoryOverviewItem[];
+  truncated: boolean;
+  drift: FactoryOverviewDrift[];
+}
 export function isFactoryBoard(value: unknown): value is FactoryBoard;
 export function isFactoryBoardUpdate(value: unknown): value is FactoryBoardUpdate;
+export function isFactoryOverview(value: unknown): value is FactoryOverview;
 export function isTaskEventRecord(value: unknown): value is TaskEventRecord;
 export function isTaskEventMessage(value: unknown): value is TaskEventMessage;
 export function isNowSseEvent(
@@ -1825,7 +1878,13 @@ export interface FactoryCleanupResponse {
 }
 
 export interface WorkStatus {
-  verdict: 'delivered' | 'in_progress' | 'needs_attention' | 'not_started';
+  /**
+   * `needs_attention` is reserved for an explicit decision Dan has to make: an open issue with the `needs-decision` label, whatever else is true
+   * of it (the Factory board's Needs Dan column counts the same issues). A failure, a stopped agent, a missing deployment record or a verified
+   * merge with the issue still open never use it on their own: those are `waiting`, `unconfirmed`, `in_progress` or `delivered`, and the
+   * failure itself stays in `pullRequests`, `deployments` and `warnings`.
+   */
+  verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'not_started';
   project: { id: string; name: string; repo: string } | null;
   issue: { number: number; url: string; title: string; state: 'open' | 'closed'; labels: string[] } | null;
   tasks: { id: string; issueNumber: number | null; title: string; state: string; activity: string | null;
@@ -1835,7 +1894,7 @@ export interface WorkStatus {
     checks: 'pending' | 'passed' | 'failed'; mergeSha: string | null;
     checkRuns?: FactoryDeliveryCheck[]; requiredChecks?: string[]; checksRequired?: boolean; deliveryHeadline?: string; flowStep?: FactoryFlowStep;
     flowStages?: FactoryFlowStage[]; baseBranch?: string; rulesVerified?: boolean }[];
-  deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown';
+  deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown' | 'not_required';
     source: 'release' | 'actions'; url: string | null }[];
   warnings: string[];
   partial: boolean;
