@@ -6,7 +6,7 @@ import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { FactoryDelivery } from "./FactoryDelivery";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "./FactoryReadStatus";
 import { useFactoryOverview } from "../factory/DeliveryOverview";
-import { decisionFor, freshLabel, freshness } from "../factory/overview";
+import { decisionFor, freshLabel, freshness, keepFailure, type Failure } from "../factory/overview";
 import { sampleControl, sampleCreate, sampleDetail, samplePolicy, titleCase } from "./factory-data";
 import type { Job, JobDetail, Project } from "./factory-data";
 import { advice, type Delivery } from "../factory/delivery";
@@ -120,6 +120,9 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
   // The Floor hands over the overview it already reads; the full task page reads it here.
   const own = useFactoryOverview(account, read.data?.projectId ?? "0", !shared && !!read.data);
   const overview = shared ?? own;
+  // With no report to hold on to, the failure is remembered here, so a retry does not read as "nothing to decide".
+  const failure = useRef<Failure>(null);
+  failure.current = keepFailure(failure.current, overview);
   async function run(action: string, text: string, confirm = false) {
     if (hold.current) return;
     hold.current = true; setBusy(true); setError(""); setChoice(null);
@@ -149,6 +152,8 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
     ["Tokens", tokens ? compact(tokens) : ""], ["Cost", usage?.costDkk != null ? usage.costDkk.toLocaleString(undefined, { style: "currency", currency: "DKK" }) : ""]].filter(([, value]) => value);
   const steer = actions.includes("steer");
   const decision = decisionFor(overview.data, task);
+  const unavailable = !overview.data && !!failure.current;
+  const lastRead = overview.data && freshness(overview.data, !!overview.error) ? freshLabel(overview.data, !!overview.error, !window.jarvisWindow) : "";
   return <article className="jv-panel jv-ftask" aria-label={"Task " + task.title} data-factory-task={task.id} data-focused-issue={task.issueNumber}>
     <header className="jv-panel__head">{task.issueNumber ? <span className="jv-sub jv-num">#{task.issueNumber}</span> : null}<h2 className="jv-trunc" title={task.title}>{task.title}</h2><span className="jv-grow" />
       <span className={"jv-status jv-status--" + stateTone(task.state) + (task.state === "Running" ? " jv-status--live" : "")}><i className="jv-led" />{stateName(task.state)}</span>
@@ -158,9 +163,11 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
       {task.issueNumber && <div><span>Labels</span>{loading ? "…" : <IssueLabels labels={labels(task)} />}</div>}</div>
     <div className="jv-ftask__body jv-scroll">
       {read.error && <FactoryState read={read} what="the task" />}
-      {decision && <section className="jv-ftask__part" aria-label="Needs you">
-        <div className="jv-row"><span className="jv-status jv-status--critical"><i className="jv-led" />Needs you</span>{overview.data && freshness(overview.data, !!overview.error) && <span className="jv-fresh is-stale">{freshLabel(overview.data, !!overview.error, !window.jarvisWindow)}</span>}</div>
-        <p>{decision.action}</p></section>}
+      {(decision || unavailable || lastRead) && <section className="jv-ftask__part" aria-label={decision ? "Needs you" : "Decision status"}>
+        <div className="jv-row jv-wrap"><span className={"jv-status jv-status--" + (decision ? "critical" : "idle")} title={failure.current?.error}><i className="jv-led" />{decision ? "Needs you" : unavailable ? "Decision status unavailable" : "No decision open"}</span>
+          {lastRead && <span className="jv-fresh is-stale">{lastRead}</span>}
+          {(unavailable || lastRead) && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="Retry decision status" disabled={overview.loading} onClick={overview.refresh}>Retry</button>}</div>
+        {decision && <p>{decision.action}</p>}</section>}
       {stuck && <section className="jv-ftask__part jv-ftask__stuck" aria-label="What happened"><h3>{stuck.headline}</h3><p className="jv-muted">{stuck.text}</p>
         <div className="jv-row">{actions.filter(action => action !== "steer").map(action => <button type="button" key={action} className={"jv-btn jv-btn--sm" + (action === "cancel" ? " jv-btn--danger" : " jv-btn--primary")} disabled={busy || !!choice}
           onClick={() => begin(action)}>{actionName(action)}</button>)}</div></section>}
