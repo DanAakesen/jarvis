@@ -83,6 +83,8 @@ test("Three issues labelled awaiting-test are three tests, not decisions, failur
   assert.deepEqual(report.items.map(entry => [entry.tone, entry.headline, entry.action, entry.running]), tests.map(() => ["test", "Ready for your test", "Try it and say how it went", false]));
   assert.equal(report.items.some(entry => entry.steps.some(step => step.state === "needs_dan")), false, "no red mark inside a test");
   assert.deepEqual(openTarget(waitingFor(report, { id: "2729", issueNumber: 2729 })), { taskId: "2729" });
+  const tried = classifyOverview(overview, board(...tests.map(number => { const entry = card(number); entry.issue.state = "closed"; return entry; })));
+  assert.deepEqual([openItems(tried).length, tried.counts.needsDan], [0, 0], "an older report never turns a tried, closed test red");
 });
 
 test("A mixed report keeps decisions red and first, and unread labels are never called a decision", () => {

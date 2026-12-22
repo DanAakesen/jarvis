@@ -105,7 +105,7 @@ function timing(task: Job): [string, string] {
 export const stateName = (state: string) => titleCase(state).replace(/ [A-Z]/g, letter => letter.toLowerCase());
 const compact = (n: number) => n >= 1000 ? Math.round(n / 1000).toLocaleString() + "k" : String(n);
 const stamp = (iso: string) => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-export const stateTone = (state: string) => state === "Running" ? "accent" : state === "Done" ? "positive" : state === "Paused" || state === "PauseRequested" ? "caution" : "idle";
+export const stateTone = (state: string) => state === "Running" || state === "PauseRequested" ? "caution" : state === "Done" ? "positive" : "idle";
 
 /** One task: its facts, the delivery rail, the request, the event stream and every control the task's state allows.
  *  With onOpen it is the Floor's side panel and offers to open the task in full. */

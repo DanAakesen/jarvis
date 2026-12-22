@@ -21,12 +21,14 @@ export type ShownTone = OverviewTone | "test" | "needs_you";
 export type ShownItem = Omit<OverviewItem, "tone"> & { tone: ShownTone; running?: boolean };
 export type ShownOverview = Omit<Overview, "items" | "counts"> & { items: ShownItem[]; counts: Overview["counts"] & { tests?: number; unverified?: number } };
 
-export const toneNames: Record<ShownTone, string> = { needs_dan: "To decide", test: "To test", needs_you: "Needs you", working: "Working", queued: "Queued", done: "Done" };
+export const toneNames: Record<ShownTone, string> = { needs_dan: "To decide", test: "Awaiting test", needs_you: "Needs you", working: "Working", queued: "Queued", done: "Done" };
 /** The issue label of a routine test for Dan. It wins over a needs-decision label on the same issue. */
 export const testLabel = "awaiting-test";
 export const needsTest = (issue: { state: string; labels: string[] }) => issue.state === "open" && issue.labels.some(label => label.toLowerCase() === testLabel);
 /** Waits on Dan: a decision, a test, or one of the two when the labels are unknown. */
 export const forDan = (tone: ShownTone) => tone === "needs_dan" || tone === "test" || tone === "needs_you";
+/** The one "Needs you" total: every decision, test and unsorted wait. */
+export const waitingCount = (counts: ShownOverview["counts"]) => counts.needsDan + (counts.tests ?? 0) + (counts.unverified ?? 0);
 const waits = (tone: ShownTone) => tone === "queued" || tone === "test" || tone === "needs_you";
 export const stepNames: Record<OverviewStepId, string> = { queued: "Queued", coding: "Coding", pull_request: "PR open", checks: "Checks", review: "Review", merged: "Merged", released: "Released" };
 export const priorityNames = { high: "High", normal: "Normal", low: "Low" } as const;
@@ -68,13 +70,15 @@ const countKey = { needs_dan: "needsDan", test: "tests", needs_you: "unverified"
 const rank = (tone: ShownTone) => tone === "needs_dan" || tone === "needs_you" ? 0 : tone === "test" ? 1 : 2;
 
 /** Applies the issue labels of the board to the report. An open awaiting-test issue is a test, whatever the backend counted it as.
- *  Without its labels, a decision is only "needs you". A claim with no running task is not said to be working on it. */
+ *  Without its labels, a decision is only "needs you". A closed issue holds no decision, so an older report cannot turn a tried test red.
+ *  A claim with no running task is not said to be working on it. */
 export function classifyOverview(overview: Overview, board?: Board): ShownOverview {
   const cards = new Map(board?.columns.flatMap(column => column.cards.map(card => [card.issue.number, card] as const)));
   const counts: ShownOverview["counts"] = { ...overview.counts };
   const items = overview.items.map((item): ShownItem => {
     const card = cards.get(item.issue.number);
-    const tone: ShownTone = card && needsTest(card.issue) ? "test" : !card && item.tone === "needs_dan" ? "needs_you" : item.tone;
+    const closed = card?.issue.state === "closed" && item.tone === "needs_dan";
+    const tone: ShownTone = closed ? "done" : card && needsTest(card.issue) ? "test" : !card && item.tone === "needs_dan" ? "needs_you" : item.tone;
     const running = !!card?.task && (agentRunning(card.task) || card.task.state === "PauseRequested");
     if (tone === item.tone) {
       const claimed = card && !running && tone === "working" && item.headline === "Working on it";
@@ -85,8 +89,8 @@ export function classifyOverview(overview: Overview, board?: Board): ShownOvervi
     const releasing = item.rollout?.status === "pending" || item.rollout?.status === "failed";
     return {
       ...item, tone, running: false,
-      headline: tone === "needs_you" ? "Waiting for you" : releasing ? item.headline : "Ready for your test",
-      action: tone === "needs_you" ? "Open the issue to see what it asks" : "Try it and say how it went",
+      headline: tone === "needs_you" ? "Waiting for you" : closed ? "Closed" : releasing ? item.headline : "Ready for your test",
+      action: tone === "needs_you" ? "Open the issue to see what it asks" : closed ? null : "Try it and say how it went",
       steps: item.steps.map(step => step.state === "needs_dan" ? { ...step, state: "pending", detail: null } : step),
     };
   }).sort((a, b) => rank(a.tone) - rank(b.tone));

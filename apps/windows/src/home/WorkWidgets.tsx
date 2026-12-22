@@ -1,9 +1,9 @@
 import { CopyAction } from "../ui/CopyAction";
 import { copyOverview, IssueLabels } from "../factory/FactoryIssues";
 import { useFactoryOverview } from "../factory/DeliveryOverview";
-import { ago, evidenceAge, freshLabel, freshness, openItems, openSummary, openTarget, toneCounts, toneNames, type ShownItem, type ShownTone } from "../factory/overview";
+import { ago, evidenceAge, forDan, freshLabel, freshness, openItems, openSummary, openTarget, toneCounts, toneNames, waitingCount, type ShownItem, type ShownTone } from "../factory/overview";
 import { Columns } from "../design/Columns";
-import { useContext, useState } from "react";
+import { Fragment, useContext, useState } from "react";
 import { CheckCircle, Circle, CircleHalf, CircleNotch, Clock, Kanban, Question, TestTube, WarningCircle, XCircle } from "@phosphor-icons/react";
 import { Empty, Failed, Fresh, Loading, Widget, WidgetContext } from "../design/Widget";
 import { sampleProjects, type Project } from "../chat/factory-data";
@@ -44,7 +44,10 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
   const error = projects.error ?? (project ? read.error : undefined);
   const rows = overview ? openItems(overview) : [];
   const counts = overview ? toneCounts(overview) : [];
-  const summary = counts.map(c => c.count + " " + c.name.toLowerCase()).join(", ");
+  const waiting = overview ? waitingCount(overview.counts) : 0;
+  const summary = "Needs you " + waiting + ": " + counts.map(c => c.count + " " + c.name.toLowerCase()).join(", ");
+  // Zero is grey, so red and blue only appear when something of that kind waits.
+  const legend = (tone: ShownTone, count: number | string, name = toneNames[tone]) => <span><i className="jv-key" style={{ "--c": count ? toneColours[tone] : "var(--ink-faint)" } as React.CSSProperties} />{name} <b>{count}</b></span>;
   const go = (item: ShownItem) => open({ projectId: project!.id, commandId: crypto.randomUUID(), ...openTarget(item) });
   const notes = overview ? [overview.truncated ? "Showing the first " + overview.items.length + " of " + overview.counts.total + " issues." : "", read.labelsError ?? ""].filter(Boolean).join(" ") : "";
   return <Widget flush busy={read.loading && !!overview} sub={overview ? openSummary(overview) + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
@@ -59,7 +62,15 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
       : <>
         <div className="jv-factory-top">
           {widget.chart === "bars" && <div className="jv-split" role="img" aria-label={"Factory: " + summary}>{counts.filter(c => c.count).map(c => <i key={c.tone} style={{ "--v": c.count, "--c": toneColours[c.tone] } as React.CSSProperties} />)}</div>}
-          <div className="jv-legend">{counts.map(c => <span key={c.tone}><i className="jv-key" style={{ "--c": c.tone === "needs_dan" && !c.count ? "var(--ink-faint)" : toneColours[c.tone] } as React.CSSProperties} />{c.name} <b>{c.count}</b></span>)}</div>
+          <div className="jv-legend">
+            <span className="jv-needs" role="group" aria-label="Needs you">
+              <span>Needs you <b>{waiting}</b></span>
+              {legend("needs_dan", read.labelsError ? "–" : overview.counts.needsDan)}
+              {legend("test", read.labelsError ? "–" : overview.counts.tests ?? 0)}
+              {!!overview.counts.unverified && legend("needs_you", overview.counts.unverified, "Not sorted")}
+            </span>
+            {counts.filter(c => !forDan(c.tone)).map(c => <Fragment key={c.tone}>{legend(c.tone, c.count)}</Fragment>)}
+          </div>
         </div>
         {widget.chart !== "numbers" && <div className="jv-scroll jv-ruled"><Columns id="workwidgets.1"><table className="jv-table"><thead><tr><th>Task</th><th>Labels</th><th>State</th><th>Agent</th><th>Checks</th><th className="is-num">Updated</th></tr></thead><tbody>
           {rows.map(item => {

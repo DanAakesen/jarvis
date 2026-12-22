@@ -7,7 +7,7 @@ import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryT
 import { Menu, MenuRow } from "../design/Menu";
 import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "../chat/FactoryReadStatus";
-import { forDan, freshLabel, freshness, waitingFor } from "./overview";
+import { forDan, freshLabel, freshness, waitingCount, waitingFor } from "./overview";
 import { refreshDim, refreshLine } from "../design/Loading";
 import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
@@ -66,7 +66,7 @@ function useFloor(account: string | null, projectId: string) {
 
 const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 // Only an issue with a decision or a test open is Dan's, and only the overview knows that: a stopped or paused task is not.
-const ballNames = { run: "Agent working", wait: "Waiting", you: "Ready or paused", test: "To test", bad: "Stopped", ok: "Merged" };
+const ballNames = { run: "Agent working", wait: "Waiting", you: "Ready or paused", test: "Awaiting test", bad: "Stopped", ok: "Merged" };
 
 function Track({ row, index }: { row: FloorRow; index: number }) {
   const stages = row.status?.flowStages?.length ? row.status.flowStages : fallbackStages(row.step);
@@ -114,7 +114,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
   const agents = [...new Set(working.map(row => row.task.agent))].map(agent => working.filter(row => row.task.agent === agent).length + " " + agent).join(" · ");
   const lastLine = floor.error && floor.at ? "Last available · " + clock(floor.at) : undefined;
   const counts = overview.data?.counts;
-  const waiting = counts && counts.needsDan + (counts.tests ?? 0) + (counts.unverified ?? 0);
+  const waiting = counts && waitingCount(counts);
   const asks = overview.data?.items.filter(item => forDan(item.tone)).map(item => "#" + item.issue.number).join(" · ");
   const coding = (row: FloorRow) => row.step === "working" && row.ball !== "test" && (row.task.state !== "Running" || agentRunning(row.task));
   const tests = count(row => row.ball === "test");
@@ -132,10 +132,10 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
         <div className="jv-kpi__foot"><span>{agents || "No agent is running"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Warning aria-hidden="true" />Needs you<span className="jv-grow" />{overview.data && freshness(overview.data, !!overview.error) && <span className="jv-fresh is-stale" title={overview.error}>{freshLabel(overview.data, !!overview.error, !window.jarvisWindow)}</span>}</div>
         <div className="jv-kpi__value"><span className="num-lg">{waiting === undefined ? "–" : <Roll>{waiting}</Roll>}</span><span className="jv-unit">{waiting === 1 ? "issue" : "issues"}</span></div>
-        <div className="jv-kpi__foot">{!counts || !waiting ? <span>{counts ? "Nothing needs you" : "–"}</span> : <>
+        <div className="jv-kpi__foot jv-wrap">{!counts || !waiting ? <span>{counts ? "Nothing needs you" : "–"}</span> : <>
           <span className="jv-row jv-wrap">
             {counts.needsDan > 0 && <span className="jv-status jv-status--critical"><i className="jv-led" />{counts.needsDan} to decide</span>}
-            {!!counts.tests && <span className="jv-status jv-status--info"><i className="jv-led" />{counts.tests} to test</span>}
+            {!!counts.tests && <span className="jv-status jv-status--info"><i className="jv-led" />{counts.tests} awaiting test</span>}
             {!!counts.unverified && <span className="jv-status jv-status--idle"><i className="jv-led" />{counts.unverified} not sorted</span>}
           </span>
           <span className="jv-trunc" title={asks}>{asks}</span></>}</div></div>

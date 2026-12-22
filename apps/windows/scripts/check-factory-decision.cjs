@@ -131,7 +131,7 @@ void app.whenReady().then(async () => {
     await see('and is current again after a retry', { ...needed, text: /^To decide(?!.*Last available)/, retry: 'none' });
 
     await run(`decision.open('32', 'ok', true)`);
-    await see('awaiting-test wins over needs-decision: a blue test, nothing red', { task: '32', kind: 'Needs you', blue: true, red: false, pageRed: false, text: /^To testTry it/ });
+    await see('awaiting-test wins over needs-decision: a blue test, nothing red', { task: '32', kind: 'Needs you', blue: true, red: false, pageRed: false, text: /^Awaiting testTry it/ });
     await shot('decision-test');
     await run(`decision.open('32', 'ok', 'unreadable')`);
     await see('unread labels are neither a decision nor a test', { task: '32', kind: 'Needs you', blue: false, red: false, text: /^Needs youRetry/, retry: 'ready' });
