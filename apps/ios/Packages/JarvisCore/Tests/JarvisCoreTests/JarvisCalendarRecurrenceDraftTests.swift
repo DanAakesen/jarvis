@@ -187,4 +187,167 @@ final class JarvisCalendarRecurrenceDraftTests: XCTestCase {
         XCTAssertEqual(JarvisWorkMirrorSwitch.change(draft: fresh, base: nil, isPrimaryCalendar: true), false)
         XCTAssertEqual(JarvisWorkMirrorSwitch(draft: fresh, base: nil, isPrimaryCalendar: false), .hidden)
     }
+
+    func testCalendarEventMoveEligibilityBlocksReadOnlyAndConcurrentInteractions() {
+        XCTAssertTrue(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: false, activeDragID: nil, isHoldingBlankSlot: false, isEditorOpen: false
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: true, activeDragID: nil, isHoldingBlankSlot: false, isEditorOpen: false
+        ), "read-only timed events must never arm the move recogniser")
+        XCTAssertTrue(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: false, activeDragID: "e1", isHoldingBlankSlot: false, isEditorOpen: false
+        ), "the actively dragged event stays enabled while moving")
+        XCTAssertFalse(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e2", isReadOnly: false, activeDragID: "e1", isHoldingBlankSlot: false, isEditorOpen: false
+        ), "a second event cannot start a concurrent move")
+        XCTAssertFalse(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: false, activeDragID: nil, isHoldingBlankSlot: true, isEditorOpen: false
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canRecognizeMove(
+            eventID: "e1", isReadOnly: false, activeDragID: nil, isHoldingBlankSlot: false, isEditorOpen: true
+        ))
+    }
+
+    func testCalendarEventMoveTapCooldownBlocksReleaseBounceOnly() {
+        let endedAt = Date(timeIntervalSince1970: 1_797_240_000)
+        XCTAssertTrue(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: nil, isHoldingBlankSlot: false, now: endedAt, lastMoveEndedAt: .distantPast, cooldown: 0.35
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: "e1", isHoldingBlankSlot: false, now: endedAt.addingTimeInterval(1), lastMoveEndedAt: .distantPast, cooldown: 0.35
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: nil, isHoldingBlankSlot: true, now: endedAt.addingTimeInterval(1), lastMoveEndedAt: .distantPast, cooldown: 0.35
+        ))
+        XCTAssertFalse(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: nil, isHoldingBlankSlot: false, now: endedAt.addingTimeInterval(0.15), lastMoveEndedAt: endedAt, cooldown: 0.35
+        ), "lifting after a hold must not immediately trigger tap-to-open")
+        XCTAssertTrue(JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: nil, isHoldingBlankSlot: false, now: endedAt.addingTimeInterval(0.4), lastMoveEndedAt: endedAt, cooldown: 0.35
+        ))
+    }
+
+    func testCalendarEventMoveSnapsQuarterHoursAndDaysAndIgnoresReadOnlyOrNoOp() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 18, hour: 11, minute: 0)))
+
+        XCTAssertNil(JarvisCalendarEventMove.targetStart(
+            from: start, translationWidth: 0, translationHeight: 80, columnWidth: 70, hourHeight: 40,
+            isReadOnly: true, calendar: calendar
+        ), "read-only events never produce a move target")
+        XCTAssertNil(JarvisCalendarEventMove.targetStart(
+            from: start, translationWidth: 4, translationHeight: 3, columnWidth: 70, hourHeight: 40,
+            isReadOnly: false, calendar: calendar
+        ), "dropping in place without crossing a snap threshold is a no-op")
+
+        let moved = try XCTUnwrap(JarvisCalendarEventMove.targetStart(
+            from: start, translationWidth: 72, translationHeight: 50, columnWidth: 70, hourHeight: 40,
+            isReadOnly: false, calendar: calendar
+        ))
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: moved)
+        XCTAssertEqual(parts.day, 19)
+        XCTAssertEqual(parts.hour, 12)
+        XCTAssertEqual(parts.minute, 15)
+    }
+
+    func testMoveSessionCancelsOnDateChangeRestoresScrollTapAndIgnoresLateCallbacks() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 18, hour: 11, minute: 0)))
+        let now = Date(timeIntervalSince1970: 1_797_240_000)
+
+        var session = JarvisCalendarEventMoveSession()
+        let firstToken = try XCTUnwrap(session.beginMove(eventID: "e1", isReadOnly: false, isEditorOpen: false))
+        XCTAssertTrue(session.isHandlingInteraction)
+        XCTAssertFalse(session.canOpenOnTap(now: now, cooldown: 0.35))
+        XCTAssertTrue(session.updateMove(token: firstToken, eventID: "e1", translationWidth: 0, translationHeight: 60))
+
+        // Selected day / visible window changes while hold-drag is active (block may vanish without `.cancelled`).
+        let previousReset = session.resetGeneration
+        XCTAssertTrue(session.cancelInteraction())
+        XCTAssertFalse(session.isHandlingInteraction, "scroll and paging locks must release immediately on date change")
+        XCTAssertNil(session.activeEventID)
+        XCTAssertEqual(session.translationHeight, 0)
+        XCTAssertGreaterThan(session.resetGeneration, previousReset, "resetGeneration must advance to abort mounted recognisers")
+        XCTAssertTrue(session.canOpenOnTap(now: now, cooldown: 0.35), "ordinary tap must be restored immediately after cancellation")
+
+        // A late `.changed` or `.ended` callback from the invalidated recogniser must produce no write and no stuck state.
+        XCTAssertFalse(session.updateMove(token: firstToken, eventID: "e1", translationWidth: 70, translationHeight: 80))
+        XCTAssertNil(session.endMove(
+            token: firstToken, eventID: "e1", translationWidth: 70, translationHeight: 80,
+            start: start, columnWidth: 70, hourHeight: 40, isReadOnly: false, calendar: calendar, now: now
+        ), "late callback after date-change cancellation must never trigger a move write")
+        XCTAssertFalse(session.isHandlingInteraction)
+        XCTAssertTrue(session.canOpenOnTap(now: now, cooldown: 0.35), "late callback must not impose a tap cooldown")
+
+        // Starting a newer interaction must not be reset or disturbed by an even later callback from the old token.
+        let secondToken = try XCTUnwrap(session.beginMove(eventID: "e2", isReadOnly: false, isEditorOpen: false))
+        XCTAssertNotEqual(firstToken, secondToken)
+        XCTAssertTrue(session.updateMove(token: secondToken, eventID: "e2", translationWidth: 0, translationHeight: 40))
+        XCTAssertNil(session.endMove(
+            token: firstToken, eventID: "e1", translationWidth: nil, translationHeight: nil,
+            start: start, columnWidth: 70, hourHeight: 40, isReadOnly: false, calendar: calendar, now: now
+        ))
+        XCTAssertEqual(session.activeEventID, "e2", "stale cancel/end must never reset a newer interaction")
+        XCTAssertEqual(session.translationHeight, 40)
+
+        let moved = try XCTUnwrap(session.endMove(
+            token: secondToken, eventID: "e2", translationWidth: 0, translationHeight: 40,
+            start: start, columnWidth: 70, hourHeight: 40, isReadOnly: false, calendar: calendar, now: now
+        ))
+        XCTAssertEqual(calendar.component(.hour, from: moved), 12)
+        XCTAssertFalse(session.isHandlingInteraction)
+        XCTAssertFalse(session.canOpenOnTap(now: now.addingTimeInterval(0.1), cooldown: 0.35), "normal move release keeps tap cooldown")
+    }
+
+    func testMoveSessionCancelsWhenRefreshRemovesDraggedEventOrBlockDisappears() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 18, hour: 11, minute: 0)))
+        let now = Date(timeIntervalSince1970: 1_797_240_000)
+
+        var session = JarvisCalendarEventMoveSession()
+        let token = try XCTUnwrap(session.beginMove(eventID: "dragged", isReadOnly: false, isEditorOpen: false))
+        XCTAssertTrue(session.updateMove(token: token, eventID: "dragged", translationWidth: 0, translationHeight: 80))
+
+        // Refresh keeping the dragged event in visible movable slots preserves the active drag.
+        XCTAssertFalse(session.reconcileVisibleTimedEvents(["dragged", "other"]))
+        XCTAssertEqual(session.activeEventID, "dragged")
+        XCTAssertTrue(session.isHandlingInteraction)
+
+        // Refresh removing the dragged event (deleted, moved off-window, all-day, or read-only) cancels immediately.
+        let resetBefore = session.resetGeneration
+        XCTAssertTrue(session.reconcileVisibleTimedEvents(["other"]))
+        XCTAssertFalse(session.isHandlingInteraction)
+        XCTAssertNil(session.activeEventID)
+        XCTAssertGreaterThan(session.resetGeneration, resetBefore)
+        XCTAssertTrue(session.canOpenOnTap(now: now, cooldown: 0.35))
+
+        // Late callback from removed block cannot commit a stale write.
+        XCTAssertNil(session.endMove(
+            token: token, eventID: "dragged", translationWidth: 0, translationHeight: 80,
+            start: start, columnWidth: 70, hourHeight: 40, isReadOnly: false, calendar: calendar, now: now
+        ))
+
+        // Active block `.onDisappear` also releases interaction cleanly without affecting a different active event.
+        let secondToken = try XCTUnwrap(session.beginMove(eventID: "other", isReadOnly: false, isEditorOpen: false))
+        XCTAssertFalse(session.handleBlockDisappear(eventID: "dragged"), "disappearance of an unrelated block must not cancel active drag")
+        XCTAssertEqual(session.activeEventID, "other")
+        XCTAssertTrue(session.handleBlockDisappear(eventID: "other"))
+        XCTAssertFalse(session.isHandlingInteraction)
+        XCTAssertNil(session.endMove(
+            token: secondToken, eventID: "other", translationWidth: 0, translationHeight: 40,
+            start: start, columnWidth: 70, hourHeight: 40, isReadOnly: false, calendar: calendar, now: now
+        ))
+
+        // Blank-slot hold interrupted by date change ignores late end so no unintended create fires.
+        let blankToken = try XCTUnwrap(session.beginBlankHold(isEditorOpen: false))
+        XCTAssertTrue(session.isHandlingInteraction)
+        XCTAssertTrue(session.cancelInteraction())
+        XCTAssertFalse(session.isHandlingInteraction)
+        XCTAssertFalse(session.isActiveBlankHold(token: blankToken))
+        XCTAssertFalse(session.endBlankHold(token: blankToken))
+    }
 }

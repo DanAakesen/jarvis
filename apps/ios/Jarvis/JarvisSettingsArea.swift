@@ -84,7 +84,9 @@ private enum JarvisSettingsGroupID: String, CaseIterable, Identifiable {
 private struct JarvisSettingsEntry: Identifiable {
     enum Action {
         case page(JarvisSettingsPageID)
+        case openProactiveSettings
         case memory
+        case calendar
         case minimiseWindows
         case unavailable
     }
@@ -103,14 +105,17 @@ struct JarvisSettingsArea: View {
     @Environment(\.jarvisDesign) private var design
 
     let client: JarvisSettingsClient?
-    var proactiveClient: JarvisProactiveClient?
+    var activityClient: JarvisClient? = nil
+    var fixtureMode = false
     @Binding var initialPage: JarvisSettingsPageID?
+    var onOpenProactiveSettings: () -> Void = {}
     let onSignedOut: () -> Void
 
     @State private var model: JarvisSettingsSaveModel
     @State private var search = ""
     @State private var openGroup: JarvisSettingsGroupID?
     @State private var memoryOpen = false
+    @State private var calendarOpen = false
     @State private var path: [JarvisSettingsPageID] = []
     @State private var loading = true
     @State private var loadError: JarvisSettingsClientError?
@@ -122,13 +127,17 @@ struct JarvisSettingsArea: View {
 
     init(
         client: JarvisSettingsClient?,
-        proactiveClient: JarvisProactiveClient? = nil,
+        activityClient: JarvisClient? = nil,
+        fixtureMode: Bool = false,
         initialPage: Binding<JarvisSettingsPageID?> = .constant(nil),
+        onOpenProactiveSettings: @escaping () -> Void = {},
         onSignedOut: @escaping () -> Void
     ) {
         self.client = client
-        self.proactiveClient = proactiveClient
+        self.activityClient = activityClient
+        self.fixtureMode = fixtureMode
         self._initialPage = initialPage
+        self.onOpenProactiveSettings = onOpenProactiveSettings
         self.onSignedOut = onSignedOut
         _model = State(initialValue: JarvisSettingsSaveModel(client: client, didSave: { await JarvisAppCache.invalidate(.settings) }))
     }
@@ -218,6 +227,7 @@ struct JarvisSettingsArea: View {
         .refreshable { await reload(force: true) }
         .jarvisMotion(.fast, value: openGroup)
         .jarvisMotion(.fast, value: memoryOpen)
+        .jarvisMotion(.fast, value: calendarOpen)
     }
 
     /// A change made in a row on this list that is not saved shows here with Retry, like on the pages.
@@ -268,19 +278,15 @@ struct JarvisSettingsArea: View {
                       action: .minimiseWindows),
                 .init(id: "memory", title: JarvisSettingsCopy.memory, note: JarvisSettingsCopy.memoryNote,
                       action: .memory, needsSettings: true),
-                .init(id: "proactive", title: JarvisSettingsCopy.proactive, note: JarvisSettingsCopy.proactiveNote,
-                      action: .page(.proactive)),
                 .init(id: "savedMemories", title: JarvisSettingsCopy.savedMemories, note: JarvisSettingsCopy.savedMemoriesNote,
                       action: .page(.savedMemories)),
+                .init(id: "calendar", title: "Calendar", note: "Work calendar address, private mirroring and alerts",
+                      action: .calendar, needsSettings: true),
             ]
         case .models:
             [
                 .init(id: "models", title: JarvisSettingsCopy.groupModels, note: JarvisSettingsCopy.modelsNote,
-                      value: model.string("jarvis.model"), action: .page(.models), needsSettings: true),
-                .init(id: "roleModels", title: JarvisSettingsCopy.roleModels, note: JarvisSettingsCopy.roleModelsNote,
-                      action: .page(.roleModels), needsSettings: true),
-                .init(id: "deployments", title: JarvisSettingsCopy.modelDeployments, note: JarvisSettingsCopy.deploymentsNote,
-                      action: .page(.deployments)),
+                      action: .page(.models)),
                 .init(id: "limits", title: JarvisSettingsCopy.limits, note: JarvisSettingsCopy.limitsNote,
                       action: .page(.limits), needsSettings: true),
             ]
@@ -306,8 +312,6 @@ struct JarvisSettingsArea: View {
                       action: .page(.appearance), needsSettings: true),
                 .init(id: "notifications", title: JarvisSettingsCopy.notifications, note: JarvisSettingsCopy.notificationsNote,
                       action: .page(.notifications)),
-                .init(id: "location", title: JarvisSettingsCopy.location, note: JarvisSettingsCopy.locationNote,
-                      action: .page(.location)),
                 .init(id: "appleHealth", title: JarvisSettingsCopy.appleHealth, note: JarvisSettingsCopy.appleHealthNote,
                       action: .page(.healthCredential)),
             ]
@@ -337,7 +341,7 @@ struct JarvisSettingsArea: View {
                 } else {
                     groupHeader(group, note: group.note, count: items.count, isOpen: isOpen, value: nil, showsWarning: false) {
                         openGroup = isOpen ? nil : group
-                        if isOpen { memoryOpen = false }
+                        if isOpen { memoryOpen = false; calendarOpen = false }
                     }
                     if isOpen {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
@@ -417,6 +421,15 @@ struct JarvisSettingsArea: View {
                 title: entry.title, note: entry.note, value: entry.value, isDisabled: blocked, showsDivider: showsDivider,
                 identifier: "settings.row.\(entry.id)"
             ) { path.append(id) }
+        case .openProactiveSettings:
+            JarvisSettingsNavRow(
+                title: entry.title, note: entry.note, value: entry.value,
+                showsChevron: true, showsDivider: showsDivider,
+                identifier: "settings.row.\(entry.id)"
+            ) {
+                search = ""
+                onOpenProactiveSettings()
+            }
         case .memory:
             JarvisSettingsNavRow(
                 title: entry.title, note: entry.note, isDisabled: blocked, showsChevron: false, showsDivider: showsDivider,
@@ -426,6 +439,19 @@ struct JarvisSettingsArea: View {
             if memoryOpen {
                 JarvisSettingsInPlaceBox {
                     JarvisSettingsMemoryRows(model: model, language: language)
+                }
+                .jarvisPadding(.horizontal, .medium)
+                .jarvisPadding(.bottom, .medium)
+            }
+        case .calendar:
+            JarvisSettingsNavRow(
+                title: entry.title, note: entry.note, isDisabled: blocked, showsChevron: false, showsDivider: showsDivider,
+                identifier: "settings.row.calendar"
+            ) { calendarOpen.toggle() }
+            .accessibilityValue(calendarOpen ? "Expanded" : "Collapsed")
+            if calendarOpen {
+                JarvisSettingsInPlaceBox {
+                    JarvisSettingsCalendarRows(model: model, language: language)
                 }
                 .jarvisPadding(.horizontal, .medium)
                 .jarvisPadding(.bottom, .medium)
@@ -447,11 +473,19 @@ struct JarvisSettingsArea: View {
             + [JarvisSettingsEntry(id: "account", title: JarvisSettingsCopy.groupAccount, note: accountNote, action: .page(.account))]
         let ids = JarvisSettingsLogic.filter(
             all.map(\.id),
-            labels: Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0.title) }),
+            labels: Dictionary(uniqueKeysWithValues: all.map { ($0.id, [$0.title, $0.note ?? ""].joined(separator: " ")) }),
             query: search,
             language: language
         )
-        let matches = ids.compactMap { id in all.first(where: { $0.id == id }) }
+        let redirect = JarvisSettingsLogic.matchesProactiveRedirect(query: search, language: language)
+            ? [JarvisSettingsEntry(
+                id: "proactiveRedirect",
+                title: JarvisSettingsCopy.proactiveSearchTitle,
+                note: JarvisSettingsCopy.proactiveSearchNote,
+                action: .openProactiveSettings
+            )]
+            : []
+        let matches = ids.compactMap { id in all.first(where: { $0.id == id }) } + redirect
         if matches.isEmpty {
             Text(JarvisSettingsCopy.noMatch)
                 .font(JarvisFont.font(size: 14))
@@ -490,29 +524,26 @@ struct JarvisSettingsArea: View {
         case .instructions:
             JarvisSettingsInstructionsPage(model: model, language: language)
         case .models:
-            JarvisSettingsModelsPage(model: model, language: language) { path.append($0) }
+            modelsPage(initialSection: .models)
         case .roleModels:
-            JarvisSettingsRoleModelsPage(model: model, language: language)
+            modelsPage(initialSection: .roleModels)
         case .limits:
             JarvisSettingsLimitsPage(model: model, language: language)
         case .factory:
-            JarvisSettingsFactoryPage(model: model, language: language) { path.append($0) }
+            JarvisSettingsFactoryPage(
+                model: model, language: language,
+                factoryClient: activityClient.map { JarvisFactoryClient(client: $0) }
+            ) { path.append($0) }
         case .appearance:
             JarvisSettingsAppearancePage(
                 model: model, language: language, startsCustom: debugState == "appearance-custom",
                 onFailure: noteResourceFailure
-            )
-        case .proactive:
-            JarvisSettingsProactivePage(
-                client: proactiveClient, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure
             )
         case .account:
             JarvisSettingsAccountPage(
                 model: model, language: language, signingOut: signingOut, signOutError: signOutError,
                 startsConfirming: debugState == "signout-confirm"
             ) { allDevices in Task { await signOut(allDevices: allDevices) } }
-        case .location:
-            JarvisSettingsLocationPage(proactiveClient: proactiveClient, language: language)
         case .notifications:
             JarvisSettingsNotificationsPage()
         case .savedMemories:
@@ -530,10 +561,34 @@ struct JarvisSettingsArea: View {
         case .healthCredential:
             JarvisHealthCredentialView(client: client, language: language, onFailure: noteResourceFailure)
         case .deployments:
-            JarvisDeploymentsSettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
+            modelsPage(initialSection: .deployments)
         case .newDeployment:
-            JarvisNewDeploymentView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
+            modelsPage(initialSection: .deployments, startsDetailedRequest: true)
         }
+    }
+
+    private func modelsPage(
+        initialSection: JarvisSettingsModelsPage.Section,
+        startsDetailedRequest: Bool = false
+    ) -> some View {
+        JarvisSettingsModelsPage(
+            model: model,
+            language: language,
+            initialSection: initialSection,
+            startsDetailedRequest: startsDetailedRequest,
+            client: client,
+            activityClient: activityClient,
+            fixtureMode: fixtureMode,
+            onFailure: noteResourceFailure,
+            onRefreshSettings: {
+                await JarvisAppCache.invalidate(.settings)
+                await reload(force: true)
+            },
+            onEnsureSettingsFresh: {
+                await reload(force: false)
+            },
+            onOpen: { path.append($0) }
+        )
     }
 
     // MARK: Loading
@@ -636,7 +691,10 @@ struct JarvisSettingsArea: View {
         case "memory":
             openGroup = .jarvis
             memoryOpen = true
-        case "proactive": path = [.proactive]
+        case "calendar":
+            openGroup = .jarvis
+            calendarOpen = true
+        case "proactive", "location": onOpenProactiveSettings()
         case "appearance", "appearance-custom": path = [.appearance]
         case "models": path = [.models]
         case "instructions": path = [.instructions]

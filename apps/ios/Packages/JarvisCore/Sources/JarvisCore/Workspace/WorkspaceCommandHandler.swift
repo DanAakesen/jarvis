@@ -55,6 +55,20 @@ public enum WorkspaceCommandInterpreter {
             }
             do {
                 let view = try decoder.decode(GeneratedView.self, from: JSONEncoder().encode(value))
+                // Dan: plain prose never opens a window, in Voice or Chat. The refusal tells Jarvis to say it or give it
+                // as an ordinary answer instead, so nothing is lost and nothing is shown twice.
+                if view.isPlainProse {
+                    return .refused(reason: JarvisWorkspaceLocalization.string(.plainProse, language: language))
+                }
+                // A renderer or version this build cannot draw would only show an "unsupported" placeholder while the
+                // server believes the visual was displayed, so nothing would be shown or said. Refusing lets the
+                // server fall back to the Chat archive and lets Jarvis answer instead.
+                switch view {
+                case .unknown, .unsupportedVersion:
+                    return .refused(reason: JarvisWorkspaceLocalization.string(.unsupportedViewKind, language: language))
+                default:
+                    break
+                }
                 return .supported(.present(viewId: viewId, view: view))
             } catch {
                 return .error(reason: JarvisWorkspaceLocalization.string(.validationFailed, language: language))
@@ -108,6 +122,7 @@ public struct WorkspaceCommandProcessor: Sendable {
         command: WorkspaceCommand,
         expiresAtMilliseconds: Int64,
         trustedBlobHost: String?,
+        sessionId: String? = nil,
         using client: JarvisWorkspaceClient,
         apply: @escaping @Sendable (WorkspaceCommand, String?) async -> WorkspaceCommandResult
     ) async throws {
@@ -117,7 +132,8 @@ public struct WorkspaceCommandProcessor: Sendable {
             try await client.acknowledge(
                 commandId: command.commandId,
                 expiresAtMilliseconds: expiresAtMilliseconds,
-                applied: true
+                applied: true,
+                sessionId: sessionId
             )
         case .refused(let reason):
             try await client.acknowledge(
@@ -125,7 +141,8 @@ public struct WorkspaceCommandProcessor: Sendable {
                 expiresAtMilliseconds: expiresAtMilliseconds,
                 applied: false,
                 outcome: .refused,
-                reason: reason
+                reason: reason,
+                sessionId: sessionId
             )
         case .error(let reason):
             try await client.acknowledge(
@@ -133,7 +150,8 @@ public struct WorkspaceCommandProcessor: Sendable {
                 expiresAtMilliseconds: expiresAtMilliseconds,
                 applied: false,
                 outcome: .error,
-                reason: reason
+                reason: reason,
+                sessionId: sessionId
             )
         }
     }

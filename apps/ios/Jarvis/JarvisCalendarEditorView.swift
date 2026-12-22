@@ -3,6 +3,7 @@ import SwiftUI
 
 /// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in the
 /// day view and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
+/// A new event always shows every field, wherever it was started, the same as Agenda's Create (build 191).
 struct JarvisCalendarEditorBox: View {
     let session: JarvisCalendarEditSession
     let model: JarvisCalendarModel
@@ -48,6 +49,7 @@ struct JarvisCalendarEditorBox: View {
         .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1))
         .environment(\.calendar, session.calendar)
         .environment(\.timeZone, session.calendar.timeZone)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.editor")
         .task(id: session.occurrence.id) { await session.load() }
         .sheet(isPresented: $showsCalendarPicker) {
@@ -90,7 +92,7 @@ struct JarvisCalendarEditorBox: View {
                                message: "Change the event where it was made.")
             HStack {
                 Spacer()
-                JarvisLabelledButton(title: "Done", isCompact: true, role: .primary) {
+                JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isCompact: true, role: .primary) {
                     Task { await model.closeEditor() }
                 }
             }
@@ -154,7 +156,7 @@ struct JarvisCalendarEditorBox: View {
             whenRows.jarvisTypeBoundary()
             if session.showsRepeat { repeatRows.jarvisTypeBoundary() } else { reminderRow.jarvisTypeBoundary() }
             calendarRow.jarvisTypeBoundary()
-            if !isShort || showsMore {
+            if !isShort || showsMore || session.isNew {
                 Group {
                     placeField
                     busyRow
@@ -636,7 +638,7 @@ struct JarvisCalendarEditorBox: View {
                 isBad: true
             )
         }
-        if session.draftStored, session.failure == nil, session.conflict == nil, !session.deletedOnServer {
+        if session.draftStored, !session.isNew, session.failure == nil, session.conflict == nil, !session.deletedOnServer {
             JarvisInlineTag(title: "Kept on this phone, waiting to be sent", isAccent: true)
         }
         if let latest = session.conflict {
@@ -683,12 +685,16 @@ struct JarvisCalendarEditorBox: View {
                 } message: {
                     Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
                 }
-                JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
-                    model.closeEditorKeepingDraft()
+                // A new event has nothing in the calendar to keep: Discard changes or Done are the only exits.
+                if !session.isNew {
+                    JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
+                        model.closeEditorKeepingDraft()
+                    }
                 }
             } else if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
                 || session.invalid != nil || session.scopeNotice != nil {
-                JarvisTextButton(title: "Close without saving", identifier: "calendar.editor.discard") {
+                JarvisTextButton(title: session.isNew ? "Discard changes" : "Close without saving",
+                                 identifier: "calendar.editor.discard") {
                     model.closeEditorDiscarding()
                 }
             }

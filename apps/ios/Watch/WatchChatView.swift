@@ -1,9 +1,10 @@
 import JarvisCore
 import SwiftUI
 
-/// Chat: your words in right-aligned bubbles, Jarvis's replies as plain text, and a capsule at the bottom with the
-/// Dictate pill and the Talk and Write rings. The composer has no caret mode on the Watch: its lights are still while
-/// it waits and sweep while a reply is on its way.
+/// Chat: your words in right-aligned bubbles, Jarvis's replies as plain text, and at the bottom the Dictate pill
+/// with the Talk and Write rings. Write opens the system input; a draft is a native text field with Send, so it can
+/// be changed and nothing is sent by itself. A capsule with the composer lights encloses only dictation and a draft
+/// on its way.
 struct WatchChatView: View {
     @EnvironmentObject private var model: WatchModel
     @EnvironmentObject private var connection: WatchConnection
@@ -292,9 +293,10 @@ struct WatchChatView: View {
         }
     }
 
-    /// The capsule: Dictate with the Talk and Write rings, or the draft with Send, or the dictation with Stop.
+    /// Dictate with the Talk and Write rings, or the draft with Send, or the dictation with Stop.
     private var bar: some View {
-        HStack(alignment: .bottom, spacing: CGFloat(WatchDesignMetrics.gap)) {
+        let enclosed = model.dictationState != .idle || (hasDraft && model.busy)
+        return HStack(alignment: .bottom, spacing: CGFloat(WatchDesignMetrics.gap)) {
             switch model.dictationState {
             case .idle:
                 if hasDraft { draftContent } else { idleContent }
@@ -304,8 +306,12 @@ struct WatchChatView: View {
         }
         .padding(CGFloat(WatchDesignMetrics.rowPaddingVertical))
         .frame(maxWidth: .infinity)
-        .background(WatchColor.surfaceRaised, in: Capsule())
-        .overlay { WatchComposerLights(isWorking: model.busy, isAnimated: lightsAnimated) }
+        .background {
+            if enclosed { Capsule().fill(WatchColor.surfaceRaised) }
+        }
+        .overlay {
+            if enclosed { WatchComposerLights(isWorking: model.busy, isAnimated: lightsAnimated) }
+        }
     }
 
     private var lightsAnimated: Bool {
@@ -327,17 +333,16 @@ struct WatchChatView: View {
 
     @ViewBuilder
     private var draftContent: some View {
-        // The text sizes the capsule. The native field over it handles the tap and opens the keyboard.
-        Text(verbatim: model.draft)
+        // The system field: tapping it opens the input with this text, and Cancel there leaves it as it was.
+        TextField("Message", text: $model.draft, axis: .vertical)
+            .lineLimit(1...3)
             .watchType(.body)
             .foregroundStyle(WatchColor.ink)
-            .lineLimit(3)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.leading, CGFloat(WatchDesignMetrics.rowPaddingHorizontal))
-            .padding(.vertical, CGFloat(WatchDesignMetrics.gap))
-            .frame(maxWidth: .infinity, minHeight: CGFloat(WatchDesignMetrics.ringButton), alignment: .leading)
-            .accessibilityHidden(true)
-            .overlay { draftField.frame(maxWidth: .infinity, maxHeight: .infinity) }
+            .focused($editingDraft)
+            .disabled(composerDisabled)
+            .accessibilityLabel("Edit message")
+            .accessibilityFocused($messageFocused)
+            .accessibilityIdentifier("watch.chat.editDraft")
         trailingSlot
     }
 
@@ -351,28 +356,15 @@ struct WatchChatView: View {
                     Task { await model.send() }
                 }
             } else {
-                ZStack {
+                WatchWriteLink(isEnabled: !composerDisabled, identifier: "watch.chat.editDraft",
+                               write: { model.draft = $0 }) {
                     WatchRingLabel(icon: .pencil)
-                    draftField.frame(width: CGFloat(WatchDesignMetrics.ringButton),
-                                     height: CGFloat(WatchDesignMetrics.ringButton))
                 }
-                .opacity(composerDisabled ? WatchDesignMetrics.disabledOpacity : 1)
+                .accessibilityFocused($messageFocused)
             }
         }
         .frame(width: CGFloat(WatchDesignMetrics.ringButton), height: CGFloat(WatchDesignMetrics.ringButton))
         .watchSendPulse(sends)
-    }
-
-    private var draftField: some View {
-        TextField("Message", text: $model.draft, axis: .vertical)
-            .textFieldStyle(.plain)
-            .focused($editingDraft)
-            .mask { Color.clear }
-            .contentShape(Rectangle())
-            .disabled(composerDisabled)
-            .accessibilityLabel(hasDraft ? "Edit message" : "Write")
-            .accessibilityFocused($messageFocused)
-            .accessibilityIdentifier("watch.chat.editDraft")
     }
 
     @ViewBuilder

@@ -39,13 +39,7 @@ public struct WatchTaskEditorRecord: Codable, Equatable, Sendable {
     public init(editing task: VaultTask, selectedDue: Date? = nil) {
         schemaVersion = 1
         kind = .edit
-        var value = WatchTaskDraft()
-        value.mode = .manual
-        value.fields = .init(
-            text: task.text, scope: task.scope, due: task.dueDate, time: task.dueTime,
-            priority: task.priority, notes: task.notes ?? ""
-        )
-        draft = value
+        draft = WatchTaskDraft(editing: task)
         submissions = .init()
         source = task
         update = nil

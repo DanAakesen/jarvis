@@ -1,4 +1,5 @@
 import JarvisCore
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -10,6 +11,7 @@ import UIKit
 struct JarvisSettingsAppearancePage: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage(JarvisOpening.enabledKey) private var openingEnabled = true
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var backgroundMotion = true
 
@@ -39,7 +41,22 @@ struct JarvisSettingsAppearancePage: View {
     @State private var savedAt: Date?
     @State private var editTask: Task<Void, Never>?
     @State private var syncTask: Task<Void, Never>?
+    @State private var pickingBackdropPhoto = false
+    @State private var pickedBackdropPhoto: PhotosPickerItem?
+    @State private var backdropUpload: BackdropUpload = .idle
+    @State private var backdropUploadTask: Task<Void, Never>?
+    @State private var backdropCandidate: BackdropCandidate?
     private let startsNewTheme: Bool
+
+    /// A picture upload is its own step: nothing about the saved backdrop changes until it has succeeded.
+    private enum BackdropUpload: Equatable { case idle, reading, uploading, failed(String) }
+
+    /// A chosen photo, ready to send and shown in a sample first. It is only on this phone until "Use this picture".
+    private struct BackdropCandidate {
+        let id = UUID()
+        let data: Data
+        let picture: JarvisBackdropPicture
+    }
 
     /// The server defaults (`appearanceDefaults` in the shared contract).
     private enum Default {
@@ -121,15 +138,25 @@ struct JarvisSettingsAppearancePage: View {
     // MARK: Body
 
     var body: some View {
-        JarvisSettingsPage(title: JarvisSettingsCopy.appearance, model: nil, onLeave: { flushEdits() }) {
+        JarvisSettingsPage(title: JarvisSettingsCopy.appearance, model: nil, onLeave: {
+            backdropUploadTask?.cancel()
+            flushEdits()
+        }) {
             themePanel
             modePanel
             dialsPanel
             switchesPanel
+            backdropPanel
             noticeLine
             resetPanel
         }
         .jarvisMotion(.fast, value: editor)
+        .photosPicker(isPresented: $pickingBackdropPhoto, selection: $pickedBackdropPhoto, matching: .images)
+        .onChange(of: pickedBackdropPhoto) { _, item in
+            guard let item else { return }
+            pickedBackdropPhoto = nil
+            backdropUploadTask = Task { await readBackdropPhoto(item) }
+        }
         .onAppear { if startsNewTheme, editor == nil { startNewTheme() } }
     }
 
@@ -354,6 +381,233 @@ struct JarvisSettingsAppearancePage: View {
         }
     }
 
+    // MARK: Backdrop
+
+    private var backdropChoice: String { value("backdrop")?.stringValue ?? "dots" }
+    private var savedBackdropPicture: String? {
+        value("backdrop-image")?.stringValue.flatMap { JarvisBackdropRules.isRevision($0) ? $0 : nil }
+    }
+    private var themeMode: JarvisThemeMode { colorScheme == .dark ? .dark : .light }
+
+    /// Older servers do not know the backdrop: the controls stay off until the registry lists it.
+    private var canEditBackdrop: Bool { canEdit && registry?["backdrop"] != nil }
+    /// Only a registry that has been read and does not list the backdrop is an older server; before that the controls
+    /// are off without a reason, as every other control is.
+    private var serverLacksBackdrop: Bool { registry != nil && registry?["backdrop"] == nil }
+
+    private var backdropColour: String {
+        if let hex = value("backdrop-color")?.stringValue, JarvisBackdropRules.isColor(hex) { return hex.uppercased() }
+        return themeMode == .dark ? "#2A2523" : "#EAE4DF"
+    }
+
+    private var backdropFailure: String? {
+        if case .failed(let message) = backdropUpload { return message }
+        return nil
+    }
+
+    /// The colour as it is drawn when it would make the text hard to read, so the owner sees why it looks different.
+    private var backdropAdjustment: String? {
+        guard let shown = JarvisBackdropRules.readableColor(backdropColour, mode: themeMode), shown != backdropColour else { return nil }
+        return JarvisSettingsCopy.backdropShownAs(shown)
+    }
+
+    private var backdropPanel: some View {
+        let isUploading = backdropUpload == .uploading
+        let isBusy = isUploading || backdropUpload == .reading
+        let isLost = savedBackdropPicture.map { JarvisBackdropPictures.shared.unavailable == $0 } ?? false
+        return JarvisSettingsGroupPanel(title: "") {
+            JarvisSettingsChoiceRow(
+                title: JarvisSettingsCopy.backdrop,
+                note: serverLacksBackdrop ? JarvisSettingsCopy.backdropServerLacks : JarvisSettingsCopy.backdropNote,
+                options: [(value: "dots", title: JarvisSettingsCopy.backdropDots),
+                          (value: "color", title: JarvisSettingsCopy.backdropColourChoice),
+                          (value: "image", title: JarvisSettingsCopy.backdropPicture)],
+                selection: backdropCandidate == nil ? backdropChoice : "image",
+                isUnsaved: isUnsaved("backdrop", "backdrop-color", "backdrop-image"),
+                isDisabled: !canEditBackdrop || isBusy, showsDivider: false,
+                identifier: "settings.appearance.backdrop"
+            ) { chooseBackdrop($0) }
+            if backdropChoice == "color" && backdropCandidate == nil {
+                JarvisSettingsRow(
+                    title: JarvisSettingsCopy.backdropColour, note: backdropAdjustment,
+                    isUnsaved: isUnsaved("backdrop-color"), trailingFills: true
+                ) {
+                    HStack(spacing: theme.spacing.small) {
+                        JarvisSettingsHueStrip(title: JarvisSettingsCopy.backdropColour, hex: backdropColour,
+                                               isDisabled: !canEditBackdrop) {
+                            change(["backdrop-color": .string($0)], delayed: true)
+                        }
+                        JarvisSettingsHexField(title: JarvisSettingsCopy.backdropColour, hex: backdropColour,
+                                               isDisabled: !canEditBackdrop) {
+                            change(["backdrop-color": .string($0)])
+                        }
+                    }
+                }
+            }
+            if let candidate = backdropCandidate {
+                JarvisSettingsRow(
+                    title: JarvisSettingsCopy.backdropCandidate,
+                    note: isUploading ? JarvisSettingsCopy.backdropUploading : JarvisSettingsCopy.backdropCandidateNote,
+                    error: backdropFailure, trailingFills: true
+                ) {
+                    HStack(spacing: theme.spacing.small) {
+                        JarvisLabelledButton(
+                            title: JarvisSettingsCopy.backdropUse, identifier: "settings.appearance.backdrop.use",
+                            isBusy: isUploading, isDisabled: !canEditBackdrop, isCompact: true, role: .primary
+                        ) { useBackdropCandidate() }
+                        JarvisLabelledButton(
+                            title: JarvisSettingsCopy.backdropCancel, identifier: "settings.appearance.backdrop.cancel",
+                            isDisabled: isUploading, isCompact: true, role: .ghost
+                        ) { cancelBackdropCandidate() }
+                    }
+                }
+                backdropSampleRow(candidate.picture)
+            } else if backdropChoice == "image" || savedBackdropPicture != nil || backdropUpload != .idle {
+                JarvisSettingsRow(
+                    title: JarvisSettingsCopy.backdropPicture,
+                    note: backdropUpload == .reading ? JarvisSettingsCopy.backdropReading
+                        : isLost ? JarvisSettingsCopy.backdropNotLoaded : JarvisSettingsCopy.backdropPictureNote,
+                    isUnsaved: isUnsaved("backdrop-image"), error: backdropFailure, trailingFills: true
+                ) {
+                    HStack(spacing: theme.spacing.small) {
+                        JarvisLabelledButton(
+                            title: savedBackdropPicture == nil ? JarvisSettingsCopy.backdropChoose : JarvisSettingsCopy.backdropReplace,
+                            systemImage: "photo", identifier: "settings.appearance.backdrop.choose",
+                            isBusy: isBusy, isDisabled: !canEditBackdrop, isCompact: true
+                        ) { pickingBackdropPhoto = true }
+                        if savedBackdropPicture != nil {
+                            JarvisLabelledButton(
+                                title: JarvisSettingsCopy.backdropRemove, identifier: "settings.appearance.backdrop.remove",
+                                isDisabled: !canEditBackdrop || isBusy, isCompact: true, role: .ghost
+                            ) { removeBackdropPicture() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Text as it will look on the picture, with the layer the picture gets in the real page. It is the owner's check
+    /// before the picture is uploaded and saved.
+    private func backdropSampleRow(_ picture: JarvisBackdropPicture) -> some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
+        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                Text(JarvisSettingsCopy.backdropSample)
+                    .font(JarvisFont.font(size: 14, weight: .medium)).foregroundStyle(palette.ink)
+                Text(JarvisSettingsCopy.backdropSampleNote)
+                    .font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkMuted)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            JarvisBackdropPictureView(picture: picture, mode: themeMode, scrim: JarvisBackdropRules.scrimOpacity(mode: themeMode))
+                .background(palette.page)
+                .frame(maxWidth: .infinity, minHeight: JarvisSettingsLayout.backdropSample, maxHeight: JarvisSettingsLayout.backdropSample)
+                .overlay(alignment: .topLeading) {
+                    VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                        Text(JarvisSettingsCopy.backdropSampleHeading)
+                            .font(JarvisFont.font(size: 14, weight: .semibold)).foregroundStyle(palette.ink)
+                        Text(JarvisSettingsCopy.backdropSampleSecondary)
+                            .font(JarvisFont.font(size: 13)).foregroundStyle(palette.inkMuted)
+                        Text(JarvisSettingsCopy.backdropSampleQuiet)
+                            .font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+                    }
+                    .padding(theme.spacing.medium)
+                }
+                .clipShape(shape)
+                .overlay { shape.strokeBorder(palette.line, lineWidth: 1) }
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, theme.spacing.large)
+        .padding(.vertical, theme.spacing.small)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .top) { JarvisDivider() }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func chooseBackdrop(_ mode: String) {
+        guard canEditBackdrop, backdropUpload != .uploading, backdropUpload != .reading else { return }
+        if backdropCandidate != nil {
+            // The sample is not saved; choosing another kind drops it, and "Picture" keeps it.
+            guard mode != "image" else { return }
+            cancelBackdropCandidate()
+            if mode == backdropChoice { return }
+        } else if mode == backdropChoice {
+            return
+        }
+        switch mode {
+        case "color":
+            change(["backdrop": .string("color"), "backdrop-color": .string(backdropColour)])
+        case "image":
+            // A picture is chosen first and saved with the choice; until it is uploaded the saved backdrop stays.
+            if savedBackdropPicture == nil { pickingBackdropPhoto = true } else { change(["backdrop": .string("image")]) }
+        default:
+            change(["backdrop": .string("dots")])
+        }
+    }
+
+    private func removeBackdropPicture() {
+        guard canEditBackdrop, savedBackdropPicture != nil else { return }
+        var fields: [String: JarvisSettingsValue] = ["backdrop-image": .null]
+        if backdropChoice == "image" { fields["backdrop"] = .string("dots") }
+        backdropUpload = .idle
+        change(fields)
+    }
+
+    /// Reads the chosen photo and shows it in the sample. Nothing is sent and nothing saved: the saved backdrop stays.
+    private func readBackdropPhoto(_ item: PhotosPickerItem) async {
+        backdropUpload = .reading
+        guard let raw = try? await item.loadTransferable(type: Data.self),
+              let data = await JarvisBackdropPhoto.prepared(raw),
+              let image = UIImage(data: data) else {
+            if !Task.isCancelled { backdropUpload = .failed(JarvisSettingsCopy.backdropUnreadable) }
+            return
+        }
+        if Task.isCancelled { return }
+        backdropCandidate = BackdropCandidate(data: data, picture: JarvisBackdropPicture(image))
+        backdropUpload = .idle
+    }
+
+    private func cancelBackdropCandidate() {
+        backdropUploadTask?.cancel()
+        backdropCandidate = nil
+        backdropUpload = .idle
+    }
+
+    private func useBackdropCandidate() {
+        guard canEditBackdrop, backdropUpload == .idle || backdropFailure != nil, let candidate = backdropCandidate else { return }
+        backdropUploadTask = Task { await uploadBackdrop(candidate) }
+    }
+
+    /// Uploads the sampled photo and only then saves it as the backdrop. Any failure leaves the saved choice untouched
+    /// and the photo in the sample, so the owner can try again.
+    private func uploadBackdrop(_ candidate: BackdropCandidate) async {
+        guard let client = model.client else {
+            backdropUpload = .failed(JarvisSettingsCopy.backdropOffline)
+            return
+        }
+        backdropUpload = .uploading
+        do {
+            let uploaded = try await client.uploadBackdropPicture(candidate.data)
+            try Task.checkCancellation()
+            guard JarvisBackdropPictures.shared.store(revision: uploaded.revision, data: candidate.data) else {
+                backdropUpload = .failed(JarvisSettingsCopy.backdropUnreadable)
+                return
+            }
+            backdropUpload = .idle
+            backdropCandidate = nil
+            change(["backdrop-image": .string(uploaded.revision), "backdrop": .string("image")])
+        } catch is CancellationError {
+            backdropUpload = .idle
+        } catch JarvisBackdropError.refused(let sentence) {
+            backdropUpload = .failed(sentence)
+        } catch let failure as JarvisSettingsClientError where [.offline, .timedOut, .unavailable].contains(failure) {
+            backdropUpload = .failed(JarvisSettingsCopy.backdropOffline)
+        } catch {
+            backdropUpload = .failed(JarvisSettingsCopy.backdropFailed)
+        }
+    }
+
     // MARK: Reset
 
     /// The server defaults for every look and motion value, and the default theme.
@@ -367,6 +621,11 @@ struct JarvisSettingsAppearancePage: View {
         fields["motion"] = .string(Default.motion)
         fields["background"] = .string(Default.background)
         fields["theme-id"] = .null
+        // Back to the dotted page; the stored picture stays, so choosing it again needs no new upload.
+        if registry?["backdrop"] != nil {
+            fields["backdrop"] = .string("dots")
+            fields["backdrop-color"] = .null
+        }
         if let pair = JarvisThemeID.orange.storedPair {
             fields["accent"] = .string(pair.primary)
             fields["accent-secondary"] = .string(pair.secondary)
@@ -528,6 +787,7 @@ struct JarvisSettingsAppearancePage: View {
             try await JarvisNativeAppearance.shared.sync(client)
             savedAt = Date()
             notice = .synced
+            await JarvisNativeAppearance.shared.syncBackdropPicture(client)
         } catch let failure as JarvisSettingsClientError where [.offline, .timedOut, .unavailable].contains(failure) {
             notice = .phoneOnly
         } catch let refusal as JarvisAppearanceRefusal {

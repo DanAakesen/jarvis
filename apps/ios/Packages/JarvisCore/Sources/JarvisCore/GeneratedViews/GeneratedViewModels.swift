@@ -266,11 +266,21 @@ public struct GeneratedChartPoint: Codable, Equatable, Sendable {
 
     public let x: Coordinate
     public let y: Double
+
+    public init(x: Coordinate, y: Double) {
+        self.x = x
+        self.y = y
+    }
 }
 
 public struct GeneratedChartSeries: Codable, Equatable, Sendable {
     public let name: String
     public let points: [GeneratedChartPoint]
+
+    public init(name: String, points: [GeneratedChartPoint]) {
+        self.name = name
+        self.points = points
+    }
 }
 
 public struct GeneratedChartData: Codable, Equatable, Sendable {
@@ -282,6 +292,11 @@ public struct GeneratedChartData: Codable, Equatable, Sendable {
 
     public let kind: Kind
     public let series: [GeneratedChartSeries]
+
+    public init(kind: Kind, series: [GeneratedChartSeries]) {
+        self.kind = kind
+        self.series = series
+    }
 }
 
 public struct GeneratedTaskCardData: Codable, Equatable, Sendable {
@@ -352,6 +367,26 @@ public struct GeneratedViewEnvelope<Data: Codable & Equatable & Sendable>: Equat
 
 public enum GeneratedView: Codable, Equatable, Sendable {
     public static let supportedVersion = 1
+
+    /// Where the content came from and whether it is still being produced, partial or unavailable.
+    public var workspaceSource: GeneratedViewSource? {
+        switch self {
+        case .table(let value): value.source
+        case .list(let value): value.source
+        case .map(let value): value.source
+        case .detail(let value): value.source
+        case .text(let value): value.source
+        case .timeline(let value): value.source
+        case .chart(let value): value.source
+        case .taskCard(let value): value.source
+        case .status(let value): value.source
+        case .image(let value): value.source
+        case .htmlApp(let value): value.source
+        case .knowledgeGraph(let value): value.source
+        case .code(let value): value.source
+        case .unsupportedVersion, .unknown: nil
+        }
+    }
 
     case table(GeneratedViewEnvelope<GeneratedTableData>)
     case list(GeneratedViewEnvelope<GeneratedListData>)
@@ -555,6 +590,8 @@ public struct HtmlArtifact: Codable, Equatable, Sendable {
     public let sources: [HtmlArtifactSource]
     public let createdAt: String
     public let pinned: Bool
+    /// The version the server answered with, when it says so. Never guessed from the request.
+    public let version: Int?
 
     public init(from decoder: Decoder) throws {
         let raw = try JSONValue(from: decoder)
@@ -569,6 +606,7 @@ public struct HtmlArtifact: Codable, Equatable, Sendable {
             sources = decoded.sources
             createdAt = decoded.createdAt
             pinned = decoded.pinned
+            version = decoded.version
         } catch {
             throw GeneratedViewValidationError.invalid(path: "artifact", reason: "does not match the HTML artifact model")
         }
@@ -583,6 +621,7 @@ private struct ValidatedHtmlArtifact: Decodable {
     let sources: [HtmlArtifactSource]
     let createdAt: String
     let pinned: Bool
+    let version: Int?
 }
 
 private enum GeneratedViewValidator {
@@ -700,9 +739,15 @@ private enum GeneratedViewValidator {
         try checkKeys(
             artifact,
             path: "artifact",
-            allowed: ["id", "kind", "title", "html", "sources", "createdAt", "pinned"],
+            allowed: ["id", "kind", "title", "html", "sources", "createdAt", "pinned", "version"],
             required: ["id", "kind", "title", "html", "sources", "createdAt", "pinned"]
         )
+        if let version = artifact["version"] {
+            guard case .number(let number) = version, number >= 1, number <= 2_147_483_647,
+                  number.rounded() == number else {
+                throw invalid("artifact.version", "must be a positive integer")
+            }
+        }
         let id = try string(artifact["id"], path: "artifact.id", min: 1, max: 36)
         guard matches(uuidPattern, id) else { throw invalid("artifact.id", "must be a UUID") }
         guard try string(artifact["kind"], path: "artifact.kind", min: 1, max: 10) == "html" else {

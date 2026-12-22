@@ -8,7 +8,7 @@ enum JarvisControlPage: String, AppEnum {
 
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Jarvis page"
     static let caseDisplayRepresentations: [JarvisControlPage: DisplayRepresentation] = [
-        .voice: "Talk",
+        .voice: "Voice",
         .dictate: "Dictate",
     ]
 

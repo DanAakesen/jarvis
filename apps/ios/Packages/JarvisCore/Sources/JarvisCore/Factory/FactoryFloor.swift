@@ -158,7 +158,13 @@ public enum FactoryFloor {
         let rows = board.columns.flatMap { column in column.cards.map { FactoryFloorRow(column: column.id, card: $0) } }
         let running = rows.filter(\.isOnTheLine)
         let needs = rows.filter(\.needsYou)
-        let failing = needs.filter { $0.checks == .failed || $0.card.task?.latestSessionEndReason == FactorySessionEndReason.crashed.rawValue }
+        // Counted over every open card: a technical failure that needs no decision is still failing. A crash counts
+        // only while the task is stopped on it, so a restarted task does not.
+        let failing = rows.filter {
+            guard $0.column != .done, $0.card.task?.state != .cancelled else { return false }
+            return $0.checks == .failed || ($0.card.task?.state == .needsAttention
+                && $0.card.task?.latestSessionEndReason == FactorySessionEndReason.crashed.rawValue)
+        }
         // The board carries no merged flag, so a done card counts only when a pull request is linked to it and
         // its task was not cancelled; an issue closed by hand does not.
         let merged = rows.filter {
