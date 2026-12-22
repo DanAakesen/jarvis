@@ -3989,7 +3989,7 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
 
   async function enterWith(harness: Harness, device: LiveDevice, context: Context, version = 1) {
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    device.offer(offerSdp(1), context);
+    device.offer(offerSdp(version), context);
     await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
     const sessionId = harness.sid();
     await until(() => harness.service.attached(sessionId), 'the sideband');
@@ -5588,6 +5588,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       home.mode = 'ok';
       speakAsk(service, sessionId, 2, 'Never mind, what is next?', 2_000);
       await until(() => provider.runs.length === 1, 'the next spoken turn');
+      // The withheld question is not asked again behind Dan's back: the only turn PI ever got is the one he asked next, unbound.
+      expect(provider.runs[0]!.text).toBe('Never mind, what is next?');
       expect(provider.runs[0]!.homeBriefing).toBeUndefined();
       expect(notices(device)).toHaveLength(1);
     });
@@ -5616,6 +5618,27 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => provider.runs.length === 1, 'the typed turn');
       expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toMatchObject({ headline: 'Dentist' });
       expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
+    });
+
+    it('a typed press that meets a newer briefing is saved and told stale, is never run unbound, not even when the same press is sent again, and the call stays open', async () => {
+      const { home, port } = fakeHome();
+      const { provider, device } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      home.revision = 'rev-2';
+      device.sendTyped('What does that say?');
+      await device.waitFor(() => notices(device).length === 1 && device.typed.view().saved.length === 1, 'the notice and the saved receipt');
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'stale' }]);
+      device.sendRaw(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: typedId(1), text: 'What does that say?' }));
+      await quiet();
+      expect(provider.runs).toHaveLength(0);
+      expect(notices(device)).toHaveLength(1);
+      expect(device.closedWith()).toBeUndefined();
+
+      // Dan's own next press is a new question: it runs, without the briefing and without a second notice.
+      device.sendTyped('What is next today?');
+      await until(() => provider.runs.length === 1, 'the next typed turn');
+      expect(provider.runs[0]).toMatchObject({ text: 'What is next today?', homeBriefing: undefined });
+      expect(notices(device)).toHaveLength(1);
     });
 
     it('a call that named no briefing hands PI none and sends no notice, even where Home is available', async () => {
