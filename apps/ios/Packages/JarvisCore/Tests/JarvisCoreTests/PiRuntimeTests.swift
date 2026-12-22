@@ -405,7 +405,7 @@ final class PiRuntimeTests: XCTestCase {
         )
         try await client.start(accessToken: "a.b.c")
         await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"42"}"#)
-        let ending = Task { try await client.end() }
+        let ending = Task { try await VoiceCallEnd.end(client) }
         let sentEnd = await socket.waitForText(
             #"{"type":"jarvis.session.end"}"#,
             timeout: .seconds(1)
@@ -480,7 +480,7 @@ final class PiRuntimeTests: XCTestCase {
         )
         try await client.start(accessToken: "a.b.c")
         do {
-            try await client.end()
+            try await VoiceCallEnd.end(client)
             XCTFail("Expected the End send to fail")
         } catch {
             XCTAssertEqual(error as? VoiceProtocolError, .endFailed)
@@ -501,7 +501,7 @@ final class PiRuntimeTests: XCTestCase {
         await socket.waitUntilConnecting()
 
         do {
-            try await client.end()
+            try await VoiceCallEnd.end(client)
             XCTFail("Expected End during connection to fail")
         } catch {
             XCTAssertEqual(error as? VoiceProtocolError, .endFailed)
@@ -517,6 +517,12 @@ final class PiRuntimeTests: XCTestCase {
         let closeCodes = await socket.closeCodes()
         XCTAssertEqual(state, .failed)
         XCTAssertEqual(closeCodes, [1011, 1011])
+    }
+
+    /// The idle screen after a sign-in, and the screen after a failed start or a failed End, hold no call. End there
+    /// reported `endFailed` every time, so Dan could not leave Voice.
+    func testVoiceEndWithNoCallLeavesInsteadOfFailing() async throws {
+        try await VoiceCallEnd.end(nil)
     }
 
     func testWarmThrottleAllowsOneAttemptPerInterval() {

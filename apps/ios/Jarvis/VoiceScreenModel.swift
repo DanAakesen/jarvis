@@ -1080,7 +1080,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard !isEnding else { return }
         endedByDan = true
         // A start still waiting for the setting is over: its answer, when it comes, belongs to no call.
-        let cancelledResolution = startResolver.cancel()
+        startResolver.cancel()
         // Dan's End (or cancel) leaves with nothing staged: a start that was waiting takes no Home message.
         stagedHomeBriefing = nil
         if callModel == .live {
@@ -1100,13 +1100,6 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if backgroundTask != .invalid {
                 UIApplication.shared.endBackgroundTask(backgroundTask)
             }
-        }
-        // A refused start opened no call, so ending it is only leaving: there is nothing to end and nothing failed.
-        let cancelledStart = isStarting || cancelledResolution || startRefused
-        if startRefused {
-            startRefused = false
-            refusedStartDroppedHomeMessage = false
-            errorMessage = nil
         }
         sessionGeneration += 1
         isStarting = false
@@ -1131,17 +1124,18 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         updateLiveStream()
         closePhoto()
         sentMedia = []
-        if let endingClient {
-            do {
-                try await endingClient.end()
-            } catch {
-                await tearDownFailedEnd(error)
-                return
-            }
-        } else if voiceState != .ended && !cancelledStart {
-            await tearDownFailedEnd(VoiceProtocolError.endFailed)
+        do {
+            try await VoiceCallEnd.end(endingClient)
+        } catch {
+            await tearDownFailedEnd(error)
             return
         }
+        // Dan is leaving: nothing of a refused or failed start, or of an End that failed before, stays on the screen.
+        errorMessage = nil
+        microphoneDenied = false
+        signInRequired = false
+        startRefused = false
+        refusedStartDroppedHomeMessage = false
         returnToChatRequested = returnToChat
         liveActivitySessionID = nil
         connectionPresentationState = connectionPresentationMachine.apply(.ended)

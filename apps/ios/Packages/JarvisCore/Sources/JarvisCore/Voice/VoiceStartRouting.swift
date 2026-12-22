@@ -112,6 +112,16 @@ public enum VoiceFailureAction: Equatable, Sendable {
     }
 }
 
+/// Dan's End on a Realtime call.
+public enum VoiceCallEnd {
+    /// Ends the call that is held. With none there is nothing to tear down and nothing that can fail, so End only
+    /// leaves: the screen rests after a sign-in, a start failed, or an earlier End or teardown released the call.
+    /// Only a held call that cannot be ended cleanly throws.
+    public static func end(_ client: VoiceSessionClient?) async throws {
+        try await client?.end()
+    }
+}
+
 /// The one start the Voice screen makes by itself: for Dan's own opening of Voice (the Voice button, a Voice link, Home),
 /// the first time the screen is uncovered. It waits while the gate or the privacy cover is up (the lock screen, the Face
 /// ID prompt, Control Center) and is spent by the start, so leaving and coming back never makes a second one.
