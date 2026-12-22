@@ -367,6 +367,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisWorkoutEditorSheet", { JarvisWorkoutEditorSheet.Body.self }),
         ("JarvisXWatchView", { JarvisXWatchView.Body.self }),
         ("LiveUsageNotice", { LiveUsageNotice.Body.self }),
+        ("LiveVoicePlusMenu", { LiveVoicePlusMenu.Body.self }),
         ("VoiceActivityCard", { VoiceActivityCard.Body.self }),
         ("VoiceActivityControls", { VoiceActivityControls.Body.self }),
         ("VoiceActivityIslandOpen", { VoiceActivityIslandOpen.Body.self }),

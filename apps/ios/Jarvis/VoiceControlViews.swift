@@ -229,7 +229,7 @@ struct VoiceControlRow: View {
             VoiceCaptionsButton(
                 model: model,
                 language: language,
-                isDimmed: showsPlus,
+                isDimmed: showsPlus && model.callModel != .live,
                 allowsTouch: !fixtureMode || allowsCaptionsToggle,
                 expandedWindow: $expandedWindow
             )
@@ -306,20 +306,35 @@ private struct VoiceMuteButton: View {
     }
 }
 
+/// A Realtime call's "+" opens the sheet; a Live call's opens a popup anchored to the button, as Chat's does.
 private struct VoiceAddButton: View {
+    @Environment(\.jarvisDesign) private var design
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
     let allowsTouch: Bool
     @Binding var showsPlus: Bool
 
+    private var isLive: Bool { model.callModel == .live }
+
     var body: some View {
         VoiceRoundButton(
             title: JarvisVoiceLocalization.string(.add, language: language),
-            systemImage: "plus",
+            systemImage: isLive && showsPlus ? "xmark" : "plus",
             tone: showsPlus ? .on : .normal,
             isEnabled: model.controlsLookLive,
             identifier: "voice.add"
         ) { showsPlus.toggle() }
         .allowsHitTesting(allowsTouch)
+        .popover(
+            isPresented: Binding(get: { showsPlus && isLive }, set: { if !$0 { showsPlus = false } }),
+            attachmentAnchor: .point(.top), arrowEdge: .bottom
+        ) {
+            LiveVoicePlusMenu(model: model, language: language) { showsPlus = false }
+                .presentationCompactAdaptation(.popover)
+                .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
+        }
+        .onChange(of: model.isSessionActive) { _, active in
+            if !active, isLive { showsPlus = false }
+        }
     }
 }
