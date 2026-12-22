@@ -25,8 +25,15 @@ describe('conversational food offers', () => {
       return JSON.stringify(accepted);
     });
     expect(await resolveFoodOffer({ ...input, model }, signal)).toEqual({ status: 'approved', origin: 'conversation', offerMessageId: '2',
-      food: { mealName: 'double smash burger', mealType: 'lunch', occurredAt: '2026-12-01T22:52:00.000Z',
+      requestedDates: ['2026-12-01'], food: { mealName: 'double smash burger', mealType: 'lunch', occurredAt: '2026-12-01T22:52:00.000Z',
         energyKcal: 850, proteinGrams: 45, carbohydratesGrams: null, fatGrams: 55, fiberGrams: null } });
+  });
+
+  it('returns every day the reply asks for without moving the estimate to one of them', async () => {
+    const result = await resolveFoodOffer({ ...input,
+      model: async () => JSON.stringify({ ...accepted, mealDate: null, mealDates: ['2026-12-01', '2026-11-30'] }) }, signal);
+    expect(result).toMatchObject({ status: 'approved', requestedDates: ['2026-12-01', '2026-11-30'],
+      food: { occurredAt: original.at.toISOString() } });
   });
 
   it('preserves the original Copenhagen day through a later confirmation when no scheduling change was requested', async () => {
@@ -63,6 +70,8 @@ describe('conversational food offers', () => {
     { ...accepted, food: { ...food, carbohydratesGrams: { value: 110, quote: '110 g carbs' } } },
     { ...accepted, food: { ...food, mealName: 'four portions' } },
     { ...accepted, mealDate: '2026-02-31' },
+    { ...accepted, mealDate: null, mealDates: ['2026-11-30', '2026-11-30'] },
+    { ...accepted, mealDates: ['2026-11-30', '2026-11-29'] },
   ])('rejects unsupported evidence or an invalid date', async output => {
     const result = await resolveFoodOffer({ ...input, model: async () => JSON.stringify(output) }, signal);
     expect(result).toEqual({ status: 'unanswered' });
