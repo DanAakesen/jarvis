@@ -1718,42 +1718,6 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         live.showPreview()
     }
 
-    // MARK: A Live call's Quick Photo
-
-    /// The "+" popup asked for the camera. The picker reads it and clears it at once.
-    var isLivePhotoRequested = false
-
-    var liveAttachmentSessionID: UUID? { callModel == .live ? live.attachmentSessionID : nil }
-
-    var liveAcceptsAttachments: Bool { callModel == .live && live.acceptsAttachments }
-
-    var liveAttachmentNotice: String? { callModel == .live ? live.attachmentNotice : nil }
-
-    func askForLivePhoto() {
-        guard liveAcceptsAttachments, canUseControls else { return }
-        isLivePhotoRequested = true
-    }
-
-    func prepareLiveAttachment() async throws {
-        guard callModel == .live else { throw LiveAttachmentSendError.notSent }
-        try await live.prepareAttachment()
-    }
-
-    func uploadLiveAttachment(_ file: ChatAttachmentUpload) async throws -> ChatAttachmentDescriptor {
-        guard callModel == .live else { throw LiveAttachmentSendError.notSent }
-        return try await live.uploadAttachment(file)
-    }
-
-    func sendLiveAttachment(_ message: LiveAttachmentMessage) async throws {
-        guard callModel == .live else { throw LiveAttachmentSendError.notSent }
-        try await live.sendAttachment(message)
-    }
-
-    func dismissLiveAttachmentNotice() {
-        guard callModel == .live else { return }
-        live.dismissAttachmentNotice()
-    }
-
     /// A Live call that opened has ended and its usage has not been opened yet: the Voice message offers the check too.
     var liveOffersUsageCheck: Bool { callModel == .live && liveUsageCheckOffered && voiceState == .failed }
 

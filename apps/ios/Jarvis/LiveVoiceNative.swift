@@ -12,8 +12,6 @@ import UIKit
 @MainActor
 protocol LiveCameraFeed: AnyObject {
     var canFlipCamera: Bool { get }
-    /// False until a stopped camera's capture session has ended, so another camera can open.
-    var isCameraReleased: Bool { get }
     func makeCameraPreview() -> UIView
     func releaseCameraPreview(_ view: UIView)
     func flipCamera()

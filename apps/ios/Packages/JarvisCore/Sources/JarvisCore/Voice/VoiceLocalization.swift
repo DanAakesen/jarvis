@@ -14,10 +14,9 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
     case openingMicrophone, connectingJarvis, reconnectingTry, microphoneMuted
     case connectionDropped, voiceStopped, startVoiceAgain, disableVideo, acting, accessEndedUnconfirmed
     case cameraStarting, cameraNotAllowed, cameraNotAllowedBody, cameraUnavailableTitle, cameraTryAgain, cameraShotFailed
-    case cameraRetake, cameraUsePhoto, cameraRetry, cameraUse, cameraCancel, cameraSwitch, cameraLight, cameraFocus
+    case cameraRetake, cameraUsePhoto, cameraCancel, cameraSwitch, cameraLight, cameraFocus
     case cameraFlash, cameraFlashAuto, cameraFlashOn, cameraFlashOff, cameraLens
     case videoLive, videoOn, videoPaused, videoSmaller, videoExpand, videoStop, videoPreview
-    case videoMoveTopLeft, videoMoveTopRight, videoMoveBottomLeft, videoMoveBottomRight
     case videoNotAllowedBody, videoUnavailableBody
     case photoSending, photoSent, photoQuestion
     case showEarlierCaptions, hideEarlierCaptions
@@ -25,11 +24,10 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
     case typedConfirming, typedUnconfirmed, typedMayBeSent, typedUnanswered, typedTooLong, typedReconnecting
     case hideKeyboard
     case workLookup, workStop, workStopping, workStopped, workNotRunning, workNotReady, workUnconfirmed
-    case attachSending, attachNotAdded
-    case attachNotConfirmed, attachNotConfirmedBody, attachDeclined
-    case attachNotSent, attachNotUploaded, attachExpired, attachBusy
-    case attachImageTooLarge, attachUnreadable
-    case attachNoCamera, attachNotStopped, attachTryAgain
+    case attachTitle, attachSend, attachSending, attachNotAdded, attachChoose
+    case attachNotConfirmed, attachNotConfirmedBody
+    case attachTooMany, attachTooLarge, attachImageTooLarge, attachUnsupported, attachUnreadable
+    case attachNoCamera, attachNoFiles, attachNotStopped, attachTryAgain
 }
 
 public enum JarvisVoiceLocalization {

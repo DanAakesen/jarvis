@@ -559,10 +559,14 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
                 }
                 let start = max(0, index - 3)
                 let end = min(ordered.count, index + 4)
-                return try encode(ordered[start..<end].map { WatchHistoryMessage(history: $0) })
+                return try encode(ordered[start..<end].map {
+                    WatchHistoryMessage(id: $0.id, role: $0.role, text: $0.text)
+                })
             }
             let history = try await chat.history(limit: 20).messages
-            var compact = ChatHistoryOrdering.ordered(history).suffix(6).map { WatchHistoryMessage(history: $0) }
+            var compact = ChatHistoryOrdering.ordered(history).suffix(6).map {
+                WatchHistoryMessage(id: $0.id, role: $0.role, text: $0.text)
+            }
             while !compact.isEmpty {
                 let data = try encode(compact)
                 if data.count <= WatchLimits.payloadBytes { return data }

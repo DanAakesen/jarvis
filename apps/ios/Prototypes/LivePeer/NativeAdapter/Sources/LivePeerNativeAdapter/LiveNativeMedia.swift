@@ -12,12 +12,12 @@ import WebRTC
 // Actions run 50705108915 on scratch commit b5995a7f4) resolved 159.0.0 and compiled this file with no diagnostics
 // under Prototypes/LivePeer. This file's text has changed since only in comments, apart from `videoFlowSample()`, the
 // `videoTrackState()` that reads the sender's track (`readyState`, `isEnabled`), the statistics helpers at the end,
-// and the camera preview, flip and release code (`RTCMTLVideoView`, `add(_:)`/`remove(_:)` on the track,
-// `stopCapture(completionHandler:)`), which have never been compiled against the library and were checked only for
-// syntax (their names, labels and nullability follow the library's published headers, not the 159.0.0 slice). Not
-// checked, and nothing below has run: a device-slice build, Swift 6 language mode, manual audio ownership on a device, interruption and route
-// behaviour, camera switching, ReplayKit and the data channel. A Simulator compile is not production readiness. Treat
-// every behaviour comment as the header's claim, not a measurement.
+// and the camera preview and flip code (`RTCMTLVideoView`, `add(_:)`/`remove(_:)` on the track), which have never been
+// compiled against the library and were checked only for syntax (their names, labels and nullability follow the
+// library's published headers, not the 159.0.0 slice). Not checked, and nothing below has run: a device-slice build,
+// Swift 6 language mode, manual audio ownership on a device, interruption and route behaviour, camera switching,
+// ReplayKit and the data channel. A Simulator compile is not production readiness. Treat every behaviour comment as
+// the header's claim, not a measurement.
 //
 // What this adapter decides, and what it leaves to the host:
 // - Audio. It puts the library in manual audio mode (`useManualAudio`) with the audio unit off until the broker's
@@ -148,7 +148,6 @@ public final class LiveNativeMedia: LiveMedia {
     private var cameraCapturer: RTCCameraVideoCapturer?
     private var cameraPosition: AVCaptureDevice.Position
     private var previews: [RTCMTLVideoView] = []
-    private var releasingCameras = 0
     private var screenSource: RTCVideoSource?
     private var screenTrack: RTCVideoTrack?
 
@@ -414,17 +413,9 @@ public final class LiveNativeMedia: LiveMedia {
     }
 
     private func stopCamera() {
-        guard let capturer = cameraCapturer else { return }
+        cameraCapturer?.stopCapture()
         cameraCapturer = nil
-        releasingCameras += 1
-        stopCapture(capturer) { [weak self] in
-            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.releasingCameras -= 1 } }
-        }
     }
-
-    /// False from the moment a camera runs until the library reports its capture session stopped, so a single photo can
-    /// wait for the camera to be free.
-    public var isCameraReleased: Bool { cameraCapturer == nil && releasingCameras == 0 }
 
     public var canFlipCamera: Bool {
         let positions = Set(RTCCameraVideoCapturer.captureDevices().map(\.position))
@@ -533,10 +524,6 @@ private func startCapture(
     capturer.startCapture(with: choice.device, format: choice.format, fps: choice.framesPerSecond) { error in
         if error != nil { onFailure() }
     }
-}
-
-private func stopCapture(_ capturer: RTCCameraVideoCapturer, _ done: @escaping @Sendable () -> Void) {
-    capturer.stopCapture(completionHandler: done)
 }
 
 /// Resumes a continuation once, whichever of the library's answer and the timeout comes first.

@@ -29,10 +29,6 @@ public enum LiveEntryEvent: Equatable, Sendable {
     case closed(LiveEntryStamp)
 }
 
-/// The photo named to the host got no answer to read. `notSent`: nothing left the phone. `unanswered`: it may have been
-/// stored. Either way the same ids can be sent again and are never stored twice.
-public enum LiveAttachmentSendError: Error, Equatable, Sendable { case notSent, unanswered }
-
 /// The call a `ready` named. Typed frames and the host's own end are made for it and nothing else.
 public struct LiveEntryStamp: Equatable, Sendable {
     public let jarvisSessionId: String
@@ -66,12 +62,6 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         /// The entry advertised `homeBriefingVersion: 1`: the host takes `homeBriefingRef`. An older one ends the entry as
         /// invalid on the unknown key, so the ref is never written there.
         var acceptsHomeBriefing = false
-        /// The entry advertised `photoVersion: 1`: the host knows the photo frame.
-        var acceptsAttachments = false
-        /// Photo frames waiting for their receipt, by client message id, with the photo each one named.
-        var receiptWaiters: [String: CheckedContinuation<LiveAttachmentReceipt.Outcome, any Error>] = [:]
-        var receiptPhotos: [String: String] = [:]
-        var receiptTimers: [String: Task<Void, Never>] = [:]
         /// The offer in flight (or the one this call was answered for) carried `reserveVideo`.
         var sentReserve = false
         var stamp: LiveEntryStamp?
@@ -101,28 +91,6 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             waiting.forEach { $0.resume() }
         }
 
-        /// Idempotent: the first of receipt, timeout, failed write and socket loss answers.
-        func settleReceipt(_ id: String, _ result: Result<LiveAttachmentReceipt.Outcome, any Error>) {
-            guard let waiter = receiptWaiters.removeValue(forKey: id) else { return }
-            receiptPhotos[id] = nil
-            receiptTimers.removeValue(forKey: id)?.cancel()
-            waiter.resume(with: result)
-        }
-
-        /// An acceptance answers a send only when it names exactly its photo. Anything else leaves the send waiting, so
-        /// it ends unanswered and History decides.
-        func take(_ receipt: LiveAttachmentReceipt) {
-            if case .accepted = receipt.outcome,
-               receiptPhotos[receipt.clientMessageID] != receipt.attachmentID?.lowercased() {
-                return
-            }
-            settleReceipt(receipt.clientMessageID, .success(receipt.outcome))
-        }
-
-        func failReceipts() {
-            for id in Array(receiptWaiters.keys) { settleReceipt(id, .failure(LiveAttachmentSendError.unanswered)) }
-        }
-
         /// Returns at once when no hangup waits on this link.
         func untilHangupSettled() async {
             guard hangupSettled != nil else { return }
@@ -133,8 +101,6 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     /// How long a hangup waits for the host to answer it before the peer is let go anyway.
     public typealias HangupWait = @MainActor @Sendable () async -> Void
     public static let defaultHangupWait: HangupWait = { try? await Task.sleep(for: .seconds(2)) }
-    /// How long a photo frame waits for its receipt.
-    public static let defaultReceiptWait: HangupWait = { try? await Task.sleep(for: .seconds(20)) }
 
     public var onEvent: (@MainActor (LiveEntryEvent) -> Void)?
     /// Frames of another grant, dropped. For tests and diagnostics; never the frames themselves.
@@ -144,7 +110,6 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private let makeTransport: TransportFactory
     private let token: TokenProvider
     private let hangupWait: HangupWait
-    private let receiptWait: HangupWait
     private var link: Link?
     private var awaiter: CheckedContinuation<LiveConnectOutcome, Never>?
     private var pendingOffer: String?
@@ -156,56 +121,18 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     public init(
         baseURL: URL, token: @escaping TokenProvider, transport: @escaping TransportFactory,
-        hangupWait: @escaping HangupWait = LiveEntryClient.defaultHangupWait,
-        receiptWait: @escaping HangupWait = LiveEntryClient.defaultReceiptWait
+        hangupWait: @escaping HangupWait = LiveEntryClient.defaultHangupWait
     ) {
         self.baseURL = baseURL
         self.token = token
         self.makeTransport = transport
         self.hangupWait = hangupWait
-        self.receiptWait = receiptWait
     }
 
     /// Whether a socket is open. A call exists on it only after `ready`.
     public var isOpen: Bool {
         guard let link else { return false }
         return link.phase != .closed && link.phase != .ending
-    }
-
-    /// The live call's host takes a photo. Only then is the frame written: an older host ends the entry on the unknown type.
-    public var acceptsAttachments: Bool {
-        guard let link, link.phase == .live, awaiter == nil else { return false }
-        return link.acceptsAttachments
-    }
-
-    /// Names one uploaded photo to the live call and returns the host's receipt. Nothing is sent for a conversation
-    /// other than the call's.
-    public func sendAttachment(
-        clientMessageID: String, attachmentID: String, jarvisSessionID: String
-    ) async throws -> LiveAttachmentReceipt.Outcome {
-        guard acceptsAttachments, let link, link.stamp?.jarvisSessionId == jarvisSessionID,
-              link.receiptWaiters[clientMessageID] == nil else {
-            throw LiveAttachmentSendError.notSent
-        }
-        let text = try LiveEntryWire.photo(
-            clientMessageID: clientMessageID, attachmentID: attachmentID, jarvisSessionID: jarvisSessionID)
-        let wait = receiptWait
-        return try await withCheckedThrowingContinuation { continuation in
-            link.receiptWaiters[clientMessageID] = continuation
-            link.receiptPhotos[clientMessageID] = attachmentID.lowercased()
-            let item = Outbound(text: text, closesAfter: false, done: { [weak link] error in
-                if error != nil { link?.settleReceipt(clientMessageID, .failure(LiveAttachmentSendError.notSent)) }
-            })
-            if case .terminated = link.outbound?.yield(item) ?? .terminated {
-                link.settleReceipt(clientMessageID, .failure(LiveAttachmentSendError.notSent))
-                return
-            }
-            link.receiptTimers[clientMessageID] = Task { @MainActor [weak link] in
-                await wait()
-                guard !Task.isCancelled else { return }
-                link?.settleReceipt(clientMessageID, .failure(LiveAttachmentSendError.unanswered))
-            }
-        }
     }
 
     // MARK: LiveBroker
@@ -421,7 +348,6 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private func end(_ link: Link) {
         guard link.phase != .ending, link.phase != .closed else { return }
         link.phase = .ending
-        link.failReceipts()
         _ = link.outbound?.yield(Outbound(text: LiveEntryWire.end(), closesAfter: true, done: nil))
         link.outbound?.finish()
         if self.link === link { self.link = nil }
@@ -448,17 +374,14 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return false
         }
         switch frame {
-        case let .entry(_, max, shares, reservesVideo, homeBriefing, attachments):
+        case let .entry(_, max, shares, reservesVideo, homeBriefing):
             guard link.phase == .awaitingEntry else { return true }
             link.maxSdpChars = max
             link.shares = shares
             link.reservesVideo = reservesVideo
             link.acceptsHomeBriefing = homeBriefing
-            link.acceptsAttachments = attachments
             link.phase = .idle
             deliverOffer(on: link)
-        case let .attachmentReceipt(receipt):
-            link.take(receipt)
         case let .ready(answered):
             guard link.phase == .offering, awaiter != nil, let grant = answered.grantId else { return true }
             let ready = LiveReady(
@@ -543,7 +466,6 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     private func finish(_ link: Link) {
         link.broken = true
-        link.failReceipts()
         link.outbound?.finish()
         link.reader?.cancel()
         if !link.transportClosed {

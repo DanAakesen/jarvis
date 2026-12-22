@@ -626,15 +626,6 @@ struct VoiceScreenView: View {
                 model.showLivePreview()
             }
         }
-        if let attachmentNotice = model.liveAttachmentNotice {
-            JarvisToast(
-                text: attachmentNotice,
-                systemImage: "paperclip",
-                dismissLabel: LiveVoiceCopy.dismissNotice,
-                onDismiss: { model.dismissLiveAttachmentNotice() }
-            )
-            .accessibilityIdentifier("voice.live.attachment")
-        }
         if isError {
             VoiceMessageBox(
                 tone: endTone,
@@ -872,24 +863,15 @@ struct VoiceScreenView: View {
     }
 }
 
-/// What a Live call adds around the screen: a preview that is over takes its expanded size with it, and the "+"
-/// popup's Quick Photo opens here.
+/// A preview that is over takes its expanded size with it.
 private struct VoiceLiveAdditions: ViewModifier {
     let model: VoiceScreenModel
     @Binding var videoExpanded: Bool
 
     func body(content: Content) -> some View {
-        content
-            .onChange(of: model.liveCameraPreviewFeed != nil) { _, shown in
-                if !shown { videoExpanded = false }
-            }
-            .liveAttachmentPicker(
-                isRequested: Binding(get: { model.isLivePhotoRequested }, set: { model.isLivePhotoRequested = $0 }),
-                activeSessionID: { model.liveAttachmentSessionID },
-                prepare: { try await model.prepareLiveAttachment() },
-                upload: { try await model.uploadLiveAttachment($0) },
-                send: { try await model.sendLiveAttachment($0) }
-            )
+        content.onChange(of: model.liveCameraPreviewFeed != nil) { _, shown in
+            if !shown { videoExpanded = false }
+        }
     }
 }
 

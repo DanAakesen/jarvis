@@ -365,8 +365,6 @@ struct JarvisCameraDelivery {
     /// A half-height sheet shows the shutter row only. Pulled up to full screen it adds flash and lenses.
     var isCompact: Bool
     var isSending: Bool
-    /// False once this photo may not be sent again. The failure says why.
-    var canUse: Bool
     var failure: (title: String, message: String)?
     let use: @MainActor (Data) -> Void
     let retake: @MainActor () -> Void
@@ -668,17 +666,15 @@ struct JarvisCameraScreen: View {
             }
             HStack(spacing: VoiceDesign.controlGap) {
                 JarvisPicturePillButton(
-                    title: voice(delivery == nil ? .cameraRetake : .cameraRetry),
-                    identifier: "camera.retake", isWide: true, isEnabled: !isSending
+                    title: voice(.cameraRetake), identifier: "camera.retake", isWide: true, isEnabled: !isSending
                 ) {
                     delivery?.retake()
                     Task { await model.retake() }
                 }
                 JarvisPicturePillButton(
-                    title: voice(isSending ? .attachSending : delivery == nil ? .cameraUsePhoto : .cameraUse),
+                    title: voice(isSending ? .attachSending : .cameraUsePhoto),
                     systemImage: isSending ? nil : "checkmark", emphasis: .primary,
-                    identifier: "camera.use", isWide: true,
-                    isEnabled: !isSending && delivery?.canUse != false
+                    identifier: "camera.use", isWide: true, isEnabled: !isSending
                 ) {
                     guard let photo = model.photo else { return }
                     if let delivery {
