@@ -23,9 +23,11 @@ func jarvisSettingsOptionTitle(_ value: String, language: JarvisAppLanguage) -> 
     case "copilot": .copilot
     case "default": .providerDefault
     case "none": .none
+    case "minimal": .minimal
     case "low": .low
     case "medium": .medium
     case "high": .high
+    case "xhigh": .extraHigh
     case "private": .privateVisibility
     case "public": .publicVisibility
     case "deliver_pr": .deliverPullRequest
@@ -33,13 +35,6 @@ func jarvisSettingsOptionTitle(_ value: String, language: JarvisAppLanguage) -> 
     default: nil
     }
     return key.map { JarvisSettingsLocalization.string($0, language: language) } ?? value
-}
-
-extension JarvisSettingsValue {
-    var objectValues: [String: JarvisSettingsValue] {
-        guard case .object(let values) = self else { return [:] }
-        return values
-    }
 }
 
 /// Copy the approved Settings design adds. It is English only for now; the older rows keep their localised keys.
@@ -98,18 +93,18 @@ enum JarvisSettingsCopy {
     static let thisIPhone = "This iPhone"
 
     static let groupJarvis = "Jarvis"
-    static let groupJarvisNote = "Instructions, voice, memory, Proactive"
+    static let groupJarvisNote = "Instructions, voice, memory"
     static let groupModels = "Models"
-    static let groupModelsNote = "Chat model, roles, deployments, limits"
+    static let groupModelsNote = "PI, Chat model, roles, deployments, limits"
     static let groupFactory = "Factory"
     static let groupFactoryNote = "Owner, branch and agent for new projects"
     static let groupHealth = "Health"
     static let groupHealthNote = "Training, nutrition and body targets"
     static let groupPhone = "This iPhone"
-    static let groupPhoneNote = "Appearance, notifications, location"
+    static let groupPhoneNote = "Appearance, notifications, voice, Apple Health"
     static let groupAccount = "Account"
 
-    static let instructionsNote = "Soul, About me, standing instruction, daily brief"
+    static let instructionsNote = "Soul, About me, standing instruction, daily brief, Home briefing"
     static let minimiseWindows = "Minimise windows for voice"
     static let minimiseWindowsNote = "On the PC, when voice starts"
     static let memory = "Memory"
@@ -122,6 +117,8 @@ enum JarvisSettingsCopy {
     static let graphSimilarity = "Graph similarity"
     static let memoryUnavailable = "Memory settings are not in this account's settings yet."
     static let proactive = "Proactive"
+    static let proactiveSearchTitle = "Proactive settings"
+    static let proactiveSearchNote = "Sources, X updates, budget, location and routine in Proactive"
     static let savedMemories = "Saved memories"
 
     static let chatModel = "Chat model"
@@ -178,6 +175,33 @@ enum JarvisSettingsCopy {
     static let backgroundMotionNote = "The dot grid drifting behind the panels"
     static let openingScreen = "Opening screen"
     static let openingScreenNote = "Shown when the app starts"
+    static let backdrop = "Backdrop"
+    static let backdropNote = "The page behind every screen, the same on iPhone and Windows. Text stays readable."
+    static let backdropServerLacks = "This Jarvis server does not offer a backdrop yet. The dotted page stays."
+    static let backdropDots = "Dots"
+    static let backdropColourChoice = "Colour"
+    static let backdropPicture = "Picture"
+    static let backdropColour = "Backdrop colour"
+    static func backdropShownAs(_ hex: String) -> String { "Shown as \(hex) so text stays readable." }
+    static let backdropPictureNote = "Private to you. Cropped to fill the screen. Only the parts that would make text hard to read are covered."
+    static let backdropReading = "Preparing the picture"
+    static let backdropUploading = "Uploading the picture"
+    static let backdropCandidate = "New picture"
+    static let backdropCandidateNote = "Only shown here so far. Use it to upload and save it as your backdrop."
+    static let backdropUse = "Use this picture"
+    static let backdropCancel = "Cancel"
+    static let backdropSample = "Sample"
+    static let backdropSampleNote = "Text as it looks on the picture. The page colour covers the picture only where it needs to."
+    static let backdropSampleHeading = "Heading"
+    static let backdropSampleSecondary = "Secondary text"
+    static let backdropSampleQuiet = "Quiet text"
+    static let backdropNotLoaded = "The saved picture is not on this iPhone yet. The dotted page shows until it loads."
+    static let backdropChoose = "Choose picture"
+    static let backdropReplace = "Replace picture"
+    static let backdropRemove = "Remove picture"
+    static let backdropOffline = "Jarvis is offline. The picture was not uploaded and the saved backdrop is unchanged."
+    static let backdropUnreadable = "The picture could not be read. The saved backdrop is unchanged."
+    static let backdropFailed = "The picture could not be uploaded. The saved backdrop is unchanged."
     static let appearance = "Appearance"
     static let glowColour = "Glow colour"
     static let dials = "Surfaces"
@@ -207,6 +231,14 @@ enum JarvisSettingsCopy {
     static let chartGoalsNote = "Sleep, energy, carbohydrates and fat lines"
     static let notifications = "Notifications"
     static let notificationsNote = "Choose what may notify you"
+    static let voiceModel = "Voice model"
+    static let voiceModelNote = "Applies on the next call. Apple Watch and CarPlay use Realtime 2.1."
+    static let voiceModelUnavailableNote = "Live 1.2 is not available right now. Applies on the next call."
+    static let voiceModelStoredLiveUnavailableNote = "Live 1.2 is chosen but not available right now, so Voice will not start. Choose Realtime 2.1 to talk."
+    static let voiceModelLegacyNote = "This server does not offer Live 1.2. Realtime 2.1 is the available choice, and Voice starts it."
+    static let voiceModelAvailable = "Available"
+    static let voiceRealtime = VoiceModelChoice.realtime.title
+    static let voiceLive = VoiceModelChoice.live.title
     static let location = "Location"
     static let locationNote = "Background location for Proactive"
     static let appleHealth = "Apple Health"
@@ -217,9 +249,32 @@ enum JarvisSettingsCopy {
     static let appearanceNote = "Theme, mode and surfaces"
     static let proactiveNote = "Checks, sources and budget"
     static let savedMemoriesNote = "What Jarvis has kept"
-    static let modelsNote = "Chat model and coding agents"
+    static let modelsNote = "PI, Chat model, role models, voice model and deployments"
     static let roleModelsNote = "A model for each role"
     static let deploymentsNote = "Model deployments"
     static let limitsNote = "Parallel tasks and budgets"
     static let factoryNote = "Owner, branch and agent"
+
+    static let modelsTabModels = "Models"
+    static let modelsTabRoles = "Role models"
+    static let modelsTabDeployments = "Deployments"
+    static let requestFoundryModel = "Request a Foundry model"
+    static let foundryModelName = "Foundry model"
+    static let foundryModelPlaceholder = "Model name, e.g. gpt-5.4"
+    static let checkOptions = "Check options"
+    static let requestModel = "Request model"
+    static let detailedOptions = "Detailed options"
+    static let hideDetailedOptions = "Hide detailed options"
+    static let optionalSettings = "Optional settings"
+    static let versionUpgradeOption = "Version upgrade"
+    static let contentFilter = "Content filter"
+    static let openActivity = "Open Activity"
+    static let editDeployment = "Edit"
+    static let requestUpdate = "Request update"
+    static let optionsUnavailable = "Model discovery is unavailable right now. Use the detailed form below."
+    static let configuredAccountNote = "Regional availability is informational. Requests target your configured account."
+    static let provisioningNotSelectableNote = "Pending deployments become selectable in Role models after provisioning succeeds and Settings refreshes."
+    static let ambiguousModelNote = "Multiple versions or SKUs match this model. Choose exact options below."
+    static let removeDeploymentMessage = "Sends a removal request to Activity for approval. Active deployments used by Jarvis or any role are protected until switched away."
+    static let noEditableFields = "No editable fields"
 }

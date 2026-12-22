@@ -71,6 +71,11 @@ public indirect enum JarvisSettingsValue: Codable, Equatable, Sendable {
         return values[key]
     }
 
+    public var objectValues: [String: JarvisSettingsValue] {
+        guard case .object(let values) = self else { return [:] }
+        return values
+    }
+
     public var arrayValues: [String] {
         guard case .array(let values) = self else { return [] }
         return values.compactMap(\.stringValue)
@@ -118,15 +123,52 @@ private struct DynamicCodingKey: CodingKey, Hashable {
     }
 }
 
+public struct JarvisRuntimeRoleAssignment: Equatable, Sendable {
+    public let configuredDeployment: String?
+    public let activeDeployment: String?
+    public let deployed: Bool
+    public let compatibleDeployments: [String]
+    public let readOnly: Bool
+
+    public init(
+        configuredDeployment: String?,
+        activeDeployment: String?,
+        deployed: Bool,
+        compatibleDeployments: [String],
+        readOnly: Bool
+    ) {
+        self.configuredDeployment = configuredDeployment
+        self.activeDeployment = activeDeployment
+        self.deployed = deployed
+        self.compatibleDeployments = compatibleDeployments
+        self.readOnly = readOnly
+    }
+
+    init?(value: JarvisSettingsValue) {
+        guard case .object = value else { return nil }
+        let configured = value["configuredDeployment"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let active = value["activeDeployment"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        configuredDeployment = (configured?.isEmpty == false) ? configured : nil
+        activeDeployment = (active?.isEmpty == false) ? active : nil
+        deployed = value["deployed"]?.booleanValue ?? false
+        compatibleDeployments = value["compatibleDeployments"]?.arrayValues ?? []
+        readOnly = value["readOnly"]?.booleanValue ?? false
+    }
+}
+
 public struct JarvisSettingsResponse: Codable, Equatable, Sendable {
     public let settings: JarvisSettingsValue
     public let options: JarvisSettingsValue
     public let credentials: [JarvisCredential]
+    /// Marker the server adds only when ranked X watches were requested and returned.
+    public let watchPriorities: Int?
 
-    public init(settings: JarvisSettingsValue, options: JarvisSettingsValue, credentials: [JarvisCredential]) {
+    public init(settings: JarvisSettingsValue, options: JarvisSettingsValue, credentials: [JarvisCredential],
+                watchPriorities: Int? = nil) {
         self.settings = settings
         self.options = options
         self.credentials = credentials
+        self.watchPriorities = watchPriorities
     }
 
     public func value(area: String, key: String) -> JarvisSettingsValue? {
@@ -139,6 +181,24 @@ public struct JarvisSettingsResponse: Codable, Equatable, Sendable {
 
     public func boolean(area: String, key: String) -> Bool? {
         value(area: area, key: key)?.booleanValue
+    }
+
+    public func runtimeRole(_ role: String) -> JarvisRuntimeRoleAssignment? {
+        options["runtimeRoles"]?[role].flatMap(JarvisRuntimeRoleAssignment.init(value:))
+    }
+
+    public var visibleRoleNames: [String] {
+        var names = Set((settings["roles"]?.objectValues ?? [:]).keys)
+        names.formUnion((options["runtimeRoles"]?.objectValues ?? [:]).keys)
+        names.remove("research")
+        return names.sorted()
+    }
+
+    public func isRoleReadOnly(_ role: String) -> Bool {
+        if role == "transcription" { return true }
+        if options["roles"]?[role]?["readOnly"]?.booleanValue == true { return true }
+        if settings["roles"]?[role] == nil { return true }
+        return false
     }
 }
 
@@ -192,6 +252,15 @@ public struct JarvisModelDeployment: Codable, Equatable, Sendable, Identifiable 
 public struct JarvisDeploymentRequest: Codable, Equatable, Sendable {
     public let status: String
     public let name: String
+
+    public var isPendingApproval: Bool {
+        status == "running" || status == "approval_pending"
+    }
+
+    public init(status: String, name: String) {
+        self.status = status
+        self.name = name
+    }
 }
 
 public struct JarvisTargetBound: Codable, Equatable, Sendable {
@@ -354,6 +423,7 @@ public enum JarvisSettingsClientError: Error, Equatable, Sendable {
     case invalidRequest
     case invalidResponse
     case httpStatus(Int)
+    case serverError(status: Int, message: String, code: String?)
 }
 
 public extension JarvisSettingsClientError {
@@ -363,8 +433,16 @@ public extension JarvisSettingsClientError {
         switch self {
         case .invalidRequest, .notFound, .conflict: true
         case .httpStatus(let status): (400..<500).contains(status)
+        case .serverError(let status, _, _): (400..<500).contains(status)
         default: false
         }
+    }
+
+    var serverMessage: String? {
+        if case .serverError(_, let message, _) = self, !message.isEmpty {
+            return message
+        }
+        return nil
     }
 }
 
@@ -377,6 +455,38 @@ public struct JarvisSettingsClient: Sendable {
 
     public func loadSettings() async throws -> JarvisSettingsResponse {
         try await send(.get, path: ["settings"], idempotent: true)
+    }
+
+    /// Settings with X watch priorities (`GET /settings?watchPriorities=1`); an older server answers without them.
+    public func loadRankedXWatchSettings() async throws -> JarvisSettingsResponse {
+        try await send(.get, path: ["settings"], queryItems: [URLQueryItem(name: "watchPriorities", value: "1")], idempotent: true)
+    }
+
+    /// Dedicated owner PI model & reasoning configuration (`GET /settings/pi`).
+    public func loadPiSettings() async throws -> JarvisPiSettingsResponse {
+        let response: JarvisPiSettingsResponse = try await sendWithStructuredErrors(
+            .get,
+            path: ["settings", "pi"],
+            idempotent: true,
+            additionalSuccessStatuses: [400, 404, 405, 409, 422, 501]
+        )
+        try JarvisPiSettingsLogic.validateResponse(response)
+        return response
+    }
+
+    /// Dedicated owner PI model & reasoning update (`PATCH /settings/pi`). Never auto-retried (`idempotent: false`).
+    public func savePiSettings(_ patch: JarvisPiSettingsPatch) async throws -> JarvisPiSettingsResponse {
+        try JarvisPiSettingsLogic.validatePatch(patch)
+        let body = try JSONEncoder().encode(patch)
+        let response: JarvisPiSettingsResponse = try await sendWithStructuredErrors(
+            .patch,
+            path: ["settings", "pi"],
+            body: body,
+            idempotent: false,
+            additionalSuccessStatuses: [400, 404, 405, 409, 422, 501, 503]
+        )
+        try JarvisPiSettingsLogic.validateResponse(response)
+        return response
     }
 
     public func loadProfileHistory() async throws -> [JarvisProfileHistoryEntry] {
@@ -431,36 +541,190 @@ public struct JarvisSettingsClient: Sendable {
         return try await send(.patch, path: ["settings"], body: body)
     }
 
+    /// Stores a picture for the backdrop. It is private and not chosen yet: the returned revision is saved as
+    /// `backdrop-image` with the choice, so a failed upload or save never changes the saved backdrop. Throws
+    /// `JarvisBackdropError.refused` with the server's own sentence when it does not take the picture.
+    public func uploadBackdropPicture(_ data: Data) async throws -> JarvisBackdropUpload {
+        guard !data.isEmpty, let type = JarvisBackdropRules.imageType(of: data) else {
+            throw JarvisBackdropError.refused(JarvisBackdropRules.notAPicture)
+        }
+        guard data.count <= JarvisBackdropRules.uploadLimit else {
+            throw JarvisBackdropError.refused(JarvisBackdropRules.tooLarge)
+        }
+        let boundary = "jarvis-" + UUID().uuidString
+        let body = JarvisNoteAttachmentRules.multipart(
+            data, filename: "backdrop." + type.fileExtension, mimeType: type.mimeType, boundary: boundary
+        )
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .post, path: ["settings", "appearance", "backdrop"], body: body,
+                contentType: "multipart/form-data; boundary=\(boundary)", idempotent: false,
+                additionalSuccessStatuses: [400, 413, 415], timeout: .seconds(60), limitToConfiguredTimeout: false
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.map(error)
+        }
+        guard response.statusCode == 201 else {
+            struct Reason: Decodable { let error: String }
+            if let reason = try? JSONDecoder().decode(Reason.self, from: response.body), !reason.error.isEmpty {
+                throw JarvisBackdropError.refused(reason.error)
+            }
+            throw JarvisSettingsClientError.httpStatus(response.statusCode)
+        }
+        guard let upload = try? JSONDecoder().decode(JarvisBackdropUpload.self, from: response.body),
+              JarvisBackdropRules.isRevision(upload.revision) else {
+            throw JarvisSettingsClientError.invalidResponse
+        }
+        return upload
+    }
+
+    /// The stored picture of a backdrop revision: a JPEG, never larger than the server's limit.
+    public func loadBackdropPicture(revision: String) async throws -> Data {
+        guard JarvisBackdropRules.isRevision(revision) else { throw JarvisSettingsClientError.invalidRequest }
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .get, path: ["settings", "appearance", "backdrop", revision], contentType: nil, idempotent: true,
+                accept: "image/jpeg", timeout: .seconds(60), limitToConfiguredTimeout: false
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.map(error)
+        }
+        guard JarvisBackdropRules.imageType(of: response.body) == .jpeg,
+              response.body.count <= JarvisBackdropRules.storedLimit else {
+            throw JarvisSettingsClientError.invalidResponse
+        }
+        return response.body
+    }
+
     public func loadModels() async throws -> JarvisModelCatalogue {
         try await send(.get, path: ["models"], idempotent: true)
+    }
+
+    /// Owner deployment discovery (`GET /models/deployment-options`) with optional exact filtered lookup.
+    public func loadDeploymentOptions(
+        model: String? = nil,
+        version: String? = nil
+    ) async throws -> JarvisDeploymentOptionsResponse {
+        var queryItems: [URLQueryItem] = []
+        if let model {
+            let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                guard JarvisDeploymentOptionsLogic.validModelName(trimmed) else {
+                    throw JarvisSettingsClientError.invalidRequest
+                }
+                queryItems.append(URLQueryItem(name: "model", value: trimmed))
+            }
+        }
+        if let version {
+            let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                guard JarvisDeploymentOptionsLogic.validVersion(trimmed) else {
+                    throw JarvisSettingsClientError.invalidRequest
+                }
+                queryItems.append(URLQueryItem(name: "version", value: trimmed))
+            }
+        }
+        let response: JarvisDeploymentOptionsResponse = try await sendWithStructuredErrors(
+            .get,
+            path: ["models", "deployment-options"],
+            queryItems: queryItems,
+            idempotent: true
+        )
+        guard response.schemaVersion == JarvisDeploymentOptionsResponse.supportedSchemaVersion else {
+            throw JarvisSettingsClientError.serverError(
+                status: 422,
+                message: "Unsupported deployment options schema version.",
+                code: "unsupported_schema"
+            )
+        }
+        return response
     }
 
     public func loadXWatchUsage() async throws -> JarvisXWatchUsage {
         try await send(.get, path: ["settings", "x-usage"], idempotent: true)
     }
 
-    public func saveXWatches(_ watches: [JarvisXWatch], expected: [JarvisXWatch]) async throws -> JarvisSettingsResponse {
+    /// `ranked` saves with priorities (`?watchPriorities=1`); every watch and the expected snapshot then carry one.
+    public func saveXWatches(_ watches: [JarvisXWatch], expected: [JarvisXWatch], ranked: Bool = false) async throws -> JarvisSettingsResponse {
         struct WatchPatch: Encodable {
             let settings: [String: JarvisXWatchlist]
             let expectedXWatches: [JarvisXWatch]
         }
+        if ranked, (watches + expected).contains(where: { $0.priority == nil }) { throw JarvisSettingsClientError.invalidRequest }
         let patch = WatchPatch(settings: ["xWatchlist": .init(watches: watches)], expectedXWatches: expected)
-        let fresh: JarvisSettingsResponse = try await send(.patch, path: ["settings"], body: JSONEncoder().encode(patch))
+        let fresh: JarvisSettingsResponse = try await send(
+            .patch, path: ["settings"],
+            queryItems: ranked ? [URLQueryItem(name: "watchPriorities", value: "1")] : [],
+            body: JSONEncoder().encode(patch))
         _ = try fresh.xWatchlist()
         return fresh
     }
 
-    public func requestDeployment(model: String, version: String, sku: String, capacity: Int) async throws -> JarvisDeploymentRequest {
-        guard JarvisSettingsLogic.validDeploymentInput(model: model, version: version, sku: sku, capacity: capacity) else {
+    /// Quick Foundry model provisioning request (`POST /models/deployments` with `{ "model": ... }`).
+    /// Never auto-retried; requires Activity approval (202 `{ status: "running", name }`).
+    public func requestDeployment(model: String) async throws -> JarvisDeploymentRequest {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard JarvisDeploymentOptionsLogic.validModelName(trimmed) else {
             throw JarvisSettingsClientError.invalidRequest
         }
-        let body = try JSONEncoder().encode(DeploymentBody(model: model, version: version, sku: sku, capacity: capacity))
-        return try await send(.post, path: ["models", "deployments"], body: body)
+        let body = try JSONEncoder().encode(QuickDeploymentBody(model: trimmed))
+        return try await sendWithStructuredErrors(.post, path: ["models", "deployments"], body: body, idempotent: false)
+    }
+
+    /// Detailed Foundry model provisioning request (`POST /models/deployments` with explicit version, SKU, capacity,
+    /// and optional upgrade/content filter settings). Never auto-retried; requires Activity approval.
+    public func requestDeployment(_ request: JarvisDeploymentDetailedRequest) async throws -> JarvisDeploymentRequest {
+        guard JarvisDeploymentOptionsLogic.validDetailedRequest(request) else {
+            throw JarvisSettingsClientError.invalidRequest
+        }
+        let body = try JSONEncoder().encode(request)
+        return try await sendWithStructuredErrors(.post, path: ["models", "deployments"], body: body, idempotent: false)
+    }
+
+    public func requestDeployment(model: String, version: String, sku: String, capacity: Int) async throws -> JarvisDeploymentRequest {
+        try await requestDeployment(
+            JarvisDeploymentDetailedRequest(model: model, version: version, sku: sku, capacity: capacity)
+        )
+    }
+
+    /// Requests a deployment update (`PATCH /models/deployments/:name`) with a validated nonempty subset
+    /// of that deployment's advertised `editableFields`. Never auto-retried; requires Activity approval.
+    public func updateDeployment(
+        named name: String,
+        patch: JarvisDeploymentPatch,
+        editableFields: [String]
+    ) async throws -> JarvisDeploymentRequest {
+        let allowed = Set(editableFields.compactMap(JarvisDeploymentEditableField.init(rawValue:)))
+        return try await updateDeployment(named: name, patch: patch, editableFields: allowed)
+    }
+
+    /// Requests a deployment update (`PATCH /models/deployments/:name`) with a validated nonempty subset
+    /// of that deployment's advertised `editableFields`. Never auto-retried; requires Activity approval.
+    public func updateDeployment(
+        named name: String,
+        patch: JarvisDeploymentPatch,
+        editableFields: Set<JarvisDeploymentEditableField>
+    ) async throws -> JarvisDeploymentRequest {
+        guard JarvisSettingsLogic.validDeploymentName(name) else { throw JarvisSettingsClientError.invalidRequest }
+        let payload = try patch.validatedPayload(allowing: editableFields)
+        let body = try JSONEncoder().encode(payload)
+        return try await sendWithStructuredErrors(
+            .patch,
+            path: ["models", "deployments", name],
+            body: body,
+            idempotent: false
+        )
     }
 
     public func removeDeployment(named name: String) async throws -> JarvisDeploymentRequest {
         guard JarvisSettingsLogic.validDeploymentName(name) else { throw JarvisSettingsClientError.invalidRequest }
-        return try await send(.delete, path: ["models", "deployments", name])
+        return try await sendWithStructuredErrors(.delete, path: ["models", "deployments", name], idempotent: false)
     }
 
     public func renewCredential(named name: String) async throws -> JarvisCredential {
@@ -611,6 +875,61 @@ public struct JarvisSettingsClient: Sendable {
         }
     }
 
+    private func sendWithStructuredErrors<Response: Decodable>(
+        _ method: HTTPMethod,
+        path: [String],
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        idempotent: Bool,
+        additionalSuccessStatuses: Set<Int> = [202, 204, 400, 404, 409, 422, 503]
+    ) async throws -> Response {
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: method,
+                path: path,
+                queryItems: queryItems,
+                body: body,
+                idempotent: idempotent,
+                additionalSuccessStatuses: additionalSuccessStatuses
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw Self.map(error)
+        }
+        if !(200..<300).contains(response.statusCode) {
+            throw Self.mapStructuredError(response)
+        }
+        do {
+            return try JSONDecoder().decode(Response.self, from: response.body)
+        } catch {
+            if response.body.isEmpty { throw JarvisSettingsClientError.emptyResponse }
+            if response.header("Content-Type")?.lowercased().hasPrefix("text/html") == true {
+                throw JarvisSettingsClientError.webPageResponse
+            }
+            throw JarvisSettingsClientError.invalidResponse
+        }
+    }
+
+    private static func mapStructuredError(_ response: HTTPResponse) -> JarvisSettingsClientError {
+        if let payload = try? JSONDecoder().decode(ServerErrorBody.self, from: response.body) {
+            let trimmed = payload.error.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return .serverError(status: response.statusCode, message: trimmed, code: payload.code)
+            }
+        }
+        switch response.statusCode {
+        case 400: return .invalidRequest
+        case 404: return .notFound
+        case 409: return .conflict
+        case 503: return .unavailable
+        default: return .httpStatus(response.statusCode)
+        }
+    }
+
     private func sendNoContent(
         _ method: HTTPMethod,
         path: [String],
@@ -635,6 +954,10 @@ public struct JarvisSettingsClient: Sendable {
                 idempotent: idempotent,
                 additionalSuccessStatuses: [202, 204]
             )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw Self.map(error)
         }
@@ -645,6 +968,7 @@ public struct JarvisSettingsClient: Sendable {
         switch error {
         case .signInRequired: return .signInRequired
         case .notOwner: return .notOwner
+        case .rateLimited: return .httpStatus(429)
         case .serviceUnavailable: return .unavailable
         case .networkFailure: return .offline
         case .timedOut: return .timedOut
@@ -681,11 +1005,13 @@ public struct JarvisSettingsClient: Sendable {
     }
 }
 
-private struct DeploymentBody: Encodable {
+private struct QuickDeploymentBody: Encodable {
     let model: String
-    let version: String
-    let sku: String
-    let capacity: Int
+}
+
+private struct ServerErrorBody: Decodable {
+    let error: String
+    let code: String?
 }
 
 private struct CredentialResponse: Decodable {
@@ -727,6 +1053,80 @@ public enum JarvisSettingsLogic {
             labels[$0]?.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: language.locale)
                 .contains(term) == true
         }
+    }
+
+    /// Search terms (English and Danish) that redirect general Settings search to Proactive > Settings
+    /// without duplicating any proactive options inside general Settings.
+    public static let proactiveRedirectSearchTerms: [String] = [
+        "proactive", "proaktiv", "proaktive",
+        "people and topics on x", "personer og emner pa x", "x updates", "x watch", "x-opdateringer",
+        "quiet hours", "stille timer", "stilletid",
+        "proactive sources", "kilder", "news feeds", "nyhedsfeeds",
+        "background location", "baggrundslokation", "location", "lokation", "placering",
+        "lokationsindstillinger", "placeringsindstillinger",
+        "daily turns", "monthly budget", "budget", "review routine", "rutine",
+    ]
+
+    private static let proactiveRedirectCompanionWords: [String] = [
+        "settings", "setting", "indstillinger", "indstilling",
+    ]
+
+    private static let proactiveRedirectQualifierWords: [String] = [
+        "proactive", "proaktiv", "proaktive",
+    ]
+
+    private static let proactiveRedirectStopWords: Set<String> = [
+        "and", "og", "on", "pa", "for", "i", "til",
+    ]
+
+    public static func matchesProactiveRedirect(query: String, language: JarvisAppLanguage) -> Bool {
+        let queryTokens = searchTokens(query, locale: language.locale)
+        guard !queryTokens.isEmpty else { return false }
+        // Avoid single-letter noise while keeping explicit "x" searches.
+        if queryTokens.count == 1, queryTokens[0].count == 1 {
+            return queryTokens[0] == "x"
+        }
+        return proactiveRedirectSearchTerms.contains { candidate in
+            let candidateTokens = searchTokens(candidate, locale: language.locale)
+            guard !candidateTokens.isEmpty else { return false }
+            // Keep bare "watch" from hijacking Watch queries; require explicit "x" for "x watch".
+            if candidateTokens == ["x", "watch"], !queryTokens.contains("x") {
+                return false
+            }
+            var matchedTopicWord = false
+            for token in queryTokens {
+                let matchesTopic = candidateTokens.contains { word in
+                    !proactiveRedirectStopWords.contains(word) && tokenMatchesWord(token, word)
+                }
+                if matchesTopic {
+                    matchedTopicWord = true
+                    continue
+                }
+                let matchesStop = candidateTokens.contains { word in
+                    proactiveRedirectStopWords.contains(word) && tokenMatchesWord(token, word)
+                }
+                let matchesCompanion = proactiveRedirectCompanionWords.contains { tokenMatchesWord(token, $0) }
+                let matchesQualifier = proactiveRedirectQualifierWords.contains { tokenMatchesWord(token, $0) }
+                guard matchesStop || matchesCompanion || matchesQualifier else {
+                    return false
+                }
+            }
+            return matchedTopicWord
+        }
+    }
+
+    private static func searchTokens(_ text: String, locale: Locale) -> [String] {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    private static func tokenMatchesWord(_ token: String, _ word: String) -> Bool {
+        if token.count == 1 {
+            return token == "x" && word == "x"
+        }
+        return word.hasPrefix(token)
     }
 
     public static func changes(from saved: JarvisSettingsValue, to edited: JarvisSettingsValue) -> JarvisSettingsPatch? {
@@ -852,7 +1252,7 @@ public enum JarvisSettingsLogic {
                     } == true
                 case ("personality", "responseStyle"):
                     valid = validSettingsFieldValue(value, options: ["concise", "balanced", "detailed"])
-                case ("homeBrief", "instruction"):
+                case ("homeBrief", "instruction"), ("homeBriefing", "instruction"):
                     valid = validSettingsFieldValue(value, maximumLength: 2_000)
                 case ("identity", "description"), ("aboutMe", "text"):
                     valid = validSettingsFieldValue(value, maximumLength: 3_000)
@@ -866,6 +1266,8 @@ public enum JarvisSettingsLogic {
                     valid = validSettingsFieldValue(value)
                 case ("voice", "minimizeWindowsOnVoiceStart"):
                     valid = validSettingsFieldValue(value)
+                case ("voice", "sharedViewInstruction"):
+                    valid = validSettingsFieldValue(value, maximumLength: 2_000)
                 case ("decisions", "provider"):
                     valid = validSettingsFieldValue(value, options: ["jev", "microsoft"])
                 case ("jarvis", "reasoning"):
@@ -919,6 +1321,10 @@ public enum JarvisSettingsLogic {
                     valid = validSettingsFieldValue(value, options: ["codex", "copilot"])
                 case ("newProjects", "policy"):
                     valid = validSettingsFieldValue(value, options: ["deliver_pr", "complete_without_deployment"])
+                case ("calendar", "workMirrorEmail"):
+                    valid = Self.validWorkMirrorEmail(value)
+                case ("calendar", "workMirrorPrivate"), ("calendar", "eventAlerts"):
+                    valid = validSettingsFieldValue(value)
                 default:
                     valid = false
                 }
@@ -955,9 +1361,14 @@ public enum JarvisSettingsLogic {
             return number >= minimum && number <= maximum
                 && (schema?["type"] != .string("integer") || value.integerValue != nil)
         case .array(let types) where types == [.string("string"), .string("null")]:
-            return value == .null || value.stringValue.map {
-                $0.utf8.count == 7 && matches($0, pattern: #"^#[a-fA-F0-9]{6}$"#)
-            } == true
+            guard value != .null else { return true }
+            guard let text = value.stringValue else { return false }
+            // A nullable string follows its own pattern and length (the backdrop picture's revision); without one it
+            // is a #RRGGBB colour.
+            let pattern = schema?["pattern"]?.stringValue ?? #"^#[a-fA-F0-9]{6}$"#
+            let minimum = schema?["minLength"]?.integerValue ?? 0
+            let maximum = schema?["maxLength"]?.integerValue ?? 7
+            return (minimum...max(minimum, maximum)).contains(text.utf8.count) && matches(text, pattern: pattern)
         default:
             return false
         }
@@ -1038,6 +1449,19 @@ public enum JarvisSettingsLogic {
         case ("memory", "similarityThreshold"), ("memory", "graphTextSimilarityThreshold"): 0...1
         default: nil
         }
+    }
+
+    /// Empty switches the mirror off. Otherwise the backend's own shape: no outer spaces or control characters, one @ and a dot.
+    public static func validWorkMirrorEmail(_ value: String) -> Bool {
+        guard value.utf16.count <= 254 else { return false }
+        if value.isEmpty { return true }
+        guard value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else { return false }
+        return matches(value, pattern: #"^[^\s@]+@[^\s@]+\.[^\s@]+$"#)
+    }
+
+    private static func validWorkMirrorEmail(_ value: JarvisSettingsValue) -> Bool {
+        stringValue(value).map { validWorkMirrorEmail($0) } == true
     }
 
     private static func validGitBranch(_ value: JarvisSettingsValue) -> Bool {

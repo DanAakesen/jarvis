@@ -1,7 +1,7 @@
 // The session credential and WebSocket stay in main. Only voice frames reach the renderer, and never a tab grant.
 import { createVoiceTiming } from "./voice-timing.mjs";
 import { validMailSelection } from "../shared/mail-routes.mjs";
-import { validRef, validVoiceStatus } from "../shared/home-briefing-wire.mjs";
+import { briefingCallRefusals, validRef, validVoiceStatus } from "../shared/home-briefing-wire.mjs";
 import { acceptsSuspendedMicrophone, gateType, inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady, validReceipt, validReplyUnavailable } from "../shared/voice-text-wire.mjs";
 import { controlReadyType, pairKey, stopFrame, validControlReady, validStopResult, validWorkActive, workActiveType, workRefusals, workStopResultType, workStopWaitMs } from "../shared/voice-work-wire.mjs";
 
@@ -10,10 +10,8 @@ export const WINDOWS_VOICE_SCOPE_HEADER = Object.freeze({ "x-jarvis-voice-scope"
 // never in a header: it travels once, with the first audio.
 export const HOME_BRIEFING_VOICE_HEADERS = Object.freeze({ ...WINDOWS_VOICE_SCOPE_HEADER, "x-jarvis-home-briefing": "1" });
 export const briefingVoiceRefusals = Object.freeze({
-  capability: "This Jarvis server cannot talk about a Home message yet. Nothing was sent.",
+  ...briefingCallRefusals,
   origin: "Jarvis lost track of where this call began. Start it again from Home.",
-  stale: "That Home message has changed. Start the call again from Home.",
-  unavailable: "Jarvis cannot use that Home message right now. Start the call again from Home.",
   interrupted: "The call about this Home message ended. Start it again from Home.",
 });
 

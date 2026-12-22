@@ -69,6 +69,34 @@ extension WatchHealthSnapshot {
         return value
     }
 
+    /// An iPhone push that lacks a value keeps the last known one and its age. This week's numbers are never carried
+    /// into another week, so after a failed read in a new week they stay unknown.
+    public func retaining(_ old: WatchHealthSnapshot, calendar: Calendar = .current) -> WatchHealthSnapshot {
+        // The Watch reads steps itself, so an older iPhone count must not roll them back.
+        var value = keepingHigherSteps(from: old, calendar: calendar)
+        var retained = false
+        if value.steps == nil, let steps = old.steps {
+            value.steps = steps; value.hourlySteps = old.hourlySteps; value.stepsAt = old.stepsAt; retained = true
+        }
+        if value.stepGoal == nil, let v = old.stepGoal { value.stepGoal = v; retained = true }
+        if value.gymGoal == nil, let v = old.gymGoal { value.gymGoal = v; retained = true }
+        if value.runGoal == nil, let v = old.runGoal { value.runGoal = v; retained = true }
+        if value.dailyKcal == nil, let v = old.dailyKcal { value.dailyKcal = v; retained = true }
+        if value.tasksToday == nil, let v = old.tasksToday { value.tasksToday = v; retained = true }
+        if weekStart == old.weekStart {
+            if value.gym == nil, let v = old.gym { value.gym = v; retained = true }
+            if value.runs == nil, let v = old.runs { value.runs = v; retained = true }
+            if value.weeklyKcal == nil, let v = old.weeklyKcal { value.weeklyKcal = v; retained = true }
+        }
+        // A push without counts and without a verdict does not clear an earlier failed read.
+        if gym == nil, runs == nil, trainingIncomplete == nil { value.trainingIncomplete = old.trainingIncomplete }
+        if retained {
+            value.generatedAt = old.generatedAt
+            value.dayStart = old.dayStart
+        }
+        return value
+    }
+
     /// A new day starts with no steps; goals and this week's workouts carry over, daily values do not.
     private func rolledOver(to now: Date, calendar: Calendar) -> WatchHealthSnapshot {
         var fresh = WatchHealthSnapshot(now: now, calendar: calendar)
@@ -76,6 +104,7 @@ extension WatchHealthSnapshot {
         fresh.stepGoal = stepGoal
         fresh.gymGoal = gymGoal
         fresh.runGoal = runGoal
+        fresh.trainingIncomplete = trainingIncomplete
         if fresh.weekStart == weekStart {
             fresh.gym = gym
             fresh.runs = runs

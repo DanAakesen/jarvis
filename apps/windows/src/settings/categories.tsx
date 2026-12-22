@@ -32,7 +32,8 @@ export const categories: Record<string, Category> = {
 export const sections: Record<string, { title?: string; note?: string; paths: string[] }[]> = {
   Instructions: [
     { paths: ["identity.description", "aboutMe.text", "personality.responseStyle", "presentation.showWork"] },
-    { title: "Daily brief", paths: ["homeBrief.instruction", "homeBrief.maxVisibleLines"] },
+    { title: "Daily brief", note: "The day summary. The Home briefing has its own instruction.", paths: ["homeBrief.instruction", "homeBrief.maxVisibleLines"] },
+    { title: "Home briefing", note: "How Home speaks to you. Jarvis follows it within the fixed rules below. Cleared, only those rules apply.", paths: ["homeBriefing.instruction"] },
     { title: "Camera and screen", paths: ["voice.sharedViewInstruction"] },
   ],
   Voice: [

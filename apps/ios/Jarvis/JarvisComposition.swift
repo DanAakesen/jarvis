@@ -31,6 +31,7 @@ enum JarvisComposition {
         if suspended && accountAccessSuspended { return }
         accountAccessSuspended = suspended
         if suspended {
+            VoiceScreenModel.shared.stopForLostAccess()
             JarvisDeviceLocation.shared.disableBackgroundUpdatesForAccountSuspension()
             JarvisWidgetSnapshotPublisher.shared.invalidate()
             CarScheduleActivityAttributes.clearActivities()

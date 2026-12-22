@@ -123,6 +123,7 @@ enum JarvisFixtureScenario {
               "appearance": {"theme": "system"},
               "personality": {"responseStyle": "balanced", "modeInstructions": {"present": "Synthetic present instruction"}},
               "homeBrief": {"instruction": "Synthetic grounded Home brief instruction", "maxVisibleLines": 3},
+              "homeBriefing": {"instruction": "Synthetic Home briefing instruction"},
               "identity": {"description": "Synthetic assistant Soul"},
               "aboutMe": {"text": "Synthetic About me"},
               "presentation": {"showWork": true},
@@ -130,7 +131,7 @@ enum JarvisFixtureScenario {
                 {"id": "sample-person", "handle": "fixture_lab", "interest": "Battery recall notices for home storage systems, including newly affected models and replacement instructions.\n\nAlso watch for firmware updates that resolve charging faults or change maintenance requirements.", "delivery": "push", "enabled": true},
                 {"id": "sample-topic", "handle": null, "interest": "Local rail service closures", "delivery": "inbox", "enabled": false}
               ]},
-              "voice": {"minimizeWindowsOnVoiceStart": false},
+              "voice": {"minimizeWindowsOnVoiceStart": false, "sharedViewInstruction": "Fixture instruction for what to notice while Dan shares his camera or screen."},
               "memory": {"automaticCapture": true, "captureHealthAndFinance": false, "searchTopK": 5, "similarityThreshold": 0.62, "graphTextSimilarityThreshold": 0.55},
               "research": {"depth": "standard", "maxSources": 5},
               "jarvis": {"model": "fixture-model", "reasoning": "medium"},
@@ -159,6 +160,13 @@ enum JarvisFixtureScenario {
             "options": {
               "themes": ["light", "dark", "system"],
               "personalityResponseStyles": ["concise", "balanced", "detailed"],
+              "homeBriefingFixed": {
+                "format": ["Synthetic format rule one.", "Synthetic format rule two."],
+                "privacy": ["Synthetic privacy rule one."],
+                "checks": ["Synthetic check one."],
+                "instruction": ["Synthetic instruction handling one."],
+                "notice": []
+              },
               "researchDepths": ["quick", "standard", "deep"],
               "jarvisModels": ["fixture-model"],
               "reasoningEfforts": ["none", "low", "medium", "high"],

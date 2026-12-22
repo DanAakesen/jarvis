@@ -4,7 +4,7 @@ import Foundation
 /// snapshot are written by the app.
 public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case steps, workouts, ofGoal, thisWeek, lift, run, kilometers, calories, average
-    case factory, softwareFactory, running, awaiting, review, failed, done
+    case factory, softwareFactory, running, awaiting, review, failed, done, waiting, paused
     case approve, pause, resume, retry
     case loading, emptyGym, emptyFactory, emptyTasks, error, offline, noTasks
     case displayNameGym, displayNameFactory
@@ -12,11 +12,13 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case upcoming, upToDate, anyTime
     case displayNameNotes, displayNameHome, notes, tasks, approvals, health
     case taskTodayOne, taskTodayMany, noTasksTodayAccent, noTasksTodayRest, latestNote, latestNotes, edited, emptyNotes
-    case approvalOne, approvalMany, runOne, runMany, allQuiet
+    case runOne, runMany, allQuiet
     case workoutsOfTarget, goalReached, toGo
-    case upNext, today, nothingPlanned, nothingMoreToday, now, talk, chat, dictate, dictateHint
+    case upNext, today, nothingPlanned, nothingMoreToday, now, talk, voice, chat, dictate, dictateHint
     case inMinutes, inHoursMinutes, inHours, tomorrow, moreThisWeek, needsYou, openApp
     case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
+    case displayNameHomeBriefing, noBriefing
+    case delivery, working, queued, doneTitle, emptyDelivery, deliveryNeedsYou, deliveryAsOf, deliveryNothingOpen
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
     }
@@ -38,6 +40,8 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .review: "In review",
         .failed: "Failed",
         .done: "done",
+        .waiting: "Waiting",
+        .paused: "Paused",
         .approve: "Approve",
         .pause: "Pause",
         .resume: "Resume",
@@ -74,8 +78,6 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .latestNotes: "Latest notes",
         .edited: "Edited %@",
         .emptyNotes: "No tasks or notes",
-        .approvalOne: "approval needed",
-        .approvalMany: "approvals needed",
         .runOne: "run in progress",
         .runMany: "runs in progress",
         .allQuiet: "All quiet",
@@ -88,6 +90,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .nothingMoreToday: "Nothing more today",
         .now: "Now",
         .talk: "Talk",
+        .voice: "Voice",
         .chat: "Chat",
         .dictate: "Dictate",
         .dictateHint: "Say one thing. Jarvis files it.",
@@ -108,6 +111,16 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .then: "Then %@ %@",
         .healthPeriod: "Health \u{00b7} 30 days",
         .healthAt: "Apple Health %@",
+        .displayNameHomeBriefing: "Home briefing",
+        .noBriefing: "No briefing right now",
+        .delivery: "Delivery",
+        .working: "Working",
+        .queued: "Queued",
+        .doneTitle: "Done",
+        .emptyDelivery: "No delivery items",
+        .deliveryNeedsYou: "%@ need you",
+        .deliveryAsOf: "As of %@",
+        .deliveryNothingOpen: "Nothing open",
     ]
 
     public func formatted(_ argument: String, language: JarvisAppLanguage) -> String {
@@ -180,11 +193,43 @@ public enum JarvisWidgetPhrase {
         "\(JarvisWidgetCopy.noTasksTodayAccent.text(language: language)) \(JarvisWidgetCopy.noTasksTodayRest.text(language: language))"
     }
 
-    /// The Home "Now" phrase: approvals first, then runs in progress, otherwise "All quiet".
-    public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
-        if data.approvals > 0 {
-            return "\(data.approvals) \(label(data.approvals, one: .approvalOne, many: .approvalMany, language: language))"
+    /// "1 needs you" / "2 need you", the one wording every widget uses for what waits on Dan.
+    public static func needsYou(_ count: Int, language: JarvisAppLanguage) -> String {
+        (count == 1 ? JarvisWidgetCopy.needsYouCount : .deliveryNeedsYou).formatted(String(count), language: language)
+    }
+
+    /// The decision count as a line of its own. Zero is left unsaid only while the count is current; with an `asOf`
+    /// it shows, so an old "nothing" never reads as quiet.
+    public static func decisionLine(_ count: Int, asOf: String?, language: JarvisAppLanguage) -> String? {
+        guard let asOf else { return count > 0 ? needsYou(count, language: language) : nil }
+        return "\(needsYou(count, language: language)) \u{00b7} \(asOf)"
+    }
+
+    /// The Factory's one line on the Lock Screen: decisions first, else failed tasks, else paused or stuck ones. Nil
+    /// only while the figures are current and there is none of the three.
+    public static func factoryAttention(
+        _ data: JarvisFactoryWidgetData, asOf: String?, language: JarvisAppLanguage
+    ) -> String? {
+        let decisions = data.count(.awaiting), failed = data.count(.failed), waiting = data.count(.waiting)
+        guard decisions == 0, failed + waiting > 0 else {
+            return decisionLine(decisions, asOf: asOf, language: language)
         }
+        let name: JarvisWidgetCopy = failed > 0 ? .failed : .waiting
+        let line = "\(failed > 0 ? failed : waiting) \(name.text(language: language).lowercased())"
+        return asOf.map { "\(line) \u{00b7} \($0)" } ?? line
+    }
+
+    /// The pull request the Lock Screen names: one with failed checks or one in review, the failed one first unless a
+    /// decision is the line above it. A failed row with Retry is a crashed session, not a pull request.
+    public static func factoryPullRequest(_ data: JarvisFactoryWidgetData) -> String? {
+        let failed = data.tasks.first { $0.status == .failed && $0.action != .retry }
+        let review = data.tasks.first { $0.status == .review }
+        return (data.count(.awaiting) == 0 ? failed ?? review : review ?? failed)?.detail
+    }
+
+    /// The Home "Now" phrase: what needs you first, then runs in progress, otherwise "All quiet".
+    public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
+        if data.approvals > 0 { return needsYou(data.approvals, language: language) }
         if data.running > 0 {
             return "\(data.running) \(label(data.running, one: .runOne, many: .runMany, language: language))"
         }
@@ -238,12 +283,6 @@ public enum JarvisWidgetPhrase {
         )
     }
 
-    /// The inline Lock Screen line: "Planning 13:00".
-    public static func inlineUpNext(_ event: JarvisAgendaWidgetData.Event, language: JarvisAppLanguage,
-                                    calendar: Calendar = .current) -> String {
-        "\(event.title) \(time(event.start, language: language, calendar: calendar))"
-    }
-
     /// A task's time of day, or its date when it has none.
     public static func when(_ task: JarvisNotesWidgetData.Task, language: JarvisAppLanguage, calendar: Calendar = .current) -> String? {
         if let time = task.time { return time }
@@ -274,7 +313,7 @@ public enum JarvisWidgetPhrase {
         return formatter.string(from: date)
     }
 
-    private static func shortDate(_ date: Date, language: JarvisAppLanguage, calendar: Calendar) -> String {
+    static func shortDate(_ date: Date, language: JarvisAppLanguage, calendar: Calendar) -> String {
         let formatter = DateFormatter()
         formatter.locale = language.locale
         formatter.calendar = calendar

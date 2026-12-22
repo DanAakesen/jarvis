@@ -35,7 +35,7 @@ const profile = (voiceModel, liveAvailable = true) => ({
 const { voiceModel: _none, options: { voiceModels: _list, ...olderOptions }, ...olderRest } = profile("realtime");
 const olderServer = { ...olderRest, options: olderOptions };
 
-const host = { liveHost: true, briefing: false };
+const host = { liveHost: true };
 
 test("Realtime 2.1 is the default; where the server offers no choice it is named as the available choice, and an explicit Realtime choice carries no label", () => {
   assert.deepEqual(voiceModelChoice(olderServer), { offered: false });
@@ -43,9 +43,9 @@ test("Realtime 2.1 is the default; where the server offers no choice it is named
   assert.match(voiceModelCallNote, /^Realtime 2\.1 \(available choice\)$/);
   assert.match(voiceModelMessages.realtimeOnly, /Realtime 2\.1 is the available choice, and your saved choice is not changed/);
   assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), host), { route: "realtime" });
-  // Realtime still works in a build that has no Live and carries a briefing.
-  assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), { liveHost: false, briefing: true }), { route: "realtime" });
-  assert.deepEqual(planVoiceStart({ offered: false }, { liveHost: false, briefing: true }), { route: "realtime", note: voiceModelCallNote });
+  // Realtime still works in a build that has no Live.
+  assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), { liveHost: false }), { route: "realtime" });
+  assert.deepEqual(planVoiceStart({ offered: false }, { liveHost: false }), { route: "realtime", note: voiceModelCallNote });
 });
 
 test("Live starts only when this device chose it and it is available; every other case names the reason and starts nothing", () => {
@@ -55,8 +55,7 @@ test("Live starts only when this device chose it and it is available; every othe
     [voiceModelChoice(profile("live", false)), host, voiceModelMessages.unavailable],
     // A stored Live the server's list leaves out is Live unavailable, never an unreadable profile and never a silent Realtime.
     [voiceModelChoice(liveUnlisted), host, voiceModelMessages.unavailable],
-    [voiceModelChoice(profile("live")), { liveHost: false, briefing: false }, voiceModelMessages.noLiveHost],
-    [voiceModelChoice(profile("live")), { liveHost: true, briefing: true }, voiceModelMessages.briefing],
+    [voiceModelChoice(profile("live")), { liveHost: false }, voiceModelMessages.noLiveHost],
     [null, host, voiceModelMessages.unknown],
   ];
   for (const [choice, press, message] of refusals) {
@@ -77,18 +76,15 @@ function storeWith(replies, { wait = () => new Promise(() => {}) } = {}) {
   return { store, reads, reader };
 }
 
-test("Selecting Live in Settings is what the next press uses, and a relaunch reads the same choice from the server", async () => {
+test("A server's Live choice is what the next press uses, and a relaunch reads the same choice from the server", async () => {
   const first = storeWith([profile("live")]);
   first.store.bind("dan", first.reader);
-  first.store.publish("dan", profile("live"));
-  assert.equal(first.store.liveChosen(), true);
   assert.deepEqual(await first.store.resolve(), { offered: true, model: "live", liveAvailable: true });
   assert.equal(first.reads.length, 1);
 
   // A new app run starts with nothing and asks the server; nothing was kept on this PC.
   const relaunched = storeWith([profile("live")]);
   relaunched.store.bind("dan", relaunched.reader);
-  assert.equal(relaunched.store.liveChosen(), false);
   assert.deepEqual(await relaunched.store.resolve(), { offered: true, model: "live", liveAvailable: true });
   assert.equal(relaunched.reads.length, 1);
 });
@@ -96,14 +92,13 @@ test("Selecting Live in Settings is what the next press uses, and a relaunch rea
 test("Every press reads the server again, so switching the model applies from the next press and never from a cached answer", async () => {
   const { store, reads, reader } = storeWith([profile("live"), profile("realtime"), profile("live", false)]);
   store.bind("dan", reader);
-  store.publish("dan", profile("realtime"));
   assert.equal((await store.resolve()).model, "live");
   assert.equal((await store.resolve()).model, "realtime");
   assert.deepEqual(await store.resolve(), { offered: true, model: "live", liveAvailable: false });
   assert.equal(reads.length, 3);
 });
 
-test("A read that fails, is slow or comes back unusable is null even when the last confirmed choice was known: the press is refused, never guessed", async () => {
+test("A read that fails, is slow or comes back unusable is null: the press is refused, never guessed", async () => {
   for (const reply of [
     new Error("offline"),
     new Error("Jarvis returned HTTP 503."),
@@ -117,9 +112,7 @@ test("A read that fails, is slow or comes back unusable is null even when the la
   ]) {
     const { store, reader } = storeWith([reply]);
     store.bind("dan", reader);
-    store.publish("dan", profile("live"));
     assert.equal(await store.resolve(), null, JSON.stringify(reply instanceof Error ? reply.message : reply));
-    assert.equal(store.liveChosen(), true, "a failed read keeps what the page last confirmed");
   }
 
   // A read that never answers is cut off, and its late answer neither starts anything nor reaches a later press.
@@ -129,7 +122,6 @@ test("A read that fails, is slow or comes back unusable is null even when the la
   assert.equal(await slow.resolve(), null);
   late(profile("live"));
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.equal(slow.liveChosen(), true, "the late answer only updates what Home shows, never a press");
   const nothing = createVoiceModelStore({ wait: async () => {} });
   assert.equal(await nothing.resolve(), null);
 });
@@ -142,33 +134,14 @@ test("A different owner starts from nothing, and a read that lands after the own
   store.bind("someone-else", null);
   release(profile("live"));
   assert.equal(await pending, null);
-  assert.equal(store.liveChosen(), false);
   assert.equal(await store.resolve(), null);
-  store.publish("dan", profile("live"));
-  assert.equal(store.liveChosen(), false);
 });
 
-test("Home is told Live 1.2 is chosen while the server confirms it: an older server and a Realtime choice clear it", async () => {
+test("An older server is read as no choice: the legacy refusal and a profile that lists no Voice model", async () => {
   const { store, reader } = storeWith([legacyRefusal, olderServer]);
   store.bind("dan", reader);
-  const seen = [];
-  const off = store.subscribe(() => seen.push(store.liveChosen()));
   assert.deepEqual(await store.resolve(), { offered: false });
-  assert.equal(store.liveChosen(), false);
-  // A server that answers with a profile that lists no Voice model is the same older server.
   assert.deepEqual(await store.resolve(), { offered: false });
-  store.publish("dan", profile("live", false));
-  assert.equal(store.liveChosen(), true, "a chosen Live stays chosen when the server marks it unavailable: no Realtime call is ever started for it");
-  store.publish("dan", profile("live"));
-  assert.equal(store.liveChosen(), true);
-  // The server is the one authority: the legacy refusal and a Realtime choice flip it back.
-  store.publish("dan", olderServer);
-  assert.equal(store.liveChosen(), false);
-  store.publish("dan", profile("live"));
-  store.publish("dan", profile("realtime"));
-  assert.equal(store.liveChosen(), false);
-  off();
-  assert.deepEqual(seen, [true, false, true, false]);
 });
 
 function pressWith(choice, overrides = {}) {
@@ -180,7 +153,7 @@ function pressWith(choice, overrides = {}) {
     liveHost: () => true,
     liveActive: () => false,
     realtime: async (briefing, note) => { calls.push(note ? ["realtime", briefing?.id, note] : ["realtime", briefing?.id]); },
-    live: async () => { calls.push(["live"]); },
+    live: async briefing => { calls.push(briefing ? ["live", briefing.id] : ["live"]); },
     refuse: message => { calls.push(["refuse", message]); },
     ...overrides,
   };
@@ -197,7 +170,7 @@ test("One Voice press starts one call: a second press or a wake word while choos
   assert.deepEqual(calls, [["live"]]);
 });
 
-test("The standard press starts Realtime or Live from the choice and carries a briefing only to Realtime", async () => {
+test("The standard press starts Realtime or Live from the choice and carries the Home message to whichever it starts", async () => {
   const realtime = pressWith(voiceModelChoice(profile("realtime")));
   realtime.release();
   await realtime.press.start({ id: "brief", revision: "r1" });
@@ -206,7 +179,13 @@ test("The standard press starts Realtime or Live from the choice and carries a b
   const live = pressWith(voiceModelChoice(profile("live")));
   live.release();
   await live.press.start({ id: "brief", revision: "r1" });
-  assert.deepEqual(live.calls, [["refuse", voiceModelMessages.briefing]]);
+  assert.deepEqual(live.calls, [["live", "brief"]]);
+
+  // A press with no Home message starts the plain call it always did.
+  const plain = pressWith(voiceModelChoice(profile("live")));
+  plain.release();
+  await plain.press.start();
+  assert.deepEqual(plain.calls, [["live"]]);
 
   // A server with no choice (a rollback to the legacy version) still starts Realtime, and the call is named as the available choice.
   const legacy = pressWith({ offered: false });
@@ -259,8 +238,6 @@ test("A Settings change or a rolled-back server never starts, ends or swaps a ru
   await press.start();
   assert.deepEqual(calls, ["live"]);
   // Dan saves Realtime and then the server rolls back to a version with no choice: the Live call is untouched, and a press while it runs is ignored before any read.
-  store.publish("dan", profile("realtime"));
-  store.publish("dan", olderServer);
   await press.start();
   assert.deepEqual(calls, ["live"]);
   // After the call ends, the next press reads the legacy refusal and says which model starts.
@@ -327,4 +304,42 @@ test("When another device takes the one Live call, this call ends with a plain n
     const deliberate = await liveCallThatEnds(reason);
     assert.deepEqual({ errors: deliberate.errors, notices: deliberate.notices, ended: deliberate.ended }, { errors: [], notices: [], ended: 1 }, reason);
   }
+});
+
+// A camera or screen choice still open, asking for permission or starting when the call ends must stop with it: the page is told, once, however the call ends.
+test("Every way a Live call ends tells the page the call is over, so a late camera or screen choice never outlives it", async () => {
+  const { createLiveVoice } = await import("../shared/live-voice.mjs");
+  const ways = {
+    "End": control => control.stop(),
+    "the server ends it": control => control.receive({ type: "live.ended", reason: "disconnected" }),
+    "another device takes it": control => control.receive({ type: "live.ended", reason: "replaced" }),
+    "the page goes away": control => control.dispose(),
+  };
+  const callWith = (seen, started) => createLiveVoice({
+    live: {
+      providePeer() {},
+      start: async () => started,
+      state: async () => ({ mode: "idle" }),
+      stop: async () => {},
+      settleFromHistory: async () => ({ verdicts: [], answers: [] }),
+    },
+    prepareMicrophone: async () => null,
+    openMicrophone: async () => ({ getTracks: () => [] }),
+    createPeer: () => ({ close() {} }),
+    video: { current: () => null, began: () => seen.push("began"), over: () => seen.push("over") },
+    callbacks: { patch() {}, status() {}, error() {}, ended() {}, replaced() {} },
+  });
+  for (const [name, end] of Object.entries(ways)) {
+    const seen = [];
+    const control = callWith(seen, { status: "started", mode: "live" });
+    assert.equal(await control.start(), "live");
+    assert.deepEqual(seen, ["began"], name);
+    end(control);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(seen, ["began", "over"], name);
+  }
+  // A press the host refuses is a call that ended before it began.
+  const refused = [];
+  assert.equal(await callWith(refused, { status: "refused", unavailable: true }).start(), "failed");
+  assert.deepEqual(refused, ["began", "over"]);
 });

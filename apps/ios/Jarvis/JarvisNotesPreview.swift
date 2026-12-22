@@ -85,8 +85,20 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
                 ISO8601DateFormatter().string(from: Date().addingTimeInterval(-hoursAgo * 3600))
             }
             let agenda = "# Planning agenda\n\nFor Monday 13:00. Linked from [[Q1 goals]] and [[Budget 2027]].\n\n## Goals\n\n- Agree the three goals for the quarter\n- Decide the budget ceiling\n\n## Before the meeting\n\n- [x] Read last quarter's review\n- [ ] Review factory PR #412\n- [ ] Send the agenda to [[Team notes]]\n\n## Open questions\n\n- Who owns the release in January?\n- Is the hiring plan part of this meeting?\n\n%%Check the numbers before Monday%%\n\n## Notes from last time\n\nThe budget was left open. Two of the three goals carried over.\n\n![[Q1 goals]]\n"
+            let handbookSections = (1...12).map { section in
+                """
+                ## Section \(section): Synthetic rollout check
+
+                Keep each deployment checkpoint short, reproducible, and easy to scan over a full screen of dark text.
+
+                - [x] Confirm synthetic fixture step \(section).1
+                - [ ] Review follow-up note item \(section).2
+                """
+            }.joined(separator: "\n\n")
+            let longHandbook = "# Synthetic long handbook\n\n" + handbookSections + "\n\nFinal synthetic handbook line for bottom clearance.\n"
             let fixture: [(String, String, Double)] = [
                 ("Work/Planning agenda.md", agenda, 0.3),
+                ("Work/Projects/long-handbook.md", longHandbook, 0.5),
                 ("Work/Q1 goals.md", "# Q1 goals\n\nThree goals for the quarter.\n", 1.5),
                 ("Work/Budget 2027.md", "# Budget 2027\n\nCeiling still open.\n", 30),
                 ("Work/Team notes.md", "# Team notes\n\nWho owns what.\n", 52),
@@ -104,6 +116,9 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
             }
             inventory += ["Health", "Home", "Journal"]
             if ProcessInfo.processInfo.arguments.contains("--screenshot-notes-pinned") {
+                var handbookPin = NotePreferenceChange(.pinNote, path: "Work/Projects/long-handbook.md")
+                handbookPin.openedAt = timestamp
+                preferences.apply(handbookPin)
                 var pin = NotePreferenceChange(.pinNote, path: "Work/Planning agenda.md")
                 pin.openedAt = timestamp
                 preferences.apply(pin)
@@ -276,12 +291,17 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
             tasks.remove(at: index)
             return HTTPResponse(statusCode: 204, headers: [:], body: Data())
         case (.get, "/api/knowledge/graph"):
-            let linked: [[String: Any]] = {
-                guard let from = notes.firstIndex(where: { $0.path == "Work/Projects/release.md" }),
-                      let to = notes.firstIndex(where: { $0.path == "Personal/weekend.md" }) else { return [] }
+            let pairs = [
+                ("Work/Projects/release.md", "Personal/weekend.md"),
+                ("Work/Projects/long-handbook.md", "Work/Planning agenda.md"),
+                ("Work/Projects/long-handbook.md", "Work/Projects/release.md"),
+            ]
+            let linked: [[String: Any]] = pairs.flatMap { first, second -> [[String: Any]] in
+                guard let from = notes.firstIndex(where: { $0.path == first }),
+                      let to = notes.firstIndex(where: { $0.path == second }) else { return [] }
                 return [["source": nodeID(from), "target": nodeID(to), "type": "link"],
                         ["source": nodeID(to), "target": nodeID(from), "type": "link"]]
-            }()
+            }
             return try json(["nodes": notes.enumerated().map { index, note in
                 summary(note).merging(["id": nodeID(index), "degree": 0, "openTaskCount": 0]) { _, new in new }
             }, "edges": linked, "updatedAt": timestamp])

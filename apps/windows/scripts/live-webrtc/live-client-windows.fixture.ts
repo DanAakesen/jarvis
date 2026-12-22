@@ -80,6 +80,10 @@
 // carries NO track, beside any `share`) only when the entry advertised it, and never otherwise. `ready.video` only says that section was negotiated: it is no share, so nothing is captured, stopped or announced for it. The host then takes `started` for either source on a call whose video it negotiated; the device announces `started` FIRST and attaches the capture only after the host applied it,
 // Stop ends the capture track FIRST, detaches it and only then sends `stopped` (the call stays, whatever the host answers), and the other source is chosen next. On a reserve host the existing assertions about the offer carry `reserveVideo: true`, and the tests that prove the unreserved call run on a bent entry that leaves the key out. REAL: the host's reservation, `started`, refusal and revoke.
 // SIMULATED: the fake peer (an unused send-only section and `replaceTrack` are not proven to be accepted by a real Foundry call).
+// A call about one Home message (backend a3931ce29, on main as 87c538ea4; runs only against a host whose entry advertises `homeBriefingVersion: 1`, the runner sets LIVE_CLIENT_BRIEFING=1 for it): Voice from Home's Talk about this names the card Dan has open, `{id, revision}`, as `homeBriefingRef` on the FIRST offer
+// and only when the entry said `homeBriefingVersion: 1`; a host that did not say so is never sent it (the press is refused before any offer, `briefing_capability`, on every host), and no press about no message carries the key. The host resolves that exact id and revision before anything is created: `stale_briefing` and `briefing_unavailable` end the
+// press with nothing started, no second offer and no plain call in its place (Dan presses again, from Home). Once bound, the client never repeats or changes the ref. The host's first-ask words, `jarvis.voice.home_briefing` `stale` or `unavailable`, reach the page once each as the notice on a call that stays open; `bound` is never shown, and the card's own words never reach a window.
+// REAL on 87c538ea4: the host's entry flag, its resolve of the ref with the exact id and revision, its refusals, its bind and its log. SIMULATED: Home (a fake that holds one card and records every ref it is asked about) and the host's first-ask frames, which the harness cut does not export and the test injects exactly as the host writes them (the host's own unmodified live-entry.test.ts covers its emission).
 import { voiceInputTextReadySchema, voiceInputTextReceiptSchema, voiceInputTextSchema, voiceReplyUnavailableSchema } from '@jarvis/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -101,7 +105,9 @@ import { lateReceiptType, receiptType, receiptWaitMs, refusals, rejectionText } 
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
 import { createLivePeer, createLiveVoice, liveMessages, liveStopMessages } from '../../../windows/shared/live-voice.mjs';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
-import { contextKey, offerContext, offerFrame } from '../../../windows/shared/live-wire.mjs';
+import { briefingNoticeType, contextKey, offerContext, offerFrame } from '../../../windows/shared/live-wire.mjs';
+// @ts-expect-error The Windows modules are plain ESM JavaScript.
+import { briefingCallRefusals } from '../../../windows/shared/home-briefing-wire.mjs';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
 import { createTypedComposer } from '../../../windows/scripts/live-webrtc/live-typed-path.mjs';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
@@ -158,13 +164,15 @@ const hostShareKinds = hostVideo ? ['camera', 'screen'] : undefined;
 // `hostReserve` is `reserveVideo: true` in the entry frame (backend 0bd7fdf63, on main as 515948461; also 5a0e48aaa): the offer may reserve its video section and Dan may choose camera or screen after the call began. Only a host that says so is ever sent the key.
 const hostReserve = process.env.LIVE_CLIENT_RESERVE === '1';
 const reserveKey = hostReserve ? { reserveVideo: true as const } : {};
+// `hostBriefing` is a host that takes the Home briefing a first offer names (backend a3931ce29, on main as 87c538ea4): its entry frame says `homeBriefingVersion: 1` only when the host can read Home, and only to such a host is a `homeBriefingRef` ever sent.
+const hostBriefing = process.env.LIVE_CLIENT_BRIEFING === '1';
 const id = (n: number) => typedId(500 + n);
 const BAD_SDP = 'v=0\r\no=- 9 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 
 // The rig between the Windows transport and the host: it hands the transport a real WebSocket (connectVoiceWebSocket, as main does), records every frame in both
 // directions, and can drop one inbound frame type, inject a frame as if the host sent it, forge a frame as if a hostile renderer wrote it, or close the socket.
 // `hostEntry` bends the one entry frame the host sends: SIMULATED, a flag set to `undefined` is an older host that does not advertise it and one set to `true` a host that says it does.
-type HostEntry = { windowsContext?: unknown; windowsUnshare?: unknown; shares?: unknown; reserveVideo?: unknown };
+type HostEntry = { windowsContext?: unknown; windowsUnshare?: unknown; shares?: unknown; reserveVideo?: unknown; homeBriefingVersion?: unknown };
 function makeTap(port: number, hostEntry?: HostEntry) {
   const sent: Frame[] = [];
   const received: Frame[] = [];
@@ -187,7 +195,7 @@ function makeTap(port: number, hostEntry?: HostEntry) {
       const bent = hostEntry !== undefined && frame.type === 'jarvis.live.entry';
       if (bent) {
         frame = { ...frame };
-        for (const flag of ['windowsContext', 'windowsUnshare', 'shares', 'reserveVideo'] as const) {
+        for (const flag of ['windowsContext', 'windowsUnshare', 'shares', 'reserveVideo', 'homeBriefingVersion'] as const) {
           if (!(flag in hostEntry)) continue;
           if (hostEntry[flag] === undefined) delete frame[flag];
           else frame[flag] = hostEntry[flag];
@@ -267,10 +275,10 @@ async function world(options: Parameters<typeof startHarness>[0] = {}, supply: F
 }
 type World = Awaited<ReturnType<typeof world>>;
 
-/** One armed start through the trial, the way Dan's Voice start would use it, then everything the host needs to be a live call with typed text. `extra` is what the started result adds (`sharing`). */
-async function enterLive(w: World, extra: Frame = {}) {
+/** One armed start through the trial, the way Dan's Voice start would use it, then everything the host needs to be a live call with typed text. `extra` is what the started result adds (`sharing`); `briefing` is the Home message the call is about. */
+async function enterLive(w: World, extra: Frame = {}, briefing?: { id: string; revision: string }) {
   w.trial.arm();
-  expect(await w.trial.start()).toEqual({ status: 'started', mode: 'live', video: false, ...extra });
+  expect(await w.trial.start(briefing)).toEqual({ status: 'started', mode: 'live', video: false, ...extra });
   w.state.calls += 1;
   const sid = w.harness.sid();
   await until(() => w.harness.service.attached(sid), 'the sideband');
@@ -3720,6 +3728,73 @@ describe.skipIf(!hostReserve)('Windows Live client: video chosen in the middle o
     await quiet();
   }, TEST_MS);
 
+  it('switching between camera and screen while provider work and a lookup are running leaves every line, the call and the audio alone, and a lookup sent after the switch is answered in the same call', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c);
+    await ready(r);
+    const sid = w.harness.sid();
+    const lines = () => r.rows().map(row => [row.key, row.phase, row.stoppable]);
+    const lookupLine = async (n: number) => `typed_${((await r.controller.sendText(id(n), `Question ${n}?`)) as { messageId: string }).messageId}`;
+
+    w.harness.voiceAsk(sid, 'delegation-1', 'call-1');
+    await until(() => w.harness.started.length === 1, 'the provider work turn');
+    const first = await lookupLine(1);
+    await until(() => r.rows().length === 2, 'the provider line and the lookup line');
+    const both = [['provider:call-1:delegation-1', 'running', true], [`lookup:${first}`, 'running', true]];
+    expect(lines()).toEqual(both);
+
+    // The camera is chosen with both lines running: the share frame is the only thing written, and neither line moves.
+    const mark = callMark(w, sid);
+    const camera = r.makeFeed('camera');
+    await r.controller.startVideo(camera);
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'running' });
+    expect(lines()).toEqual(both);
+
+    // The provider work ends while the camera is shared; the lookup behind it then runs, and the camera neither waits for it nor stops it.
+    w.harness.held.get('call-1')!('Done.');
+    await until(() => w.harness.started.length === 2 && works(w).some(event => event.phase === 'finished' && event.callId === 'call-1'), 'the lookup to run under the camera');
+    expect(lines()).toEqual([[`lookup:${first}`, 'running', true]]);
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'running' });
+
+    // Switching to the screen is Stop, then a new choice, in the same call, with the lookup still running.
+    await r.controller.stopVideo();
+    expect(camera.track.readyState).toBe('ended');
+    expect(lines()).toEqual([[`lookup:${first}`, 'running', true]]);
+    const screen = r.makeFeed('screen');
+    await r.controller.startVideo(screen);
+    expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
+    expect(lines()).toEqual([[`lookup:${first}`, 'running', true]]);
+    expect(sent(w)).toEqual([['camera', 'started'], ['camera', 'stopped'], ['screen', 'started']]);
+    expect(r.replaced).toEqual([camera.track, null, screen.track]);
+
+    // Dan goes on typing under the screen: the new lookup waits behind the first, and each answer takes only its own line off.
+    const second = await lookupLine(2);
+    await until(() => r.rows().length === 2, 'the second lookup line');
+    expect(lines()).toEqual([[`lookup:${first}`, 'running', true], [`lookup:${second}`, 'running', true]]);
+    w.harness.held.get(first)!('Your next meeting is at ten.');
+    await until(() => w.harness.started.length === 3, 'the second lookup to run');
+    await until(() => lines().length === 1, 'the first lookup to leave');
+    expect(lines()).toEqual([[`lookup:${second}`, 'running', true]]);
+    w.harness.held.get(second)!('Nothing else today.');
+    await until(() => r.rows().length === 0, 'the second lookup to leave');
+    expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
+
+    expect(works(w).filter(event => event.phase === 'finished').map(event => event.callId)).toEqual(['call-1', first, second]);
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.stop')).toEqual([]);
+    expect(w.harness.started[0]!.signal.aborted).toBe(false);
+    expect({ foundryCloses: w.harness.closes(sid), peerCloses: w.peer.closes }).toEqual({ foundryCloses: mark.foundryCloses, peerCloses: mark.peerCloses });
+    expect(w.realtime.start).not.toHaveBeenCalled();
+    expect(w.realtime.stop).not.toHaveBeenCalled();
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer')).toHaveLength(1);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    expect({ ended: r.counts.ended, errors: r.errors, unavailable: r.unavailable }).toEqual({ ended: 0, errors: [], unavailable: [] });
+    expectNoAuthority(w, r.patches, r.errors, c.seen);
+    r.controller.stop();
+    await quiet();
+    expect(screen.track.readyState).toBe('ended');
+  }, TEST_MS);
+
   it('a host that does not advertise the reservation gets the plain audio offer with no new key, and Dan can choose nothing in the call', async () => {
     const c = await chain({ entry: { reserveVideo: undefined } });
     const r = renderer(c);
@@ -4095,6 +4170,256 @@ describe.skipIf(!hostShares)('Windows Live client: the shared tab against a host
     expect(await spokenOrigin(w, current, 1)).toMatchObject({ surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: { liveGrantId: grant.grantId, epoch: 3 } });
     await w.trial.stop();
     expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+  }, TEST_MS);
+});
+
+// A call about one Home message (backend a3931ce29, on main as 87c538ea4). `fakeHome` is Home as the host reads it: one card at one revision, and every ref the host asked about. SIMULATED: the host's own first-ask check
+// (`stale` and `unavailable` withheld before PI) is not exported by the harness cut and is covered by the host's own unmodified test in the same run, so the frames it sends are INJECTED here, exactly as the host writes them.
+const homeCard = { id: 'briefing-1', revision: 'rev-1' };
+function fakeHome() {
+  const home = { revision: homeCard.revision, mode: 'ok' as 'ok' | 'unavailable' | 'throws', reads: [] as Array<{ id: string; revision: string }> };
+  const port = {
+    resolve: async (ref: { id: string; revision: string }) => {
+      home.reads.push({ id: ref.id, revision: ref.revision });
+      if (home.mode === 'throws') throw new Error('home failed');
+      if (home.mode === 'unavailable') return 'unavailable';
+      return ref.id === homeCard.id && ref.revision === home.revision ? { headline: 'Dentist', body: 'The dentist moved to ten.' } : 'stale';
+    },
+  };
+  return Object.assign(home, { port });
+}
+type FakeHome = ReturnType<typeof fakeHome>;
+/** The host's words on the first ask of a call about a Home message, as the host writes them. */
+const noticeOf = (status: string): Frame => ({ type: briefingNoticeType, status });
+const briefingEvents = (w: World) => w.events.filter(event => event.type === 'live.briefing');
+const frameTypes = (w: World) => w.tap.sent.map(frame => String(frame.type));
+/** Nothing of the card's own words reaches a window, and the host's log keeps its ids out too. */
+function expectCardStaysHome(w: World, ...values: unknown[]) {
+  const text = JSON.stringify([w.events, ...values]);
+  expect(text).not.toMatch(/Dentist|dentist moved/u);
+  expect(w.harness.logs.join('\n')).not.toContain(homeCard.id);
+}
+const staleOnce = [
+  ['stale_briefing', 'a card Home replaced or dismissed', (home: FakeHome) => { home.revision = 'rev-2'; }],
+  ['briefing_unavailable', 'a Home that cannot answer', (home: FakeHome) => { home.mode = 'unavailable'; }],
+  ['briefing_unavailable', 'a Home that throws', (home: FakeHome) => { home.mode = 'throws'; }],
+] as const;
+
+describe('Windows Live client: a Home message is never sent to a host that did not say it reads Home', () => {
+  const homeWorld = (home: FakeHome) => (hostBriefing ? { homeBriefing: home.port as never } : {});
+
+  it('the press is refused before any offer: no peer is asked, nothing is sent but End, Home is not read, nothing starts in its place, and the transport refuses the key itself', async () => {
+    const home = fakeHome();
+    const w = await world(homeWorld(home), undefined, undefined, { homeBriefingVersion: undefined });
+    w.trial.arm();
+    expect(await w.trial.start(homeCard)).toEqual({ status: 'refused', reason: 'briefing_capability' });
+    expect(w.tap.received[0]).not.toHaveProperty('homeBriefingVersion');
+    expect(frameTypes(w)).toEqual(['jarvis.live.end']);
+    expect(w.peer.asked).toEqual([]);
+    expect(nothingMade(w)).toEqual([0, 0, 0]);
+    expect(home.reads).toEqual([]);
+    expect(w.trial.mode()).toBe('idle');
+    expect(w.realtime.start).not.toHaveBeenCalled();
+    expect(w.events.some(event => String(event.type).startsWith('live.ready'))).toBe(false);
+
+    expect(await w.transport.start()).toMatchObject({ status: 'entry' });
+    const before = w.tap.sent.length;
+    await expect(w.transport.offer(offerSdp(1), undefined, undefined, undefined, homeCard)).rejects.toThrow(liveRefusals.noBriefing);
+    expect(w.tap.sent).toHaveLength(before);
+    expect(w.transport.state()).toMatchObject({ phase: 'entry' });
+    await w.transport.end();
+  }, TEST_MS);
+
+  it('the page says so in Realtime\'s own words and ends the press: nothing is offered, the microphone is released, and the next press without the message is its own call', async () => {
+    const home = fakeHome();
+    const c = await chain({ world: homeWorld(home), entry: { homeBriefingVersion: undefined } });
+    const r = renderer(c);
+    expect(await r.controller.start(homeCard)).toBe('failed');
+    expect(r.errors).toEqual([briefingCallRefusals.capability]);
+    expect(r.stopped()).toBe(true);
+    expect(r.pcs).toEqual([]);
+    expect(r.offers()).toEqual([]);
+    expect(r.controller.active()).toBe(false);
+    expect(c.sockets).toEqual([]);
+    expect(c.outbound).toEqual([]);
+    expect(home.reads).toEqual([]);
+
+    const plain = renderer(c);
+    expect(await plain.controller.start()).toBe('live');
+    expect(plain.errors).toEqual([]);
+    expect(Object.keys(plain.offers().at(-1)!)).not.toContain('homeBriefingRef');
+    await c.live.stop();
+  }, TEST_MS);
+});
+
+describe.skipIf(!hostBriefing)('Windows Live client: a call about a Home message, against the real host that reads Home', () => {
+  it('a host that says it reads Home gets the exact message on the first offer only: the entry is advertised, Home is read once for that id and revision, the host binds it, and nothing of the card reaches a window', async () => {
+    const home = fakeHome();
+    const w = await world({ homeBriefing: home.port as never });
+    expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: hostAdvertises, windowsUnshare: hostUnshare, shares: hostShareKinds, ...reserveKey, homeBriefingVersion: 1 });
+    expect(w.tap.received[0]).toMatchObject({ type: 'jarvis.live.entry', homeBriefingVersion: 1 });
+    expect(await w.transport.offer(offerSdp(1), undefined, undefined, undefined, homeCard)).toMatchObject({ status: 'ready' });
+    expect(Object.keys(offersSent(w)[0]!)).toEqual(['type', 'sdp', 'homeBriefingRef']);
+    expect(offersSent(w)[0]!.homeBriefingRef).toEqual(homeCard);
+    expect(home.reads).toEqual([homeCard]);
+    expect(w.harness.binds).toHaveLength(1);
+    expect(w.harness.binds[0]!.homeBriefing).toMatchObject({ ref: homeCard, port: home.port });
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
+
+    // Bound, the call never adds or repeats a message: the offer is refused before the wire (the host would end the entry), and a reconnect says nothing.
+    const sent = w.tap.sent.length;
+    await expect(w.transport.offer(offerSdp(2), undefined, undefined, undefined, homeCard)).rejects.toThrow(liveRefusals.invalidOffer);
+    await expect(w.transport.offer(offerSdp(2), undefined, undefined, undefined, { id: 'briefing-2', revision: 'rev-1' })).rejects.toThrow(liveRefusals.invalidOffer);
+    expect(w.tap.sent).toHaveLength(sent);
+    expect(await w.transport.offer(offerSdp(2))).toMatchObject({ status: 'ready' });
+    expect(Object.keys(w.tap.sent.at(-1)!)).toEqual(['type', 'sdp']);
+    expect(w.harness.binds).toHaveLength(1);
+    expect(home.reads).toEqual([homeCard]);
+    expectNoAuthority(w);
+    expectCardStaysHome(w);
+    await w.transport.end();
+  }, TEST_MS);
+
+  it('a call about no message sends the offer exactly as before and never reads Home, even on a host that can', async () => {
+    const home = fakeHome();
+    const w = await world({ homeBriefing: home.port as never });
+    await enterLive(w);
+    expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
+    expect(Object.keys(w.tap.sent[0]!)).toEqual(['type', 'sdp']);
+    expect(home.reads).toEqual([]);
+    expect(w.harness.binds[0]!.homeBriefing).toBeUndefined();
+    // The host sends no word about a message it was never given, and a stray one is not about this call.
+    w.tap.inject(noticeOf('stale'));
+    await quiet();
+    expect(briefingEvents(w)).toEqual([]);
+    expect(await w.trial.sendText(id(1), 'What is next today?')).toEqual({ status: 'accepted', messageId: '1' });
+    await w.trial.stop();
+  }, TEST_MS);
+
+  it.each(staleOnce)('%s: %s ends the press with nothing started: one offer then End, nothing created or bound, no second offer and no plain call in its place, and a plain press then enters', async (reason, _name, change) => {
+    const home = fakeHome();
+    const w = await world({ homeBriefing: home.port as never });
+    change(home);
+    w.trial.arm();
+    expect(await w.trial.start(homeCard)).toEqual({ status: 'refused', reason });
+    expect(frameTypes(w)).toEqual(['jarvis.live.offer', 'jarvis.live.end']);
+    expect(offersSent(w)[0]!.homeBriefingRef).toEqual(homeCard);
+    expect(w.tap.received.filter(frame => frame.type === 'jarvis.live.refused')).toEqual([{ type: 'jarvis.live.refused', status: 'denied', reason }]);
+    expect(nothingMade(w)).toEqual([0, 0, 0]);
+    // The exact message was the only thing asked about: a newer card never stands in for it.
+    expect(home.reads).toEqual([homeCard]);
+    expect(w.peer.closes).toBe(1);
+    expect(w.trial.mode()).toBe('idle');
+    expect(w.realtime.start).not.toHaveBeenCalled();
+    expect(loggedAll(w, 'voice.live_entry.offer', `"reason":"${reason}"`)).toBe(1);
+    expectCardStaysHome(w);
+
+    // Dan presses Voice again without the message: a new call, offered with nothing of Home.
+    home.mode = 'ok';
+    await enterLive(w);
+    expect(nothingMade(w)).toEqual([1, 1, 1]);
+    expect(Object.keys(offersSent(w)[1]!)).toEqual(['type', 'sdp']);
+    expect(home.reads).toEqual([homeCard]);
+    expect(w.harness.binds[0]!.homeBriefing).toBeUndefined();
+    await w.trial.stop();
+  }, TEST_MS);
+
+  it('the host\'s first-ask words reach the page once each and keep the call open: bound is never shown, a repeat is dropped, an unnamed call or an unbound one hears nothing, and a typed Send still goes', async () => {
+    const home = fakeHome();
+    const w = await world({ homeBriefing: home.port as never });
+
+    // Before the call is bound the frame is not about it.
+    expect(await w.transport.start()).toMatchObject({ status: 'entry' });
+    w.tap.inject(noticeOf('stale'));
+    await quiet();
+    expect(briefingEvents(w)).toEqual([]);
+    await w.transport.end();
+
+    await enterLive(w, {}, homeCard);
+    w.tap.inject(noticeOf('bound'));
+    w.tap.inject({ ...noticeOf('bound'), extra: 1 });
+    w.tap.inject({ type: briefingNoticeType, status: 'maybe' });
+    w.tap.inject({ type: briefingNoticeType });
+    await quiet();
+    expect(briefingEvents(w)).toEqual([]);
+
+    w.tap.inject(noticeOf('stale'));
+    w.tap.inject(noticeOf('stale'));
+    w.tap.inject(noticeOf('unavailable'));
+    w.tap.inject(noticeOf('unavailable'));
+    await quiet();
+    expect(briefingEvents(w)).toEqual([{ type: 'live.briefing', status: 'stale' }, { type: 'live.briefing', status: 'unavailable' }]);
+    expect(w.trial.mode()).toBe('live');
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
+    expect(await w.trial.sendText(id(1), 'Is that still at ten?')).toEqual({ status: 'accepted', messageId: '1' });
+    expectNoAuthority(w);
+    expectCardStaysHome(w);
+    expect(w.realtime.start).not.toHaveBeenCalled();
+    await w.trial.stop();
+  }, TEST_MS);
+
+  it('through the page, preload and main: the press names the message once, a malformed one is refused in main before anything starts, and the first-ask notices land in the error slot once each on the call that stays open', async () => {
+    const home = fakeHome();
+    const c = await chain({ world: { homeBriefing: home.port as never } });
+    for (const bad of [{ id: '', revision: 'rev-1' }, { id: 'briefing-1' }, { id: 'briefing-1', revision: 'rev-1', extra: true }, 'briefing-1', null]) {
+      await expect(c.live.start(bad)).rejects.toThrow(trialRefusals.control);
+    }
+    expect(c.w.tap.connects).toEqual([]);
+    expect(c.outbound).toEqual([]);
+    expect(await c.live.state()).toMatchObject({ mode: 'idle' });
+
+    const r = renderer(c);
+    expect(await r.controller.start(homeCard)).toBe('live');
+    expect(r.errors).toEqual([]);
+    expect(r.offers()).toHaveLength(1);
+    const first = r.offers()[0]!;
+    expect(Object.keys(first).at(-1)).toBe('homeBriefingRef');
+    expect(first.homeBriefingRef).toEqual(homeCard);
+    expect(home.reads).toEqual([homeCard]);
+    expect(c.w.harness.binds[0]!.homeBriefing).toMatchObject({ ref: homeCard });
+
+    c.w.tap.inject(noticeOf('bound'));
+    c.w.tap.inject(noticeOf('stale'));
+    await until(() => r.errors.length === 1, 'the stale notice on the page');
+    c.w.tap.inject(noticeOf('stale'));
+    c.w.tap.inject(noticeOf('unavailable'));
+    await until(() => r.errors.length === 2, 'the unavailable notice on the page');
+    await quiet();
+    expect(r.errors).toEqual([liveMessages.briefingStale, liveMessages.briefingUnavailable]);
+    expect(r.controller.active()).toBe(true);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    expect(c.sockets).toEqual([]);
+    expect(c.outbound).toEqual([]);
+    expectCardStaysHome(c.w, r.errors);
+    await c.live.stop();
+  }, TEST_MS);
+
+  it.each([
+    ['stale_briefing', briefingCallRefusals.stale, (home: FakeHome) => { home.revision = 'rev-2'; }],
+    ['briefing_unavailable', briefingCallRefusals.unavailable, (home: FakeHome) => { home.mode = 'unavailable'; }],
+  ])('%s through the page: the press fails in Realtime\'s own words with the microphone released and nothing offered again, and the next press without the message is its own call', async (_reason, words, change) => {
+    const home = fakeHome();
+    const c = await chain({ world: { homeBriefing: home.port as never } });
+    change(home);
+    const r = renderer(c);
+    expect(await r.controller.start(homeCard)).toBe('failed');
+    expect(r.errors).toEqual([words]);
+    expect(r.stopped()).toBe(true);
+    expect(r.pcs[0].closed).toBe(1);
+    expect(r.offers()).toHaveLength(1);
+    expect(frameTypes(c.w)).toEqual(['jarvis.live.offer', 'jarvis.live.end']);
+    expect(r.controller.active()).toBe(false);
+    expect(home.reads).toEqual([homeCard]);
+    expect(c.sockets).toEqual([]);
+    expect(c.outbound).toEqual([]);
+
+    home.mode = 'ok';
+    const plain = renderer(c);
+    expect(await plain.controller.start()).toBe('live');
+    expect(plain.errors).toEqual([]);
+    expect(Object.keys(plain.offers().at(-1)!)).not.toContain('homeBriefingRef');
+    expect(home.reads).toEqual([homeCard]);
+    await c.live.stop();
   }, TEST_MS);
 });
 

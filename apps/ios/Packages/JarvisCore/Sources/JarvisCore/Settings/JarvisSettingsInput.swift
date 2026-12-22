@@ -88,6 +88,7 @@ public enum JarvisSettingsInput {
         case "newProjects.templatesRepository": 140
         case "newProjects.defaultBranch": 255
         case "location.city": 100
+        case "calendar.workMirrorEmail": 254
         default: 2_000
         }
     }
