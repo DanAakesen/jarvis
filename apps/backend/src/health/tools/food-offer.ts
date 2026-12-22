@@ -69,16 +69,60 @@ function priorMessages(source: ConversationMessage, history: readonly Conversati
   return recent;
 }
 
+const statedNumber = (literal: string, value: number, tolerance = 0) =>
+  Math.abs(Number(literal.replace(',', '.')) - value) <= tolerance ||
+  (/^\d{1,3}(?:[.,]\d{3})+$/u.test(literal) && Math.abs(Number(literal.replace(/[.,]/gu, '')) - value) <= tolerance);
+const numberLiterals = /\d+(?:[.,]\d+)*/gu;
+const tolerance = (value: number) => Math.max(1, value * 0.02);
+
 // Require the quantity itself to occur in its cited source. The interpreter associates that excerpt with a nutrient.
-function supportsQuantity(text: string, evidence: z.infer<typeof numericEvidence>, maximum: number) {
+function supportsQuantity(message: string, evidence: z.infer<typeof numericEvidence>, maximum: number) {
   if (evidence.value > maximum) return false;
-  const start = text.indexOf(evidence.quote);
+  // Chat emphasis ("**520** kcal") is not part of the quoted words.
+  const plain = (value: string) => value.replace(/\*\*|__/gu, '');
+  const text = plain(message);
+  const quote = plain(evidence.quote);
+  const start = text.indexOf(quote);
   if (start < 0) return false;
-  return Array.from(text.matchAll(/\d+(?:[.,]\d+)*/gu)).some(({ 0: literal, index }) => {
-    if (index < start || index + literal.length > start + evidence.quote.length) return false;
-    if (Number(literal.replace(',', '.')) === evidence.value) return true;
-    return /^\d{1,3}(?:[.,]\d{3})+$/u.test(literal) && Number(literal.replace(/[.,]/gu, '')) === evidence.value;
-  });
+  return Array.from(text.matchAll(numberLiterals)).some(({ 0: literal, index }) =>
+    index >= start && index + literal.length <= start + quote.length && statedNumber(literal, evidence.value));
+}
+
+/** Whether Jarvis actually showed this energy total in one of these messages. */
+export function showsEnergy(history: readonly ConversationMessage[], energyKcal: number): boolean {
+  return history.some(message => message.role === 'jarvis' &&
+    Array.from(message.text.matchAll(numberLiterals)).some(([literal]) => statedNumber(literal, energyKcal, tolerance(energyKcal))));
+}
+
+function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extractedFood>,
+  prior: readonly ConversationMessage[]): Nutrients | null {
+  if (!prior.some(message => BigInt(message.id) <= BigInt(offer.id) &&
+      message.text.toLocaleLowerCase().includes(food.mealName.toLocaleLowerCase()))) return null;
+  const fields = ['energyKcal', 'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams'] as const;
+  for (const field of fields) {
+    const evidence = food[field];
+    if (evidence && !supportsQuantity(offer.text, evidence, field === 'energyKcal' ? 10000 : 1000)) return null;
+  }
+  return { energyKcal: food.energyKcal.value, proteinGrams: food.proteinGrams?.value ?? null,
+    carbohydratesGrams: food.carbohydratesGrams?.value ?? null, fatGrams: food.fatGrams?.value ?? null,
+    fiberGrams: food.fiberGrams?.value ?? null };
+}
+
+/** The same estimate restated: energy and every macro that both sides state agree. */
+export function sameEstimate(a: Nutrients, b: Nutrients): boolean {
+  return (['energyKcal', 'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams'] as const)
+    .every(field => a[field] === null || b[field] === null || Math.abs(a[field] - b[field]) <= tolerance(b[field]));
+}
+
+// A pending draft was staged from the Jarvis reply Dan was answering and then shown back to him.
+// Picking either of those messages accepts that draft, not a new or stale offer.
+function restatesDraft(offerId: string, numbers: Nutrients | null, draft: { messageId: string; meal: MealInput },
+  prior: readonly ConversationMessage[]): boolean {
+  const replies = prior.filter(message => message.role === 'jarvis');
+  const answered = replies.filter(message => BigInt(message.id) < BigInt(draft.messageId)).at(-1);
+  const shown = replies.find(message => BigInt(message.id) > BigInt(draft.messageId));
+  if (numbers) return (offerId === answered?.id || offerId === shown?.id) && sameEstimate(numbers, draft.meal);
+  return offerId === shown?.id && offerId === replies.at(-1)?.id;
 }
 
 export async function resolveFoodOffer({ source, history, draft, model }: ResolveFoodOfferInput, signal: AbortSignal): Promise<FoodOfferResolution> {
@@ -106,33 +150,28 @@ export async function resolveFoodOffer({ source, history, draft, model }: Resolv
     const requestedDates = answer.mealDates ?? (answer.mealDate ? [answer.mealDate] : []);
     if (answer.mealDate && !requestedDates.includes(answer.mealDate)) return unanswered;
     const offer = prior.find(message => message.id === answer.offerMessageId && message.role === 'jarvis');
+    const numbers = offer && answer.food ? quotedNumbers(offer, answer.food, prior) : null;
     let meal: Nutrients & { mealName: string; mealType: string | null };
     let originalTime: Date;
-    const usesDraft = draft && answer.offerMessageId === draft.messageId;
+    const namesDraft = draft && answer.offerMessageId === draft.messageId;
+    const usesDraft = draft && (namesDraft || ((!answer.food || numbers) &&
+      restatesDraft(answer.offerMessageId, numbers, draft, prior)));
     if (usesDraft) {
-      if (answer.food !== null) return unanswered;
+      if (namesDraft && answer.food !== null) return unanswered;
       meal = draft.meal;
       originalTime = new Date(draft.meal.occurredAt);
     } else {
-      const food = answer.food;
       if (draft && BigInt(answer.offerMessageId) <= BigInt(draft.messageId)) return unanswered;
-      if (!offer || !food || !prior.some(message => BigInt(message.id) <= BigInt(offer.id) &&
-          message.text.toLocaleLowerCase().includes(food.mealName.toLocaleLowerCase()))) return unanswered;
-      const fields = ['energyKcal', 'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams'] as const;
-      for (const field of fields) {
-        const evidence = food[field];
-        if (evidence && !supportsQuantity(offer.text, evidence, field === 'energyKcal' ? 10000 : 1000)) return unanswered;
-      }
-      meal = { mealName: food.mealName, mealType: null, energyKcal: food.energyKcal.value,
-        proteinGrams: food.proteinGrams?.value ?? null, carbohydratesGrams: food.carbohydratesGrams?.value ?? null,
-        fatGrams: food.fatGrams?.value ?? null, fiberGrams: food.fiberGrams?.value ?? null };
+      if (!offer || !answer.food || !numbers) return unanswered;
+      meal = { mealName: answer.food.mealName, mealType: null, ...numbers };
       originalTime = prior.slice().reverse().find(message => message.role === 'dan' && BigInt(message.id) < BigInt(offer.id))?.at ?? offer.at;
     }
     const onlyDate = requestedDates.length === 1 ? requestedDates[0]! : null;
     const occurredAt = onlyDate || answer.localTime
       ? localDateTimeInstant(onlyDate ?? dayKey(originalTime), answer.localTime ?? localTimeLabel(originalTime)).toISOString()
       : originalTime.toISOString();
-    return { status: 'approved', origin: usesDraft ? 'draft' : 'conversation', offerMessageId: answer.offerMessageId,
+    return { status: 'approved', origin: usesDraft ? 'draft' : 'conversation',
+      offerMessageId: usesDraft ? draft.messageId : answer.offerMessageId,
       requestedDates,
       food: { mealName: meal.mealName, mealType: answer.mealType ?? meal.mealType, occurredAt, energyKcal: meal.energyKcal,
         proteinGrams: meal.proteinGrams, carbohydratesGrams: meal.carbohydratesGrams, fatGrams: meal.fatGrams, fiberGrams: meal.fiberGrams } };

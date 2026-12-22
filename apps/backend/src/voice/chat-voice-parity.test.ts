@@ -12,7 +12,7 @@ import {
   type FacetRow, type IntentionalRule, type Observation, type Rules,
 } from './parity-report.testkit.js';
 import {
-  closeParityWorlds, createParityWorld, parityOwner, until, type ChatTurn, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
+  closeParityWorlds, createParityWorld, parityOwner, sleep, until, type ChatTurn, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
 } from './parity-world.testkit.js';
 
 /**
@@ -1240,6 +1240,148 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
       expectParity(rows);
     }, 60_000);
+
+    const journeys = [
+      {
+        language: 'en' as const,
+        asked: 'What is on my agenda today?', agenda: 'Today: Dentist at 09:00, then Lunch with Maja at 12:00.',
+        followUp: 'What about the second one?', second: 'The second one is Lunch with Maja at 12:00.',
+        typed: 'And when does it end?', end: 'It ends at 13:00.',
+      },
+      {
+        language: 'da' as const,
+        asked: 'Hvad står der i min kalender i dag?', agenda: 'I dag: tandlæge kl. 09.00 og derefter frokost med Maja kl. 12.00.',
+        followUp: 'Hvad med den anden?', second: 'Den anden er frokost med Maja kl. 12.00.',
+        typed: 'Og hvornår slutter den?', end: 'Den slutter kl. 13.00.',
+      },
+    ];
+
+    // The world's clock is 2026-11-21 in Copenhagen, so these are "today's" events.
+    const agendaGoogle: NonNullable<WorldOptions['google']> = async (_api, path) => {
+      if (path.includes('calendarList')) return { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] };
+      return path.includes('/events') ? {
+        items: [
+          { id: 'e1', summary: 'Dentist', start: { dateTime: '2026-11-21T09:00:00+01:00' }, end: { dateTime: '2026-11-21T09:30:00+01:00' } },
+          { id: 'e2', summary: 'Lunch with Maja', start: { dateTime: '2026-11-21T12:00:00+01:00' }, end: { dateTime: '2026-11-21T13:00:00+01:00' } },
+        ],
+      } : {};
+    };
+
+    it.each(journeys)('S27 Chat, then a spoken and a typed follow-up in one call keep their context and History ($language)', async journey => {
+      const world = await createParityWorld({ continuity: true, google: agendaGoogle });
+      world.foundry.enqueue(
+        { steps: [find('calendar list events'), call('calendar_list_events', { start: '2026-11-21', end: '2026-11-21' }), { say: journey.agenda }] },
+        { steps: [{ say: journey.second }] },
+        { steps: [{ say: journey.end }] },
+      );
+      await world.chat.session(journey.language);
+      await world.chat.turn(journey.asked);
+      const voice = await world.openVoice({ scope: 'iphone' });
+      const answered = (text: string) => until(
+        () => world.store.messages.some(message => message.role === 'jarvis' && message.channel === 'voice' && message.text === text),
+        `${text} to be stored`, 60_000,
+      );
+      voice.say(journey.followUp);
+      await answered(journey.second);
+      voice.type(journey.typed);
+      await answered(journey.end);
+      await voice.end();
+
+      expect(world.store.toolCalls.map(entry => [entry.tool, entry.outcome])).toEqual([['calendar_list_events', 'ok']]);
+      const turns = world.foundry.requests.filter(request => request.kind === 'turn');
+      expect(turns).toHaveLength(3);
+      expect(new Set(turns.map(request => request.conversation)).size).toBe(1);
+      const [, spoken, typed] = turns.map(request => request.text ?? '');
+      // Each follow-up carries what came before it, and its own words once, verbatim and last.
+      expect(spoken).toContain(`- Dan (chat): ${JSON.stringify(journey.asked)}`);
+      expect(spoken).toContain(`- Jarvis (chat): ${JSON.stringify(journey.agenda)}`);
+      expect(typed).toContain(`Dan: ${journey.followUp}\nJarvis: ${journey.second}`);
+      for (const said of [journey.followUp, journey.second]) expect(typed!.split(said)).toHaveLength(2);
+      for (const [text, own] of [[spoken!, journey.followUp], [typed!, journey.typed]] as const) {
+        expect(text.endsWith(own)).toBe(true);
+        expect(text.split(own)).toHaveLength(2);
+      }
+
+      const history = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+      const { messages } = history.json<{ messages: Array<{ role: string; channel: string; text: string }> }>();
+      expect(messages.map(message => [message.role, message.channel, message.text])).toEqual([
+        ['dan', 'chat', journey.asked], ['jarvis', 'chat', journey.agenda],
+        ['dan', 'voice', journey.followUp], ['jarvis', 'voice', journey.second],
+        ['dan', 'voice', journey.typed], ['jarvis', 'voice', journey.end],
+      ]);
+    }, 120_000);
+
+    it.each(['iphone', 'windows'] as const)('S28 a %s call that switches language hands the next typed turn each spoken turn once, a repeated phrase included', async scope => {
+      const world = await createParityWorld({ continuity: true, google: agendaGoogle });
+      const again = 'Hvad med den anden?';
+      const english = 'And when does it end?';
+      const spoken: ReadonlyArray<readonly [string, string]> = [
+        [again, 'Den anden er frokost med Maja kl. 12.00.'],
+        [english, 'It ends at 13:00.'],
+        [again, 'Stadig frokosten med Maja.'],
+      ];
+      const [typed, typedAnswer] = ['Where is it?', 'There is no place on it.'];
+      world.foundry.enqueue(
+        { steps: [{ say: spoken[0]![1] }] },
+        { steps: [{ say: spoken[1]![1] }] },
+        { steps: [find('calendar list events'), call('calendar_list_events', { start: '2026-11-21', end: '2026-11-21' }), { say: spoken[2]![1] }] },
+        { steps: [{ say: typedAnswer }] },
+      );
+      const voice = await world.openVoice({ scope });
+      const answered = (text: string) => until(
+        () => world.store.messages.some(message => message.role === 'jarvis' && message.text === text),
+        `${text} to be stored`, 60_000,
+      );
+      for (const [said, reply] of spoken) {
+        voice.say(said);
+        await answered(reply);
+      }
+      voice.type(typed);
+      await answered(typedAnswer);
+      await voice.end();
+
+      const input = world.foundry.requests.filter(request => request.kind === 'turn').at(-1)!.text ?? '';
+      const times = (words: string) => input.split(words).length - 1;
+      expect(times(again)).toBe(2);
+      for (const words of [english, typed, ...spoken.map(([, reply]) => reply)]) expect(times(words)).toBe(1);
+      expect(input.endsWith(typed)).toBe(true);
+      // The tools behind a turn the continuity note leaves out are still named.
+      expect(input).toContain('- Dan (voice), quoted in the spoken turns note [tools already run: calendar_list_events:ok]');
+      expect(world.store.messages.map(message => message.text)).toEqual([...spoken.flat(), typed, typedAnswer]);
+    }, 120_000);
+
+    it('S29 a spoken preamble still being saved when PI is asked is given to PI once', async () => {
+      const world = await createParityWorld({ continuity: true });
+      const preamble = 'Let me check that.';
+      const { addMessage, getHistory } = world.store;
+      let writing = false;
+      let saved!: () => void;
+      const preambleSaved = new Promise<void>(resolve => { saved = resolve; });
+      world.store.addMessage = async input => {
+        if (input.text !== preamble) return addMessage(input);
+        writing = true;
+        await sleep(500);
+        const message = await addMessage(input);
+        saved();
+        return message;
+      };
+      // PI's History read answers after the save, as a database that commits it in between does.
+      world.store.getHistory = async query => {
+        if (writing) await preambleSaved;
+        return getHistory!(query);
+      };
+      world.foundry.enqueue({ steps: [{ say: 'Nothing before noon.' }] });
+      const voice = await world.openVoice({ scope: 'iphone' });
+      voice.say('What is on today?', { preamble });
+      await until(
+        () => world.store.messages.some(message => message.text === 'Nothing before noon.'),
+        'the answer to be stored', 60_000,
+      );
+      await voice.end();
+
+      const input = world.foundry.requests.find(request => request.kind === 'turn')!.text ?? '';
+      expect(input.split(preamble)).toHaveLength(2);
+    }, 120_000);
   });
 });
 

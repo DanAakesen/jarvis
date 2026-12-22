@@ -37,6 +37,8 @@ export {
   isVoiceSettingsPatchV2, isVoiceSettingsResponseV2,
   voiceModelOptions, voiceDefaultModel, isVoiceModel,
   isVoiceSettingsPatchV3, isVoiceSettingsResponseV3,
+  voiceLiveVoiceOptions, voiceLiveDefaultVoice, voiceLiveReasoningEffortOptions, voiceLiveVerbosityOptions,
+  isVoiceLiveVoice, isVoiceLiveReasoningEffort, isVoiceLiveVerbosity, isVoiceSettingsPatchV4, isVoiceSettingsResponseV4,
 } from './voice-settings.js';
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
