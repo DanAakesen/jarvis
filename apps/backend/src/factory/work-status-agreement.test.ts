@@ -789,6 +789,63 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     expect(await factory()).toMatchObject({ headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: true });
   });
 
+  it.each([
+    ['an issue with no task', false],
+    ['a task linked to the older merge', true],
+  ] as const)('withdraws a verified delivery while Chat cannot read a newer pull request, then recovers alone, for %s', async (_, tasked) => {
+    const { github, world, reader, chat, factory } = sharedWorld('completed', 'success');
+    world.issue = { state: 'closed' };
+    if (tasked) world.tasks = [task({ state: 'Done', activity: 'Done', pullRequest: { number: 77, url: pullUrl, state: 'merged' } })];
+    let linked = [77];
+    let readable = false;
+    const readPull = reader.readPullRequest!;
+    reader.issuePullRequests = async () => linked;
+    reader.readPullRequest = async (repository, token, number) => {
+      const first = await readPull(repository, token, 77);
+      if (number === 77) return first;
+      if (!readable) throw new Error('503');
+      return { ...first, number, mergeSha: later, mergedAt: at(-minutes(5)) };
+    };
+    expect(await factory()).toMatchObject({ headline: 'Merged and live — PR #77', rollout: { status: 'verified' } });
+
+    linked = [78, 77];
+    expect((await chat()).verdict).toBe('unconfirmed');
+    const unconfirmed = { headline: 'Closed — checking how it was delivered', rollout: null };
+    expect(await factory()).toMatchObject(unconfirmed);
+    clock += minutes(16);
+    github.boardDown = true;
+    expect(await factory()).toMatchObject({ ...unconfirmed, stale: true });
+
+    // Chat is not asked again. A rebuild that still cannot read #78 must not restore the older delivery.
+    github.boardDown = false;
+    expect(await factory()).toMatchObject({ ...unconfirmed, stale: true });
+    clock += minutes(2);
+    expect(await factory()).toMatchObject({ ...unconfirmed, stale: true });
+
+    readable = true;
+    clock += minutes(2);
+    expect(await factory()).toMatchObject({ headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: false });
+  });
+
+  it('restores a delivery in a kept snapshot once Chat reads the newer pull request and finds it unmerged', async () => {
+    const { world, reader, chat, factory } = sharedWorld('completed', 'success');
+    world.issue = { state: 'closed' };
+    let readable = false;
+    const readPull = reader.readPullRequest!;
+    reader.issuePullRequests = async () => [78, 77];
+    reader.readPullRequest = async (repository, token, number) => {
+      const first = await readPull(repository, token, 77);
+      if (number === 77) return first;
+      if (!readable) throw new Error('503');
+      return { ...first, number, state: 'open', mergeSha: null };
+    };
+    expect(await factory()).toMatchObject({ headline: 'Closed — checking how it was delivered' });
+
+    readable = true;
+    await chat();
+    expect(await factory()).toMatchObject({ headline: 'Merged and live — PR #77', stale: false });
+  });
+
   it('still offers the test while neither reader has ever seen a merge', async () => {
     const { github, chat, factory } = sharedWorld('completed', 'failure');
     github.down = true;

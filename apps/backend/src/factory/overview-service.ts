@@ -182,7 +182,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const notBefore = (pull: Pull, other: Pull) => Date.parse(pull.mergedAt ?? '') >= Date.parse(other.mergedAt ?? '');
     const delivery = (): IssueEvidence | null => onDefault
       ? delivered(elsewhere && !notBefore(onDefault, elsewhere) ? elsewhere : onDefault) : null;
-    // A closed issue stops at its first delivery; an open one can be delivered again, so its newest merge wins.
+    // A closed issue stops at its first delivery; an open one can be delivered again, so its newest merge wins. So can a closed
+    // one of which Chat/Voice's latest reading missed a pull request: that may be a newer merge than the one found first.
+    const stopsAtFirst = card.issue.state === 'closed' && confirmed.completeSince(project.repo, issue, 0) !== false;
     const consider = (pull: Pull): IssueEvidence | null => {
       if (pull.state !== 'merged') return null;
       weighed.add(pull.number);
@@ -191,7 +193,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         return null;
       }
       if (!onDefault || notBefore(pull, onDefault)) onDefault = pull;
-      return card.issue.state === 'closed' ? delivery() : null;
+      return stopsAtFirst ? delivery() : null;
     };
     const hint = token === null ? undefined : task?.pullRequest?.number;
     if (hint) {
@@ -231,10 +233,13 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const markerOf = (card: BoardCard) => card.issue.state === 'open' ? `${card.issue.updatedAt}|${merges}` : '';
     const readAt = (card: BoardCard) => state.evidence.get(keyOf(card))?.entry.readAt ?? 0;
     const taskOf = (card: BoardCard) => card.task ? tasks.get(card.task.id) : undefined;
+    // Chat/Voice has failed to read the issue in full since this answer was read, so it may lack a newer merge and is not final.
+    const doubted = (card: BoardCard, entry: IssueEvidence) =>
+      confirmed.completeSince(project.repo, card.issue.number, entry.readAt) === false;
     const missing = cards.filter((card) => {
       const cached = state.evidence.get(keyOf(card));
       return !cached || cached.marker !== markerOf(card) || (reconciling && card.issue.state === 'open') ||
-        (cached.expiresAt !== null && cached.expiresAt <= now) ||
+        (cached.expiresAt !== null && cached.expiresAt <= now) || doubted(card, cached.entry) ||
         // Chat/Voice may have confirmed a merge since: an answer that never weighed it is out of date.
         unweighed(project, card.issue.number, taskOf(card), cached.weighed);
     }).sort((left, right) => readAt(left) - readAt(right));
@@ -254,9 +259,11 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     for (const card of cards) {
       const cached = state.evidence.get(keyOf(card));
       if (!cached) continue;
-      evidence.set(card.issue.number, cached.entry);
+      // Still doubted when this build could not get to it, so it must not be shown as confirmed.
+      const entry = doubted(card, cached.entry) ? { ...cached.entry, failed: true } : cached.entry;
+      evidence.set(card.issue.number, entry);
       weighed.set(card.issue.number, cached.weighed);
-      incomplete ||= cached.entry.failed;
+      incomplete ||= entry.failed;
     }
     return { evidence, weighed, incomplete };
   }
@@ -277,13 +284,14 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     };
     const evidence = new Map(input.evidence);
     for (const card of issuesNeedingEvidence(board, input.tasks, input.now)) {
+      const { number } = card.issue;
       const task = card.task ? input.tasks.get(card.task.id) : undefined;
-      if (!unweighed(project, card.issue.number, task, weighed.get(card.issue.number))) continue;
-      const recalled = await readEvidence(project, null, card, task, input.now, new Set());
-      // Recalling reads nothing, so it is as complete as the latest reading of the issue: Chat/Voice's since, else the snapshot's.
-      const complete = confirmed.completeSince(project.repo, card.issue.number, input.now) ??
-        input.evidence.get(card.issue.number)?.failed !== true;
-      evidence.set(card.issue.number, { ...recalled, failed: !complete });
+      const entry = unweighed(project, number, task, weighed.get(number))
+        ? await readEvidence(project, null, card, task, input.now, new Set()) : input.evidence.get(number);
+      if (!entry) continue;
+      // Nothing is read here, so the latest reading of the issue says whether this is complete: Chat/Voice's since, else the snapshot's.
+      const complete = confirmed.completeSince(project.repo, number, input.now) ?? input.evidence.get(number)?.failed !== true;
+      evidence.set(number, { ...entry, failed: !complete });
     }
     const evaluatedAt = deps.now();
     const actions = new Map([...input.actions, ...confirmed.actions(project.repo, evaluatedAt, true, input.now)]);
