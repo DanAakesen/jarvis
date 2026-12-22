@@ -86,6 +86,8 @@ public protocol LiveMedia: AnyObject {
     /// A reading of how far the camera's picture has got, from the library's own statistics, or nil when it cannot say.
     /// The default says nothing, which is how a media with no video of its own behaves.
     func videoFlowSample() async -> LiveVideoFlowSample?
+    /// The call's audio totals and output kinds now, or nil when it cannot say. The default says nothing.
+    func audioSample() async -> LiveAudioSample?
     /// Stops capture and playback and gives the audio session back, but leaves the peer connection up. Dan's hangup uses it
     /// while the host is still being told: the microphone never waits for the host. `close()` releases it too, so both are
     /// safe in either order. The default does nothing, which is how a media with no audio of its own behaves.
@@ -99,6 +101,8 @@ extension LiveMedia {
     public func releaseAudio() {}
 
     public func videoFlowSample() async -> LiveVideoFlowSample? { nil }
+
+    public func audioSample() async -> LiveAudioSample? { nil }
 }
 
 @MainActor
@@ -299,6 +303,8 @@ public final class LivePeerSession {
     public private(set) var cameraFlow = LiveVideoFlow.checking
     /// The last counts and track state read for the camera, for the page to show beside its status. Counts only.
     public private(set) var cameraReading: LiveVideoFlowSample?
+    /// Audio totals around each reply of this call. Counts and output kinds only; kept until the next call starts.
+    public private(set) var audioCheck = LiveAudioCheck()
     /// The one source this call's offer declared: Dan chose it before the call, the host starts it at `ready`, and it needs
     /// no `started` from here. Nil for a call with nothing declared. With a reservation (`reservedVideo`) the call may share
     /// either source later; without one, this is the only source it can ever share.
@@ -522,6 +528,7 @@ public final class LivePeerSession {
         videoNegotiated = false
         answerVideo = .unknown
         isPlaybackCut = false
+        audioCheck = LiveAudioCheck()
         forgetTypedDelivery()
         setPhase(.connecting)
         var withVideo = offerVideo
@@ -666,7 +673,28 @@ public final class LivePeerSession {
     /// A raw event from the provider's data channel. Only transcript text is used, and only while the call is up.
     public func receiveProviderEvent(_ data: Data) {
         guard phase == .live || phase == .degraded, let fragment = LiveTranscriptFragment.decode(data) else { return }
+        switch fragment.speaker {
+        case .dan: if let number = audioCheck.danSpoke() { sampleAudio(number, .opening) }
+        case .jarvis: if let number = audioCheck.jarvisSpoke() { sampleAudio(number, .text) }
+        }
         onEvent(.transcript(fragment))
+    }
+
+    /// Reads the audio totals now, so the latest window can be shown. Only Dan asking for the check calls it.
+    public func readAudioCheck() async {
+        guard let number = audioCheck.latest, let media else { return }
+        let call = callSerial
+        guard let sample = await media.audioSample(), call == callSerial, number == audioCheck.latest else { return }
+        audioCheck.record(sample, number: number, moment: .closing)
+    }
+
+    private func sampleAudio(_ number: Int, _ moment: LiveAudioCheck.Moment) {
+        guard let media else { return }
+        let call = callSerial
+        Task { @MainActor [weak self] in
+            guard let sample = await media.audioSample(), let self, self.callSerial == call else { return }
+            self.audioCheck.record(sample, number: number, moment: moment)
+        }
     }
 
     /// The peer connection failed or closed under the call. Work the broker kept is not reported ended: the broker owns
@@ -727,6 +755,7 @@ public final class LivePeerSession {
               let submission = typed.submitPress(
                   of: typedDraft, scope: LivePressScope(epoch: typedOwnerEpoch, sessionID: knownSession),
                   launchOrigin: launchOrigin) else { return nil }
+        sampleAudio(audioCheck.typedSend(), .opening)
         typedLastSubmitted = submission.clientMessageID
         typedDraft.claim(submission.clientMessageID)
         if let speechSegment { typedSegmentAtSend[submission.clientMessageID] = speechSegment }

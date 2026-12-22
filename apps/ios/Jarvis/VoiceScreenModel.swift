@@ -1654,6 +1654,18 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         live.dismissBriefingNotice()
     }
 
+    /// The Live call's audio counts, while Dan has asked to see them.
+    var liveAudioCheck: String? { callModel == .live ? live.audioCheckNotice : nil }
+
+    func showLiveAudioCheck() {
+        guard callModel == .live else { return }
+        live.showAudioCheck()
+    }
+
+    func dismissLiveAudioCheck() {
+        live.dismissAudioCheck()
+    }
+
     /// Moves each time a Live call asks for the system's broadcast sheet; the hidden picker on the Voice screen presents it.
     var liveBroadcastPickerToken: Int { live.broadcastPickerToken }
 

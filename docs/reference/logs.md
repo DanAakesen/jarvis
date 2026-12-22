@@ -61,6 +61,8 @@ The reader queries retained Container Apps console rows in the configured Log An
 
 ## Native device diagnostics
 
+For a Live 1.2 reply that shows in Chat but is not heard, open "+", Audio check before ending that call and take a screenshot; the counts are not logged or sent and are gone at the next call. Per reply: no new packets points to nothing arriving; packets without decoded seconds to the receive side; no loudness to silent or unplayed audio; no audio-unit seconds or "unit off" to the phone's audio unit. When all four grew, the named output is where the audio was aimed, which still does not prove it was audible. A dash means the library gave no number.
+
 For Watch dictation, look for `Dictation captured` in the Watch's `WatchVoice` log. It precedes the silence check and does not prove the direct or paired-iPhone path reached the backend. Compare with `watch_transcription.stage` and check the draft separately.
 
 On a paired Mac, compare `WatchVoice` on Watch and iPhone for call startup, transfer and reconnect. `Voice link stalled` can precede a recovery heartbeat; use `WatchConnection` and later audio acknowledgements to distinguish recovery from a terminal stall. `Audio route recovered` means the Watch saw fresh microphone buffers, not that it played a reply. Use `WatchAudio` for capture and route errors; iPhone capture start reports route ports, output volume and Voice Processing state. Compare with relay output evidence; neither proves audible playback.

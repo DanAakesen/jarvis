@@ -558,6 +558,17 @@ struct VoiceScreenView: View {
         .opacity(expandedWindow ? 0 : 1)
         .allowsHitTesting(!expandedWindow)
         .accessibilityHidden(expandedWindow)
+        .alert(
+            LiveVoiceCopy.audioCheckTitle,
+            isPresented: Binding(
+                get: { model.liveAudioCheck != nil },
+                set: { if !$0 { model.dismissLiveAudioCheck() } }
+            )
+        ) {
+            Button(JarvisVoiceLocalization.string(.close), role: .cancel) {}
+        } message: {
+            Text(model.liveAudioCheck ?? "")
+        }
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: expandedWindow)
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsCaptionsArea)
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: layout.showsCaptions)
@@ -754,10 +765,16 @@ struct VoiceScreenView: View {
     /// video says so in one disabled row: a new call is the only way to share, and nothing starts one. Photo, switching
     /// camera and the speaker belong to the Realtime call's own audio and camera, so they are not here.
     private var livePlusRows: [VoicePlusRow] {
+        // Reads the call's own counts for this phone only; it changes nothing about the call or its audio.
+        let audioCheck = VoicePlusRow(
+            id: "audioCheck", title: LiveVoiceCopy.audioCheckTitle, systemImage: "waveform"
+        ) {
+            model.showLiveAudioCheck()
+        }
         if model.liveLacksVideo {
             return [VoicePlusRow(
                 id: "source", title: LiveVoiceCopy.noVideo, systemImage: "video.slash", isDisabled: true
-            ) {}]
+            ) {}, audioCheck]
         }
         let cameraOn = model.liveShareIsBusy(.camera)
         let screenOn = model.liveShareIsBusy(.screen)
@@ -778,6 +795,7 @@ struct VoiceScreenView: View {
             ) {
                 if screenOn { model.stopLiveShare(.screen) } else { model.startLiveShare(.screen) }
             },
+            audioCheck,
         ]
     }
 

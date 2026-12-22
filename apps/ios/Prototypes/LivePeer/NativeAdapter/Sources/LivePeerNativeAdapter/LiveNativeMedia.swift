@@ -10,8 +10,8 @@ import WebRTC
 // which delegate methods are required), and one unsigned Simulator build (arm64 and x86_64, Swift language mode 5,
 // Actions run 50705108915 on scratch commit b5995a7f4) resolved 159.0.0 and compiled this file with no diagnostics
 // under Prototypes/LivePeer. This file's text has changed since only in comments, apart from `videoFlowSample()`, the
-// `videoTrackState()` that reads the sender's track (`readyState`, `isEnabled`) and the statistics helpers at the end,
-// which have never been compiled against the library and were checked only for syntax
+// `videoTrackState()` that reads the sender's track (`readyState`, `isEnabled`), `audioSample()` with its route kinds and
+// the statistics helpers at the end, which have never been compiled against the library and were checked only for syntax
 // (their names, labels and nullability follow the library's published `RTCPeerConnection` and `RTCStatistics`
 // headers, not the 159.0.0 slice). Not checked, and nothing below has
 // run: a device-slice build, Swift 6 language mode, manual audio ownership on a device, interruption and route
@@ -20,9 +20,9 @@ import WebRTC
 //
 // What this adapter decides, and what it leaves to the host:
 // - Audio. It puts the library in manual audio mode (`useManualAudio`) with the audio unit off until the broker's
-//   answer is applied, so connecting, a refused call and an early End never start the microphone. It never touches
-//   AVAudioSession itself; `LiveAudioHandoff` is where the host stops Voice's capture engine before the audio unit
-//   starts and takes the session back after it stopped.
+//   answer is applied, so connecting, a refused call and an early End never start the microphone. It never configures or
+//   routes AVAudioSession itself (`audioSample()` only reads the output port types); `LiveAudioHandoff` is where the host
+//   stops Voice's capture engine before the audio unit starts and takes the session back after it stopped.
 // - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
 //   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
 // - It does not decode data-channel messages, name provider events or decide what a speech segment is.
@@ -301,6 +301,28 @@ public final class LiveNativeMedia: LiveMedia {
         guard let track = videoSender?.track else { return .detached }
         if track.readyState == .ended { return .ended }
         return track.isEnabled ? .live : .disabled
+    }
+
+    /// The call's audio counters, whether the library's audio unit runs and the kind of each output port. It only reads:
+    /// no port names, and no route or category change. Nil when the call is closed or the library does not answer in time.
+    public func audioSample() async -> LiveAudioSample? {
+        guard !closed, let peer else { return nil }
+        guard let records = await readStatistics(peer), !closed else { return nil }
+        let routes = AVAudioSession.sharedInstance().currentRoute.outputs.map { liveAudioRoute($0.portType) }
+        return LiveAudioSample(records: records, routes: routes, unitRunning: bridge.isAudioRunning)
+    }
+
+    private func liveAudioRoute(_ port: AVAudioSession.Port) -> LiveAudioRoute {
+        switch port {
+        case .builtInReceiver: .earpiece
+        case .builtInSpeaker: .speaker
+        case .headphones, .lineOut: .headphones
+        case .bluetoothHFP: .bluetoothCall
+        case .bluetoothA2DP, .bluetoothLE: .bluetoothMedia
+        case .carAudio: .car
+        case .usbAudio: .usb
+        default: .other
+        }
     }
 
     /// Stops the call's audio and hands it back while the peer connection stays up. The session calls this the moment Dan

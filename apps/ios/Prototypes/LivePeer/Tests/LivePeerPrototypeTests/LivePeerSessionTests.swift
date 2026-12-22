@@ -147,6 +147,76 @@ final class LivePeerSessionTests: XCTestCase {
             [.transcript(LiveTranscriptFragment(speaker: .jarvis, delta: "Hello"))])
     }
 
+    // MARK: Audio check
+
+    private func audio(
+        packets: Double?, decoded: Double, energy: Double, unit: Double, route: LiveAudioRoute = .bluetoothCall
+    ) -> LiveAudioSample {
+        var records = [LiveStatsRecord(type: "media-playout", kind: "audio", numbers: ["totalSamplesDuration": unit])]
+        if let packets {
+            records.append(LiveStatsRecord(type: "inbound-rtp", kind: "audio", numbers: [
+                "packetsReceived": packets, "totalSamplesDuration": decoded, "totalAudioEnergy": energy,
+            ]))
+        }
+        return LiveAudioSample(records: records, routes: [route], unitRunning: true)
+    }
+
+    func testAudioCheckCountsWhatEachReplyAdded() async {
+        let spoken = Data(#"{"type":"session.output_transcript.delta","delta":"Hello"}"#.utf8)
+        let rig = await Rig.live()
+        rig.typedReady()
+        // Nothing has arrived, so the library has no incoming stream yet: its totals count from zero.
+        rig.media.audio = audio(packets: nil, decoded: 0, energy: 0, unit: 10)
+        rig.session.setDraft("Hi")
+        await rig.sendTyped()
+        await rig.settle { rig.media.audioReads == 1 }
+        rig.flushReceipts()
+        rig.media.audio = audio(packets: 200, decoded: 4, energy: 0, unit: 14)
+        rig.session.receiveProviderEvent(spoken)
+        rig.session.receiveProviderEvent(spoken)
+        await rig.settle { rig.media.audioReads == 2 }
+        rig.session.setDraft("Hello")
+        await rig.sendTyped()
+        await rig.settle { rig.media.audioReads == 3 }
+        rig.session.receiveProviderEvent(spoken)
+        await rig.settle { rig.media.audioReads == 4 }
+        rig.media.audio = audio(packets: 350, decoded: 7, energy: 0.5, unit: 17, route: .earpiece)
+        await rig.session.readAudioCheck()
+
+        let replies = rig.session.audioCheck.replies
+        XCTAssertEqual(replies.map(\.typed), [true, true])
+        XCTAssertEqual(replies.map(\.hasText), [true, true])
+        XCTAssertEqual(replies.map(\.packets), [200, 150])
+        XCTAssertEqual(replies.map(\.decodedSeconds), [4, 3])
+        XCTAssertEqual(replies.map(\.energy), [0, 0.5], "received and handed to playout, but silent")
+        XCTAssertEqual(replies.map(\.unitSeconds), [4, 3])
+        XCTAssertEqual(replies.last?.routes, [[.bluetoothCall], [.earpiece]])
+    }
+
+    func testAudioCheckKeepsTheFirstAndLatestRepliesAndLeavesUnreadTotalsEmpty() async {
+        let dan = Data(#"{"type":"session.input_transcript.delta","delta":"Hi"}"#.utf8)
+        let jarvis = Data(#"{"type":"session.output_transcript.delta","delta":"Hello"}"#.utf8)
+        let rig = await Rig.live()
+        for _ in 1...6 {
+            rig.session.receiveProviderEvent(dan)
+            rig.session.receiveProviderEvent(dan)
+            rig.session.receiveProviderEvent(jarvis)
+        }
+        await rig.settle { rig.media.audioReads == 12 }
+        await rig.session.readAudioCheck()
+
+        let replies = rig.session.audioCheck.replies
+        XCTAssertEqual(replies.map(\.number), [1, 4, 5, 6])
+        XCTAssertEqual(replies.map(\.typed), [false, false, false, false])
+        XCTAssertNil(replies[0].packets, "a library that cannot say is not a count of zero")
+        XCTAssertNil(replies[0].unitSeconds)
+
+        rig.session.hangUp()
+        rig.broker.replies = [Rig.ready(epoch: 2)]
+        await rig.session.start()
+        XCTAssertTrue(rig.session.audioCheck.replies.isEmpty)
+    }
+
     // MARK: Delayed reply
 
     func testAReplyAfterHangUpIsNotAppliedAndItsSessionIsHungUp() async {

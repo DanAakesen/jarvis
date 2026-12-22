@@ -60,6 +60,8 @@ final class LiveVoiceCall {
     /// ask was withheld before it was sent, or it was sent and then interrupted (`LiveBriefingNotice`). Set from the host's
     /// own frames, the first loss only, until Dan dismisses it or the next call starts. A message that was taken shows nothing.
     private(set) var briefingNotice: LiveBriefingNotice?
+    /// The call's audio counts per reply, read when Dan asks for them and kept on the phone. Nil while not shown.
+    private(set) var audioCheckNotice: String?
     /// Moves each time the system's broadcast sheet is asked for; Voice presents it.
     private(set) var broadcastPickerToken = 0
     private var revision = 0
@@ -284,6 +286,7 @@ final class LiveVoiceCall {
         captionState = LiveCaptions()
         failure = nil
         briefingNotice = nil
+        audioCheckNotice = nil
         movedToChat = false
         endReported = false
         callShare = source
@@ -356,6 +359,22 @@ final class LiveVoiceCall {
         changed()
     }
 
+    func showAudioCheck() {
+        guard let session = call?.session, isRunning else { return }
+        Task { [weak self] in
+            await session.readAudioCheck()
+            guard let self, self.call?.session === session, self.isRunning else { return }
+            self.audioCheckNotice = LiveVoiceCopy.audioCheck(session.audioCheck)
+            self.changed()
+        }
+    }
+
+    func dismissAudioCheck() {
+        guard audioCheckNotice != nil else { return }
+        audioCheckNotice = nil
+        changed()
+    }
+
     /// Ends the call, or cancels a start that is still preparing. What was typed and not sent goes to Chat with the call.
     func leave() {
         attempt += 1
@@ -364,6 +383,7 @@ final class LiveVoiceCall {
         isPreparing = false
         homeBriefing = nil
         briefingNotice = nil
+        audioCheckNotice = nil
         endVideo()
         callShare = nil
         // The call's own events still count while it ends: they carry the handoff to Chat.
