@@ -10,40 +10,60 @@ using Jarvis.PcHost.Core;
 
 namespace Jarvis.PcHost;
 
-public sealed class WindowsCommandExecutor : IWindowCaptureProvider
+public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSystem
 {
     private const string RepoRoot = @"C:\Repo";
     private const int MaxCapturePngBytes = 750_000;
     private const string BrowserFallbackNote =
         "Opened in Chrome directly because the Jarvis Chrome extension isn't connected.";
+    private static readonly TimeSpan AppTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan AppGrace = TimeSpan.FromSeconds(2);
     private readonly UiAutomationExecutor _uiAutomation = new(new WindowsUiAutomationProvider());
     private readonly WindowCaptureExecutor _windowCapture;
     private readonly KeyboardExecutor _keyboard;
     private readonly Control? _clipboardDispatcher;
+    private readonly IWindowSystem _windows;
+    private readonly WindowSwitcher _switcher;
+    // Process lookups are slow enough to cache while one command polls the windows.
+    private readonly Dictionary<uint, (string Name, long Started)> _processes = [];
 
     public WindowsCommandExecutor(KeyboardExecutor? keyboard = null, Control? clipboardDispatcher = null)
+        : this(keyboard, clipboardDispatcher, null)
+    {
+    }
+
+    internal WindowsCommandExecutor(KeyboardExecutor? keyboard, Control? clipboardDispatcher, IWindowSystem? windows)
     {
         _windowCapture = new WindowCaptureExecutor(this);
         _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider());
         _clipboardDispatcher = clipboardDispatcher;
+        _windows = windows ?? this;
+        _switcher = new WindowSwitcher(_windows);
     }
 
-    public Task<object> ExecuteAsync(BridgeCommand command, CancellationToken cancellationToken)
+    public async Task<object> ExecuteAsync(BridgeCommand command, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!CommandPolicy.IsValid(command.Command, command.Arguments))
             throw new CommandRefusedException("not_allowed");
+        _processes.Clear();
+        if (command.Command is "uia_snapshot" or "window_capture" && _switcher.PreviousStillInFront)
+            throw new CommandRefusedException("not_found");
 
-        object result = command.Command switch
+        return command.Command switch
         {
             "open_url" => OpenUrlInDefaultBrowser(command.Arguments.GetProperty("url").GetString()!),
-            "open_app" => OpenApp(command.Arguments.GetProperty("app").GetString()!),
+            "open_app" => await OpenAppAsync(command.Arguments.GetProperty("app").GetString()!,
+                command.WindowIdentity, cancellationToken).ConfigureAwait(false),
             "close_app" => CloseApp(command.Arguments.GetProperty("app").GetString()!),
             "media" => ControlMedia(command.Arguments.GetProperty("action").GetString()!),
-            "open_folder" => OpenFolder(command.Arguments.GetProperty("relativePath").GetString()!),
-            "open_file" => OpenFile(command.Arguments.GetProperty("relativePath").GetString()!),
-            "active_window" => ReadActiveWindow(),
-            "focus_window" => FocusWindow(command.Arguments.GetProperty("title").GetString()!),
+            "open_folder" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
+                expectFile: false, cancellationToken).ConfigureAwait(false),
+            "open_file" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
+                expectFile: true, cancellationToken).ConfigureAwait(false),
+            "active_window" => ReadActiveWindow(command.WindowIdentity),
+            "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, cancellationToken)
+                .ConfigureAwait(false),
             "uia_snapshot" => _uiAutomation.Observe(cancellationToken),
             "uia_act" => ActOnUiAutomation(command.Arguments, cancellationToken),
             "window_capture" => _windowCapture.Capture(cancellationToken),
@@ -53,7 +73,31 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
             "clipboard_write" => WriteClipboard(command.Arguments.GetProperty("text").GetString()!, cancellationToken),
             _ => throw new CommandRefusedException("not_allowed"),
         };
-        return Task.FromResult(result);
+    }
+
+    /// <summary>Opens a web address and replies once Chrome is in front, or after a short wait when it is not.</summary>
+    public async Task<object> OpenInBrowserAsync(Func<Task<object>> open, CancellationToken cancellationToken)
+    {
+        _processes.Clear();
+        InvalidateSnapshots();
+        object? result = null;
+        try
+        {
+            _ = await _switcher.OpenAsync(window => window.ProcessName == "chrome",
+                async () => result = await open().ConfigureAwait(false),
+                TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(300), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (result is not null)
+        {
+            // The address is already open; only the wait for Chrome was cut short.
+        }
+        return result!;
+    }
+
+    private void InvalidateSnapshots()
+    {
+        _uiAutomation.InvalidateSnapshot();
+        _windowCapture.InvalidateSnapshot();
     }
 
     private object ReadClipboard(CancellationToken cancellationToken)
@@ -267,8 +311,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
         return new { opened = true, note = BrowserFallbackNote };
     }
 
-    private static object OpenApp(string app)
+    private async Task<object> OpenAppAsync(string app, bool windowIdentity, CancellationToken cancellationToken)
     {
+        var started = Stopwatch.GetTimestamp();
         var matches = InstalledAppMatcher.FindBestMatches(app, FindInstalledApps());
         if (matches.Count == 0) throw new CommandRefusedException("not_found");
         if (matches.Count > 1)
@@ -279,13 +324,48 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
             ? new ProcessStartInfo("explorer.exe") { UseShellExecute = false }
             : new ProcessStartInfo(match.Target) { UseShellExecute = true };
         if (match.IsPackaged) start.ArgumentList.Add($@"shell:AppsFolder\{match.Target}");
-        using var process = Process.Start(start);
-        // The app has launched at this point; foreground permission is best-effort because the
-        // background bridge may not be allowed to grant it (L109).
-        if (process is not null) _ = AllowSetForegroundWindow((uint)process.Id);
-        var executable = Path.GetFileNameWithoutExtension(match.ExecutablePath ?? match.Target);
-        _ = Task.Run(() => BringNewWindowToFront(executable, match.Name));
-        return new { opened = true, app = match.Name };
+        InvalidateSnapshots();
+        // Finding the app can be slow; the wait still has to end inside the command's time limit.
+        var remaining = TimeSpan.FromSeconds(12) - Stopwatch.GetElapsedTime(started);
+        var windowId = await _switcher.OpenAsync(IsWindowOf(match), () =>
+        {
+            using var process = Process.Start(start);
+            // The app has launched at this point; foreground permission is best-effort because the
+            // background bridge may not be allowed to grant it (L109).
+            if (process is not null) _ = AllowSetForegroundWindow((uint)process.Id);
+            return Task.CompletedTask;
+        }, remaining < AppTimeout ? remaining : AppTimeout, AppGrace, cancellationToken).ConfigureAwait(false);
+        return OpenedResult(match.Name, windowId, windowIdentity);
+    }
+
+    internal static object OpenedResult(string app, string? windowId, bool windowIdentity)
+    {
+        if (!windowIdentity) return new { opened = true, app };
+        return windowId is null
+            ? new { opened = true, app, foreground = false }
+            : new { opened = true, app, windowId };
+    }
+
+    // The app's process, or a title that is the app's name or ends with it ("Untitled - Notepad").
+    internal static Func<DesktopWindow, bool> IsWindowOf(InstalledApp app)
+    {
+        var suffix = app.Name.IndexOf(" (", StringComparison.Ordinal);
+        var name = suffix > 0 ? app.Name[..suffix] : app.Name;
+        var wanted = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(name));
+        // A packaged app's target is an id, and Squirrel shortcuts point at a shared updater.
+        var executable = app.IsPackaged
+            ? string.Empty
+            : InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(app.ExecutablePath ?? app.Target));
+        if (executable == "update") executable = string.Empty;
+        return window =>
+        {
+            var process = InstalledAppMatcher.Normalize(window.ProcessName);
+            return process.Length > 0 && (process == executable || InstalledAppMatcher.Expand(process) == wanted ||
+                    wanted.Length >= 5 && process.EndsWith(wanted, StringComparison.Ordinal)) ||
+                window.Title.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                new[] { " - ", " – ", " — ", " | " }.Any(separator =>
+                    window.Title.EndsWith(separator + name, StringComparison.OrdinalIgnoreCase));
+        };
     }
 
     // Windows only lets the process that received the last input take the foreground, so the
@@ -298,8 +378,6 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
         _ = SendInput((uint)alt.Length, alt, Marshal.SizeOf<NativeInput>());
         _ = SetForegroundWindow(window);
     }
-
-    public static void BringChromeToFront() => BringToFront(FindTopWindow(processName => processName == "chrome", _ => false));
 
     // Without the extension, a Chrome window whose active tab is the Jarvis page is titled "Jarvis - …".
     public static bool BringJarvisChromeWindowToFront()
@@ -321,42 +399,54 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
         return true;
     }
 
-    private static void BringNewWindowToFront(string executable, string appName)
-    {
-        var wanted = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(appName));
-        var process = InstalledAppMatcher.Normalize(executable);
-        for (var attempt = 0; attempt < 25; attempt++)
-        {
-            Thread.Sleep(200);
-            var window = FindTopWindow(
-                name => process.Length > 0 && InstalledAppMatcher.Normalize(name) == process,
-                title => wanted.Length > 0 &&
-                    InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(title)).Contains(wanted, StringComparison.Ordinal));
-            if (window != IntPtr.Zero)
-            {
-                BringToFront(window);
-                return;
-            }
-        }
-    }
+    long IWindowSystem.Now => Environment.TickCount64;
 
-    // Top-most visible titled window whose process name or title matches (EnumWindows is z-ordered).
-    private static IntPtr FindTopWindow(Func<string, bool> processMatches, Func<string, bool> titleMatches)
+    IntPtr IWindowSystem.Foreground => GetForegroundWindow();
+
+    IntPtr IWindowSystem.RootOwner(IntPtr handle) => GetAncestor(handle, 3);
+
+    IReadOnlyList<IntPtr> IWindowSystem.Windows()
     {
-        var found = IntPtr.Zero;
+        var windows = new List<IntPtr>();
         EnumWindows((handle, _) =>
         {
-            if (!IsWindowVisible(handle)) return true;
-            var title = ReadTitle(handle);
-            if (string.IsNullOrWhiteSpace(title)) return true;
-            if (processMatches(ProcessName(handle)) || titleMatches(title))
-            {
-                found = handle;
-                return false;
-            }
+            if (IsWindowVisible(handle) && ReadTitle(handle) is { Length: > 0 } title && title != "Program Manager")
+                windows.Add(handle);
             return true;
         }, IntPtr.Zero);
-        return found;
+        return windows;
+    }
+
+    DesktopWindow? IWindowSystem.Describe(IntPtr handle)
+    {
+        if (!IsWindow(handle) || !IsWindowVisible(handle)) return null;
+        var title = ReadTitle(handle);
+        if (title.Length == 0) return null;
+        _ = GetWindowThreadProcessId(handle, out var processId);
+        if (!_processes.TryGetValue(processId, out var process))
+            _processes[processId] = process = ReadProcess(processId);
+        return new DesktopWindow(new WindowIdentity(handle, processId, process.Started), title, process.Name);
+    }
+
+    void IWindowSystem.Activate(IntPtr handle) => BringToFront(handle);
+
+    Task IWindowSystem.DelayAsync(TimeSpan delay, CancellationToken cancellationToken) =>
+        Task.Delay(delay, cancellationToken);
+
+    private static (string Name, long Started) ReadProcess(uint processId)
+    {
+        var name = string.Empty;
+        try
+        {
+            using var process = Process.GetProcessById((int)processId);
+            name = process.ProcessName.ToLowerInvariant();
+            return (name, process.StartTime.ToUniversalTime().Ticks);
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or
+                                          System.ComponentModel.Win32Exception)
+        {
+            return (name, 0);
+        }
     }
 
     private static string ProcessName(IntPtr window)
@@ -565,11 +655,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
         return result!;
     }
 
-    private static object OpenFolder(string relativePath) => OpenRepoPath(relativePath, expectFile: false);
-
-    private static object OpenFile(string relativePath) => OpenRepoPath(relativePath, expectFile: true);
-
-    private static object OpenRepoPath(string relativePath, bool expectFile)
+    private async Task<object> OpenRepoPathAsync(
+        string relativePath, bool expectFile, CancellationToken cancellationToken)
     {
         if (!RepoPathResolver.TryResolve(RepoRoot, relativePath, expectFile, out var fullPath))
             throw new CommandRefusedException("not_found");
@@ -578,8 +665,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
         if (code is null) throw new CommandRefusedException("not_found");
         var start = new ProcessStartInfo(code) { UseShellExecute = false };
         start.ArgumentList.Add(fullPath);
-        using var process = Process.Start(start);
-        AllowForeground(process);
+        InvalidateSnapshots();
+        _ = await _switcher.OpenAsync(window => window.ProcessName == "code", () =>
+        {
+            using var process = Process.Start(start);
+            AllowForeground(process);
+            return Task.CompletedTask;
+        }, AppTimeout, AppGrace, cancellationToken).ConfigureAwait(false);
         return new { opened = true };
     }
 
@@ -589,31 +681,28 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
             throw new CommandRefusedException("failed");
     }
 
-    private static object ReadActiveWindow()
+    private object ReadActiveWindow(bool windowIdentity)
     {
-        var title = ReadActiveWindowTitle();
-        return new { title };
+        var handle = _windows.Foreground;
+        var title = _windows.Describe(handle)?.Title ?? string.Empty;
+        // Remembered even without ids, so the window can be focused by this title after the title changes.
+        var windowId = _switcher.Remember(handle);
+        return windowIdentity && windowId is not null ? new { title, windowId } : new { title };
     }
 
     public static string ReadActiveWindowTitle() => ReadTitle(GetForegroundWindow());
 
-    private static object FocusWindow(string title)
+    private async Task<object> FocusWindowAsync(
+        JsonElement arguments, bool windowIdentity, CancellationToken cancellationToken)
     {
-        var found = IntPtr.Zero;
-        EnumWindows((handle, _) =>
-        {
-            if (IsWindowVisible(handle) && string.Equals(ReadTitle(handle), title, StringComparison.Ordinal))
-            {
-                found = handle;
-                return false;
-            }
-            return true;
-        }, IntPtr.Zero);
-
-        if (found == IntPtr.Zero) throw new CommandRefusedException("not_found");
-        ShowWindow(found, 9);
-        if (!SetForegroundWindow(found)) throw new CommandRefusedException("failed");
-        return new { activated = true };
+        var handle = arguments.TryGetProperty("windowId", out var id)
+            ? _switcher.FindById(id.GetString()!)
+            : _switcher.FindByTitle(arguments.GetProperty("title").GetString()!);
+        if (handle == IntPtr.Zero) throw new CommandRefusedException("not_found");
+        InvalidateSnapshots();
+        var windowId = await _switcher.FocusAsync(handle, cancellationToken).ConfigureAwait(false) ??
+            throw new CommandRefusedException("failed");
+        return windowIdentity ? new { activated = true, windowId } : new { activated = true };
     }
 
     private static string ReadTitle(IntPtr handle)
@@ -715,6 +804,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr handle, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindow(IntPtr handle);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

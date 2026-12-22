@@ -41,7 +41,11 @@ public static class CommandPolicy
             "focus_window" => HasOnly(arguments, "title") &&
                 arguments.TryGetProperty("title", out var title) &&
                 title.ValueKind == JsonValueKind.String &&
-                IsWindowTitle(title.GetString()),
+                IsWindowTitle(title.GetString()) ||
+                HasOnly(arguments, "windowId") &&
+                arguments.TryGetProperty("windowId", out var windowId) &&
+                windowId.ValueKind == JsonValueKind.String &&
+                Guid.TryParseExact(windowId.GetString(), "D", out _),
             "browser_tabs" => !arguments.EnumerateObject().Any() ||
                 (HasOnly(arguments, "offset") &&
                  arguments.TryGetProperty("offset", out var offset) &&

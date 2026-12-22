@@ -66,6 +66,8 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         }
     }
 
+    internal void InvalidateSnapshot() => _snapshot = null;
+
     public void ActAt(
         string snapshotId,
         int x,
