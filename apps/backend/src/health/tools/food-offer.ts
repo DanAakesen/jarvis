@@ -3,12 +3,15 @@ import type { ApprovalModelPort } from '../../core/approval-interpreter.js';
 import type { ConversationMessage } from '../../core/conversation-store.js';
 import { dayKey, localDateTimeInstant, localTimeLabel } from '../../proactive/time.js';
 import type { MealInput, Nutrients } from '../nutrition/model.js';
+import { mealDatesSchema } from '../nutrition/review.js';
 
 type FoodOfferStatus = 'declined' | 'new' | 'revised' | 'unanswered' | 'no_offer' | 'unavailable';
 export type FoodOfferResolution = { status: FoodOfferStatus } | {
   status: 'approved';
   origin: 'draft' | 'conversation';
   offerMessageId: string;
+  /** Every day the reply itself asked for; empty if it named none. */
+  requestedDates: readonly string[];
   food: Nutrients & { mealName: string; mealType: string | null; occurredAt: string };
 };
 interface ResolveFoodOfferInput {
@@ -36,6 +39,7 @@ const decision = z.union([
     food: extractedFood.nullable(),
     mealType: z.enum(['breakfast', 'lunch', 'dinner', 'snack', 'other']).nullable(),
     mealDate: z.iso.date().nullable(),
+    mealDates: mealDatesSchema.nullable().optional(),
     localTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u).nullable(),
   }).strict(),
 ]);
@@ -47,6 +51,7 @@ const prompt = [
   'Identify the offer the owner is accepting. If it is the stored draft, including a later restatement of it, return its messageId as offerMessageId and food:null; its stored quantities are authoritative. If a later exchange produced a distinct estimate which the owner accepts, use that newer Jarvis message ID and extract its food, even when an older draft is still pending. If the intended meal is ambiguous, return unanswered.',
   'For an offer recovered from chat, require an actual Jarvis message showing a specific estimate, including total calories for the offered portion. It need not explicitly ask for confirmation. Never select a message merely asking whether to calculate or reporting a previously logged meal.',
   'Approval JSON: {"status":"approved","offerMessageId":"ID","food":null or {"mealName":"exact food name from the conversation","energyKcal":{"value":850,"quote":"850 kcal"},"proteinGrams":null,"carbohydratesGrams":null,"fatGrams":null,"fiberGrams":null},"mealType":null,"mealDate":null,"localTime":null}. Each known nutrient uses {"value":number,"quote":"short verbatim source excerpt containing that number"} copied from that Jarvis message. Include all displayed nutrient totals. Use null for missing macros. Never infer numbers, choose within a range or count ingredient subtotals as meal totals.',
+  'If the reply asks to save on several days, set mealDate to null and list each requested day in mealDates; otherwise mealDates is null.',
   'Use breakfast/lunch/dinner/snack/other only when a meal slot is specified. Resolve an explicitly requested date/time in Europe/Copenhagen relative to the message that states it, including earlier owner instructions about that offer. ISO date and 24-hour HH:mm or null. Use null for unspecified scheduling fields, keeping the prior schedule. Never invent clock times for a meal slot. All other statuses have only status. Return JSON only.',
 ].join('\n');
 
@@ -98,6 +103,8 @@ export async function resolveFoodOffer({ source, history, draft, model }: Resolv
     if (!result.success) return unanswered;
     const answer = result.data;
     if (answer.status !== 'approved') return answer;
+    const requestedDates = answer.mealDates ?? (answer.mealDate ? [answer.mealDate] : []);
+    if (answer.mealDate && !requestedDates.includes(answer.mealDate)) return unanswered;
     const offer = prior.find(message => message.id === answer.offerMessageId && message.role === 'jarvis');
     let meal: Nutrients & { mealName: string; mealType: string | null };
     let originalTime: Date;
@@ -121,10 +128,12 @@ export async function resolveFoodOffer({ source, history, draft, model }: Resolv
         fatGrams: food.fatGrams?.value ?? null, fiberGrams: food.fiberGrams?.value ?? null };
       originalTime = prior.slice().reverse().find(message => message.role === 'dan' && BigInt(message.id) < BigInt(offer.id))?.at ?? offer.at;
     }
-    const occurredAt = answer.mealDate || answer.localTime
-      ? localDateTimeInstant(answer.mealDate ?? dayKey(originalTime), answer.localTime ?? localTimeLabel(originalTime)).toISOString()
+    const onlyDate = requestedDates.length === 1 ? requestedDates[0]! : null;
+    const occurredAt = onlyDate || answer.localTime
+      ? localDateTimeInstant(onlyDate ?? dayKey(originalTime), answer.localTime ?? localTimeLabel(originalTime)).toISOString()
       : originalTime.toISOString();
     return { status: 'approved', origin: usesDraft ? 'draft' : 'conversation', offerMessageId: answer.offerMessageId,
+      requestedDates,
       food: { mealName: meal.mealName, mealType: answer.mealType ?? meal.mealType, occurredAt, energyKcal: meal.energyKcal,
         proteinGrams: meal.proteinGrams, carbohydratesGrams: meal.carbohydratesGrams, fatGrams: meal.fatGrams, fiberGrams: meal.fiberGrams } };
   } catch {
