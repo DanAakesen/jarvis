@@ -12,10 +12,11 @@
  * Messages are handed over in the order they started, so speech that began over Dan's follows his. Words of his that arrive after the
  * call ended, before Foundry's `session.closed`, are still taken: a sentence he was saying at the end waits for them.
  *
- * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at those bounds and
+ * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at the handoff and
  * gives back the message that holds those fragments, even when it was saved before the tool call came and holds more than them, so
  * the request is in History once. It goes by place on the timeline, never by text: the same words said twice stay two messages. A
- * message is one request's only, and a new handoff ends the words of the one before it.
+ * message is one request's only, and a new handoff ends the words of the one before it. Where the request's words begin never cuts
+ * his message: G1 may start them where Jarvis's speech ended, and speech over him must not split his sentence in History.
  *
  * Nothing links speech to a PI answer, so a message counts as that answer said aloud only when all of it repeats the answer word for
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
@@ -55,9 +56,9 @@ export interface LiveSpokenReplies {
   /** Everything said so far is handed over, so that something else (a typed message) can follow it. */
   flush(): void;
   /**
-   * A delegated request is Dan's words that start in [from, at): what he said before them is handed over as its own message. Returns
-   * the latest unclaimed message of his holding any of them, with `stored` resolving undefined when it could not be stored, or
-   * nothing when there is none.
+   * A delegated request is Dan's words that start in [from, at): his message ends at `at`, still holding what he said before them.
+   * Returns the latest unclaimed message of his holding any of them, with `stored` resolving undefined when it could not be stored,
+   * or nothing when there is none.
    */
   claim(from: number, at: number): { readonly text: string; readonly stored: Promise<string | undefined> } | undefined;
   lifecycle(event: LiveLifecycleEvent): void;
@@ -218,7 +219,6 @@ export function createLiveSpokenReplies(options: {
     },
     flush,
     claim: (from, at) => {
-      closeDan(from);
       closeDan(at);
       const request = [...heard].reverse().find(message => !message.claimed && message.said.some(word => word.start >= from && word.start < at));
       if (request) request.claimed = true;
@@ -227,7 +227,8 @@ export function createLiveSpokenReplies(options: {
     },
     lifecycle: event => {
       if (ended) return;
-      if (event.kind === 'degraded') close();
+      // A hangup is followed by `end`, where the sentence he is saying waits for its last words.
+      if (event.kind === 'degraded' || (event.kind === 'ended' && event.reason === 'hangup')) close();
       else if (event.kind === 'ended') {
         flush();
         // The next provider session starts its own timeline.
@@ -243,9 +244,8 @@ export function createLiveSpokenReplies(options: {
       if (ended) return;
       close();
       ended = true;
-      // If he was still speaking, the rest of the sentence can arrive before `session.closed`: it stays one message.
-      if (options.clock.now() - heardAt >= LIVE_SPEECH_GAP_MS) closeDan();
-      else if (dan.length) {
+      // The rest of his sentence can arrive before `session.closed`, however long ago its last words did: it stays one message.
+      if (dan.length) {
         cancelHeard?.();
         cancelHeard = options.clock.after(LIVE_SPEECH_QUIET_MS, () => { closeDan(); release(); });
       }
