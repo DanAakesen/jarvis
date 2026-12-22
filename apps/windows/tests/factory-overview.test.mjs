@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeStep, ago, classifyOverview, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
+import { activeStep, ago, classifyOverview, doneWindow, evidenceAge, facts, failedTestNote, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
 import { calm } from "../src/factory/delivery.ts";
 
 const item = (overview, number) => overview.items.find(entry => entry.issue.number === number);
@@ -115,6 +115,9 @@ test("A server that counts its tests gives three tests and zero decisions, also 
   assert.equal(waitingCount(report.counts), 3);
   assert.equal(report.items[0].headline, "Ready for your test — the deployment failed", "a failed deployment stays said");
   assert.equal(report.items[0].pr.checks, "failing", "a failed check stays visible");
+  assert.equal(failedTestNote(report.items[0]), "Ready for your test — the deployment failed");
+  const notYet = { headline: "Not ready for your test", action: "Nothing to try yet — the deployment failed" };
+  assert.equal(failedTestNote(notYet), "Not ready for your test. Nothing to try yet — the deployment failed", "the reason is not lost");
 });
 
 test("A server's decisions stay decisions without labels, its cut list keeps the full counts, and newer labels still win", () => {

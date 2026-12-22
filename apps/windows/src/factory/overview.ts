@@ -27,6 +27,9 @@ export const testLabel = "awaiting-test";
 export const needsTest = (issue: { state: string; labels: string[] }) => issue.state === "open" && issue.labels.some(label => label.toLowerCase() === testLabel);
 /** What Dan is asked to do about a test, in the server's words. */
 export const testAction = "Try it and say whether it works";
+/** A test whose deployment failed: the server says so in the headline, or in the action when there is nothing to try yet. */
+export const failedTestNote = (item: Pick<ShownItem, "headline" | "action">) =>
+  [item.headline, item.action !== testAction && item.action].filter(Boolean).join(". ");
 /** A server that tells tests from decisions counts its tests. An older one does not, and only the issue labels can then tell them apart. */
 export const testsSorted = (overview: Overview) => overview.counts.awaitingTest !== undefined;
 /** Waits on Dan: a decision, a test, or one of the two when the labels are unknown. */
