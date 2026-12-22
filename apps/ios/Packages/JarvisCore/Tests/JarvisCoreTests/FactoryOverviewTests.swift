@@ -136,7 +136,9 @@ final class FactoryOverviewTests: XCTestCase {
     }
 
     /// A board that only carries the labels of the listed issues.
-    private func board(_ labels: [Int: [String]] = [:]) throws -> FactoryBoard {
+    private func board(
+        _ labels: [Int: [String]] = [:], fetchedAt: String = "2026-03-10T12:00:00Z", stale: Bool = false
+    ) throws -> FactoryBoard {
         let cards = labels.sorted { $0.key < $1.key }.map { number, names in
             """
             {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)",\
@@ -146,7 +148,7 @@ final class FactoryOverviewTests: XCTestCase {
             """
         }
         return try JSONDecoder().decode(FactoryBoard.self, from: Data("""
-        {"project":{"id":"1","repo":"example/example"},"fetchedAt":"2026-03-10T12:00:00Z","stale":false,\
+        {"project":{"id":"1","repo":"example/example"},"fetchedAt":"\(fetchedAt)","stale":\(stale),\
         "columns":[{"id":"needs_dan","cards":[\(cards.joined(separator: ","))]}]}
         """.utf8))
     }
@@ -393,6 +395,21 @@ final class FactoryOverviewTests: XCTestCase {
             counts: (4, 0, 0, 0), awaitingTest: 3, truncated: true
         )).separatingTests()
         XCTAssertEqual([truncated.counts.needsDan, truncated.counts.tests ?? 0], [1, 3])
+    }
+
+    func testAStaleOrOlderBoardNeverTurnsAnOlderServersDecisionIntoATest() throws {
+        let value = try parse(overview(items: [item(3, tone: "needs_dan", action: "Decide")], counts: (1, 0, 0, 0)))
+        let current = try board([3: ["awaiting-test"]])
+        XCTAssertEqual(value.separatingTests(current).items.map(\.tone), [.test])
+
+        for outdated in [
+            try board([3: ["awaiting-test"]], stale: true),
+            try board([3: ["awaiting-test"]], fetchedAt: "2026-03-10T11:59:00.000Z"),
+        ] {
+            let kept = value.separatingTests(outdated)
+            XCTAssertEqual(kept.items.map(\.tone), [.needsDan])
+            XCTAssertEqual([kept.counts.needsDan, kept.counts.tests ?? 0], [1, 0])
+        }
     }
 
     func testWrongStatusOrProjectIsAnInvalidResponse() {

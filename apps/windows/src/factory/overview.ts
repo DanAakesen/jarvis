@@ -76,17 +76,19 @@ const rank = (tone: ShownTone) => tone === "needs_dan" || tone === "needs_you" ?
 /** The report as Windows shows it. The server's split is the base: decisions are needsDan minus awaitingTest. A server that marks its tests
  *  also decides which are there to try, so a card label only replaces a decision it has not caught up with. For an older server the label
  *  wins, except while a deployment is running or failed, and without labels a decision is only "needs you". A closed issue holds no
- *  decision, so an older report cannot turn a tried test red. A claim with no running task is not said to be working on it. */
+ *  decision, so an older report cannot turn a tried test red. A board replaces nothing when it is stale or was read before the item's
+ *  evidence. A claim with no running task is not said to be working on it. */
 export function classifyOverview(overview: Overview, board?: Board): ShownOverview {
   const cards = new Map(board?.columns.flatMap(column => column.cards.map(card => [card.issue.number, card] as const)));
   const sorted = testsSorted(overview), { awaitingTest = 0, ...reported } = overview.counts;
   const counts: ShownOverview["counts"] = { ...reported, needsDan: reported.needsDan - awaitingTest, ...(awaitingTest > 0 && { tests: awaitingTest }) };
   const items = overview.items.map((item): ShownItem => {
     const card = cards.get(item.issue.number), from: ShownTone = item.awaitingTest ? "test" : item.tone;
-    const closed = card?.issue.state === "closed" && item.tone === "needs_dan";
+    const current = card && !board!.stale && Date.parse(board!.fetchedAt) >= Date.parse(item.evidenceAt) ? card : undefined;
+    const closed = current?.issue.state === "closed" && item.tone === "needs_dan";
     const releasing = item.rollout?.status === "pending" || item.rollout?.status === "failed";
-    const labelled = !!card && needsTest(card.issue) && !releasing && (!sorted || from === "needs_dan");
-    const tone: ShownTone = closed ? "done" : labelled ? "test" : !card && !sorted && from === "needs_dan" ? "needs_you" : from;
+    const labelled = !!current && needsTest(current.issue) && !releasing && (!sorted || from === "needs_dan");
+    const tone: ShownTone = closed ? "done" : labelled ? "test" : !current && !sorted && from === "needs_dan" ? "needs_you" : from;
     const running = !!card?.task && (agentRunning(card.task) || card.task.state === "PauseRequested");
     if (tone === from) {
       if (item.awaitingTest) return { ...item, tone, running: false };

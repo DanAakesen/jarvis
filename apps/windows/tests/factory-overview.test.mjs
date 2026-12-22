@@ -5,7 +5,8 @@ import { calm } from "../src/factory/delivery.ts";
 
 const item = (overview, number) => overview.items.find(entry => entry.issue.number === number);
 const accepts = (change, project) => { const overview = sampleOverview(); change(overview); return validOverview(overview, project); };
-const board = (...cards) => ({ project: { id: "1", repo: "example/jarvis" }, fetchedAt: "2026-01-01T10:00:00Z", stale: false, columns: [{ id: "needs_dan", cards }] });
+// Read just now, so newer than a sample report's evidence.
+const board = (...cards) => ({ project: { id: "1", repo: "example/jarvis" }, fetchedAt: new Date().toISOString(), stale: false, columns: [{ id: "needs_dan", cards }] });
 const card = (number, labels = [], rest = {}) => ({ issue: { number, title: "Issue " + number, labels, state: "open", updatedAt: "2026-01-01T10:00:00Z", blockedBy: [] }, ...rest });
 const counted = overview => Object.fromEntries(toneCounts(overview).map(entry => [entry.tone, entry.count]));
 
@@ -142,6 +143,22 @@ test("A test label never turns an unavailable item blue, while a delivered previ
   // An older server cannot say so, but a deployment it reports as failed still keeps the label from offering a test.
   const older = classifyOverview(sampleOverview(), board(card(55, ["awaiting-test"])));
   assert.equal(item(older, 55).tone, "queued");
+});
+
+test("An older or stale board never replaces the current decision with a test or done", () => {
+  const overview = serverReport([42], []);
+  const closed = card(42);
+  closed.issue.state = "closed";
+  const before = new Date(Date.parse(item(overview, 42).evidenceAt) - 60000).toISOString();
+  for (const entry of [card(42, ["awaiting-test"]), closed]) {
+    for (const outdated of [{ ...board(entry), fetchedAt: before }, { ...board(entry), stale: true }]) {
+      const report = classifyOverview(overview, outdated);
+      assert.deepEqual(counted(report), { needs_dan: 1, test: 0, working: 0, queued: 0, done: 0 });
+    }
+  }
+  // Without current labels an older server's wait is neither claimed as a test nor as a decision.
+  const older = classifyOverview(sampleOverview(), { ...board(card(42, ["awaiting-test"])), stale: true });
+  assert.deepEqual([item(older, 42).tone, older.counts.tests ?? 0], ["needs_you", 0]);
 });
 
 test("A claim whose agent session has ended is only claimed", () => {

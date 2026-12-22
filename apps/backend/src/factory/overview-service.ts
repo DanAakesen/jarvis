@@ -5,13 +5,13 @@ import {
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
-import { createFactoryBoard, type FactoryBoardReader } from './board.js';
+import { createFactoryBoard, type FactoryBoardReader, type WorkPullRequest } from './board.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
   buildFactoryOverview, issuesNeedingEvidence, overviewDoneWindowMs, withoutTestMarkers, type DeployNeedLookup, type IssueEvidence,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
-import type { ReleaseViewStore } from './release-view.js';
+import type { ReleaseViewRecords, ReleaseViewStore } from './release-view.js';
 import type { TaskRecord, TaskStore } from './task-store.js';
 
 /** A snapshot younger than this is served as is; events and the reconcile pass refresh it sooner. */
@@ -71,7 +71,9 @@ interface ProjectState {
   events: number;
   snapshot: Snapshot | null;
   pending: Pending | null;
-  evidence: Map<string, { readonly entry: IssueEvidence; readonly expiresAt: number | null }>;
+  evidence: Map<string, { readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string }>;
+  /** Merged pull requests already read; what one delivered never changes. */
+  mergedPulls: Map<number, WorkPullRequest>;
   actions: Map<string, { readonly run: GitHubActionsDeploymentRun | null; readonly expiresAt: number }>;
   /** A positive answer about a commit never changes; "unknown" ages out and is read again. */
   deployNeeds: Map<string, { readonly need: DeployNeed; readonly expiresAt: number | null }>;
@@ -123,7 +125,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     if (!state) {
       state = {
         generation: 0, events: 0, snapshot: null, pending: null,
-        evidence: new Map(), actions: new Map(), deployNeeds: new Map(), missed: [], reconciledAt: null,
+        evidence: new Map(), mergedPulls: new Map(), actions: new Map(), deployNeeds: new Map(), missed: [], reconciledAt: null,
       };
       states.set(projectId, state);
     }
@@ -131,12 +133,19 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   };
 
   async function readEvidence(
-    project: Project, token: string, card: BoardCard, task: TaskRecord | undefined, now: number,
+    state: ProjectState, project: Project, token: string, card: BoardCard, task: TaskRecord | undefined, now: number,
   ): Promise<IssueEvidence> {
     const issue = card.issue.number;
     const { reader } = deps;
     if (!reader.readPullRequest || !reader.issuePullRequests) return { pull: null, readAt: now, failed: true };
-    type Pull = Awaited<ReturnType<NonNullable<typeof reader.readPullRequest>>>;
+    type Pull = WorkPullRequest;
+    const readPull = async (number: number): Promise<Pull> => {
+      const known = state.mergedPulls.get(number);
+      if (known?.linkedIssues.includes(issue)) return known;
+      const pull = await reader.readPullRequest!(project.repo, token, number);
+      if (pull.state === 'merged') state.mergedPulls.set(number, pull);
+      return pull;
+    };
     const delivered = (pull: Pull): IssueEvidence => ({
       pull: {
         number: pull.number, url: pull.url, mergeSha: pull.mergeSha,
@@ -145,57 +154,70 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       readAt: now, failed: false,
     });
     // A merge into another branch is not delivery: a default-branch merge of the issue wins unless that one is newer.
+    let onDefault: Pull | null = null;
     let elsewhere: Pull | null = null;
     const notBefore = (pull: Pull, other: Pull) => Date.parse(pull.mergedAt ?? '') >= Date.parse(other.mergedAt ?? '');
+    const delivery = (): IssueEvidence | null => onDefault
+      ? delivered(elsewhere && !notBefore(onDefault, elsewhere) ? elsewhere : onDefault) : null;
+    // A closed issue stops at its first delivery; an open one can be delivered again, so its newest merge wins.
     const consider = (pull: Pull): IssueEvidence | null => {
       if (pull.state !== 'merged') return null;
-      if (pull.baseBranch === project.default_branch) {
-        return delivered(elsewhere && !notBefore(pull, elsewhere) ? elsewhere : pull);
+      if (pull.baseBranch !== project.default_branch) {
+        if (!elsewhere || notBefore(pull, elsewhere)) elsewhere = pull;
+        return null;
       }
-      if (!elsewhere || notBefore(pull, elsewhere)) elsewhere = pull;
-      return null;
+      if (!onDefault || notBefore(pull, onDefault)) onDefault = pull;
+      return card.issue.state === 'closed' ? delivery() : null;
     };
     const hint = task?.pullRequest?.number;
     if (hint) {
-      const found = consider(await reader.readPullRequest(project.repo, token, hint));
+      const found = consider(await readPull(hint));
       if (found) return found;
     }
     const candidates = (await reader.issuePullRequests(project.repo, token, issue))
       .filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
     for (const number of candidates) {
-      const pull = await reader.readPullRequest(project.repo, token, number);
+      const pull = await readPull(number);
       if (!pull.linkedIssues.includes(issue)) continue;
       const found = consider(pull);
       if (found) return found;
     }
-    return elsewhere ? delivered(elsewhere) : { pull: null, readAt: now, failed: false };
+    return delivery() ?? (elsewhere ? delivered(elsewhere) : { pull: null, readAt: now, failed: false });
   }
 
   /** Returns true when some closed issue could not be read yet, so the snapshot should be retried soon. */
   async function refreshEvidence(
     state: ProjectState, project: Project, token: string, cards: readonly BoardCard[],
-    tasks: ReadonlyMap<string, TaskRecord>, now: number,
+    tasks: ReadonlyMap<string, TaskRecord>, records: ReleaseViewRecords, reconciling: boolean, now: number,
   ): Promise<{ evidence: Map<number, IssueEvidence>; incomplete: boolean }> {
     const keyOf = (card: BoardCard) => `${card.issue.number}:${card.issue.closedAt}`;
     const wanted = new Set(cards.map(keyOf));
     for (const key of state.evidence.keys()) if (!wanted.has(key)) state.evidence.delete(key);
+    // An open issue can be delivered again: a new merge, release or issue edit (or a reconcile, for missed events) reads it again.
+    const merges = [
+      ...records.pullRequests.filter((pull) => pull.state === 'merged').map((pull) => pull.number),
+      ...records.releases.map((release) => release.sha),
+    ].join();
+    const markerOf = (card: BoardCard) => card.issue.state === 'open' ? `${card.issue.updatedAt}|${merges}` : '';
+    const readAt = (card: BoardCard) => state.evidence.get(keyOf(card))?.entry.readAt ?? 0;
     const missing = cards.filter((card) => {
       const cached = state.evidence.get(keyOf(card));
-      return !cached || (cached.expiresAt !== null && cached.expiresAt <= now);
-    });
+      return !cached || cached.marker !== markerOf(card) || (reconciling && card.issue.state === 'open') ||
+        (cached.expiresAt !== null && cached.expiresAt <= now);
+    }).sort((left, right) => readAt(left) - readAt(right));
     const batch = missing.slice(0, maxEvidenceReads);
     await mapLimited(batch, evidenceConcurrency, async (card) => {
       const task = card.task ? tasks.get(card.task.id) : undefined;
       let entry: IssueEvidence;
       try {
-        entry = await readEvidence(project, token, card, task, deps.now());
+        entry = await readEvidence(state, project, token, card, task, deps.now());
       } catch {
         entry = { pull: null, readAt: deps.now(), failed: true };
       }
-      // Only a default-branch merge is final; "not found" and "merged elsewhere" can still change.
+      // Only a closed issue's default-branch merge is final; everything else can still change.
       const expiresAt = entry.failed ? now + failedReadTtlMs
-        : entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
-      state.evidence.set(keyOf(card), { entry, expiresAt });
+        : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
+      state.evidence.set(keyOf(card), { entry, expiresAt, marker: markerOf(card) });
     });
     const evidence = new Map<number, IssueEvidence>();
     let incomplete = missing.length > batch.length;
@@ -303,7 +325,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const taskMap = new Map(tasks.map((task) => [task.id, task]));
       const milestones = new Map(source.issues.flatMap((issue) => issue.milestone ? [[issue.number, issue.milestone] as const] : []));
       const { evidence, incomplete: evidenceIncomplete } = await refreshEvidence(
-        state, project, token, issuesNeedingEvidence(board, taskMap, now), taskMap, now,
+        state, project, token, issuesNeedingEvidence(board, taskMap, now), taskMap, records, reason === 'reconcile', now,
       );
       const previous = state.snapshot;
       const signature = boardSignature(board);

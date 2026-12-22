@@ -48,13 +48,18 @@ public extension FactoryOverview {
     var issuesNotOfferedForTest: Set<Int> { Set(items.filter { $0.tone != .test }.map(\.issue.number)) }
 
     /// What waits for a test leaves its bucket for `tests`: no action, no red step and nothing shown as being worked
-    /// on (#2688). Without the server's own flags the board says which open issues carry the label.
+    /// on (#2688). Without the server's own flags the board says which open issues carry the label, unless it is stale
+    /// or was read before the item's evidence.
     func separatingTests(_ board: FactoryBoard? = nil) -> FactoryOverview {
         guard counts.tests == nil else { return self }
         let named = namesTests
-        let marked = named
-            ? Set(items.filter { $0.awaitingTest == true }.map(\.issue.number))
-            : Set(board?.columns.flatMap(\.cards).map(\.issue).filter(FactoryAwaitingTest.marks).map(\.number) ?? [])
+        let labelled = Set(board?.columns.flatMap(\.cards).map(\.issue).filter(FactoryAwaitingTest.marks).map(\.number) ?? [])
+        let read = board.flatMap { $0.stale ? nil : FactoryOverviewTime.date($0.fetchedAt) }
+        let marked = Set(items.filter { item in
+            if named { return item.awaitingTest == true }
+            guard let read, let evidence = FactoryOverviewTime.date(item.evidenceAt) else { return false }
+            return read >= evidence && labelled.contains(item.issue.number)
+        }.map(\.issue.number))
         var result = self
         if !named { result.stale = stale || board?.stale == true }
         // The server's figure also covers items left out of a truncated list.

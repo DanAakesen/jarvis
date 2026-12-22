@@ -31,7 +31,7 @@ export const sampleProjects=()=>projects.map(p=>({...p}));
 export const sampleJobs=()=>({tasks:jobs.map(j=>({...j})),limit:50,offset:0});
 export const sampleDetail=(id:string):JobDetail=>({...jobs.find(j=>j.id===id)!,events:events.get(id)??[{id:"1",type:"task_created",source:"backend",at:iso,summary:"Task created"}],usage:[]});
 export function sampleBoard():Board{
-  const result:Board={project:{id:"1",repo:projects[0].repo},stale:false,fetchedAt:iso,columns:Object.keys(columns).map(id=>({id,cards:[]}))};
+  const result:Board={project:{id:"1",repo:projects[0].repo},stale:false,fetchedAt:new Date().toISOString(),columns:Object.keys(columns).map(id=>({id,cards:[]}))};
   const labels:Record<number,string[]>={37:["bug","desktop"],42:["enhancement"],51:["feature"]};
   for(const j of jobs.filter(j=>j.issueNumber)){
     const col=j.state==="Running"?"in_progress":j.state==="NeedsAttention"?"needs_dan":j.state==="Done"?"done":"ready";
