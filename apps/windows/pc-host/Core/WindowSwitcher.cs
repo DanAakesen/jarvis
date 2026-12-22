@@ -61,6 +61,8 @@ public sealed class WindowSwitcher(IWindowSystem system)
         return earlier.Length == 1 ? earlier[0].Identity.Handle : IntPtr.Zero;
     }
 
+    public IReadOnlyList<DesktopWindow> Find(Func<DesktopWindow, bool> wanted) => Matching(wanted).ToArray();
+
     /// <summary>True while the remembered window, or a dialog of it, is in front.</summary>
     public bool IsInFront(string windowId) =>
         FindById(windowId) is var handle && handle != IntPtr.Zero && IsInFront(handle);
@@ -109,23 +111,6 @@ public sealed class WindowSwitcher(IWindowSystem system)
         }
 
         return await SwitchAsync(Pick, timeout, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// <see cref="OpenAsync"/> for a destination whose title a namesake shares: a window that already matched
-    /// proves nothing, so only one that starts matching after the launch counts.
-    /// </summary>
-    public Task<SwitchResult> OpenNewMatchAsync(
-        Func<DesktopWindow, bool> wanted,
-        Func<IReadOnlyList<DesktopWindow>, DesktopWindow?> running,
-        Func<Task> launch,
-        TimeSpan timeout,
-        TimeSpan settle,
-        CancellationToken cancellationToken)
-    {
-        var already = Matching(wanted).Select(window => window.Identity).ToHashSet();
-        return OpenAsync(window => wanted(window) && !already.Contains(window.Identity),
-            running, launch, timeout, settle, cancellationToken);
     }
 
     private async Task<SwitchResult> SwitchAsync(

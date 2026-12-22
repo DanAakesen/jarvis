@@ -259,25 +259,92 @@ public sealed class WindowSwitcherTests
         Assert.Empty(_desktop.Activations);
     }
 
-    [Fact]
-    public async Task OpenInEditor_NeverTakesANamesakeThatWasAlreadyOpen()
-    {
-        // The title shows only "README.md", whichever folder the file is in.
-        var namesake = _desktop.Add(2, "README.md - jarvis - Visual Studio Code", "code");
-        var (wanted, running) = WindowsCommandExecutor.CodeWindowNaming("README.md");
-        Task<SwitchResult> Run(Action launch) => _switcher.OpenNewMatchAsync(wanted, running, () =>
-        {
-            launch();
-            return Task.CompletedTask;
-        }, TimeSpan.FromSeconds(8), TimeSpan.FromMilliseconds(600), CancellationToken.None);
+    private const string Unverified = """{"launched":true,"verified":false}""";
 
-        // The editor comes forward before it has opened anything.
-        Assert.False((await Run(() => _desktop.Foreground = namesake)).InFront);
-        Assert.False((await Run(() => { })).InFront);
-        var editor = _desktop.Add(3, "a.cs - jarvis-old - Visual Studio Code", "code");
-        Assert.False(WindowsCommandExecutor.CodeWindowNaming("jarvis").Wanted(_desktop.Describe(editor)!));
-        Assert.True((await Run(() => _desktop.Rename(editor, "● README.md - jarvis-old - Visual Studio Code"))).InFront);
-        Assert.Equal(editor, _desktop.Foreground);
+    [Theory]
+    [InlineData(@"C:\Repo\jarvis\README.md", "README.md - jarvis - Visual Studio Code")]
+    [InlineData(@"C:\Repo\jarvis", "a.cs - jarvis - Visual Studio Code")]
+    public async Task OpenInEditor_DefaultTitlesAcknowledgeTheLaunchQuicklyWithoutClaimingSuccess(
+        string path, string title)
+    {
+        // A namesake in another folder has the same title.
+        var editor = _desktop.Add(2, title, "code");
+
+        var (result, took) = await OpenInEditor(path, () => _desktop.After(300, () => _desktop.Foreground = editor));
+
+        Assert.Equal(Unverified, result);
+        Assert.InRange(took, 0, 1000);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OpenInEditor_RaisesAnOldNamesakeOnlyWhenVsCodeHasNoOtherWindow(bool otherWindow)
+    {
+        var namesake = _desktop.Add(2, "● README.md - other - Visual Studio Code", "code");
+        if (otherWindow) _desktop.Add(3, "a.cs - jarvis - Visual Studio Code", "code");
+
+        var (result, took) = await OpenInEditor(@"C:\Repo\jarvis\README.md", () => { });
+
+        Assert.Equal(Unverified, result);
+        Assert.Equal(otherWindow ? [] : [namesake], _desktop.Activations);
+        Assert.InRange(took, 0, 3000);
+    }
+
+    [Fact]
+    public async Task OpenInEditor_ARestoredNamesakeOnAColdStartIsNotSuccess()
+    {
+        var (result, _) = await OpenInEditor(@"C:\Repo\jarvis\README.md", () =>
+            _desktop.After(5000, () => _desktop.Add(2, "README.md - other - Visual Studio Code", "code")));
+
+        Assert.Equal(Unverified, result);
+    }
+
+    [Fact]
+    public async Task OpenInEditor_ConfirmsATitleCarryingTheWholePath_AlsoWhenAlreadyOpen()
+    {
+        const string path = @"C:\Repo\jarvis\README.md";
+        _desktop.Add(2, @"C:\Repo\other\README.md - other - Visual Studio Code", "code");
+        var editor = _desktop.Add(3, "a.cs - jarvis - Visual Studio Code", "code");
+
+        var (result, _) = await OpenInEditor(path, () => _desktop.After(2000,
+            () => _desktop.Rename(editor, path + " - jarvis - Visual Studio Code")));
+
+        Assert.Equal("""{"opened":true}""", result);
+        Assert.Equal([editor], _desktop.Activations);
+
+        (result, var took) = await OpenInEditor(path, () => { });
+
+        Assert.Equal("""{"opened":true}""", result);
+        Assert.InRange(took, 0, 2000);
+    }
+
+    [Fact]
+    public void PointInput_IsRefusedUnlessTheCapturedWindowIsStillInFrontAndInPlace()
+    {
+        var identity = new WindowIdentity(7, 70, 1);
+        var frame = new WindowCaptureFrame("notepad", "7", 100, 200, 800, 600, 400, 300, [], identity);
+        IntPtr front = 7;
+        var owner = identity;
+        (int, int, int, int)? bounds = (100, 200, 800, 600);
+        Func<bool> sensitive = () => false;
+        (int X, int Y) Point() =>
+            WindowCaptureExecutor.ScreenPoint(frame, 10, 20, sensitive, () => front, _ => owner, _ => bounds);
+        string Refusal() => Assert.Throws<WindowCaptureRefusedException>(() => Point()).Code;
+
+        Assert.Equal((121, 241), Point());
+        // Focus moves while the sensitive-field check runs.
+        sensitive = () => { front = 8; return false; };
+        Assert.Equal("stale", Refusal());
+        (front, sensitive) = (7, () => false);
+        owner = identity with { ProcessId = 71 };
+        Assert.Equal("stale", Refusal());
+        (owner, bounds) = (identity, (101, 200, 800, 600));
+        Assert.Equal("stale", Refusal());
+        bounds = null;
+        Assert.Equal("stale", Refusal());
+        sensitive = () => true;
+        Assert.Equal("blocked", Refusal());
     }
 
     [Theory]
@@ -344,6 +411,17 @@ public sealed class WindowSwitcherTests
     }
 
     private static DesktopWindow? TopMost(IReadOnlyList<DesktopWindow> windows) => windows.FirstOrDefault();
+
+    private async Task<(string Result, long Milliseconds)> OpenInEditor(string path, Action launch)
+    {
+        var started = _desktop.Now;
+        var result = await WindowsCommandExecutor.OpenInEditorAsync(_switcher, path, () =>
+        {
+            launch();
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+        return (JsonSerializer.Serialize(result), _desktop.Now - started);
+    }
 
     private Task<SwitchResult> Open(Action launch) => _switcher.OpenAsync(Notepad, TopMost, () =>
     {

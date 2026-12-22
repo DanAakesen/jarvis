@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Jarvis.PcHost.Core;
 
 public enum WindowPointAction
@@ -88,6 +90,27 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
 
         _snapshot = null;
         provider.ActAt(snapshot.Frame, x, y, action, cancellationToken);
+    }
+
+    // The sensitive-field check is slow, so focus and the window are read after it, right before the input.
+    internal static (int X, int Y) ScreenPoint(
+        WindowCaptureFrame frame,
+        int x,
+        int y,
+        Func<bool> sensitive,
+        Func<IntPtr> foreground,
+        Func<IntPtr, WindowIdentity?> identify,
+        Func<IntPtr, (int Left, int Top, int Width, int Height)?> bounds)
+    {
+        if (!long.TryParse(frame.WindowId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var windowId))
+            throw new WindowCaptureRefusedException("stale");
+        var handle = new IntPtr(windowId);
+        if (sensitive()) throw new WindowCaptureRefusedException("blocked");
+        if (foreground() != handle || identify(handle) != frame.Identity ||
+            bounds(handle) != (frame.Left, frame.Top, frame.WindowWidth, frame.WindowHeight))
+            throw new WindowCaptureRefusedException("stale");
+        return (frame.Left + Math.Min(frame.WindowWidth - 1, (int)((x + 0.5) * frame.WindowWidth / frame.Width)),
+            frame.Top + Math.Min(frame.WindowHeight - 1, (int)((y + 0.5) * frame.WindowHeight / frame.Height)));
     }
 
     private static bool IsValidFrame(WindowCaptureFrame frame) =>

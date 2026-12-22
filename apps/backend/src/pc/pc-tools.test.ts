@@ -69,6 +69,14 @@ describe('where a PC command goes', () => {
     expect(app.answer({ type: 'result', result: { controlled: true, action: 'mute' } })).toBe(false);
   });
 
+  it('passes on a VS Code launch the PC could not verify as that, not as opened or unreadable', async () => {
+    const app = desktopApp(['apps']);
+    const asked = new PcDispatcher({ desktop: app.channel })
+      .execute({ name: 'open_file', arguments: { relativePath: 'jarvis/README.md' } }, live(), logger);
+    app.answer({ type: 'result', result: { launched: true, verified: false } });
+    expect(await asked).toEqual({ launched: true, verified: false });
+  });
+
   it('refuses a control action up front while control is paused in the app', async () => {
     const app = desktopApp(['media']);
     app.channel.updateStatus('owner', app.session, { controlPaused: true, wakeWord: false, capabilities: ['media'] });

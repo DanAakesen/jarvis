@@ -19,6 +19,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private static readonly TimeSpan AppTimeout = TimeSpan.FromSeconds(8);
     // How long a launch is watched for a new window before an already open one is used.
     private static readonly TimeSpan AppSettle = TimeSpan.FromMilliseconds(600);
+    // A running VS Code answers sooner than a cold start, and needs a moment to raise the right window itself.
+    private static readonly TimeSpan EditorTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan EditorSettle = TimeSpan.FromMilliseconds(1500);
     private static readonly HashSet<string> Browsers =
         new(["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"], StringComparer.OrdinalIgnoreCase);
     private readonly UiAutomationExecutor _uiAutomation = new(new WindowsUiAutomationProvider());
@@ -215,23 +218,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!long.TryParse(frame.WindowId, System.Globalization.NumberStyles.Integer,
-                System.Globalization.CultureInfo.InvariantCulture, out var windowId))
-            throw new WindowCaptureRefusedException("stale");
-        var handle = new IntPtr(windowId);
-        if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
-            throw new WindowCaptureRefusedException("blocked");
-        // The sensitive-field check is slow, so the window is checked after it, right before the input.
-        if (GetForegroundWindow() != handle || Identify(handle) != frame.Identity || IsIconic(handle) ||
-            !GetWindowRect(handle, out var rect) ||
-            rect.Left != frame.Left || rect.Top != frame.Top ||
-            rect.Right - rect.Left != frame.WindowWidth || rect.Bottom - rect.Top != frame.WindowHeight)
-            throw new WindowCaptureRefusedException("stale");
-
-        var screenX = rect.Left + Math.Min(frame.WindowWidth - 1,
-            (int)((x + 0.5) * frame.WindowWidth / frame.Width));
-        var screenY = rect.Top + Math.Min(frame.WindowHeight - 1,
-            (int)((y + 0.5) * frame.WindowHeight / frame.Height));
+        var (screenX, screenY) = WindowCaptureExecutor.ScreenPoint(frame, x, y,
+            WindowsUiAutomationProvider.IsSensitiveControlFocused, GetForegroundWindow, Identify,
+            handle => !IsIconic(handle) && GetWindowRect(handle, out var rect)
+                ? (rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top)
+                : null);
         if (!SetCursorPos(screenX, screenY)) throw new WindowCaptureRefusedException("failed");
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -398,14 +389,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             windows => windows.FirstOrDefault(Own) ?? OnlyOne(windows.Where(Titled)));
     }
 
-    // Only a VS Code window whose title names the folder or file shows that the right one is in front.
-    internal static (Func<DesktopWindow, bool> Wanted, Func<IReadOnlyList<DesktopWindow>, DesktopWindow?> Running)
-        CodeWindowNaming(string name)
+    // A VS Code window with this folder, file or path as a whole part of its title.
+    private static Func<DesktopWindow, bool> CodeWindowNaming(string name)
     {
         var segment = $" - {name} - ";
-        return (window => window.ProcessName == "code" &&
-                $" - {window.Title.TrimStart('●', ' ')} - ".Contains(segment, StringComparison.OrdinalIgnoreCase),
-            OnlyOne);
+        return window => window.ProcessName == "code" &&
+            $" - {window.Title.TrimStart('●', ' ')} - ".Contains(segment, StringComparison.OrdinalIgnoreCase);
     }
 
     private static DesktopWindow? OnlyOne(IEnumerable<DesktopWindow> windows) =>
@@ -719,16 +708,36 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var start = new ProcessStartInfo(code) { UseShellExecute = false };
         start.ArgumentList.Add(fullPath);
         InvalidateSnapshots();
-        var (wanted, running) = CodeWindowNaming(Path.GetFileName(Path.TrimEndingDirectorySeparator(fullPath)));
-        // The title carries only the leaf name, so a window already showing it may be a namesake.
-        var result = await _switcher.OpenNewMatchAsync(wanted, running, () =>
+        return await OpenInEditorAsync(_switcher, fullPath, () =>
         {
             using var process = Process.Start(start);
             // Best-effort as for open_app; the confirmed window decides the result.
             if (process is not null) _ = AllowSetForegroundWindow((uint)process.Id);
             return Task.CompletedTask;
-        }, AppTimeout, AppSettle, cancellationToken).ConfigureAwait(false);
-        return result.InFront ? new { opened = true } : throw new CommandRefusedException("failed");
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    // "opened" needs a VS Code title carrying the whole path. The default titles carry only the leaf name, which a
+    // namesake shares, so they report no more than the launch.
+    internal static async Task<object> OpenInEditorAsync(
+        WindowSwitcher switcher, string fullPath, Func<Task> launch, CancellationToken cancellationToken)
+    {
+        var path = Path.TrimEndingDirectorySeparator(fullPath);
+        var proves = CodeWindowNaming(path);
+        var names = CodeWindowNaming(Path.GetFileName(path));
+        var editors = switcher.Find(window => window.ProcessName == "code");
+        var namesakes = editors.Where(names).Select(window => window.Identity).ToHashSet();
+        var result = await switcher.OpenAsync(
+            window => proves(window) || names(window),
+            // An already open namesake is only raised when VS Code had no other window to open this in.
+            windows => windows.FirstOrDefault(proves) ??
+                OnlyOne(windows.Where(window => editors.Count == 1 || !namesakes.Contains(window.Identity))),
+            launch, editors.Count == 0 ? AppTimeout : EditorTimeout, EditorSettle, cancellationToken)
+            .ConfigureAwait(false);
+        var front = result.InFront ? switcher.FindById(result.WindowId!) : IntPtr.Zero;
+        return switcher.Find(proves).Any(window => window.Identity.Handle == front)
+            ? new { opened = true }
+            : new { launched = true, verified = false };
     }
 
     private static void AllowForeground(Process? process)
