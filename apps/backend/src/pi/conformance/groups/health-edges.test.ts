@@ -12,9 +12,9 @@ import { healthGroupWith } from './health.testkit.js';
  */
 const meal = 'Cornflakes med mælk';
 const reading: ApprovalModelPort = async () => JSON.stringify({
-  status: 'approved', offerMessageId: '41', mealType: 'breakfast', mealDate: null, localTime: null,
-  food: { mealName: meal, energyKcal: { value: 410, quote: '410 kcal' }, proteinGrams: { value: 14, quote: '14 g protein' },
-    carbohydratesGrams: null, fatGrams: null, fiberGrams: null },
+  status: 'approved', offerMessageId: '41', mealType: 'breakfast', mealDate: null, mealDates: [today(), shiftDay(today(), -1)],
+  localTime: null, food: { mealName: meal, energyKcal: { value: 410, quote: '410 kcal' },
+    proteinGrams: { value: 14, quote: '14 g protein' }, carbohydratesGrams: null, fatGrams: null, fiberGrams: null },
 });
 const world = await buildConformanceWorld({ groups: [coreGroup, healthGroupWith(reading)] });
 afterAll(async () => { await world.close(); });
@@ -23,7 +23,7 @@ const message = (id: string, role: ConversationMessage['role'], text: string): C
   ({ id, sessionId: world.context.ownerMessage.sessionId, role, text, model: null, at: new Date(Date.now() - 60_000) });
 
 describe('saving a shown estimate on two days through PI', () => {
-  it('saves each requested day once and never adds a day on a retry', async () => {
+  it('writes only the exact requested days, once, and never adds a day on a retry', async () => {
     const day = today();
     const yesterday = shiftDay(day, -1);
     (world.app.conversationStore as unknown as { messages: ConversationMessage[] }).messages.push(
@@ -47,6 +47,11 @@ describe('saving a shown estimate on two days through PI', () => {
       return (history.result as { meals: { meal_name: string; meal_date: string; energy_kcal: number }[] }).meals
         .filter(row => row.meal_name === meal).map(row => [row.meal_date, row.energy_kcal]).sort();
     };
+
+    for (const wrong of [[day], [day, yesterday, shiftDay(day, -2)]]) {
+      expect((await confirm(wrong)).status).toBe('needs_clarification');
+    }
+    expect(await saved()).toEqual([]);
 
     const first = await confirm([day, yesterday]);
     expect(first.status).toBe('committed');

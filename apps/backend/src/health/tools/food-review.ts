@@ -35,11 +35,13 @@ function needsFoodDetails(result: FridaLookup): boolean {
   return result.components.some(({ input, match }) => input.grams === null || !match) || result.totals.energyKcal === null;
 }
 
+const unconfirmedDays = () => ({ status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged. Clarify which day to log it on.' });
+
 export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => number = Date.now, lookup?: HealthFoodLookup,
   offerModel?: ApprovalModelPort): JarvisTool {
   return {
     name: 'health_food_review',
-    description: 'Estimate food from text, voice or photos with log_estimate, confirm a pending estimate, or edit and delete logged meals. For edits or deletions, find the row using health_nutrition_history get_nutrition_history or its recent receipt. Supply mealName plus estimated calories/macros or referenceComponents. Use food.mealDate for any requested Copenhagen day and food.occurredAt for a stated time. When revising a pending estimate, carry forward its food.mealDate or food.occurredAt unless Dan changes the day or time. Show the assumed portion, nutrients and date, ask whether to save, and wait. When Dan agrees in his own words to an estimate already shown, even in plain chat, call confirm_estimate immediately. He can set the meal, day or time in the same reply. Use confirm_estimate for a decline too. If he changes the portion, show a revised estimate and wait again. Report a save only on a committed receipt. For nutrition questions, answer without logging. Clear labels and saved favourites go directly through health_food. To correct or remove a logged meal, use the matching non-deleted row idempotency_key and revision as idempotencyKey and expectedRevision. For correct pass only requested changes. If several meals match, ask which one.',
+    description: 'Estimate food from text, voice or photos with log_estimate, confirm a pending estimate, or edit and delete logged meals. For edits or deletions, find the row using health_nutrition_history get_nutrition_history or its recent receipt. Supply mealName plus estimated calories/macros or referenceComponents. Use food.mealDate for any requested Copenhagen day and food.occurredAt for a stated time. When revising a pending estimate, carry forward its food.mealDate or food.occurredAt unless Dan changes the day or time. Show the assumed portion, nutrients and date, ask whether to save, and wait. When Dan agrees in his own words to an estimate already shown, even in plain chat, call confirm_estimate immediately. He can set the meal, day or time in the same reply. If Dan asks to save on several days, call confirm_estimate once with mealDates listing exactly those days. Use confirm_estimate for a decline too. If he changes the portion, show a revised estimate and wait again. Report a save only on a committed receipt. For nutrition questions, answer without logging. Clear labels and saved favourites go directly through health_food. To correct or remove a logged meal, use the matching non-deleted row idempotency_key and revision as idempotencyKey and expectedRevision. For correct pass only requested changes. If several meals match, ask which one.',
     inputSchema: foodReviewInputSchema,
     bodyLimit: 96 * 1024,
     sensitive: true,
@@ -125,10 +127,11 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             return { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
           }
           if (answer.status === 'approved') {
-            // The PI turn owns the set of days. This model reads only one day, so it can contradict only a one-day set.
-            if (mealDates?.length === 1 && answer.requestedDate && answer.requestedDate !== mealDates[0]) {
-              return { status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged. Clarify which day to log it on.' };
-            }
+            // Nothing is written unless PI's days are exactly the days the reply reading found in Dan's words.
+            const estimateDay = dayKey(new Date(answer.food.occurredAt));
+            const requested = answer.requestedDates.length ? answer.requestedDates : [estimateDay];
+            const chosen = mealDates ?? [estimateDay];
+            if (chosen.length !== requested.length || !chosen.every(day => requested.includes(day))) return unconfirmedDays();
             const offer = history.messages.find(message => message.role === 'jarvis' && message.id === answer.offerMessageId);
             let evidence: EstimateResolutionEvidence;
             if (draft && answer.origin === 'draft') {
@@ -181,6 +184,8 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         const meal = draft.meal;
         let verdict = draft.decision;
         if (!verdict) {
+          // This decider only answers yes or no, so it cannot verify any day but the estimate's own.
+          if (mealDates && (mealDates.length !== 1 || mealDates[0] !== meal.mealDate)) return unconfirmedDays();
           const conversation = request.server.conversationStore!;
           const [later, history] = await Promise.all([
             conversation.getDanMessagesAfter({ sessionId: source.sessionId, after: source.id, limit: 1 }),
@@ -199,7 +204,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           const conversationContext = excerpts.join('\n');
           const answer = await approvalDeciderFor(request)({ family: 'food', reply: source.text, sessionId: source.sessionId,
             messageId: source.id, actionKey: meal.idempotencyKey,
-            summary: `${meal.mealName} · ${mealDates?.join(', ') ?? meal.mealDate}\n${nutritionSummary(meal)}`,
+            summary: `${meal.mealName} · ${meal.mealDate}\n${nutritionSummary(meal)}`,
             ...(conversationContext ? { conversationContext } : {}),
           }, signal);
           if (answer !== 'approve' && answer !== 'decline') {
@@ -207,10 +212,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           }
           verdict = answer;
         }
-        const scheduled = onRequestedDay(meal);
-        const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, verdict, signal,
-          !draft.decision && scheduled !== meal ? { expectedMeal: meal, scheduledMeal: scheduled } : undefined,
-          draft.decision ? undefined : mealDates);
+        const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, verdict, signal);
         if (row === null) {
           return verdict === 'approve'
             ? {

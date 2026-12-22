@@ -44,7 +44,7 @@ and when this file no longer matches the registry.
 | 2 | `workspace_command` | 12642 | 3466 | 13635 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1500 |
 | 4 | `set_theme` | 1004 | 1004 | 1082 |
-| 5 | `health_food_review` | 972 | 972 | 1299 |
+| 5 | `health_food_review` | 972 | 972 | 1325 |
 | 6 | `calendar_create_event` | 791 | 330 | 903 |
 | 7 | `health_food` | 690 | 690 | 1037 |
 | 8 | `navigate_jarvis_ui` | 600 | 600 | 764 |
@@ -210,7 +210,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `set_jarvis_model` | core | chat and voice | action | ok | "turn up the reasoning" (en, #1) | ok (3 calls) | 59 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
 | `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 1004 |  |
-| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my sleep" (en, #3) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
+| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |

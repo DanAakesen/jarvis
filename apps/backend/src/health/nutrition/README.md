@@ -113,11 +113,13 @@ retain the `daily` namespace.
   `confirm_estimate`, and the approved estimate is logged on each day in one
   transaction, at the same Copenhagen clock time. The receipt lists every day. Each
   extra day has its own stable key, and a deleted entry is never recreated.
-  The current Chat or Voice PI turn owns the set of days; other callers cannot pass
-  `mealDates`. The reply interpreter reads only one day, so it can contradict only a
-  one-day set, which asks for clarification and writes nothing. It cannot catch an
-  extra day PI adds to the first call. Retrying the same reply returns what it saved
-  and lists any other requested day as not logged; it never adds days.
+  Only the current Chat or Voice PI turn can pass `mealDates`. Before anything is
+  written, including the first day, the set must equal the days the reply interpreter
+  lists from Dan's words (his reply names none: the estimate's own day). An extra,
+  missing or different day asks for clarification and saves nothing. Without a
+  configured interpreter, the yes/no decider can save only the estimate's own day.
+  Retrying the same reply returns what it saved and lists any other requested day as
+  not logged; it never adds days.
   When a reply already states its own calorie figure for the meal, the server does
   not append a Frida reference list, so a partial ingredient subtotal cannot compete
   with the complete estimate Dan approves. Per-100 g/ml reference figures do not
