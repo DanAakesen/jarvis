@@ -7,7 +7,7 @@ import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryT
 import { Menu, MenuRow } from "../design/Menu";
 import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "../chat/FactoryReadStatus";
-import { forDan, freshLabel, freshness, waitingCount, waitingFor } from "./overview";
+import { forDan, freshLabel, freshness, testAction, waitingCount, waitingFor } from "./overview";
 import { refreshDim, refreshLine } from "../design/Loading";
 import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
@@ -134,7 +134,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
         <div className="jv-kpi__value"><span className="num-lg">{waiting === undefined ? "–" : <Roll>{waiting}</Roll>}</span><span className="jv-unit">{waiting === 1 ? "issue" : "issues"}</span></div>
         <div className="jv-kpi__foot jv-wrap">{!counts || !waiting ? <span>{counts ? "Nothing needs you" : "–"}</span> : <>
           <span className="jv-row jv-wrap">
-            {counts.needsDan > 0 && <span className="jv-status jv-status--decision"><i className="jv-led" />{counts.needsDan} to decide</span>}
+            {(counts.needsDan > 0 || !!counts.tests) && <span className={"jv-status jv-status--" + (counts.needsDan ? "decision" : "idle")}><i className="jv-led" />{counts.needsDan} to decide</span>}
             {!!counts.tests && <span className="jv-status jv-status--test"><i className="jv-led" />{counts.tests} awaiting test</span>}
             {!!counts.unverified && <span className="jv-status jv-status--idle"><i className="jv-led" />{counts.unverified} not sorted</span>}
           </span>
@@ -163,9 +163,11 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
             const { task, status } = row;
             const test = row.ball === "test";
             const stuck = test ? null : advice(task, status);
-            const waiting = test ? waitingFor(overview.data, task) : undefined;
-            const headline = test ? waiting?.headline ?? "Ready for your test" : stuck?.headline ?? status?.headline ?? (task.state === "Running" && !agentRunning(task) ? "Session ended" : stateName(task.state));
-            const detail = test ? waiting?.action ?? "Try it and say how it went" : stuck?.text ?? (status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable");
+            // A test keeps what still fails: failing checks are said with the action.
+            const wanted = test ? waitingFor(overview.data, task) : undefined;
+            const failing = wanted?.pr?.checks === "failing" || status?.pullRequest?.checks === "failed";
+            const headline = test ? wanted?.headline ?? "Ready for your test" : stuck?.headline ?? status?.headline ?? (task.state === "Running" && !agentRunning(task) ? "Session ended" : stateName(task.state));
+            const detail = test ? (failing ? "Checks are failing. " : "") + (wanted?.action ?? testAction) : stuck?.text ?? (status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable");
             return <button type="button" key={task.id} className={"jv-floor__row is-" + row.ball + (selected?.task.id === task.id ? " is-selected" : "")} aria-pressed={selected?.task.id === task.id}
               aria-label={(task.issueNumber ? "#" + task.issueNumber + " " : "") + task.title + ", " + stageNames[row.step] + ", " + ballNames[row.ball]} onClick={() => setChosen(task.id)} onDoubleClick={() => onOpen(task.id)}
               onContextMenu={event => { event.preventDefault(); setChosen(task.id); setMenu({ row, anchor: event.currentTarget, point: menuPoint(event.nativeEvent, event.currentTarget.getBoundingClientRect()) }); }}

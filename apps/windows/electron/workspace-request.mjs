@@ -134,6 +134,7 @@ export function workspaceRequest(operation, input={}) {
       return {method:"POST",path:"/now/confirmations/"+input.id,body:{decision:input.decision}};
     }
     case "factoryBoard": return {method:"GET",path:query("/factory/board",{project:factoryId(input.project)},["project"])};
+    // include=tests asks a newer server to mark and count Dan's tests. An older one drops it and answers as before.
     case "factoryOverview": return {method:"GET",path:query("/factory/overview",{project:factoryId(input.project),include:"tests"},["project","include"])};
     case "factoryTasks": return {method:"GET",path:query("/factory/tasks",{...input,projectId:factoryId(input.projectId)},["projectId","agent","state","offset","limit"])};
     case "factoryTask": return {method:"GET",path:query("/factory/tasks/"+factoryId(input.id),input,["eventLimit","eventOffset"])};
