@@ -7,7 +7,7 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isCodexReasoningEffort, isModelCatalogue, isPiSettings, isPiSettingsUpdate, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isBackdropSelection, isCodexReasoningEffort, isModelCatalogue, isPiSettings, isPiSettingsUpdate, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
@@ -27,6 +27,7 @@ import {
 } from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
 import { defaultHomeBriefingInstruction, homeBriefingFixed, homeBriefingFixedFor, homeBriefingInstructionLimit } from '../home/instructions.js';
+import { backdropPictureProblem, backdropPictureRemoved, pruneAfterBackdropSave, registerAppearanceBackdropRoutes } from './appearance-backdrop.js';
 
 export interface RoleModelSettings<T extends string = ReasoningEffort> {
   model: string;
@@ -894,6 +895,14 @@ function isSettingsPatch(
       const nextThemes = Array.isArray(appearance.themes) ? appearance.themes : (current.appearance.themes ?? []);
       if (!isValidAppearanceThemeId(appearance['theme-id'], nextThemes as AppearancePreferences['themes'])) return false;
     }
+    if (area === 'appearance' && keys.some((key) => key.startsWith('backdrop'))) {
+      // A chosen colour or picture always has its payload, so a device never reads a half-saved Backdrop.
+      const merged: Record<string, unknown> = { ...current.appearance, ...(values as Record<string, unknown>) };
+      for (const key of keys) {
+        if ((values as Record<string, unknown>)[key] === null) delete merged[key];
+      }
+      if (!isBackdropSelection(merged)) return false;
+    }
   }
   return true;
 }
@@ -1718,6 +1727,11 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     }
     const patch = body.settings === undefined && body.initializeAppearance ? {} : validateSettingsPatch(body.settings, catalogue, current);
     if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
+    // The owner's own device clearing or replacing the picture is the owner's explicit removal; anything else leaves it stored.
+    const backdropTouched = patch.appearance !== undefined && Object.keys(patch.appearance).some((key) => key.startsWith('backdrop'));
+    const removedPicture = backdropPictureRemoved(current.appearance['backdrop-image'], patch.appearance);
+    const backdropProblem = await backdropPictureProblem(app.appearanceBackdrop, patch.appearance?.['backdrop-image']);
+    if (backdropProblem) return reply.code(backdropProblem.status).send({ error: backdropProblem.error });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
     try {
@@ -1743,7 +1757,17 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     }
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
-    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue, wantsPriorities(request));
+    const saved = await readSettings(app.settingsStore, catalogue);
+    if (backdropTouched) {
+      await pruneAfterBackdropSave(app.appearanceBackdrop, saved.appearance['backdrop-image'], removedPicture,
+        () => request.log.warn('appearance.backdrop_prune_failed'));
+    }
+    return clientSettings(saved, catalogue, wantsPriorities(request));
+  });
+  registerAppearanceBackdropRoutes(app, async () => {
+    if (!app.settingsStore) return undefined;
+    const saved = parseStoredValues(await app.settingsStore.read('appearance')).appearance?.['backdrop-image'];
+    return typeof saved === 'string' ? saved : null;
   });
 }
 

@@ -69,6 +69,7 @@ import type { DecisionResolver } from './core/decision-provider.js';
 import type { AppleMapsServer } from './core/apple-maps-server.js';
 import type { WorkspaceHtmlArtifactStore } from './database/workspace-html-artifact-store.js';
 import type { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
+import type { AppearanceBackdropStore } from './database/appearance-backdrop-store.js';
 import type { ConversationSummaryStore } from './database/conversation-summary-store.js';
 import { startConversationAttachmentCleanupJob } from './core/conversation-attachment-cleanup.js';
 import { createTaskStatusNotificationHandler } from './factory/task-status-notifications.js';
@@ -162,6 +163,7 @@ export interface BuildAppOptions {
   readonly jarvisActivityHub?: JarvisActivityHub;
   readonly conversationStore?: ConversationStore;
   readonly conversationAttachments?: ConversationAttachmentStore;
+  readonly appearanceBackdrop?: AppearanceBackdropStore;
   readonly conversationSummaryStore?: ConversationSummaryStore;
   readonly attachmentVision?: {
     (image: Buffer, contentType: string, signal: AbortSignal): Promise<string>;
@@ -243,6 +245,7 @@ declare module 'fastify' {
     jarvisActivityHub: JarvisActivityHub;
     conversationStore: ConversationStore | null;
     conversationAttachments: ConversationAttachmentStore | null;
+    appearanceBackdrop: AppearanceBackdropStore | null;
     conversationSummaryStore: ConversationSummaryStore | null;
     attachmentVision: BuildAppOptions['attachmentVision'] | null;
     onConversationSessionEnded: (sessionId: string) => void;
@@ -502,6 +505,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('managedRuntime', options.managedRuntime ?? null);
   app.decorate('piAgent', options.piAgent ?? null);
   app.decorate('conversationAttachments', options.conversationAttachments ?? null);
+  app.decorate('appearanceBackdrop', options.appearanceBackdrop ?? null);
   app.decorate('conversationSummaryStore', options.conversationSummaryStore ?? null);
   if (options.conversationAttachments) {
     const store = options.conversationAttachments;
