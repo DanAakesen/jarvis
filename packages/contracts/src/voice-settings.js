@@ -115,6 +115,17 @@ const voiceOptionsAllowedKeysV2 = new Set([...voiceOptionsAllowedKeys, 'englishS
 const voiceOptionsAllowedKeysV3 = new Set([...voiceOptionsAllowedKeys, 'voiceModels']);
 const voiceOptionsAllowedKeysV3Windows = new Set([...voiceOptionsAllowedKeysV3, 'englishStyle']);
 const voiceLiveOptionsKeys = Object.freeze(['voices', 'reasoningEfforts', 'verbosities', 'startupGreeting']);
+const voiceUnsharedSettingKeys = Object.freeze([
+  'voice',
+  'speed',
+  'turnDetectionEagerness',
+  'startupGreetingEnabled',
+  'interruptResponse',
+]);
+const voiceUnsharedSettingKeysV4 = Object.freeze([
+  ...voiceUnsharedSettingKeys,
+  ...voiceLivePreferenceKeys.map((key) => `live.${key}`),
+]);
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -294,6 +305,7 @@ export function isVoiceSettingsResponseV2(value) {
  * Opt-in v3 response (`?scope=windows|iphone&version=3`): v1 plus `voiceModel` and `options.voiceModels`, and for the
  * `windows` scope also the v2 `englishStyle` and `options.englishStyle`. `shared` never answers v3.
  * `voiceModelShared` is absent from servers that still keep one model choice per device.
+ * `unsharedSettings` names the preferences the two devices still hold different values for, and is absent when none do.
  */
 export function isVoiceSettingsResponseV3(value) {
   return isVoiceSettingsResponseShape(value, 3);
@@ -305,7 +317,7 @@ export function isVoiceSettingsResponseV4(value) {
   const v3 = { ...value, options: { ...value.options } };
   delete v3.live;
   delete v3.options.live;
-  return isVoiceLiveOptions(value.options.live) && isVoiceSettingsResponseShape(v3, 3);
+  return isVoiceLiveOptions(value.options.live) && isVoiceSettingsResponseShape(v3, 3, voiceUnsharedSettingKeysV4);
 }
 
 function isVoiceModelOptionList(list) {
@@ -319,14 +331,22 @@ function isVoiceModelOptionList(list) {
   return seen.has(voiceDefaultModel);
 }
 
-function isVoiceSettingsResponseShape(value, version) {
+function isVoiceSettingsResponseShape(value, version, unsharedKeys = voiceUnsharedSettingKeys) {
   if (!isPlainObject(value)) return false;
   const isV3 = version === 3;
   if (isV3 && value.scope !== 'windows' && value.scope !== 'iphone') return false;
   const carriesEnglishStyle = version === 2 || (isV3 && value.scope === 'windows');
   const hasShared = isV3 && Object.hasOwn(value, 'voiceModelShared');
   if (hasShared && typeof value.voiceModelShared !== 'boolean') return false;
-  const keys = Object.keys(value).filter((key) => !(hasShared && key === 'voiceModelShared'));
+  const hasUnshared = isV3 && Object.hasOwn(value, 'unsharedSettings');
+  if (hasUnshared) {
+    const names = value.unsharedSettings;
+    if (!Array.isArray(names) || names.length === 0 || new Set(names).size !== names.length
+      || !names.every((name) => unsharedKeys.includes(name))) return false;
+  }
+  const keys = Object.keys(value).filter(
+    (key) => !(hasShared && key === 'voiceModelShared') && !(hasUnshared && key === 'unsharedSettings'),
+  );
   const allowedKeys = isV3
     ? (carriesEnglishStyle ? voiceResponseAllowedKeysV3Windows : voiceResponseAllowedKeysV3)
     : version === 2 ? voiceResponseAllowedKeysV2 : voiceResponseAllowedKeys;

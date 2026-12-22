@@ -771,10 +771,29 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
       iphone: { voice: 'ash', interruptResponse: false, live: { verbosity: 'high', reasoningEffort: 'low' } },
       updatedAt: '2026-01-01T00:00:00.000Z',
     };
-    const { store } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify(earlier) });
+    const { store, map } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify(earlier) });
     const app = buildSettingsApp(store, true, backendCatalogue);
     const windows = () => read(app, v4('windows'));
     const iphone = () => read(app, v4('iphone'));
+
+    // Both devices are told what still differs, on reads and refused saves, and nothing is written for it.
+    const unshared = ['voice', 'interruptResponse', 'live.reasoningEffort', 'live.verbosity'];
+    for (const body of [await windows(), await iphone()]) {
+      expect(isVoiceSettingsResponseV4(body)).toBe(true);
+      expect(body.unsharedSettings).toEqual(unshared);
+    }
+    expect((await read(app, v3('iphone'))).unsharedSettings).toEqual(['voice', 'interruptResponse']);
+    for (const url of ['/settings/voice?scope=windows', '/settings/voice?scope=windows&version=2']) {
+      expect(await read(app, url)).not.toHaveProperty('unsharedSettings');
+    }
+    const stale = await patch(app, v4('windows'), { expectedRevision: '0'.repeat(64), voice: 'echo' });
+    const refused = await patch(app, v4('windows'), {
+      expectedRevision: (await windows()).revision, live: { startupGreetingEnabled: true },
+    });
+    expect([stale.statusCode, refused.statusCode]).toEqual([409, 422]);
+    expect(stale.json().current.unsharedSettings).toEqual(unshared);
+    expect(refused.json().current.unsharedSettings).toEqual(unshared);
+    expect(map.get(VOICE_SETTINGS_STORAGE_KEY)).toBe(JSON.stringify(earlier));
 
     // An unrelated save shares only what it names.
     await patch(app, v4('windows'), { expectedRevision: (await windows()).revision, turnDetectionEagerness: 'high' });
@@ -792,6 +811,24 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
     expect(await iphone()).toMatchObject({
       voice: 'ash', interruptResponse: false, live: { ...liveDefaults, verbosity: 'medium', reasoningEffort: 'low' },
     });
+    expect((await windows()).unsharedSettings).toEqual(['interruptResponse', 'live.reasoningEffort']);
+
+    // Saving the value already shown is how a device settles a difference for both.
+    await patch(app, v4('windows'), {
+      expectedRevision: (await windows()).revision, interruptResponse: true, live: { reasoningEffort: null },
+    });
+    expect(await windows()).not.toHaveProperty('unsharedSettings');
+    expect(await iphone()).not.toHaveProperty('unsharedSettings');
+    expect(await iphone()).toMatchObject({ interruptResponse: true, live: { reasoningEffort: null } });
+  });
+
+  it('does not list an earlier value that leaves both devices showing the same thing', async () => {
+    const earlier = {
+      shared: {}, windows: { voice: 'marin', live: { reasoningEffort: 'xhigh' } }, iphone: {}, updatedAt: null,
+    };
+    const { store } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify(earlier) });
+    const app = buildSettingsApp(store, true, backendCatalogue);
+    expect(await read(app, v4('iphone'))).not.toHaveProperty('unsharedSettings');
   });
 
   it('keeps differing earlier per-device choices until one device chooses, even when it re-selects what it has', async () => {

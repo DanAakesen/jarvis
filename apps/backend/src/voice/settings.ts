@@ -42,6 +42,7 @@ import {
   type VoiceSettingsScope,
   type VoiceSupportedVoice,
   type VoiceTurnDetectionEagerness,
+  type VoiceUnsharedSetting,
 } from '@jarvis/contracts';
 import type { SettingsStore } from '../core/settings.js';
 import {
@@ -55,6 +56,14 @@ export const DEFAULT_VOICE_SPEED = voiceDefaultSpeed;
 export const DEFAULT_VOICE_EAGERNESS: VoiceTurnDetectionEagerness = 'auto';
 export const DEFAULT_VOICE_NOISE_REDUCTION: VoiceNoiseReduction = 'near_field';
 export const DEFAULT_VOICE_INTERRUPT_RESPONSE = true;
+
+/** Preferences Windows and iPhone share. Microphone noise reduction and the Windows delivery style stay per device. */
+const SHARED_KEYS = [
+  'voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse',
+] as const satisfies readonly VoiceUnsharedSetting[];
+const SHARED_LIVE_KEYS = [
+  'voice', 'startupGreetingEnabled', 'reasoningEffort', 'verbosity',
+] as const satisfies readonly (keyof VoiceLivePreferences)[];
 
 export interface VoiceScopeOverrides {
   voice?: VoiceSupportedVoice;
@@ -108,6 +117,9 @@ export interface ResolvedVoiceSettings {
   readonly voiceModelShared: boolean;
   /** The scope's effective GPT-Live preferences. */
   readonly live: VoiceLivePreferences;
+  /** Shared Realtime preferences Windows and iPhone still see differently. */
+  readonly unsharedSettings: readonly VoiceUnsharedSetting[];
+  readonly deviceLive: Readonly<Record<'windows' | 'iphone', VoiceLivePreferences>>;
   /** Strict six-field Voice v1 response. */
   readonly response: VoiceSettingsResponse;
 }
@@ -222,24 +234,43 @@ export function liveOverridesFor(stored: StoredVoiceSettings, scope: VoiceSettin
   return { ...stored.shared.live, ...(scope === 'shared' ? {} : stored[scope].live) };
 }
 
+function resolveShared(
+  stored: StoredVoiceSettings,
+  scope: VoiceSettingsScope,
+  runtimeStartupGreetingDefault: boolean,
+) {
+  return {
+    voice: resolveField(scope, stored, 'voice', DEFAULT_VOICE),
+    speed: resolveField(scope, stored, 'speed', DEFAULT_VOICE_SPEED),
+    turnDetectionEagerness: resolveField(scope, stored, 'turnDetectionEagerness', DEFAULT_VOICE_EAGERNESS),
+    startupGreetingEnabled: resolveField(scope, stored, 'startupGreetingEnabled', runtimeStartupGreetingDefault),
+    interruptResponse: resolveField(scope, stored, 'interruptResponse', DEFAULT_VOICE_INTERRUPT_RESPONSE),
+  };
+}
+
+/** The Live profile never inherits from the Realtime fields. */
+function resolveLive(stored: StoredVoiceSettings, scope: VoiceSettingsScope): VoiceLivePreferences {
+  const overrides = liveOverridesFor(stored, scope);
+  return {
+    voice: overrides.voice ?? voiceLiveDefaultVoice,
+    startupGreetingEnabled: overrides.startupGreetingEnabled ?? false,
+    reasoningEffort: overrides.reasoningEffort ?? null,
+    verbosity: overrides.verbosity ?? null,
+  };
+}
+
 export function resolveVoiceSettings(
   stored: StoredVoiceSettings,
   scope: VoiceSettingsScope,
   runtimeStartupGreetingDefault: boolean,
 ): ResolvedVoiceSettings {
   // A device's own earlier choice wins over the shared one; unset devices share one default. Reads never write.
-  const voice = resolveField(scope, stored, 'voice', DEFAULT_VOICE);
-  const speed = resolveField(scope, stored, 'speed', DEFAULT_VOICE_SPEED);
-  const turnDetectionEagerness = resolveField(
-    scope, stored, 'turnDetectionEagerness', DEFAULT_VOICE_EAGERNESS,
-  );
-  const startupGreetingEnabled = resolveField(
-    scope, stored, 'startupGreetingEnabled', runtimeStartupGreetingDefault,
-  );
+  const { voice, speed, turnDetectionEagerness, startupGreetingEnabled, interruptResponse } =
+    resolveShared(stored, scope, runtimeStartupGreetingDefault);
+  const windowsShared = resolveShared(stored, 'windows', runtimeStartupGreetingDefault);
+  const iphoneShared = resolveShared(stored, 'iphone', runtimeStartupGreetingDefault);
+  const unsharedSettings = SHARED_KEYS.filter((key) => windowsShared[key] !== iphoneShared[key]);
   const noiseReduction = resolveField(scope, stored, 'noiseReduction', DEFAULT_VOICE_NOISE_REDUCTION);
-  const interruptResponse = resolveField(
-    scope, stored, 'interruptResponse', DEFAULT_VOICE_INTERRUPT_RESPONSE,
-  );
   const revision = voiceSettingsRevision(stored, runtimeStartupGreetingDefault);
   // The delivery style is a Windows-only preference; shared and iPhone sessions never carry it.
   const englishStyle: VoiceEnglishStyle = scope === 'windows'
@@ -250,14 +281,8 @@ export function resolveVoiceSettings(
     stored.voiceModel ?? stored[device].voiceModel ?? voiceDefaultModel;
   const voiceModel: VoiceModel = scope === 'shared' ? voiceDefaultModel : deviceModel(scope);
   const voiceModelShared = deviceModel('windows') === deviceModel('iphone');
-  // The Live profile never inherits from the Realtime fields.
-  const liveOverrides = liveOverridesFor(stored, scope);
-  const live: VoiceLivePreferences = {
-    voice: liveOverrides.voice ?? voiceLiveDefaultVoice,
-    startupGreetingEnabled: liveOverrides.startupGreetingEnabled ?? false,
-    reasoningEffort: liveOverrides.reasoningEffort ?? null,
-    verbosity: liveOverrides.verbosity ?? null,
-  };
+  const live = resolveLive(stored, scope);
+  const deviceLive = { windows: resolveLive(stored, 'windows'), iphone: resolveLive(stored, 'iphone') };
   const effective: EffectiveVoiceSettings = {
     voice,
     speed,
@@ -289,7 +314,7 @@ export function resolveVoiceSettings(
     },
     appliesTo: 'next_session',
   };
-  return { scope, revision, effective, voiceModel, voiceModelShared, live, response };
+  return { scope, revision, effective, voiceModel, voiceModelShared, live, unsharedSettings, deviceLive, response };
 }
 
 export function toVoiceSettingsResponseV2(resolved: ResolvedVoiceSettings): VoiceSettingsResponseV2 {
@@ -315,6 +340,7 @@ export function toVoiceSettingsResponseV3(
     scope: resolved.scope,
     voiceModel: resolved.voiceModel,
     voiceModelShared: resolved.voiceModelShared,
+    ...(resolved.unsharedSettings.length > 0 ? { unsharedSettings: [...resolved.unsharedSettings] } : {}),
     ...(withEnglishStyle ? { englishStyle: resolved.effective.englishStyle } : {}),
     options: {
       ...resolved.response.options,
@@ -332,21 +358,32 @@ export interface VoiceLiveServerOptions {
 
 const NO_LIVE_SERVER_OPTIONS: VoiceLiveServerOptions = { reasoningEfforts: [], verbosities: [] };
 
+/** What the next call will use: a saved value the server cannot apply stays stored but reads as the default. */
+function applicableLive(live: VoiceLivePreferences, server: VoiceLiveServerOptions): VoiceLivePreferences {
+  const { reasoningEffort, verbosity } = live;
+  return {
+    ...live,
+    reasoningEffort: reasoningEffort && server.reasoningEfforts.includes(reasoningEffort) ? reasoningEffort : null,
+    verbosity: verbosity && server.verbosities.includes(verbosity) ? verbosity : null,
+  };
+}
+
 export function toVoiceSettingsResponseV4(
   resolved: ResolvedVoiceSettings,
   liveAvailable: boolean,
   server: VoiceLiveServerOptions = NO_LIVE_SERVER_OPTIONS,
 ): VoiceSettingsResponseV4 {
   const v3 = toVoiceSettingsResponseV3(resolved, liveAvailable);
-  const { reasoningEffort, verbosity } = resolved.live;
+  const windows = applicableLive(resolved.deviceLive.windows, server);
+  const iphone = applicableLive(resolved.deviceLive.iphone, server);
+  const unsharedSettings: VoiceUnsharedSetting[] = [
+    ...resolved.unsharedSettings,
+    ...SHARED_LIVE_KEYS.filter((key) => windows[key] !== iphone[key]).map((key) => `live.${key}` as const),
+  ];
   return {
     ...v3,
-    // `live` is what the next call will use: a saved value the server cannot apply stays stored but reads as the default.
-    live: {
-      ...resolved.live,
-      reasoningEffort: reasoningEffort && server.reasoningEfforts.includes(reasoningEffort) ? reasoningEffort : null,
-      verbosity: verbosity && server.verbosities.includes(verbosity) ? verbosity : null,
-    },
+    ...(unsharedSettings.length > 0 ? { unsharedSettings } : {}),
+    live: applicableLive(resolved.live, server),
     options: {
       ...v3.options,
       live: {
@@ -471,9 +508,6 @@ function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatch
   }
   return next;
 }
-
-/** Preferences Windows and iPhone share. Microphone noise reduction and the Windows delivery style stay per device. */
-const SHARED_KEYS = ['voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse'] as const;
 
 function withoutPatched(current: VoiceScopeOverrides, patch: VoiceSettingsPatchV4): VoiceScopeOverrides {
   const next: VoiceScopeOverrides = { ...current };
