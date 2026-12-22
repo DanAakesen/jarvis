@@ -1006,6 +1006,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     readonly token: string;
     readonly path?: string;
     readonly initialSettings?: Record<string, string>;
+    readonly store?: SettingsStore;
     readonly runtimeStartupGreetingDefault?: boolean;
     readonly continuity?: Pick<OwnerGreetingContinuity, 'prepareVoiceStartupGreeting'>;
     readonly piReply?: () => Promise<{ text: string }>;
@@ -1042,7 +1043,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
 
     const connect: VoiceConnectionFactory = () => new WebSocket(`ws://127.0.0.1:${upstreamPort}`);
     const { auth, ownerSessions } = createAuthFixtures();
-    const { store } = createMemorySettingsStore(options.initialSettings);
+    const store = options.store ?? createMemorySettingsStore(options.initialSettings).store;
     const piAgent = {
       sendTurn: vi.fn(async () => (options.piReply ? await options.piReply() : { text: 'Checked.' })),
     } as unknown as PiVoiceAgent;
@@ -1150,6 +1151,41 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     await until(() => badScope.getCloseCode() !== undefined, 'bad scope close');
     expect(badScope.getCloseCode()).toBe(1008);
   });
+
+  it.each([['windows', 'iphone'], ['iphone', 'windows']] as const)(
+    'starts the next /voice call with Realtime preferences saved on %s, also on %s, and leaves the running call alone',
+    async (from, to) => {
+      const token = (scope: string) => (scope === 'windows' ? windowsSessionToken : iphoneSessionToken);
+      const { store } = createMemorySettingsStore();
+      const running = await openVoiceHarness({ token: token(from), store });
+      await running.waitReady();
+      const url = `/settings/voice?scope=${from}&version=3`;
+      const headers = { authorization: `Bearer ${token(from)}` };
+      const { revision } = (await running.app.inject({ method: 'GET', url, headers })).json();
+      const preferences = {
+        voice: 'ash', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: true, interruptResponse: false,
+      };
+      const saved = await running.app.inject({
+        method: 'PATCH', url, headers, payload: { expectedRevision: revision, ...preferences, noiseReduction: 'off' },
+      });
+      expect(saved.statusCode).toBe(200);
+      await settle(liveSockets);
+      expect(running.upstreamEvents.filter((e) => e.type === 'session.update')).toHaveLength(1);
+
+      for (const [scope, noiseReduction] of [[to, 'near_field'], [from, 'off']] as const) {
+        const next = await openVoiceHarness({ token: token(scope), store });
+        await next.waitReady();
+        expect(next.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
+          voiceScope: scope, voiceSettings: { ...preferences, noiseReduction },
+        });
+        expect((next.upstreamEvents.find((e) => e.type === 'session.update') as { session: object }).session).toMatchObject({
+          audio: {
+            output: { voice: 'ash', speed: 1.2 },
+            input: { turn_detection: { eagerness: 'low', interrupt_response: false } },
+          },
+        });
+      }
+    });
 
   it('applies persisted overrides on next session, honors startupGreetingEnabled override, and prevents barge-in cancellation when interruptResponse is false', async () => {
     const confirmRendered = vi.fn();
