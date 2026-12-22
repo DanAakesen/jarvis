@@ -2,16 +2,17 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// Green is done, yellow is working, grey is queued and blue is awaiting test. Red appears only while a decision
-/// waits.
+/// Each state takes its Factory colour from Settings (by default green done, yellow working, grey queued, blue test and
+/// red decision). The decision colour appears only while a decision waits.
 private func dotColour(_ tone: FactoryOverviewTone) -> Color {
-    switch tone {
-    case .needsDan: JarvisWidgetTone.critical
-    case .test: JarvisWidgetTone.info
-    case .working: JarvisWidgetTone.caution
-    case .queued: JarvisWidgetTone.inkFaint
-    case .done: JarvisWidgetTone.positive
+    let role: JarvisFactoryColorRole = switch tone {
+    case .needsDan: .decision
+    case .test: .test
+    case .working: .working
+    case .queued: .queued
+    case .done: .done
     }
+    return JarvisWidgetTone.factory(role)
 }
 
 private func countColour(_ tone: FactoryOverviewTone, _ count: Int) -> Color {

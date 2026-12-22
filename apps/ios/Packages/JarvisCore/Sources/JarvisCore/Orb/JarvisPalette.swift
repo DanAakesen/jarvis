@@ -8,17 +8,43 @@ public final class JarvisPalette: Observable, @unchecked Sendable {
     public static let shared = JarvisPalette(defaults: UserDefaults(suiteName: JarvisWidgetSnapshot.appGroupIdentifier) ?? .standard)
 
     private static let key = "appearance.palette.v1"
+    private static let factoryKey = "appearance.factory.v1"
     private let defaults: UserDefaults
     // Protect the cached pair and its write to defaults together. Observers track that pair as one value.
     private let lock = NSLock()
     private let observation = ObservationRegistrar()
     private var stored: JarvisPaletteSelection
     private var storedTheme: JarvisThemeID?
+    private var storedFactory: JarvisFactoryColors
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
         stored = Self.read(defaults)
         storedTheme = Self.readTheme(defaults)
+        storedFactory = Self.readFactory(defaults)
+    }
+
+    /// The Factory state colours of the shared Appearance, kept apart from the accent pair.
+    public var factoryColors: JarvisFactoryColors {
+        observation.access(self, keyPath: \.factoryColors)
+        return lock.withLock { storedFactory }
+    }
+
+    /// Reads the latest colours from the App Group for extension views that have no timeline provider.
+    public var persistedFactoryColors: JarvisFactoryColors { Self.readFactory(defaults) }
+
+    /// Returns whether anything changed, so the caller knows to redraw the widgets.
+    @discardableResult
+    public func setFactoryColors(_ colors: JarvisFactoryColors) -> Bool {
+        guard factoryColors != colors else { return false }
+        observation.withMutation(of: self, keyPath: \.factoryColors) {
+            lock.withLock {
+                let chosen = Dictionary(uniqueKeysWithValues: colors.chosen.map { ($0.key.rawValue, $0.value) })
+                defaults.set(chosen, forKey: Self.factoryKey)
+                storedFactory = colors
+            }
+        }
+        return true
     }
 
     public var selection: JarvisPaletteSelection {
@@ -65,6 +91,11 @@ public final class JarvisPalette: Observable, @unchecked Sendable {
 
     /// A widget process may stay alive while its containing app changes the selection.
     public func reloadFromDefaults() {
+        if Self.readFactory(defaults) != factoryColors {
+            observation.withMutation(of: self, keyPath: \.factoryColors) {
+                lock.withLock { storedFactory = Self.readFactory(defaults) }
+            }
+        }
         guard Self.read(defaults) != selection || Self.readTheme(defaults) != theme else { return }
         observation.withMutation(of: self, keyPath: \.selection) {
             lock.withLock {
@@ -72,6 +103,13 @@ public final class JarvisPalette: Observable, @unchecked Sendable {
                 storedTheme = Self.readTheme(defaults)
             }
         }
+    }
+
+    private static func readFactory(_ defaults: UserDefaults) -> JarvisFactoryColors {
+        let chosen = defaults.dictionary(forKey: factoryKey) as? [String: String] ?? [:]
+        return JarvisFactoryColors(hexByRole: chosen.reduce(into: [:]) { result, entry in
+            if let role = JarvisFactoryColorRole(rawValue: entry.key) { result[role] = entry.value }
+        })
     }
 
     private static func readTheme(_ defaults: UserDefaults) -> JarvisThemeID? {

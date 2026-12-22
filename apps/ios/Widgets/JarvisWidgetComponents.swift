@@ -12,31 +12,31 @@ enum JarvisWidgetPalette {
 
     static func status(_ status: JarvisFactoryWidgetData.Status) -> Color {
         switch status {
-        case .running: JarvisWidgetTone.caution
-        case .awaiting: JarvisWidgetTone.critical
-        case .test: JarvisWidgetTone.info
+        case .running: JarvisWidgetTone.factory(.working)
+        case .awaiting: JarvisWidgetTone.factory(.decision)
+        case .test: JarvisWidgetTone.factory(.test)
         case .review, .waiting: JarvisWidgetTone.inkFaint
         case .failed: JarvisWidgetTone.critical
         }
     }
 }
 
-/// What waits on Dan, drawn the same on every widget: the total is red only for real decisions and blue for tests
-/// alone, and its two parts stay named.
+/// What waits on Dan, drawn the same on every widget: the total takes the decision colour only for real decisions and
+/// the test colour for tests alone, and its two parts stay named.
 enum JarvisWidgetNeedsYou {
     static func colour(decisions: Int, tests: Int) -> Color {
         switch JarvisNeedsYouTone(decisions: decisions, tests: tests) {
-        case .decision: JarvisWidgetTone.critical
-        case .test: JarvisWidgetTone.info
+        case .decision: JarvisWidgetTone.factory(.decision)
+        case .test: JarvisWidgetTone.factory(.test)
         case .quiet: JarvisWidgetTone.ink
         }
     }
 
     static func breakdown(decisions: Int, tests: Int) -> Text {
         let awaiting = Text(verbatim: FactoryAwaitingTest.tests(tests))
-            .foregroundStyle(tests > 0 ? JarvisWidgetTone.info : JarvisWidgetTone.ink)
+            .foregroundStyle(tests > 0 ? JarvisWidgetTone.factory(.test) : JarvisWidgetTone.ink)
         let decided = Text(verbatim: FactoryAwaitingTest.decisions(decisions))
-            .foregroundStyle(decisions > 0 ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
+            .foregroundStyle(decisions > 0 ? JarvisWidgetTone.factory(.decision) : JarvisWidgetTone.ink)
         return Text("\(awaiting) \u{00b7} \(decided)")
     }
 

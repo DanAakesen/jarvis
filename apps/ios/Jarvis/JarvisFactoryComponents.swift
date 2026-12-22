@@ -120,11 +120,13 @@ struct FactoryRowLabel: View {
 
     private var noteColor: Color {
         let palette = design.palette
+        let factory = JarvisPalette.shared.factoryColors
         switch row.note {
         case .checksFailed, .sessionCrashed, .sessionExpired: return palette.critical
         case .checksPassed: return palette.positive
-        case .awaitingTest: return palette.info
-        case .activity: return palette.accentInk
+        case .awaitingTest: return factory.color(.test)
+        case .needsYou: return factory.color(.decision)
+        case .activity: return factory.color(row.needsDecision ? .decision : .working)
         default: return palette.inkMuted
         }
     }
@@ -285,11 +287,12 @@ struct FactoryKpiStrip: View {
 
     private func color(_ tone: FactoryKpiCell.Tone) -> Color {
         let palette = design.palette
+        let factory = JarvisPalette.shared.factoryColors
         return switch tone {
         case .plain: palette.ink
         case .quiet: palette.inkFaint
-        case .alert: palette.critical
-        case .test: palette.info
+        case .alert: factory.color(.decision)
+        case .test: factory.color(.test)
         }
     }
 
@@ -381,7 +384,7 @@ struct FactoryStageLine: View {
 
     private func rail(isOn: Bool) -> some View {
         Rectangle()
-            .fill(isOn ? design.palette.accent : design.palette.track)
+            .fill(isOn ? JarvisPalette.shared.factoryColors.color(.done) : design.palette.track)
             .frame(height: JarvisFactoryLayout.hairline * 2)
             .frame(maxWidth: .infinity)
     }
@@ -389,12 +392,14 @@ struct FactoryStageLine: View {
     @ViewBuilder
     private func dot(_ stage: FactoryFlowStage) -> some View {
         let palette = design.palette
+        let factory = JarvisPalette.shared.factoryColors
         switch stage.state {
         case "complete":
-            Circle().fill(palette.accent).frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
+            Circle().fill(factory.color(.done))
+                .frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
         case "current":
-            Circle().fill(palette.accentSoft)
-                .overlay { Circle().strokeBorder(palette.accent, lineWidth: JarvisFactoryLayout.outline) }
+            Circle().fill(factory.color(.working).opacity(0.14))
+                .overlay { Circle().strokeBorder(factory.color(.working), lineWidth: JarvisFactoryLayout.outline) }
                 .frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
         case "blocked":
             Circle().fill(palette.critical).frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)

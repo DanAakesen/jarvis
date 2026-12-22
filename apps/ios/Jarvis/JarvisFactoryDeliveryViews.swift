@@ -154,22 +154,24 @@ struct FactoryDeliveryCounts: View {
     @ViewBuilder private var total: some View {
         let tone = JarvisNeedsYouTone(decisions: needsDan, tests: tests)
         JarvisStatusTag(
-            tone: tone == .decision ? .bad : tone == .test ? .info : .off,
+            tone: tone == .decision ? .factory(.decision) : tone == .test ? .factory(.test) : .off,
             title: JarvisWidgetPhrase.needsYou(needsDan + tests, language: .default)
         )
     }
 
     @ViewBuilder private var parts: some View {
         if needsDan + tests > 0 {
-            JarvisStatusTag(tone: tests > 0 ? .info : .off, title: FactoryAwaitingTest.tests(tests))
-            JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: FactoryAwaitingTest.decisions(needsDan))
+            JarvisStatusTag(tone: tests > 0 ? .factory(.test) : .off, title: FactoryAwaitingTest.tests(tests))
+            JarvisStatusTag(
+                tone: needsDan > 0 ? .factory(.decision) : .off, title: FactoryAwaitingTest.decisions(needsDan)
+            )
         }
     }
 
     @ViewBuilder private var flow: some View {
-        JarvisStatusTag(tone: .warn, title: "\(working) working")
-        JarvisStatusTag(tone: .neutral, title: "\(queued) queued")
-        JarvisStatusTag(tone: .ok, title: "\(done) done")
+        JarvisStatusTag(tone: .factory(.working), title: "\(working) working")
+        JarvisStatusTag(tone: .factory(.queued), title: "\(queued) queued")
+        JarvisStatusTag(tone: .factory(.done), title: "\(done) done")
     }
 }
 
@@ -231,7 +233,7 @@ private struct FactoryDeliveryRow: View {
             if let action = item.action {
                 Text(action)
                     .font(JarvisFont.font(size: 12.5, weight: .medium))
-                    .foregroundStyle(palette.critical)
+                    .foregroundStyle(JarvisPalette.shared.factoryColors.color(.decision))
                     .multilineTextAlignment(.leading)
                     .lineLimit(2)
             }
@@ -319,11 +321,11 @@ private struct FactoryDeliveryRow: View {
 private extension FactoryOverviewTone {
     var dot: JarvisStatusDot.Tone {
         switch self {
-        case .needsDan: .bad
-        case .test: .info
-        case .working: .warn
-        case .queued: .neutral
-        case .done: .ok
+        case .needsDan: .factory(.decision)
+        case .test: .factory(.test)
+        case .working: .factory(.working)
+        case .queued: .factory(.queued)
+        case .done: .factory(.done)
         }
     }
 }
@@ -331,10 +333,10 @@ private extension FactoryOverviewTone {
 private extension FactoryOverviewStep.State {
     var dot: JarvisStatusDot.Tone {
         switch self {
-        case .complete: .ok
-        case .current: .warn
-        case .test: .info
-        case .needsDan: .bad
+        case .complete: .factory(.done)
+        case .current: .factory(.working)
+        case .test: .factory(.test)
+        case .needsDan: .factory(.decision)
         case .pending: .off
         case .unknown: .neutral
         }

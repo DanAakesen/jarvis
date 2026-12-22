@@ -147,6 +147,7 @@ struct JarvisSettingsAppearancePage: View {
             dialsPanel
             switchesPanel
             backdropPanel
+            factoryPanel
             noticeLine
             resetPanel
         }
@@ -608,6 +609,65 @@ struct JarvisSettingsAppearancePage: View {
         }
     }
 
+    // MARK: Factory colours
+
+    /// Older servers do not know the five colours: the pickers stay off until the registry lists them.
+    private var serverHasFactoryColours: Bool {
+        JarvisFactoryColorRole.allCases.allSatisfy { registry?[$0.settingKey] != nil }
+    }
+
+    private var factoryColours: JarvisFactoryColors {
+        JarvisFactoryColors(values: JarvisFactoryColorRole.allCases.reduce(into: [:]) { result, role in
+            result[role.settingKey] = value(role.settingKey)
+        })
+    }
+
+    private var factoryPanel: some View {
+        let colours = factoryColours
+        let enabled = canEdit && serverHasFactoryColours
+        return JarvisSettingsGroupPanel(title: JarvisSettingsCopy.factoryColours) {
+            if registry != nil && !serverHasFactoryColours {
+                JarvisSettingsReadOnlyLine(text: JarvisSettingsCopy.factoryColoursServerLacks, showsDivider: false)
+            }
+            ForEach(JarvisFactoryColorRole.allCases, id: \.self) { role in
+                factoryColourRow(role, hex: colours.hex(role), isEnabled: enabled)
+            }
+            HStack {
+                Spacer(minLength: 0)
+                JarvisLabelledButton(
+                    title: JarvisSettingsCopy.factoryColoursReset, systemImage: "arrow.counterclockwise",
+                    identifier: "settings.appearance.factory.reset", isDisabled: !enabled || colours == .standard,
+                    isCompact: true, role: .ghost
+                ) { change(JarvisFactoryColors.resetFields) }
+            }
+            .jarvisPadding(.horizontal, .medium)
+            .jarvisPadding(.bottom, .medium)
+        }
+    }
+
+    /// The label is the same tag Factory draws, so it previews the colour; the word keeps two equal colours apart.
+    private func factoryColourRow(_ role: JarvisFactoryColorRole, hex: String, isEnabled: Bool) -> some View {
+        let title = JarvisSettingsCopy.factoryColour(role)
+        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            HStack(spacing: theme.spacing.xSmall) {
+                JarvisStatusTag(tone: .factory(role), title: title)
+                if isUnsaved(role.settingKey) { JarvisSettingsDot() }
+            }
+            HStack(spacing: theme.spacing.small) {
+                JarvisSettingsHueStrip(title: title, hex: hex, isDisabled: !isEnabled) {
+                    change([role.settingKey: .string($0)], delayed: true)
+                }
+                JarvisSettingsHexField(title: title, hex: hex, isDisabled: !isEnabled) {
+                    change([role.settingKey: .string($0)])
+                }
+            }
+        }
+        .jarvisPadding(.horizontal, .medium)
+        .jarvisPadding(.vertical, .small)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.appearance.factory.\(role.rawValue)")
+    }
+
     // MARK: Reset
 
     /// The server defaults for every look and motion value, and the default theme.
@@ -626,6 +686,7 @@ struct JarvisSettingsAppearancePage: View {
             fields["backdrop"] = .string("dots")
             fields["backdrop-color"] = .null
         }
+        if serverHasFactoryColours { fields.merge(JarvisFactoryColors.resetFields) { _, new in new } }
         if let pair = JarvisThemeID.orange.storedPair {
             fields["accent"] = .string(pair.primary)
             fields["accent-secondary"] = .string(pair.secondary)
@@ -634,7 +695,11 @@ struct JarvisSettingsAppearancePage: View {
     }
 
     private var resetPanel: some View {
-        let differs = resetFields.contains { !Self.same(draft[$0.key] ?? source?.value(area: "appearance", key: $0.key) ?? value($0.key), $0.value) }
+        // Factory colours are compared as shown: a server may answer an unchosen one with its default hex.
+        let differs = (serverHasFactoryColours && factoryColours != .standard) || resetFields.contains {
+            JarvisFactoryColors.resetFields[$0.key] == nil
+                && !Self.same(draft[$0.key] ?? source?.value(area: "appearance", key: $0.key) ?? value($0.key), $0.value)
+        }
         return JarvisLabelledButton(
             title: JarvisSettingsCopy.resetAppearance, systemImage: "arrow.counterclockwise",
             identifier: "settings.appearance.reset", isDisabled: !canEdit || !differs, isFullWidth: true

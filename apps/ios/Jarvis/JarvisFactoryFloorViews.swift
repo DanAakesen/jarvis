@@ -180,7 +180,7 @@ struct FactoryHiddenNeedsLine: View {
         Button(action: onClear) {
             Text(FactoryAwaitingTest.hiddenLine(decisions: decisions, tests: tests))
                 .font(JarvisFont.font(size: 13, weight: .medium))
-                .foregroundStyle(decisions > 0 ? design.palette.critical : design.palette.info)
+                .foregroundStyle(JarvisPalette.shared.factoryColors.color(decisions > 0 ? .decision : .test))
                 .multilineTextAlignment(.leading)
                 .padding(.horizontal, theme.spacing.xSmall)
                 .frame(maxWidth: .infinity, minHeight: JarvisFactoryLayout.closeTouch, alignment: .leading)

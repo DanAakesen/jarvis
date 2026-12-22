@@ -44,7 +44,8 @@ struct FactoryBoardView: View {
         let needs = FactoryFloor.boardRows(from: board).filter { $0.column == .needsDan }
         let tests = needs.filter(\.isAwaitingTest).count
         let decisions = needs.count - tests
-        let needsTint = decisions > 0 ? palette.critical : palette.info
+        let factory = JarvisPalette.shared.factoryColors
+        let needsTint = factory.color(decisions > 0 ? .decision : .test)
         return JarvisPanel(isFlush: true) {
             HStack(spacing: 0) {
                 ForEach(FactoryFloor.columnCounts(board), id: \.column) { item in
@@ -65,12 +66,12 @@ struct FactoryBoardView: View {
                             if isNeeds {
                                 Text(FactoryAwaitingTest.tests(tests))
                                     .jarvisType(.micro)
-                                    .foregroundStyle(tests > 0 ? palette.info : palette.inkMuted)
+                                    .foregroundStyle(tests > 0 ? factory.color(.test) : palette.inkMuted)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.7)
                                 Text(FactoryAwaitingTest.decisions(decisions))
                                     .jarvisType(.micro)
-                                    .foregroundStyle(decisions > 0 ? palette.critical : palette.inkMuted)
+                                    .foregroundStyle(decisions > 0 ? factory.color(.decision) : palette.inkMuted)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.7)
                             }

@@ -152,6 +152,7 @@ struct FactoryDeliveryHomeCard: View {
 
     private func attention(_ item: JarvisDeliveryWidgetData.Item) -> some View {
         let palette = design.palette
+        let factory = JarvisPalette.shared.factoryColors
         let needsDan = item.tone == .needsDan
         let isTest = item.tone == .test
         return VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
@@ -162,13 +163,15 @@ struct FactoryDeliveryHomeCard: View {
                 .lineLimit(2)
             Text(item.line)
                 .font(JarvisFont.font(size: 12.5, weight: needsDan || isTest ? .medium : .regular))
-                .foregroundStyle(needsDan ? palette.critical : isTest ? palette.info : palette.inkMuted)
+                .foregroundStyle(
+                    needsDan ? factory.color(.decision) : isTest ? factory.color(.test) : palette.inkMuted
+                )
                 .multilineTextAlignment(.leading)
                 .lineLimit(2)
             if item.stepCount > 0 {
                 JarvisStatusStrip(
                     segments: (0..<item.stepCount).map { index -> JarvisStatusDot.Tone in
-                        index < item.stepsDone ? .ok : .off
+                        index < item.stepsDone ? .factory(.done) : .off
                     }
                 )
             }

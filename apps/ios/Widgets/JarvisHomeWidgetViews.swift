@@ -21,9 +21,9 @@ struct JarvisHomeSmallWidgetView: View {
             if let waiting {
                 VStack(spacing: 1) {
                     Text(verbatim: FactoryAwaitingTest.tests(waiting.tests))
-                        .foregroundStyle(waiting.tests > 0 ? JarvisWidgetTone.info : JarvisWidgetTone.ink)
+                        .foregroundStyle(waiting.tests > 0 ? JarvisWidgetTone.factory(.test) : JarvisWidgetTone.ink)
                     Text(verbatim: FactoryAwaitingTest.decisions(waiting.decisions))
-                        .foregroundStyle(waiting.decisions > 0 ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
+                        .foregroundStyle(waiting.decisions > 0 ? JarvisWidgetTone.factory(.decision) : JarvisWidgetTone.ink)
                 }
                 .font(JarvisWidgetType.text(11.5))
                 .lineLimit(1)

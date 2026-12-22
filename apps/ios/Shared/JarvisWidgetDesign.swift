@@ -48,6 +48,11 @@ enum JarvisWidgetTone {
     static var data1: Color { palette.data1 }
     static var data2: Color { palette.data2 }
 
+    /// The Factory state colour chosen in Settings, read from the App Group like the theme.
+    static func factory(_ role: JarvisFactoryColorRole) -> Color {
+        JarvisPalette.shared.persistedFactoryColors.color(role)
+    }
+
     /// The colour of a calendar's slot, as the Calendar page draws it. Without a slot every entry takes the one blue.
     static func calendar(slot: Int?) -> Color {
         switch slot {
@@ -71,6 +76,10 @@ enum JarvisIslandTone {
     static var critical: Color { dark.critical.color }
     static var track: Color { dark.ink.color.opacity(0.15) }
     static var fillControl: Color { dark.ink.color.opacity(0.11) }
+
+    static func factory(_ role: JarvisFactoryColorRole) -> Color {
+        JarvisPalette.shared.persistedFactoryColors.darkColor(role)
+    }
 }
 
 /// Geist, the face of every Jarvis screen. A face that is not installed falls back to the system font.

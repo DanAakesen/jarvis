@@ -29,7 +29,7 @@ private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy
     }
 }
 
-/// Red is only for real decisions and failures, so its zero is grey.
+/// The decision colour is only for real decisions, and failures stay red; either zero is grey.
 private func dotColour(_ status: JarvisFactoryWidgetData.Status, _ count: Int) -> Color {
     count == 0 && (status == .awaiting || status == .failed)
         ? JarvisWidgetTone.inkFaint : JarvisWidgetPalette.status(status)
@@ -195,7 +195,7 @@ struct JarvisFactoryDoneWidgetView: View {
                 JarvisWidgetBarChart(
                     values: data.doneLast7Days,
                     labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
-                    colour: JarvisWidgetTone.positive,
+                    colour: JarvisWidgetTone.factory(.done),
                     accessibilityText: "\(data.doneTotal) \(JarvisWidgetCopy.done.text(language: language)): \(data.doneLast7Days.map(String.init).joined(separator: ", "))"
                 )
             }
