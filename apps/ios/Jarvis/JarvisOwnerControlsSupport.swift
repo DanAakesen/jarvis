@@ -42,7 +42,8 @@ struct JarvisAutosaveLine<Value: Equatable & Sendable, Revision: Equatable & Sen
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     let field: JarvisGuardedAutosave<Value, Revision>
-    let conflictMessage: String
+    /// Empty for a field that never waits for the owner's choice.
+    var conflictMessage = ""
     let identifier: String
     var onDiscard: () -> Void = {}
 

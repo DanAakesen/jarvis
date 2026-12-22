@@ -45,15 +45,19 @@ final class VoiceModelChoiceTests: XCTestCase {
         XCTAssertFalse(resolver.isResolving)
     }
 
-    func testAnOldServerOnlyStartsRealtimeAndNothingOnTheDeviceChoosesTheModel() throws {
-        XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: nil)), .realtime, "an old server has only Realtime 2.1")
+    func testAnAnswerWithoutAModelStartsNothingAndNothingOnTheDeviceChoosesIt() throws {
+        XCTAssertEqual(
+            VoiceStartRouting.route(for: try settings(model: nil)), .refused(.settingsUnreadable),
+            "Realtime never stands in for a model the server does not name")
         XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: "realtime")), .realtime)
         XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: "live")), .live)
 
         // A value an earlier build kept on this device is ignored: the server is the only authority.
         UserDefaults.standard.set("live", forKey: "jarvis.voice.model")
         defer { UserDefaults.standard.removeObject(forKey: "jarvis.voice.model") }
-        XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: nil)), .realtime, "a device value never makes an old server start Live")
+        XCTAssertEqual(
+            VoiceStartRouting.route(for: try settings(model: nil)), .refused(.settingsUnreadable),
+            "a device value never fills in a missing model")
         XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: "realtime")), .realtime, "nor overrides a server that lists its models")
     }
 
@@ -280,19 +284,46 @@ enum VoiceSettingsWire {
     /// `model` nil is an older server's answer (v1): no `voiceModel` and no `options.voiceModels`.
     static func settings(
         revision: String, greeting: Bool = true, model: String? = "realtime", liveAvailable: Bool = true,
-        voice: String = "cedar", speed: Double = 1.0, scope: String = "iphone"
+        voice: String = "cedar", speed: Double = 1.0, scope: String = "iphone", shared: Bool? = nil,
+        noise: String = "near_field", eagerness: String = "auto"
     ) -> Data {
         let offers = model == nil
             ? "" : #","voiceModels":[{"id":"realtime","available":true},{"id":"live","available":\#(liveAvailable)}]"#
-        let chosen = model.map { #","voiceModel":"\#($0)""# } ?? ""
+        let chosen = (model.map { #","voiceModel":"\#($0)""# } ?? "") + (shared.map { #","voiceModelShared":\#($0)"# } ?? "")
         return Data("""
-        {"revision":"\(revision)","scope":"\(scope)","voice":"\(voice)","turnDetectionEagerness":"auto",
-         "startupGreetingEnabled":\(greeting),"noiseReduction":"near_field","interruptResponse":true,"speed":\(speed),
+        {"revision":"\(revision)","scope":"\(scope)","voice":"\(voice)","turnDetectionEagerness":"\(eagerness)",
+         "startupGreetingEnabled":\(greeting),"noiseReduction":"\(noise)","interruptResponse":true,"speed":\(speed),
          "options":{"voices":["cedar","marin","alloy","ash","ballad","coral","echo","sage","shimmer","verse"],
           "turnDetectionEagerness":["auto","low","medium","high"],"noiseReduction":["near_field","far_field","off"],
           "speed":{"min":0.25,"max":1.5,"step":0.05},"interruptResponse":true\(offers)},
          "appliesTo":"next_session"\(chosen)}
         """.utf8)
+    }
+
+    /// The v4 answer: the v3 body (`base`, or a default one) plus the `live` choices and `options.live`. Null is the
+    /// service default.
+    static func live(
+        revision: String, model: String = "live", voice: String = "marin", greeting: Bool = false,
+        reasoning: String? = nil, verbosity: String? = nil, base: Data? = nil
+    ) -> Data {
+        let realtime = base ?? settings(revision: revision, model: model)
+        var body = try! JSONSerialization.jsonObject(with: realtime) as! [String: Any]
+        body["live"] = [
+            "voice": voice, "startupGreetingEnabled": greeting,
+            "reasoningEffort": reasoning.map { $0 as Any } ?? NSNull(), "verbosity": verbosity.map { $0 as Any } ?? NSNull(),
+        ] as [String: Any]
+        var options = body["options"] as! [String: Any]
+        options["live"] = [
+            "voices": [
+                ["id": "marin", "label": "Marin", "detail": NSNull()],
+                ["id": "vesper", "label": "Vesper", "detail": "English · British · masculine"],
+            ] as [[String: Any]],
+            "reasoningEfforts": ["none", "low", "medium", "high", "xhigh"],
+            "verbosities": ["low", "medium", "high"],
+            "startupGreeting": true,
+        ] as [String: Any]
+        body["options"] = options
+        return try! JSONSerialization.data(withJSONObject: body)
     }
 
     /// The 409 for a stale revision. `current` is the answer for the same scope, read again from the store.

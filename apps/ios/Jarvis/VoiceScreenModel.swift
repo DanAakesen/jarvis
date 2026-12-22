@@ -65,8 +65,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
     /// True while Jarvis runs a tool for the current turn, so the orb acts (#2323) and the state line says Working
-    /// (#2498): from the relay's `jarvis.voice.tool.started` and `.finished` through `VoiceToolActivity`, which also
-    /// lets a lost finish lapse and keeps a quick tool on screen for a moment.
+    /// (#2498): from the relay's `jarvis.voice.tool.started` and `.finished`, or a Live call's running work, through
+    /// `VoiceToolActivity`, which also lets a lost finish lapse and keeps a quick tool on screen for a moment.
     private(set) var isRunningTool = false
     /// True only while a tool is actually running (without `VoiceToolActivity.minimumShown`'s 1 s visual floor), so
     /// follow-up "Previous result" tracking starts and ends with real tool work and catches back-to-back runs.
@@ -113,6 +113,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var screenShareMonitorTask: Task<Void, Never>?
     var carPlayConnected = false
     private var startedFromCarPlay = false
+    /// The Realtime call's settings from its `ready`, so a Retry that opens a new client stays on them.
+    private var callSettings: VoiceCallSettings?
     private var sessionClient: VoiceSessionClient?
     private var httpClient: JarvisClient?
     private var voiceSessionID: String?
@@ -126,6 +128,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// One Voice start at a time reads this device's setting. It is the gate between the tap and the microphone, so a
     /// second tap, End, or an answer that arrives late opens nothing.
     @ObservationIgnored private let startResolver = VoiceStartResolver()
+    /// Awaited before that read, so a choice still being saved in Settings is the one the call uses.
+    @ObservationIgnored var beforeVoiceRead: (@MainActor () async throws -> Void)?
     /// True after a start was refused (Live 1.2 chosen but not available, or the setting could not be read). Coming back
     /// to the app never retries it: a start is only ever Dan's tap, with a fresh read.
     private var startRefused = false
@@ -511,16 +515,21 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         } else {
             endedByDan = false
         }
+        // A new call reads the saved settings; only a same-call retry carries the earlier ones.
+        if resolvingModel { callSettings = nil }
         ownerActions += 1
         closeUnconfirmed = false
-        // A Voice start reads this device's setting from the server once, here, at the moment of the call: Realtime 2.1
+        // A Voice start reads the voice model from the server once, here, at the moment of the call: Realtime 2.1
         // by default, Live 1.2 only when it is chosen and available. The Watch and CarPlay have no Live path, so they
-        // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal or a
-        // failed read starts no call at all: nothing falls back to the other voice.
+        // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal, a
+        // failed read or an unsaved change starts no call at all: nothing falls back to the other voice or an old value.
         startRefused = false
         refusedStartDroppedHomeMessage = false
         if !fromCarPlay && resolvingModel {
-            let route = await startResolver.resolve(read: { try await Self.readVoiceSettings() })
+            let route = await startResolver.resolve(read: {
+                try await self.beforeVoiceRead?()
+                return try await Self.readVoiceSettings()
+            })
             // nil: another tap is already waiting for the answer, or End came first. The answer belongs to no start.
             guard let route, canBeginStart else { return }
             switch route {
@@ -594,6 +603,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             let client = VoiceSessionClient(
                 baseURL: baseURL,
                 transport: URLSessionWebSocketTransport(),
+                callSettings: callSettings,
                 onMessage: { [weak self] message in
                     // Deliver buffers and their completion to the player in socket order.
                     DispatchQueue.main.async { [weak self] in
@@ -683,6 +693,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         errorMessage = switch reason {
         case .liveUnavailable: VoiceModelCopy.startLiveUnavailable
         case .settingsUnreadable: VoiceModelCopy.startSettingsUnreadable
+        case .changeNotSaved: VoiceModelCopy.startChangeNotSaved
         }
         microphoneDenied = false
         signInRequired = false
@@ -785,6 +796,15 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if voiceState != next { voiceState = next }
         if isAudioReady != live.isLive { isAudioReady = live.isLive }
         if isMuted != live.isMuted { isMuted = live.isMuted }
+        // Working, as for a Realtime tool. A reconnect has cleared it above and it returns with the call.
+        if next == .listening {
+            var activity = toolActivity
+            activity.runs(live.runningWork, at: Date())
+            if activity != toolActivity {
+                toolActivity = activity
+                refreshToolActivity()
+            }
+        }
         if live.isTypingAvailable, !typedOffered { typedOffered = true }
         // The call's own draft is the one that is sent and handed to Chat; Voice follows it while the call is up.
         if live.isLive, typedDraft.text != live.draft {
@@ -1099,6 +1119,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         startResolver.cancel()
         // Dan's End (or cancel) leaves with nothing staged: a start that was waiting takes no Home message.
         stagedHomeBriefing = nil
+        callSettings = nil
         if callModel == .live {
             await endLive(returnToChat: returnToChat)
             return
@@ -1189,6 +1210,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if retryStartsWithoutHomeMessage { refusedStartDroppedHomeMessage = true }
         // A dropped start takes its Home message with it.
         stagedHomeBriefing = nil
+        callSettings = nil
         live.leave()
         guard startPending || endingClient != nil || liveOpened || isSessionActive || isMinimized else { return }
         sessionGeneration += 1
@@ -1693,6 +1715,31 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         live.restartShare(source)
     }
 
+    // MARK: A Live call's preview
+
+    /// The camera Dan is sharing in this Live call, shown as it is captured; nil when the camera is not shared.
+    var liveCameraPreviewFeed: (any LiveCameraFeed)? { callModel == .live ? live.cameraPreviewFeed : nil }
+
+    /// The preview is put away; the camera is still shared.
+    var isLivePreviewHidden: Bool { callModel == .live && live.isPreviewHidden }
+
+    var canFlipLiveCamera: Bool { callModel == .live && live.canFlipCamera }
+
+    func flipLiveCamera() {
+        guard callModel == .live, canUseControls else { return }
+        live.flipCamera()
+    }
+
+    func hideLivePreview() {
+        guard callModel == .live else { return }
+        live.hidePreview()
+    }
+
+    func showLivePreview() {
+        guard callModel == .live else { return }
+        live.showPreview()
+    }
+
     /// A Live call that opened has ended and its usage has not been opened yet: the Voice message offers the check too.
     var liveOffersUsageCheck: Bool { callModel == .live && liveUsageCheckOffered && voiceState == .failed }
 
@@ -1841,9 +1888,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         case .toolFinished(let id, let running):
             toolActivity.finished(id, running: running, at: Date())
             refreshToolActivity()
-        case .sessionReady(let sessionID):
+        case .sessionReady(let sessionID, let ready):
             clearToolActivity()
             voiceSessionID = String(sessionID)
+            callSettings = ready
             updateLiveStream()
             beginAudioIfNeeded()
         case .sessionEnded:

@@ -12,10 +12,6 @@ enum VoiceVideoMode: Equatable {
 }
 
 private enum VoiceVideoMetrics {
-    static let tileWidth: CGFloat = 132
-    static let tileHeight: CGFloat = 176
-    static let tileTop: CGFloat = 6
-    static let tileTrailing: CGFloat = 12
     static let tileRing: CGFloat = 1
     static let tileShadowOpacity = 0.18
     static let tileShadowRadius: CGFloat = 12
@@ -58,17 +54,24 @@ private func videoText(_ key: JarvisVoiceLocalizationKey) -> String {
 
 // MARK: - Picture
 
-/// What the camera sees. The simulator has no camera, so a fixture shows a drawn stand-in (`session` is nil there).
+/// What the camera sees. The simulator has no camera, so a fixture shows a drawn stand-in (`session` is nil there). A
+/// Live call hands its `feed` instead: the picture is the track it sends.
 private struct VoiceVideoPicture: View {
     let session: AVCaptureSession?
+    let feed: (any LiveCameraFeed)?
     let isPaused: Bool
+    var onPictureSize: @MainActor (CGSize) -> Void = { _ in }
 
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
         ZStack {
             design.palette.surfaceSunken
-            if let session {
+            if let feed {
+                LiveCameraPreview(feed: feed, onPictureSize: onPictureSize)
+                    .id(ObjectIdentifier(feed))
+                    .allowsHitTesting(false)
+            } else if let session {
                 VoiceCameraPreview(session: session)
             } else {
                 JarvisStandInPictureView()
@@ -84,93 +87,136 @@ private struct VoiceVideoPicture: View {
 
 // MARK: - Small preview
 
-/// The small preview: 132 x 176, in the top right corner, floating above everything. It can be dragged anywhere
-/// between the top and the control row; a tap on the picture expands it.
+/// The floating preview: large, first in the top right corner, above everything. It can be dragged anywhere between
+/// the top and the control row or typed composer; a tap on the picture expands it.
 struct VoiceVideoTile: View {
     let session: AVCaptureSession?
+    var feed: (any LiveCameraFeed)?
     let isPaused: Bool
     let canSwitch: Bool
     let area: CGSize
     let bottomClearance: CGFloat
+    /// Owned by the screen, so the place is kept while the preview is expanded or hidden.
+    @Binding var position: VoiceVideoPreviewPosition
+    /// Width over height of the picture a Live call sends. Owned by the screen, so the shape is known when the preview
+    /// comes back.
+    @Binding var pictureAspect: Double?
     let onExpand: () -> Void
     let onStop: () -> Void
     let onSwitch: () -> Void
+    var onHidePreview: (() -> Void)?
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
-    @State private var offset: CGSize = .zero
     @GestureState private var dragTranslation: CGSize = .zero
 
-    private var origin: CGPoint {
-        CGPoint(
-            x: area.width - VoiceVideoMetrics.tileTrailing - VoiceVideoMetrics.tileWidth / 2,
-            y: VoiceVideoMetrics.tileTop + VoiceVideoMetrics.tileHeight / 2
+    private var layout: VoiceVideoPreviewLayout {
+        VoiceVideoPreviewLayout(
+            areaWidth: Double(area.width), areaHeight: Double(area.height), bottomClearance: Double(bottomClearance),
+            // A Live picture is drawn whole, so the tile takes its shape. A Realtime preview fills the 3:4 tile.
+            pictureAspect: feed == nil ? nil : pictureAspect
         )
     }
 
-    private func clamped(_ proposed: CGSize) -> CGSize {
-        let halfWidth = VoiceVideoMetrics.tileWidth / 2
-        let halfHeight = VoiceVideoMetrics.tileHeight / 2
-        let lowestY = max(halfHeight, area.height - bottomClearance - halfHeight)
-        let x = min(max(origin.x + proposed.width, halfWidth), area.width - halfWidth)
-        let y = min(max(origin.y + proposed.height, halfHeight), lowestY)
-        return CGSize(width: x - origin.x, height: y - origin.y)
+    private func takePictureSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        pictureAspect = Double(size.width / size.height)
     }
 
+    private func dragged(by translation: CGSize) -> VoiceVideoPreviewPosition {
+        layout.position(from: position, byX: Double(translation.width), byY: Double(translation.height))
+    }
+
+    // Kept in small typed pieces: as one expression the compiler cannot type-check it in reasonable time.
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
-        let moved = clamped(CGSize(
-            width: offset.width + dragTranslation.width, height: offset.height + dragTranslation.height
-        ))
-        VoiceVideoPicture(session: session, isPaused: isPaused)
-            .frame(width: VoiceVideoMetrics.tileWidth, height: VoiceVideoMetrics.tileHeight)
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(design.palette.lineStrong, lineWidth: VoiceVideoMetrics.tileRing))
-            .shadow(
-                color: Color.black.opacity(VoiceVideoMetrics.tileShadowOpacity),
-                radius: VoiceVideoMetrics.tileShadowRadius, y: VoiceVideoMetrics.tileShadowY
-            )
-            .contentShape(shape)
-            .onTapGesture(perform: onExpand)
+        let center = layout.center(at: dragged(by: dragTranslation))
+        picture
             .overlay(alignment: .topLeading) { liveDot }
-            .overlay(alignment: .topTrailing) {
-                JarvisVideoRoundButton(
-                    title: videoText(.videoExpand), systemImage: "arrow.up.left.and.arrow.down.right",
-                    diameter: VoiceVideoMetrics.expandMark, iconSize: VoiceVideoMetrics.expandMarkIcon,
-                    identifier: "voice.video.expand", action: onExpand
-                )
-                .padding(touchPadding(diameter: VoiceVideoMetrics.expandMark, inset: VoiceVideoMetrics.expandMarkInset))
-            }
-            .overlay(alignment: .bottomLeading) {
-                JarvisVideoRoundButton(
-                    title: videoText(.videoStop), systemImage: "xmark",
-                    diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.stop", action: onStop
-                )
-                .padding(touchPadding(diameter: VoiceVideoMetrics.tileButton, inset: VoiceVideoMetrics.tileButtonInset))
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if canSwitch {
-                    JarvisVideoRoundButton(
-                        title: videoText(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera",
-                        diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.switch", action: onSwitch
-                    )
-                    .padding(touchPadding(diameter: VoiceVideoMetrics.tileButton, inset: VoiceVideoMetrics.tileButtonInset))
-                }
-            }
+            .overlay(alignment: .topTrailing) { expandButton }
+            .overlay(alignment: .bottomLeading) { stopButton }
+            .overlay(alignment: .bottom) { hideButton }
+            .overlay(alignment: .bottomTrailing) { switchButton }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(videoText(.videoPreview))
             .accessibilityAction(named: Text(videoText(.videoExpand)), onExpand)
-            .gesture(
-                DragGesture(minimumDistance: VoiceVideoMetrics.dragDistance, coordinateSpace: .global)
-                    .updating($dragTranslation) { value, state, _ in state = value.translation }
-                    .onEnded { value in
-                        offset = clamped(CGSize(
-                            width: offset.width + value.translation.width,
-                            height: offset.height + value.translation.height
-                        ))
-                    }
+            .gesture(drag)
+            .position(x: CGFloat(center.x), y: CGFloat(center.y))
+    }
+
+    private var picture: some View {
+        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
+        return VoiceVideoPicture(
+            session: session, feed: feed, isPaused: isPaused,
+            onPictureSize: { size in takePictureSize(size) }
+        )
+        .frame(width: CGFloat(layout.pictureWidth), height: CGFloat(layout.pictureHeight))
+        .clipShape(shape)
+        .shadow(
+            color: Color.black.opacity(VoiceVideoMetrics.tileShadowOpacity),
+            radius: VoiceVideoMetrics.tileShadowRadius, y: VoiceVideoMetrics.tileShadowY
+        )
+        .contentShape(shape)
+        .onTapGesture(perform: onExpand)
+        // The buttons keep their room when a small picture is narrower or shorter than they are.
+        .frame(width: CGFloat(layout.width), height: CGFloat(layout.height))
+    }
+
+    private var expandButton: some View {
+        JarvisVideoRoundButton(
+            title: videoText(.videoExpand), systemImage: "arrow.up.left.and.arrow.down.right",
+            diameter: VoiceVideoMetrics.expandMark, iconSize: VoiceVideoMetrics.expandMarkIcon,
+            identifier: "voice.video.expand", action: onExpand
+        )
+        // The same moves as a drag, for VoiceOver.
+        .accessibilityAction(named: Text(videoText(.videoMoveTopLeft))) { move(to: .topLeft) }
+        .accessibilityAction(named: Text(videoText(.videoMoveTopRight))) { move(to: .topRight) }
+        .accessibilityAction(named: Text(videoText(.videoMoveBottomLeft))) { move(to: .bottomLeft) }
+        .accessibilityAction(named: Text(videoText(.videoMoveBottomRight))) { move(to: .bottomRight) }
+        .padding(touchPadding(diameter: VoiceVideoMetrics.expandMark, inset: VoiceVideoMetrics.expandMarkInset))
+    }
+
+    private var stopButton: some View {
+        JarvisVideoRoundButton(
+            title: videoText(.videoStop), systemImage: "xmark",
+            diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.stop", action: onStop
+        )
+        .padding(tileButtonPadding)
+    }
+
+    @ViewBuilder
+    private var hideButton: some View {
+        if let onHidePreview {
+            JarvisVideoRoundButton(
+                title: LiveVoiceCopy.hidePreview, systemImage: "eye.slash",
+                diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.hide", action: onHidePreview
             )
-            .position(x: origin.x + moved.width, y: origin.y + moved.height)
+            .padding(tileButtonPadding)
+        }
+    }
+
+    @ViewBuilder
+    private var switchButton: some View {
+        if canSwitch {
+            JarvisVideoRoundButton(
+                title: videoText(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera",
+                diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.switch", action: onSwitch
+            )
+            .padding(tileButtonPadding)
+        }
+    }
+
+    private var drag: some Gesture {
+        DragGesture(minimumDistance: VoiceVideoMetrics.dragDistance, coordinateSpace: .global)
+            .updating($dragTranslation) { value, state, _ in state = value.translation }
+            .onEnded { value in position = dragged(by: value.translation) }
+    }
+
+    private func move(to target: VoiceVideoPreviewPosition) {
+        position = target
+    }
+
+    private var tileButtonPadding: CGFloat {
+        touchPadding(diameter: VoiceVideoMetrics.tileButton, inset: VoiceVideoMetrics.tileButtonInset)
     }
 
     /// Pulls a 44 pt touch area back so the round button inside it sits `inset` from the corner of the picture.
@@ -197,6 +243,7 @@ struct VoiceVideoTile: View {
 /// The video in the window slot, with the live mark top left and the buttons along the bottom.
 struct VoiceVideoFrame: View {
     let session: AVCaptureSession?
+    var feed: (any LiveCameraFeed)?
     let isPaused: Bool
     let canSwitch: Bool
     let hasTorch: Bool
@@ -205,13 +252,14 @@ struct VoiceVideoFrame: View {
     let onTorch: () -> Void
     let onSmaller: () -> Void
     let onStop: () -> Void
+    var onHidePreview: (() -> Void)?
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
-        VoiceVideoPicture(session: session, isPaused: isPaused)
+        VoiceVideoPicture(session: session, feed: feed, isPaused: isPaused)
             .clipShape(shape)
             .overlay(shape.strokeBorder(design.palette.lineStrong, lineWidth: VoiceVideoMetrics.tileRing))
             .contentShape(shape)
@@ -256,6 +304,12 @@ struct VoiceVideoFrame: View {
                     identifier: "voice.video.light", action: onTorch
                 )
                 .accessibilityAddTraits(isTorchOn ? .isSelected : [])
+            }
+            if let onHidePreview {
+                JarvisVideoRoundButton(
+                    title: LiveVoiceCopy.hidePreview, systemImage: "eye.slash",
+                    identifier: "voice.video.hide", action: onHidePreview
+                )
             }
             Spacer(minLength: 0)
             JarvisVideoPillButton(

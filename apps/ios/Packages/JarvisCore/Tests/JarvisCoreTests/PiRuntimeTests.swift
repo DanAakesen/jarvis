@@ -224,6 +224,67 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertEqual(urls.map(\.absoluteString), ["wss://example.invalid/api/voice?scope=iphone"])
     }
 
+    func testReconnectKeepsTheCallSettingsAndANewCallReadsTheSavedOnes() async throws {
+        let base = try XCTUnwrap(URL(string: "https://example.invalid/api"))
+        let started = #"{"voice":"cedar","speed":1.2,"turnDetectionEagerness":"low","startupGreetingEnabled":false,"noiseReduction":"far_field","interruptResponse":false,"englishStyle":"natural"}"#
+        let edited = #"{"voice":"marin","speed":1,"turnDetectionEagerness":"high","startupGreetingEnabled":true,"noiseReduction":"near_field","interruptResponse":true,"englishStyle":"natural"}"#
+        func values(_ json: String?) throws -> [String: JSONValue] {
+            try JSONDecoder().decode([String: JSONValue].self, from: Data(XCTUnwrap(json).utf8))
+        }
+        func carried(_ url: URL) -> String? {
+            URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "callSettings" }?.value
+        }
+        let relay = VoiceSettingsRelay(saved: started, offersReconnect: true)
+        let noDelay = VoiceReconnectPolicy(maximumAttempts: 1, initialDelay: .zero, maximumDelay: .zero)
+        let client = VoiceSessionClient(baseURL: base, transport: relay, reconnectPolicy: noDelay)
+        try await client.start(accessToken: "a.b.c")
+        try await relay.waitForReadyHandled(connections: 1)
+
+        await relay.save(edited)
+        for connection in 2...3 {
+            await relay.drop()
+            try await relay.waitForReadyHandled(connections: connection)
+        }
+        var urls = await relay.urls
+        XCTAssertNil(carried(urls[0]))
+        for url in urls.dropFirst() {
+            XCTAssertEqual(try values(carried(url)), try values(started))
+            XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.map(\.name), ["scope", "callSettings"])
+        }
+        try await client.end()
+
+        // A Retry that opens a new client (CarPlay, the phone) hands over what the call's `ready` reported.
+        guard case .sessionReady(_, let kept) = VoiceServerMessage.decode(await relay.firstReady) else {
+            return XCTFail("Expected a ready event")
+        }
+        let retry = VoiceSessionClient(baseURL: base, transport: relay, callSettings: try XCTUnwrap(kept))
+        try await retry.start(accessToken: "a.b.c")
+        try await relay.waitForReadyHandled(connections: 4)
+        urls = await relay.urls
+        XCTAssertEqual(try values(carried(urls[3])), try values(started))
+        try await retry.end()
+
+        let next = VoiceSessionClient(baseURL: base, transport: relay)
+        try await next.start(accessToken: "a.b.c")
+        try await relay.waitForReadyHandled(connections: 5)
+        urls = await relay.urls
+        XCTAssertNil(carried(urls[4]))
+        let ran = await relay.ran
+        XCTAssertEqual(try values(ran[4]), try values(edited))
+        try await next.end()
+
+        // Without the capability the parameter is never sent: that backend would refuse it.
+        let older = VoiceSettingsRelay(saved: started, offersReconnect: false)
+        let olderClient = VoiceSessionClient(baseURL: base, transport: older, reconnectPolicy: noDelay)
+        try await olderClient.start(accessToken: "a.b.c")
+        try await older.waitForReadyHandled(connections: 1)
+        await older.drop()
+        try await older.waitForReadyHandled(connections: 2)
+        urls = await older.urls
+        XCTAssertEqual(urls.map(carried), [nil, nil])
+        try await olderClient.end()
+    }
+
     func testVoiceTerminalStateTableNeverResurrectsAFailedSession() {
         struct Row {
             let events: [VoiceSessionEvent]
@@ -991,6 +1052,57 @@ private actor VoiceRecordingSocket: WebSocketTransport {
     func close(code: UInt16) async {}
 
     func connectedURLs() -> [URL] { urls }
+}
+
+/// A relay as the reconnect contract describes it: a connection runs on the `callSettings` it was given, else on the
+/// saved preferences, and reports them in `ready`.
+private actor VoiceSettingsRelay: WebSocketTransport {
+    private(set) var urls: [URL] = []
+    private(set) var ran: [String] = []
+    private(set) var firstReady = ""
+    private var saved: String
+    private let offersReconnect: Bool
+    private var continuation: AsyncThrowingStream<String, any Error>.Continuation?
+    private var readyHandled = 0
+
+    init(saved: String, offersReconnect: Bool) {
+        self.saved = saved
+        self.offersReconnect = offersReconnect
+    }
+
+    func save(_ settings: String) { saved = settings }
+    func drop() { continuation?.finish() }
+
+    func connect(url: URL, subprotocols: [String]) async throws {
+        urls.append(url)
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        ran.append(query?.first { $0.name == "callSettings" }?.value ?? saved)
+    }
+
+    func receive() async -> AsyncThrowingStream<String, any Error> {
+        AsyncThrowingStream { continuation in
+            self.continuation = continuation
+            let ready = #"{"type":"jarvis.session.ready","sessionId":7,"callSettingsReconnect":\#(offersReconnect),"voiceSettings":\#(ran.last ?? saved)}"#
+            if firstReady.isEmpty { firstReady = ready }
+            continuation.yield(ready)
+        }
+    }
+
+    func send(text: String) async throws {
+        // The client answers each `ready` with its microphone state.
+        if text.contains("jarvis.microphone.") { readyHandled += 1 }
+        if text.contains("jarvis.session.end") { continuation?.yield(#"{"type":"jarvis.session.ended"}"#) }
+    }
+
+    func close(code: UInt16) async {}
+
+    func waitForReadyHandled(connections: Int) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while readyHandled < connections, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(readyHandled, connections)
+    }
 }
 
 private actor VoiceEndSocket: WebSocketTransport {

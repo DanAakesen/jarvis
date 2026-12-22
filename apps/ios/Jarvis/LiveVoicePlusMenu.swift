@@ -4,8 +4,8 @@ import SwiftUI
 
 /// The "+" menu of a Live call, anchored to the button with Chat's popup rows. Each source is started only when Dan
 /// chooses it and stops only itself; the call, its audio and anything it is looking up go on. A call whose host did not
-/// take video says so: only a new call can share, and nothing starts one. Photo, switching camera and the speaker belong
-/// to the Realtime call's own audio and camera, so they are not here.
+/// take video says so: only a new call can share, and nothing starts one. Switching camera is on the preview; Photo
+/// and the speaker belong to the Realtime call's own camera and audio, so they are not here.
 struct LiveVoicePlusMenu: View {
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
@@ -47,20 +47,20 @@ struct LiveVoicePlusMenu: View {
             let screenOn = model.liveShareIsBusy(.screen)
             let cameraOn = model.liveShareIsBusy(.camera)
             row(
+                cameraOn ? LiveVoiceCopy.stopVideo : LiveVoiceCopy.shareVideo,
+                systemImage: cameraOn ? "video.slash" : "video",
+                identifier: "voice.plus.video",
+                isDisabled: !cameraOn && !model.liveCanStartShare(.camera)
+            ) {
+                choose { if cameraOn { model.stopLiveShare(.camera) } else { model.startLiveShare(.camera) } }
+            }
+            row(
                 voice(screenOn ? .stopSharing : .shareScreen),
                 systemImage: screenOn ? "stop.circle" : "rectangle.on.rectangle",
                 identifier: "voice.plus.share",
                 isDisabled: !screenOn && !model.liveCanStartShare(.screen)
             ) {
                 choose { if screenOn { model.stopLiveShare(.screen) } else { model.startLiveShare(.screen) } }
-            }
-            row(
-                voice(cameraOn ? .disableVideo : .enableVideo),
-                systemImage: cameraOn ? "video.slash" : "video",
-                identifier: "voice.plus.video",
-                isDisabled: !cameraOn && !model.liveCanStartShare(.camera)
-            ) {
-                choose { if cameraOn { model.stopLiveShare(.camera) } else { model.startLiveShare(.camera) } }
             }
         }
     }
