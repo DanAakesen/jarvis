@@ -181,3 +181,234 @@ extension JarvisCalendarRecurrenceDraft {
         return found
     }
 }
+
+/// Pure eligibility, tap-cooldown and snap logic for dragging a timed event on the iPhone 5-day grid.
+public enum JarvisCalendarEventMove {
+    /// Whether a timed event block may arm its hold-then-drag move recogniser right now. Read-only events, open
+    /// editors, blank-slot holds and a second finger on another event while one is moving all stay disabled.
+    public static func canRecognizeMove(
+        eventID: String,
+        isReadOnly: Bool,
+        activeDragID: String?,
+        isHoldingBlankSlot: Bool,
+        isEditorOpen: Bool
+    ) -> Bool {
+        guard !isReadOnly, !isHoldingBlankSlot, !isEditorOpen else { return false }
+        return activeDragID == nil || activeDragID == eventID
+    }
+
+    /// Whether a tap on a timed event block should open its editor right now. Blocks taps during an active move or
+    /// blank-slot hold and during the brief cooldown right after a hold ends, so lifting a held event in place never
+    /// also opens its editor.
+    public static func canOpenOnTap(
+        activeDragID: String?,
+        isHoldingBlankSlot: Bool,
+        now: Date,
+        lastMoveEndedAt: Date,
+        cooldown: TimeInterval
+    ) -> Bool {
+        guard activeDragID == nil, !isHoldingBlankSlot else { return false }
+        return now.timeIntervalSince(lastMoveEndedAt) > cooldown
+    }
+
+    /// Snaps a vertical drag distance in points to the nearest `snapMinutes` increment.
+    public static func snappedMinutes(
+        translationHeight: Double,
+        hourHeight: Double,
+        snapMinutes: Int = 15
+    ) -> Int {
+        guard hourHeight > 0, snapMinutes > 0 else { return 0 }
+        let stepsPerHour = 60.0 / Double(snapMinutes)
+        return Int((translationHeight / hourHeight * stepsPerHour).rounded()) * snapMinutes
+    }
+
+    /// Converts a window-space drag translation into the snapped new start date, or `nil` when the event is read-only,
+    /// the grid geometry is invalid, or the snapped target equals the event's original start.
+    public static func targetStart(
+        from start: Date,
+        translationWidth: Double,
+        translationHeight: Double,
+        columnWidth: Double,
+        hourHeight: Double,
+        snapMinutes: Int = 15,
+        isReadOnly: Bool,
+        calendar: Calendar
+    ) -> Date? {
+        guard !isReadOnly, columnWidth > 0, hourHeight > 0, snapMinutes > 0 else { return nil }
+        let dayShift = Int((translationWidth / columnWidth).rounded())
+        let minutes = snappedMinutes(
+            translationHeight: translationHeight,
+            hourHeight: hourHeight,
+            snapMinutes: snapMinutes
+        )
+        guard dayShift != 0 || minutes != 0 else { return nil }
+        let shiftedDay = calendar.date(byAdding: .day, value: dayShift, to: start) ?? start
+        guard let target = calendar.date(byAdding: .minute, value: minutes, to: shiftedDay),
+              target != start else {
+            return nil
+        }
+        return target
+    }
+}
+
+/// Pure, token-guarded state machine for hold-to-move and blank-slot hold interactions on the iPhone 5-day grid.
+/// Cancelling an interaction (date/window change, refresh removing the dragged block, block disappearance, editor open,
+/// or scene backgrounding) releases scroll/paging immediately and invalidates the active token so late UIKit callbacks
+/// can neither commit a stale move nor reset a newer interaction.
+public struct JarvisCalendarEventMoveSession: Equatable, Sendable {
+    public private(set) var activeEventID: String?
+    public private(set) var activeToken: UInt64?
+    public private(set) var translationWidth: Double = 0
+    public private(set) var translationHeight: Double = 0
+    public private(set) var isHoldingBlankSlot = false
+    public private(set) var blankHoldToken: UInt64?
+    public private(set) var lastMoveEndedAt: Date = .distantPast
+    /// Monotonically incremented only when an active interaction is cancelled, telling still-mounted UIKit recognisers
+    /// to abort their in-flight touch sequence immediately.
+    public private(set) var resetGeneration: UInt64 = 0
+    private var nextToken: UInt64 = 0
+
+    public init() {}
+
+    public var isHandlingInteraction: Bool {
+        activeEventID != nil || isHoldingBlankSlot
+    }
+
+    public func canRecognizeMove(eventID: String, isReadOnly: Bool, isEditorOpen: Bool) -> Bool {
+        JarvisCalendarEventMove.canRecognizeMove(
+            eventID: eventID,
+            isReadOnly: isReadOnly,
+            activeDragID: activeEventID,
+            isHoldingBlankSlot: isHoldingBlankSlot,
+            isEditorOpen: isEditorOpen
+        )
+    }
+
+    public func canOpenOnTap(now: Date, cooldown: TimeInterval) -> Bool {
+        JarvisCalendarEventMove.canOpenOnTap(
+            activeDragID: activeEventID,
+            isHoldingBlankSlot: isHoldingBlankSlot,
+            now: now,
+            lastMoveEndedAt: lastMoveEndedAt,
+            cooldown: cooldown
+        )
+    }
+
+    public mutating func beginMove(eventID: String, isReadOnly: Bool, isEditorOpen: Bool) -> UInt64? {
+        guard activeEventID == nil,
+              canRecognizeMove(eventID: eventID, isReadOnly: isReadOnly, isEditorOpen: isEditorOpen) else {
+            return nil
+        }
+        nextToken &+= 1
+        activeEventID = eventID
+        activeToken = nextToken
+        translationWidth = 0
+        translationHeight = 0
+        return nextToken
+    }
+
+    @discardableResult
+    public mutating func updateMove(
+        token: UInt64,
+        eventID: String,
+        translationWidth: Double,
+        translationHeight: Double
+    ) -> Bool {
+        guard activeToken == token, activeEventID == eventID else { return false }
+        self.translationWidth = translationWidth
+        self.translationHeight = translationHeight
+        return true
+    }
+
+    public mutating func endMove(
+        token: UInt64,
+        eventID: String,
+        translationWidth: Double?,
+        translationHeight: Double?,
+        start: Date,
+        columnWidth: Double,
+        hourHeight: Double,
+        snapMinutes: Int = 15,
+        isReadOnly: Bool,
+        calendar: Calendar,
+        now: Date
+    ) -> Date? {
+        guard activeToken == token, activeEventID == eventID else { return nil }
+        activeEventID = nil
+        activeToken = nil
+        self.translationWidth = 0
+        self.translationHeight = 0
+        lastMoveEndedAt = now
+        guard let translationWidth, let translationHeight else { return nil }
+        return JarvisCalendarEventMove.targetStart(
+            from: start,
+            translationWidth: translationWidth,
+            translationHeight: translationHeight,
+            columnWidth: columnWidth,
+            hourHeight: hourHeight,
+            snapMinutes: snapMinutes,
+            isReadOnly: isReadOnly,
+            calendar: calendar
+        )
+    }
+
+    public mutating func beginBlankHold(isEditorOpen: Bool) -> UInt64? {
+        guard activeEventID == nil, !isHoldingBlankSlot, !isEditorOpen else { return nil }
+        nextToken &+= 1
+        isHoldingBlankSlot = true
+        blankHoldToken = nextToken
+        return nextToken
+    }
+
+    public func isActiveBlankHold(token: UInt64) -> Bool {
+        isHoldingBlankSlot && blankHoldToken == token
+    }
+
+    @discardableResult
+    public mutating func endBlankHold(token: UInt64) -> Bool {
+        guard isHoldingBlankSlot, blankHoldToken == token else { return false }
+        isHoldingBlankSlot = false
+        blankHoldToken = nil
+        return true
+    }
+
+    /// Cancels any active move or blank-slot hold (for example on `selectedDay`/`firstDay` change, editor open,
+    /// backgrounding, or view disappearance), releasing scroll/paging locks without imposing a tap cooldown.
+    @discardableResult
+    public mutating func cancelInteraction() -> Bool {
+        guard isHandlingInteraction else { return false }
+        activeEventID = nil
+        activeToken = nil
+        translationWidth = 0
+        translationHeight = 0
+        isHoldingBlankSlot = false
+        blankHoldToken = nil
+        resetGeneration &+= 1
+        return true
+    }
+
+    /// Cancels an active move when a data refresh removes the dragged event from the visible movable timed slots
+    /// (deleted, moved outside the visible days, converted to all-day, or changed to read-only).
+    @discardableResult
+    public mutating func reconcileVisibleTimedEvents(_ movableVisibleEventIDs: Set<String>) -> Bool {
+        guard let activeEventID, !movableVisibleEventIDs.contains(activeEventID) else { return false }
+        self.activeEventID = nil
+        activeToken = nil
+        translationWidth = 0
+        translationHeight = 0
+        resetGeneration &+= 1
+        return true
+    }
+
+    /// Cancels an active move if its own event block leaves the view hierarchy without UIKit delivering `.cancelled`.
+    @discardableResult
+    public mutating func handleBlockDisappear(eventID: String) -> Bool {
+        guard activeEventID == eventID else { return false }
+        activeEventID = nil
+        activeToken = nil
+        translationWidth = 0
+        translationHeight = 0
+        resetGeneration &+= 1
+        return true
+    }
+}

@@ -3,7 +3,9 @@ import Foundation
 public enum VoiceEndpoint {
     public static let subprotocol = "jarvis.voice.v2"
 
-    /// Normal voice always connects to the PI route; isolated runtime tests use their separate endpoints.
+    /// Normal voice always connects to the PI route; isolated runtime tests use their separate endpoints. The phone
+    /// names its own scope with `?scope=iphone`, so the relay never has to guess it from the phone's name or user
+    /// agent; the server accepts only that one query key, and a base URL that already carries a query is refused.
     public static func url(baseURL: URL) throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
@@ -22,6 +24,7 @@ public enum VoiceEndpoint {
             options: .regularExpression
         )
         components.path = "\(basePath)/voice"
+        components.queryItems = [URLQueryItem(name: "scope", value: "iphone")]
         guard let url = components.url else { throw JarvisClientError.invalidBaseURL }
         return url
     }
@@ -45,6 +48,14 @@ public enum VoiceClientMessage: Equatable, Sendable {
     case playbackCompleted(responseID: String, audible: Bool)
     case screenContext(VoiceScreenContext)
     case screenContextUnavailable(itemID: String?, reason: VoiceScreenUnavailableReason?)
+    /// One typed message in the live call. The id and text are sent, plus `microphoneSuspended: true` only when the
+    /// relay announced it accepts it on this connection and capture is temporarily suspended at Send time; the server
+    /// owns every other field.
+    case inputText(clientMessageID: String, text: String, microphoneSuspended: Bool = false)
+    /// Stops one lookup the relay listed in `jarvis.voice.work.active`, by the exact pair it was listed with. Sent only on a
+    /// connection whose relay sent `jarvis.voice.control.ready`; the frame carries no owner, conversation, audio or scroll
+    /// field and no `joins`.
+    case workStop(callID: String, responseID: String)
 
     public func jsonString() throws -> String {
         let encoder = JSONEncoder()
@@ -73,6 +84,10 @@ extension VoiceClientMessage: Encodable {
         case itemId
         case sharedWindowTitle
         case reason
+        case clientMessageId
+        case text
+        case microphoneSuspended
+        case callId
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -108,8 +123,47 @@ extension VoiceClientMessage: Encodable {
             try container.encode("jarvis.screen.context.unavailable", forKey: .type)
             try container.encodeIfPresent(itemID, forKey: .itemId)
             try container.encodeIfPresent(reason, forKey: .reason)
+        case .inputText(let clientMessageID, let text, let microphoneSuspended):
+            try container.encode("jarvis.voice.input_text", forKey: .type)
+            try container.encode(clientMessageID, forKey: .clientMessageId)
+            try container.encode(text, forKey: .text)
+            if microphoneSuspended { try container.encode(true, forKey: .microphoneSuspended) }
+        case .workStop(let callID, let responseID):
+            try container.encode("jarvis.voice.work.stop", forKey: .type)
+            try container.encode(callID, forKey: .callId)
+            try container.encode(responseID, forKey: .responseId)
         }
     }
+}
+
+/// Why the server refused a typed message. A refusal changes nothing on the server.
+public enum VoiceTypedInputRejection: String, Equatable, Sendable {
+    case invalid
+    case notReady = "not_ready"
+    case busy
+    case unavailable
+    case conflict
+}
+
+public enum VoiceTypedInputReceiptStatus: Equatable, Sendable {
+    case accepted(messageID: String)
+    case rejected(VoiceTypedInputRejection)
+}
+
+/// Why an accepted typed message will get no spoken reply. It is saved either way.
+public enum VoiceReplyUnavailableReason: String, Equatable, Sendable {
+    case timeout
+    case ambiguous
+}
+
+/// What became of the Home message a Live call was opened with, said with Dan's first ask. `bound` is the ask handed over
+/// with the message. `stale` and `unavailable` mean the message was not used for that ask and the model said nothing, so
+/// the phone tells him: said alone, the ask was withheld before it was sent; said after `bound`, it was sent and got no
+/// answer.
+public enum VoiceHomeBriefingStatus: String, Equatable, Sendable {
+    case bound
+    case stale
+    case unavailable
 }
 
 public enum VoiceServerMessage: Equatable, Sendable {
@@ -126,6 +180,22 @@ public enum VoiceServerMessage: Equatable, Sendable {
     case responseCancelled(responseID: String)
     case visualContext(itemID: String?, path: String, reason: String?)
     case screenContextUnavailable(itemID: String?, reason: String?)
+    /// A tool started or finished on a delegated turn (#2323): an opaque id and how many tools still run after it.
+    case toolStarted(toolCallID: String, running: Int)
+    case toolFinished(toolCallID: String, running: Int)
+    /// The call can take typed messages (#2498). Old servers never send it, so typing stays off for them.
+    /// `acceptsMicrophoneSuspended` is true only when the relay sent exactly `true`; absent or anything else is false.
+    case inputTextReady(maxChars: Int, interruptResponse: Bool, acceptsMicrophoneSuspended: Bool = false)
+    case inputTextReceipt(clientMessageID: String, status: VoiceTypedInputReceiptStatus)
+    case replyUnavailable(messageID: String, reason: VoiceReplyUnavailableReason)
+    /// This connection's relay can stop one lookup on request (`jarvis.voice.control.ready`, sent after
+    /// `input_text.ready`). It is separate from typed input and from Live, and old servers never send it.
+    case workStopReady
+    /// The lookups running now, replacing the earlier set; an empty list clears it.
+    case workActive([VoiceWorkRef])
+    case workStopResult(VoiceWorkStopResult)
+    /// The Home message bound to a Live call, sent with the first ask only. Other calls never send it.
+    case homeBriefing(VoiceHomeBriefingStatus)
     case unknown(type: String?, raw: String)
 
     public static func decode(_ raw: String) -> Self {
@@ -208,6 +278,55 @@ public enum VoiceServerMessage: Equatable, Sendable {
         case "jarvis.screen.context.unavailable":
             let payload = try? JSONDecoder().decode(ScreenContextUnavailablePayload.self, from: data)
             return .screenContextUnavailable(itemID: payload?.itemID, reason: payload?.reason)
+        case "jarvis.voice.tool.started", "jarvis.voice.tool.finished":
+            // A tool event without its id or count is ignored like any unknown event, never guessed.
+            guard let payload = try? JSONDecoder().decode(ToolActivityPayload.self, from: data),
+                  !payload.toolCallId.isEmpty, payload.running >= 0 else {
+                return .unknown(type: type, raw: raw)
+            }
+            return type == "jarvis.voice.tool.started"
+                ? .toolStarted(toolCallID: payload.toolCallId, running: payload.running)
+                : .toolFinished(toolCallID: payload.toolCallId, running: payload.running)
+        case "jarvis.voice.input_text.ready":
+            guard let payload = try? JSONDecoder().decode(InputTextReadyPayload.self, from: data),
+                  payload.maxChars > 0 else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .inputTextReady(
+                maxChars: payload.maxChars,
+                interruptResponse: payload.interruptResponse == true,
+                acceptsMicrophoneSuspended: payload.acceptsMicrophoneSuspended
+            )
+        case "jarvis.voice.input_text.receipt":
+            guard let payload = try? JSONDecoder().decode(InputTextReceiptPayload.self, from: data),
+                  !payload.clientMessageId.isEmpty else {
+                return .unknown(type: type, raw: raw)
+            }
+            if payload.status == "accepted", let messageID = payload.messageId, !messageID.isEmpty {
+                return .inputTextReceipt(clientMessageID: payload.clientMessageId, status: .accepted(messageID: messageID))
+            }
+            if payload.status == "rejected", let reason = payload.reason.flatMap(VoiceTypedInputRejection.init(rawValue:)) {
+                return .inputTextReceipt(clientMessageID: payload.clientMessageId, status: .rejected(reason))
+            }
+            return .unknown(type: type, raw: raw)
+        case "jarvis.voice.reply.unavailable":
+            guard let payload = try? JSONDecoder().decode(ReplyUnavailablePayload.self, from: data),
+                  !payload.messageId.isEmpty,
+                  let reason = VoiceReplyUnavailableReason(rawValue: payload.reason) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .replyUnavailable(messageID: payload.messageId, reason: reason)
+        case "jarvis.voice.control.ready":
+            return VoiceWorkWire.ready(object, data: data) ?? .unknown(type: type, raw: raw)
+        case "jarvis.voice.work.active":
+            return VoiceWorkWire.active(object) ?? .unknown(type: type, raw: raw)
+        case "jarvis.voice.work.stop.result":
+            return VoiceWorkWire.stopResult(object) ?? .unknown(type: type, raw: raw)
+        case "jarvis.voice.home_briefing":
+            guard let status = (object["status"] as? String).flatMap(VoiceHomeBriefingStatus.init(rawValue:)) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .homeBriefing(status)
         default:
             return .unknown(type: type, raw: raw)
         }
@@ -353,4 +472,39 @@ private struct ScreenContextUnavailablePayload: Decodable {
         case itemID = "itemId"
         case reason
     }
+}
+
+private struct ToolActivityPayload: Decodable {
+    let toolCallId: String
+    let running: Int
+}
+
+private struct InputTextReadyPayload: Decodable {
+    let maxChars: Int
+    let interruptResponse: Bool?
+    let acceptsMicrophoneSuspended: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case maxChars, interruptResponse, acceptsMicrophoneSuspended
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        maxChars = try container.decode(Int.self, forKey: .maxChars)
+        interruptResponse = try container.decodeIfPresent(Bool.self, forKey: .interruptResponse)
+        // A malformed capability is ignored and never turns typing off.
+        acceptsMicrophoneSuspended = ((try? container.decodeIfPresent(Bool.self, forKey: .acceptsMicrophoneSuspended)) ?? nil) == true
+    }
+}
+
+private struct InputTextReceiptPayload: Decodable {
+    let clientMessageId: String
+    let status: String
+    let messageId: String?
+    let reason: String?
+}
+
+private struct ReplyUnavailablePayload: Decodable {
+    let messageId: String
+    let reason: String
 }

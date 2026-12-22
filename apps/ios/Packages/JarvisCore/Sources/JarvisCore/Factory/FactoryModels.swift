@@ -37,12 +37,37 @@ public struct FactoryProject: Codable, Equatable, Identifiable, Sendable {
     public let defaultBranch: String
     public let defaultAgent: FactoryAgent
     public let policy: FactoryProjectPolicy
+    /// Free-text merge rules. nil means none are set, or an older backend that does not send them.
+    public let mergeRules: String?
+    /// "1x2" or "2x4". nil when the backend does not send it.
+    public let sandboxSize: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, repo, policy
         case defaultBranch = "default_branch"
         case defaultAgent = "default_agent"
+        case mergeRules = "merge_rules"
+        case sandboxSize = "sandbox_size"
     }
+}
+
+/// One choice from `GET /factory/projects/defaults-options`, with the backend's own cost wording.
+public struct FactoryProjectDefaultChoice: Codable, Equatable, Identifiable, Sendable {
+    public let value: String
+    public let label: String
+    public let costImplication: String
+    public var id: String { value }
+}
+
+public struct FactoryProjectDefaultsOptions: Codable, Equatable, Sendable {
+    public struct MergeRules: Codable, Equatable, Sendable {
+        public let maxLength: Int
+        public let costImplication: String
+    }
+
+    public let policies: [FactoryProjectDefaultChoice]
+    public let sandboxSizes: [FactoryProjectDefaultChoice]
+    public let mergeRules: MergeRules
 }
 
 public enum FactoryBoardColumnID: String, Codable, CaseIterable, Identifiable, Sendable {

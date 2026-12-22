@@ -147,7 +147,7 @@ struct JarvisTodayActivityCard: View {
         let section = model.workouts
         let entries = section.value
         let week = entries.map {
-            JarvisTodayActivity.entriesInRange($0, range: .week, now: model.now, calendar: JarvisHealthSyncWindow.calendar)
+            JarvisTodayActivity.countedEntriesInRange($0, range: .week, now: model.now, calendar: JarvisHealthSyncWindow.calendar)
         }
         return JarvisKpiTile(
             label: copy(.vitalTraining), systemImage: "dumbbell",
@@ -155,7 +155,7 @@ struct JarvisTodayActivityCard: View {
             unit: week == nil ? nil : copy(.thisWeek)
         ) {
             if let entries {
-                JarvisHomeSparkBars(values: weekBars(entries), height: JarvisHomeMetrics.sparkTrainingHeight)
+                JarvisHomeSparkBars(values: weekBars(entries.filter(\.isCountedWorkout)), height: JarvisHomeMetrics.sparkTrainingHeight)
             } else {
                 missingFoot(section.isLoading, section.failure, copy(.vitalTraining))
             }
@@ -181,7 +181,14 @@ struct JarvisTodayActivityCard: View {
     private func missingFoot(_ isLoading: Bool, _ failure: JarvisTodayFailure?, _ name: String) -> some View {
         let canRetry = !isLoading && (failure == .failed || failure == .offline)
         return HStack(spacing: theme.spacing.xSmall) {
-            Text(missing(isLoading, failure, name))
+            // The loading rule (#2424): a still-loading tile shows a shaped bar, not the word.
+            if isLoading {
+                HStack { JarvisSkeletonLine(width: theme.size.statMinimumWidth * 0.8) }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(missing(isLoading, failure, name))
+            } else {
+                Text(missing(isLoading, failure, name))
+            }
             if canRetry {
                 JarvisIconButton(title: copy(.retry), systemImage: "arrow.clockwise", identifier: "today.activity.retry") {
                     Task { await model.refresh(force: true) }

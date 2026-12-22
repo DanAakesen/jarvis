@@ -111,6 +111,7 @@ enum JarvisFactoryFixtureScenario {
             interactions.append(releasesResponse)
         } else {
             interactions.append(boardResponse)
+            if state != .error { interactions.append(overviewInteraction(empty: state == .empty)) }
         }
         let encodedInteractions = interactions.joined(separator: ",")
         return #"{"version":1,"interactions":[\#(encodedInteractions)]}"#
@@ -216,6 +217,81 @@ enum JarvisFactoryFixtureScenario {
             "project":{"id":"7","repo":"example/example"},
             "fetchedAt":"2026-10-30T10:00:00Z","stale":\#(stale),
             "columns":[\#(columnList)]
+          }}
+        }
+        """#
+    }
+
+    /// The delivery overview the board's work adds up to: one piece of work in every tone, including a merged change
+    /// whose deployment is still running after its worker exited.
+    private static func overviewInteraction(empty: Bool) -> String {
+        let steps = ["queued", "coding", "pull_request", "checks", "review", "merged", "released"]
+        func stepList(_ states: [String]) -> String {
+            zip(steps, states).map { #"{"id":"\#($0)","state":"\#($1)","detail":null}"# }.joined(separator: ",")
+        }
+        func item(
+            _ number: Int, _ title: String, taskID: String?, worker: String?, priority: String?, area: String?,
+            tone: String, headline: String, action: String? = nil, steps: String, pr: String = "null",
+            rollout: String = "null"
+        ) -> String {
+            let quote: (String?) -> String = { $0.map { #""\#($0)""# } ?? "null" }
+            let areaJSON = area.map { #"{"name":"\#($0)","source":"label"}"# } ?? "null"
+            return #"""
+            {
+              "issue":{"number":\#(number),"url":"https://github.com/example/example/issues/\#(number)","title":"\#(title)"},
+              "taskId":\#(quote(taskID)),"worker":\#(quote(worker)),"priority":\#(quote(priority)),
+              "area":\#(areaJSON),"milestone":null,"phase":null,"tone":"\#(tone)",
+              "headline":"\#(headline)","action":\#(quote(action)),"steps":[\#(steps)],
+              "pr":\#(pr),"rollout":\#(rollout),
+              "updatedAt":"2026-10-30T09:50:00Z","evidenceAt":"2026-10-30T10:00:00Z","stale":false
+            }
+            """#
+        }
+        let pending = "pending"
+        let items: [String] = empty ? [] : [
+            item(10, "Synthetic decision", taskID: "22", worker: "Codex", priority: "high", area: "Backend",
+                 tone: "needs_dan", headline: "The agent stopped without a pull request.",
+                 action: "Decide whether to retry or close it.",
+                 steps: stepList(["complete", "needs_dan"] + Array(repeating: pending, count: 5))),
+            item(9, "Synthetic release task", taskID: "21", worker: "Copilot", priority: "normal", area: "iPhone",
+                 tone: "working", headline: "Checks are running on the pull request.",
+                 steps: stepList(["complete", "complete", "complete", "current"] + Array(repeating: pending, count: 3)),
+                 pr: #"{"number":19,"url":"https://github.com/example/example/pull/19","draft":false,"checks":"pending"}"#),
+            item(13, "Synthetic review example", taskID: "24", worker: "Codex", priority: "normal", area: "Backend",
+                 tone: "working", headline: "Checks passed. Waiting for review.",
+                 steps: stepList(["complete", "complete", "complete", "complete", "current", pending, pending]),
+                 pr: #"{"number":20,"url":"https://github.com/example/example/pull/20","draft":false,"checks":"passing"}"#),
+            item(8, "Synthetic deployment", taskID: nil, worker: "Copilot", priority: nil, area: "Backend",
+                 tone: "working", headline: "Merged. The deployment is still running.",
+                 steps: stepList(Array(repeating: "complete", count: 6) + ["current"]),
+                 pr: #"{"number":18,"url":"https://github.com/example/example/pull/18","draft":false,"checks":"passing"}"#,
+                 rollout: #"{"status":"pending","basis":"exact","sha":"abcdef1000000000000000000000000000000000","detail":"The production deployment is running."}"#),
+            item(12, "Synthetic layout task", taskID: "23", worker: "Codex", priority: nil, area: nil,
+                 tone: "working", headline: "The agent is coding.",
+                 steps: stepList(["complete", "current"] + Array(repeating: pending, count: 5))),
+            item(14, "Synthetic ready issue", taskID: nil, worker: nil, priority: "low", area: nil,
+                 tone: "queued", headline: "Ready to start.",
+                 steps: stepList(["current"] + Array(repeating: pending, count: 6))),
+            item(15, "Synthetic backlog issue", taskID: nil, worker: nil, priority: nil, area: nil,
+                 tone: "queued", headline: "In the backlog.", steps: ""),
+            item(7, "Synthetic finished task", taskID: nil, worker: "Copilot", priority: "normal", area: "Backend",
+                 tone: "done", headline: "Released and live.",
+                 steps: stepList(Array(repeating: "complete", count: 7)),
+                 pr: #"{"number":17,"url":"https://github.com/example/example/pull/17","draft":false,"checks":"passing"}"#,
+                 rollout: #"{"status":"verified","basis":"exact","sha":"abcdef0000000000000000000000000000000000","detail":"Live in production."}"#),
+        ]
+        let counts = empty ? (0, 0, 0, 0) : (1, 4, 2, 1)
+        return #"""
+        {
+          "method":"GET","path":"/api/factory/overview","query":{"project":"7"},
+          "response":{"statusCode":200,"body":{
+            "project":{"id":"7","repo":"example/example"},
+            "generatedAt":"2026-10-30T10:00:00Z","reconciledAt":"2026-10-30T10:00:00Z","reason":"reconcile",
+            "stale":false,"doneWindowHours":48,
+            "counts":{"needsDan":\#(counts.0),"working":\#(counts.1),"queued":\#(counts.2),"done":\#(counts.3),
+                      "total":\#(counts.0 + counts.1 + counts.2 + counts.3)},
+            "items":[\#(items.joined(separator: ","))],
+            "truncated":false,"drift":[]
           }}
         }
         """#

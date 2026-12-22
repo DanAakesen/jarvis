@@ -244,6 +244,14 @@ struct JarvisHealthNutritionTab: View {
             .ignoresSafeArea()
         }
         .photosPicker(isPresented: $pickingPhoto, selection: $pickedPhoto, matching: .images)
+        // Scan meal from Home (#2523) opens the camera at once, ready to take the photo (build 191), once the button
+        // would be enabled. The camera opens outside this task: handling the request changes its id and cancels it.
+        // No camera or no access leaves the reason under the button, whose choice still offers a photo from the library.
+        .task(id: snapshot.scanRequested && canScan && snapshot.mealScan?.isLocked != true) {
+            guard snapshot.scanRequested, canScan, snapshot.mealScan?.isLocked != true else { return }
+            actions.scanRequestHandled()
+            Task { @MainActor in await openCamera() }
+        }
         .onChange(of: pickedPhoto) { _, item in
             guard let item else { return }
             pickedPhoto = nil

@@ -18,6 +18,10 @@ final class VoiceAudioEngine: @unchecked Sendable {
     private var captureDropped = false
     private var captureDropCount = 0
     private var playbackLedger = VoicePlaybackLedger()
+    /// Buffers on the player that have not played, so a retired response can leave the others in place.
+    private var queuedBuffers: [Int: AVAudioPCMBuffer] = [:]
+    /// Bumped whenever the player is rebuilt, so a completion callback of a buffer that was stopped is ignored.
+    private var playbackEpoch = 0
     private var playbackFinished: (@Sendable (String, Bool) -> Void)?
     private var playbackActivityChanged: (@Sendable () -> Void)?
     var isPlayingSpeech: Bool {
@@ -487,14 +491,17 @@ final class VoiceAudioEngine: @unchecked Sendable {
             peak = max(peak, pcm.magnitude)
             channel[frame] = Float(pcm) / Float(Int16.max)
         }
+        lock.lock()
+        let epoch = playbackEpoch
+        // Ignore digital silence and near-silent PCM below about -60 dBFS for the Speaking indicator.
         let sequence = responseID.map { responseID in
-            lock.lock()
-            defer { lock.unlock() }
-            // Ignore digital silence and near-silent PCM below about -60 dBFS for the Speaking indicator.
-            return playbackLedger.bufferScheduled(responseID: responseID, containsSpeech: peak > 32)
+            let sequence = playbackLedger.bufferScheduled(responseID: responseID, containsSpeech: peak > 32)
+            queuedBuffers[sequence] = buffer
+            return sequence
         }
+        lock.unlock()
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            if let sequence { self?.bufferPlayed(sequence) }
+            if let sequence { self?.bufferPlayed(sequence, epoch: epoch) }
         }
         if !player.isPlaying { player.play() }
     }
@@ -518,9 +525,53 @@ final class VoiceAudioEngine: @unchecked Sendable {
         drainPlayback()
     }
 
+    /// Silences only these responses. Every other response keeps playing in order, so an answer that already
+    /// started is not cut. A response with nothing left to play is reported as over, like a stopped player.
+    func retirePlayback(responseIDs: Set<String>) {
+        #if os(watchOS)
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        #endif
+        guard !responseIDs.isEmpty else { return }
+        lock.lock()
+        let wasPlayingSpeech = playbackLedger.isPlayingSpeech
+        let retirement = playbackLedger.retire(responseIDs: responseIDs)
+        guard retirement.removedAudio else {
+            let handler = playbackFinished
+            lock.unlock()
+            for receipt in retirement.receipts { handler?(receipt.responseID, receipt.audible) }
+            return
+        }
+        playbackEpoch += 1
+        let epoch = playbackEpoch
+        let kept = retirement.keptSequences.compactMap { sequence in
+            queuedBuffers[sequence].map { (sequence, $0) }
+        }
+        queuedBuffers = Dictionary(uniqueKeysWithValues: kept)
+        lock.unlock()
+        if hasPlaybackGraph {
+            player.stop()
+            // A kept buffer that was partly played restarts from its beginning; the gap is one short chunk.
+            for (sequence, buffer) in kept {
+                player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    self?.bufferPlayed(sequence, epoch: epoch)
+                }
+            }
+            if !kept.isEmpty { player.play() }
+        }
+        lock.lock()
+        let changed = wasPlayingSpeech != playbackLedger.isPlayingSpeech ? playbackActivityChanged : nil
+        let handler = playbackFinished
+        lock.unlock()
+        changed?()
+        for receipt in retirement.receipts { handler?(receipt.responseID, receipt.audible) }
+    }
+
     private func drainPlayback() {
         if hasPlaybackGraph { player.stop() }
         lock.lock()
+        playbackEpoch += 1
+        queuedBuffers.removeAll()
         let changed = playbackLedger.isPlayingSpeech ? playbackActivityChanged : nil
         let receipts = playbackLedger.playbackStopped()
         let handler = playbackFinished
@@ -540,6 +591,8 @@ final class VoiceAudioEngine: @unchecked Sendable {
         captureContinuation?.finish()
         captureContinuation = nil
         _ = playbackLedger.playbackStopped()
+        playbackEpoch += 1
+        queuedBuffers.removeAll()
         playbackFinished = nil
         playbackActivityChanged = nil
         converter = nil
@@ -633,8 +686,13 @@ final class VoiceAudioEngine: @unchecked Sendable {
         return data
     }
 
-    private func bufferPlayed(_ sequence: Int) {
+    private func bufferPlayed(_ sequence: Int, epoch: Int) {
         lock.lock()
+        guard epoch == playbackEpoch else {
+            lock.unlock()
+            return
+        }
+        for played in queuedBuffers.keys where played <= sequence { queuedBuffers.removeValue(forKey: played) }
         let wasPlayingSpeech = playbackLedger.isPlayingSpeech
         let receipts = playbackLedger.bufferPlayed(sequence)
         let changed = wasPlayingSpeech != playbackLedger.isPlayingSpeech ? playbackActivityChanged : nil

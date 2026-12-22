@@ -4,7 +4,15 @@ Dan works with one personal intelligence. He can speak, type, show something, le
 
 These are design and acceptance principles for every platform, the backend and every contributor, including the Orchestrator. They describe the experience we intend to deliver. Check [Product](../PRODUCT.md) for requirements, [Design](../DESIGN.md) for interaction details and [Architecture](architecture.md) for what exists today.
 
+## Ship early and let Dan test
+
+Jarvis is a personal app for one person. **Dan is the feature and appearance tester.** Ship a usable preview, let Dan try his real task, rework his feedback and send the revision straight back. Once he approves the behaviour and required checks pass, merge to `main` promptly.
+
+The team owns build quality, safety and delivery. Keep one owner responsible for the original problem through the next user action. A recovery path alone does not fix a failed action. Follow the [delivery rules](../.github/copilot-instructions.md#quality-and-delivery) for previews, parallel checks and releases.
+
 ## Start with the whole journey
+
+**Name the capability precisely.** PI means Proactive Intelligence, the loop that gathers context, identifies what matters and decides when to reach out. Name the backend, model or tool that actually processes an input. When Dan specifies which model must see an image, passing it a description changes the requested behaviour.
 
 1. **Understand the outcome.** Consider what Dan was doing before the request, what he expects to happen and what he will naturally do next. Check the existing experience before adding a new flow. Keep small changes small.
 2. **Preserve continuity.** Chat, Voice and proactive work share the same assistant identity and understanding. Switching input, layout or device should preserve relevant context, history and work in progress where authorized. Make limits visible. Never silently start an unrelated conversation.

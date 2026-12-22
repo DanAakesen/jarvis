@@ -13,7 +13,7 @@ import { currentFollowUp, forgetFollowUp, subscribeFollowUp } from "../home/brie
 import { ComposerBar } from "./ComposerBar";
 import { ComposerDock } from "./ComposerDock";
 import { VoiceBar } from "./VoiceBar";
-import { offeredSources, ShareStatus, useVisualFeed } from "./useVisualFeed";
+import { NOT_SHARING, offeredSources, ShareStatus, useVisualFeed } from "./useVisualFeed";
 import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
 import { Button, IconButton } from "../design/Buttons";
@@ -65,7 +65,7 @@ export function ChatComposer({
     : state.voiceText === "reconnecting" ? "Voice is reconnecting. Your draft stays here." : state.voiceText === "waiting" ? refusals.waiting : state.voiceText === "briefing" ? refusals.briefing : state.micWait ? gateNotice : "";
   const voiceBlocked = inVoice && (state.voiceText !== "ready" || state.voiceSend === "sending");
   const [more, setMore] = useState(false);
-  const liveShare=state.liveCall?state.liveShare?.state??"off":null;
+  const liveShare=state.liveCall?state.liveShare??NOT_SHARING:null;
   const liveSources=state.liveCall?state.liveVideo as ("camera"|"screen")[]|null:null;
   const visual=useVisualFeed();
   const owner=useId();
@@ -163,9 +163,9 @@ export function ChatComposer({
     }
     submit(text);
   };
-  // "+" is the only place a share starts. Without a Live call every source is offered; on one only where the call takes video (`offeredSources`).
-  // Sharing needs the desktop app; a plain browser preview offers none of it.
-  const visualActions=window.jarvisWindow?offeredSources(visual.actions,liveShare,liveSources):[];
+  // "+" is the only place a share starts, on a Realtime call too: the one owner answers its frame requests. On a Live call a source is offered only where the call takes video (`offeredSources`),
+  // and none while one is being asked for or running, until it is stopped. Sharing needs the desktop app; a plain browser preview offers none of it.
+  const visualActions=window.jarvisWindow&&!visual.busy?offeredSources(visual.actions,liveShare,liveSources):[];
   const attachmentsFull=chat.attachments.items.length>=5||chat.attachments.uploading;
   // A share is not an attachment, so a full list of files does not disable it.
   const menuItems=monitors

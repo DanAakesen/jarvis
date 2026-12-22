@@ -12,13 +12,22 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
     case screenShareUnavailable
     case sentPhoto, sentVideo, sentScreen
     case openingMicrophone, connectingJarvis, reconnectingTry, microphoneMuted
-    case connectionDropped, voiceStopped, startVoiceAgain, disableVideo, acting
+    case connectionDropped, voiceStopped, startVoiceAgain, disableVideo, acting, accessEndedUnconfirmed
     case cameraStarting, cameraNotAllowed, cameraNotAllowedBody, cameraUnavailableTitle, cameraTryAgain, cameraShotFailed
     case cameraRetake, cameraUsePhoto, cameraCancel, cameraSwitch, cameraLight, cameraFocus
     case cameraFlash, cameraFlashAuto, cameraFlashOn, cameraFlashOff, cameraLens
     case videoLive, videoOn, videoPaused, videoSmaller, videoExpand, videoStop, videoPreview
     case videoNotAllowedBody, videoUnavailableBody
     case photoSending, photoSent, photoQuestion
+    case showEarlierCaptions, hideEarlierCaptions
+    case typedPlaceholder, typedSend, typedBusy, typedNotReady, typedUnavailable, typedConflict, typedInvalid
+    case typedConfirming, typedUnconfirmed, typedMayBeSent, typedUnanswered, typedTooLong, typedReconnecting
+    case hideKeyboard
+    case workLookup, workStop, workStopping, workStopped, workNotRunning, workNotReady, workUnconfirmed
+    case attachTitle, attachSend, attachSending, attachNotAdded, attachChoose
+    case attachNotConfirmed, attachNotConfirmedBody
+    case attachTooMany, attachTooLarge, attachImageTooLarge, attachUnsupported, attachUnreadable
+    case attachNoCamera, attachNoFiles, attachNotStopped, attachTryAgain
 }
 
 public enum JarvisVoiceLocalization {

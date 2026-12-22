@@ -3,12 +3,13 @@ import SwiftUI
 
 // The shared Watch components named in the design (`ScreenWatchApp`): buttons with ring buttons, rows, cards,
 // status marks, the not-sent mark and the state views. Screens compose these and never style a control themselves.
-// Every control is a plain `Button` with its own label, 40 pt or taller, with an accessibility label.
+// Every control is a system `Button` or `TextFieldLink` with its own label, 40 pt or taller, with an accessibility
+// label.
 
 // MARK: - Buttons
 
 /// The look of a ring button without the button: for a control whose touch is handled by something else, such as the
-/// Write ring, which the system text field sits over.
+/// Write ring, which is the label of a system `TextFieldLink`.
 struct WatchRingLabel: View {
     let icon: JarvisIconName
     var tone: WatchRingButton.Tone = .accent
@@ -68,6 +69,26 @@ struct WatchPill: View {
     var identifier = ""
     let action: () -> Void
 
+    var body: some View {
+        Button(action: action) {
+            WatchPillLabel(title: title, icon: icon, kind: kind, isSmall: isSmall, expands: expands)
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : WatchDesignMetrics.disabledOpacity)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// The look of a pill without the button, for the Write pill, which is the label of a system `TextFieldLink`.
+struct WatchPillLabel: View {
+    let title: String
+    var icon: JarvisIconName?
+    var kind: WatchPill.Kind = .plain
+    var isSmall = false
+    var expands = true
+
     private var fill: Color {
         switch kind {
         case .go: WatchColor.accent
@@ -81,25 +102,52 @@ struct WatchPill: View {
     }
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: WatchDesignMetrics.gap) {
-                if let icon {
-                    JarvisIcon(icon).font(WatchFonts.icon(small: isSmall))
-                }
-                Text(title).watchType(.pill).lineLimit(1).minimumScaleFactor(0.7)
+        HStack(spacing: WatchDesignMetrics.gap) {
+            if let icon {
+                JarvisIcon(icon).font(WatchFonts.icon(small: isSmall))
             }
-            .foregroundStyle(foreground)
-            .padding(.horizontal, WatchDesignMetrics.gap)
-            .frame(maxWidth: expands ? .infinity : nil)
-            .frame(height: isSmall ? WatchDesignMetrics.smallPillHeight : WatchDesignMetrics.pillHeight)
-            .background(fill, in: Capsule())
-            .contentShape(Capsule())
+            Text(title).watchType(.pill).lineLimit(1).minimumScaleFactor(0.7)
         }
-        .buttonStyle(.plain)
+        .foregroundStyle(foreground)
+        .padding(.horizontal, WatchDesignMetrics.gap)
+        .frame(maxWidth: expands ? .infinity : nil)
+        .frame(height: isSmall ? WatchDesignMetrics.smallPillHeight : WatchDesignMetrics.pillHeight)
+        .background(fill, in: Capsule())
+        .contentShape(Capsule())
+    }
+}
+
+/// Write: opens the system input (keyboard, Scribble or dictation) and hands back what was written. Cancel hands
+/// back nothing, and nothing is sent from here.
+struct WatchWriteLink<Label: View>: View {
+    var isEnabled = true
+    let identifier: String
+    let write: (String) -> Void
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        TextFieldLink(prompt: Text("Message")) {
+            label()
+        } onSubmit: { text in
+            WatchActiveWork.shared.writingEnded()
+            write(text)
+        }
+        .buttonStyle(WatchWritePressStyle())
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1 : WatchDesignMetrics.disabledOpacity)
-        .accessibilityLabel(title)
+        .accessibilityLabel("Write")
         .accessibilityIdentifier(identifier)
+    }
+}
+
+/// `TextFieldLink` reports neither opening nor Cancel, so its press is what holds the idle return.
+private struct WatchWritePressStyle: ButtonStyle { // design-guard: allow ButtonStyle — the press is the only sign that the system input is opening
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? WatchDesignMetrics.pressedOpacity : 1)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed { WatchActiveWork.shared.writingBegan() }
+            }
     }
 }
 
@@ -132,21 +180,6 @@ struct WatchRoundButton: View {
     }
 }
 
-/// The 30 pt round accent button at the top left of Home that opens "Start a chat". It is a label: put it in a
-/// `NavigationLink` with `.buttonStyle(.plain)`.
-struct WatchChatButtonLabel: View {
-    var body: some View {
-        JarvisIcon(.ellipsisBubble)
-            .font(WatchFonts.icon(small: true))
-            .foregroundStyle(WatchColor.onAccent)
-            .frame(width: WatchDesignMetrics.chatButton, height: WatchDesignMetrics.chatButton)
-            .background(WatchColor.accent, in: Circle())
-            .frame(minWidth: WatchDesignMetrics.chatButton + WatchDesignMetrics.gap,
-                   minHeight: WatchDesignMetrics.chatButton + WatchDesignMetrics.gap)
-            .contentShape(Rectangle())
-    }
-}
-
 // MARK: - Rows, cards and labels
 
 /// A row on the surface colour: at least 38 pt tall, with its content set by the screen. Wrap it in a `Button` or
@@ -164,9 +197,8 @@ struct WatchRow<Content: View>: View {
     }
 }
 
-/// A card: the "Now" card sits on the accent tint, the Training card on the raised surface.
+/// A card on the raised surface.
 struct WatchCard<Content: View>: View {
-    var fill: Color = WatchColor.surfaceRaised
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -175,7 +207,7 @@ struct WatchCard<Content: View>: View {
             .padding(.horizontal, WatchDesignMetrics.cardPaddingHorizontal)
             .padding(.bottom, WatchDesignMetrics.cardPaddingBottom)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(fill, in: RoundedRectangle(cornerRadius: WatchDesignMetrics.cardRadius))
+            .background(WatchColor.surfaceRaised, in: RoundedRectangle(cornerRadius: WatchDesignMetrics.cardRadius))
     }
 }
 
@@ -343,11 +375,13 @@ struct WatchStateView: View {
                 JarvisIcon(icon).font(WatchFonts.icon()).foregroundStyle(WatchColor.inkMuted)
             }
             Text(title).watchType(.state).foregroundStyle(WatchColor.ink).multilineTextAlignment(.center)
-            if let message {
-                Text(message).watchType(.caption).foregroundStyle(WatchColor.inkMuted).multilineTextAlignment(.center)
-            }
+            // Retry and the other actions come straight under the title, so they sit on the first screen of a small
+            // Watch; the explanation follows below them (#2389: Retry was below the fold on Agenda and Home offline).
             ForEach(Array(actions.enumerated()), id: \.offset) { _, action in
                 WatchPill(title: action.title, icon: action.icon, kind: action.kind, action: action.run)
+            }
+            if let message {
+                Text(message).watchType(.caption).foregroundStyle(WatchColor.inkMuted).multilineTextAlignment(.center)
             }
         }
         .frame(maxWidth: .infinity)

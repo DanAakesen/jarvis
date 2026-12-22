@@ -2,8 +2,34 @@ import Foundation
 
 public enum JarvisWidgetTopic: String, Sendable {
     case gym, factory, notes, home, agenda, voice, chat
+    /// The GitHub-backed delivery overview of the Factory (#2688); a tap opens the Software Factory page.
+    case delivery
+    /// The Home briefing: the Lock Screen widget glances at its current message and opens that message in the app.
+    case briefing
     /// Opens Home straight into Dictate (#2301): the Dictate widget and Control Centre control.
     case dictate
+}
+
+/// What a widget, Lock Screen circle or control that starts Voice or Dictate shows: the word and the glyph of the
+/// button it stands for in the app, so it says what it starts. Voice is the composer's waveform, Dictate is Home's
+/// Dictate button; the microphone is never Voice's (build 189 drew it on the Voice control). Other topics have none.
+public extension JarvisWidgetTopic {
+    var launcherTitle: JarvisWidgetCopy? {
+        switch self {
+        case .voice: .voice
+        case .dictate: .dictate
+        default: nil
+        }
+    }
+
+    /// The SF Symbol name; `JarvisIconName` holds the same spelling.
+    var launcherSymbol: String? {
+        switch self {
+        case .voice: "waveform"
+        case .dictate: "waveform.badge.plus"
+        default: nil
+        }
+    }
 }
 
 /// The widgets, by identifier. The raw value is the WidgetKind `kind`: the first fourteen keep the names installed
@@ -30,14 +56,19 @@ public enum JarvisWidgetKind: String, CaseIterable, Sendable {
     case lockTalk = "jarvis.widget.lock.talk"
     case dictateSmall = "jarvis.widget.dictate.small"
     case lockDictate = "jarvis.widget.lock.dictate"
+    case deliverySmall = "jarvis.widget.delivery.small"
+    case deliveryMedium = "jarvis.widget.delivery.medium"
 
     public var topic: JarvisWidgetTopic {
         switch self {
         case .gymSteps, .gymWorkouts, .gymMedium, .gymLarge: .gym
         case .factoryStatus, .factoryDone, .factoryMedium, .factoryLarge, .lockFactory: .factory
+        case .deliverySmall, .deliveryMedium: .delivery
         case .notesSmall, .notesMedium, .notesLarge, .lockTasks: .notes
         case .homeSmall, .homeMedium, .homeLarge: .home
-        case .agendaSmall, .lockUpNext: .agenda
+        case .agendaSmall: .agenda
+        // The kind string is unchanged, so widgets already placed keep their place and now show the Home briefing.
+        case .lockUpNext: .briefing
         case .lockTalk: .voice
         case .dictateSmall, .lockDictate: .dictate
         }
@@ -58,7 +89,7 @@ public enum JarvisWidgetPolicy {
     public static func refreshInterval(_ topic: JarvisWidgetTopic) -> TimeInterval {
         switch topic {
         case .gym: 30 * 60
-        case .factory, .notes, .home, .agenda, .voice, .chat, .dictate: 15 * 60
+        case .factory, .notes, .home, .agenda, .briefing, .voice, .chat, .dictate, .delivery: 15 * 60
         }
     }
 
@@ -72,6 +103,7 @@ public enum JarvisWidgetPolicy {
         topic: JarvisWidgetTopic,
         generatedAt: (Value) -> Date,
         isEmpty: (Value) -> Bool,
+        isStale: (Value) -> Bool = { _ in false },
         now: Date
     ) -> JarvisWidgetViewState<Value> {
         guard let value = section.value else {
@@ -83,7 +115,7 @@ public enum JarvisWidgetPolicy {
         }
         if isEmpty(value) && section.status == .ok { return .empty }
         let aged = now.timeIntervalSince(generatedAt(value)) >= staleAfter(topic)
-        return .content(value, isStale: aged || section.status == .error || section.status == .offline)
+        return .content(value, isStale: aged || isStale(value) || section.status == .error || section.status == .offline)
     }
 }
 
@@ -100,7 +132,8 @@ public struct JarvisWidgetEntry: Equatable, Sendable {
     public var notes: JarvisWidgetViewState<JarvisNotesWidgetData>
     public var home: JarvisWidgetViewState<JarvisHomeWidgetData>
     public var agenda: JarvisWidgetViewState<JarvisAgendaWidgetData> = .loading
-
+    public var briefing: JarvisWidgetViewState<JarvisHomeBriefingWidgetData> = .loading
+    public var delivery: JarvisWidgetViewState<JarvisDeliveryWidgetData> = .loading
     public init(
         date: Date,
         language: JarvisAppLanguage,
@@ -153,6 +186,8 @@ public enum JarvisWidgetTimeline {
                 )
                 result.composition = missing ? .loading : .error
                 result.agenda = missing ? .loading : .error
+                result.briefing = missing ? .loading : .error
+                result.delivery = missing ? .loading : .error
                 return result
             }
             var notes = snapshot.notes
@@ -163,14 +198,21 @@ public enum JarvisWidgetTimeline {
                 gym: JarvisWidgetPolicy.resolve(
                     snapshot.gym, topic: .gym, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
                 ),
+                // An old or unchecked "nothing" is not an empty state: the widget draws it with its "As of" time.
                 factory: JarvisWidgetPolicy.resolve(
-                    snapshot.factory, topic: .factory, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
+                    snapshot.factory, topic: .factory, generatedAt: \.generatedAt,
+                    isEmpty: {
+                        $0.isEmpty && $0.isStale != true
+                            && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.factory)
+                    },
+                    isStale: { $0.isStale == true }, now: date
                 ),
                 notes: JarvisWidgetPolicy.resolve(
                     notes, topic: .notes, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
                 ),
                 home: JarvisWidgetPolicy.resolve(
-                    snapshot.home, topic: .home, generatedAt: \.generatedAt, isEmpty: { _ in false }, now: date
+                    snapshot.home, topic: .home, generatedAt: \.generatedAt, isEmpty: { _ in false },
+                    isStale: { $0.isStale == true }, now: date
                 )
             )
             result.composition = JarvisWidgetPolicy.resolve(snapshot.composition, topic: .gym, generatedAt: \.generatedAt,
@@ -178,6 +220,13 @@ public enum JarvisWidgetTimeline {
             // A day without entries is still an answer ("Nothing planned"), not missing data.
             result.agenda = JarvisWidgetPolicy.resolve(snapshot.agenda, topic: .agenda, generatedAt: \.generatedAt,
                                                       isEmpty: { _ in false }, now: date)
+            result.briefing = JarvisHomeBriefingWidgetData.resolve(snapshot.homeBriefing, now: date)
+            // An old or unchecked "nothing" is not an empty state: the widget draws it with its "As of" time.
+            result.delivery = JarvisWidgetPolicy.resolve(snapshot.delivery, topic: .delivery, generatedAt: \.generatedAt,
+                                                        isEmpty: {
+                $0.isEmpty && !$0.isStale
+                    && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.delivery)
+            }, now: date)
             let daily = JarvisWidgetPolicy.resolve(snapshot.gym, topic: .gym, generatedAt: \.generatedAt,
                                                   isEmpty: { $0.dayActivity == nil }, now: date)
             if case let .content(gym, stale) = daily, calendar.isDate(gym.lastDay, inSameDayAs: date) {
@@ -202,6 +251,8 @@ public enum JarvisWidgetTimeline {
             if [.notes, .home].contains(topic), let date = snapshot.notes.value?.generatedAt { generated.append((date, .notes)) }
             if topic == .home, let date = snapshot.home.value?.generatedAt { generated.append((date, .home)) }
             if [.agenda, .home].contains(topic), let date = snapshot.agenda.value?.generatedAt { generated.append((date, .agenda)) }
+            if topic == .briefing, let date = snapshot.homeBriefing.value?.generatedAt { generated.append((date, .briefing)) }
+            if topic == .delivery, let date = snapshot.delivery.value?.generatedAt { generated.append((date, .delivery)) }
         }
         let staleDates = generated
             .map { $0.date.addingTimeInterval(JarvisWidgetPolicy.staleAfter($0.topic)) }
@@ -217,6 +268,10 @@ public enum JarvisWidgetTimeline {
             transitions.formUnion(Set(moments).sorted().prefix(8))
             if let midnight = calendar.dateInterval(of: .day, for: now)?.end { transitions.insert(midnight) }
         }
+        // The Home briefing moves to the next message in server order the moment one expires, without waiting for a refresh.
+        if topic == .briefing, let entries = snapshot?.homeBriefing.value?.entries {
+            transitions.formUnion(entries.map(\.expiresAt).filter { $0 > now })
+        }
         let dates = [now] + transitions.sorted()
         return JarvisWidgetTimelinePlan(
             entries: dates.map(entry(at:)),
@@ -226,7 +281,8 @@ public enum JarvisWidgetTimeline {
 }
 
 /// The link a widget tap carries (`widgetURL`) and the app page it opens. The scheme is only ever handled by the
-/// app's own `onOpenURL`; it carries no data beyond the topic.
+/// app's own `onOpenURL`; it carries no data beyond the topic, except a Home briefing tap, which names one message by
+/// its id and revision (never its text).
 public enum JarvisWidgetLink {
     public static let scheme = "jarvis-widget"
 
@@ -239,9 +295,11 @@ public enum JarvisWidgetLink {
         switch topic {
         case .gym: return .health
         case .factory: return .softwareFactory
+        case .delivery: return .softwareFactory
         case .notes: return .notes
         case .home: return .today
         case .agenda: return .calendar
+        case .briefing: return .today
         case .voice: return .voice
         case .chat: return .chat
         case .dictate: return .today

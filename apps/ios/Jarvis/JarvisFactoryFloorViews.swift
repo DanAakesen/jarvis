@@ -215,6 +215,11 @@ struct FactoryFloorView: View {
     @Binding var expandedTaskID: String?
     let onNewTask: () -> Void
     let onClearFilters: () -> Void
+    var delivery: FactoryOverview?
+    var deliveryIsLastAvailable = false
+    /// The overview could not be read and there is no earlier copy, so what GitHub knows is unknown, not empty.
+    var deliveryUnavailable = false
+    var onOpenTask: (String) -> Void = { _ in }
     @Environment(\.jarvisTheme) private var theme
 
     private var copy: JarvisFactoryCopy { context.copy }
@@ -240,7 +245,7 @@ struct FactoryFloorView: View {
                 ),
                 FactoryKpiCell(
                     id: "needs", label: "Needs you", value: "\(summary.needsYou)",
-                    detail: "\(summary.failing) failing", isAlert: summary.failing > 0
+                    detail: "\(summary.failing) failing", isAlert: summary.needsYou > 0
                 ),
                 FactoryKpiCell(
                     id: "merged", label: "Merged today", value: "\(summary.mergedToday)", detail: "Deploying —"
@@ -273,6 +278,17 @@ struct FactoryFloorView: View {
                 }
                 let hidden = every.needsYou.count - shown.needsYou.count
                 if hidden > 0 { FactoryHiddenNeedsLine(count: hidden, onClear: onClearFilters) }
+            }
+            if let delivery {
+                FactoryDeliveryView(
+                    overview: delivery, isLastAvailable: deliveryIsLastAvailable, copy: copy, onOpenTask: onOpenTask
+                )
+            } else if deliveryUnavailable {
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                    JarvisGroupHeading(title: "Delivery")
+                    FactoryQuietLine(text: "Delivery is unavailable. Pull to refresh.")
+                }
+                .accessibilityIdentifier("factory.delivery.unavailable")
             }
         }
     }

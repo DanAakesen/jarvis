@@ -19,14 +19,16 @@ struct JarvisNoteFindMatch: Equatable {
 /// A failed save keeps the text on the phone and says so with Retry. Another change to the same note opens the same
 /// comparison the sheet editor uses.
 struct JarvisNotePageView: View {
-    enum Field: Hashable { case title, body(UUID), find }
+    typealias Field = JarvisNoteEditorField
 
     enum SaveState: Equatable {
         case idle, saving, saved(Date), failed, needsTitle
+        /// The server refused the text itself; it stays on the page and on this phone until the owner changes it.
+        case refused
     }
 
     enum PageSheet: Identifiable {
-        case tools, move, properties, attach
+        case tools, move, properties, links, attach
         case linkPicker(embed: Bool)
         case tag(String)
 
@@ -35,6 +37,7 @@ struct JarvisNotePageView: View {
             case .tools: "tools"
             case .move: "move"
             case .properties: "properties"
+            case .links: "links"
             case .attach: "attach"
             case let .linkPicker(embed): embed ? "embed" : "link"
             case let .tag(name): "tag-" + name
@@ -66,6 +69,11 @@ struct JarvisNotePageView: View {
     @State var saveState = SaveState.idle
     @State var saving = false
     @State var autosaveTick = 0
+    /// The text the server refused. Exactly this text is not sent again by autosave, Back, a restart or the background
+    /// resend: the draft keeps it, so a reopened page holds it too. An edit or the owner's own Try again sends it.
+    @State var held: JarvisNoteHeldText?
+    /// Set by the owner's Try again on a refusal: the next save sends the refused text once more.
+    @State var retryingRefused = false
     @State var conflict: VaultNote?
     /// The server version the owner chose to keep editing against: the same conflict is not raised again for it.
     @State var heldConflictSha: String?
@@ -85,6 +93,9 @@ struct JarvisNotePageView: View {
     @State var confirmingDelete = false
     @State var busy = false
     @State var deleted = false
+    @State var loadedGraph: KnowledgeGraph?
+
+    var activeGraph: KnowledgeGraph? { graph ?? loadedGraph }
     @State var forcesKeyboardBar = false
     /// The key of this page's draft file: the note's file, or `new-` and an id for a note the server does not have yet.
     @State var draftKey: String
@@ -120,21 +131,35 @@ struct JarvisNotePageView: View {
             let sameBase = note.sha == draft.baseVersion
             let base = sameBase ? note : VaultNote(path: note.path, content: saved.baseContent ?? "", sha: draft.baseVersion ?? "", url: note.url)
             let parts = JarvisNoteParts(saved.content)
+            let blocks = JarvisMarkdownBlock.parse(parts.body)
+            let title = parts.displayedTitle(path: note.path)
             _parts = State(initialValue: parts)
-            _blocks = State(initialValue: JarvisMarkdownBlock.parse(parts.body))
-            _draftTitle = State(initialValue: parts.displayedTitle(path: note.path))
+            _blocks = State(initialValue: blocks)
+            _draftTitle = State(initialValue: title)
             _folder = State(initialValue: note.path.split(separator: "/").dropLast().joined(separator: "/"))
             _baseline = State(initialValue: note.content == saved.content ? note : base)
             _conflict = State(initialValue: sameBase || note.content == saved.content ? nil : note)
+            // A draft that still holds the text the server refused comes back held and says Refused, in the page's own
+            // form of that text, so the editor's tidying of it is not taken for an edit. One that waits for the owner
+            // for another reason, such as a note that is gone, has no refused text and is not called Refused.
+            let hold = saved.isHeld(isNew: false)
+                ? Self.pageText(parts: parts, blocks: blocks, title: title, path: note.path) : nil
+            _held = State(initialValue: hold)
+            _saveState = State(initialValue: hold == nil ? .idle : .refused)
         } else if initial == nil, let saved, draft?.isNew == true {
             let parts = JarvisNoteParts(newTitle: saved.title, body: saved.content)
+            let blocks = JarvisMarkdownBlock.parse(saved.content)
             _parts = State(initialValue: parts)
-            _blocks = State(initialValue: JarvisMarkdownBlock.parse(saved.content))
+            _blocks = State(initialValue: blocks)
             _draftTitle = State(initialValue: saved.title)
             _folder = State(initialValue: saved.folder)
             _baseline = State(initialValue: nil)
             _unconfirmedCreate = State(initialValue: saved.path)
             _restoredCreate = State(initialValue: saved.path)
+            let hold = saved.isHeld(isNew: true)
+                ? Self.pageText(parts: parts, blocks: blocks, title: saved.title, path: nil) : nil
+            _held = State(initialValue: hold)
+            _saveState = State(initialValue: hold == nil ? .idle : .refused)
         } else if let note = initial {
             let parts = JarvisNoteParts(note.content)
             _parts = State(initialValue: parts)
@@ -154,6 +179,25 @@ struct JarvisNotePageView: View {
     // MARK: Draft
 
     var bodyText: String { JarvisMarkdownBlock.document(blocks) }
+
+    /// The page's text as its draft stores it, the form a refusal is held in.
+    var heldText: JarvisNoteHeldText {
+        Self.pageText(parts: parts, blocks: blocks, title: draftTitle, path: baseline?.path)
+    }
+
+    /// A new note (`path` nil): its title and the text under it. An existing note: its whole file text, as `draftContent`
+    /// builds it.
+    static func pageText(parts: JarvisNoteParts, blocks: [JarvisMarkdownBlock], title: String,
+                         path: String?) -> JarvisNoteHeldText {
+        let body = JarvisMarkdownBlock.document(blocks)
+        guard let path else { return JarvisNoteHeldText(isNew: true, title: title, content: body) }
+        var parts = parts
+        parts.body = body
+        return JarvisNoteHeldText(isNew: false, title: title, content: parts.content(editedTitle: title, path: path))
+    }
+
+    /// The page still holds exactly the text the server refused.
+    var isHeld: Bool { held != nil && held == heldText }
 
     var draftContent: String {
         var parts = self.parts
@@ -209,7 +253,7 @@ struct JarvisNotePageView: View {
     }
 
     func focusBody() {
-        if let id = activeBlock ?? blocks.first(where: { $0.table == nil })?.id { focus = .body(id) }
+        if let id = activeBlock ?? blocks.first(where: \.isText)?.id { focus = .body(id) }
     }
 
     // MARK: Body
@@ -249,6 +293,7 @@ struct JarvisNotePageView: View {
         }
         .task {
             if !isDirty { dropDraft() }
+            if activeGraph == nil { loadedGraph = try? await client.graph() }
             if let path = baseline?.path { await JarvisSharedNotes.shared.change(.visit(path), client: client) }
             if baseline == nil, !draftStored {
                 try? await Task.sleep(for: .milliseconds(300))
@@ -273,7 +318,7 @@ struct JarvisNotePageView: View {
             visible = true
             JarvisDraftStore.shared.claim(.note, key: draftKey)
         }
-        .sheet(item: $sheet) { presented in sheetContent(presented) }
+        .sheet(item: $sheet) { presented in sheetContent(presented).jarvisTypeBoundary() }
         .sheet(item: $conflict) { latest in
             JarvisNoteConflictSheet(
                 copy: copy, draft: draftContent, latest: latest,
@@ -295,69 +340,23 @@ struct JarvisNotePageView: View {
     }
 
     private var page: some View {
-        let palette = design.palette
-        return ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    TextField(
-                        copy.titleField, text: titleBinding,
-                        prompt: Text(copy.titleField).foregroundColor(palette.inkFaint), axis: .vertical
-                    )
-                    .jarvisType(.title)
-                    .foregroundStyle(palette.ink)
-                    .tint(palette.accent)
-                    .lineLimit(1...4)
-                    .focused($focus, equals: .title)
-                    .submitLabel(.next)
-                    .onSubmit { focusBody() }
-                    .padding(.horizontal, theme.spacing.large)
-                    .accessibilityIdentifier("editor.title")
-                    ForEach($blocks) { $block in
-                        if block.table != nil {
-                            JarvisNoteTableGrid(block: $block)
-                                .padding(.horizontal, theme.spacing.large)
-                        } else {
-                            JarvisNoteBodyEditor(
-                                text: $block.text, selection: $selections[block.id],
-                                focused: Binding(get: { focus == .body(block.id) }, set: { editing in
-                                    if editing { focus = .body(block.id) }
-                                    else if focus == .body(block.id) { focus = nil }
-                                }),
-                                label: copy.contentField, findMarks: marks(for: block.id),
-                                allowsCheckboxTap: conflict == nil
-                            )
-                            .focused($focus, equals: .body(block.id))
-                            .frame(minHeight: blocks.count == 1 ? 150 : 44, alignment: .top)
-                            .padding(.horizontal, theme.spacing.medium)
-                            .id(block.id)
-                        }
-                    }
-                }
-                .padding(.bottom, NoteSpace.s6)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: find) { _, _ in
-                if let match = currentMatch { withAnimation { proxy.scrollTo(match.block, anchor: .center) } }
-            }
-        }
-        .overlay(alignment: .bottom) { toastView }
+        JarvisNoteDocumentScroll(
+            client: client, copy: copy, notePath: baseline?.path,
+            title: titleBinding, blocks: $blocks, selections: $selections,
+            focus: $focus, find: find, currentMatchBlock: currentMatch?.block,
+            allowsCheckboxTap: conflict == nil,
+            marksForBlock: { marks(for: $0) },
+            onSubmitTitle: { focusBody() },
+            onRemovePicture: { removePicture($0) },
+            toast: $toast
+        )
     }
 
     // MARK: Header and footer
 
     private var headerInfo: some View {
-        let palette = design.palette
-        return JarvisHeaderInfo {
-            HStack(spacing: 8) {
-                Text(locationText)
-                    .font(JarvisFont.font(size: 12.5)).foregroundStyle(palette.inkFaint)
-                    .lineLimit(1).truncationMode(.head)
-                Spacer(minLength: 8)
-                freshness
-            }
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.vertical, theme.spacing.small)
-        }
+        let state = headerFreshness
+        return JarvisNotePageHeader(location: locationText, freshnessState: state.state, freshnessText: state.text)
     }
 
     private var locationText: String {
@@ -367,112 +366,47 @@ struct JarvisNotePageView: View {
         return path.replacingOccurrences(of: "/", with: " / ")
     }
 
-    @ViewBuilder
-    private var freshness: some View {
+    private var headerFreshness: (state: JarvisFreshnessState, text: String) {
         switch saveState {
-        case .saving: JarvisFreshness(state: .partial, text: "Saving")
-        case let .saved(date): JarvisFreshness(state: .live, text: copy.savedAt(date.formatted(.dateTime.hour().minute())))
-        case .failed: JarvisFreshness(state: .failed, text: draftStored ? copy.waitingToBeSent : "Not saved")
-        case .needsTitle: JarvisFreshness(state: .stale, text: "Add a title")
+        case .saving: return (.partial, copy.saving)
+        case let .saved(date): return (.live, copy.savedAt(date.formatted(.dateTime.hour().minute())))
+        case .failed: return (.failed, draftStored ? copy.waitingToBeSent : "Not saved")
+        case .refused: return (.failed, copy.refusedState)
+        case .needsTitle: return (.stale, "Add a title")
         case .idle:
-            if draftStored { JarvisFreshness(state: .stale, text: copy.waitingToBeSent) }
-            else if baseline == nil { JarvisFreshness(state: .stale, text: "Not saved yet") }
-            else { JarvisFreshness(state: .live, text: copy.saved) }
+            if draftStored { return (.stale, copy.waitingToBeSent) }
+            if baseline == nil { return (.stale, "Not saved yet") }
+            return (.live, copy.saved)
         }
     }
 
-    @ViewBuilder
-    private var footer: some View {
-        if find != nil {
-            findBar
-        } else if keyboard.isVisible || forcesKeyboardBar {
-            JarvisNoteKeyboardBar(
-                layout: tools, lit: litTools, onTool: { apply($0) },
-                onCustomise: { sheet = .tools }, onHide: { focus = nil }
-            )
-        } else {
-            navigationBar
-        }
-    }
-
-    private var navigationBar: some View {
-        JarvisFloatingBar(isHug: true, showsSearch: false) {
-            JarvisFloatingBarButton(
-                title: copy.notes, systemImage: "chevron.left", showsTitle: true, identifier: "note.back"
-            ) { Task { await close() } }
-            JarvisFloatingBarSeparator()
-            JarvisFloatingBarButton(
-                title: isPinned ? copy.unpin : copy.pin, systemImage: isPinned ? "pin.fill" : "pin",
-                isExpanded: isPinned, identifier: "note.pin"
-            ) { togglePin() }
-            .disabled(baseline == nil)
-            moreMenu
-        }
-        .padding(.bottom, theme.spacing.small)
-    }
-
-    private var moreMenu: some View {
-        let palette = design.palette
-        return Menu {
-            Button { startFind() } label: { Label(copy.findInNote, systemImage: "magnifyingglass") }
-            Button { focus = .title } label: { Label(copy.rename, systemImage: "pencil") }
-            Button { sheet = .move } label: { Label(copy.moveToFolder, systemImage: "folder") }
-                .disabled(baseline == nil)
-            Button { Task { await duplicate() } } label: { Label(copy.duplicate, systemImage: "plus.square.on.square") }
-                .disabled(baseline == nil)
-            Button { sheet = .properties } label: { Label(copy.properties, systemImage: "info.circle") }
-            if draftStored {
-                Button(role: .destructive) { confirmingDiscard = true } label: {
-                    Label(copy.discardChanges, systemImage: "arrow.uturn.backward")
-                }
-            }
-            Divider()
-            Button(role: .destructive) { confirmingDelete = true } label: {
-                Label(copy.deleteAction, systemImage: "trash")
-            }
-            .disabled(baseline == nil)
-        } label: {
-            Image(systemName: JarvisNoteGlyph.more)
-                .font(JarvisFont.font(size: 15, weight: .regular))
-                .foregroundStyle(palette.inkMuted)
-                .padding(.horizontal, NoteSpace.s3)
-                .frame(minWidth: NoteSize.touch, minHeight: NoteSize.control)
-                .frame(minHeight: JarvisShellMetrics.touch)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(copy[.more])
-        .accessibilityIdentifier("note.more")
-        // On the menu in the bar at the bottom, so its choices open by it. On the whole page they could open at the
-        // top of the screen (build 188).
-        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
-            Button(copy.discardChanges, role: .destructive) { discardChanges() }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text(copy.discardChangesMessage)
-        }
-        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button(copy[.deleteNote], role: .destructive) { Task { await deleteNote() } }
-            Button(copy.cancel, role: .cancel) {}
-        } message: {
-            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
-        }
-    }
-
-    @ViewBuilder
-    var toastView: some View {
-        if let toast {
-            JarvisToast(text: toast.text, actionTitle: toast.actionTitle, action: toast.action.map { action in
-                { self.toast = nil; action() }
-            })
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, NoteSpace.s2)
-            .transition(.opacity)
-            .task(id: toast.id) {
-                try? await Task.sleep(for: .seconds(6))
-                if !Task.isCancelled, self.toast?.id == toast.id { self.toast = nil }
-            }
-        }
+    private var footer: JarvisNotePageFooter {
+        let total = find == nil ? 0 : findMatches.count
+        let position = min(find?.index ?? 0, max(total - 1, 0)) + 1
+        let query = Binding(get: { find?.query ?? "" }, set: { find = JarvisNoteFind(query: $0, index: 0) })
+        return JarvisNotePageFooter(
+            copy: copy, noteTitle: noteTitle, backTitle: copy.notes,
+            isFinding: find != nil, findQuery: query, findPosition: position, findTotal: total,
+            focus: $focus,
+            showsKeyboardBar: keyboard.isVisible || forcesKeyboardBar,
+            tools: tools, litTools: litTools,
+            isPinned: isPinned, hasBaseline: baseline != nil, closing: closing,
+            isHeld: isHeld, draftStored: draftStored,
+            linkedCount: JarvisNoteEditingSupport.linkedCount(path: baseline?.path, in: activeGraph),
+            confirmingDiscard: $confirmingDiscard, confirmingDelete: $confirmingDelete,
+            onStepFind: { stepFind($0) }, onCloseFind: { endFind() },
+            onClose: { Task { await close() } },
+            onTool: { apply($0) }, onCustomiseTools: { sheet = .tools },
+            onHideKeyboard: { focus = nil },
+            onTogglePin: { togglePin() },
+            onFind: { startFind() }, onLinkedNotes: { sheet = .links },
+            onRename: { focus = .title },
+            onMove: { sheet = .move }, onDuplicate: { Task { await duplicate() } },
+            onProperties: { sheet = .properties },
+            onRetryRefused: { retryRefused() },
+            onDiscard: { discardChanges() },
+            onDelete: { Task { await deleteNote() } }
+        )
     }
 
     func showToast(_ text: String, actionTitle: String? = nil, action: (() -> Void)? = nil) {
@@ -514,7 +448,7 @@ struct JarvisNotePageView: View {
             guard blockedReason(leaving: leaving) == nil else { return false }
             await save(leaving: leaving, explicit: explicit)
             switch saveState {
-            case .failed, .needsTitle: return false
+            case .failed, .needsTitle, .refused: return false
             default: break
             }
         }
@@ -540,6 +474,19 @@ struct JarvisNotePageView: View {
             )
         case .properties:
             JarvisNotePropertiesSheet(copy: copy, info: propertiesInfo, onTag: { sheet = .tag($0) }, onClose: { sheet = nil })
+        case .links:
+            let linked = JarvisNoteEditingSupport.connectionsSections(path: baseline?.path, in: activeGraph, copy: copy)
+            JarvisConnectionsSheet(
+                copy: copy, title: copy[.linkedNotes],
+                sections: linked.sections,
+                emptyText: activeGraph == nil ? copy[.graphUnavailable] : copy[.noConnections],
+                showsEmptyForAll: linked.showsEmptyForAll,
+                onOpen: { path in
+                    sheet = nil
+                    onOpen(path)
+                },
+                onClose: { sheet = nil }
+            )
         case let .tag(name):
             JarvisNoteTagsSheet(client: client, copy: copy, initialTag: name, onOpen: { path in
                 sheet = nil
@@ -548,17 +495,281 @@ struct JarvisNotePageView: View {
         case .attach:
             JarvisNoteAttachSheet(
                 client: client, copy: copy, notePath: baseline?.path, content: bodyText,
-                onInsert: { insertAtCursor($0) }, onClose: { sheet = nil }
+                onInsert: { insertPicture($0) }, onClose: { sheet = nil }
             )
         case let .linkPicker(embed):
             JarvisNoteLinkPickerSheet(
-                copy: copy, graph: graph, embed: embed, excluding: baseline?.path,
+                copy: copy, graph: activeGraph, embed: embed, excluding: baseline?.path,
                 onPick: { path in
                     sheet = nil
                     insertAtCursor((embed ? "![[" : "[[") + (path as NSString).deletingPathExtension + "]]")
                 },
                 onClose: { sheet = nil }
             )
+        }
+    }
+}
+
+/// The open-note bottom footer passed to `JarvisPageChromeScaffold`. Keeping the switcher and each footer branch as
+/// small concrete views keeps both the erased scaffold boundary and every catalogued body type safely below the
+/// phone's view-type size limits (#2454).
+struct JarvisNotePageFooter: View {
+    let copy: JarvisNotesCopy
+    let noteTitle: String
+    var backTitle: String
+    let isFinding: Bool
+    @Binding var findQuery: String
+    let findPosition: Int
+    let findTotal: Int
+    var focus: FocusState<JarvisNoteEditorField?>.Binding
+    let showsKeyboardBar: Bool
+    let tools: JarvisNoteToolLayout
+    let litTools: Set<JarvisNoteTool>
+    let isPinned: Bool
+    let hasBaseline: Bool
+    let closing: Bool
+    let isHeld: Bool
+    let draftStored: Bool
+    var linkedCount: Int?
+    var showsSaveAction = false
+    var isSaving = false
+    var isSaveDisabled = false
+    @Binding var confirmingDiscard: Bool
+    @Binding var confirmingDelete: Bool
+    let onStepFind: (Int) -> Void
+    let onCloseFind: () -> Void
+    let onClose: () -> Void
+    let onTool: (JarvisNoteTool) -> Void
+    let onCustomiseTools: () -> Void
+    let onHideKeyboard: () -> Void
+    let onTogglePin: () -> Void
+    let onFind: () -> Void
+    var onLinkedNotes: (() -> Void)?
+    let onRename: () -> Void
+    let onMove: () -> Void
+    var onDuplicate: (() -> Void)?
+    let onProperties: () -> Void
+    let onRetryRefused: () -> Void
+    let onDiscard: () -> Void
+    let onDelete: () -> Void
+    var onSave: (() -> Void)?
+
+    var body: some View {
+        Group {
+            if isFinding {
+                JarvisNoteFindBar(
+                    copy: copy, query: $findQuery, position: findPosition, total: findTotal,
+                    focus: focus, onStep: onStepFind, onClose: onCloseFind
+                )
+            } else if showsKeyboardBar {
+                JarvisNoteKeyboardBar(
+                    layout: tools, lit: litTools,
+                    showsSaveAction: showsSaveAction, saveTitle: copy.save,
+                    isSaving: isSaving, isSaveDisabled: isSaveDisabled,
+                    onTool: onTool, onCustomise: onCustomiseTools,
+                    onHide: onHideKeyboard, onSave: onSave
+                )
+            } else {
+                JarvisNoteActionBar(
+                    copy: copy, noteTitle: noteTitle, backTitle: backTitle, tools: tools, litTools: litTools,
+                    isPinned: isPinned, hasBaseline: hasBaseline, closing: closing,
+                    isHeld: isHeld, draftStored: draftStored, linkedCount: linkedCount,
+                    showsSaveAction: showsSaveAction, isSaving: isSaving, isSaveDisabled: isSaveDisabled,
+                    confirmingDiscard: $confirmingDiscard, confirmingDelete: $confirmingDelete,
+                    onClose: onClose, onTool: onTool, onCustomiseTools: onCustomiseTools,
+                    onTogglePin: onTogglePin, onFind: onFind, onLinkedNotes: onLinkedNotes,
+                    onRename: onRename, onMove: onMove, onDuplicate: onDuplicate,
+                    onProperties: onProperties, onRetryRefused: onRetryRefused,
+                    onDiscard: onDiscard, onDelete: onDelete, onSave: onSave
+                )
+            }
+        }
+        // Solid surface (matching `JarvisNotesArea+Chrome`), so body text scrolling beneath the open-note action,
+        // keyboard and find bars cannot be read through the tools in light or dark themes.
+        .environment(\.jarvisFloatingBarOpaque, true)
+    }
+}
+
+/// The keyboard-down open-note footer: floating Back on the left beside the single solid floating bar holding the
+/// scrolling formatting strip, Pin and More, plus an optional explicit Save button when an explicit-save route has
+/// unsaved edits.
+struct JarvisNoteActionBar: View {
+    let copy: JarvisNotesCopy
+    let noteTitle: String
+    let backTitle: String
+    let tools: JarvisNoteToolLayout
+    let litTools: Set<JarvisNoteTool>
+    let isPinned: Bool
+    let hasBaseline: Bool
+    let closing: Bool
+    let isHeld: Bool
+    let draftStored: Bool
+    var linkedCount: Int?
+    var showsSaveAction = false
+    var isSaving = false
+    var isSaveDisabled = false
+    @Binding var confirmingDiscard: Bool
+    @Binding var confirmingDelete: Bool
+    let onClose: () -> Void
+    let onTool: (JarvisNoteTool) -> Void
+    let onCustomiseTools: () -> Void
+    let onTogglePin: () -> Void
+    let onFind: () -> Void
+    var onLinkedNotes: (() -> Void)?
+    let onRename: () -> Void
+    let onMove: () -> Void
+    var onDuplicate: (() -> Void)?
+    let onProperties: () -> Void
+    let onRetryRefused: () -> Void
+    let onDiscard: () -> Void
+    let onDelete: () -> Void
+    var onSave: (() -> Void)?
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        HStack(alignment: .center, spacing: theme.spacing.small) {
+            JarvisIconButton(
+                title: backTitle, systemImage: "chevron.left", identifier: "note.back",
+                isDisabled: closing, isFloating: true, action: onClose
+            )
+            HStack(spacing: 0) {
+                JarvisNoteToolStrip(
+                    layout: tools, lit: litTools, onTool: onTool, onCustomise: onCustomiseTools
+                )
+                JarvisFloatingBarSeparator()
+                HStack(spacing: 0) {
+                    JarvisFloatingBarButton(
+                        title: isPinned ? copy.unpin : copy.pin,
+                        systemImage: isPinned ? "pin.fill" : "pin",
+                        isExpanded: isPinned,
+                        isDisabled: !hasBaseline,
+                        identifier: "note.pin",
+                        action: onTogglePin
+                    )
+                    JarvisNoteMoreMenu(
+                        copy: copy, noteTitle: noteTitle, hasBaseline: hasBaseline,
+                        isHeld: isHeld, draftStored: draftStored, linkedCount: linkedCount,
+                        showsSaveAction: showsSaveAction, isSaving: isSaving, isSaveDisabled: isSaveDisabled,
+                        confirmingDiscard: $confirmingDiscard, confirmingDelete: $confirmingDelete,
+                        onFind: onFind, onLinkedNotes: onLinkedNotes, onRename: onRename,
+                        onMove: onMove, onDuplicate: onDuplicate, onProperties: onProperties,
+                        onRetryRefused: onRetryRefused, onDiscard: onDiscard, onDelete: onDelete,
+                        onSave: onSave
+                    )
+                }
+                .padding(.trailing, NoteSpace.s1)
+            }
+            .environment(\.jarvisInsideFloatingSurface, true)
+            .frame(maxWidth: .infinity, minHeight: JarvisShellMetrics.floatingBarHeight)
+            .clipShape(Capsule())
+            .background { JarvisFloatingBarChrome() }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("note.toolbar")
+            if showsSaveAction, let onSave {
+                JarvisIconButton(
+                    title: copy.save, systemImage: JarvisNoteGlyph.selected, identifier: "sheet.confirm",
+                    isBusy: isSaving, isDisabled: isSaveDisabled, isPrimary: true, isFloating: true,
+                    action: onSave
+                )
+            }
+        }
+        .padding(.horizontal, NoteSpace.s3)
+        .padding(.bottom, theme.spacing.small)
+    }
+}
+
+/// The open-note More menu and its anchored discard/delete confirmation dialogs inside the bottom bar.
+struct JarvisNoteMoreMenu: View {
+    let copy: JarvisNotesCopy
+    let noteTitle: String
+    let hasBaseline: Bool
+    let isHeld: Bool
+    let draftStored: Bool
+    var linkedCount: Int?
+    var showsSaveAction = false
+    var isSaving = false
+    var isSaveDisabled = false
+    @Binding var confirmingDiscard: Bool
+    @Binding var confirmingDelete: Bool
+    let onFind: () -> Void
+    var onLinkedNotes: (() -> Void)?
+    let onRename: () -> Void
+    let onMove: () -> Void
+    var onDuplicate: (() -> Void)?
+    let onProperties: () -> Void
+    let onRetryRefused: () -> Void
+    let onDiscard: () -> Void
+    let onDelete: () -> Void
+    var onSave: (() -> Void)?
+    @Environment(\.jarvisDesign) private var design
+
+    private var linkedNotesLabel: String {
+        if let linkedCount { return "\(copy[.linkedNotes]) (\(linkedCount))" }
+        return copy[.linkedNotes]
+    }
+
+    var body: some View {
+        let palette = design.palette
+        Menu {
+            if showsSaveAction, let onSave {
+                Button(action: onSave) { Label(copy.save, systemImage: JarvisNoteGlyph.selected) }
+                    .disabled(isSaving || isSaveDisabled)
+                    .accessibilityIdentifier("note.more.save")
+            }
+            Button(action: onFind) { Label(copy.findInNote, systemImage: "magnifyingglass") }
+            if let onLinkedNotes {
+                Button(action: onLinkedNotes) { Label(linkedNotesLabel, systemImage: "link") }
+                    .disabled(!hasBaseline)
+                    .accessibilityIdentifier("note.more.links")
+            }
+            Button(action: onRename) { Label(copy.rename, systemImage: "pencil") }
+            Button(action: onMove) { Label(copy.moveToFolder, systemImage: "folder") }
+                .disabled(!hasBaseline)
+            if let onDuplicate {
+                Button(action: onDuplicate) { Label(copy.duplicate, systemImage: "plus.square.on.square") }
+                    .disabled(!hasBaseline)
+            }
+            Button(action: onProperties) { Label(copy.properties, systemImage: "info.circle") }
+            if isHeld {
+                // Stays here after the toast is gone: the refused text is sent again only when the owner asks.
+                Button(action: onRetryRefused) { Label(copy.saveAgain, systemImage: "arrow.clockwise") }
+                    .accessibilityIdentifier("note.retryRefused")
+            }
+            if draftStored {
+                Button(role: .destructive) { confirmingDiscard = true } label: {
+                    Label(copy.discardChanges, systemImage: "arrow.uturn.backward")
+                }
+            }
+            Divider()
+            Button(role: .destructive) { confirmingDelete = true } label: {
+                Label(copy.deleteAction, systemImage: "trash")
+            }
+            .disabled(!hasBaseline)
+        } label: {
+            Image(systemName: JarvisNoteGlyph.more)
+                .font(JarvisFont.font(size: 15, weight: .regular))
+                .foregroundStyle(palette.inkMuted)
+                .padding(.horizontal, NoteSpace.s3)
+                .frame(minWidth: NoteSize.touch, minHeight: NoteSize.control)
+                .frame(minHeight: JarvisShellMetrics.touch)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copy[.more])
+        .accessibilityIdentifier("note.more")
+        // On the menu in the bar at the bottom, so its choices open by it. On the whole page they could open at the
+        // top of the screen (build 188).
+        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button(copy.discardChanges, role: .destructive, action: onDiscard)
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text(copy.discardChangesMessage)
+        }
+        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button(copy[.deleteNote], role: .destructive, action: onDelete)
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
         }
     }
 }

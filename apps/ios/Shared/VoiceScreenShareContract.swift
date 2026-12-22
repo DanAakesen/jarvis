@@ -5,6 +5,8 @@ enum VoiceScreenShareContract {
     static let broadcastExtensionIdentifier = "com.danaakesen.jarvis.broadcast"
     static let activeFileName = "voice-screen-active"
     static let stopFileName = "voice-screen-stop"
+    /// A Live call's claim on the next broadcast (see `ScreenShareHandoff`). Chat and Voice never write it.
+    static let requestFileName = "voice-screen-request"
     static let frameFileName = "voice-screen-frame.jpg"
     static let frameInterval: TimeInterval = 0.4
     static let markerFreshness: TimeInterval = 5

@@ -512,7 +512,7 @@ final class WatchModel: ObservableObject {
         error = nil; audioFailure = nil
         guard await VoiceAudioEngine.requestMicrophonePermission() else {
             if dictationGeneration == epoch {
-                failDictation("Allow microphone access in Settings, or tap Message to type.")
+                failDictation("Allow microphone access in Settings, or tap Write to type.")
             }
             return
         }
@@ -547,7 +547,7 @@ final class WatchModel: ObservableObject {
                 Task { await self.stopDictation() }
             }
         } catch {
-            if dictationGeneration == epoch { failDictation("The microphone couldn’t start. Tap Message to type instead.") }
+            if dictationGeneration == epoch { failDictation("The microphone couldn’t start. Tap Write to type instead.") }
         }
     }
     func stopDictation() async {
@@ -636,7 +636,7 @@ final class WatchModel: ObservableObject {
     func interruptDictation() {
         // Finishing has released the microphone; neither a route interruption nor screen sleep should cancel the upload.
         guard dictationState == .connecting || dictationState == .listening else { return }
-        failDictation("Dictation was interrupted. Tap Message to type instead.")
+        failDictation("Dictation was interrupted. Tap Write to type instead.")
     }
     private func failDictation(_ message: String) {
         cancelDictation()
@@ -644,8 +644,8 @@ final class WatchModel: ObservableObject {
     }
     private func failDictation(_ failure: Error) {
         if let failure = failure as? WatchDictationError { failDictation(failure.message); return }
-        if let failure = failure as? WatchMicrophoneFailure { failDictation(failure.message + " Tap Message to type."); return }
-        failDictation("Dictation failed. " + ((failure as? WatchFailure)?.message ?? "No words were saved.") + " Tap Message to type.")
+        if let failure = failure as? WatchMicrophoneFailure { failDictation(failure.message + " Tap Write to type."); return }
+        failDictation("Dictation failed. " + ((failure as? WatchFailure)?.message ?? "No words were saved.") + " Tap Write to type.")
     }
     private func hasActiveVoice(timeout: Duration? = nil) async throws -> Bool {
         guard let id = voiceID else { return false }
@@ -847,7 +847,7 @@ final class WatchModel: ObservableObject {
     private func failRouteRecovery(voice: Bool, reason: String, voiceMessage: String) {
         voiceLogger.error("Audio route recovery failed: \(reason, privacy: .public)")
         if voice { failVoice(voiceMessage, reason: reason) }
-        else { failDictation("Audio changed and dictation couldn’t continue. Tap Message to type instead.") }
+        else { failDictation("Audio changed and dictation couldn’t continue. Tap Write to type instead.") }
     }
     private func cancelRouteRecovery() {
         audioRouteRecovery?.cancel()

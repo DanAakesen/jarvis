@@ -359,11 +359,23 @@ private enum JarvisCameraMetrics {
     static let menuIcon: CGFloat = 16
 }
 
+/// For a host that sends the picture itself and keeps the camera open until the send was accepted. Chat and Voice
+/// take the picture and close the screen at once, so they pass none.
+struct JarvisCameraDelivery {
+    /// A half-height sheet shows the shutter row only. Pulled up to full screen it adds flash and lenses.
+    var isCompact: Bool
+    var isSending: Bool
+    var failure: (title: String, message: String)?
+    let use: @MainActor (Data) -> Void
+    let retake: @MainActor () -> Void
+}
+
 struct JarvisCameraScreen: View {
     /// The camera Voice already runs, when video is on. It is reused and left running.
     var sharedCapture: VoiceCameraCapture?
     var sharedInterrupted = false
     let onUse: (Data) -> Void
+    private var delivery: JarvisCameraDelivery?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.jarvisDesign) private var design
@@ -392,6 +404,11 @@ struct JarvisCameraScreen: View {
         _model = StateObject(
             wrappedValue: JarvisCameraModel(sharedCapture: sharedCapture, sharedInterrupted: sharedInterrupted)
         )
+    }
+
+    init(delivery: JarvisCameraDelivery) {
+        self.init(onUse: { _ in })
+        self.delivery = delivery
     }
 
     var body: some View {
@@ -433,6 +450,7 @@ struct JarvisCameraScreen: View {
             }
         }
         .onChange(of: model.phase) { _, _ in flashMenuOpen = false }
+        .onChange(of: delivery?.isCompact) { _, _ in flashMenuOpen = false }
     }
 
     // MARK: Picture
@@ -450,12 +468,13 @@ struct JarvisCameraScreen: View {
                 }
             }
             .contentShape(Rectangle())
+            // In a delivering sheet the swipe belongs to the sheet, which grows and closes itself.
             .gesture(DragGesture(minimumDistance: JarvisCameraMetrics.swipeDistance).onEnded { value in
                 if value.translation.height > JarvisCameraMetrics.swipeDistance,
                    abs(value.translation.width) < value.translation.height {
                     dismiss()
                 }
-            })
+            }, including: delivery == nil ? .all : .subviews)
             .transition(.opacity)
         case .starting:
             problemBackdrop(
@@ -496,7 +515,7 @@ struct JarvisCameraScreen: View {
                         focusMark = FocusMark(point: viewPoint, id: focusCount)
                     },
                     onZoom: { scale, began in model.zoom(scale: scale, began: began) },
-                    onSwipeDown: { dismiss() }
+                    onSwipeDown: delivery == nil ? { dismiss() } : nil
                 )
             } else if model.showsStandIn {
                 JarvisStandInPictureView()
@@ -572,7 +591,7 @@ struct JarvisCameraScreen: View {
 
     private var liveRows: some View {
         VStack(spacing: JarvisCameraMetrics.rowGap) {
-            if model.hasFlash || model.lenses.count > 1 {
+            if delivery?.isCompact != true, model.hasFlash || model.lenses.count > 1 {
                 upperRow
             }
             shutterRow
@@ -639,17 +658,31 @@ struct JarvisCameraScreen: View {
     }
 
     private var reviewRow: some View {
-        HStack(spacing: VoiceDesign.controlGap) {
-            JarvisPicturePillButton(
-                title: voice(.cameraRetake), identifier: "camera.retake", isWide: true
-            ) { Task { await model.retake() } }
-            JarvisPicturePillButton(
-                title: voice(.cameraUsePhoto), systemImage: "checkmark", emphasis: .primary,
-                identifier: "camera.use", isWide: true
-            ) {
-                if let photo = model.photo {
-                    onUse(photo)
-                    dismiss()
+        let isSending = delivery?.isSending == true
+        return VStack(spacing: JarvisCameraMetrics.rowGap) {
+            if let failure = delivery?.failure {
+                JarvisFailureNotice(title: failure.title, message: failure.message)
+                    .jarvisPictureGround(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
+            }
+            HStack(spacing: VoiceDesign.controlGap) {
+                JarvisPicturePillButton(
+                    title: voice(.cameraRetake), identifier: "camera.retake", isWide: true, isEnabled: !isSending
+                ) {
+                    delivery?.retake()
+                    Task { await model.retake() }
+                }
+                JarvisPicturePillButton(
+                    title: voice(isSending ? .attachSending : .cameraUsePhoto),
+                    systemImage: isSending ? nil : "checkmark", emphasis: .primary,
+                    identifier: "camera.use", isWide: true, isEnabled: !isSending
+                ) {
+                    guard let photo = model.photo else { return }
+                    if let delivery {
+                        delivery.use(photo)
+                    } else {
+                        onUse(photo)
+                        dismiss()
+                    }
                 }
             }
         }
