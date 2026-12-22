@@ -184,6 +184,7 @@ function makeTap(port: number, hostEntry?: HostEntry) {
   const connects: Array<{ url: string; protocols: string[]; headers: Record<string, string> }> = [];
   const sockets: Array<{ real: any; dark?: boolean; listeners: Array<(event: { data: unknown }) => void> }> = [];
   let dropping: string | undefined;
+  let bending: { type: string; changes: Frame } | undefined;
   let lost = 0;
   const parse = (data: unknown) => JSON.parse(String(data)) as Frame;
   const last = () => sockets.at(-1)!;
@@ -215,7 +216,10 @@ function makeTap(port: number, hostEntry?: HostEntry) {
         const frame = parse(data);
         sent.push(frame);
         order.push(`frame:${String(frame.type)}`);
-        if (!entry.dark) real.send(data);
+        if (entry.dark) return;
+        if (!bending || bending.type !== frame.type) return real.send(data);
+        real.send(JSON.stringify({ ...frame, ...bending.changes }));
+        bending = undefined;
       },
       close(code?: number, reason?: string) { if (!entry.dark) real.close(code, reason); },
       addEventListener(type: string, listener: (event: any) => void) {
@@ -228,6 +232,8 @@ function makeTap(port: number, hostEntry?: HostEntry) {
     sent, received, injected, order, connects, connect,
     /** The next inbound frame of this type never reaches the transport (a lost receipt). */
     dropNext(type: string) { dropping = type; },
+    /** SIMULATED: the next outbound frame of this type reaches the host with these fields changed, as one written before the host moved on would. `sent` keeps what was written. */
+    bendNext(type: string, changes: Frame) { bending = { type, changes }; },
     /** How many inbound frames have been dropped so far: a test that must not race the next frame waits for it. */
     get dropped() { return lost; },
     /** SIMULATED: a frame the host never sent, handed to the transport as if it had. */
@@ -2362,7 +2368,7 @@ describe('Windows Live trial: the main and preload binding', () => {
 // UNVERIFIED here, because it needs a Chromium: the real RTCPeerConnection and getUserMedia, the <audio> playback, and the React hook (src/chat/useLiveTrialVoice.ts) around the controller.
 const CANDIDATE = 'a=candidate:1 1 udp 2130706431 192.0.2.7 9 typ host\r\n';
 type Track = { kind: string; enabled: boolean; stops: number; readyState?: string; stop(): void };
-function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gather?: boolean; video?: 'camera' | 'screen'; timers?: boolean } = {}) {
+function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; holdAnswer?: boolean; gather?: boolean; video?: 'camera' | 'screen'; timers?: boolean } = {}) {
   const streams: Array<{ track: Track; getTracks(): Track[]; getAudioTracks(): Track[] }> = [];
   const pcs: any[] = [];
   const remote: Array<{ track: Frame; streams: unknown[] }> = [];
@@ -2372,7 +2378,7 @@ function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gath
   const unavailable: Frame[] = [];
   const answered: Frame[] = [];
   const statuses: string[] = [];
-  const held = { offer: undefined as undefined | (() => void) };
+  const held = { offer: undefined as undefined | (() => void), answer: undefined as undefined | (() => void) };
   const counts = { ended: 0, versions: 100, cleared: 0 };
   class FakePc {
     iceGatheringState = options.gather ? 'gathering' : 'complete';
@@ -2400,7 +2406,10 @@ function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gath
       return options.hold ? new Promise(resolve => { held.offer = () => resolve(description()); }) : Promise.resolve(description());
     }
     async setLocalDescription(description: { sdp: string }) { this.localDescription = { sdp: description.sdp + (options.candidate === false ? '' : CANDIDATE) }; }
-    async setRemoteDescription(description: Frame) { this.remote.push(description); }
+    async setRemoteDescription(description: Frame) {
+      this.remote.push(description);
+      if (options.holdAnswer) await new Promise<void>(resolve => { held.answer = resolve; });
+    }
     addEventListener() {}
     removeEventListener() {}
     close() { this.closed += 1; }
@@ -2713,6 +2722,42 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     w.clock.advance(2000);
     expect(closed()).toEqual([1, 1, 1]);
     w.clock.advance(10_000);
+  }, TEST_MS);
+
+  // SIMULATED: a connection that is still applying the answer when Dan presses End.
+  it('End while the answer is still being applied silences at once and closes the session without waiting for it', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c, { holdAnswer: true, timers: true });
+    const starting = r.controller.start();
+    await until(() => r.held.answer !== undefined, 'the answer');
+    const sid = w.harness.sid();
+
+    r.controller.stop();
+    expect({ stopped: r.stopped(), active: r.controller.active() }).toEqual({ stopped: true, active: false });
+    await until(() => w.harness.closes(sid) === 1, 'the session.close');
+    expect(w.tap.sent.map(frame => frame.type)).toEqual(['jarvis.live.offer', 'jarvis.live.end']);
+
+    r.held.answer!();
+    expect(await starting).toBe('stopped');
+    expect(r.errors).toEqual([]);
+  }, TEST_MS);
+
+  it('a hangup the host refuses as stale is followed by End, and the session is closed once', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c, { timers: true });
+    expect(await r.controller.start()).toBe('live');
+    await until(() => r.voiceText() === 'ready', 'typed ready');
+    const sid = w.harness.sid();
+
+    w.tap.bendNext('jarvis.live.hangup', { epoch: 99 });
+    r.controller.stop();
+    await until(() => w.harness.closes(sid) === 1, 'the session.close');
+    expect(w.tap.received.find(frame => frame.type === 'jarvis.live.control.result')!.result).toMatchObject({ status: 'rejected', reason: 'stale_epoch' });
+    expect(w.tap.sent.map(frame => frame.type)).toEqual(['jarvis.live.offer', 'jarvis.live.hangup', 'jarvis.live.end']);
+    await quiet();
+    expect({ errors: r.errors, closes: w.harness.closes(sid) }).toEqual({ errors: [], closes: 1 });
   }, TEST_MS);
 
   // SIMULATED: Foundry reporting the connection lost, and the host's clock. The Windows client never offers again by itself.
