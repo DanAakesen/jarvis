@@ -208,6 +208,10 @@ describe('voice settings contracts', () => {
 
     assert.equal(isVoiceSettingsResponseV3(iphone), true);
     assert.equal(isVoiceSettingsResponseV3(windows), true);
+    // Newer servers say whether both devices are on the same choice; the key stays out of older shapes.
+    assert.equal(isVoiceSettingsResponseV3({ ...iphone, voiceModelShared: false }), true);
+    assert.equal(isVoiceSettingsResponseV3({ ...windows, voiceModelShared: 'yes' }), false);
+    assert.equal(isVoiceSettingsResponse({ ...base, scope: 'iphone', voiceModelShared: true }), false);
     // englishStyle belongs to the windows scope alone, and older decoders keep rejecting the new fields.
     assert.equal(isVoiceSettingsResponseV3({ ...iphone, englishStyle: 'natural', options: { ...iphone.options, englishStyle: [...voiceEnglishStyleOptions] } }), false);
     const windowsWithoutStyle = { ...windows };

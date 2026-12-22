@@ -66,7 +66,7 @@ export interface VoiceScopeOverrides {
   interruptResponse?: boolean;
   /** Stored only in the `windows` scope; never inherited from shared. */
   englishStyle?: VoiceEnglishStyle;
-  /** Stored per device (`windows`, `iphone`); never stored in or inherited from shared. Absent means `realtime`. */
+  /** An earlier per-device choice (`windows`, `iphone`), read only until `StoredVoiceSettings.voiceModel` replaces it. */
   voiceModel?: VoiceModel;
   /** GPT-Live preferences, stored per device and independent of the Realtime fields above. */
   live?: VoiceLiveOverrides;
@@ -83,6 +83,8 @@ export interface StoredVoiceSettings {
   shared: VoiceScopeOverrides;
   windows: VoiceScopeOverrides;
   iphone: VoiceScopeOverrides;
+  /** The one Voice model Windows and iPhone both use, set by the first explicit choice from either. */
+  voiceModel?: VoiceModel;
   updatedAt: string | null;
 }
 
@@ -100,8 +102,10 @@ export interface ResolvedVoiceSettings {
   readonly scope: VoiceSettingsScope;
   readonly revision: string;
   readonly effective: EffectiveVoiceSettings;
-  /** The per-device model choice read by v3 and v4; `/voice` sessions never consult it. Always `realtime` for shared. */
+  /** The device's model choice read by v3 and v4; `/voice` sessions never consult it. Always `realtime` for shared. */
   readonly voiceModel: VoiceModel;
+  /** False only while Windows and iPhone still hold different earlier choices. */
+  readonly voiceModelShared: boolean;
   /** The device's effective GPT-Live preferences; the defaults for shared. */
   readonly live: VoiceLivePreferences;
   /** Strict six-field Voice v1 response. */
@@ -161,6 +165,7 @@ export function parseStoredVoiceSettings(raw: string | undefined): StoredVoiceSe
       shared: sanitizeOverrides(parsed.shared, 'shared'),
       windows: sanitizeOverrides(parsed.windows, 'windows'),
       iphone: sanitizeOverrides(parsed.iphone, 'iphone'),
+      ...(isVoiceModel(parsed.voiceModel) ? { voiceModel: parsed.voiceModel } : {}),
       updatedAt,
     };
   } catch {
@@ -195,6 +200,7 @@ export function voiceSettingsRevision(
       shared: canonicalOverrides(stored.shared),
       windows: canonicalOverrides(stored.windows),
       iphone: canonicalOverrides(stored.iphone),
+      ...(stored.voiceModel !== undefined ? { voiceModel: stored.voiceModel } : {}),
       runtimeStartupGreetingDefault,
     }))
     .digest('hex');
@@ -251,8 +257,11 @@ export function resolveVoiceSettings(
   const englishStyle: VoiceEnglishStyle = scope === 'windows'
     ? stored.windows.englishStyle ?? voiceDefaultWindowsEnglishStyle
     : 'natural';
-  // The model is a per-device preference: shared never carries it, and no scope inherits it from shared.
-  const voiceModel: VoiceModel = scope === 'shared' ? voiceDefaultModel : stored[scope].voiceModel ?? voiceDefaultModel;
+  // One choice for Windows and iPhone; until the first one, each keeps what it chose on its own.
+  const deviceModel = (device: 'windows' | 'iphone'): VoiceModel =>
+    stored.voiceModel ?? stored[device].voiceModel ?? voiceDefaultModel;
+  const voiceModel: VoiceModel = scope === 'shared' ? voiceDefaultModel : deviceModel(scope);
+  const voiceModelShared = deviceModel('windows') === deviceModel('iphone');
   // Live preferences are per device and never inherited from shared or from the Realtime fields.
   const liveOverrides = scope === 'shared' ? undefined : stored[scope].live;
   const live: VoiceLivePreferences = {
@@ -292,7 +301,7 @@ export function resolveVoiceSettings(
     },
     appliesTo: 'next_session',
   };
-  return { scope, revision, effective, voiceModel, live, response };
+  return { scope, revision, effective, voiceModel, voiceModelShared, live, response };
 }
 
 export function toVoiceSettingsResponseV2(resolved: ResolvedVoiceSettings): VoiceSettingsResponseV2 {
@@ -317,6 +326,7 @@ export function toVoiceSettingsResponseV3(
     ...resolved.response,
     scope: resolved.scope,
     voiceModel: resolved.voiceModel,
+    voiceModelShared: resolved.voiceModelShared,
     ...(withEnglishStyle ? { englishStyle: resolved.effective.englishStyle } : {}),
     options: {
       ...resolved.response.options,
@@ -421,6 +431,16 @@ function resolveHttpVoiceScope(explicitScope?: VoiceSettingsScope): VoiceSetting
   return explicitScope ?? 'shared';
 }
 
+/** An explicit model choice applies to both devices and replaces their earlier ones; `null` returns both to the default. */
+function selectVoiceModel(stored: StoredVoiceSettings, model: VoiceModel | null): StoredVoiceSettings {
+  const next: StoredVoiceSettings = { ...stored, windows: { ...stored.windows }, iphone: { ...stored.iphone } };
+  delete next.windows.voiceModel;
+  delete next.iphone.voiceModel;
+  if (model) next.voiceModel = model;
+  else delete next.voiceModel;
+  return next;
+}
+
 function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatchV4): VoiceScopeOverrides {
   const next: VoiceScopeOverrides = { ...current };
   if (patch.live !== undefined) {
@@ -428,10 +448,6 @@ function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatch
     const live = sanitizeLive({ ...current.live, ...patch.live });
     if (live) next.live = live;
     else delete next.live;
-  }
-  if (Object.hasOwn(patch, 'voiceModel')) {
-    if (patch.voiceModel === null) delete next.voiceModel;
-    else if (patch.voiceModel !== undefined) next.voiceModel = patch.voiceModel;
   }
   if (Object.hasOwn(patch, 'englishStyle')) {
     if (patch.englishStyle === null) delete next.englishStyle;
@@ -494,8 +510,8 @@ type VoiceSettingsVersion = 1 | 2 | 3 | 4;
 
 /**
  * Absent or `1` is the strict v1 contract; `2` is the opt-in Windows-only contract with `englishStyle`; `3` is the opt-in
- * per-device contract (`windows` or `iphone`) that adds `voiceModel` and `options.voiceModels`; `4` adds the device's
- * GPT-Live preferences as `live` and `options.live`.
+ * device-scoped contract (`windows` or `iphone`) that adds the shared `voiceModel` and `options.voiceModels`; `4` adds
+ * the device's GPT-Live preferences as `live` and `options.live`.
  */
 function parseVoiceSettingsVersion(query: Record<string, unknown>): VoiceSettingsVersion | null {
   const raw = query.version;
@@ -639,12 +655,14 @@ export function registerVoiceSettingsRoutes(
       } else if (unavailableSetting) {
         outcome = { status: 422, current: present(version, currentResolved, server), setting: unavailableSetting };
       } else {
-        const nextStored: StoredVoiceSettings = {
+        const scoped: StoredVoiceSettings = {
+          ...currentStored,
           shared: scope === 'shared' ? applyScopePatch(currentStored.shared, body) : { ...currentStored.shared },
           windows: scope === 'windows' ? applyScopePatch(currentStored.windows, body) : { ...currentStored.windows },
           iphone: scope === 'iphone' ? applyScopePatch(currentStored.iphone, body) : { ...currentStored.iphone },
           updatedAt: now().toISOString(),
         };
+        const nextStored = body.voiceModel === undefined ? scoped : selectVoiceModel(scoped, body.voiceModel);
         // Store-level compare-and-set keeps two backend instances from both accepting one revision.
         const written = await store.compareAndWriteInternal(VOICE_SETTINGS_STORAGE_KEY, currentRaw, JSON.stringify(nextStored));
         outcome = written.ok

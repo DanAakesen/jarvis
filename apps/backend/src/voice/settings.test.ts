@@ -613,7 +613,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
   });
 });
 
-describe('Per-device voice model choice (settings v3)', () => {
+describe('One voice model choice for Windows and iPhone (settings v3 and v4)', () => {
   const ownerHeaders = { authorization: `Bearer ${windowsSessionToken}` };
   const v3 = (scope: string, prefix = '/settings/voice') => `${prefix}?scope=${scope}&version=3`;
 
@@ -641,7 +641,7 @@ describe('Per-device voice model choice (settings v3)', () => {
   const patch = (app: SettingsApp, url: string, payload: Record<string, unknown>) =>
     app.inject({ method: 'PATCH', url, headers: ownerHeaders, payload });
 
-  it('defaults to realtime and keeps an independent iPhone and Windows choice across a restart without touching shared or legacy reads', async () => {
+  it('defaults to realtime, and a choice on either device selects the model on both across a restart', async () => {
     const { store, map } = createMemorySettingsStore();
     const first = buildSettingsApp(store, true);
 
@@ -651,10 +651,10 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(isVoiceSettingsResponseV3(windows0)).toBe(true);
     expect(isVoiceSettingsResponseV3(iphone0)).toBe(true);
     expect(windows0).toMatchObject({
-      scope: 'windows', voiceModel: 'realtime', englishStyle: 'british_masculine',
+      scope: 'windows', voiceModel: 'realtime', voiceModelShared: true, englishStyle: 'british_masculine',
       options: { voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: true }], englishStyle: ['natural', 'british_masculine'] },
     });
-    expect(iphone0).toMatchObject({ scope: 'iphone', voiceModel: 'realtime' });
+    expect(iphone0).toMatchObject({ scope: 'iphone', voiceModel: 'realtime', voiceModelShared: true });
     expect(iphone0).not.toHaveProperty('englishStyle');
     expect(iphone0.options).not.toHaveProperty('englishStyle');
     // A client that never asks for v3 sees the same revision as before this field existed.
@@ -664,18 +664,25 @@ describe('Per-device voice model choice (settings v3)', () => {
     const winLive = await patch(first, v3('windows'), { expectedRevision: windows0.revision, voiceModel: 'live' });
     expect(winLive.statusCode).toBe(200);
     expect(isVoiceSettingsResponseV3(winLive.json())).toBe(true);
-    expect(winLive.json()).toMatchObject({ scope: 'windows', voiceModel: 'live' });
-    expect((await read(first, v3('iphone'))).voiceModel).toBe('realtime');
+    expect(winLive.json()).toMatchObject({ scope: 'windows', voiceModel: 'live', voiceModelShared: true });
+    expect(await read(first, v3('iphone'))).toMatchObject({ voiceModel: 'live', voiceModelShared: true });
+    expect(await read(first, v4('iphone'))).toMatchObject({ voiceModel: 'live', voiceModelShared: true });
 
-    // The revision spans all scopes, so the iPhone's earlier revision is stale and the 409 carries the v3 state to retry from.
-    const stale = await patch(first, v3('iphone'), { expectedRevision: iphone0.revision, voiceModel: 'live' });
+    // The iPhone's earlier revision is stale after the Windows save, so it cannot undo the choice without seeing it.
+    const stale = await patch(first, v3('iphone'), { expectedRevision: iphone0.revision, voiceModel: 'realtime' });
     expect(stale.statusCode).toBe(409);
     expect(isVoiceSettingsResponseV3(stale.json().current)).toBe(true);
-    expect(stale.json().current).toMatchObject({ scope: 'iphone', voiceModel: 'realtime' });
-    const iphoneLive = await patch(first, v3('iphone', '/api/settings/voice'), { expectedRevision: stale.json().current.revision, voiceModel: 'live' });
+    expect(stale.json().current).toMatchObject({ scope: 'iphone', voiceModel: 'live' });
+
+    const iphoneBack = await patch(first, v4('iphone'), { expectedRevision: stale.json().current.revision, voiceModel: 'realtime' });
+    expect(iphoneBack.statusCode).toBe(200);
+    expect(await read(first, v3('windows'))).toMatchObject({ voiceModel: 'realtime' });
+    expect(await read(first, v4('windows'))).toMatchObject({ voiceModel: 'realtime' });
+
+    const iphoneLive = await patch(first, v3('iphone', '/api/settings/voice'), { expectedRevision: iphoneBack.json().revision, voiceModel: 'live' });
     expect(iphoneLive.statusCode).toBe(200);
 
-    // A restarted backend over the same store still answers each device with its own choice; shared never carries it.
+    // A restarted backend over the same store answers both devices with the one choice; shared never carries it.
     const second = buildSettingsApp(store, true);
     expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'live' });
     expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live' });
@@ -683,16 +690,10 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(isVoiceSettingsResponse(sharedV1)).toBe(true);
     expect(sharedV1).not.toHaveProperty('voiceModel');
     const stored = JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!) as Record<string, Record<string, unknown>>;
-    expect(stored.windows).toMatchObject({ voiceModel: 'live' });
-    expect(stored.iphone).toMatchObject({ voiceModel: 'live' });
-    expect(stored.shared).not.toHaveProperty('voiceModel');
+    expect(stored).toMatchObject({ voiceModel: 'live' });
+    for (const scope of ['shared', 'windows', 'iphone']) expect(stored[scope]).not.toHaveProperty('voiceModel');
 
-    // Switching one device back leaves the other alone, and null resets to the realtime default.
-    const winReset = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: null });
-    expect(winReset.json()).toMatchObject({ voiceModel: 'realtime' });
-    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live' });
-
-    // Legacy edits keep the stored choice: v1 for iPhone, v2 for Windows, and a shared v1 edit.
+    // Unrelated edits keep the choice: v1 for iPhone, v2 for Windows, a shared v1 edit and a v3 field edit.
     const iphoneV1 = await patch(second, '/settings/voice?scope=iphone', { expectedRevision: (await read(second, '/settings/voice?scope=iphone')).revision, speed: 1.1 });
     expect(iphoneV1.statusCode).toBe(200);
     expect(isVoiceSettingsResponse(iphoneV1.json())).toBe(true);
@@ -702,8 +703,41 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(winV2.json()).not.toHaveProperty('voiceModel');
     const sharedEdit = await patch(second, '/settings/voice', { expectedRevision: (await read(second, '/settings/voice')).revision, voice: 'ash' });
     expect(sharedEdit.statusCode).toBe(200);
+    const fieldEdit = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, speed: 0.9 });
+    expect(fieldEdit.statusCode).toBe(200);
     expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live', speed: 1.1, voice: 'ash' });
-    expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'realtime', englishStyle: 'natural' });
+    expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'live', speed: 0.9, englishStyle: 'natural' });
+
+    // null returns both devices to the default.
+    const reset = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: null });
+    expect(reset.json()).toMatchObject({ voiceModel: 'realtime', voiceModelShared: true });
+    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'realtime', speed: 1.1 });
+  });
+
+  it('keeps differing earlier per-device choices until one device chooses, even when it re-selects what it has', async () => {
+    const earlier = {
+      shared: {}, windows: { voiceModel: 'live', speed: 1.2 }, iphone: { speed: 0.8 }, updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    for (const [device, choice] of [['windows', 'live'], ['iphone', 'realtime']] as const) {
+      const { store, map } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify(earlier) });
+      const app = buildSettingsApp(store, true);
+      const before = await read(app, v3(device));
+      expect(before).toMatchObject({ voiceModel: choice, voiceModelShared: false });
+
+      const unrelated = await patch(app, v3(device), { expectedRevision: before.revision, voice: 'ash' });
+      expect(unrelated.json()).toMatchObject({ voiceModel: choice, voiceModelShared: false });
+      expect(await read(app, v3('windows'))).toMatchObject({ voiceModel: 'live', speed: 1.2 });
+      expect(await read(app, v3('iphone'))).toMatchObject({ voiceModel: 'realtime', speed: 0.8 });
+      expect(JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!)).toMatchObject({ windows: { voiceModel: 'live' } });
+
+      const chosen = await patch(app, v3(device), { expectedRevision: unrelated.json().revision, voiceModel: choice });
+      expect(chosen.json()).toMatchObject({ voiceModel: choice, voiceModelShared: true });
+      expect(await read(app, v3('windows'))).toMatchObject({ voiceModel: choice, speed: 1.2 });
+      expect(await read(app, v3('iphone'))).toMatchObject({ voiceModel: choice, speed: 0.8 });
+      const stored = JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!) as Record<string, Record<string, unknown>>;
+      expect(stored.windows).not.toHaveProperty('voiceModel');
+      expect(stored.iphone).not.toHaveProperty('voiceModel');
+    }
   });
 
   const v4 = (scope: string) => `/settings/voice?scope=${scope}&version=4`;
@@ -746,7 +780,7 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect((await read(second, v4('iphone'))).live).toEqual({ ...liveDefaults, verbosity: 'high' });
     expect((JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!) as { shared: Record<string, unknown> }).shared).not.toHaveProperty('live');
 
-    // A v3 client sees no Live fields and its edits keep them, even while it switches the device back to Realtime.
+    // A v3 client sees no Live fields and its edits keep them, even while it switches back to Realtime.
     const older = await patch(second, v3('windows'), {
       expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: 'realtime', voice: 'ash',
     });
@@ -754,6 +788,8 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(older.json()).not.toHaveProperty('live');
     expect(older.json().options).not.toHaveProperty('live');
     expect(await read(second, v4('windows'))).toMatchObject({ voice: 'ash', voiceModel: 'realtime', live: chosen });
+    // The model follows across devices; each device keeps its own Live preferences.
+    expect(await read(second, v4('iphone'))).toMatchObject({ voiceModel: 'realtime', live: { ...liveDefaults, verbosity: 'high' } });
 
     const partial = await patch(second, v4('windows'), { expectedRevision: (await read(second, v4('windows'))).revision, live: { verbosity: null } });
     expect(partial.json().live).toEqual({ ...chosen, verbosity: null });
@@ -845,8 +881,9 @@ describe('Per-device voice model choice (settings v3)', () => {
     const later = buildSettingsApp(liveStore, false);
     const iphone = await read(later, v3('iphone'));
     expect(iphone).toMatchObject({ voiceModel: 'live', options: { voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: false }] } });
+    expect(await read(later, v3('windows'))).toMatchObject({ voiceModel: 'realtime', voiceModelShared: false });
     const back = await patch(later, v3('iphone'), { expectedRevision: iphone.revision, voiceModel: 'realtime' });
-    expect(back.json()).toMatchObject({ voiceModel: 'realtime' });
+    expect(back.json()).toMatchObject({ voiceModel: 'realtime', voiceModelShared: true });
   });
 
   it('keeps v1 and v2 byte-compatible, rejects v3 outside the device scopes, and ignores a stray stored model in shared', async () => {

@@ -222,8 +222,9 @@ export function isVoiceSettingsPatchV2(value) {
 }
 
 /**
- * Opt-in v3 patch (`?scope=windows|iphone&version=3`): the v2 fields plus `voiceModel` (null resets to `realtime`).
- * The shape cannot see the query scope, so the backend refuses `englishStyle` outside `windows` and any `shared` scope.
+ * Opt-in v3 patch (`?scope=windows|iphone&version=3`): the v2 fields plus `voiceModel`, which is one choice for both
+ * devices (null returns both to `realtime`). The shape cannot see the query scope, so the backend refuses
+ * `englishStyle` outside `windows` and any `shared` scope.
  */
 export function isVoiceSettingsPatchV3(value) {
   return isVoiceSettingsPatchShape(value, 3);
@@ -292,6 +293,7 @@ export function isVoiceSettingsResponseV2(value) {
 /**
  * Opt-in v3 response (`?scope=windows|iphone&version=3`): v1 plus `voiceModel` and `options.voiceModels`, and for the
  * `windows` scope also the v2 `englishStyle` and `options.englishStyle`. `shared` never answers v3.
+ * `voiceModelShared` is absent from servers that still keep one model choice per device.
  */
 export function isVoiceSettingsResponseV3(value) {
   return isVoiceSettingsResponseShape(value, 3);
@@ -322,7 +324,9 @@ function isVoiceSettingsResponseShape(value, version) {
   const isV3 = version === 3;
   if (isV3 && value.scope !== 'windows' && value.scope !== 'iphone') return false;
   const carriesEnglishStyle = version === 2 || (isV3 && value.scope === 'windows');
-  const keys = Object.keys(value);
+  const hasShared = isV3 && Object.hasOwn(value, 'voiceModelShared');
+  if (hasShared && typeof value.voiceModelShared !== 'boolean') return false;
+  const keys = Object.keys(value).filter((key) => !(hasShared && key === 'voiceModelShared'));
   const allowedKeys = isV3
     ? (carriesEnglishStyle ? voiceResponseAllowedKeysV3Windows : voiceResponseAllowedKeysV3)
     : version === 2 ? voiceResponseAllowedKeysV2 : voiceResponseAllowedKeys;

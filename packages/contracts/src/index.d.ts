@@ -932,10 +932,15 @@ export interface VoiceModelOption {
   readonly available: boolean;
 }
 
-/** `?scope=windows|iphone&version=3`: `englishStyle` and `options.englishStyle` appear for `windows` only. */
+/**
+ * `?scope=windows|iphone&version=3`: `englishStyle` and `options.englishStyle` appear for `windows` only.
+ * `voiceModel` is one choice for both devices; `voiceModelShared` is false only while earlier separate choices differ,
+ * and is absent from servers that still keep one choice per device.
+ */
 export interface VoiceSettingsResponseV3 extends VoiceSettingsResponse {
   readonly scope: 'windows' | 'iphone';
   readonly voiceModel: VoiceModel;
+  readonly voiceModelShared?: boolean;
   readonly englishStyle?: VoiceEnglishStyle;
   readonly options: VoiceSettingsOptions & {
     readonly voiceModels: readonly VoiceModelOption[];
