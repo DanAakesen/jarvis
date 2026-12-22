@@ -91,7 +91,7 @@ describe('Factory overview tones and Dan actions', () => {
     expect(itemFor(overview, 4)).toMatchObject({ tone: 'queued', headline: 'Blocked by #1', action: null });
     expect(itemFor(overview, 2)).toMatchObject({ tone: 'working', worker: 'CopilotLocal', action: null });
     expect(itemFor(overview, 3)).toMatchObject({ tone: 'needs_dan', action: 'Answer the open question in the issue' });
-    expect(overview.counts).toEqual({ needsDan: 1, working: 1, queued: 2, done: 0, total: 4 });
+    expect(overview.counts).toEqual({ needsDan: 1, awaitingTest: 0, working: 1, queued: 2, done: 0, total: 4 });
     expect(overview.items.map((item) => item.tone)).toEqual(['needs_dan', 'working', 'queued', 'queued']);
   });
 
@@ -200,6 +200,81 @@ describe('Factory overview tones and Dan actions', () => {
     expect(itemFor(overview, 2)).toMatchObject({ area: { name: 'windows', source: 'title' }, phase: 'P3', priority: 'high' });
     expect(itemFor(overview, 3).area).toBeNull();
     expect(itemFor(overview, 4)).toMatchObject({ area: { name: 'windows', source: 'branch' }, priority: 'high' });
+  });
+});
+
+describe('Factory overview tests that wait for Dan', () => {
+  const both = ['awaiting-test', 'needs-decision'];
+  const pullUrl = (number: number) => `https://github.com/acme/app/pull/${number}`;
+  const merged = { number: 77, url: pullUrl(77), state: 'merged' as const };
+
+  it('counts three routine tests apart from decisions, running work and failures, and keeps their deep links', () => {
+    const { overview, board } = overviewOf({
+      issues: [
+        // A claim label, a leftover task and an open block must not turn a test into running or waiting work.
+        issue(2716, { labels: [...both, 'CopilotLocal'], worker: 'CopilotLocal', blockedBy: [1], blockedByCount: 1 }),
+        issue(2729, { labels: both }),
+        issue(2730, { labels: ['Awaiting-Test', 'needs-decision'] }),
+        issue(2731, { state: 'closed', closedAt: at(-minutes(5)), updatedAt: at(-minutes(5)), labels: both }),
+      ],
+      pulls: [{ number: 60, body: 'Closes #2729', url: pullUrl(60), draft: false }],
+      tasks: [
+        task({ id: '1', issueNumber: 2716 }),
+        task({ id: '2', issueNumber: 2729, state: 'NeedsAttention', pullRequest: { number: 60, url: pullUrl(60), state: 'open' } }),
+        task({ id: '3', issueNumber: 2730, state: 'Done', activity: 'Done', pullRequest: merged }),
+      ],
+      prRecords: [{ number: 60, checks: 'passed', taskId: '2' }],
+      evidence: new Map([[2730, mergedEvidence()], [2731, { pull: null, readAt: now, failed: false }]]),
+    });
+
+    expect(isFactoryOverview(overview)).toBe(true);
+    expect(needsDanCards(board)).toEqual([2716, 2729, 2730]);
+    expect(overview.counts).toMatchObject({ needsDan: 3, awaitingTest: 3, working: 0, queued: 0, done: 1, total: 4 });
+    for (const number of [2716, 2729, 2730]) {
+      expect(itemFor(overview, number)).toMatchObject({
+        tone: 'needs_dan', awaitingTest: true, worker: null, headline: 'Ready for your test',
+        action: 'Try it and say whether it works', issue: { url: `https://github.com/acme/app/issues/${number}` },
+      });
+      expect(itemFor(overview, number).steps.some((step) => step.state === 'needs_dan')).toBe(false);
+    }
+    expect([2716, 2729, 2730].map((number) => itemFor(overview, number).taskId)).toEqual(['1', '2', '3']);
+    expect(itemFor(overview, 2729).pr).toMatchObject({ number: 60, url: pullUrl(60) });
+    expect(itemFor(overview, 2731)).not.toHaveProperty('awaitingTest');
+    expect(overview.drift).toEqual([]);
+    const cards = board.columns.find((column) => column.id === 'needs_dan')!.cards;
+    expect(cards.map((card) => [card.issue.worker, card.task?.activity]))
+      .toEqual(cards.map(() => [null, 'Ready for your test']));
+  });
+
+  it('keeps decisions first and separate from tests, and keeps a failed deployment visible on a test', () => {
+    const failed: ReleaseViewRecords = {
+      releases: [{ id: 'r1', version: '1', sha, status: 'failed', createdAt: at(-minutes(5)), releasedAt: null }],
+      pullRequests: [],
+      workflowRuns: [{
+        id: 'w1', workflow: 'Deploy', trigger: 'push', headSha: sha, status: 'completed', conclusion: 'failure',
+        startedAt: at(-minutes(5)), completedAt: at(-minutes(4)), releaseId: 'r1', pullRequestNumber: null, taskId: null,
+      }],
+      deployments: [],
+    };
+    const { overview, board } = overviewOf({
+      issues: [
+        issue(1, { labels: ['awaiting-test'], updatedAt: at(-minutes(1)) }),
+        issue(2, { labels: ['needs-decision'] }),
+        issue(3, { labels: ['CopilotLocal'] }),
+      ],
+      tasks: [task({ id: '1', issueNumber: 1, state: 'Done', activity: 'Done', pullRequest: merged })],
+      evidence: new Map([[1, mergedEvidence(now, at(-minutes(5)))]]),
+      records: failed,
+    });
+
+    expect(overview.items.map((item) => item.issue.number)).toEqual([2, 1, 3]);
+    expect(needsDanCards(board)).toEqual([1, 2]);
+    expect(overview.counts).toMatchObject({ needsDan: 2, awaitingTest: 1, working: 1 });
+    expect(itemFor(overview, 1)).toMatchObject({
+      tone: 'needs_dan', awaitingTest: true, headline: 'Ready for your test — the deployment failed',
+      rollout: { status: 'failed' },
+    });
+    expect(itemFor(overview, 2)).not.toHaveProperty('awaitingTest');
   });
 });
 

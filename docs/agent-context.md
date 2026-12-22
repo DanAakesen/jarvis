@@ -119,7 +119,7 @@ Run focused offline checks and inspect the diff. Factory issue workers commit an
 
 GitHub issues are the live backlog. [Plan status](../.github/scripts/plan_status.py) syncs task rows and dependencies. The private Project Jarvis board is a view populated by [project-board.yml](../.github/workflows/project-board.yml) and [project_board.py](../.github/scripts/project_board.py) on issue events, after Plan status (including PR open, close, reopen, edit and draft/ready changes) and daily; it has no direct pull request trigger because the `project-board` environment is `main`-only and `pull_request_target` runs failed at startup. Do not hand-move cards to work around a sync.
 
-Keep issue labels accurate at every change of state, because the owner follows active work through them on his Factory screen: apply `needs-decision` only while an issue waits for the owner's answer, keep a worker label (`Codex`, `Copilot`, `CopilotLocal`, `Dan`, `Jarvis`) only while someone is actively working on it, and use `deferred` for parked work.
+Keep issue labels accurate at every change of state, because the owner follows active work through them on his Factory screen: apply `needs-decision` only while an issue waits for the owner's answer and `awaiting-test` while only the owner's test is left (it wins over a `needs-decision` label still on the issue), keep a worker label (`Codex`, `Copilot`, `CopilotLocal`, `Dan`, `Jarvis`) only while someone is actively working on it, and use `deferred` for parked work.
 
 A new `P##-##` row in a `PLAN.md` task table creates a GitHub issue if none matches on the next push to `main` that changes the plan ([plan-status.yml](../.github/workflows/plan-status.yml)). Use prose or an ordinary table for status recaps that should not create issues.
 
@@ -127,7 +127,7 @@ A new `P##-##` row in a `PLAN.md` task table creates a GitHub issue if none matc
 | --- | --- |
 | In review | An open, ready PR whose body says `Fixes #N`. Use `Fixes`: it is the one keyword that moves both the board card and the `PLAN.md` task row. The board also reads `Closes #N` and `Resolves #N`, but the plan sync ignores them. `Refs #N` keeps acceptance open and links neither. |
 | In progress | A worker label (`Codex`, `Copilot`, `CopilotLocal`, `Dan` or `Jarvis`), or an open linked draft that is not parked for a decision. Draft support is not permission to open a placeholder. |
-| Needs Dan | Unclaimed `needs-decision` issue. |
+| Needs Dan | Any open `awaiting-test` issue (the owner's test), or an unclaimed `needs-decision` issue (his answer). |
 | Backlog / Ready | An unclaimed, unlinked issue is Ready unless deferred or blocked by an open dependency. |
 | Done | Issue closed. A previously merged PR alone does not finish a reopened issue. |
 

@@ -375,7 +375,7 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     interface Story {
       name: string;
       world: World;
-      verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention';
+      verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test';
       tone: FactoryOverviewItem['tone'];
       health: 'ok' | 'degraded' | 'unknown';
       en: string[];
@@ -384,7 +384,10 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       records?: ReleaseViewRecords;
       column?: 'backlog' | 'in_progress';
     }
-    const toneOf = { delivered: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued', needs_attention: 'needs_dan' } as const;
+    const toneOf = {
+      delivered: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued', needs_attention: 'needs_dan',
+      ready_for_test: 'needs_dan',
+    } as const;
     const stories: Story[] = [
       {
         name: 'the agent is retrying failing checks',
@@ -448,6 +451,25 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         verdict: 'needs_attention', tone: 'needs_dan', health: 'degraded', headline: 'Waiting for your decision',
         en: ['Status for Jarvis: needs your decision.', 'Pull request #77: merged.', 'Deployment of the merged change: 1 verified.'],
         da: ['Status for Jarvis: kræver din beslutning.', 'Pull request #77: merget.', 'Udrulning af den mergede ændring: 1 bekræftet.'],
+      },
+      {
+        name: 'work that waits for his test, with a legacy decision label and a task left running',
+        world: {
+          issue: { state: 'open', labels: ['CopilotLocal', 'awaiting-test', 'needs-decision'] }, pull: { state: 'open', checks: 'passed' },
+          tasks: [task({ pullRequest: { ...pullRecord, state: 'open' } })],
+        },
+        verdict: 'ready_for_test', tone: 'needs_dan', health: 'ok', headline: 'Ready for your test',
+        en: ['Status for Jarvis: ready for your test.', 'Pull request #77: open, checks passed.'],
+        da: ['Status for Jarvis: klar til din test.', 'Pull request #77: åben, checks bestået.'],
+      },
+      {
+        name: 'work that waits for his test after its task gave up and its pull request closed',
+        world: {
+          issue: { state: 'open', labels: ['awaiting-test'] }, pull: { state: 'closed', checks: 'failed' },
+          tasks: [task({ state: 'NeedsAttention', latestSessionEndReason: 'crashed', pullRequest: { ...pullRecord, state: 'closed' } })],
+        },
+        verdict: 'ready_for_test', tone: 'needs_dan', health: 'ok', headline: 'Ready for your test',
+        en: ['Status for Jarvis: ready for your test.'], da: ['Status for Jarvis: klar til din test.'],
       },
       {
         name: 'delivery evidence that cannot be read',
@@ -519,18 +541,26 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       expect(toneOf[status.verdict]).toBe(item.tone);
       expect(item.headline).toBe(story.headline);
       expect(health.peekWork()?.status).toBe(story.health);
-      // Red exists only with a concrete step for Dan; every other state carries no ask.
-      expect(item.tone === 'needs_dan').toBe(status.verdict === 'needs_attention');
+      // Only a decision or a test carries a concrete step for Dan; every other state carries no ask.
+      expect(item.tone === 'needs_dan').toBe(status.verdict === 'needs_attention' || status.verdict === 'ready_for_test');
+      expect(item.awaitingTest === true).toBe(status.verdict === 'ready_for_test');
       expect(item.action !== null).toBe(item.tone === 'needs_dan');
       expect(overview.counts.needsDan).toBe(story.tone === 'needs_dan' ? 1 : 0);
       // Opening Factory shows the same decision count: the board's Needs Dan column, the overview and the tool's verdict agree.
       expect(needsDanColumn(board)).toBe(overview.counts.needsDan);
-      expect(item.steps.some((step) => step.state === 'needs_dan')).toBe(story.tone === 'needs_dan');
+      // A test is not a decision, so no step is ever marked as waiting for one.
+      expect(item.steps.some((step) => step.state === 'needs_dan')).toBe(story.verdict === 'needs_attention');
 
       const english = workStatusReadout(status, {}, 'en') as string;
       const danish = workStatusReadout(status, {}, 'da') as string;
       for (const words of story.en) expect(english).toContain(words);
       for (const words of story.da) expect(danish).toContain(words);
+      if (status.verdict === 'ready_for_test') {
+        expect(english).not.toContain('running');
+        expect(danish).not.toContain('kører');
+        // An old stopped session on the card would read as failed work on clients that count it.
+        expect(board.columns.flatMap((column) => column.cards)[0]!.task?.latestSessionEndReason ?? null).toBeNull();
+      }
       if (status.verdict !== 'needs_attention') {
         expect(english).not.toContain('needs your decision');
         expect(danish).not.toContain('kræver din beslutning');

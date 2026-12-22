@@ -6,7 +6,7 @@ import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '.
 import { resolveRollout } from './rollout.js';
 import type { DeployNeed } from './deploy-need.js';
 import type { TaskRecord } from './task-store.js';
-import { activelyWorked, blockedReason, type WorkPullRequest } from './board.js';
+import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, type WorkPullRequest } from './board.js';
 import type { Project } from './projects.js';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { projectSelectorSchema, resolveProjectFromList } from './project-context.js';
@@ -293,7 +293,8 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     (issue!.state === 'closed' || !openPull);
   // The same technical block the board and the overview show: an open issue with no agent on it right now.
   let blocked: string | null = null;
-  if (issue?.state === 'open' && !delivered && !running && !labelled('needs-decision')) {
+  const testing = issue !== null && awaitsDanTest(issue);
+  if (issue?.state === 'open' && !delivered && !running && !testing && !labelled('needs-decision')) {
     const links = app.factoryBoardReader.readBlockedBy
       ? await read(async () => app.factoryBoardReader.readBlockedBy!(project.repo, await repositoryToken(), issueNumber!),
         'Blocked-by links unavailable.')
@@ -312,9 +313,10 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
-  // An open `needs-decision` issue is red whatever else is true of it (verified delivery, a live pull request or a stopped agent): Dan has to
-  // answer it, and the Factory board's Needs Dan column counts the same issues.
-  if (issue?.state === 'open' && labelled('needs-decision')) result.verdict = 'needs_attention';
+  // An open test or decision comes first whatever else is true of the issue (verified delivery, a live pull request or a stopped agent), and
+  // the Factory board's Needs Dan column counts both. Only a decision is red; a test label wins over a leftover decision label.
+  if (testing) result.verdict = 'ready_for_test';
+  else if (issue !== null && awaitsDanDecision(issue)) result.verdict = 'needs_attention';
   else if (delivered) result.verdict = 'delivered';
   else if (result.partial || (selectedTask && !selectedTask.issueNumber)) result.verdict = 'unconfirmed';
   else if (rollingOut) result.verdict = 'in_progress';

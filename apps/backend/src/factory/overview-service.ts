@@ -8,7 +8,7 @@ import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardReader } from './board.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
-  buildFactoryOverview, issuesNeedingEvidence, overviewDoneWindowMs, type DeployNeedLookup, type IssueEvidence,
+  buildFactoryOverview, issuesNeedingEvidence, overviewDoneWindowMs, withoutTestMarkers, type DeployNeedLookup, type IssueEvidence,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseViewStore } from './release-view.js';
@@ -461,11 +461,14 @@ export function registerFactoryOverview(app: FastifyInstance, reconcileMs = over
     if (timer) clearInterval(timer);
   });
 
-  app.get<{ Querystring: { project: string } }>('/factory/overview', {
+  app.get<{ Querystring: { project: string; include?: 'tests' } }>('/factory/overview', {
     schema: {
       querystring: {
         type: 'object',
-        properties: { project: { type: 'string', pattern: '^[1-9][0-9]{0,18}$', maxLength: 19 } },
+        properties: {
+          project: { type: 'string', pattern: '^[1-9][0-9]{0,18}$', maxLength: 19 },
+          include: { type: 'string', enum: ['tests'] },
+        },
         required: ['project'],
         additionalProperties: false,
       },
@@ -485,7 +488,8 @@ export function registerFactoryOverview(app: FastifyInstance, reconcileMs = over
     }
     if (!project) return reply.code(404).send({ error: 'Project not found' });
     try {
-      const overview = await active.get(project);
+      const built = await active.get(project);
+      const overview = request.query.include === 'tests' ? built : withoutTestMarkers(built);
       const serialized = JSON.stringify(overview);
       if (Buffer.byteLength(serialized) > 1024 * 1024) return reply.code(413).send({ error: 'Response too large' });
       return reply.header('Cache-Control', 'no-store').send(overview);

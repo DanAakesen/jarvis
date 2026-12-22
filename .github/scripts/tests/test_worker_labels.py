@@ -46,6 +46,11 @@ class ProjectBoardClaimTests(unittest.TestCase):
         pulls = [{"body": "Fixes #12", "draft": False}]
         self.assertEqual(project_board.desired_status(labelled(12, "CopilotLocal"), pulls), "In review")
 
+    def test_awaiting_test_is_dans_over_a_claim_a_pull_request_and_an_old_decision_label(self):
+        issue = labelled(2716, "awaiting-test", "needs-decision", "CopilotLocal")
+        pulls = [{"body": "Fixes #2716", "draft": False}]
+        self.assertEqual(project_board.desired_status(issue, pulls), "Needs Dan")
+
 
 if __name__ == "__main__":
     unittest.main()

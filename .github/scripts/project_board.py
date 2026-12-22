@@ -2,7 +2,8 @@
 
 Board columns (the project's Status field):
   Backlog      open issue still blocked by an open issue
-  Needs Dan    open, unclaimed issue labelled needs-decision (waiting for Dan's answer)
+  Needs Dan    open issue labelled awaiting-test (ready for Dan's test), or an unclaimed
+               one labelled needs-decision (waiting for Dan's answer)
   (deferred)   open, unclaimed issue labelled deferred stays in Backlog
   Ready        open, not blocked, no worker label, no open linked PR
   In progress  open issue with a worker label (Codex, Copilot, CopilotLocal, Dan, Jarvis) or an open draft PR
@@ -10,6 +11,10 @@ Board columns (the project's Status field):
   In review    open issue with an open, non-draft linked PR
   Done         closed issue; the project's built-in "Item closed" workflow sets it, and
                this script restores it when a run raced with the close (L60)
+
+awaiting-test wins over every other label and over pull requests: only Dan's test is left, so a
+leftover claim is not work in progress and a leftover needs-decision label is not a decision.
+The summary line counts the tests and the decisions in Needs Dan separately.
 
 The script reconciles every open issue and every closed issue already on the board
 on each run, so it is idempotent and only writes items whose Status differs. Part of P0-13.
@@ -29,6 +34,7 @@ WORKER_LABELS = {"Codex", "Copilot", "CopilotLocal", "Dan", "Jarvis"}
 LINKED_ISSUE = re.compile(r"\b(?:fixes|closes|resolves)\s+#(\d+)\b", re.IGNORECASE)
 STATUSES = ("Backlog", "Needs Dan", "Ready", "In progress", "In review")
 DECISION_LABEL = "needs-decision"
+TEST_LABEL = "awaiting-test"
 DEFERRED_LABEL = "deferred"
 API = "https://api.github.com"
 
@@ -37,8 +43,14 @@ def linked_issue_numbers(body: str | None) -> set[int]:
     return {int(number) for number in LINKED_ISSUE.findall(body or "")}
 
 
+def awaits_test(issue: dict[str, Any]) -> bool:
+    return any((label.get("name") or "").lower() == TEST_LABEL for label in issue.get("labels", []))
+
+
 def desired_status(issue: dict[str, Any], open_pulls: list[dict[str, Any]]) -> str:
     """Return the board column for an open issue."""
+    if awaits_test(issue):
+        return "Needs Dan"
     linked = [pull for pull in open_pulls if issue["number"] in linked_issue_numbers(pull.get("body"))]
     if any(not pull.get("draft") for pull in linked):
         return "In review"
@@ -183,8 +195,12 @@ def main() -> None:
     open_pulls = rest_list(f"/repos/{repository}/pulls?state=open&per_page=100", repo_token)
 
     changed = 0
+    tests = decisions = 0
     for issue in issues:
         status = desired_status(issue, open_pulls)
+        if status == "Needs Dan":
+            tests += awaits_test(issue)
+            decisions += not awaits_test(issue)
         # addProjectV2ItemById returns the existing item when the issue is already on the board.
         item = graphql(project_token, ADD_ITEM, {"project": project["id"], "content": issue["node_id"]})
         item = item["addProjectV2ItemById"]["item"]
@@ -215,7 +231,8 @@ def main() -> None:
                 "project": project["id"], "item": item["id"],
                 "field": project["field"]["id"], "option": options["Done"],
             })
-    print(f"{len(issues)} open issues checked, {changed} moved{' (dry run)' if dry_run else ''}.")
+    print(f"{len(issues)} open issues checked, {changed} moved{' (dry run)' if dry_run else ''}. "
+          f"Needs Dan: {tests} to test, {decisions} to decide.")
 
 
 if __name__ == "__main__":

@@ -1650,6 +1650,8 @@ export interface FactoryOverviewItem {
   updatedAt: string;
   evidenceAt: string;
   stale: boolean;
+  /** Ready for Dan's test: tone `needs_dan`, shown blue rather than as a red decision; sent with `include=tests`. */
+  awaitingTest?: true;
 }
 export interface FactoryOverviewDrift {
   kind: 'task_issue' | 'task_pull_request' | 'missed_event';
@@ -1663,7 +1665,8 @@ export interface FactoryOverview {
   reason: 'request' | 'event' | 'reconcile';
   stale: boolean;
   doneWindowHours: number;
-  counts: { needsDan: number; working: number; queued: number; done: number; total: number };
+  /** `awaitingTest` is the part of `needsDan` that only waits for his test; sent with `include=tests`. */
+  counts: { needsDan: number; working: number; queued: number; done: number; total: number; awaitingTest?: number };
   items: FactoryOverviewItem[];
   truncated: boolean;
   drift: FactoryOverviewDrift[];
@@ -1880,11 +1883,12 @@ export interface FactoryCleanupResponse {
 export interface WorkStatus {
   /**
    * `needs_attention` is reserved for an explicit decision Dan has to make: an open issue with the `needs-decision` label, whatever else is true
-   * of it (the Factory board's Needs Dan column counts the same issues). A failure, a stopped agent, a missing deployment record or a verified
-   * merge with the issue still open never use it on their own: those are `waiting`, `unconfirmed`, `in_progress` or `delivered`, and the
-   * failure itself stays in `pullRequests`, `deployments` and `warnings`.
+   * of it. `ready_for_test` is an open issue with the `awaiting-test` label, which wins over `needs-decision`: only Dan's test is left (the
+   * Factory board's Needs Dan column counts both). A failure, a stopped agent, a missing deployment record or a verified merge with the issue
+   * still open never use either on their own: those are `waiting`, `unconfirmed`, `in_progress` or `delivered`, and the failure itself stays in
+   * `pullRequests`, `deployments` and `warnings`.
    */
-  verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'not_started';
+  verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test' | 'not_started';
   project: { id: string; name: string; repo: string } | null;
   issue: { number: number; url: string; title: string; state: 'open' | 'closed'; labels: string[] } | null;
   tasks: { id: string; issueNumber: number | null; title: string; state: string; activity: string | null;

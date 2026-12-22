@@ -316,12 +316,12 @@ describe('GET /factory/overview', () => {
   const apps: ReturnType<typeof Fastify>[] = [];
   afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
-  async function route(options: { stores?: boolean; readFails?: boolean } = {}) {
+  async function route(options: { stores?: boolean; readFails?: boolean; labels?: string[] } = {}) {
     const app = Fastify();
     const hub = createEventHub<{ type: 'board'; projectId: string; version: number }>();
     const read = vi.fn(async () => {
       if (options.readFails) throw new Error('GitHub is down');
-      return { issues: [issue(1, { labels: ['needs-decision'] })], pullRequests: [] };
+      return { issues: [issue(1, { labels: options.labels ?? ['needs-decision'] })], pullRequests: [] };
     });
     Object.assign(app, {
       projectStore: { list: async () => [project] },
@@ -387,6 +387,19 @@ describe('GET /factory/overview', () => {
     hub.publish({ type: 'board', projectId: '2', version: 1 });
     await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
     expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends the test markers only to a client that asks for them', async () => {
+    const { app, read } = await route({ labels: ['awaiting-test', 'needs-decision'] });
+    const older = (await app.inject({ method: 'GET', url: '/factory/overview?project=2' })).json() as FactoryOverview;
+    const current = (await app.inject({ method: 'GET', url: '/factory/overview?project=2&include=tests' })).json() as FactoryOverview;
+    expect(older.counts).not.toHaveProperty('awaitingTest');
+    expect(older.items[0]).not.toHaveProperty('awaitingTest');
+    expect(older.items[0]).toMatchObject({ tone: 'needs_dan', headline: 'Ready for your test' });
+    expect(current.counts).toMatchObject({ needsDan: 1, awaitingTest: 1 });
+    expect(current.items[0]!.awaitingTest).toBe(true);
+    expect([isFactoryOverview(older), isFactoryOverview(current)]).toEqual([true, true]);
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
   it('rejects bad project ids, unknown projects, missing stores and unreadable GitHub', async () => {
