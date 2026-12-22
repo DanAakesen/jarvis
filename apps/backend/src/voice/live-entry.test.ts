@@ -327,6 +327,9 @@ interface FakeStopLink {
   readonly binding: { readonly liveGrantId: string };
   readonly report: (report: LiveDeviceStoppedReport) => LiveEffectOutcome;
   closes: number;
+  /** The call ids Dan's stop asked this link to stop, and how often he asked for all of them. */
+  readonly stops: string[];
+  stopAlls: number;
 }
 
 interface HarnessOptions {
@@ -592,9 +595,13 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
     },
   };
   const stopLink: LiveStopLinkFactory = (binding, report) => {
-    const link: FakeStopLink = { binding, report, closes: 0 };
+    const link: FakeStopLink = { binding, report, closes: 0, stops: [], stopAlls: 0 };
     stopLinks.push(link);
-    return { stop: async () => undefined, close: () => { link.closes += 1; } };
+    return {
+      stop: async (_owner, work) => { link.stops.push(work.callId); },
+      stopAll: async () => { link.stopAlls += 1; },
+      close: () => { link.closes += 1; },
+    };
   };
   const unbuildableStopLink: LiveStopLinkFactory = () => { throw new Error('the stop link cannot be built'); };
   const instructions = buildRealtimeInstructions({ language: 'en' });
@@ -3504,6 +3511,47 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     await quiet();
     expect(effects(first)).toEqual([]);
     expect(reported(w.harness, 'recorded')).toBe(1);
+  });
+
+  it.each([
+    ['stop all work', { kind: 'all_work' }],
+    ['that delegation\'s Stop', { kind: 'work', delegationId: 'delegation-1' }],
+  ])('%s ends the scroll a finished Live call left running, and leaves Dan\'s other scroll alone', async (_name, target) => {
+    const w = await world();
+    const device = windowsDevice(w.harness);
+    const live = await enter(w.harness, device);
+    const run = await w.ask(live, 1);
+    const m1 = await w.scroll(run, 1);
+    w.answer(run);
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the start call to finish');
+    // A scroll Dan started elsewhere, under the same share: it carries no Live call's name.
+    const loose = tab(3);
+    w.channel.recordSnapshot(ownerId, w.app.sessionId, loose, SHARE, { supportsContinuousScroll: true, snapshotId: `snap-${loose}`, url: 'https://example.test/long-page' });
+    const looseStart = w.channel.request(ownerId, w.app.sessionId, {
+      kind: 'act', tabId: loose, input: { tabId: loose, snapshotId: `snap-${loose}`, action: 'scroll', direction: 'down', mode: 'continuous' },
+    } as never, new AbortController().signal, SHARE);
+    await until(() => w.app.frames.length === 2, 'the loose scroll to reach the app');
+    expect(await post(w.harness, w.app, String(w.app.frames[1]!.id), loose, true, running)).toBe(204);
+    await looseStart;
+
+    const speech = device.control('jarvis.live.stop', { target: { kind: 'speech' } });
+    await device.waitFor(() => device.results.has(speech), 'the speech stop result');
+    await quiet();
+    expect(w.app.frames).toHaveLength(2);
+
+    const stop = device.control('jarvis.live.stop', { target });
+    await until(() => w.app.frames.length === 3, 'the stop command to reach the app');
+    expect(w.app.frames[2]).toMatchObject({ kind: 'act', tabId: m1.tabId, input: { action: 'scroll', mode: 'stop' } });
+    await device.waitFor(() => device.results.has(stop), 'the stop result');
+    // Nothing of the call was still running; only the app's receipt says the page stopped.
+    expect(effects(device)).toEqual([]);
+    expect(await post(w.harness, w.app, String(w.app.frames[2]!.id), m1.tabId, true, stoppedReceipt)).toBe(204);
+    await device.waitFor(() => effects(device).length === 1, 'the effect frame');
+    expect(effects(device)[0]).toMatchObject({ callId: 'call-1', effect: 'device_stopped', receiptId: String(w.app.frames[2]!.id) });
+    await quiet();
+    expect(w.app.frames).toHaveLength(3);
+    expect(w.channel.scrollState(ownerId, w.app.sessionId, loose, SHARE)?.continuousScrollActive).toBe(true);
+    expect(device.closedWith()).toBeUndefined();
   });
 
   it('a call without a Live name on its origin is never confirmed by a device stop, and its run is left alone', async () => {

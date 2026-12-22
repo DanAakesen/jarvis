@@ -46,6 +46,7 @@ import {
   type LiveCallGrant,
   type LiveClock,
   type LiveConnectResult,
+  type LiveControlResult,
   type LiveGrantedToolCall,
   type LiveLifecycleEvent,
   type LiveOrphanOutcome,
@@ -141,7 +142,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * client sends is read as a stamp. The stamp is not a stop: Dan's tap-stop of the motion, cancelling a call that has not returned
  * (`jarvis.live.stop`, which is the broker's own and is never sent to Realtime) and stopping unrelated work are different things, and
  * only the device's own accepted receipt says the motion stopped. A stop that was refused, cancelled, late or cut off by a
- * disconnect reports nothing. Nothing in the entry initiates a device stop: the host has no caller of `stops.stop` yet.
+ * disconnect reports nothing. Dan's `jarvis.live.stop` (all work, one delegation or one retained call) also asks the link to stop
+ * the motion those calls are still moving, after the broker has cancelled what was running; the receipt remains the only proof.
  *
  * Returning after a lost socket. A call is one socket's grant; the conversation it was in is not. A socket that closes without an End,
  * after the client has learned the conversation id (the `ready` it sent, or the id a return offer named), ends only that call: its grant,
@@ -1443,6 +1445,25 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       void begin(sdp, wanted, verified, video, card && homePort ? { briefing: card, port: homePort } : undefined);
     };
 
+    // Dan's stop also ends the device motion this grant's calls are still moving, a finished call's included: stopping only the call
+    // would leave the page scrolling. Only the app's receipt says it stopped; a refusal (nothing moving, busy tab) claims nothing.
+    const stopDeviceMotion = (frame: Readonly<Record<string, unknown>>) => {
+      const target = frame.target !== null && typeof frame.target === 'object' ? frame.target as Readonly<Record<string, unknown>> : undefined;
+      if (!stops || !transport || target === undefined || target.kind === 'speech') return;
+      const bound = stops;
+      const ledger = transport.snapshot().ledger;
+      const signal = new AbortController().signal;
+      const calls = () => target.kind === 'retained_work'
+        ? [{ epoch: target.epoch as number, callId: target.callId as string }]
+        : ledger.filter(entry => entry.delegationId === target.delegationId && entry.mayMoveDevice === true);
+      const sent = target.kind === 'all_work'
+        ? [bound.stopAll(ownerObjectId, signal)]
+        : calls().map(call => bound.stop(ownerObjectId, call, signal));
+      for (const stop of sent) {
+        stop.catch((error: unknown) => { log.info({ failure: safeFailure(error) }, 'voice.live_entry.device_stop_not_sent'); });
+      }
+    };
+
     const control = (frame: Readonly<Record<string, unknown>>) => {
       if (!transport) {
         const requestId = typeof frame.requestId === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(frame.requestId) ? frame.requestId : undefined;
@@ -1456,14 +1477,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
       immediate = true;
       hangingUp = frame.type === 'jarvis.live.hangup';
+      let outcome: LiveControlResult | undefined;
       try {
-        transport.fromClient(frame);
+        outcome = transport.fromClient(frame);
       } catch (error) {
         fail(error);
       } finally {
         immediate = false;
         hangingUp = false;
       }
+      // After the broker: it has just cancelled what was still running on the tab, so the stop is not refused as busy.
+      if (frame.type === 'jarvis.live.stop' && outcome && outcome.status !== 'rejected' && !outcome.duplicate) stopDeviceMotion(frame);
       // A hangup or content close ends the call after its control result went out, not before.
       const reason = pendingFinish;
       pendingFinish = undefined;
