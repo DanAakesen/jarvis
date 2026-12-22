@@ -38,7 +38,8 @@ import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.te
 import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFoundryService } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
-import { VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
+import { registerVoiceSettingsRoutes, VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
+import { createArmModelCatalogueReader } from '../core/model-catalog.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
 import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
@@ -5198,6 +5199,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     /** The device the call is from; the iPhone unless set. */
     readonly scope?: 'iphone' | 'windows';
     readonly modelCatalogue?: NonNullable<Parameters<typeof buildApp>[2]>['modelCatalogue'];
+    readonly backendDeployment?: string;
   } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
@@ -5217,10 +5219,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ...(options.modelCatalogue ? { modelCatalogue: options.modelCatalogue } : {}),
       modules: [
         createLiveTrialModule({
-          trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
+          trial: { deployment: 'gpt-live-1.2', backendDeployment: options.backendDeployment ?? 'fake-backend-deployment' },
           ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
           clock: manualClock(),
         }),
+        ...(options.settingsStore ? [{ id: 'voice-settings', tools: [], registerRoutes: registerVoiceSettingsRoutes }] : []),
         // The real Usage route, so a recorded call is read back the way a client reads it.
         ...(options.usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
       ],
@@ -5485,6 +5488,53 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(responsesOf(next)).toMatchObject({ text: { verbosity: 'high' } });
       expect(responsesOf(next)).not.toHaveProperty('reasoning');
       expect(logs.join('')).toContain('reasoning_effort_not_offered');
+    });
+
+    // The backend deployment the Live trial is configured with in production. SIMULATED: the ARM listing, Foundry and both devices.
+    it('offers what gpt-6-luna takes and carries either device\'s choice into the other\'s next call', async () => {
+      const modelCatalogue = createArmModelCatalogueReader({
+        resourceId: '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/acct',
+        getToken: async () => 'arm-token',
+        fetcher: (async () => new Response(JSON.stringify({ value: [{
+          name: 'gpt-6-luna', sku: { name: 'GlobalStandard', capacity: 100 },
+          properties: {
+            provisioningState: 'Succeeded',
+            model: { format: 'OpenAI', name: 'gpt-6-luna', version: '2026-01-01', capabilities: { chatCompletion: 'true', responses: 'true' } },
+          },
+        }] }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+      });
+      const stored = new Map<string, string>();
+      const settingsStore = {
+        read: async () => ({}),
+        readInternal: async (key: string) => stored.get(key),
+        compareAndWriteInternal: async (key: string, expected: string | undefined, value: string) => {
+          if (stored.get(key) !== expected) return { ok: false, current: stored.get(key) };
+          stored.set(key, value);
+          return { ok: true };
+        },
+      } as unknown as SettingsStore;
+      const call = (scope: 'windows' | 'iphone') =>
+        startTrialCall({ scope, settingsStore, modelCatalogue, backendDeployment: 'gpt-6-luna' });
+      const save = async (app: ReturnType<typeof buildApp>, scope: 'windows' | 'iphone', live: Record<string, string>) => {
+        const url = `/settings/voice?scope=${scope}&version=4`;
+        const headers = { authorization: `Bearer ${scope === 'windows' ? windowsToken : iphoneToken}` };
+        const current = (await app.inject({ method: 'GET', url, headers })).json();
+        expect(current.options.live).toMatchObject({
+          reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'], verbosities: ['low', 'medium', 'high'],
+        });
+        const saved = await app.inject({ method: 'PATCH', url, headers, payload: { expectedRevision: current.revision, live } });
+        expect(saved.statusCode).toBe(200);
+      };
+
+      const windows = await call('windows');
+      await save(windows.app, 'windows', { reasoningEffort: 'none', verbosity: 'high' });
+      const iphone = await call('iphone');
+      expect(responsesOf(iphone.service.creates[0]!.session)).toMatchObject({ reasoning: { effort: 'none' }, text: { verbosity: 'high' } });
+
+      await save(iphone.app, 'iphone', { reasoningEffort: 'xhigh', verbosity: 'low' });
+      windows.device.offer(offerSdp(2));
+      await windows.device.waitFor(() => windows.device.of('jarvis.live.ready').length === 2, 'the second offer');
+      expect(responsesOf(windows.service.creates[1]!.session)).toMatchObject({ reasoning: { effort: 'xhigh' }, text: { verbosity: 'low' } });
     });
 
     // A value the service refuses would fail every call, so nothing unverified may reach the session body.
