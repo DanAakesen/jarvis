@@ -20,5 +20,18 @@ const tasks = listReadout({
 });
 
 /** What Dan is told from a finished read of his own task list when the model wrote no answer. A search of notes is not a task list. */
-export const vaultTasksReadout: NonNullable<JarvisTool['readout']> = (result, input, language) =>
-  input !== null && typeof input === 'object' && (input as { kind?: unknown }).kind === 'tasks' ? tasks(result, input, language) : undefined;
+export const vaultTasksReadout: NonNullable<JarvisTool['readout']> = (result, input, language) => {
+  if (input === null || typeof input !== 'object' || (input as { kind?: unknown }).kind !== 'tasks') return undefined;
+  const said = tasks(result, input, language);
+  if (said === undefined) return undefined;
+  const { total, overdueNotListed: overdue } = result as { total?: unknown; overdueNotListed?: unknown };
+  if (typeof overdue !== 'number' || !Number.isSafeInteger(overdue) || overdue < 1) return said;
+  if (language === 'da') {
+    const [noun, open] = overdue === 1 ? ['1 forfalden opgave', 'åben'] : [`${overdue} forfaldne opgaver`, 'åbne'];
+    return total === 0
+      ? `Der er ingen opgaver med frist i den periode, men ${noun} er stadig ${open}.`
+      : `${said} Derudover er ${noun} stadig ${open}.`;
+  }
+  const still = overdue === 1 ? '1 overdue task is still open' : `${overdue} overdue tasks are still open`;
+  return total === 0 ? `Nothing is due in that period, but ${still}.` : `${said} Also, ${still}.`;
+};
