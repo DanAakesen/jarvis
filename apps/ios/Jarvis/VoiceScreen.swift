@@ -987,7 +987,7 @@ struct VoiceMiniBar: View {
 
     /// "Camera on" (or "Video paused" while the system holds the camera): the camera keeps running while minimised.
     private var cameraNote: String? {
-        guard model.isCameraEnabled || model.isCameraStarting else { return nil }
+        guard model.isCameraEnabled || model.isCameraStarting || model.liveShowsCamera else { return nil }
         return JarvisVoiceLocalization.string(model.isCameraInterrupted ? .videoPaused : .videoOn)
     }
 
