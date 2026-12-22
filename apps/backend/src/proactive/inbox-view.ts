@@ -36,6 +36,7 @@ export interface InboxCard {
   } | null;
 }
 
+type AttachedKind = InboxSubjectRef['kind'];
 export type InboxView = 'open' | 'history';
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
@@ -211,6 +212,12 @@ export function createProactiveInboxView(options: {
     return captureCard(note, await linkedTo(note.id), (await indexRows(signal)).get(note.id), now);
   }
 
+  const captureData = (note: InboxItem, linked: Item | undefined) => ({
+    kind: 'capture', id: note.id, title: note.title,
+    note: withoutIdComment(note.content).slice(0, maxNoteCharacters), closed: note.closed,
+    ...(linked ? { linkedFinding: findingData(linked) } : {}),
+  });
+
   /** The attached item as it is now. A changed or removed one is stale, never swapped for another. */
   async function resolveSubject(ref: InboxSubjectRef, signal: AbortSignal): Promise<AttachedSubject | 'stale'> {
     if (ref.kind === 'finding') {
@@ -226,17 +233,23 @@ export function createProactiveInboxView(options: {
     const linked = primary(await linkedTo(note.id));
     if (captureRevision(note, linked) !== ref.revision) return 'stale';
     return {
-      data: {
-        kind: 'capture', id: note.id, title: note.title,
-        note: withoutIdComment(note.content).slice(0, maxNoteCharacters), closed: note.closed,
-        ...(linked ? { linkedFinding: findingData(linked) } : {}),
-      },
+      data: captureData(note, linked),
       captureId: note.id,
       ...(linked ? { finding: { itemId: linked.id, material: findingMaterial(linked) } } : {}),
     };
   }
 
-  return { list, get, resolveSubject };
+  /** A saved attachment as it is now, whatever its revision; undefined once it is gone. */
+  async function currentData(kind: AttachedKind, id: string, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+    if (kind === 'finding') {
+      const item = uuid.test(id) ? await items.get(id) : undefined;
+      return item?.kind === 'finding' ? { kind: 'finding', ...findingData(item) } : undefined;
+    }
+    const note = await findNote(id, signal);
+    return note ? captureData(note, primary(await linkedTo(note.id))) : undefined;
+  }
+
+  return { list, get, resolveSubject, currentData };
 }
 
 export type ProactiveInboxView = ReturnType<typeof createProactiveInboxView>;

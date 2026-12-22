@@ -2244,7 +2244,7 @@ try {
     ...(proactiveStore && database ? { proactiveConversationContext: createProactiveConversationContext(
       config.auth.ownerObjectId, proactiveStore.items,
       createSqlConversationSelectionStore(database.pool, config.auth.ownerObjectId),
-      piStore,
+      piStore, undefined, proactiveInboxView?.currentData,
     ) } : {}),
     ...(proactiveInboxView ? { proactiveInboxView } : {}),
     ...(ownerInteractions ? { ownerInteractions } : {}),

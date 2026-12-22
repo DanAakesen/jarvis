@@ -172,6 +172,9 @@ describe('chat progress events', () => {
   it('binds exactly the attached Inbox item, refuses a changed one before storing, and releases it on cancel', async () => {
     const messages: ConversationMessage[] = [];
     const receipts = new Map<string, SubmissionReceipt>();
+    // What each of Dan's messages saved about the item it carried.
+    const saved: Array<Parameters<ConversationStore['addMessage']>[0]['inboxSubject']> = [];
+    const lastSaved = () => saved.filter(Boolean).at(-1);
     const store = {
       getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
       getMessageSessionId: async () => '7',
@@ -179,6 +182,7 @@ describe('chat progress events', () => {
       addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
         const message = { id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
         messages.push(message as ConversationMessage);
+        if (input.role === 'dan') saved.push(input.inboxSubject);
         if (input.submission) {
           const { id, kind, payloadHash } = input.submission;
           receipts.set(id, { kind, payloadHash, sessionId: input.sessionId, messageId: message.id, turnId: message.id });
@@ -191,8 +195,10 @@ describe('chat progress events', () => {
     } as unknown as ConversationStore;
 
     const ref = (revision: string) => ({ kind: 'finding' as const, id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: revision.repeat(64) });
-    const attached = { data: { kind: 'finding', title: 'Renew passport' } };
-    const other = { data: { kind: 'finding', title: 'Flight check-in' }, finding: { itemId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } };
+    const attached = { data: { kind: 'capture', title: 'Greenhouse idea' }, captureId: 'abcdef0123456789' };
+    const other = { data: { kind: 'finding', title: 'Flight check-in' }, finding: { itemId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', material: 'm' } };
+    const savedAttached = { kind: 'capture', id: attached.captureId };
+    const savedOther = { kind: 'finding', id: other.finding.itemId, finding: other.finding };
     const resolveSubject = vi.fn(async (input: { revision: string }) => {
       if (input.revision.startsWith('e')) throw new Error('vault down');
       return input.revision.startsWith('a') ? attached : input.revision.startsWith('c') ? other : 'stale' as const;
@@ -201,7 +207,6 @@ describe('chat progress events', () => {
     const release = vi.fn();
     const bindTurn = vi.fn(() => release);
     const markAsked = vi.fn(async () => {});
-    const discuss = vi.fn();
     let cancel = false;
     let steer: object | undefined;
     let steerStatus: number | undefined;
@@ -228,7 +233,7 @@ describe('chat progress events', () => {
       modules: [createConversationModule()],
       auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
       conversationStore: store, piAgent: agent,
-      proactiveConversationContext: { read, bindTurn, markAsked, discuss },
+      proactiveConversationContext: { read, bindTurn, markAsked },
       proactiveInboxView: { resolveSubject } as never,
     });
     appRef.current = app;
@@ -264,14 +269,15 @@ describe('chat progress events', () => {
     expect(unavailable.json()).toEqual({ error: 'subject_unavailable' });
     expect(messages).toHaveLength(stored);
     expect(bindTurn).not.toHaveBeenCalled();
-    expect(discuss).not.toHaveBeenCalled();
+    expect(lastSaved()).toBeUndefined();
 
     // Retry with the current revision.
     const submissionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
     expect((await send({ inboxSubject: ref('a'), submissionId })).statusCode).toBe(200);
-    expect(read).toHaveBeenLastCalledWith(owner, { subject: attached, sessionId: '7' });
-    expect(bindTurn).toHaveBeenLastCalledWith(String(stored + 1), attached, '7');
-    expect(discuss).toHaveBeenCalledExactlyOnceWith(owner, '7', attached);
+    const sentId = String(stored + 1);
+    expect(read).toHaveBeenLastCalledWith(owner, { subject: attached, messageId: sentId });
+    expect(bindTurn).toHaveBeenLastCalledWith(sentId);
+    expect(saved.filter(Boolean)).toEqual([savedAttached]);
     expect(release).toHaveBeenCalledTimes(1);
 
     // The same press again, after its item moved on: the receipt answers before the item is checked.
@@ -283,9 +289,9 @@ describe('chat progress events', () => {
     expect(messages).toHaveLength(count);
 
     expect((await send({ inboxSubject: null })).statusCode).toBe(200);
-    expect(read).toHaveBeenLastCalledWith(owner, { subject: null, sessionId: '7' });
-    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String), null, '7');
-    expect(discuss).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenLastCalledWith(owner, { subject: null, messageId: expect.any(String) });
+    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String));
+    expect(saved.filter(Boolean)).toHaveLength(1);
     expect(release).toHaveBeenCalledTimes(2);
 
     cancel = true;
@@ -301,26 +307,27 @@ describe('chat progress events', () => {
       expect((await send(sent)).statusCode).toBe(200);
       return steerStatus;
     };
+    const readAttached = [owner, { subject: attached, messageId: expect.any(String) }];
     // A steer keeps the running turn's item unless it attaches another one.
     for (const added of [{}, { inboxSubject: null }]) {
       expect(await steered({ inboxSubject: ref('a') }, added)).toBe(202);
-      expect(read.mock.calls).toEqual([[owner, { subject: attached, sessionId: '7' }], [owner, { subject: attached, sessionId: '7' }]]);
+      expect(read.mock.calls).toEqual([readAttached, readAttached]);
     }
     expect(markAsked).not.toHaveBeenCalled();
     expect(await steered({ inboxSubject: ref('a') }, { inboxSubject: ref('c') })).toBe(202);
-    expect(read.mock.calls).toEqual([[owner, { subject: attached, sessionId: '7' }], [owner, { subject: other, sessionId: '7' }]]);
-    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String), other, '7');
-    expect(discuss).toHaveBeenLastCalledWith(owner, '7', other);
+    expect(read.mock.calls).toEqual([readAttached, [owner, { subject: other, messageId: expect.any(String) }]]);
+    expect(bindTurn).toHaveBeenLastCalledWith(String(messages.findLast((message) => message.role === 'dan')!.id));
+    expect(lastSaved()).toEqual(savedOther);
     expect(markAsked).toHaveBeenCalledExactlyOnceWith(owner, other.finding.itemId);
 
     const before = messages.length;
     expect(await steered({ inboxSubject: ref('a') }, { inboxSubject: ref('b') })).toBe(409);
     expect(messages).toHaveLength(before + 2);
     expect(read).toHaveBeenCalledTimes(1);
-    expect(discuss).toHaveBeenLastCalledWith(owner, '7', attached);
+    expect(lastSaved()).toEqual(savedAttached);
 
     expect(await steered({}, { inboxSubject: null })).toBe(202);
-    expect(read.mock.calls).toEqual([[owner], [owner, { subject: null, sessionId: '7' }]]);
+    expect(read.mock.calls).toEqual([[owner], [owner, { subject: null, messageId: expect.any(String) }]]);
     expect(await steered({}, {})).toBe(202);
     expect(read.mock.calls).toEqual([[owner], [owner]]);
     expect(bindTurn).not.toHaveBeenCalled();

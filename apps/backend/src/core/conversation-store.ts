@@ -1,6 +1,7 @@
 import type { RuntimeTest } from './runtime-session.js';
 import type { ChatBlock, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
+import type { InboxSubjectBinding } from '../proactive/conversation-context.js';
 import type {
   SubmissionConflictReason, SubmissionEvidence, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
 } from './conversation-submissions.js';
@@ -263,6 +264,8 @@ export interface ConversationStore {
     };
     /** Cancels an uncommitted plain-text write; already committed messages remain history. */
     readonly signal?: AbortSignal;
+    /** The Inbox item this message of Dan's carried, saved with it in the same transaction. */
+    readonly inboxSubject?: InboxSubjectBinding;
     readonly sessionId: string;
     readonly role: ConversationRole;
     readonly text: string;

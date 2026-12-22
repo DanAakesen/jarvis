@@ -5,6 +5,8 @@ import type { ProactiveItemsStore } from '../proactive/store.js';
 import { generateVapidKeyPair, sendWebPush, type PushSendOrigin, type VapidKeyPair, type WebPushResult, type WebPushTransport } from './webpush.js';
 import { createVapidKeyLoader, deliverToSubscriptions } from '../proactive/push-delivery.js';
 import { validatePushEndpoint, validatePushSubscription } from './validation.js';
+import { isInboxId } from '../inbox/note.js';
+import { safeErrorFields } from '../logging.js';
 
 const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const testIntervalMs = 10_000;
@@ -132,10 +134,16 @@ function createRoutes<Logger extends FastifyBaseLogger>(
     app.delete<{ Params: { id: string } }>('/proactive/items/:id/conversation', async (request, reply) => {
       const owner = request.principal?.objectId;
       if (!owner) return reply.code(401).send({ error: 'Unauthorized' });
-      if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
+      // A captured note's card is attached by its note ID, so removal accepts that too.
+      if (!uuidPattern.test(request.params.id) && !isInboxId(request.params.id)) return reply.code(404).send({ error: 'not_found' });
       if (!app.proactiveConversationContext?.clear) return reply.code(503).send({ error: 'context_unavailable' });
-      if (!await app.proactiveConversationContext.clear(owner, request.params.id)) {
-        return reply.code(404).send({ error: 'not_found' });
+      try {
+        if (!await app.proactiveConversationContext.clear(owner, request.params.id)) {
+          return reply.code(404).send({ error: 'not_found' });
+        }
+      } catch (error) {
+        request.log.warn(safeErrorFields(error), 'proactive.conversation_clear_failed');
+        return reply.code(503).send({ error: 'context_unavailable' });
       }
       return reply.code(204).send();
     });

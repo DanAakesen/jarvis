@@ -350,10 +350,14 @@ function messageMetadata(input: Parameters<ConversationStore['addMessage']>[0]):
       replyToTurnId,
     });
   }
-  if (input.visualContext === undefined) return replyToTurnId === undefined ? null : JSON.stringify({ replyToTurnId });
+  const inboxSubject = input.role === 'dan' && input.inboxSubject ? { inboxSubject: input.inboxSubject } : {};
+  if (input.visualContext === undefined) {
+    return replyToTurnId === undefined && !('inboxSubject' in inboxSubject)
+      ? null : JSON.stringify({ replyToTurnId, ...inboxSubject });
+  }
   const visualContext = normalizeVisualContext(input.visualContext, true);
   if (input.role !== 'dan' || !visualContext) throw new TypeError('Invalid visual context');
-  return JSON.stringify({ visualContext: persistedVisualContext(visualContext) });
+  return JSON.stringify({ visualContext: persistedVisualContext(visualContext), ...inboxSubject });
 }
 
 function replyNotificationEvidence(
@@ -973,7 +977,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         .input('sessionId', sql.BigInt, BigInt(sessionId))
         .input('messageId', sql.BigInt, BigInt(messageId))
         .input('metadata', sql.NVarChar(sql.MAX), metadata)
-        .query(`UPDATE dbo.messages SET metadata = @metadata
+        .query(`UPDATE dbo.messages
+          SET metadata = JSON_MODIFY(COALESCE(metadata, N'{}'), '$.visualContext', JSON_QUERY(@metadata, '$.visualContext'))
           WHERE id = @messageId AND jarvis_session_id = @sessionId AND role = N'dan';`);
       return result.rowsAffected[0] === 1;
     },

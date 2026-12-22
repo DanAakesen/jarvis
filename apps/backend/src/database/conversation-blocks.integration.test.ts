@@ -25,7 +25,7 @@ import { createProactiveStore } from './proactive-store.js';
 import { createPiActionReceiptStore } from './pi-action-receipts.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createSqlConversationSelectionStore } from './proactive-conversation-context.js';
-import { createProactiveConversationContext } from '../proactive/conversation-context.js';
+import { createProactiveConversationContext, type InboxSubjectBinding } from '../proactive/conversation-context.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { sourceIds } from '../proactive/types.js';
 import { parsePiSituationState } from '../pi/situation.js';
@@ -288,6 +288,34 @@ it('marks only a selected finding as asked in Chat and keeps that fact separate 
   expect(await selections.clear(randomUUID())).toBe(false);
   expect(await selections.clear(item.id)).toBe(true);
   expect(await selections.read()).toBeUndefined();
+});
+
+it('keeps an attached Inbox item with its saved message until Dan removes it', async () => {
+  const chat = createConversationStore(pool);
+  const selections = createSqlConversationSelectionStore(pool, randomUUID());
+  const session = await chat.createSession({ channel: 'chat', language: 'en' });
+  const other = await chat.createSession({ channel: 'chat', language: 'en' });
+  const since = new Date(Date.now() - 60 * 60_000);
+  const finding = { itemId: randomUUID(), material: 'm' };
+  const note = 'abcdef0123456789';
+  const say = (sessionId: string, inboxSubject?: InboxSubjectBinding) => chat.addMessage({
+    sessionId, role: 'dan', text: 'Snooze it', model: null, ...(inboxSubject ? { inboxSubject } : {}),
+  });
+  const attached = await say(session.id, { kind: 'capture', id: note, finding });
+  await chat.setVisualContext!({ sessionId: session.id, messageId: attached.id,
+    visualContext: { source: 'camera', capturedAt: '2026-12-22T10:00:00Z', description: 'A list' } });
+  const later = await say(session.id);
+  const elsewhere = await say(other.id);
+  expect(await selections.binding(later.id, since)).toEqual({ kind: 'capture', id: note, finding, acceptedAt: attached.at });
+  expect(await selections.binding(elsewhere.id, since)).toBeUndefined();
+  expect(await selections.binding(later.id, new Date(Date.now() + 60_000))).toBeUndefined();
+
+  await selections.removeBindings(finding.itemId, since);
+  expect(await selections.binding(later.id, since)).toMatchObject({ id: note, removed: true });
+  const again = await say(session.id, { kind: 'capture', id: note });
+  expect(await selections.binding(again.id, since)).not.toHaveProperty('removed');
+  await selections.removeBindings(note, since);
+  expect(await selections.binding(again.id, since)).toMatchObject({ removed: true });
 });
 
 describe('persisted Inbox nudge keys', () => {

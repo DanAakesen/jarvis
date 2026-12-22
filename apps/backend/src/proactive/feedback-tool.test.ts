@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { registerPushRoutes } from '../push/routes.js';
 import {
-  createProactiveConversationContext, findingMaterial, type ConversationSelection, type ProactiveConversationContext,
+  createProactiveConversationContext, findingMaterial, inboxSubjectInput, type AttachedSubject,
+  type ConversationSelection, type ProactiveConversationContext,
 } from './conversation-context.js';
+import { noBindings, savedBindings, type SavedMessage } from './conversation-selections.testkit.js';
 import { createItemFeedbackCapability } from './feedback-tool.js';
 import { createMemoryOutreachStore, type OutreachStore } from './events/outreach-store.js';
 import type { FeedbackAction, ProactiveStore } from './store.js';
@@ -44,17 +46,20 @@ interface HarnessOptions {
   principalObjectId?: string;
   useAgentPrincipal?: boolean;
   includeMessageId?: boolean;
+  attached?: AttachedSubject | undefined;
 }
+
+type HarnessMessage = SavedMessage & { role: 'dan' | 'jarvis'; text: string };
 
 function createHarness(
   initialItems: Item[] = [makeFinding(), makeFinding({ id: findingB, title: 'Flight check-in', dedupeKey: 'flight' })],
   proactiveConversationContext?: ProactiveConversationContext,
   outreachOf?: (items: Map<string, Item>, findings: ProactiveStore['items']) => Parameters<typeof createItemFeedbackCapability>[2],
+  // Shared between harnesses to stand in for the message table across a restart.
+  messages = new Map<string, HarnessMessage>(),
 ) {
   const items = new Map<string, Item>(initialItems.map((item) => [item.id, structuredClone(item)]));
-  const messages = new Map<string, { id: string; sessionId: string; role: 'dan' | 'jarvis'; text: string; at: Date }>();
   const sessions = new Map<string, { id: string; channel: 'chat' | 'voice' | 'phone'; endedAt: string | null }>();
-  let nextId = 1;
 
   const applyFeedback = vi.fn(async (
     id: string,
@@ -98,12 +103,12 @@ function createHarness(
   const capability = createItemFeedbackCapability(store, owner, outreachOf?.(items, store.items));
 
   function addTurn(text: string, opts: HarnessOptions = {}) {
-    const id = String(nextId++);
+    const id = String(messages.size + 1);
     const sessionId = 'session-1';
     const channel = opts.channel ?? 'chat';
     sessions.set(sessionId, { id: sessionId, channel, endedAt: opts.endedAt ?? null });
     const at = new Date(Date.now() - (opts.messageAgeMs ?? 5_000));
-    messages.set(id, { id, sessionId, role: 'dan', text, at });
+    messages.set(id, { id, sessionId, role: 'dan', text, at, ...inboxSubjectInput(opts.attached) });
     const headers: Record<string, string> = {};
     if (opts.includeMessageId !== false) headers['x-jarvis-message-id'] = id;
     const useAgent = opts.useAgentPrincipal ?? true;
@@ -460,6 +465,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
       {
         async read() { return storedSelection; },
         async select(sel) { storedSelection = sel; return true; },
+        ...noBindings,
       },
       undefined,
       () => clock,
@@ -579,6 +585,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
 
   it('removes only the selection that is still current, through the real push route', async () => {
     let stored: ConversationSelection | undefined;
+    const removeBindings = vi.fn<(id: string, since: Date) => Promise<void>>(async () => {});
     const context = createProactiveConversationContext(
       owner,
       { async get(id) { return makeFinding(id === findingB ? { id } : {}); } },
@@ -591,6 +598,8 @@ describe('proactive_item_feedback interactive owner PI', () => {
           return true;
         },
         async markAsked() {},
+        binding: noBindings.binding,
+        removeBindings,
       },
     );
     const refresh = vi.fn(async () => {});
@@ -621,74 +630,97 @@ describe('proactive_item_feedback interactive owner PI', () => {
       expect(await context.openedFinding!(owner)).toBeUndefined();
       expect(refresh).toHaveBeenCalledOnce();
       expect(await remove(findingA, owner)).toBe(204);
+
+      // A note's card has no finding selection; what was saved with messages is still removed.
+      expect(await remove('abcdef0123456789', owner)).toBe(204);
+      expect(removeBindings).toHaveBeenLastCalledWith('abcdef0123456789', expect.any(Date));
+      removeBindings.mockRejectedValueOnce(new Error('database unavailable'));
+      expect(await remove(findingA, owner)).toBe(503);
     } finally {
       await app.close();
     }
   });
 
   it('acts on the subject attached to the message, never on the hidden selection', async () => {
-    const context = createProactiveConversationContext(
-      owner,
-      { async get(id) { return makeFinding(id === findingB ? { id, title: 'Flight check-in' } : {}); } },
-      { async read() { return { itemId: findingB, selectedAt: new Date() }; }, async select() { return true; } },
-    );
-    const { capability, applyFeedback, addTurn } = createHarness(undefined, context);
-    const dismiss = (itemId: string, request: FastifyRequest) =>
-      capability.tool.execute({ itemId, action: 'dismiss' }, request, signal);
-
-    const removed = addTurn('dismiss this', { jarvisPi: 'turn' });
-    context.bindTurn!(removed.id, null);
-    await expect(dismiss(findingB, removed.request)).rejects.toThrow(ToolRefusal);
-
-    const noteOnly = addTurn('dismiss this', { jarvisPi: 'turn' });
-    context.bindTurn!(noteOnly.id, { data: {}, captureId: 'abcdef0123456789' });
-    await expect(dismiss(findingB, noteOnly.request)).rejects.toThrow(ToolRefusal);
-    expect(applyFeedback).not.toHaveBeenCalled();
-
-    const attached = addTurn('dismiss this', { jarvisPi: 'turn' });
-    context.bindTurn!(attached.id, { data: {}, finding: { itemId: findingA, material: findingMaterial(makeFinding()) } });
-    await expect(dismiss(findingB, attached.request)).rejects.toThrow(/Which finding do you mean/u);
-    expect(await dismiss(findingA, attached.request)).toMatchObject({ itemId: findingA, saved: true });
-  });
-
-  it('keeps "it" on the attached item after the chip cleared, never on an older finding, until it is removed', async () => {
+    const messages = new Map<string, HarnessMessage>();
     const context = createProactiveConversationContext(
       owner,
       { async get(id) { return makeFinding(id === findingB ? { id, title: 'Flight check-in' } : {}); } },
       { async read() { return { itemId: findingB, selectedAt: new Date() }; }, async select() { return true; },
-        async clear() { return false; }, async markAsked() {} },
+        ...savedBindings(() => messages.values()) },
     );
-    const { capability, items, applyFeedback, addTurn } = createHarness(undefined, context);
+    const { capability, applyFeedback, addTurn } = createHarness(undefined, context, undefined, messages);
     const dismiss = (itemId: string, request: FastifyRequest) =>
       capability.tool.execute({ itemId, action: 'dismiss' }, request, signal);
-    const subject = { data: {}, finding: { itemId: findingA, material: findingMaterial(makeFinding()) } };
-    const turn = (text: string, attached: typeof subject | null) => {
-      const added = addTurn(text, { jarvisPi: 'turn' });
-      return { ...added, release: context.bindTurn!(added.id, attached, 'session-1') };
+    const turn = (attached?: AttachedSubject) => {
+      const added = addTurn('dismiss this', { jarvisPi: 'turn', attached });
+      context.bindTurn!(added.id);
+      return added.request;
     };
 
-    context.discuss!(owner, 'session-1', subject);
-    const first = turn('why this?', subject);
-    // A recall while answering lists the older finding too.
-    await capability.remember(first.request, signal, [items.get(findingB)!]);
-    first.release();
-
-    const followUp = turn('dismiss it', null);
-    await expect(dismiss(findingB, followUp.request)).rejects.toThrow(/Which finding do you mean/u);
+    await expect(dismiss(findingB, turn())).rejects.toThrow(ToolRefusal);
+    await expect(dismiss(findingB, turn({ data: {}, captureId: 'abcdef0123456789' }))).rejects.toThrow(ToolRefusal);
     expect(applyFeedback).not.toHaveBeenCalled();
-    items.set(findingA, makeFinding({ title: 'Renew passport today' }));
-    await expect(dismiss(findingA, followUp.request)).rejects.toThrow(/changed since it was opened/u);
-    items.set(findingA, makeFinding());
-    expect(await dismiss(findingA, followUp.request)).toMatchObject({ itemId: findingA, saved: true });
-    followUp.release();
 
-    await context.clear!(owner, findingA);
-    applyFeedback.mockClear();
-    const afterRemoval = turn('dismiss it', null);
+    const attached = turn({ data: {}, finding: { itemId: findingA, material: findingMaterial(makeFinding()) } });
+    await expect(dismiss(findingB, attached)).rejects.toThrow(/Which finding do you mean/u);
+    expect(await dismiss(findingA, attached)).toMatchObject({ itemId: findingA, saved: true });
+  });
+
+  it('keeps "snooze it" on the attached item across a restart, newer messages and a recall, until it is removed', async () => {
+    const messages = new Map<string, HarnessMessage>();
+    const snoozeUntil = new Date(Date.now() + 2 * 3_600_000).toISOString();
+    // A new process: empty memory, the same saved messages, and B still the older hidden selection.
+    const start = () => {
+      const context = createProactiveConversationContext(
+        owner,
+        { async get(id) { return makeFinding(id === findingB ? { id, title: 'Flight check-in' } : {}); } },
+        {
+          async read() { return { itemId: findingB, selectedAt: new Date(Date.now() - 60 * 60_000) }; },
+          async select() { return true; }, async clear() { return false; }, async markAsked() {},
+          ...savedBindings(() => messages.values()),
+        },
+      );
+      return { context, ...createHarness(undefined, context, undefined, messages) };
+    };
+    let running = start();
+    const turn = (text: string, attached?: AttachedSubject) => {
+      const added = running.addTurn(text, { jarvisPi: 'turn', attached });
+      running.context.bindTurn!(added.id);
+      return added.request;
+    };
+    const act = (itemId: string, action: 'snooze' | 'dismiss', request: FastifyRequest) =>
+      running.capability.tool.execute(
+        { itemId, action, ...(action === 'snooze' ? { snoozeUntil } : {}) }, request, signal);
+    const refused = /Which finding do you mean/u;
+
+    const asked = turn('why this?', { data: {}, finding: { itemId: findingA, material: findingMaterial(makeFinding()) } });
+    // A recall made while answering lists the other finding.
+    await running.capability.remember(asked, signal, [running.items.get(findingB)!]);
+    turn('what is the weather tomorrow?');
+    await expect(act(findingB, 'snooze', turn('snooze it'))).rejects.toThrow(refused);
+
+    running = start();
+    await expect(act(findingB, 'snooze', turn('snooze it'))).rejects.toThrow(refused);
+    running.items.set(findingA, makeFinding({ title: 'Renew passport today' }));
+    await expect(act(findingA, 'snooze', turn('snooze it'))).rejects.toThrow(/changed since it was opened/u);
+    expect(running.applyFeedback).not.toHaveBeenCalled();
+    running.items.set(findingA, makeFinding());
+    expect(await act(findingA, 'snooze', turn('snooze it')))
+      .toMatchObject({ itemId: findingA, saved: true, state: 'snoozed' });
+
+    // Pointing into a list Dan was shown is an explicit other choice.
+    await running.capability.remember(turn('show my alerts'), signal,
+      [running.items.get(findingA)!, running.items.get(findingB)!]);
+    expect(await act(findingB, 'dismiss', turn('dismiss the second one')))
+      .toMatchObject({ itemId: findingB, saved: true });
+
+    await running.context.clear!(owner, findingA);
+    running = start();
     for (const itemId of [findingA, findingB]) {
-      await expect(dismiss(itemId, afterRemoval.request)).rejects.toThrow(/Which finding do you mean/u);
+      await expect(act(itemId, 'dismiss', turn('dismiss it'))).rejects.toThrow(refused);
     }
-    expect(applyFeedback).not.toHaveBeenCalled();
+    expect(running.applyFeedback).not.toHaveBeenCalled();
   });
 
   it('never reaches behind newer recall or opened context for generic replies, refreshes intentional re-opens, and fails closed across restarts', async () => {
@@ -703,6 +735,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
     const selections = {
       async read() { return storedSelection; },
       async select(sel: ConversationSelection) { storedSelection = sel; return true; },
+      ...noBindings,
     };
     const context = createProactiveConversationContext(
       owner,

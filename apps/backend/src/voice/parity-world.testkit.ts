@@ -22,6 +22,7 @@ import type { PiActivationService } from '../pi/activation.js';
 import { buildPiContext, buildPiEnvironment } from '../pi/context.js';
 import { createPiGateway, type PiGateway } from '../pi/gateway.js';
 import { createProactiveConversationContext } from '../proactive/conversation-context.js';
+import { noBindings } from '../proactive/conversation-selections.testkit.js';
 import { dayKey } from '../proactive/time.js';
 import { createPiRoutes } from '../pi/routes.js';
 import { createMemoryPiStore, type PiMessageRecord } from '../pi/store.js';
@@ -529,7 +530,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
     proactiveConversationContext: createProactiveConversationContext(
       parityOwner, { get: async () => undefined },
-      { read: async () => undefined, select: async () => true }, piStore, () => fixedNow,
+      { read: async () => undefined, select: async () => true, ...noBindings }, piStore, () => fixedNow,
     ),
     notifyReply: (reply) => { replyPushes.push({ sessionId: reply.sessionId, messageId: reply.messageId }); },
     awaitReplyNotificationApproval: async () => {},

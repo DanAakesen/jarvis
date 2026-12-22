@@ -243,28 +243,26 @@ export function createItemFeedbackCapability(
             signal.throwIfAborted();
             const openedAt = opened ? opened.selectedAt.getTime() : -Infinity;
             const recallAt = latestPriorRecall ? latestPriorRecall.at : -Infinity;
+            // A recall made along the way never replaces what Dan attached; only a reference into a list does.
+            const listReference = /\b(?:(?:first|second|third|last|other) one|den (?:første|anden|tredje|sidste))\b/iu.test(ownerText);
             const activeSource: 'opened' | 'recall' | undefined =
-              opened && openedAt >= recallAt ? 'opened'
+              opened && (openedAt >= recallAt || (opened.bound && !listReference)) ? 'opened'
                 : latestPriorRecall ? 'recall'
                   : undefined;
 
-            if (activeSource === 'opened' && opened!.itemId.toLowerCase() === input.itemId) {
-              if (!opened!.material) {
-                throw new ToolRefusal('That opened finding cannot be verified after a restart. Re-open or recall it before applying feedback. Nothing was changed.');
-              }
-              expectedMaterial = opened!.material;
-              materialSource = 'opened';
-            } else if (activeSource === 'recall' && latestPriorRecall!.items.some(({ id }) => id === input.itemId)) {
+            if (activeSource === 'recall' && latestPriorRecall!.items.some(({ id }) => id === input.itemId)) {
               expectedMaterial = latestPriorRecall!.items.find(({ id }) => id === input.itemId)?.material;
               materialSource = 'recall';
             } else {
-              const rows = await store.items.list('all', 20, new Date());
-              signal.throwIfAborted();
-              const namedMatches = matchNamedFindings(ownerText, rows);
-              if (namedMatches.length !== 1 || namedMatches[0]!.id !== input.itemId) {
-                throw new ToolRefusal('Which finding do you mean? Recall the current findings or name one current finding unambiguously. Nothing was changed.');
-              }
               const openedMatch = opened && opened.itemId.toLowerCase() === input.itemId ? opened : undefined;
+              if (!(activeSource === 'opened' && openedMatch)) {
+                const rows = await store.items.list('all', 20, new Date());
+                signal.throwIfAborted();
+                const namedMatches = matchNamedFindings(ownerText, rows);
+                if (namedMatches.length !== 1 || namedMatches[0]!.id !== input.itemId) {
+                  throw new ToolRefusal('Which finding do you mean? Recall the current findings or name one current finding unambiguously. Nothing was changed.');
+                }
+              }
               const openedMatchAt = openedMatch ? openedMatch.selectedAt.getTime() : -Infinity;
               const priorItemAt = priorRecallForItem ? priorRecallForItem.at : -Infinity;
               if (openedMatch && openedMatchAt >= priorItemAt) {
