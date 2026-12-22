@@ -13,15 +13,17 @@ const NoFigure = () => <span className="jv-faint">No figure</span>;
 
 function Tiles({ live, currency, showAzure }: { live: LiveUsage; currency: "dkk" | "usd"; showAzure: () => void }) {
   const provider = providerFigure(live), charge = chargeAmount(live.cost, currency), confirmed = live.calls - live.unconfirmedCalls;
+  // The server adds up only the calls that have an elapsed time, so one listed without it makes the total a lower bound.
+  const partlyTimed = live.elapsedSeconds !== null && live.recent.some(call => call.elapsedSeconds === null);
   return <div className="jv-usage-kpis">
     <div className="jv-kpi"><div className="jv-kpi__label">{provider.kind === "atLeast" ? "Provider-reported time, at least" : "Provider-reported time"}</div>
       <div className="jv-kpi__value">{provider.seconds === null ? <span className="num-lg">–</span> : <Duration seconds={provider.seconds} />}</div>
       <div className="jv-kpi__foot"><span>{provider.kind === "none" ? "No figure reported · " + callsText(provider.calls)
         : provider.kind === "atLeast" ? provider.missing + " of " + callsText(provider.calls) + " not reported, so a lower bound"
         : provider.final === "final" ? "Final · " + callsText(provider.calls) : provider.final === "notFinal" ? "Not final, may still grow · " + callsText(provider.calls) : callsText(provider.calls) + " · not all listed below"}</span></div></div>
-    <div className="jv-kpi"><div className="jv-kpi__label">Elapsed in Jarvis</div>
+    <div className="jv-kpi"><div className="jv-kpi__label">{partlyTimed ? "Elapsed in Jarvis, at least" : "Elapsed in Jarvis"}</div>
       <div className="jv-kpi__value">{live.elapsedSeconds === null ? <span className="num-lg">–</span> : <Duration seconds={live.elapsedSeconds} />}</div>
-      <div className="jv-kpi__foot"><span>{live.elapsedSeconds === null ? "No call end seen in Jarvis" : "Jarvis's own estimate, for comparison"}</span></div></div>
+      <div className="jv-kpi__foot"><span>{live.elapsedSeconds === null ? "No call end seen in Jarvis" : partlyTimed ? "Some calls have no elapsed time, so a lower bound" : "Jarvis's own estimate, for comparison"}</span></div></div>
     <div className="jv-kpi"><div className="jv-kpi__label">Closed by the provider</div>
       <div className="jv-kpi__value"><span className="num-lg">{confirmed}</span><span className="jv-unit">of {callsText(live.calls)}</span></div>
       <div className="jv-kpi__foot">{live.mayStillBeCharging
@@ -48,10 +50,10 @@ function row(call: LiveCall, index: number) {
 }
 
 /** The Live voice (GPT-Live 1.2) panel of the Jarvis estimates view: provider time, Jarvis's own elapsed time, closure and the Azure charge side by side, each only as far as the server reported it. */
-export function LiveUsagePanel({ view, period, currency, wholePeriod, showAzure }: { view: LiveUsageView; period: string; currency: "dkk" | "usd"; wholePeriod: boolean; showAzure: () => void }) {
+export function LiveUsagePanel({ view, period, allTime, currency, wholePeriod, showAzure }: { view: LiveUsageView; period: string; allTime: boolean; currency: "dkk" | "usd"; wholePeriod: boolean; showAzure: () => void }) {
   const head = (sub: string) => <header className="jv-panel__head"><h3>Live voice</h3><span className="jv-sub">{sub}</span></header>;
   if (view.state === "absent") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
-    <Empty icon={<Waveform aria-hidden="true" />} title="The server reported no Live calls for this period.">Actual usage is unknown.</Empty></section>;
+    <Empty icon={<Waveform aria-hidden="true" />} title="The server reported no Live calls for this period.">Actual usage is unknown.{allTime ? "" : " Older calls with no recorded date may appear only in All time."}</Empty></section>;
   if (view.state === "unavailable") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
     <Empty icon={<WarningCircle aria-hidden="true" />} title="Live usage unavailable">The server could not read its Live voice figures just now, so they are unknown. This is not zero and not "no calls". The rest of Usage is unaffected.</Empty></section>;
   if (view.state === "unreadable") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
@@ -65,6 +67,6 @@ export function LiveUsagePanel({ view, period, currency, wholePeriod, showAzure 
       <thead><tr><th>Started</th><th>Ended in Jarvis</th><th>Closure</th><th className="is-num">Provider-reported</th><th className="is-num">Elapsed in Jarvis</th></tr></thead>
       <tbody>{view.recent.map(row)}</tbody>
     </table></Columns>}</div>
-    <footer className="jv-panel__foot">{view.recent.length < view.calls ? "Newest " + view.recent.length + " of " + view.calls + " calls listed; the figures above count every call. " : ""}Provider-reported time is not billed time. Elapsed time is Jarvis's estimate and is never added to it. Kept apart from the model figures above, never added to them.{wholePeriod ? " Covers the whole period, not the selected interval." : ""}</footer>
+    <footer className="jv-panel__foot">{view.recent.length < view.calls ? "Newest " + view.recent.length + " of " + view.calls + " calls listed; the figures above count every call. " : ""}Call times are local; the period is in UTC. Provider-reported time is not billed time. Elapsed time is Jarvis's estimate and is never added to it. Kept apart from the model figures above, never added to them.{wholePeriod ? " Covers the whole period, not the selected interval." : ""}</footer>
   </section>;
 }

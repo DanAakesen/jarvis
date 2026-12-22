@@ -471,10 +471,17 @@ test("the Live panel says a missing report leaves usage unknown, keeps a reporte
    plugins:[{name:"panel-stubs",enforce:"pre",resolveId:id=>id in stubs?"\0"+id:null,load:id=>id.startsWith("\0")?stubs[id.slice(1)]:null}]});
  try{
    const {LiveUsagePanel}=await vite.ssrLoadModule("/src/usage/LiveUsagePanel.tsx");
-   const shown=view=>renderToStaticMarkup(createElement(LiveUsagePanel,{view,period:"All time",currency:"dkk",wholePeriod:false,showAzure(){}})).replace(/<[^>]*>/g," ").replace(/\s+/g," ");
+   const shown=(view,allTime=true)=>renderToStaticMarkup(createElement(LiveUsagePanel,{view,period:allTime?"All time":"7 days",allTime,currency:"dkk",wholePeriod:false,showAzure(){}})).replace(/<[^>]*>/g," ").replace(/\s+/g," ");
    const good=liveFixture.endedUnconfirmed.liveUsage;
    const missing=shown(parseLiveUsage(undefined));
    assert.match(missing,/The server reported no Live calls for this period\. Actual usage is unknown\./);
+   assert.doesNotMatch(missing,/only in All time/,"All time has no other view to point to");
+   assert.match(shown(parseLiveUsage(undefined),false),/Actual usage is unknown\. Older calls with no recorded date may appear only in All time\./);
+   const whole=shown(parseLiveUsage(good),false);
+   assert.match(whole,/Call times are local; the period is in UTC\./);
+   assert.doesNotMatch(whole,/Elapsed in Jarvis, at least/);
+   const partly=shown(parseLiveUsage({...good,recent:[good.recent[0],{...good.recent[1],elapsedSeconds:null}]}),false);
+   assert.match(partly,/Elapsed in Jarvis, at least .*Some calls have no elapsed time, so a lower bound/);
    const zero=shown(parseLiveUsage({...good,calls:0,unconfirmedCalls:0,mayStillBeCharging:false,providerSeconds:null,elapsedSeconds:null,recent:[]}));
    assert.match(zero,/No Live calls in this period/);
    const failed=shown(parseLiveUsage(undefined,true));
