@@ -2,7 +2,7 @@ import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-regis
 import { isPiWake } from '../../core/pi-authority.js';
 import { dayKey } from '../../proactive/time.js';
 import { approvalDeciderFor, type ApprovalModelPort } from '../../core/approval-interpreter.js';
-import { resolveFoodOffer } from './food-offer.js';
+import { resolveFoodOffer, sameEstimate, showsEnergy, type FoodOfferResolution } from './food-offer.js';
 import type { EstimateResolutionEvidence } from '../nutrition/store.js';
 import { mealCopy, mealOnDate, prepareMeal, type MealInput } from '../nutrition/model.js';
 import { exactLabelIntent, explicitFoodCommand, favoriteIntent, mealOccurrence, optionalIntent } from '../nutrition/intent.js';
@@ -93,6 +93,62 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           presentation: [...receipts.map(entry => entry.presentation),
             ...(notSaved.length ? [`Not logged: ${notSaved.join(', ')}.`] : [])].join('\n\n') };
       };
+      const readReply = async (draft: Awaited<ReturnType<ReturnType<InternalNutrition>['pendingEstimate']>>, energyKcal?: number) => {
+        const conversation = request.server.conversationStore!;
+        const [later, history] = await Promise.all([
+          conversation.getDanMessagesAfter({ sessionId: source.sessionId, after: source.id, limit: 1 }),
+          conversation.getHistory({ sessionId: source.sessionId, before: source.id, limit: 16 }),
+        ]);
+        if (later.length) throw new ToolRefusal('A newer owner message superseded this food reply.');
+        if (energyKcal !== undefined && !showsEnergy(history.messages, energyKcal)) return null;
+        const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel }, signal);
+        return { history: history.messages, answer };
+      };
+      const saveApproved = async (store: ReturnType<InternalNutrition>, channel: string,
+        draft: Awaited<ReturnType<typeof store.pendingEstimate>>, history: NonNullable<Awaited<ReturnType<typeof readReply>>>['history'],
+        answer: Extract<FoodOfferResolution, { status: 'approved' }>) => {
+        const offer = history.find(message => message.role === 'jarvis' && message.id === answer.offerMessageId);
+        let evidence: EstimateResolutionEvidence;
+        if (draft && answer.origin === 'draft') {
+          evidence = { expectedMeal: draft.meal, scheduledMeal: onRequestedDay({ ...draft.meal, mealType: answer.food.mealType,
+            occurredAt: answer.food.occurredAt, mealDate: dayKey(new Date(answer.food.occurredAt)) }) };
+        } else if (offer && answer.origin === 'conversation') {
+          const identity = foodMessageIdentity(owner, offer);
+          const recovered = prepareMeal({ ...answer.food, id: identity.id, idempotencyKey: identity.key,
+            captureMethod: channel === 'voice' ? 'voice' : 'text', confidence: 'estimate', components: [],
+            provenance: { source: 'conversation-estimate', jarvisIntake: { sourceMessageId: offer.id,
+              sourceFingerprint: identity.sourceFingerprint, operation: 'log_estimate' } } }, new Date(now()).toISOString());
+          evidence = { expectedMeal: recovered, scheduledMeal: onRequestedDay(recovered), conversationOffer: offer,
+            ...(draft ? { supersededDraftId: draft.messageId } : {}) };
+        } else throw new ToolRefusal('The previously shown food estimate is unavailable.');
+        const row = await store.resolveEstimate(source.sessionId, answer.offerMessageId, source.id, 'approve', signal, evidence, mealDates);
+        if (!row) throw new ToolFailure('The approved food log receipt is unavailable.');
+        return approvedReceipt(store, evidence.expectedMeal, row);
+      };
+      // Dan already saw this estimate and is asking to log it, so save it instead of asking him to approve it again.
+      // This only ever upgrades a proposal: anything short of a matching approval still just proposes.
+      const saveShownEstimate = async (store: ReturnType<InternalNutrition>, channel: string, meal: MealInput, piChoseDay: boolean) => {
+        const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
+        if (draft?.decision === 'approve') {
+          if (!sameEstimate(meal, draft.meal)) return null;
+          const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, 'approve', signal);
+          return row && approvedReceipt(store, draft.meal, row);
+        }
+        if (draft?.decision || draft?.messageId === source.id) return null;
+        try {
+          const reading = await readReply(draft, meal.energyKcal);
+          if (!reading) return null;
+          const { history, answer } = reading;
+          if (answer.status !== 'approved' || !sameEstimate(meal, answer.food)) return null;
+          const days = answer.requestedDates.length ? answer.requestedDates : [dayKey(new Date(answer.food.occurredAt))];
+          if (days.length > 1 || (piChoseDay && days[0] !== meal.mealDate)) return null;
+          return await saveApproved(store, channel, draft, history,
+            { ...answer, food: { ...answer.food, mealType: answer.food.mealType ?? meal.mealType ?? null } });
+        } catch (error) {
+          if (error instanceof ToolRefusal) return null;
+          throw error;
+        }
+      };
       if (offerModel && (change.operation === 'confirm_estimate' || (!interactivePi && change.operation === 'log_estimate'))) {
         const session = await activeFoodSession(request, source, signal, now());
         const store = nutrition(request);
@@ -113,13 +169,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           return approvedReceipt(store, draft.meal, row);
         }
         if (draft?.messageId !== source.id) {
-          const conversation = request.server.conversationStore!;
-          const [later, history] = await Promise.all([
-            conversation.getDanMessagesAfter({ sessionId: source.sessionId, after: source.id, limit: 1 }),
-            conversation.getHistory({ sessionId: source.sessionId, before: source.id, limit: 16 }),
-          ]);
-          if (later.length) throw new ToolRefusal('A newer owner message superseded this food reply.');
-          const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel }, signal);
+          const { history, answer } = (await readReply(draft))!;
           if (answer.status === 'unavailable') throw new ToolFailure('Food estimate interpretation is temporarily unavailable. Retry with this same owner reply.');
           if (answer.status === 'revised' || answer.status === 'new') foodRequest = answer.status;
           if (answer.status === 'declined') {
@@ -132,23 +182,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             const requested = answer.requestedDates.length ? answer.requestedDates : [estimateDay];
             const chosen = mealDates ?? [estimateDay];
             if (chosen.length !== requested.length || !chosen.every(day => requested.includes(day))) return unconfirmedDays();
-            const offer = history.messages.find(message => message.role === 'jarvis' && message.id === answer.offerMessageId);
-            let evidence: EstimateResolutionEvidence;
-            if (draft && answer.origin === 'draft') {
-              evidence = { expectedMeal: draft.meal, scheduledMeal: onRequestedDay({ ...draft.meal, mealType: answer.food.mealType,
-                occurredAt: answer.food.occurredAt, mealDate: dayKey(new Date(answer.food.occurredAt)) }) };
-            } else if (offer && answer.origin === 'conversation') {
-              const identity = foodMessageIdentity(owner, offer);
-              const recovered = prepareMeal({ ...answer.food, id: identity.id, idempotencyKey: identity.key,
-                captureMethod: session.channel === 'voice' ? 'voice' : 'text', confidence: 'estimate', components: [],
-                provenance: { source: 'conversation-estimate', jarvisIntake: { sourceMessageId: offer.id,
-                  sourceFingerprint: identity.sourceFingerprint, operation: 'log_estimate' } } }, new Date(now()).toISOString());
-              evidence = { expectedMeal: recovered, scheduledMeal: onRequestedDay(recovered), conversationOffer: offer,
-                ...(draft ? { supersededDraftId: draft.messageId } : {}) };
-            } else throw new ToolRefusal('The previously shown food estimate is unavailable.');
-            const row = await store.resolveEstimate(source.sessionId, answer.offerMessageId, source.id, 'approve', signal, evidence, mealDates);
-            if (!row) throw new ToolFailure('The approved food log receipt is unavailable.');
-            return approvedReceipt(store, evidence.expectedMeal, row);
+            return saveApproved(store, session.channel, draft, history, answer);
           }
           if (answer.status === 'revised') {
             revisedOccurrence = draft?.meal.occurredAt;
@@ -331,6 +365,10 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             provenance: { source: 'jarvis-proposed', independentlyVerified: false, jarvisIntake: origin } }, requestTime);
         }
 
+        if (interactivePi && offerModel) {
+          const saved = await saveShownEstimate(store, session.channel, after, Boolean(mealDate ?? food.occurredAt));
+          if (saved) return saved;
+        }
         return proposeFoodEstimate(store, source, after, signal);
       }
       after = change.operation === 'correct' ? reviewedCorrection(before!, change.changes, origin, requestTime) : null;
