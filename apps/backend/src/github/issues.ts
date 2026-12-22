@@ -52,7 +52,11 @@ export interface GitHubIssueClient {
   addLabels(repository: string, issue: number, labels: readonly string[]): Promise<void>;
   removeLabel(repository: string, issue: number, label: string): Promise<void>;
   publishIssueImage?(repository: string, issue: number, bytes: Buffer, extension: 'png' | 'jpeg' | 'webp', signal?: AbortSignal): Promise<string>;
+  /** Changes only the colour of labels that already exist. It never creates, renames or assigns a label. */
+  recolorLabels?(repository: string, colours: Readonly<Record<string, string>>): Promise<Record<string, LabelColourResult>>;
 }
+
+export type LabelColourResult = 'updated' | 'unchanged' | 'missing' | 'failed';
 
 export class GitHubIssueRequestError extends Error {
   constructor(readonly status: number) {
@@ -381,6 +385,32 @@ export function createGitHubIssueClient(
       const token = await issueToken(repository, 'write');
       await request(fetchImpl, token, `/repos/${path}/issues/${issue}/comments`, 'POST',
         { body: receipt === undefined ? body : `${body}\n\n${receipt}` }, signal);
+    },
+    async recolorLabels(repository, colours) {
+      const path = repositoryPath(repository);
+      const entries = Object.entries(colours);
+      if (entries.length < 1 || entries.length > 10 || entries.some(([label, colour]) =>
+        !label.trim() || label.length > 50 || !/^#[0-9a-f]{6}$/iu.test(colour))) {
+        throw new Error('Invalid label colours');
+      }
+      const token = await issueToken(repository, 'write');
+      const results: Record<string, LabelColourResult> = {};
+      for (const [label, colour] of entries) {
+        const endpoint = `/repos/${path}/labels/${encodeURIComponent(label)}`;
+        const color = colour.slice(1).toLowerCase();
+        try {
+          const existing = await request(fetchImpl, token, endpoint);
+          if (object(existing) && typeof existing.color === 'string' && existing.color.toLowerCase() === color) {
+            results[label] = 'unchanged';
+          } else {
+            await request(fetchImpl, token, endpoint, 'PATCH', { color });
+            results[label] = 'updated';
+          }
+        } catch (error) {
+          results[label] = error instanceof GitHubIssueRequestError && error.status === 404 ? 'missing' : 'failed';
+        }
+      }
+      return results;
     },
     async removeLabel(repository, issue, label) {
       const path = repositoryPath(repository);

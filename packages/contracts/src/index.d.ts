@@ -107,7 +107,7 @@ export type AppearancePreferences = {
   glass?: number;
   themes?: AppearanceTheme[];
   'theme-id'?: string | null;
-} & Partial<Record<AppearanceSurfaceKey, string>>;
+} & Partial<Record<AppearanceSurfaceKey, string>> & Partial<Record<FactoryColorKey, string>>;
 export type AppearanceFieldSchema = {
   readonly type: 'string' | 'boolean' | 'number' | 'integer' | 'array' | readonly ['string', 'null'];
   readonly enum?: readonly string[];
@@ -120,7 +120,7 @@ export type AppearanceFieldSchema = {
   readonly items?: Readonly<Record<string, unknown>>;
 };
 export interface AppearanceFieldDefinition {
-  readonly group: 'basic' | 'advanced';
+  readonly group: 'basic' | 'advanced' | 'factory';
   readonly nativeEditor?: boolean;
   readonly label: { readonly en: string; readonly da: string };
   readonly default: string | number | boolean | null | readonly AppearanceTheme[];
@@ -128,7 +128,10 @@ export interface AppearanceFieldDefinition {
 }
 export declare const appearanceFieldRegistry: Readonly<Record<keyof AppearancePreferences, AppearanceFieldDefinition>>;
 export declare const appearanceFieldSchemas: Readonly<Record<keyof AppearancePreferences, AppearanceFieldSchema>>;
-export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id' | 'backdrop-color' | 'backdrop-image')[];
+export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | FactoryColorKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id' | 'backdrop-color' | 'backdrop-image')[];
+export type FactoryColorKey = 'factory-decision' | 'factory-test' | 'factory-working' | 'factory-queued' | 'factory-done';
+export declare const factoryColorKeys: readonly FactoryColorKey[];
+export declare const factoryColorDefaults: Readonly<Record<FactoryColorKey, string>>;
 export declare function isAppearanceThemeId(value: unknown): value is string;
 export declare function isAppearanceTheme(value: unknown): value is AppearanceTheme;
 export declare function isAppearanceThemes(value: unknown): value is AppearanceTheme[];

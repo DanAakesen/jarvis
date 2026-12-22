@@ -158,6 +158,8 @@ export interface BuildAppOptions {
   readonly backgroundJobStore?: BackgroundJobStore;
   readonly onEmbeddingModelChanged?: (jobs: BackgroundJobRegistry) => Promise<void>;
   readonly onCalendarWorkMirrorChanged?: (jobs: BackgroundJobRegistry) => Promise<void>;
+  /** Runs in the background after a save that changes a Factory status colour. */
+  readonly onFactoryColoursChanged?: () => void;
   readonly nowFeedStore?: NowFeedStore;
   readonly nowEventHub?: NowFeedEventHub;
   readonly jarvisActivityHub?: JarvisActivityHub;
@@ -276,6 +278,7 @@ declare module 'fastify' {
     backgroundJobs: BackgroundJobRegistry;
     onEmbeddingModelChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
     onCalendarWorkMirrorChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
+    onFactoryColoursChanged: (() => void) | null;
     systemStatusReader: SystemStatusReader;
     vaultMirrorStatusReader: import('./vault-mirror-status.js').VaultMirrorStatusReader | null;
     systemHealthDiagnostics: SystemHealthDiagnostics;
@@ -445,6 +448,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('backgroundJobs', backgroundJobs);
   app.decorate('onEmbeddingModelChanged', options.onEmbeddingModelChanged ?? null);
   app.decorate('onCalendarWorkMirrorChanged', options.onCalendarWorkMirrorChanged ?? null);
+  app.decorate('onFactoryColoursChanged', options.onFactoryColoursChanged ?? null);
   app.addHook('onReady', async () => { await backgroundJobs.initialize(); });
   const refreshFactoryActivity = registerActivityKitRoutes(app, options.activityKit);
   registerApprovalNotificationRoutes(app, options.approvalNotifications);

@@ -136,6 +136,15 @@ const surfaceLabels = {
   'surface-agenda': ['Agenda', 'Dagsorden'],
 };
 export const appearanceSurfaceKeys = Object.freeze(Object.keys(surfaceLabels));
+// Factory status colours follow the owner on every device, independently of the theme and app accent.
+export const factoryColorDefaults = Object.freeze({
+  'factory-decision': '#EF5356',
+  'factory-test': '#59A6F8',
+  'factory-working': '#E4B21A',
+  'factory-queued': '#9099A6',
+  'factory-done': '#21AD73',
+});
+export const factoryColorKeys = Object.freeze(Object.keys(factoryColorDefaults));
 export const appearanceThemeValueKeys = Object.freeze([
   'accent', 'accent-secondary', 'card-glow', 'card-glow-color',
   'gradient', 'frost', 'glass', 'glow', 'radius', 'background', 'app-icon',
@@ -170,6 +179,13 @@ const baseAppearanceFields = {
   density: { ...choice('advanced', 'Density', 'Tæthed', 'cosy', ['compact', 'cosy', 'standard', 'spacious', 'comfortable']), nativeEditor: true },
   motion: { ...choice('advanced', 'Motion', 'Bevægelse', 'full', ['full', 'calm', 'reduced']), nativeEditor: true },
   radius: { ...scalar('advanced', 'Corner radius', 'Hjørneradius', 24, 0, 48), nativeEditor: true },
+  ...Object.fromEntries(Object.entries({
+    'factory-decision': ['Factory: needs a decision', 'Factory: kræver beslutning'],
+    'factory-test': ['Factory: awaiting test', 'Factory: afventer test'],
+    'factory-working': ['Factory: working', 'Factory: i gang'],
+    'factory-queued': ['Factory: queued', 'Factory: i kø'],
+    'factory-done': ['Factory: done', 'Factory: færdig'],
+  }).map(([key, labels]) => [key, color('factory', ...labels, factoryColorDefaults[key])])),
 };
 const appearanceThemeValueSchemas = Object.freeze(Object.fromEntries(
   appearanceThemeValueKeys.map(key => [key, baseAppearanceFields[key].schema]),

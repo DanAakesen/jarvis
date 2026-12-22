@@ -3,6 +3,7 @@ import { legacyWatches, prioritizedWatches, storedWatches } from '../proactive/s
 import { defaultTiboResetWatch, normalizePrioritizedXWatches, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
 import { canMatchXInterest } from '../proactive/x-watch-interest.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
+import { changesFactoryLabelColours } from '../factory/label-colours.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
 import {
@@ -1756,6 +1757,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       throw error;
     }
     publishSettingsChanged(app);
+    if (changesFactoryLabelColours(patch.appearance)) app.onFactoryColoursChanged?.();
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
     const saved = await readSettings(app.settingsStore, catalogue);
     if (backdropTouched) {
