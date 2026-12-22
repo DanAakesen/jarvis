@@ -285,7 +285,7 @@ function UsageEstimates({ account, openTask, initialExtra, switcher, showAzure }
           <div className="jv-kpi__value"><span className="num-lg"><Roll>{format(estimatedCost)}</Roll></span><span className="jv-unit">{unit}</span></div>
           <div className="jv-kpi__foot"><span>{shareText(detail > 0 ? estimatedCost / detail : 0)} of {unpriced ? "priced rows · " + whole.format(unpriced) + " unpriced" : "detail rows"}</span></div></div>}
       </div></section></PanelSlot>
-        <PanelSlot title="Live voice" w={12}><LiveUsagePanel view={live} period={periods[period]} currency={wantedCurrency} wholePeriod={selected !== null} showAzure={showAzure} /></PanelSlot>
+        <PanelSlot title="Live voice" w={12}><LiveUsagePanel view={live} period={periods[period]} allTime={period === "all"} currency={wantedCurrency} wholePeriod={selected !== null} showAzure={showAzure} /></PanelSlot>
         <PanelSlot title="Trend" w={8}><section className="jv-panel is-chart" aria-label={title}>
           <header className="jv-panel__head"><h3>{title}</h3><span className="jv-sub">UTC {interval}s · {unit}</span><span className="jv-grow" />
             {selected !== null && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setSelected(null)}>Show whole period</button>}

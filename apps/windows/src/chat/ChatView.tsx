@@ -726,7 +726,7 @@ export function ChatView({
           >
             <div className="voice-orb-space" aria-hidden="true"/>
             <Activity chat={chat} />
-            <LiveWork chat={chat} />
+            <LiveWork chat={chat} full={full} />
             <div
               ref={transcript}
               onScroll={e=>{

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowClockwise, ArrowSquareOut, Check, GitMerge, Warning } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { fallbackStages, previewDelivery, validStatus, type Delivery } from "../factory/delivery";
-import { FactoryState, useFactoryRefresh } from "./FactoryReadStatus";
+import { calm, fallbackStages, previewDelivery, validStatus, type Delivery } from "../factory/delivery";
+import { FactoryState, useFactoryRefresh, useLastAvailable } from "./FactoryReadStatus";
 import { Loading } from "../design/Loading";
 import { GitHubActions } from "../factory/GitHubActions";
 import { knownActions } from "../factory/github-actions.mjs";
@@ -16,12 +16,12 @@ const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hou
 export const tone = (state: string | null | undefined) => /^(pass|succe|complete|released|verified|merged)/.test(state ?? "") ? "positive" : /^(fail|blocked|cancel|timed|startup|closed)/.test(state ?? "") ? "critical" : "idle";
 
 /** The delivery rail of one task: its stages from queued to merged, what the selected stage says, and the pull request actions. */
-/** onStatus hears the report once it is read, or null when it could not be read. */
-export function FactoryDelivery({ account, id, onStatus }: { account: string | null; id: string; onStatus?: (status: Delivery | null) => void }) {
+/** onStatus hears the report once it is read, or null when it could not be read. decision says the task waits on Dan. */
+export function FactoryDelivery({ account, id, decision, onStatus }: { account: string | null; id: string; decision?: boolean; onStatus?: (status: Delivery | null) => void }) {
   const [selected, setSelected] = useState(""), [evidence, setEvidence] = useState<"diff" | "reviews" | "log" | null>(null), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<{ kind: "merge" | "rerun"; headSha: string; runId?: number } | null>(null);
   const preview = useCallback(() => previewDelivery(id), [id]);
-  const read = useWorkspaceRead<Delivery>(account, "factoryTaskStatus", { id }, preview, validStatus);
+  const read = useLastAvailable(useWorkspaceRead<Delivery>(account, "factoryTaskStatus", { id }, preview, validStatus));
   useFactoryRefresh(read.refresh);
   useEffect(() => { if (read.data || read.error) onStatus?.(read.data ?? null); }, [read.data, read.error]);
   const status = read.data, stages = status?.flowStages?.length ? status.flowStages : fallbackStages(status?.flowStep ?? "queued");
@@ -45,7 +45,7 @@ export function FactoryDelivery({ account, id, onStatus }: { account: string | n
       <span className="jv-grow" />
       {status?.baseBranch && <span className="jv-sub">Target: {status.baseBranch}</span>}
       {status?.rulesVerified !== undefined && <span className="jv-sub">Repository rules {status.rulesVerified ? "verified" : "not verified"}</span>}
-      {status && <span className={"jv-fresh" + (read.error ? " is-stale" : "")}>{window.jarvisWindow ? "GitHub " + clock(status.checkedAt) : "Local preview sample"}</span>}
+      {status && <span className={"jv-fresh" + (read.error ? " is-stale" : "")}>{window.jarvisWindow ? (read.error ? "Last available · " : "GitHub ") + clock(status.checkedAt) : "Local preview sample"}</span>}
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Refresh status" title="Refresh status" onClick={read.refresh}><ArrowClockwise size={14} aria-hidden="true" /></button>
     </header>
     <FactoryState read={read} what="the delivery status" />
@@ -59,9 +59,9 @@ export function FactoryDelivery({ account, id, onStatus }: { account: string | n
         </button>
       </li>)}</ol>
       <div className="jv-fac-stage" aria-live="polite">
-        <div className="jv-row"><strong>{active?.label}</strong><span className={"jv-status jv-status--" + (active?.state === "current" ? "accent" : tone(active?.state))}><i className="jv-led" />{active?.state}</span></div>
+        <div className="jv-row"><strong>{active?.label}</strong><span className={"jv-status jv-status--" + (active?.state === "current" ? "accent" : calm(tone(active?.state), decision))}><i className="jv-led" />{active?.state}</span></div>
         <p>{active?.detail ?? (active?.id === current?.id ? status.explanation : active?.state === "complete" ? "This stage is complete." : active?.state === "pending" ? "This stage has not started yet." : "Stage details are not available.")}</p>
-        {pull && active?.id === "checks" && <ul className="jv-checks">{pull.checkRuns.map((check, i) => <li key={`${check.runId ?? check.name}-${i}`}><span>{check.name}</span><span className={"jv-status jv-status--" + tone(check.conclusion ?? check.state)}><i className="jv-led" />{check.conclusion ?? check.state}</span></li>)}</ul>}
+        {pull && active?.id === "checks" && <ul className="jv-checks">{pull.checkRuns.map((check, i) => <li key={`${check.runId ?? check.name}-${i}`}><span>{check.name}</span><span className={"jv-status jv-status--" + calm(tone(check.conclusion ?? check.state), decision)}><i className="jv-led" />{check.conclusion ?? check.state}</span></li>)}</ul>}
         {(pull && inspect || window.jarvisWindow && pull?.headSha && (status.canMerge || status.canRerun && failedRun)) && <div className="jv-row jv-wrap">
           {pull && inspect && (["diff", "reviews", ...(failedRun ? ["log"] : [])] as ("diff" | "reviews" | "log")[]).map(item => <button type="button" key={item} className="jv-btn jv-btn--sm" aria-pressed={evidence === item} onClick={() => setEvidence(evidence === item ? null : item)}>{item === "diff" ? "View diff" : item === "reviews" ? "View reviews" : "Failed check log"}</button>)}
           {pull && inspect && link && window.jarvisWindow && <button type="button" className="jv-btn jv-btn--sm" onClick={() => void window.jarvisWindow!.openWebLink(link).catch(e => setError(message(e)))}><ArrowSquareOut size={14} aria-hidden="true" />Open PR</button>}

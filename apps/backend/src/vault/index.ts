@@ -1422,12 +1422,17 @@ export function createVaultModule(options: {
       return { ...todo, text: shouldRedact(text) ? '[redacted]' : text };
     });
     const matches = filterVaultTasks(tasks, { ...filters, today });
+    // A date window starts today, so open tasks already overdue are counted beside it: an empty window is not an empty day.
+    const overdueNotListed = filters.dueWindowDays === undefined || filters.state === 'done' ? 0
+      : filterVaultTasks(tasks, { ...(filters.query === undefined ? {} : { query: filters.query }), state: 'open' })
+        .filter((todo) => todo.dueDate !== null && todo.dueDate < today).length;
     return {
       items: matches.slice(0, limit).map(vaultTaskItem),
       readAt: readAt.toISOString(),
       today,
       total: matches.length,
       truncated: matches.length > limit,
+      ...(overdueNotListed ? { overdueNotListed } : {}),
     };
   }
 
@@ -1448,9 +1453,11 @@ export function createVaultModule(options: {
         state,
         ...(typeof value.dueWindowDays === 'number' ? { dueWindowDays: value.dueWindowDays } : {}),
       }, limit);
+      const overdue = result.overdueNotListed;
       return {
         ...result,
-        confirmation: `${result.total} ${state === 'done' ? 'completed' : state === 'all' ? 'vault' : 'open'} task${result.total === 1 ? '' : 's'} found.`,
+        confirmation: `${result.total} ${state === 'done' ? 'completed' : state === 'all' ? 'vault' : 'open'} task${result.total === 1 ? '' : 's'} found.` +
+          (overdue ? ` ${overdue} overdue open task${overdue === 1 ? ' is' : 's are'} outside this date window and not listed.` : ''),
       };
     } catch (error) {
       throw new ToolFailure(vaultTaskFailureMessage(vaultTaskFailureReason(error, signal)));

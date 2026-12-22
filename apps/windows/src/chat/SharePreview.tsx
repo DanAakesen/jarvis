@@ -17,6 +17,7 @@ export function SharePreview({ feed, bind, state, problem, onStop }: {
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const drag = useRef<{ pointer: number; dx: number; dy: number }>(undefined);
+  const moved = useRef<Point | null>(null);
   const [at, setAt] = useState<Point | null>(null);
   const [wide, setWide] = useState(false);
   const [hidden, setHidden] = useState(false);
@@ -25,24 +26,38 @@ export function SharePreview({ feed, bind, state, problem, onStop }: {
 
   // The whole panel stays inside the window, whatever moved it: a drag, a key, a new size or a smaller window.
   function fit(point: Point): Point {
-    const el = panel.current;
-    if (!el) return point;
+    const el = panel.current!;
     const clamp = (value: number, max: number) => Math.max(MARGIN, Math.min(value, max));
     return { x: clamp(point.x, window.innerWidth - el.offsetWidth - MARGIN), y: clamp(point.y, window.innerHeight - el.offsetHeight - MARGIN) };
   }
+  // The widget's mark and bar must stay reachable (Expand and Close live there), so the preview never rests on them.
+  function clear({ x, y }: Point): Point {
+    const el = panel.current!;
+    for (const control of document.querySelectorAll(".jv-wg .orb-button, .jv-wg__head, .jv-wbar")) {
+      if (control.closest("[inert]")) continue;
+      const box = control.getBoundingClientRect();
+      if (x >= box.right || x + el.offsetWidth <= box.left || y >= box.bottom || y + el.offsetHeight <= box.top) continue;
+      y = box.top < window.innerHeight / 2 ? box.bottom + MARGIN : box.top - el.offsetHeight - MARGIN;
+    }
+    return fit({ x, y });
+  }
+  function place() {
+    const el = panel.current;
+    if (!el) return;
+    const next = clear(fit(moved.current ?? { x: window.innerWidth - el.offsetWidth - 16, y: 104 }));
+    setAt(old => old?.x === next.x && old.y === next.y ? old : next);
+  }
+  const moveTo = (point: Point) => { moved.current = fit(point); place(); };
   useLayoutEffect(() => {
     const el = panel.current;
     if (!el) return;
-    const settle = () => setAt(old => {
-      if (!old) return old;
-      const next = fit(old);
-      return next.x === old.x && next.y === old.y ? old : next;
-    });
-    settle();
-    const observer = new ResizeObserver(settle);
+    place();
+    const observer = new ResizeObserver(place);
     observer.observe(el);
-    window.addEventListener("resize", settle);
-    return () => { observer.disconnect(); window.removeEventListener("resize", settle); };
+    window.addEventListener("resize", place);
+    // The widget docks, folds and returns from the full app without resizing anything observed here.
+    const timer = window.setInterval(place, 300);
+    return () => { observer.disconnect(); window.removeEventListener("resize", place); window.clearInterval(timer); };
   }, [feed]);
 
   // The widget window is click-through outside [data-interactive], so a drag clamped at an edge would lose its release.
@@ -58,7 +73,7 @@ export function SharePreview({ feed, bind, state, problem, onStop }: {
   }
   function move(event: PointerEvent<HTMLDivElement>) {
     const held = drag.current;
-    if (held?.pointer === event.pointerId) setAt(fit({ x: event.clientX - held.dx, y: event.clientY - held.dy }));
+    if (held?.pointer === event.pointerId) moveTo({ x: event.clientX - held.dx, y: event.clientY - held.dy });
   }
   const drop = () => { if (drag.current) { drag.current = undefined; hold(false); } };
   useEffect(() => drop, [feed]);
@@ -68,7 +83,7 @@ export function SharePreview({ feed, bind, state, problem, onStop }: {
     if (!by) return;
     event.preventDefault();
     const from = origin();
-    setAt(fit({ x: from.x + by[0], y: from.y + by[1] }));
+    moveTo({ x: from.x + by[0], y: from.y + by[1] });
   }
 
   if (!feed) return null;
