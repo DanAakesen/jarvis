@@ -1693,6 +1693,31 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         live.restartShare(source)
     }
 
+    // MARK: A Live call's preview
+
+    /// The camera Dan is sharing in this Live call, shown as it is captured; nil when the camera is not shared.
+    var liveCameraPreviewFeed: (any LiveCameraFeed)? { callModel == .live ? live.cameraPreviewFeed : nil }
+
+    /// The preview is put away; the camera is still shared.
+    var isLivePreviewHidden: Bool { callModel == .live && live.isPreviewHidden }
+
+    var canFlipLiveCamera: Bool { callModel == .live && live.canFlipCamera }
+
+    func flipLiveCamera() {
+        guard callModel == .live, canUseControls else { return }
+        live.flipCamera()
+    }
+
+    func hideLivePreview() {
+        guard callModel == .live else { return }
+        live.hidePreview()
+    }
+
+    func showLivePreview() {
+        guard callModel == .live else { return }
+        live.showPreview()
+    }
+
     /// A Live call that opened has ended and its usage has not been opened yet: the Voice message offers the check too.
     var liveOffersUsageCheck: Bool { callModel == .live && liveUsageCheckOffered && voiceState == .failed }
 
