@@ -223,7 +223,14 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     emitToolState: () => undefined,
     refreshProactiveContext: proactiveContext,
     formatVoiceConversationContext: history.format,
+    // As on Realtime: PI is told which saved messages those turns are, once the writes already under way are done.
+    voiceConversationMessageIds: async turnId => {
+      const saved = history.quotedMessageIds(turnId);
+      await writes;
+      return saved();
+    },
   });
+  const answerTo = (turnId: string) => `jarvis:${turnId}`;
   // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
   // Whether Dan HEARD that answer is not known on Live, so a Jarvis line is what Jarvis answered.
   // A SPOKEN answer is also stored once in the conversation, below, as PI's own result.
@@ -238,7 +245,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     execute: async run => {
       const { request: asked } = run;
       const isAsk = asked.tool === VOICE_TOOL_ASK_JARVIS;
-      if (isAsk) history.record('dan', asked.turnId, asked.text);
+      if (isAsk) {
+        history.record('dan', asked.turnId, asked.text);
+        history.stored('dan', asked.turnId, asked.messageId);
+      }
       const card = isAsk ? pending : undefined;
       // The card went stale between the check just made and the gateway's own read of it: the turn fails before PI sees it.
       const late: { status?: 'stale' | 'unavailable' } = {};
@@ -271,7 +281,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && lookupEnd(settlement) === 'answered') {
         const { answer } = settlement.output;
         if (typeof answer === 'string') {
-          history.record('jarvis', `jarvis:${asked.turnId}`, answer, asked.turnId);
+          history.record('jarvis', answerTo(asked.turnId), answer, asked.turnId);
           // A typed press stores its own answer (the host's `saveTypedAnswer`). A spoken answer is stored only while the job is still
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
@@ -311,6 +321,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           sourceItemId: `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${asked.turnId}`).digest('hex')}`,
         });
         if (!message) throw new Error('live_trial_answer_not_stored');
+        history.stored('jarvis', answerTo(asked.turnId), message.id);
         app.log.info({ outcome: 'stored' }, 'voice.live_entry.answer_stored');
         app.nowEventHub.publish({ type: 'refresh' });
         return true;
@@ -445,6 +456,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     observeProvider: event => { transcript.observe(event); replies.observe(event); diagnostics.provider(event); },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
+    typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;
       const stored = spoken.get(delegationId);

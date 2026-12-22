@@ -473,6 +473,8 @@ function simulatedProvider() {
     /** The two context notes PI was given for this turn, as Voice gives them. */
     readonly proactiveContext: string | undefined;
     readonly earlierTurns: string | undefined;
+    /** The History messages PI was told those earlier turns are. */
+    readonly earlierTurnIds: readonly string[] | undefined;
     readonly aborted: boolean;
     /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
     readonly homeBriefing: BriefingTurn | undefined;
@@ -504,6 +506,7 @@ function simulatedProvider() {
         text: input.text,
         proactiveContext: input.proactiveContext,
         earlierTurns: input.voiceConversationContext,
+        earlierTurnIds: input.voiceConversationMessageIds,
         get aborted() { return signal.aborted; },
         homeBriefing: input.homeBriefing,
         carried: [],
@@ -5700,6 +5703,70 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs[0]).toMatchObject({ messageId: request.id, text: request.text });
     expect(store.messages.find(message => message.model === 'pi')).toMatchObject({ replyToTurnId: request.id });
     expect(provider.runs).toHaveLength(2);
+  });
+
+  it('names for PI the saved message behind each earlier turn it quotes, typed and spoken, and keeps repeated words apart', async () => {
+    const { service, store, provider, device, sessionId, commentary } = await startTrialCall();
+    const speak = (n: number, at: number) => {
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'What is next today?', start_ms: at, end_ms: at + 800 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+    };
+    const answer = async (run: number) => {
+      await until(() => provider.runs.length === run + 1, 'the turn');
+      provider.runs[run]!.finish('Your next meeting is at ten.');
+    };
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next today?');
+    await answer(0);
+    await until(() => commentary().length === 1, 'the typed answer');
+    speak(1, 2_000);
+    await answer(1);
+    await until(() => store.messages.length === 4, 'the first spoken exchange stored');
+    speak(2, 6_000);
+    await answer(2);
+    await until(() => store.messages.length === 6, 'the second spoken exchange stored');
+    const saved = store.messages.map(message => message.id);
+
+    device.sendTyped('And after that?');
+    await until(() => provider.runs.length === 4, 'the follow-up');
+    expect(provider.runs[3]!.earlierTurns).toBe(Array(3).fill('Dan: What is next today?\nJarvis: Your next meeting is at ten.').join('\n'));
+    // Three exchanges with the same words are six messages, each named once.
+    expect(provider.runs[3]!.earlierTurnIds).toEqual(saved);
+    expect(new Set(saved).size).toBe(6);
+    expect(saved).not.toContain(provider.runs[3]!.messageId);
+  });
+
+  it('waits for the earlier answer to be saved before it names the turns for PI\'s next one', async () => {
+    const { service, store, provider, sessionId } = await startTrialCall();
+    const speak = (n: number, words: string, at: number) => {
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+    };
+    const addMessage = store.store.addMessage.bind(store.store);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    (store.store as { addMessage: typeof addMessage }).addMessage = async input => {
+      if (input.model === 'pi') await held;
+      return addMessage(input);
+    };
+    speak(1, 'What is on my calendar?', 100);
+    await until(() => provider.runs.length === 1, 'the first spoken turn');
+    // His next question is delegated, and stored, while PI is still on the first.
+    speak(2, 'And tomorrow?', 2_000);
+    await until(() => store.messages.length === 2, 'both questions stored');
+    provider.runs[0]!.finish('Two meetings today.');
+    await quiet();
+    expect(provider.runs).toHaveLength(1);
+    release();
+    await until(() => provider.runs.length === 2, 'the second spoken turn');
+    const [first, , reply] = store.messages;
+    expect(reply).toMatchObject({ model: 'pi', text: 'Two meetings today.' });
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: What is on my calendar?\nJarvis: Two meetings today.');
+    expect(provider.runs[1]!.earlierTurnIds).toEqual([first!.id, reply!.id]);
   });
 
   it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {

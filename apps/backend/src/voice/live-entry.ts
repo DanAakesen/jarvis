@@ -259,6 +259,8 @@ LiveTransportOptions,
   readonly onLifecycle?: (event: LiveLifecycleEvent) => void;
   /** Awaited before a typed message of this call is saved, so what was said before it is in History first. */
   readonly beforeTypedSave?: () => Promise<unknown>;
+  /** Called once a typed turn's answer is in History, with the turn's `clientMessageId` and the answer's message id. */
+  readonly typedAnswerStored?: (clientMessageId: string, messageId: string) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -653,6 +655,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // spent there, before any await, so it belongs to that request only and a later write can never reuse it.
     let accepting: { readonly id: string; readonly view: RequestView } | undefined;
     let beforeTypedSave: LiveEntryBindings['beforeTypedSave'];
+    let typedAnswerStored: LiveEntryBindings['typedAnswerStored'];
 
     const acceptRequest = (): RequestView | undefined => connection.workContext?.acceptRequest(ownerKey);
     const anchorRequest = (messageId: string, view: RequestView | undefined): RequestPin | 'no_view' => {
@@ -779,10 +782,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         model: null,
       });
       if (result.status === 'stored') {
+        typedAnswerStored?.(reply.clientMessageId, result.message.id);
         log.info({ outcome: 'stored' }, 'voice.live_entry.typed_answer');
         return { messageId: result.message.id };
       }
       if (result.status === 'existing') {
+        typedAnswerStored?.(reply.clientMessageId, result.message.id);
         log.info({ outcome: 'existing' }, 'voice.live_entry.typed_answer');
         return { messageId: result.message.id, existing: true };
       }
@@ -1187,8 +1192,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, ...transportBindings } = bindings;
         beforeTypedSave = saidFirst;
+        typedAnswerStored = answerNamed;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
         // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
         const sideband: LiveSidebandPort = {
