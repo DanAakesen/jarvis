@@ -5440,10 +5440,10 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       return { stored, store };
     };
     const modelCatalogue = { read: async () => ({ source: 'arm' as const, deployments: [{
-      name: 'fake-backend-deployment', model: 'fake-model', version: '1', sku: 'GlobalStandard', capacity: 1,
+      name: 'fake-backend-deployment', model: 'gpt-6-sol', version: '1', sku: 'GlobalStandard', capacity: 1,
       capabilities: ['chat' as const], reasoningEfforts: ['low' as const, 'high' as const],
     }] }) };
-    const chosen = { voiceModel: 'live', live: { voice: 'cedar', reasoningEffort: 'high', verbosity: 'low' } };
+    const chosen = { voiceModel: 'live', live: { voice: 'marin', reasoningEffort: 'high', verbosity: 'low' } };
     const responsesOf = (session: Record<string, unknown>) => (session.delegation as { responses: Record<string, unknown> }).responses;
 
     it('sends the calling device its own choices, and another device the unchanged default body', async () => {
@@ -5451,7 +5451,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
       const windows = await startTrialCall({ scope: 'windows', settingsStore: store, modelCatalogue });
       const sent = windows.service.creates[0]!.session;
-      expect(sent.audio).toEqual({ output: { voice: 'cedar' } });
+      expect(sent.audio).toEqual({ output: { voice: 'marin' } });
       expect(responsesOf(sent)).toMatchObject({ reasoning: { effort: 'high' }, text: { verbosity: 'low' } });
 
       const iphone = await startTrialCall({ settingsStore: store, modelCatalogue });
@@ -5467,13 +5467,27 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const { service, device } = await startTrialCall({ settingsStore: store, modelCatalogue, logs });
       expect(service.creates[0]!.session).not.toHaveProperty('audio');
 
-      stored.set(VOICE_SETTINGS_STORAGE_KEY, JSON.stringify({ shared: {}, windows: {}, iphone: { live: { voice: 'ballad', reasoningEffort: 'medium' } }, updatedAt: null }));
+      stored.set(VOICE_SETTINGS_STORAGE_KEY, JSON.stringify({ shared: {}, windows: {}, iphone: { live: { voice: 'marin', reasoningEffort: 'medium', verbosity: 'high' } }, updatedAt: null }));
       device.offer(offerSdp(2));
       await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second offer');
       const next = service.creates[1]!.session;
-      expect(next.audio).toEqual({ output: { voice: 'ballad' } });
+      expect(next.audio).toEqual({ output: { voice: 'marin' } });
+      expect(responsesOf(next)).toMatchObject({ text: { verbosity: 'high' } });
       expect(responsesOf(next)).not.toHaveProperty('reasoning');
       expect(logs.join('')).toContain('reasoning_effort_not_offered');
+    });
+
+    // A value the service refuses would fail every call, so nothing unverified may reach the session body.
+    it('still places the call, without them, when the backend model documents neither option or the voice is unverified', async () => {
+      const { store } = preferences({ iphone: { voiceModel: 'live', live: { voice: 'cedar', reasoningEffort: 'high', verbosity: 'low' } } });
+      const logs: string[] = [];
+      const { service } = await startTrialCall({ settingsStore: store, logs });
+      const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
+      expect(session).not.toHaveProperty('audio');
+      expect(responsesOf(session)).not.toHaveProperty('reasoning');
+      expect(responsesOf(session)).not.toHaveProperty('text');
+      expect(logs.join('')).toContain('reasoning_effort_not_offered');
+      expect(logs.join('')).toContain('verbosity_not_offered');
     });
   });
 

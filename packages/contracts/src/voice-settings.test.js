@@ -256,7 +256,7 @@ describe('voice settings contracts', () => {
       },
       appliesTo: 'next_session',
     };
-    const live = { voice: 'vesper', startupGreetingEnabled: false, reasoningEffort: null, verbosity: 'low' };
+    const live = { voice: 'marin', startupGreetingEnabled: false, reasoningEffort: null, verbosity: 'low' };
     const options = {
       voices: [...voiceLiveVoiceOptions],
       reasoningEfforts: [],
@@ -267,22 +267,21 @@ describe('voice settings contracts', () => {
     const patch = (value) => ({ expectedRevision: VALID_REVISION, live: value });
 
     assert.equal(isVoiceSettingsResponseV4(v4), true);
-    assert.equal(voiceLiveVoiceOptions.length, 48);
+    assert.deepEqual(voiceLiveVoiceOptions.map((option) => option.id), ['marin']);
     assert.equal(isVoiceSettingsResponseV3(v4), false);
     assert.equal(isVoiceSettingsResponseV4(v3), false);
-    assert.equal(isVoiceSettingsResponseV4({ ...v4, live: { ...live, voice: 'onyx' } }), false);
+    assert.equal(isVoiceSettingsResponseV4({ ...v4, live: { ...live, voice: 'cedar' } }), false);
+    assert.equal(isVoiceSettingsResponseV4({ ...v4, options: { ...v4.options, live: { ...options, verbosities: [] } } }), true);
     assert.equal(isVoiceSettingsResponseV4({ ...v4, live: { ...live, speed: 1 } }), false);
     assert.equal(isVoiceSettingsResponseV4({ ...v4, options: { ...v4.options, live: { ...options, speed: 1 } } }), false);
 
-    assert.equal(isVoiceSettingsPatchV4(patch({ voice: 'vesper', reasoningEffort: 'high' })), true);
+    assert.equal(isVoiceSettingsPatchV4(patch({ voice: 'marin', reasoningEffort: 'high' })), true);
     assert.equal(isVoiceSettingsPatchV4(patch({ voice: null, startupGreetingEnabled: null, verbosity: null })), true);
     assert.equal(isVoiceSettingsPatchV4({ ...patch({ verbosity: 'high' }), voice: 'echo', voiceModel: 'live' }), true);
     assert.equal(isVoiceSettingsPatchV4({ expectedRevision: VALID_REVISION, voice: 'echo' }), true);
-    for (const invalid of [{}, null, { voice: 'onyx' }, { reasoningEffort: 'max' }, { verbosity: 'terse' }, { speed: 1 }]) {
+    for (const invalid of [{}, null, { voice: 'cedar' }, { reasoningEffort: 'minimal' }, { reasoningEffort: 'max' }, { verbosity: 'terse' }, { speed: 1 }]) {
       assert.equal(isVoiceSettingsPatchV4(patch(invalid)), false, JSON.stringify(invalid));
     }
-    assert.equal(isVoiceSettingsPatchV3(patch({ voice: 'vesper' })), false);
-    // The Realtime voice list stays separate from the Live one.
-    assert.equal(isVoiceSettingsPatchV4({ expectedRevision: VALID_REVISION, voice: 'vesper' }), false);
+    assert.equal(isVoiceSettingsPatchV3(patch({ voice: 'marin' })), false);
   });
 });

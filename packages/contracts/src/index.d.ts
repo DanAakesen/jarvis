@@ -955,7 +955,7 @@ export interface VoiceModelUnavailableResponse {
   readonly current: VoiceSettingsResponseV3 | VoiceSettingsResponseV4;
 }
 
-export type VoiceLiveReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+export type VoiceLiveReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh';
 export type VoiceLiveVerbosity = 'low' | 'medium' | 'high';
 
 export interface VoiceLiveVoiceOption {
@@ -973,7 +973,7 @@ export interface VoiceLivePreferences {
   readonly verbosity: VoiceLiveVerbosity | null;
 }
 
-/** An empty `reasoningEfforts` or `startupGreeting: false` means this server cannot apply that preference. */
+/** An empty `reasoningEfforts` or `verbosities`, or `startupGreeting: false`, means this server cannot apply that preference. */
 export interface VoiceLiveOptions {
   readonly voices: readonly VoiceLiveVoiceOption[];
   readonly reasoningEfforts: readonly VoiceLiveReasoningEffort[];
@@ -995,7 +995,7 @@ export interface VoiceSettingsPatchV4 extends VoiceSettingsPatchV3 {
 /** `422` body of a v4 `PATCH` that asks for a Live preference this server cannot apply; nothing is saved. */
 export interface VoiceSettingUnavailableResponse {
   readonly error: 'voice_setting_unavailable';
-  readonly setting: 'live.reasoningEffort' | 'live.startupGreetingEnabled';
+  readonly setting: 'live.reasoningEffort' | 'live.verbosity' | 'live.startupGreetingEnabled';
   readonly message: string;
   readonly current: VoiceSettingsResponseV4;
 }

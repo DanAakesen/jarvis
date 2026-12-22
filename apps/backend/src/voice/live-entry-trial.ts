@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { voiceLiveReasoningEffortOptions, type VoiceLiveReasoningEffort } from '@jarvis/contracts';
-import { reasoningForModel } from '../core/model-catalog.js';
+import { voiceLiveReasoningEffortOptions, voiceLiveVerbosityOptions } from '@jarvis/contracts';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
@@ -13,7 +12,7 @@ import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live
 import { lookupEnd, type LiveBounds, type LiveCallGrant, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
-import { parseStoredVoiceSettings, VOICE_SETTINGS_STORAGE_KEY, type VoiceLiveOverrides } from './settings.js';
+import { parseStoredVoiceSettings, VOICE_SETTINGS_STORAGE_KEY, type VoiceLiveOverrides, type VoiceLiveServerOptions } from './settings.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
@@ -143,13 +142,28 @@ async function readLivePreferences(app: LiveTrialApp, origin: LiveCallGrant['ori
   }
 }
 
-/** The reasoning efforts the configured Responses deployment accepts, from the model catalogue. Empty when unknown. */
-async function offeredReasoningEfforts(app: LiveTrialApp, deployment: string): Promise<readonly VoiceLiveReasoningEffort[]> {
+/**
+ * What Azure documents for the backend model on the Responses API ("Azure OpenAI reasoning models", read 2026-12-22):
+ * `reasoning.effort` and `text.verbosity` for the GPT-6 models, `none` on only the three named here, and no `minimal`.
+ * A refused value fails the whole call, so any other model, or an unreadable catalogue, offers nothing.
+ */
+const DOCUMENTED_BACKEND_MODEL = /^gpt-6(?:\.\d+)?-(?:astra|sol|luna|terra)$/u;
+const BACKEND_MODELS_WITH_NONE: ReadonlySet<string> = new Set(['gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-terra']);
+const NO_BACKEND_OPTIONS: VoiceLiveServerOptions = { reasoningEfforts: [], verbosities: [] };
+
+async function offeredBackendOptions(app: LiveTrialApp, deployment: string): Promise<VoiceLiveServerOptions> {
   try {
-    const supported: readonly string[] = reasoningForModel(await app.modelCatalogue.read(), 'chat', deployment);
-    return voiceLiveReasoningEffortOptions.filter(effort => supported.includes(effort));
+    const entry = (await app.modelCatalogue.read()).deployments.find(candidate => candidate.name === deployment);
+    const model = entry?.model.toLowerCase() ?? '';
+    if (!entry || !DOCUMENTED_BACKEND_MODEL.test(model)) return NO_BACKEND_OPTIONS;
+    const listed: readonly string[] = entry.reasoningEfforts;
+    return {
+      reasoningEfforts: voiceLiveReasoningEffortOptions.filter(effort =>
+        listed.includes(effort) && (effort !== 'none' || BACKEND_MODELS_WITH_NONE.has(model))),
+      verbosities: voiceLiveVerbosityOptions,
+    };
   } catch {
-    return [];
+    return NO_BACKEND_OPTIONS;
   }
 }
 
@@ -389,12 +403,18 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
           }
         }
         let live = await readLivePreferences(app, grant.origin);
-        // A saved effort the deployment no longer accepts would fail the whole call, so it is left out and logged.
-        if (live.reasoningEffort !== undefined
-          && !(await offeredReasoningEfforts(app, options.trial.backendDeployment)).includes(live.reasoningEffort)) {
-          app.log.warn({ failure: 'reasoning_effort_not_offered' }, 'voice.live_entry.failed');
+        // A saved value the backend model does not take would fail the whole call, so it is left out and logged.
+        if (live.reasoningEffort !== undefined || live.verbosity !== undefined) {
+          const offered = await offeredBackendOptions(app, options.trial.backendDeployment);
           live = { ...live };
-          delete live.reasoningEffort;
+          if (live.reasoningEffort !== undefined && !offered.reasoningEfforts.includes(live.reasoningEffort)) {
+            app.log.warn({ failure: 'reasoning_effort_not_offered' }, 'voice.live_entry.failed');
+            delete live.reasoningEffort;
+          }
+          if (live.verbosity !== undefined && !offered.verbosities.includes(live.verbosity)) {
+            app.log.warn({ failure: 'verbosity_not_offered' }, 'voice.live_entry.failed');
+            delete live.verbosity;
+          }
         }
         return configFor(shared.trim().length > 0 ? `${instructions}\n\n${shared.trim()}` : instructions, live)();
       };
@@ -410,9 +430,7 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
       });
       await entry.registerRoutes(app, pluginOptions);
       // Settings report Live as selectable only once its call route exists; a missing PI agent returned above.
-      app.liveVoiceAvailability.options = async () => ({
-        reasoningEfforts: await offeredReasoningEfforts(app, options.trial.backendDeployment),
-      });
+      app.liveVoiceAvailability.options = () => offeredBackendOptions(app, options.trial.backendDeployment);
       app.liveVoiceAvailability.enabled = true;
     },
   };

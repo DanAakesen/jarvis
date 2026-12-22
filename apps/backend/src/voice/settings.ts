@@ -21,7 +21,6 @@ import {
   voiceEnglishStyleOptions,
   voiceInterruptResponseSupported,
   voiceLiveDefaultVoice,
-  voiceLiveVerbosityOptions,
   voiceLiveVoiceOptions,
   voiceModelOptions,
   voiceNoiseReductionOptions,
@@ -327,12 +326,13 @@ export function toVoiceSettingsResponseV3(
   };
 }
 
-/** What this server can currently apply to a Live call, beyond the fixed voice and verbosity lists. */
+/** What the configured backend model can currently apply to a Live call. */
 export interface VoiceLiveServerOptions {
   readonly reasoningEfforts: readonly VoiceLiveReasoningEffort[];
+  readonly verbosities: readonly VoiceLiveVerbosity[];
 }
 
-const NO_LIVE_SERVER_OPTIONS: VoiceLiveServerOptions = { reasoningEfforts: [] };
+const NO_LIVE_SERVER_OPTIONS: VoiceLiveServerOptions = { reasoningEfforts: [], verbosities: [] };
 
 export function toVoiceSettingsResponseV4(
   resolved: ResolvedVoiceSettings,
@@ -340,15 +340,21 @@ export function toVoiceSettingsResponseV4(
   server: VoiceLiveServerOptions = NO_LIVE_SERVER_OPTIONS,
 ): VoiceSettingsResponseV4 {
   const v3 = toVoiceSettingsResponseV3(resolved, liveAvailable);
+  const { reasoningEffort, verbosity } = resolved.live;
   return {
     ...v3,
-    live: resolved.live,
+    // `live` is what the next call will use: a saved value the server cannot apply stays stored but reads as the default.
+    live: {
+      ...resolved.live,
+      reasoningEffort: reasoningEffort && server.reasoningEfforts.includes(reasoningEffort) ? reasoningEffort : null,
+      verbosity: verbosity && server.verbosities.includes(verbosity) ? verbosity : null,
+    },
     options: {
       ...v3.options,
       live: {
         voices: voiceLiveVoiceOptions.map(option => ({ ...option })),
         reasoningEfforts: [...server.reasoningEfforts],
-        verbosities: [...voiceLiveVerbosityOptions],
+        verbosities: [...server.verbosities],
         // Live has no verified way to speak first (see live-entry-trial.ts), so the greeting cannot be turned on.
         startupGreeting: false,
       },
@@ -512,6 +518,8 @@ function unavailableLiveSetting(
 ): VoiceSettingUnavailableResponse['setting'] | null {
   const effort = patch.live?.reasoningEffort;
   if (effort && !server.reasoningEfforts.includes(effort)) return 'live.reasoningEffort';
+  const verbosity = patch.live?.verbosity;
+  if (verbosity && !server.verbosities.includes(verbosity)) return 'live.verbosity';
   if (patch.live?.startupGreetingEnabled === true) return 'live.startupGreetingEnabled';
   return null;
 }

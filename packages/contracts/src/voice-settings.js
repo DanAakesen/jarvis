@@ -60,38 +60,13 @@ const voiceModelSet = new Set(voiceModelOptions);
 
 /**
  * GPT-Live 1.2 (`/voice/live`) per-device preferences on `?scope=windows|iphone&version=4`, separate from the Realtime fields above and
- * applied when the next Live call starts. Azure documents only the default voice `marin`; the other names are OpenAI's published Live
- * voices, and a voice the service refuses fails the call.
+ * applied when the next Live call starts. Azure's GPT-Live documentation names only the voice `marin`, and a voice the service refuses
+ * fails the whole call, so add another name only once a real Azure Live session has accepted it.
  */
-export const voiceLiveVoiceOptions = Object.freeze([
-  ...[
-    ['marin', 'Marin'], ['cedar', 'Cedar'], ['alloy', 'Alloy'], ['ash', 'Ash'], ['ballad', 'Ballad'], ['coral', 'Coral'],
-    ['echo', 'Echo'], ['sage', 'Sage'], ['shimmer', 'Shimmer'], ['verse', 'Verse'],
-  ].map(([id, label]) => Object.freeze({ id, label, detail: null })),
-  ...[
-    ['yomna', 'Yomna', 'Arabic · Egyptian · feminine'], ['nader', 'Nader', 'Arabic · Egyptian · masculine'],
-    ['pearl', 'Pearl', 'English · Australian · feminine'], ['quartz', 'Quartz', 'English · Australian · feminine'],
-    ['ripple', 'Ripple', 'English · Australian · masculine'], ['halo', 'Halo', 'English · British · feminine'],
-    ['vesper', 'Vesper', 'English · British · masculine'], ['aabha', 'Aabha', 'English · Indian · feminine'],
-    ['willow', 'Willow', 'English · Irish · feminine'], ['stone', 'Stone', 'English · Irish · masculine'],
-    ['gleam', 'Gleam', 'English · North American · feminine'], ['meridian', 'Meridian', 'English · North American · masculine'],
-    ['bossa', 'Bossa', 'Portuguese · Brazilian · feminine'], ['tempo', 'Tempo', 'Portuguese · Brazilian · masculine'],
-    ['beacon', 'Beacon', 'English · Filipino · masculine'], ['delta', 'Delta', 'English · Southern US · feminine'],
-    ['cinder', 'Cinder', 'English · Southern US · masculine'], ['calandria', 'Calandria', 'Spanish · Argentine · feminine'],
-    ['compas', 'Compás', 'Spanish · Argentine · masculine'], ['hornero', 'Hornero', 'Spanish · Argentine · masculine'],
-    ['luciernaga', 'Luciérnaga', 'Spanish · Mexican · feminine'], ['destello', 'Destello', 'Spanish · Mexican · masculine'],
-    ['senda', 'Senda', 'Spanish · Spain · feminine'], ['lino', 'Lino', 'Spanish · Spain · masculine'],
-    ['nuri', 'Nuri', 'German · feminine'], ['juni', 'Juni', 'German · feminine'], ['flitz', 'Flitz', 'German · masculine'],
-    ['brise', 'Brise', 'French · feminine'], ['sillage', 'Sillage', 'French · masculine'], ['nira', 'Nira', 'Hindi · feminine'],
-    ['harema', 'Harema', 'Japanese · feminine'], ['shida', 'Shida', 'Japanese · masculine'],
-    ['noeul', 'Noeul', 'Korean · feminine'], ['sandeul', 'Sandeul', 'Korean · masculine'],
-    ['bailin', 'Bailin', 'Mandarin Chinese · feminine'], ['tanyang', 'Tanyang', 'Mandarin Chinese · masculine'],
-    ['yaz', 'Yaz', 'Turkish · feminine'], ['orkun', 'Orkun', 'Turkish · masculine'],
-  ].map(([id, label, detail]) => Object.freeze({ id, label, detail })),
-]);
+export const voiceLiveVoiceOptions = Object.freeze([Object.freeze({ id: 'marin', label: 'Marin', detail: null })]);
 export const voiceLiveDefaultVoice = 'marin';
 /** `delegation.responses.reasoning.effort`; which of them the backend model takes is reported per request. */
-export const voiceLiveReasoningEffortOptions = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+export const voiceLiveReasoningEffortOptions = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh']);
 /** `delegation.responses.text.verbosity`, for the backend model's text, not the speaking style. */
 export const voiceLiveVerbosityOptions = Object.freeze(['low', 'medium', 'high']);
 const voiceLiveVoiceSet = new Set(voiceLiveVoiceOptions.map((option) => option.id));

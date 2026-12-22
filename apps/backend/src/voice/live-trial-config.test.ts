@@ -92,15 +92,15 @@ describe('GPT-Live 1.2 trial session config', () => {
 
   it('carries only the chosen voice, reasoning effort and verbosity, and refuses a value outside the lists', () => {
     const chosen = createLiveTrialSessionConfig(withInput(draft => {
-      draft.voice = 'cedar';
+      draft.voice = 'marin';
       draft.backend.reasoningEffort = 'high';
       draft.backend.verbosity = 'low';
     }))() as { audio: unknown; delegation: { responses: Record<string, unknown> } };
-    expect(chosen.audio).toEqual({ output: { voice: 'cedar' } });
+    expect(chosen.audio).toEqual({ output: { voice: 'marin' } });
     expect(chosen.delegation.responses).toMatchObject({ reasoning: { effort: 'high' }, text: { verbosity: 'low' } });
     expect(strictSessionProblem(chosen as unknown as Record<string, unknown>)).toBeUndefined();
 
-    expect(() => createLiveTrialSessionConfig(withInput(draft => { draft.voice = 'danish'; }))).toThrow('live_trial_voice_invalid');
+    expect(() => createLiveTrialSessionConfig(withInput(draft => { draft.voice = 'cedar'; }))).toThrow('live_trial_voice_invalid');
     expect(() => createLiveTrialSessionConfig(withInput(draft => { draft.backend.reasoningEffort = 'extreme'; }))).toThrow('live_trial_reasoning_effort_invalid');
     expect(() => createLiveTrialSessionConfig(withInput(draft => { draft.backend.verbosity = 'loud'; }))).toThrow('live_trial_verbosity_invalid');
   });

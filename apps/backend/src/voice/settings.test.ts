@@ -708,10 +708,14 @@ describe('Per-device voice model choice (settings v3)', () => {
 
   const v4 = (scope: string) => `/settings/voice?scope=${scope}&version=4`;
   const backendCatalogue = { read: async () => ({ source: 'arm' as const, deployments: [{
-    name: 'fake-backend-deployment', model: 'fake-model', version: '1', sku: 'GlobalStandard', capacity: 1,
+    name: 'fake-backend-deployment', model: 'gpt-6-sol', version: '1', sku: 'GlobalStandard', capacity: 1,
     capabilities: ['chat' as const], reasoningEfforts: ['low' as const, 'medium' as const, 'high' as const],
   }] }) };
   const liveDefaults = { voice: 'marin', startupGreetingEnabled: false, reasoningEffort: null, verbosity: null };
+  const backendModel = (model: () => string, reasoningEfforts: ('none' | 'minimal' | 'low' | 'high')[]) => ({ read: async () => ({
+    source: 'arm' as const,
+    deployments: [{ ...(await backendCatalogue.read()).deployments[0]!, model: model(), reasoningEfforts }],
+  }) });
 
   it('keeps each device its own v4 Live preferences across a restart, apart from Realtime and unseen by older versions', async () => {
     const { store, map } = createMemorySettingsStore();
@@ -722,15 +726,15 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(windows0.options.live).toMatchObject({
       reasoningEfforts: ['low', 'medium', 'high'], verbosities: ['low', 'medium', 'high'], startupGreeting: false,
     });
-    expect(windows0.options.live.voices[0]).toMatchObject({ id: 'marin' });
+    expect(windows0.options.live.voices.map((voice: { id: string }) => voice.id)).toEqual(['marin']);
     expect((await read(first, v4('iphone'))).live).toEqual(liveDefaults);
 
     const saved = await patch(first, v4('windows'), {
-      expectedRevision: windows0.revision, voiceModel: 'live', live: { voice: 'cedar', reasoningEffort: 'high', verbosity: 'low' },
+      expectedRevision: windows0.revision, voiceModel: 'live', live: { voice: 'marin', reasoningEffort: 'high', verbosity: 'low' },
     });
     expect(saved.statusCode).toBe(200);
     expect(isVoiceSettingsResponseV4(saved.json())).toBe(true);
-    const chosen = { ...liveDefaults, voice: 'cedar', reasoningEffort: 'high', verbosity: 'low' };
+    const chosen = { ...liveDefaults, reasoningEffort: 'high', verbosity: 'low' };
     expect(saved.json()).toMatchObject({ live: chosen, voice: windows0.voice, speed: windows0.speed, voiceModel: 'live' });
     const iphone = await patch(first, v4('iphone'), {
       expectedRevision: (await read(first, v4('iphone'))).revision, live: { verbosity: 'high' },
@@ -764,24 +768,50 @@ describe('Per-device voice model choice (settings v3)', () => {
       [{ startupGreetingEnabled: true }, 'live.startupGreetingEnabled'],
       [{ reasoningEffort: 'xhigh' }, 'live.reasoningEffort'],
     ] as const) {
-      const refused = await patch(app, v4('iphone'), { expectedRevision: start.revision, live: { ...live, voice: 'cedar' } });
+      const refused = await patch(app, v4('iphone'), { expectedRevision: start.revision, live: { ...live, voice: 'marin' } });
       expect(refused.statusCode).toBe(422);
       expect(refused.json()).toMatchObject({ error: 'voice_setting_unavailable', setting, current: { live: liveDefaults } });
     }
-    for (const live of [{ speed: 1.1 }, { voice: 'nobody' }, {}]) {
+    // `cedar` is a Realtime voice and `minimal` a GPT-5 effort: neither is verified for Live.
+    for (const live of [{ speed: 1.1 }, { voice: 'cedar' }, { reasoningEffort: 'minimal' }, {}]) {
       expect((await patch(app, v4('iphone'), { expectedRevision: start.revision, live })).statusCode).toBe(400);
     }
-    expect((await patch(app, v3('iphone'), { expectedRevision: start.revision, live: { voice: 'cedar' } })).statusCode).toBe(400);
-    const stale = await patch(app, v4('iphone'), { expectedRevision: 'f'.repeat(64), live: { voice: 'cedar' } });
+    expect((await patch(app, v3('iphone'), { expectedRevision: start.revision, live: { voice: 'marin' } })).statusCode).toBe(400);
+    const stale = await patch(app, v4('iphone'), { expectedRevision: 'f'.repeat(64), live: { voice: 'marin' } });
     expect(stale.statusCode).toBe(409);
     expect(isVoiceSettingsResponseV4(stale.json().current)).toBe(true);
     expect(writeSpy).not.toHaveBeenCalled();
 
-    // Without the Live route no effort is on offer, so none can be saved.
+    // Without the Live route nothing is on offer, so nothing can be saved.
     const without = buildSettingsApp(createMemorySettingsStore().store, false, backendCatalogue);
     const unavailable = await read(without, v4('iphone'));
-    expect(unavailable.options.live.reasoningEfforts).toEqual([]);
-    expect((await patch(without, v4('iphone'), { expectedRevision: unavailable.revision, live: { reasoningEffort: 'low' } })).statusCode).toBe(422);
+    expect(unavailable.options.live).toMatchObject({ reasoningEfforts: [], verbosities: [] });
+    for (const [live, setting] of [[{ reasoningEffort: 'low' }, 'live.reasoningEffort'], [{ verbosity: 'low' }, 'live.verbosity']] as const) {
+      const refused = await patch(without, v4('iphone'), { expectedRevision: unavailable.revision, live });
+      expect(refused.statusCode).toBe(422);
+      expect(refused.json()).toMatchObject({ setting });
+    }
+  });
+
+  it('offers a backend option only while the model behind the deployment documents it, and keeps the saved value', async () => {
+    let model = 'gpt-6-sol';
+    const app = buildSettingsApp(createMemorySettingsStore().store, true, backendModel(() => model, ['none', 'minimal', 'low', 'high']));
+    const start = await read(app, v4('windows'));
+    expect(start.options.live.reasoningEfforts).toEqual(['none', 'low', 'high']);
+    expect((await patch(app, v4('windows'), { expectedRevision: start.revision, live: { reasoningEffort: 'none', verbosity: 'low' } })).statusCode).toBe(200);
+
+    model = 'gpt-6.1-sol';
+    const newer = await read(app, v4('windows'));
+    expect(newer.options.live.reasoningEfforts).toEqual(['low', 'high']);
+    expect(newer.live).toEqual({ ...liveDefaults, verbosity: 'low' });
+
+    model = 'undocumented-model';
+    const other = await read(app, v4('windows'));
+    expect(other.options.live).toMatchObject({ reasoningEfforts: [], verbosities: [] });
+    expect(other.live).toEqual(liveDefaults);
+
+    model = 'gpt-6-sol';
+    expect((await read(app, v4('windows'))).live).toEqual({ ...liveDefaults, reasoningEffort: 'none', verbosity: 'low' });
   });
 
   it('refuses Live while it is unavailable, saves nothing, and never reports a stored Live choice as Realtime', async () => {
