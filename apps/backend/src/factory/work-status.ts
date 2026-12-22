@@ -6,7 +6,7 @@ import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '.
 import { resolveRollout } from './rollout.js';
 import type { DeployNeed } from './deploy-need.js';
 import type { TaskRecord } from './task-store.js';
-import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, type WorkPullRequest } from './board.js';
+import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, parkedReason, type WorkPullRequest } from './board.js';
 import type { Project } from './projects.js';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { projectSelectorSchema, resolveProjectFromList } from './project-context.js';
@@ -291,17 +291,24 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   // A verified merge is delivered even when the issue is still open: that is cleanup, unless a different open pull request is live work.
   const delivered = Boolean(issue) && delivery.length > 0 && verified && !result.partial &&
     (issue!.state === 'closed' || !openPull);
-  // The same technical block the board and the overview show: an open issue with no agent on it right now.
+  // The same technical block the board and the overview show: an open issue with no agent on it right now, or a test waiting on it.
   let blocked: string | null = null;
+  let parked: string | null = null;
   const testing = issue !== null && awaitsDanTest(issue);
-  if (issue?.state === 'open' && !delivered && !running && !testing && !labelled('needs-decision')) {
+  if (issue?.state === 'open' && (testing || (!delivered && !running && !labelled('needs-decision')))) {
     const links = app.factoryBoardReader.readBlockedBy
       ? await read(async () => app.factoryBoardReader.readBlockedBy!(project.repo, await repositoryToken(), issueNumber!),
         'Blocked-by links unavailable.')
       : null;
     blocked = blockedReason({ labels: issue.labels, blockedBy: links ?? [] });
     if (blocked) warnings.push(links?.length ? `${blocked}.` : 'Blocked: the issue carries the blocked label.');
+    if (testing) parked = parkedReason({ labels: issue.labels, blockedBy: links ?? [] });
+    if (parked === 'Deferred') warnings.push('Deferred: the issue carries the deferred label.');
   }
+  // As the overview: a test is held back while the latest delivery is deploying or failed, unless a separate pull request is still open.
+  const latest = [...delivery].sort((left, right) => Date.parse(left.mergedAt ?? '') - Date.parse(right.mergedAt ?? '')).at(-1);
+  const undeployed = latest !== undefined && ['pending', 'failed'].includes(deploymentOf(latest) ?? '') &&
+    (!openPull || matched.some((task) => task.pullRequest?.number === latest.number));
   // A `Running` task that reaches this list has an expired session: `running` already took every live one.
   const claimed = labelled('jarvis', 'copilot', 'copilotlocal', 'codex', 'dan');
   // A claimed issue with no task-owned merge is still its worker's, as the board shows it; the warning above says what merged where.
@@ -317,8 +324,9 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   }
   // An open test or decision comes first whatever else is true of the issue (verified delivery, a live pull request or a stopped agent), and
   // the Factory board's Needs Dan column counts both. Only a decision is red; a test label wins over a leftover decision label.
-  if (testing) result.verdict = 'ready_for_test';
+  if (testing && !parked && !undeployed) result.verdict = 'ready_for_test';
   else if (issue !== null && awaitsDanDecision(issue)) result.verdict = 'needs_attention';
+  else if (parked) result.verdict = 'waiting';
   else if (delivered) result.verdict = 'delivered';
   else if (result.partial || (selectedTask && !selectedTask.issueNumber)) result.verdict = 'unconfirmed';
   else if (rollingOut) result.verdict = 'in_progress';

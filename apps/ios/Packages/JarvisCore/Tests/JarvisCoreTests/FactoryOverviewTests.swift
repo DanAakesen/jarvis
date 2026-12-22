@@ -293,6 +293,19 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(JarvisWidgetPhrase.now(home, language: .default), "3 need you")
     }
 
+    func testAnOlderServerHoldsAFailedDeploymentBackWhileADeliveredPreviewIsATest() async throws {
+        let failed = #"{"status":"failed","basis":"exact","sha":null,"detail":"Deploy failed"}"#
+        let failing = #"{"number":57,"url":"https://github.com/example/example/pull/57","draft":false,"checks":"failing"}"#
+        let value = try parse(overview(
+            items: [item(3, tone: "queued", rollout: failed), item(4, tone: "working", pr: failing)],
+            counts: (0, 1, 1, 0)
+        ))
+        let data = try await readDelivery(value, labels: [3: ["awaiting-test"], 4: ["awaiting-test"]]).data
+        XCTAssertEqual([data.needsDan, data.count(.test), data.queued, data.needsYouTotal], [0, 1, 1, 1])
+        XCTAssertEqual(data.items.map(\.id), [4, 3])
+        XCTAssertEqual(data.items.map(\.tone), [.test, .queued])
+    }
+
     func testADecisionBesideATestIsCountedAndNamedApart() async throws {
         let value = try parse(overview(
             items: [
@@ -313,9 +326,12 @@ final class FactoryOverviewTests: XCTestCase {
 
         var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: data))
         snapshot.updateFactory(
-            now: checkedAt.addingTimeInterval(60), calendar: .current, language: .default, tasks: [], confirmations: []
+            now: checkedAt.addingTimeInterval(60), calendar: .current, language: .default,
+            // Listed as working, so its test label neither adds a test nor hides the task.
+            tasks: [try task("held", state: "Running", issue: 5, labels: #"["awaiting-test"]"#)], confirmations: []
         )
         let factory = try XCTUnwrap(snapshot.factory.value)
+        XCTAssertEqual(factory.running, 1)
         XCTAssertEqual([factory.awaiting, factory.count(.test), factory.needsYouTotal], [1, 2, 3])
         XCTAssertEqual(JarvisWidgetPhrase.factoryLockDetail(factory), "2 awaiting test \u{00b7} 1 decision")
         XCTAssertEqual(

@@ -238,8 +238,8 @@ describe('Factory overview tests that wait for Dan', () => {
   it('counts three routine tests apart from decisions, running work and failures, and keeps their deep links', () => {
     const { overview, board } = overviewOf({
       issues: [
-        // A claim label, a leftover task and an open block must not turn a test into running or waiting work.
-        issue(2716, { labels: [...both, 'CopilotLocal'], worker: 'CopilotLocal', blockedBy: [1], blockedByCount: 1 }),
+        // A claim label and a leftover task must not turn a test into running work.
+        issue(2716, { labels: [...both, 'CopilotLocal'], worker: 'CopilotLocal' }),
         issue(2729, { labels: ['awaiting-test'] }),
         issue(2730, { labels: ['Awaiting-Test', 'needs-decision'] }),
         issue(2731, { state: 'closed', closedAt: at(-minutes(5)), updatedAt: at(-minutes(5)), labels: both }),
@@ -279,7 +279,7 @@ describe('Factory overview tests that wait for Dan', () => {
       .toEqual(cards.map(() => [null, 'Ready for your test']));
   });
 
-  it('keeps decisions first and separate from tests, and keeps a failed deployment visible on a test', () => {
+  it('counts a delivered preview despite failing checks, and keeps a failed deployment and a deferred item queued with their reason', () => {
     const failed: ReleaseViewRecords = {
       releases: [{ id: 'r1', version: '1', sha, status: 'failed', createdAt: at(-minutes(5)), releasedAt: null }],
       pullRequests: [],
@@ -289,55 +289,59 @@ describe('Factory overview tests that wait for Dan', () => {
       }],
       deployments: [],
     };
-    const { overview, board } = overviewOf({
+    const { overview } = overviewOf({
       issues: [
         issue(1, { labels: ['awaiting-test'], updatedAt: at(-minutes(1)) }),
         issue(2, { labels: ['needs-decision'] }),
         issue(3, { labels: ['CopilotLocal'] }),
+        issue(4, { labels: [...both, 'deferred'] }),
+        issue(5, { labels: ['awaiting-test'] }),
       ],
+      pulls: [{ number: 65, body: 'Closes #5', url: pullUrl(65), draft: true }],
       tasks: [task({ id: '1', issueNumber: 1, state: 'Done', activity: 'Done', pullRequest: merged })],
+      prRecords: [{ number: 65, checks: 'failed' }],
       evidence: new Map([[1, mergedEvidence(now, at(-minutes(5)))]]),
       records: failed,
     });
 
-    expect(overview.items.map((item) => item.issue.number)).toEqual([2, 1, 3]);
-    expect(needsDanCards(board)).toEqual([1, 2]);
-    expect(overview.counts).toMatchObject({ needsDan: 2, awaitingTest: 1, working: 1 });
+    expect(isFactoryOverview(overview)).toBe(true);
+    expect(overview.counts).toMatchObject({ needsDan: 2, awaitingTest: 1, working: 1, queued: 2 });
+    expect(overview.items.slice(0, 2).map((item) => item.issue.number)).toEqual([2, 5]);
     expect(itemFor(overview, 1)).toMatchObject({
-      tone: 'needs_dan', awaitingTest: true, headline: 'Not ready for your test',
-      action: 'Nothing to try yet — the deployment failed', rollout: { status: 'failed' },
+      tone: 'queued', headline: 'The deployment of the merged work failed', action: null, rollout: { status: 'failed' },
     });
-    expect(itemFor(overview, 2)).not.toHaveProperty('awaitingTest');
+    expect(itemFor(overview, 4)).toMatchObject({ tone: 'queued', headline: 'Deferred', action: null });
+    expect(itemFor(overview, 5)).toMatchObject({
+      tone: 'needs_dan', awaitingTest: true, headline: 'Ready for your test', pr: { number: 65, checks: 'failing' },
+    });
+    for (const number of [1, 2, 4]) expect(itemFor(overview, number)).not.toHaveProperty('awaitingTest');
   });
 
-  it('does not invite a test while checks fail or the deployment is pending or unread, with or without a Factory task', () => {
+  it('offers a test whose checks fail or delivery is unread, but not one deploying or blocked, with or without a Factory task', () => {
     const labels = ['awaiting-test'];
     const { overview, board } = overviewOf({
-      issues: [issue(1, { labels }), issue(2, { labels }), issue(3, { labels }), issue(4, { labels })],
+      issues: [
+        issue(1, { labels }), issue(2, { labels }), issue(3, { labels }), issue(4, { labels }),
+        issue(5, { labels, blockedBy: [3], blockedByCount: 1 }),
+      ],
       pulls: [
         { number: 60, body: 'Closes #1', url: pullUrl(60), draft: false },
         { number: 61, body: 'Closes #4', url: pullUrl(61), draft: false },
       ],
       tasks: [
         task({ id: '1', issueNumber: 1, pullRequest: { number: 60, url: pullUrl(60), state: 'open' } }),
-        // An earlier pull request merged and a green follow-up is open: the release is still not confirmed.
         task({ id: '4', issueNumber: 4, pullRequest: { number: 59, url: pullUrl(59), state: 'merged' } }),
       ],
       prRecords: [{ number: 60, checks: 'failed', taskId: '1' }, { number: 61, checks: 'passed', taskId: '4' }],
       evidence: new Map([[2, mergedEvidence(now, at(-minutes(5)))], [3, { pull: null, readAt: now, failed: true }]]),
     });
 
-    expect(issuesNeedingEvidence(board, new Map(), now).map((card) => card.issue.number).sort()).toEqual([2, 3]);
-    expect([1, 2, 3, 4].map((number) => itemFor(overview, number).action)).toEqual([
-      'Nothing to try yet — checks are failing',
-      'Nothing to try yet — still deploying',
-      'Nothing to try yet — deployment not confirmed',
-      'Nothing to try yet — deployment not confirmed',
-    ]);
-    expect(overview.counts).toMatchObject({ needsDan: 4, awaitingTest: 4 });
-    expect(itemFor(overview, 4).steps.find((step) => step.state === 'current')?.detail).toBe('deployment not confirmed');
-    expect(board.columns.flatMap((column) => column.cards).find((card) => card.issue.number === 1)!.task?.activity)
-      .toBe('Not ready for your test — checks are failing');
+    expect(issuesNeedingEvidence(board, new Map(), now).map((card) => card.issue.number).sort()).toEqual([2, 3, 5]);
+    expect([1, 2, 3, 4, 5].map((number) => itemFor(overview, number).tone))
+      .toEqual(['needs_dan', 'working', 'needs_dan', 'needs_dan', 'queued']);
+    expect(itemFor(overview, 2).headline).toBe('Merged — deploying to production');
+    expect(itemFor(overview, 5).headline).toBe('Blocked by #3');
+    expect(overview.counts).toMatchObject({ needsDan: 3, awaitingTest: 3, working: 1, queued: 1 });
   });
 });
 

@@ -136,6 +136,7 @@ public enum JarvisWidgetBuilder {
         }
         let decisionIssues = Set(decisions.items.filter { $0.tone == .needsDan }.map(\.id))
         let testIssues = Set(decisions.testIssues ?? [])
+        let heldIssues = Set(decisions.heldIssues ?? [])
         var failingTests = Set(decisions.failingTests ?? [])
         func pullRequestLine(_ number: Int, _ checks: JarvisWidgetCopy?) -> String {
             let name = JarvisWidgetCopy.pullRequest.formatted(String(number), language: language)
@@ -151,8 +152,10 @@ public enum JarvisWidgetBuilder {
         for task in tasks {
             // Work waiting for a test is drawn from the delivery copy; a task still claimed for it is not running or
             // stuck, but failed checks stay a failure. The task's own labels cover an issue the copy left out.
-            let isListedTest = task.issueNumber.map { testIssues.contains("\(task.projectId)#\($0)") } ?? false
-            if isListedTest || FactoryAwaitingTest.marks(labels: task.issueLabels) {
+            let key = task.issueNumber.map { "\(task.projectId)#\($0)" }
+            let isListedTest = key.map(testIssues.contains) ?? false
+            let isHeld = key.map(heldIssues.contains) ?? false
+            if isListedTest || (!isHeld && FactoryAwaitingTest.marks(labels: task.issueLabels)) {
                 // The task speaks for its issue here; a cancelled one is not failing, as on the Floor.
                 if let number = task.issueNumber, task.state == .cancelled || failingPullRequest(task) != nil {
                     failingTests.remove("\(task.projectId)#\(number)")

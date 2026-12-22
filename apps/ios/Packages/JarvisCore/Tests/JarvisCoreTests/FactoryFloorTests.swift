@@ -105,6 +105,13 @@ final class FactoryFloorTests: XCTestCase {
         XCTAssertEqual(counts.first { $0.column == .inProgress }?.count, 0)
     }
 
+    func testAHeldTestLabelAddsNothingToNeedsYou() throws {
+        let value = try board(needs: [card(1, labels: ["awaiting-test"]), card(2, labels: ["awaiting-test"])])
+        let summary = FactoryFloor.summary(from: value, heldTests: [2])
+        XCTAssertEqual([summary.needsYou, summary.tests, summary.decisions], [1, 1, 0])
+        XCTAssertEqual(FactoryFloor.floorRows(from: value, heldTests: [2]).needsYou.map(\.id), [1])
+    }
+
     func testKeptDraftMovesToTheSelectedProjectAndSaysSoOnlyWhenItHadWords() {
         let ids = ["a", "b"]
         let moved = FactoryDraftProject.resolve(

@@ -225,18 +225,19 @@ struct FactoryFloorView: View {
 
     private var copy: JarvisFactoryCopy { context.copy }
     private var agent: FactoryAgent? { FactoryAgent(rawValue: selectedAgent) }
+    private var heldTests: Set<Int> { delivery?.issuesNotOfferedForTest ?? [] }
     private var every: (needsYou: [FactoryFloorRow], running: [FactoryFloorRow]) {
-        FactoryFloor.floorRows(from: board)
+        FactoryFloor.floorRows(from: board, heldTests: heldTests)
     }
     private var shown: (needsYou: [FactoryFloorRow], running: [FactoryFloorRow]) {
-        FactoryFloor.floorRows(from: board, search: searchText, agent: agent)
+        FactoryFloor.floorRows(from: board, search: searchText, agent: agent, heldTests: heldTests)
     }
     private var isFiltering: Bool {
         agent != nil || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
-        let summary = FactoryFloor.summary(from: board)
+        let summary = FactoryFloor.summary(from: board, heldTests: heldTests)
         let all = every.needsYou + every.running
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             FactoryKpiStrip(cells: [

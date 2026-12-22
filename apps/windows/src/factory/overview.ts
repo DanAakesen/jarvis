@@ -102,12 +102,6 @@ export function classifyOverview(overview: Overview, board?: Board): ShownOvervi
       steps: item.steps.map(step => step.state === "needs_dan" ? { ...step, state: "pending", detail: null } : step),
     };
   }).sort((a, b) => rank(a.tone) - rank(b.tone));
-  // The server's test figure also covers items left out of a cut list.
-  const hidden = (counts.awaitingTest ?? 0) - overview.items.filter(item => item.awaitingTest).length;
-  if (hidden > 0) {
-    counts.needsDan -= hidden;
-    counts.tests = (counts.tests ?? 0) + hidden;
-  }
   return { ...overview, stale: overview.stale || !!board?.stale, counts, items };
 }
 /** What is not done: decisions, then tests, then the backend's order. */

@@ -33,16 +33,19 @@ public enum FactoryRowNote: Equatable, Sendable {
 public struct FactoryFloorRow: Identifiable, Equatable, Sendable {
     public let column: FactoryBoardColumnID
     public let card: FactoryBoardCard
+    /// Labelled for a test the delivery overview does not offer: deferred, blocked or not deployed.
+    public let isHeldTest: Bool
 
-    public init(column: FactoryBoardColumnID, card: FactoryBoardCard) {
+    public init(column: FactoryBoardColumnID, card: FactoryBoardCard, heldTests: Set<Int> = []) {
         self.column = column
         self.card = card
+        isHeldTest = heldTests.contains(card.issue.number) && FactoryAwaitingTest.marks(card.issue)
     }
 
     public var id: Int { card.issue.number }
     /// Waiting for the owner's test (blue), as opposed to a decision (red).
-    public var isAwaitingTest: Bool { FactoryAwaitingTest.marks(card.issue) }
-    public var needsYou: Bool { column == .needsDan || isAwaitingTest }
+    public var isAwaitingTest: Bool { !isHeldTest && FactoryAwaitingTest.marks(card.issue) }
+    public var needsYou: Bool { !isHeldTest && (column == .needsDan || isAwaitingTest) }
     public var needsDecision: Bool { needsYou && !isAwaitingTest }
     public var checks: FactoryChecksOutcome { FactoryChecksOutcome(card.pr?.checks) }
 
@@ -141,9 +144,10 @@ public enum FactoryFloor {
         from board: FactoryBoard,
         search: String = "",
         agent: FactoryAgent? = nil,
-        state: FactoryTaskState? = nil
+        state: FactoryTaskState? = nil,
+        heldTests: Set<Int> = []
     ) -> (needsYou: [FactoryFloorRow], running: [FactoryFloorRow]) {
-        let rows = filtered(board, search: search, agent: agent, state: state)
+        let rows = filtered(board, search: search, agent: agent, state: state, heldTests: heldTests)
         let needs = rows.filter(\.needsYou)
         let running = rows.filter(\.isOnTheLine)
         return (needs, running.sorted(by: furtherAlong))
@@ -163,9 +167,11 @@ public enum FactoryFloor {
     }
 
     public static func summary(
-        from board: FactoryBoard, now: Date = Date(), calendar: Calendar = .current
+        from board: FactoryBoard, now: Date = Date(), calendar: Calendar = .current, heldTests: Set<Int> = []
     ) -> FactoryFloorSummary {
-        let rows = board.columns.flatMap { column in column.cards.map { FactoryFloorRow(column: column.id, card: $0) } }
+        let rows = board.columns.flatMap { column in
+            column.cards.map { FactoryFloorRow(column: column.id, card: $0, heldTests: heldTests) }
+        }
         let running = rows.filter(\.isOnTheLine)
         let needs = rows.filter(\.needsYou)
         // Counted over every open card: a technical failure that needs no decision is still failing, also on a card
@@ -173,7 +179,7 @@ public enum FactoryFloor {
         // is history once the card waits for a test.
         let failing = rows.filter {
             guard $0.column != .done, $0.card.task?.state != .cancelled else { return false }
-            return $0.checks == .failed || (!$0.isAwaitingTest && $0.card.task?.state == .needsAttention
+            return $0.checks == .failed || (!FactoryAwaitingTest.marks($0.card.issue) && $0.card.task?.state == .needsAttention
                 && $0.card.task?.latestSessionEndReason == FactorySessionEndReason.crashed.rawValue)
         }
         // The board carries no merged flag, so a done card counts only when a pull request is linked to it and
@@ -212,10 +218,11 @@ public enum FactoryFloor {
     }
 
     private static func filtered(
-        _ board: FactoryBoard, search: String, agent: FactoryAgent?, state: FactoryTaskState?
+        _ board: FactoryBoard, search: String, agent: FactoryAgent?, state: FactoryTaskState?,
+        heldTests: Set<Int> = []
     ) -> [FactoryFloorRow] {
         JarvisFactoryPresentation.cards(from: board, segment: .floor, search: search, agent: agent, state: state)
-            .map { FactoryFloorRow(column: $0.column, card: $0.card) }
+            .map { FactoryFloorRow(column: $0.column, card: $0.card, heldTests: heldTests) }
     }
 
     private static func furtherAlong(_ left: FactoryFloorRow, _ right: FactoryFloorRow) -> Bool {

@@ -385,6 +385,8 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       headline?: string;
       records?: ReleaseViewRecords;
       column?: 'backlog' | 'in_progress';
+      /** The board still lists a held-back test by its label, though the overview does not count it. */
+      boardNeedsDan?: number;
     }
     const toneOf = {
       delivered: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued', needs_attention: 'needs_dan',
@@ -472,6 +474,20 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         },
         verdict: 'ready_for_test', tone: 'needs_dan', health: 'ok', headline: 'Ready for your test',
         en: ['Status for Jarvis: ready for your test.'], da: ['Status for Jarvis: klar til din test.'],
+      },
+      {
+        name: 'a delivered preview whose open pull request has failing checks',
+        world: { issue: { state: 'open', labels: ['awaiting-test'] }, pull: failingPull, tasks: [task({ pullRequest: { ...pullRecord, state: 'open' } })] },
+        verdict: 'ready_for_test', tone: 'needs_dan', health: 'degraded', headline: 'Ready for your test',
+        en: ['Status for Jarvis: ready for your test.', 'Pull request #77: open, checks failed.'],
+        da: ['Status for Jarvis: klar til din test.', 'Pull request #77: åben, checks fejlede.'],
+      },
+      {
+        name: 'work labelled for his test that is deferred',
+        world: { issue: { state: 'open', labels: ['awaiting-test', 'needs-decision', 'deferred'] }, pull: null },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Deferred', boardNeedsDan: 1,
+        en: ['Status for Jarvis: waiting.', 'It is deferred.'],
+        da: ['Status for Jarvis: venter.', 'Sagen er udskudt.'],
       },
       {
         name: 'delivery evidence that cannot be read',
@@ -565,7 +581,7 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       expect(item.action !== null).toBe(item.tone === 'needs_dan');
       expect(overview.counts.needsDan).toBe(story.tone === 'needs_dan' ? 1 : 0);
       // Opening Factory shows the same decision count: the board's Needs Dan column, the overview and the tool's verdict agree.
-      expect(needsDanColumn(board)).toBe(overview.counts.needsDan);
+      expect(needsDanColumn(board)).toBe(story.boardNeedsDan ?? overview.counts.needsDan);
       // A test is not a decision, so no step is ever marked as waiting for one.
       expect(item.steps.some((step) => step.state === 'needs_dan')).toBe(story.verdict === 'needs_attention');
 

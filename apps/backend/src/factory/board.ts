@@ -67,6 +67,10 @@ export function blockedReason(issue: { readonly labels: readonly string[]; reado
   if (issue.blockedBy.length) return `Blocked by #${issue.blockedBy.join(', #')}`;
   return issue.labels.some((label) => label.toLowerCase() === blockedLabel) ? 'Labelled blocked' : null;
 }
+/** Why a test is set aside and not counted as one to try: deferred, or blocked. */
+export function parkedReason(issue: { readonly labels: readonly string[]; readonly blockedBy: readonly number[] }): string | null {
+  return hasLabel(issue.labels, 'deferred') ? 'Deferred' : blockedReason(issue);
+}
 /** A Factory agent is working now; only that outranks a technical block. */
 export function activelyWorked(
   task: { readonly state: string; readonly latestSessionEndReason?: string | null } | null | undefined,
@@ -1691,7 +1695,7 @@ export function createFactoryBoard(
     };
     // An agent that stopped on work awaiting his test is history: the card must not read as crashed, expired or failing.
     if (testing && card.task) {
-      card.task.activity = card.pr?.checks === 'failing' ? 'Not ready for your test — checks are failing' : awaitingTestActivity;
+      card.task.activity = awaitingTestActivity;
       card.task.latestSessionEndReason = null;
     }
     columns.find(({ id }) => id === status)!.cards.push(card);

@@ -52,6 +52,7 @@ function waitReasons(warnings: unknown, language: ReadoutLanguage): string[] {
     const links = /^Blocked by (#\d+(?:, #\d+)*)\.$/u.exec(warning)?.[1];
     if (links) return [words.blockedBy(links)];
     if (warning === 'Blocked: the issue carries the blocked label.') return [words.blockedLabel];
+    if (warning === 'Deferred: the issue carries the deferred label.') return [words.deferredLabel];
     const elsewhere = /^PR #(\d+) merged into .+; it is not delivered\.$/u.exec(warning)?.[1];
     return elsewhere ? [words.otherBranch(Number(elsewhere))] : [];
   });
@@ -90,6 +91,7 @@ const wording = {
     deployments: (count: number, tallied: string) => `${count === 1 ? 'Deployment of the merged change' : 'Deployments of the merged changes'}: ${tallied}.`,
     blockedBy: (issues: string) => `It is blocked by ${issues}.`,
     blockedLabel: 'It is labelled blocked.',
+    deferredLabel: 'It is deferred.',
     otherBranch: (pull: number) => `Pull request #${pull} merged into another branch, so it is not delivered.`,
     incomplete: 'Some of it could not be read, so this may be incomplete.',
   },
@@ -106,6 +108,7 @@ const wording = {
     deployments: (count: number, tallied: string) => `Udrulning af ${count === 1 ? 'den mergede ændring' : 'de mergede ændringer'}: ${tallied}.`,
     blockedBy: (issues: string) => `Arbejdet er blokeret af ${issues}.`,
     blockedLabel: 'Sagen har mærkatet blocked.',
+    deferredLabel: 'Sagen er udskudt.',
     otherBranch: (pull: number) => `Pull request #${pull} er merget til en anden branch, så den er ikke leveret.`,
     incomplete: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',
   },
@@ -120,7 +123,8 @@ const wording = {
  * needed) deployment, the status is told as incomplete, with no verdict, and a status that read nothing never says "none" or "not started". A failure is
  * told by the typed evidence ("checks failed", "Deployment of the merged change: 1 failed") and never as a request: only `needs_attention`, which the
  * tool gives for an explicit `needs-decision` label on an open issue (even when its change is delivered), says it needs Dan's decision, and only
- * `ready_for_test` (the `awaiting-test` label, with no task tally) asks for his test. A verified delivery with its issue still open and neither
+ * `ready_for_test` asks for his test (the `awaiting-test` label, with no task tally), and is not given while the delivery is known to be
+ * deploying or failed or the issue is deferred or blocked. A verified delivery with its issue still open and neither
  * label is told as delivered.
  */
 export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _input, language) => {

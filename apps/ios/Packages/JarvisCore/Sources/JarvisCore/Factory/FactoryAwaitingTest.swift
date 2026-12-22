@@ -44,6 +44,9 @@ public extension FactoryOverview {
     /// A current server says itself which of Needs Dan waits for a test; an older one, and an older copy, does not.
     var namesTests: Bool { counts.awaitingTest != nil }
 
+    /// Listed work, after `separatingTests`, that is not a test, so a test label on it must not count it as one.
+    var issuesNotOfferedForTest: Set<Int> { Set(items.filter { $0.tone != .test }.map(\.issue.number)) }
+
     /// What waits for a test leaves its bucket for `tests`: no action, no red step and nothing shown as being worked
     /// on (#2688). Without the server's own flags the board says which open issues carry the label.
     func separatingTests(_ board: FactoryBoard? = nil) -> FactoryOverview {
@@ -61,7 +64,9 @@ public extension FactoryOverview {
         for index in result.items.indices {
             var item = result.items[index]
             item.awaitingTest = nil
-            if marked.contains(item.issue.number), item.tone != .test {
+            // A server that names tests already holds these back; the label alone must not put them up for one.
+            let held = !named && (item.rollout?.status == .pending || item.rollout?.status == .failed)
+            if marked.contains(item.issue.number), item.tone != .test, !held {
                 if !named {
                     switch item.tone {
                     case .needsDan: result.counts.needsDan = max(result.counts.needsDan - 1, 0)
@@ -71,8 +76,7 @@ public extension FactoryOverview {
                     case .test: break
                     }
                     tests += 1
-                    item.headline = item.rollout?.status == .failed
-                        ? "\(FactoryAwaitingTest.note) \u{2014} the deployment failed" : FactoryAwaitingTest.note
+                    item.headline = FactoryAwaitingTest.note
                 }
                 item.tone = .test
                 item.action = nil
@@ -87,7 +91,7 @@ public extension FactoryOverview {
         return result
     }
 
-    /// The step a test is at turns blue, unless the checks or the release still have something else to say.
+    /// The step a test is at turns blue, unless the checks still have something else to say.
     private static func testStep(
         _ step: FactoryOverviewStep, of item: FactoryOverviewItem, named: Bool
     ) -> FactoryOverviewStep {
@@ -97,9 +101,6 @@ public extension FactoryOverview {
         }
         if step.id == .checks, item.pr?.checks == .pending {
             return FactoryOverviewStep(id: step.id, state: .current, detail: "Running")
-        }
-        if step.id == .released, item.rollout?.status == .failed || item.rollout?.status == .pending {
-            return FactoryOverviewStep(id: step.id, state: .current, detail: step.detail)
         }
         let note = FactoryAwaitingTest.note
         return FactoryOverviewStep(id: step.id, state: .test, detail: named ? step.detail ?? note : note)

@@ -55,12 +55,14 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
     public var testIssues: [String]?
     /// The `testIssues` with failed checks, so one built without a Factory task still counts as failed.
     public var failingTests: [String]?
+    /// "projectId#number" of listed work that is no test, so a test label cannot drop its task from the counts.
+    public var heldIssues: [String]?
     /// Items that are not done, in the backend's order: what needs Dan first.
     public var items: [Item]
 
     public init(
         generatedAt: Date, isStale: Bool = false, needsDan: Int, working: Int, queued: Int, done: Int, items: [Item],
-        tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil
+        tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil, heldIssues: [String]? = nil
     ) {
         self.generatedAt = generatedAt
         self.isStale = isStale
@@ -71,6 +73,7 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         self.tests = max(tests, 0)
         self.testIssues = testIssues
         self.failingTests = failingTests
+        self.heldIssues = heldIssues
         self.items = Array(items.prefix(Self.maxItems))
     }
 
@@ -142,7 +145,10 @@ public extension JarvisWidgetBuilder {
             items: Array(items),
             tests: overviews.reduce(0) { $0 + ($1.counts.tests ?? 0) },
             testIssues: testKeys { _ in true },
-            failingTests: testKeys(where: \.hasFailedChecks)
+            failingTests: testKeys(where: \.hasFailedChecks),
+            heldIssues: overviews.flatMap { overview in
+                overview.issuesNotOfferedForTest.map { "\(overview.project.id)#\($0)" }
+            }
         )
     }
 }

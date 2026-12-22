@@ -5,7 +5,9 @@ import type {
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import type { TaskRecord } from './task-store.js';
-import { activelyWorked, awaitingTestActivity, awaitsDanDecision, awaitsDanTest, blockedReason, boardStopActivity } from './board.js';
+import {
+  activelyWorked, awaitingTestActivity, awaitsDanDecision, awaitsDanTest, blockedReason, boardStopActivity, parkedReason,
+} from './board.js';
 import type { DeployNeed } from './deploy-need.js';
 import { resolveRollout } from './rollout.js';
 
@@ -179,38 +181,9 @@ interface Derived {
   readonly awaitingTest?: true;
 }
 
-/** What stops Dan from trying the work, as far as it was read; null when nothing read says so. */
-function testBlocker(card: BoardCard, merged: boolean, evidence: IssueEvidence | undefined, shipped: Derived | null): string | null {
-  if (shipped) {
-    switch (shipped.rollout?.status) {
-      case 'verified':
-      case 'not_required': return null;
-      case 'failed': return 'the deployment failed';
-      case 'pending': return 'still deploying';
-      default: return 'deployment not confirmed';
-    }
-  }
-  if (!merged && card.pr) return card.pr.checks === 'failing' ? 'checks are failing' : null;
-  return merged || evidence?.failed !== false ? 'deployment not confirmed' : null;
-}
-
-/**
- * Dan's test is all that is left: it counts with what needs him, but is never a decision, running work or a failure. What shipped stays.
- * He is only asked to try it when nothing stops him; the action is never empty, because clients require one on `needs_dan`.
- */
-function asTest(derived: Derived, blocker: string | null): Derived {
-  return {
-    ...derived,
-    tone: 'needs_dan',
-    headline: blocker ? 'Not ready for your test' : awaitingTestActivity,
-    action: blocker ? `Nothing to try yet — ${blocker}` : 'Try it and say whether it works',
-    // The current step names the blocker when it says nothing else: clients draw it as the test's step.
-    steps: blocker
-      ? derived.steps.map((entry) => entry.state === 'current' && (entry.detail === null || entry.detail === awaitingTestActivity)
-        ? step(entry.id, 'current', blocker) : entry)
-      : derived.steps,
-    awaitingTest: true,
-  };
+/** Dan's test is all that is left: it counts with what needs him, but is never a decision, running work or a failure. What shipped stays. */
+function asTest(derived: Derived): Derived {
+  return { ...derived, tone: 'needs_dan', headline: awaitingTestActivity, action: 'Try it and say whether it works', awaitingTest: true };
 }
 
 /** The steps of an open issue awaiting his test, from its pull request only: a stopped or claimed agent says nothing about it. */
@@ -348,19 +321,24 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
 /**
  * An open issue with delivery evidence (`readsOpenEvidence`) is told by it, the same reading as a closed issue: delivered stays delivered
  * while the issue cleanup is pending, and a rollout that is running, failed or unconfirmed is told as it is. Only an explicit decision label
- * outranks it, because the issue is then waiting for Dan whatever shipped. A test label keeps the shipped evidence but says the test is what
- * is left.
+ * outranks it, because the issue is then waiting for Dan whatever shipped.
+ *
+ * The test label says the work was delivered for Dan to try, so open pull request checks or an unconfirmed deployment do not take that back.
+ * It is not counted while the rollout is known to be running or failed, or the issue is deferred or blocked; the item then says why.
  */
 function deriveOpenWithEvidence(
   card: BoardCard, column: string, task: TaskRecord | undefined, evidence: IssueEvidence | undefined, input: OverviewInput,
 ): Derived {
   const shipped = evidence?.pull && !decisionOf(card) ? deriveClosed(card, evidence, input) : null;
-  if (awaitsDanTest(card.issue)) {
-    return asTest(shipped ?? {
-      tone: 'needs_dan', headline: awaitingTestActivity, action: null, steps: testSteps(card.pr), rollout: null, lookup: null, needOf: null,
-    }, testBlocker(card, task?.pullRequest?.state === 'merged', evidence, shipped));
-  }
-  return shipped ?? deriveOpen(card, column, task);
+  if (!awaitsDanTest(card.issue)) return shipped ?? deriveOpen(card, column, task);
+  if (shipped?.rollout?.status === 'pending' || shipped?.rollout?.status === 'failed') return shipped;
+  const test: Derived = shipped ?? {
+    tone: 'needs_dan', headline: awaitingTestActivity, action: null, steps: testSteps(card.pr), rollout: null, lookup: null, needOf: null,
+  };
+  const parked = parkedReason(card.issue);
+  if (!parked) return asTest(test);
+  const steps = test.steps.map((entry) => entry.state === 'current' ? step(entry.id, 'current', parked) : entry);
+  return { ...test, tone: 'queued', headline: parked, action: null, steps };
 }
 
 function driftOf(card: BoardCard, task: TaskRecord | undefined, evidence: IssueEvidence | undefined): FactoryOverviewDrift[] {
