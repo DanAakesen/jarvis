@@ -16,6 +16,7 @@ struct WatchHomeView: View {
     @State private var scrollsToGlance = false
     @State private var workoutRows: [[String: JSONValue]]?
     @State private var workoutFailed = false
+    @State private var workoutsIncomplete = false
 
     private struct Page: Identifiable {
         let title: String
@@ -69,7 +70,9 @@ struct WatchHomeView: View {
         .task(id: connection.reachable) { await refresh() }
         .task(id: connection.reachable) { await refreshWorkouts() }
         .onChange(of: connection.dashboardError) { _, error in
-            if error == WatchFailure.signInRequired.message { workoutRows = nil; workoutFailed = false }
+            if error == WatchFailure.signInRequired.message {
+                workoutRows = nil; workoutFailed = false; workoutsIncomplete = false
+            }
         }
         .refreshable { await refresh() }
     }
@@ -179,7 +182,8 @@ struct WatchHomeView: View {
 
     @ViewBuilder
     private func training(now: Date) -> some View {
-        if let health = connection.snapshot, health.gym != nil || health.runs != nil || health.steps != nil {
+        if let health = connection.snapshot,
+           health.gym != nil || health.runs != nil || health.steps != nil || health.trainingIncomplete == true {
             NavigationLink(value: WatchRoute.workouts) {
                 WatchCard {
                     VStack(alignment: .leading, spacing: CGFloat(WatchDesignMetrics.gap)) {
@@ -199,6 +203,9 @@ struct WatchHomeView: View {
                                 Text("\(steps.formatted()) steps").watchType(.caption).foregroundStyle(WatchColor.inkMuted)
                             }
                             .accessibilityElement(children: .combine)
+                        }
+                        if health.trainingIncomplete == true || workoutsIncomplete {
+                            WatchNote.trainingNotUpdated
                         }
                         if workoutFailed && workoutRows == nil {
                             Text("Workouts unavailable").watchType(.small).foregroundStyle(WatchColor.inkMuted)
@@ -314,15 +321,16 @@ struct WatchHomeView: View {
         }
         while !Task.isCancelled {
             do {
-                let rows: [[String: JSONValue]] = try await connection.load(.workouts)
+                let list = try await connection.loadWorkouts()
                 guard !Task.isCancelled else { return }
-                workoutRows = rows
+                workoutRows = list.reliable ? list.rows : nil
+                workoutsIncomplete = list.incomplete
                 workoutFailed = false
             } catch {
                 guard !Task.isCancelled else { return }
                 workoutFailed = true
             }
-            do { try await Task.sleep(for: .seconds(workoutFailed ? 15 : 300)) } catch { return }
+            do { try await Task.sleep(for: .seconds(workoutFailed || workoutsIncomplete ? 15 : 300)) } catch { return }
         }
     }
 

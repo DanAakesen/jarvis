@@ -117,12 +117,13 @@ struct WatchHealthPage: View {
 
     @ViewBuilder
     private func week(_ health: WatchHealthSnapshot) -> some View {
-        if health.gym != nil || health.runs != nil {
+        if health.gym != nil || health.runs != nil || health.trainingIncomplete == true {
             WatchCard {
                 VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
                     Text("This week").watchType(.label).foregroundStyle(WatchColor.inkMuted)
                     if let gym = health.gym { meter("Gym", gym, health.gymGoal, WatchColor.data1) }
                     if let runs = health.runs { meter("Run", runs, health.runGoal, WatchColor.data2) }
+                    if health.trainingIncomplete == true { WatchNote.trainingNotUpdated }
                 }
             }
         }

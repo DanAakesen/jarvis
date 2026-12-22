@@ -14,12 +14,28 @@ public struct WatchTraining: Sendable {
         self.synced = synced
     }
 
+    public struct Reading: Equatable, Sendable {
+        public let entries: [JarvisGymLogEntry]
+        /// False when an Apple Health source could not be read, so workouts may be missing and nothing may be counted.
+        public let complete: Bool
+    }
+
     /// Fails when the Jarvis logs cannot be read, so a saved session is never silently missing. Either Apple Health
-    /// source may fail on its own, as on iPhone (a locked iPhone cannot read HealthKit).
-    public func entries(since: Date) async throws -> [JarvisGymLogEntry] {
+    /// source may fail on its own (a locked iPhone cannot read HealthKit), which makes the reading incomplete.
+    public func read(since: Date) async throws -> Reading {
         let logged = LoadedLog(entries: try await saved.entries(since: since))
-        return try await JarvisCombinedGymLogStore.training(saved: logged, device: device, synced: synced)
+        var complete = true
+        func loaded(_ source: any JarvisGymLogStore) async -> any JarvisGymLogStore {
+            do { return LoadedLog(entries: try await source.entries(since: since)) } catch {
+                complete = false
+                return JarvisUnavailableGymLogStore()
+            }
+        }
+        let phone = await loaded(device)
+        let server = await loaded(synced)
+        let entries = try await JarvisCombinedGymLogStore.training(saved: logged, device: phone, synced: server)
             .entries(since: since)
+        return Reading(entries: entries, complete: complete)
     }
 
     public static func counts(
@@ -65,6 +81,66 @@ public struct WatchTraining: Sendable {
             row["activity_identifier"] = entry.healthActivityIdentifier.map(JSONValue.string)
             return row
         }
+    }
+
+    /// The last complete list with what an incomplete reading still returned, so an Apple Health workout seen before
+    /// does not drop out. The logs in `partial` are all there, so a log missing from it was deleted. A new log joins
+    /// its Apple Health workout by the same two-hour rule as a complete reading.
+    public static func keeping(
+        _ previous: [[String: JSONValue]], adding partial: [[String: JSONValue]], since: Date
+    ) -> [[String: JSONValue]] {
+        let formatter = ISO8601DateFormatter()
+        func text(_ row: [String: JSONValue], _ key: String) -> String? {
+            guard case .string(let value)? = row[key] else { return nil }
+            return value
+        }
+        func log(_ row: [String: JSONValue]) -> String? { text(row, "manual_workout_id") }
+        func health(_ row: [String: JSONValue]) -> String? { text(row, "healthkit_id")?.lowercased() }
+        func start(_ row: [String: JSONValue]) -> Date {
+            text(row, "start_at").flatMap { formatter.date(from: $0) } ?? .distantPast
+        }
+
+        let logs = Set(partial.compactMap(log))
+        var rows: [[String: JSONValue]] = previous.compactMap { row in
+            guard start(row) >= since else { return nil }
+            guard let id = log(row), !logs.contains(id) else { return row }
+            guard health(row) != nil else { return nil }
+            var apple = row
+            apple["manual_workout_id"] = nil
+            apple["title"] = nil
+            apple["muscle_groups"] = nil
+            apple["id"] = row["healthkit_id"]
+            return apple
+        }
+
+        for fresh in partial {
+            if let id = log(fresh), let index = rows.firstIndex(where: { log($0) == id }) {
+                rows[index]["title"] = fresh["title"]
+                rows[index]["muscle_groups"] = fresh["muscle_groups"]
+                continue
+            }
+            var match = health(fresh).flatMap { id in
+                rows.firstIndex { health($0) == id && (log($0) == nil || log(fresh) == nil) }
+            }
+            let kind = JarvisHealthLogic.workoutKind(row: fresh)
+            if match == nil, log(fresh) != nil, health(fresh) == nil, kind.isCountedWorkout {
+                func gap(_ index: Int) -> TimeInterval { abs(start(rows[index]).timeIntervalSince(start(fresh))) }
+                match = rows.indices.filter {
+                    log(rows[$0]) == nil && JarvisHealthLogic.workoutKind(row: rows[$0]) == kind && gap($0) < 7_200
+                }.min { gap($0) < gap($1) }
+            }
+            guard let index = match else {
+                rows.append(fresh)
+                continue
+            }
+            guard log(fresh) != nil else { continue }
+            let apple = rows[index]
+            var joined = apple.merging(fresh) { _, new in new }
+            joined["healthkit_id"] = apple["healthkit_id"]
+            joined["workout_type"] = apple["workout_type"]
+            rows[index] = joined
+        }
+        return Array(rows.sorted { start($0) > start($1) }.prefix(listLimit))
     }
 
     /// Muscle groups name a strength session; otherwise Apple Health's activity, then the log's own title.

@@ -151,8 +151,11 @@ public struct WatchReply: Codable, Sendable {
     public var failure: WatchFailure?
     public var taskError: WatchTaskMutationFailure?
     public var voicePipeline: Bool?
-    public init(id: UUID, data: Data? = nil, failure: WatchFailure? = nil, taskError: WatchTaskMutationFailure? = nil, voicePipeline: Bool? = nil) {
+    /// The data leaves something out: for Workouts, the iPhone could not read Apple Health.
+    public var partial: Bool?
+    public init(id: UUID, data: Data? = nil, failure: WatchFailure? = nil, taskError: WatchTaskMutationFailure? = nil, voicePipeline: Bool? = nil, partial: Bool? = nil) {
         self.id = id; self.data = data; self.failure = failure; self.taskError = taskError; self.voicePipeline = voicePipeline
+        self.partial = partial
     }
 }
 
@@ -249,6 +252,8 @@ public struct WatchHealthSnapshot: Codable, Equatable, Sendable {
     public var dailyKcal: Int?
     public var weeklyKcal: Int?
     public var tasksToday: Int?
+    /// True when the iPhone could not read Apple Health, so `gym` and `runs` were not updated.
+    public var trainingIncomplete: Bool?
     public init(now: Date = Date(), calendar: Calendar = .current) {
         generatedAt = now; dayStart = calendar.startOfDay(for: now)
         weekStart = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? dayStart
