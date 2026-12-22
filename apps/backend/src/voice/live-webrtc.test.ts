@@ -11,6 +11,7 @@ import {
   type LiveLifecycleEvent,
   type LiveOrigin,
   type LiveOrphanOutcome,
+  type LiveOwnerWordsResult,
   type LiveRetainedResult,
   type LiveShareSource,
   type LiveSidebandHandlers,
@@ -193,6 +194,8 @@ interface RigOptions {
   readonly sessionConfig?: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   /** The turn Dan's words belong to; by default every call is its own turn. */
   readonly turnOf?: (call: LiveGrantedToolCall) => string;
+  /** The host is still storing Dan's words: a call's owner words wait on this. Absent: known at once. */
+  readonly ownerStored?: Promise<void>;
 }
 
 /** What a held tool finishes with when a test says so: its output (and whether it is the whole answer as a visual), or no output at all. */
@@ -259,7 +262,7 @@ function rig(options: RigOptions = {}) {
     resolveOwnerWords: call => {
       granted.push(call);
       const liveWork = options.stamp?.(call);
-      return {
+      const known: LiveOwnerWordsResult = {
         kind: 'final',
         words: {
           turnId: options.turnOf?.(call) ?? `turn-${call.identity.callId}`,
@@ -271,6 +274,7 @@ function rig(options: RigOptions = {}) {
           ...(liveWork === undefined ? {} : { windowsOrigin: { clientId: 'client-1', ownerId: 'owner-1', surface: 'desktop', liveWork } }),
         },
       };
+      return options.ownerStored ? options.ownerStored.then(() => known) : known;
     },
     stopRunningWork: (identity, tool) => {
       stopped.push(`${identity.callId}:${tool}`);
@@ -749,6 +753,24 @@ describe('Foundry Live WebRTC transport broker (offline)', () => {
     await r.ready();
     r.note('c_outage', 'Checking.');
     expect(r.live().sent).toEqual([]);
+  });
+
+  it('keeps the note unsaid when Dan stops speaking while his words are still being stored, and the lookup goes on', async () => {
+    let stored: () => void = () => undefined;
+    const r = rig({ ownerStored: new Promise<void>(resolve => { stored = resolve; }) });
+    await r.ready();
+    r.watch('d_agenda', 'c_agenda');
+    await settle();
+    expect(r.deviceOf('jarvis.live.work.started')).toHaveLength(1);
+    expect(r.executed).toEqual([]);
+    r.stop({ kind: 'speech' });
+    stored();
+    await settle();
+    r.note('c_agenda', 'Checking your calendar.');
+    r.finish('c_agenda');
+    await settle();
+    expect(r.executed).toEqual(['c_agenda']);
+    expect(r.live().types()).toEqual(['response.item.create', 'response.create']);
   });
 
   it('drops a note whose send fails instead of sending it after the sideband recovers, spoken or typed', async () => {

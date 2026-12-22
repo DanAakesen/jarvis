@@ -1104,9 +1104,11 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   };
 
   // A running lookup's progress note (W13): said in the session it was asked in, while that session is up, or not at all. `asOf`
-  // is the count of Dan's "stop speaking" taps when the lookup was asked: one since then keeps its note unsaid.
+  // is the count of Dan's "stop speaking" taps when the lookup was listed: one since then keeps its note unsaid.
   let progressNotes = 0;
   let speechStops = 0;
+  // A model call is listed before the host has stored the owner's words, so its count cannot be read when it is run.
+  const speechStopsAtListing = new WeakMap<LiveLedgerEntry, number>();
   const sayProgress = (epoch: number, asOf: number, note: string) => {
     if (current?.n !== epoch || current.phase !== 'live' || asOf !== speechStops) return;
     progressNotes += 1;
@@ -1269,7 +1271,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     const tracked: VoiceToolExecutor = {
       async execute(run) {
         const entry = ledger.get(ledgerKey(n, run.request.callId));
-        const asOf = speechStops;
+        const asOf = (entry && speechStopsAtListing.get(entry)) ?? speechStops;
         const settlement = await lane.execute({
           ...run,
           progress: note => {
@@ -1306,6 +1308,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
           dispatched: false,
         };
         ledger.set(ledgerKey(n, entry.callId), entry);
+        speechStopsAtListing.set(entry, speechStops);
         toClient(n, { type: 'jarvis.live.work.started', delegationId: entry.delegationId, callId: entry.callId, tool: entry.tool });
         const owner = options.resolveOwnerWords({ ...call, grantId: grant.grantId, epoch: n }, signal);
         const noted = (words: LiveOwnerWordsResult) => {
