@@ -6,6 +6,7 @@ import type { FactoryBoardIssue, FactoryBoardSource, WorkPullRequest } from './b
 import { createFactoryOverviewService, registerFactoryOverview, type FactoryOverviewDeps } from './overview-service.js';
 import type { Project } from './projects.js';
 import type { ReleaseViewRecords } from './release-view.js';
+import type { TaskRecord } from './task-store.js';
 
 const start = Date.parse('2026-05-10T12:00:00Z');
 const minutes = (count: number) => count * 60_000;
@@ -52,6 +53,7 @@ function harness() {
   const world = {
     issues: [issue(1)] as FactoryBoardIssue[],
     records: emptyRecords,
+    tasks: [] as TaskRecord[],
     pulls: new Map<number, WorkPullRequest>(),
     readFails: false,
     pullReadFails: false,
@@ -78,7 +80,7 @@ function harness() {
   const service = createFactoryOverviewService({
     now: () => now,
     projects: { list: async () => [project, { ...project, id: '3', active: false }] },
-    tasks: { list: async () => [] },
+    tasks: { list: async () => world.tasks },
     releases: { read: async () => world.records },
     reader: { read, issuePullRequests, readPullRequest },
     tokens: { issueForRepositoryRead: async () => 'token' },
@@ -198,20 +200,40 @@ describe('Factory overview service', () => {
     expect(h.latestDeployment).toHaveBeenCalledWith('acme/app', 'main', undefined, sha);
   });
 
-  it('keeps a delivery that cannot be read yellow and stale, and retries it', async () => {
+  it('keeps a delivery that cannot be read grey and stale, and retries it', async () => {
     const h = harness();
     const closedAt = new Date(start - minutes(5)).toISOString();
     h.world.issues = [issue(22, { state: 'closed', closedAt, updatedAt: closedAt })];
     h.world.records = live;
     h.world.pullReadFails = true;
     const unread = await h.service.get(project);
-    expect(h.item(unread, 22)).toMatchObject({ tone: 'working', stale: true });
+    expect(h.item(unread, 22)).toMatchObject({ tone: 'queued', stale: true });
     expect(unread).toMatchObject({ stale: true, counts: { done: 0 } });
 
     h.world.pullReadFails = false;
     h.world.pulls.set(22, merged(79, 22));
     h.advance(seconds(61));
     expect(h.item(await h.service.get(project), 22)).toMatchObject({ tone: 'done', stale: false });
+  });
+
+  it('reads the merged pull request of an open issue and shows the delivery as done while the issue is still open', async () => {
+    const h = harness();
+    h.world.issues = [issue(23, { labels: ['CopilotLocal'] })];
+    h.world.tasks = [{
+      id: '23', projectId: '2', issueNumber: 23, originMessageId: null, title: 'Work', request: 'Work', source: 'board',
+      agent: 'copilot', modelOverride: null, reasoningOverride: null, state: 'Done', activity: 'Done', priority: 0, attemptCount: 1,
+      nextAttemptAt: null, branch: 'feature/work', pullRequest: { number: 80, url: 'https://github.com/acme/app/pull/80', state: 'merged' },
+      checks: null, createdAt: new Date(start - minutes(90)).toISOString(), startedAt: new Date(start - minutes(80)).toISOString(),
+      finishedAt: new Date(start - minutes(6)).toISOString(),
+    }];
+    h.world.pulls.set(23, { ...merged(80, 23), mergedAt: new Date(start - minutes(5)).toISOString() });
+    h.world.records = live;
+    const overview = await h.service.get(project);
+    expect(h.item(overview, 23)).toMatchObject({ tone: 'done', rollout: { status: 'verified' } });
+    expect(overview.counts).toMatchObject({ done: 1, needsDan: 0 });
+    expect(overview.drift).toEqual([{
+      kind: 'task_issue', issue: 23, detail: 'Task 23 is done but issue #23 is still open',
+    }]);
   });
 
   it('reads at most 40 closed issues per build and finishes the rest on the next one', async () => {
@@ -223,12 +245,12 @@ describe('Factory overview service', () => {
     h.world.records = live;
     const first = await h.service.get(project);
     expect(h.issuePullRequests).toHaveBeenCalledTimes(40);
-    expect(first.counts).toMatchObject({ working: 5, done: 40 });
+    expect(first.counts).toMatchObject({ queued: 5, done: 40 });
     expect(first.stale).toBe(true);
     h.advance(seconds(11));
     const second = await h.service.get(project);
     expect(h.issuePullRequests).toHaveBeenCalledTimes(45);
-    expect(second.counts).toMatchObject({ working: 0, done: 45 });
+    expect(second.counts).toMatchObject({ queued: 0, done: 45 });
   });
 
   it('falls back to the last answer marked stale when GitHub fails, and fails when there is none', async () => {

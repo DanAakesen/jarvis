@@ -1,12 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { FactoryOverviewItem } from '@jarvis/contracts';
+import type { FactoryOverview, FactoryOverviewItem } from '@jarvis/contracts';
 import { SystemHealthDiagnostics } from '../core/system-health.js';
 import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
-import { createFactoryBoard, type FactoryBoardIssue, type WorkPullRequest } from './board.js';
+import { createFactoryBoard, type FactoryBoardIssue, type FactoryBoardPullRequestSource, type WorkPullRequest } from './board.js';
 import { buildFactoryOverview, type IssueEvidence } from './overview.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import { rolloutStuckMs } from './rollout.js';
+import type { TaskRecord } from './task-store.js';
 import { getWorkStatus } from './work-status.js';
 import { workStatusReadout } from './work-status-readout.js';
 
@@ -29,7 +30,7 @@ interface Scenario {
   rollout: 'verified' | 'not_required' | 'pending' | 'failed' | 'unknown';
   tone: FactoryOverviewItem['tone'];
   lookups: 0 | 1;
-  verdict: 'delivered' | 'in_progress' | 'needs_attention';
+  verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed';
   en: string;
   da: string;
 }
@@ -86,7 +87,7 @@ const scenarios: Scenario[] = [
     en: 'Deployment of the merged change: 1 pending.', da: 'Udrulning af den mergede ændring: 1 afventer.',
   },
   {
-    name: 'a failed production deployment', mergedAgo: 8, actions: 'none', rollout: 'failed', tone: 'needs_dan', lookups: 0, verdict: 'needs_attention',
+    name: 'a failed production deployment', mergedAgo: 8, actions: 'none', rollout: 'failed', tone: 'queued', lookups: 0, verdict: 'waiting',
     records: (mergedAt) => ({
       ...empty,
       releases: [{ id: 'r1', version: '1', sha, status: 'failed', createdAt: new Date(mergedAt).toISOString(), releasedAt: null }],
@@ -95,8 +96,8 @@ const scenarios: Scenario[] = [
     en: 'Deployment of the merged change: 1 failed.', da: 'Udrulning af den mergede ændring: 1 fejlede.',
   },
   {
-    name: 'GitHub Actions cannot be reached', mergedAgo: 45, actions: 'down', rollout: 'unknown', tone: 'working', lookups: 1,
-    verdict: 'needs_attention', records: () => empty,
+    name: 'GitHub Actions cannot be reached', mergedAgo: 45, actions: 'down', rollout: 'unknown', tone: 'queued', lookups: 1,
+    verdict: 'unconfirmed', records: () => empty,
     en: 'Deployment of the merged change: 1 not confirmed.', da: 'Udrulning af den mergede ændring: 1 ikke bekræftet.',
   },
 ];
@@ -114,41 +115,78 @@ function actionsFetch(answer: Scenario['actions']) {
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
 }
 
+/** What surrounds the deployment: the issue, its Factory tasks and its pull request. The default is a closed issue with a merged pull request. */
+interface World {
+  issue?: { state?: 'open' | 'closed'; labels?: string[] };
+  tasks?: TaskRecord[];
+  /** Omitted: a merged pull request. `null`: the work has no pull request. */
+  pull?: { state: WorkPullRequest['state']; checks: WorkPullRequest['checks'] } | null;
+  /** GitHub cannot be read for the pull request. */
+  unreadable?: boolean;
+}
+
+function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
+  return {
+    id: '1', projectId: '1', issueNumber: 20, originMessageId: null, title: 'Delivered work', request: 'Delivered work', source: 'board',
+    agent: 'copilot', modelOverride: null, reasoningOverride: null, state: 'Running', activity: 'Writing code',
+    priority: 0, attemptCount: 1, nextAttemptAt: null, branch: 'feature/work', pullRequest: null, checks: null,
+    createdAt: at(-minutes(90)), startedAt: at(-minutes(80)), finishedAt: null, ...overrides,
+  };
+}
+
 function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
-  diagnostics: Pick<SystemHealthDiagnostics, 'recordWork'> = { recordWork: () => undefined }) {
+  diagnostics: Pick<SystemHealthDiagnostics, 'recordWork'> = { recordWork: () => undefined }, world: World = {}) {
+  const state = world.pull?.state ?? 'merged';
   const pull: WorkPullRequest = {
-    number: 77, url: pullUrl, state: 'merged', draft: false, checks: 'passed', mergeSha: sha, linkedIssues: [20],
-    ...(mergedAt === null ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
+    number: 77, url: pullUrl, state, draft: false, checks: world.pull?.checks ?? 'passed',
+    mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
+    ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
   };
   return {
     projectStore: { list: async () => [{ id: '1', name: 'Jarvis', repo: 'acme/app', active: true, default_branch: 'main' }] },
-    taskStore: { list: async () => [] },
+    taskStore: { list: async () => world.tasks ?? [] },
     githubIssueClient: {
       readIssue: async () => ({
-        number: 20, title: 'Delivered work', body: '', state: 'closed', url: 'https://github.com/acme/app/issues/20',
-        labels: ['CopilotLocal'], isPullRequest: false,
+        number: 20, title: 'Delivered work', body: '', state: world.issue?.state ?? 'closed', url: 'https://github.com/acme/app/issues/20',
+        labels: world.issue?.labels ?? ['CopilotLocal'], isPullRequest: false,
       }),
     },
     releaseViewStore: { read: async () => records },
     githubAppTokenIssuer: { issueForRepositoryRead: async () => 'read-token', issueForActions: async () => 'actions-token' },
-    factoryBoardReader: { issuePullRequests: async () => [77], readPullRequest: async () => pull },
+    factoryBoardReader: {
+      issuePullRequests: async () => world.pull === null ? [] : [77],
+      readPullRequest: async () => {
+        if (world.unreadable) throw new Error('GitHub cannot be reached');
+        return pull;
+      },
+    },
     systemHealthDiagnostics: diagnostics,
   } as unknown as FastifyInstance;
 }
 
 /** The overview of the same evidence, asking GitHub Actions the way the service does: build, look up what it names, build again. */
-async function overviewItem(records: ReleaseViewRecords, mergedAt: number, answer: Scenario['actions']): Promise<FactoryOverviewItem> {
-  const closedAt = new Date(mergedAt).toISOString();
-  const closed: FactoryBoardIssue = {
-    number: 20, url: 'https://github.com/acme/app/issues/20', title: 'Delivered work', taskCode: null, labels: ['CopilotLocal'],
-    worker: null, state: 'closed', updatedAt: closedAt, closedAt, blockedBy: [], blockedByCount: 0, body: null,
+async function overviewOf(records: ReleaseViewRecords, mergedAt: number, answer: Scenario['actions'], world: World = {}): Promise<FactoryOverview> {
+  const state = world.issue?.state ?? 'closed';
+  const closedAt = state === 'closed' ? new Date(mergedAt).toISOString() : null;
+  const tasks = world.tasks ?? [];
+  const card: FactoryBoardIssue = {
+    number: 20, url: 'https://github.com/acme/app/issues/20', title: 'Delivered work', taskCode: null,
+    labels: world.issue?.labels ?? ['CopilotLocal'], worker: null, state, updatedAt: closedAt ?? at(-minutes(30)), closedAt,
+    blockedBy: [], blockedByCount: 0, body: null,
   };
-  const evidence = new Map<number, IssueEvidence>([[20, {
-    pull: { number: 77, url: pullUrl, mergeSha: sha, mergedAt: closedAt }, readAt: now, failed: false,
-  }]]);
-  const board = createFactoryBoard('1', 'acme/app', { issues: [closed], pullRequests: [] }, [], [], now);
+  const evidence = new Map<number, IssueEvidence>();
+  if (world.pull !== null && (world.pull?.state ?? 'merged') === 'merged') {
+    evidence.set(20, world.unreadable
+      ? { pull: null, readAt: now, failed: true }
+      : { pull: { number: 77, url: pullUrl, mergeSha: sha, mergedAt: new Date(mergedAt).toISOString() }, readAt: now, failed: false });
+  }
+  const openPull: FactoryBoardPullRequestSource[] = world.pull?.state === 'open'
+    ? [{ number: 77, body: 'Closes #20', url: pullUrl, draft: false }] : [];
+  const board = createFactoryBoard('1', 'acme/app', { issues: [card], pullRequests: openPull }, tasks,
+    openPull.length ? [{ number: 77, checks: world.pull!.checks, taskId: tasks[0]?.id ?? null }] : [], now);
   const build = (actions: Map<string, GitHubActionsDeploymentRun | null>) => buildFactoryOverview({
-    board, milestones: new Map(), tasks: new Map(), evidence, actions, records, now, reason: 'request', reconciledAt: null,
+    board, milestones: new Map(), tasks: new Map(tasks.map((record) => [record.id, record])), evidence, actions, records, now,
+    reason: 'request', reconciledAt: null,
   });
   let built = build(new Map());
   if (built.actionsLookups.includes(sha)) {
@@ -157,8 +195,10 @@ async function overviewItem(records: ReleaseViewRecords, mergedAt: number, answe
       built = build(new Map([[sha, await client.latestDeployment('acme/app', 'main', undefined, sha)]]));
     } catch { /* an unreachable GitHub leaves the lookup unanswered, so the overview stays unconfirmed */ }
   }
-  return built.overview.items[0]!;
+  return built.overview;
 }
+
+const overviewItem = async (...args: Parameters<typeof overviewOf>): Promise<FactoryOverviewItem> => (await overviewOf(...args)).items[0]!;
 
 describe('Chat, Voice and the Factory overview read the same delivery evidence', () => {
   beforeEach(() => { vi.spyOn(Date, 'now').mockReturnValue(now); });
@@ -181,9 +221,11 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     expect(lookupsForStatus).toBe(scenario.lookups);
     expect(status.verdict).toBe(scenario.verdict);
     expect(status.partial).toBe(scenario.rollout === 'unknown');
-    // Green on the dashboard if and only if the tool calls it delivered; red if and only if the deployment failed.
+    // Green on the dashboard if and only if the tool calls it delivered. A deployment problem is told and kept, but is never a request for Dan.
     expect(item.tone === 'done').toBe(status.verdict === 'delivered');
-    expect(item.tone === 'needs_dan').toBe(status.deployments[0]!.status === 'failed');
+    expect(item.tone).not.toBe('needs_dan');
+    expect(item.action).toBeNull();
+    expect(status.verdict).not.toBe('needs_attention');
 
     const english = workStatusReadout(status, {}, 'en') as string;
     const danish = workStatusReadout(status, {}, 'da') as string;
@@ -204,7 +246,7 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     vi.stubGlobal('fetch', fetchStub);
     const status = await getWorkStatus(statusApp(empty, null), { issueNumber: 20 });
     expect(status.deployments[0]).toMatchObject({ sha, status: 'unknown' });
-    expect(status).toMatchObject({ partial: true, verdict: 'needs_attention' });
+    expect(status).toMatchObject({ partial: true, verdict: 'unconfirmed' });
     expect(fetchStub).not.toHaveBeenCalled();
     expect(workStatusReadout(status, {}, 'en')).toContain('Here is what I could read for Jarvis.');
   });
@@ -240,15 +282,20 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       expect(workStatusReadout(live.status, {}, 'da')).toContain('Status for Jarvis: leveret.');
     });
 
-    it('keeps a genuine failure red and never lets a rollout hide it', async () => {
+    it('tells a failed deployment as it is, keeps it in health and never asks Dan for it', async () => {
       vi.stubGlobal('fetch', actionsFetch('none'));
       const health = new SystemHealthDiagnostics(() => now);
       const failed = await readAll(scenarios.find((scenario) => scenario.name === 'a failed production deployment')!.records(mergedAt), mergedAt, health);
-      expect(failed.status.verdict).toBe('needs_attention');
-      expect(failed.item.tone).toBe('needs_dan');
-      expect(health.peekWork()?.status).toBe('degraded');
-      expect(workStatusReadout(failed.status, {}, 'en')).toContain('Status for Jarvis: needs attention.');
-      expect(workStatusReadout(failed.status, {}, 'da')).toContain('Status for Jarvis: kræver opmærksomhed.');
+      expect(failed.status).toMatchObject({ verdict: 'waiting', partial: false, deployments: [{ status: 'failed' }] });
+      expect(failed.status.warnings).toContain('Deployment of the exact merge commit failed.');
+      expect(failed.item).toMatchObject({
+        tone: 'queued', action: null, headline: 'The deployment of the merged work failed', rollout: { status: 'failed' },
+      });
+      expect(health.peekWork()).toMatchObject({ status: 'degraded', detail: 'Latest work lookup needs attention.' });
+      expect(workStatusReadout(failed.status, {}, 'en')).toContain('Status for Jarvis: waiting.');
+      expect(workStatusReadout(failed.status, {}, 'en')).toContain('Deployment of the merged change: 1 failed.');
+      expect(workStatusReadout(failed.status, {}, 'da')).toContain('Status for Jarvis: venter.');
+      expect(workStatusReadout(failed.status, {}, 'da')).toContain('Udrulning af den mergede ændring: 1 fejlede.');
     });
 
     it('never calls evidence it could not read delivered, in progress or green', async () => {
@@ -259,7 +306,7 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         read: async () => { throw new Error('the release records are unreadable'); },
       };
       const status = await getWorkStatus(app, { issueNumber: 20 });
-      expect(status).toMatchObject({ partial: true, verdict: 'needs_attention' });
+      expect(status).toMatchObject({ partial: true, verdict: 'unconfirmed' });
       expect(health.peekWork()?.status).toBe('unknown');
       const english = workStatusReadout(status, {}, 'en') as string;
       expect(english).toContain('Here is what I could read for Jarvis.');
@@ -277,10 +324,104 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       const stuckAt = now - rolloutStuckMs - minutes(1);
       const stuck = await readAll(scenarios.find((scenario) => scenario.name === 'deploying right now')!.records(stuckAt), stuckAt, health);
       expect(stuck.status.deployments[0]!.status).toBe('unknown');
-      expect(stuck.status).toMatchObject({ verdict: 'needs_attention', partial: true });
-      expect(stuck.item).toMatchObject({ tone: 'working', rollout: { status: 'unknown' } });
+      expect(stuck.status).toMatchObject({ verdict: 'unconfirmed', partial: true });
+      expect(stuck.item).toMatchObject({ tone: 'queued', action: null, rollout: { status: 'unknown' } });
       expect(health.peekWork()?.status).toBe('unknown');
       expect(workStatusReadout(stuck.status, {}, 'en')).toContain('Here is what I could read for Jarvis.');
+    });
+  });
+
+  // Red means Dan personally has to act: only an explicit decision with a concrete step. Everything else is told as it is.
+  describe('red is only for a decision Dan has to make', () => {
+    const mergedAt = now - minutes(5);
+    const live = scenarios[0]!.records(mergedAt);
+    const pullRecord = { number: 77, url: pullUrl };
+    const failingPull = { state: 'open', checks: 'failed' } as const;
+    interface Story {
+      name: string;
+      world: World;
+      verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention';
+      tone: FactoryOverviewItem['tone'];
+      health: 'ok' | 'degraded' | 'unknown';
+      en: string[];
+      da: string[];
+      headline?: string;
+    }
+    const toneOf = { delivered: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued', needs_attention: 'needs_dan' } as const;
+    const stories: Story[] = [
+      {
+        name: 'the agent is retrying failing checks',
+        world: { issue: { state: 'open' }, pull: failingPull, tasks: [task({ attemptCount: 2, pullRequest: { ...pullRecord, state: 'open' } })] },
+        verdict: 'in_progress', tone: 'working', health: 'degraded', headline: 'Checks failing on PR #77',
+        en: ['Status for Jarvis: in progress.', '1 running', 'Pull request #77: open, checks failed.'],
+        da: ['Status for Jarvis: i gang.', '1 kører', 'Pull request #77: åben, checks fejlede.'],
+      },
+      {
+        name: 'the agent used up its retries on failing checks',
+        world: {
+          issue: { state: 'open' }, pull: failingPull,
+          tasks: [task({ state: 'NeedsAttention', attemptCount: 3, pullRequest: { ...pullRecord, state: 'open' } })],
+        },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Checks keep failing after the agent retried',
+        en: ['Status for Jarvis: waiting.', '1 needs attention', 'Pull request #77: open, checks failed.'],
+        da: ['Status for Jarvis: venter.', '1 kræver opmærksomhed', 'Pull request #77: åben, checks fejlede.'],
+      },
+      {
+        name: 'the task was cancelled',
+        world: { issue: { state: 'open' }, pull: null, tasks: [task({ state: 'Cancelled', activity: 'Cancelled' })] },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'The task was cancelled',
+        en: ['Status for Jarvis: waiting.', '1 cancelled'],
+        da: ['Status for Jarvis: venter.', '1 annulleret'],
+      },
+      {
+        name: 'a verified merge whose issue is still open',
+        world: { issue: { state: 'open' }, tasks: [task({ state: 'Done', activity: 'Done', pullRequest: { ...pullRecord, state: 'merged' } })] },
+        verdict: 'delivered', tone: 'done', health: 'ok', headline: 'Merged and live — PR #77',
+        en: ['Status for Jarvis: delivered.', 'Issue #20 is still open.', 'Deployment of the merged change: 1 verified.'],
+        da: ['Status for Jarvis: leveret.', 'Issue #20 er stadig åben.', 'Udrulning af den mergede ændring: 1 bekræftet.'],
+      },
+      {
+        name: 'an explicit decision on the issue',
+        world: { issue: { state: 'open', labels: ['CopilotLocal', 'needs-decision'] }, pull: null, tasks: [task()] },
+        verdict: 'needs_attention', tone: 'needs_dan', health: 'degraded', headline: 'Waiting for your decision',
+        en: ['Status for Jarvis: needs your decision.'], da: ['Status for Jarvis: kræver din beslutning.'],
+      },
+      {
+        name: 'delivery evidence that cannot be read',
+        world: { unreadable: true },
+        verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'Closed — checking how it was delivered',
+        en: ['Here is what I could read for Jarvis.', 'Some of it could not be read, so this may be incomplete.'],
+        da: ['Det her kunne jeg læse for Jarvis.', 'Noget kunne ikke læses, så det kan være ufuldstændigt.'],
+      },
+    ];
+
+    it.each(stories)('$name', async (story) => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const health = new SystemHealthDiagnostics(() => now);
+      const status = await getWorkStatus(statusApp(live, mergedAt, health, story.world), { issueNumber: 20 });
+      const overview = await overviewOf(live, mergedAt, 'none', story.world);
+      const item = overview.items[0]!;
+
+      expect(status.verdict).toBe(story.verdict);
+      expect(item.tone).toBe(story.tone);
+      expect(toneOf[status.verdict]).toBe(item.tone);
+      expect(item.headline).toBe(story.headline);
+      expect(health.peekWork()?.status).toBe(story.health);
+      // Red exists only with a concrete step for Dan; every other state carries no ask.
+      expect(item.tone === 'needs_dan').toBe(status.verdict === 'needs_attention');
+      expect(item.action !== null).toBe(item.tone === 'needs_dan');
+      expect(overview.counts.needsDan).toBe(story.tone === 'needs_dan' ? 1 : 0);
+      expect(item.steps.some((step) => step.state === 'needs_dan')).toBe(story.tone === 'needs_dan');
+
+      const english = workStatusReadout(status, {}, 'en') as string;
+      const danish = workStatusReadout(status, {}, 'da') as string;
+      for (const words of story.en) expect(english).toContain(words);
+      for (const words of story.da) expect(danish).toContain(words);
+      if (status.verdict !== 'needs_attention') {
+        expect(english).not.toContain('needs your decision');
+        expect(danish).not.toContain('kræver din beslutning');
+      }
+      if (story.name.startsWith('a verified merge')) expect(overview.drift).toHaveLength(1);
     });
   });
 });

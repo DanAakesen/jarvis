@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { isFactoryOverview, type FactoryOverview } from '@jarvis/contracts';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardIssue, type FactoryBoardPullRequestSource } from './board.js';
-import { buildFactoryOverview, closedIssuesNeedingEvidence, type IssueEvidence } from './overview.js';
+import { buildFactoryOverview, issuesNeedingEvidence, type IssueEvidence } from './overview.js';
 import { resolveRollout, rolloutGraceMs } from './rollout.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import type { TaskRecord } from './task-store.js';
@@ -57,8 +57,8 @@ function itemFor(overview: FactoryOverview, number: number) {
   return item;
 }
 
-const mergedEvidence = (readAt = now): IssueEvidence => ({
-  pull: { number: 77, url: 'https://github.com/acme/app/pull/77', mergeSha: sha }, readAt, failed: false,
+const mergedEvidence = (readAt = now, mergedAt?: string): IssueEvidence => ({
+  pull: { number: 77, url: 'https://github.com/acme/app/pull/77', mergeSha: sha, ...(mergedAt ? { mergedAt } : {}) }, readAt, failed: false,
 });
 
 describe('Factory overview tones and Dan actions', () => {
@@ -81,7 +81,7 @@ describe('Factory overview tones and Dan actions', () => {
     expect(overview.items.map((item) => item.tone)).toEqual(['needs_dan', 'working', 'queued', 'queued']);
   });
 
-  it('keeps a failing check yellow while the agent retries and turns red only when it has given up', () => {
+  it('keeps a failing check yellow while the agent retries and queued with the failure stated once it has given up', () => {
     const pulls = [{ number: 50, body: 'Closes #10', url: 'https://github.com/acme/app/pull/50', draft: false }];
     const prRecords = [{ number: 50, checks: 'failed' as const, taskId: '1' }];
     const retrying = overviewOf({
@@ -98,10 +98,27 @@ describe('Factory overview tones and Dan actions', () => {
       tasks: [task({ state: 'NeedsAttention', attemptCount: 3, pullRequest: { number: 50, url: pulls[0]!.url, state: 'open' } })],
     }).overview;
     expect(itemFor(exhausted, 10)).toMatchObject({
-      tone: 'needs_dan', headline: 'Checks keep failing after the agent retried',
-      action: 'Open the pull request and decide how to continue',
+      tone: 'queued', headline: 'Checks keep failing after the agent retried', action: null,
     });
-    expect(itemFor(exhausted, 10).steps.find((step) => step.state === 'needs_dan')?.id).toBe('checks');
+    expect(itemFor(exhausted, 10).steps.some((step) => step.state === 'needs_dan')).toBe(false);
+    expect(itemFor(exhausted, 10).steps.find((step) => step.state === 'current')?.id).toBe('checks');
+  });
+
+  it('keeps a stopped or cancelled task queued with its plain text, and red only for the needs-decision label', () => {
+    const { overview } = overviewOf({
+      issues: [
+        issue(11, { labels: ['CopilotLocal'] }),
+        issue(12, { labels: ['CopilotLocal', 'needs-decision'] }),
+      ],
+      tasks: [
+        task({ id: '11', issueNumber: 11, state: 'Cancelled', activity: 'Cancelled', finishedAt: at(-minutes(5)) }),
+        task({ id: '12', issueNumber: 12, state: 'Running' }),
+      ],
+    });
+    expect(itemFor(overview, 11)).toMatchObject({ tone: 'queued', headline: 'The task was cancelled', action: null });
+    expect(itemFor(overview, 11).steps.some((step) => step.state === 'needs_dan')).toBe(false);
+    expect(itemFor(overview, 12)).toMatchObject({ tone: 'needs_dan', action: 'Answer the open question in the issue' });
+    expect(overview.counts.needsDan).toBe(1);
   });
 
   it('orders by tone, then explicit priority, and reads area and phase from labels, the round branch or the title', () => {
@@ -160,7 +177,7 @@ describe('Factory overview delivery', () => {
     expect(itemFor(verified, 20).steps.every((step) => step.state === 'complete')).toBe(true);
   });
 
-  it('is red with a decision when the deployment of the merge failed', () => {
+  it('queues a failed deployment of the merge with the failure stated and no ask of Dan', () => {
     const failed: ReleaseViewRecords = {
       ...deploying,
       releases: [{ ...deploying.releases[0]!, status: 'failed' }],
@@ -168,20 +185,47 @@ describe('Factory overview delivery', () => {
     };
     const { overview } = overviewOf({ issues: [closed], evidence: new Map([[20, mergedEvidence()]]), records: failed });
     expect(itemFor(overview, 20)).toMatchObject({
-      tone: 'needs_dan', action: 'Decide whether to fix forward or roll back', rollout: { status: 'failed' },
+      tone: 'queued', headline: 'The deployment of the merged work failed', action: null, rollout: { status: 'failed' },
     });
+    expect(itemFor(overview, 20).steps.some((step) => step.state === 'needs_dan')).toBe(false);
+    expect(overview.counts.needsDan).toBe(0);
+  });
+
+  it('keeps a verified delivery done while its issue is still open, and tells an unfinished one as it is', () => {
+    const merged = task({
+      id: '22', issueNumber: 22, state: 'Done', activity: 'Done', finishedAt: at(-minutes(6)),
+      pullRequest: { number: 77, url: 'https://github.com/acme/app/pull/77', state: 'merged' },
+    });
+    const open = issue(22, { labels: ['CopilotLocal'] });
+    const evidence = new Map([[22, mergedEvidence(now, closedAt)]]);
+    const delivered = overviewOf({ issues: [open], tasks: [merged], evidence, records: live }).overview;
+    expect(itemFor(delivered, 22)).toMatchObject({ tone: 'done', headline: 'Merged and live — PR #77', rollout: { status: 'verified' } });
+    expect(delivered.drift).toEqual([{
+      kind: 'task_issue', issue: 22, detail: 'Task 22 is done but issue #22 is still open',
+    }]);
+
+    const rolling = overviewOf({ issues: [open], tasks: [merged], evidence, records: deploying }).overview;
+    expect(itemFor(rolling, 22)).toMatchObject({ tone: 'working', headline: 'Merged — deploying to production' });
+
+    const unread = overviewOf({ issues: [open], tasks: [merged], records: live }).overview;
+    expect(itemFor(unread, 22).tone).not.toBe('done');
+    expect(itemFor(unread, 22).tone).not.toBe('needs_dan');
+
+    const decided = issue(22, { labels: ['CopilotLocal', 'needs-decision'] });
+    expect(itemFor(overviewOf({ issues: [decided], tasks: [merged], evidence, records: live }).overview, 22).tone).toBe('done');
+    expect(itemFor(overviewOf({ issues: [decided], tasks: [merged], evidence, records: deploying }).overview, 22).tone).toBe('needs_dan');
   });
 
   it('never goes green on unread, failed or capped delivery evidence and says the answer is stale', () => {
     const missing = overviewOf({ issues: [closed], records: live }).overview;
-    expect(itemFor(missing, 20)).toMatchObject({ tone: 'working', stale: true });
+    expect(itemFor(missing, 20)).toMatchObject({ tone: 'queued', stale: true });
     expect(missing.stale).toBe(true);
     expect(missing.counts.done).toBe(0);
 
     const failed = overviewOf({
       issues: [closed], records: live, evidence: new Map([[20, { pull: null, readAt: now, failed: true }]]),
     }).overview;
-    expect(itemFor(failed, 20)).toMatchObject({ tone: 'working', stale: true });
+    expect(itemFor(failed, 20)).toMatchObject({ tone: 'queued', stale: true });
 
     const oldAnswer = overviewOf({
       issues: [closed], records: live, evidence: new Map([[20, { pull: null, readAt: now - minutes(45), failed: false }]]),
@@ -196,7 +240,7 @@ describe('Factory overview delivery', () => {
     const evidence = new Map([[21, mergedEvidence()]]);
     const first = overviewOf({ issues: [quiet], evidence });
     expect(first.actionsLookups).toEqual([sha]);
-    expect(itemFor(first.overview, 21)).toMatchObject({ tone: 'working', rollout: { status: 'unknown', basis: 'no_deploy_run' } });
+    expect(itemFor(first.overview, 21)).toMatchObject({ tone: 'queued', rollout: { status: 'unknown', basis: 'no_deploy_run' } });
 
     const none = overviewOf({ issues: [quiet], evidence, actions: new Map([[sha, null]]) });
     expect(itemFor(none.overview, 21)).toMatchObject({
@@ -258,7 +302,8 @@ describe('Factory overview delivery', () => {
     const orphan = issue(31, { state: 'closed', closedAt, updatedAt: closedAt });
     const board = createFactoryBoard('1', 'acme/app', { issues: [stale, orphan], pullRequests: [] },
       [task({ id: '31', issueNumber: 31 })], [], now);
-    expect(closedIssuesNeedingEvidence(board, now).map((card) => card.issue.number)).toEqual([31]);
+    expect(issuesNeedingEvidence(board, new Map([['31', task({ id: '31', issueNumber: 31 })]]), now)
+      .map((card) => card.issue.number)).toEqual([31]);
     const { overview } = overviewOf({
       issues: [stale, orphan], tasks: [task({ id: '31', issueNumber: 31 })],
       evidence: new Map([[31, { pull: null, readAt: now, failed: false }]]),

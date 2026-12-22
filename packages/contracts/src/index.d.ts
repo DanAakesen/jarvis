@@ -1857,7 +1857,12 @@ export interface FactoryCleanupResponse {
 }
 
 export interface WorkStatus {
-  verdict: 'delivered' | 'in_progress' | 'needs_attention' | 'not_started';
+  /**
+   * `needs_attention` is reserved for an explicit decision Dan has to make (the `needs-decision` label). A failure, a stopped agent, a
+   * missing deployment record or a verified merge with the issue still open never use it: those are `waiting`, `unconfirmed`,
+   * `in_progress` or `delivered`, and the failure itself stays in `pullRequests`, `deployments` and `warnings`.
+   */
+  verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'not_started';
   project: { id: string; name: string; repo: string } | null;
   issue: { number: number; url: string; title: string; state: 'open' | 'closed'; labels: string[] } | null;
   tasks: { id: string; issueNumber: number | null; title: string; state: string; activity: string | null;

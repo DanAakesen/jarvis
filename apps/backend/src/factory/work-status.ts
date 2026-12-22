@@ -37,7 +37,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   signal: AbortSignal = AbortSignal.timeout(60_000)): Promise<WorkStatus> {
   signal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
   const warnings: string[] = [];
-  const result: WorkStatus = { verdict: 'needs_attention', project: null, issue: null, tasks: [],
+  const result: WorkStatus = { verdict: 'unconfirmed', project: null, issue: null, tasks: [],
     pullRequests: [], deployments: [], warnings, partial: false };
   const warn = (warning: string) => { warnings.push(warning); result.partial = true; };
   async function read<T>(operation: () => Promise<T>, warning: string): Promise<T | null> {
@@ -260,23 +260,36 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const verified = deliveryMerged.length > 0 && deliveryMerged.every((pull) => pull.mergeSha &&
     result.deployments.some((deployment) => (deployment.status === 'verified' || deployment.status === 'not_required') &&
       pull.mergeSha!.toLowerCase() === deployment.sha.toLowerCase()));
-  // A merged change that is still rolling out is progress, not a request for Dan: the merge closes the issue and ends the task by design.
-  // A failed, unconfirmed or missing deployment, and every other merged state, still needs him.
+  // Red is Dan's alone: `needs_attention` means an explicit decision waits for him (the `needs-decision` label). A failure, a stopped agent
+  // or missing evidence is told as it is (`waiting`, `unconfirmed`, or `in_progress` while the agent or a rollout is still working) and stays
+  // visible in the typed evidence, the warnings and the health check, but it is never presented as a request for Dan.
   const deploymentOf = (pull: WorkPullRequest) => result.deployments.find((deployment) =>
     pull.mergeSha?.toLowerCase() === deployment.sha.toLowerCase())?.status;
   const rollingOut = merged.some((pull) => deploymentOf(pull) === 'pending') &&
     merged.every((pull) => ['pending', 'verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
-  const attentionStates = rollingOut ? ['NeedsAttention', 'Cancelled', 'Paused', 'PauseRequested']
-    : ['NeedsAttention', 'Cancelled', 'Paused', 'PauseRequested', 'Done'];
-  if (issue?.state === 'closed' && deliveryMerged.length && verified && !result.partial) result.verdict = 'delivered';
-  else if (result.partial || (selectedTask && !selectedTask.issueNumber) || (issue?.state === 'closed' && !rollingOut) ||
-      (merged.length > 0 && !rollingOut) ||
-      pulls.some((pull) => pull.state === 'closed' || pull.checks === 'failed') ||
-      matched.some((task) => attentionStates.includes(task.state)) ||
-      issue?.labels.some((label) => ['needs-decision', 'blocked'].includes(label.toLowerCase()))) {
-    result.verdict = 'needs_attention';
-  } else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) ||
-      issue?.labels.some((label) => ['jarvis', 'copilot', 'copilotlocal', 'codex', 'dan'].includes(label.toLowerCase()))) {
+  const labelled = (...names: string[]) => issue?.labels.some((label) => names.includes(label.toLowerCase())) ?? false;
+  const openPull = pulls.some((pull) => pull.state === 'open');
+  const running = matched.some((task) => task.state === 'Running');
+  // A verified merge is delivered even when the issue is still open: that is cleanup, unless a different open pull request is live work.
+  const delivered = Boolean(issue) && deliveryMerged.length > 0 && verified && !result.partial &&
+    (issue!.state === 'closed' || !openPull);
+  const stopped = matched.some((task) => task.state === 'NeedsAttention') || labelled('blocked') ||
+    (!openPull && (matched.some((task) => ['Cancelled', 'Paused', 'PauseRequested'].includes(task.state)) ||
+      pulls.some((pull) => pull.state === 'closed')));
+  if (issue && delivered && issue.state === 'open') {
+    warnings.push('The change is delivered, but its issue is still open.');
+  }
+  if (delivered) result.verdict = 'delivered';
+  else if (issue?.state === 'open' && labelled('needs-decision')) result.verdict = 'needs_attention';
+  else if (result.partial || (selectedTask && !selectedTask.issueNumber)) result.verdict = 'unconfirmed';
+  else if (rollingOut) result.verdict = 'in_progress';
+  else if (result.deployments.some((deployment) => deployment.status === 'failed')) result.verdict = 'waiting';
+  else if (issue?.state === 'closed' || (!merged.length && matched.some((task) => task.state === 'Done') && !openPull && !running)) {
+    result.verdict = 'unconfirmed';
+  } else if (running) result.verdict = 'in_progress';
+  else if (stopped) result.verdict = 'waiting';
+  else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) ||
+      labelled('jarvis', 'copilot', 'copilotlocal', 'codex', 'dan')) {
     result.verdict = 'in_progress';
   } else if (issue || matched.length) result.verdict = 'not_started';
   else warn('Work not found.');

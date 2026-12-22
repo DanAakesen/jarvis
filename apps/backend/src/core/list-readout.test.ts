@@ -238,25 +238,40 @@ describe('the list readouts the real tools declare', () => {
       'Status for Jarvis: ingen tegn på, at arbejdet er startet. Issue #702 er åben. Jeg fandt ingen Factory-opgave til det.',
     );
     for (const text of [workStatusReadout(status(), {}, 'en'), workStatusReadout(delivered, {}, 'da')]) expect(text).not.toMatch(/SECRET/u);
+    // A merge that is verified live stays delivered while its issue is still open, and it is told so rather than as a problem.
+    const openDelivered = { ...delivered, issue: { number: 690, state: 'open' } };
+    expect(workStatusReadout(openDelivered, {}, 'en')).toBe(
+      'Status for Jarvis: delivered. Issue #690 is still open. 1 Factory task: 1 done. Pull request #695: merged. Deployment of the merged change: 1 verified.',
+    );
+    expect(workStatusReadout(openDelivered, {}, 'da')).toBe(
+      'Status for Jarvis: leveret. Issue #690 er stadig åben. 1 Factory-opgave: 1 færdig. Pull request #695: merget. Udrulning af den mergede ændring: 1 bekræftet.',
+    );
+    // Only an explicit decision says it needs Dan; waiting and not confirmed say what they are.
+    expect(workStatusReadout(status({ verdict: 'needs_attention' }), {}, 'en')).toContain('Status for Jarvis: needs your decision.');
+    expect(workStatusReadout(status({ verdict: 'needs_attention' }), {}, 'da')).toContain('Status for Jarvis: kræver din beslutning.');
+    expect(workStatusReadout(status({ verdict: 'waiting' }), {}, 'en')).toContain('Status for Jarvis: waiting.');
+    expect(workStatusReadout(status({ verdict: 'waiting' }), {}, 'da')).toContain('Status for Jarvis: venter.');
+    expect(workStatusReadout(status({ verdict: 'unconfirmed' }), {}, 'en')).toContain('Status for Jarvis: not confirmed.');
+    expect(workStatusReadout(status({ verdict: 'unconfirmed' }), {}, 'da')).toContain('Status for Jarvis: ikke bekræftet.');
   });
 
   it('puts a failing pull request first and counts the rest of a long list instead of naming it', () => {
     const pull = (number: number, state: string, checks: string, draft = false) => ({ number, state, checks, draft, merged: state === 'merged' });
     const text = workStatusReadout({
-      verdict: 'needs_attention', partial: false, project: { name: 'Jarvis' }, issue: null,
+      verdict: 'waiting', partial: false, project: { name: 'Jarvis' }, issue: null,
       tasks: [{ state: 'Running' }, { state: 'NeedsAttention' }, { state: 'SomethingNew' }],
       pullRequests: [pull(1, 'merged', 'passed'), pull(2, 'merged', 'passed'), pull(3, 'closed', 'failed'), pull(4, 'open', 'pending', true), pull(5, 'open', 'failed')],
       deployments: [{ status: 'verified' }, { status: 'failed' }], warnings: [],
     }, {}, 'en');
     expect(text).toBe(
-      'Status for Jarvis: needs attention. 3 Factory tasks: 1 running, 1 needs attention, 1 in another state. Pull request #5: open, checks failed. '
+      'Status for Jarvis: waiting. 3 Factory tasks: 1 running, 1 needs attention, 1 in another state. Pull request #5: open, checks failed. '
       + 'Pull request #4: a draft, checks pending. Pull request #3: closed without merging. 2 more pull requests are not listed. '
       + 'Deployments of the merged changes: 1 verified, 1 failed.',
     );
   });
 
   it('keeps a status it could not fully read incomplete, with no verdict, and never claims delivery that its evidence does not back', () => {
-    const base = { verdict: 'needs_attention', partial: true, project: { name: 'Jarvis' }, issue: null, tasks: [], pullRequests: [], deployments: [], warnings: ['WARNING-SECRET'] };
+    const base = { verdict: 'unconfirmed', partial: true, project: { name: 'Jarvis' }, issue: null, tasks: [], pullRequests: [], deployments: [], warnings: ['WARNING-SECRET'] };
     expect(workStatusReadout({ ...base, tasks: [{ state: 'Running' }] }, {}, 'en')).toBe(
       'Here is what I could read for Jarvis. 1 Factory task: 1 running. Some of it could not be read, so this may be incomplete.',
     );
@@ -265,7 +280,7 @@ describe('the list readouts the real tools declare', () => {
     );
     expect(workStatusReadout(base, {}, 'en')).toBe("I couldn't read the status of that work in Jarvis, so I can't say where it stands.");
     expect(workStatusReadout({ ...base, project: null }, {}, 'da')).toBe('Jeg kunne ikke læse status for det arbejde, så jeg kan ikke sige, hvor langt det er.');
-    // A delivered verdict needs a closed issue, a merged pull request and a verified deployment; without them it is told as incomplete.
+    // A delivered verdict needs a merged pull request and a verified deployment; without them it is told as incomplete.
     const unverified = workStatusReadout({
       ...base, verdict: 'delivered', partial: false, issue: { number: 690, state: 'closed' },
       pullRequests: [{ number: 695, state: 'merged', checks: 'passed' }], deployments: [{ status: 'pending' }],

@@ -7,7 +7,7 @@ import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardReader } from './board.js';
 import {
-  buildFactoryOverview, closedIssuesNeedingEvidence, overviewDoneWindowMs, type IssueEvidence,
+  buildFactoryOverview, issuesNeedingEvidence, overviewDoneWindowMs, type IssueEvidence,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseViewStore } from './release-view.js';
@@ -252,7 +252,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const taskMap = new Map(tasks.map((task) => [task.id, task]));
       const milestones = new Map(source.issues.flatMap((issue) => issue.milestone ? [[issue.number, issue.milestone] as const] : []));
       const { evidence, incomplete: evidenceIncomplete } = await refreshEvidence(
-        state, project, token, closedIssuesNeedingEvidence(board, now), taskMap, now,
+        state, project, token, issuesNeedingEvidence(board, taskMap, now), taskMap, now,
       );
       const previous = state.snapshot;
       const signature = boardSignature(board);
