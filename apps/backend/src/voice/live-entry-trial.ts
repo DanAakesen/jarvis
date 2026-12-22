@@ -401,7 +401,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     writes = write;
     return write;
   };
-  const replies = createLiveSpokenReplies({ clock: speech.clock, emit: storeSpeech, heard: storeHeard });
+  const replies = createLiveSpokenReplies({ clock: speech.clock, emit: storeSpeech, heard: storeHeard, reportOnly: transcript.reportOnly });
   context.signal.addEventListener('abort', () => { replies.end(); }, { once: true });
   if (context.signal.aborted) replies.end();
   // One stored message per delegation: a second call of the same utterance, or a concurrent one, shares the first write.
