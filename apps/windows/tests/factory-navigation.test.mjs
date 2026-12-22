@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {resolveFactory} from "../src/chat/factory-navigation.ts";
+import {factoryLanding,resolveFactory} from "../src/chat/factory-navigation.ts";
 const projects=[{id:"1"},{id:"2"}];
 const job=async()=>({id:"31",projectId:"2",issueNumber:37});
 const board=async()=>({project:projects[0],columns:[{cards:[{issue:{number:37}}]}]});
@@ -16,4 +16,9 @@ test("standalone issue requires one matching and current project board",async()=
   await assert.rejects(resolveFactory(target,projects,job,board));
   await assert.rejects(resolveFactory(target,[projects[1]],job,board));
   await assert.rejects(resolveFactory(target,[projects[0]],job,async()=>({...await board(),stale:true})));
+});
+test("a click on an issue without a task lands where the issue is shown",()=>{
+  assert.deepEqual(factoryLanding({issueNumber:55}),{view:"Board",detail:"",query:"#55"});
+  assert.deepEqual(factoryLanding({taskId:"31",issueNumber:37}),{view:"Tasks",detail:"31",query:""});
+  assert.deepEqual(factoryLanding({}),{view:"Tasks",detail:"",query:""});
 });

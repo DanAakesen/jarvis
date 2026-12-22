@@ -1,6 +1,6 @@
 import {callEnds} from "./call-end.ts";
 // Short-lived presentation copies only. Never satisfy a fresh read from a snapshot.
-const reports=new Set(["calendar","usage","azureBill","status","factoryProjects","factoryBoard","factoryTasks","factoryReleases",
+const reports=new Set(["calendar","usage","azureBill","status","factoryProjects","factoryBoard","factoryOverview","factoryTasks","factoryReleases",
   "homeBrief","workoutLog","healthQuery","nutritionBudget","trainingTargets","graph"]);
 // A call books its usage when it ends, so a Usage estimate read before the end is not an answer afterwards. Azure charges post on their own schedule and are not per call, so they stay cached.
 const callBound=new Set(["usage"]);
