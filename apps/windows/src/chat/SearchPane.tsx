@@ -84,7 +84,7 @@ export function SearchPane({pane,children,detail,back,close,reduced,host,library
   </motion.aside>,host);
 }
 
-const controls='a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+const controls='a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
 /** A note opened from Home floats over the page in a compact dialog: the editor of the Notes page with all its controls,
  *  over a light dim, so Home keeps its layout behind it. X, Escape and a click beside it close it; the draft stays under
  *  Unsaved changes, and focus returns to what opened it. */

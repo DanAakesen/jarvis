@@ -178,6 +178,23 @@ void app.whenReady().then(async()=>{
  assert(await run(()=>!document.querySelector('.jv-note-float')&&!!document.activeElement?.matches('.jv-home .jv-note')));
  await click('New note');await delay(500);
  assert(await run(()=>document.querySelector('.jv-note-float[data-origin="Home"] .jv-note-editor')&&!!document.querySelector('.jv-home')));
+ // Tab leaves the note for the formatting toolbar and reaches Save, and Shift+Tab walks back into the note.
+ await run(()=>{
+   const title=document.querySelector('.jv-note-float [aria-label="Note title"]');
+   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(title,'Tab check');
+   title.dispatchEvent(new Event('input',{bubbles:true}));
+ });
+ await delay(100);
+ await run(()=>document.querySelector('.jv-note-float .jv-note-editor').focus());
+ const tab=async modifiers=>{for(const type of ['keyDown','keyUp'])wc.sendInputEvent({type,keyCode:'Tab',modifiers});await delay(60);};
+ const focusIn=selector=>run(text=>!!document.activeElement?.matches(text),selector);
+ await tab([]);
+ assert(await focusIn('.jv-note-float [role=toolbar][aria-label=Formatting] button'),"Tab moves from the note to the toolbar");
+ const save='.jv-note-float .jv-panel__foot button[type=submit]';
+ for(let i=0;i<40&&!await focusIn(save);i++)await tab([]);
+ assert(await focusIn(save),"Tab reaches Save");
+ for(let i=0;i<40&&!await focusIn('.jv-note-float .jv-note-editor');i++)await tab(['shift']);
+ assert(await focusIn('.jv-note-float .jv-note-editor'),"Shift+Tab returns to the note");
  await click('Cancel');await delay(200);
  assert(await run(()=>!document.querySelector('.jv-note-float')&&!document.querySelector('.search-panel')));
  await click('Search');await delay(900);

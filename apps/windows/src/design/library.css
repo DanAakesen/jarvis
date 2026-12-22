@@ -232,7 +232,6 @@ html[data-motion=reduced] :is(.jv-grid-add__guide, .jv-grid-add__btn, .jv-grid-a
 @media (prefers-reduced-motion: reduce) { .jv-grid-add__guide, .jv-grid-add__btn, .jv-grid-add__dot { transition: none; } }
 .jv-lib-tools--row { justify-content: flex-start; gap: var(--space-1); }
 .jv-lib-linkfield { flex: 1 1 220px; max-width: 360px; }
-.jv-lib-tasks { margin-top: var(--space-4); }
 .jv-lib-page .jv-doc { max-width: 660px; font-size: 14px; line-height: 23px; color: var(--ink); overflow-wrap: anywhere; }
 .jv-lib-page .jv-doc .jarvis-markdown { font-size: 14px; line-height: 23px; }
 .jv-lib-page .jv-doc .jarvis-markdown :is(h1, h2, h3) { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; color: var(--ink); }
@@ -241,7 +240,7 @@ html[data-motion=reduced] :is(.jv-grid-add__guide, .jv-grid-add__btn, .jv-grid-a
 .jv-lib-page .jv-doc :is(a, .note-link) { padding: 0; border: 0; background: none; font: inherit; color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 3px; cursor: pointer; }
 .jv-lib-page .jv-doc code { padding: 1px 5px; border-radius: 4px; background: var(--fill-control); font: 12px var(--font-mono); }
 .jv-lib-page .jv-doc pre code { padding: 0; background: none; }
-.jv-lib-page .jv-doc section > h3 { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; }
+.jv-lib-page section.jv-doc > h3 { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; }
 .jv-lib-page .jv-doc__task { display: flex; align-items: center; gap: var(--space-2); min-height: 30px; padding: 0 var(--space-2); margin: 0 calc(var(--space-2) * -1); border-radius: var(--jv-r-control); }
 .jv-lib-page .jv-doc__task:hover { background: var(--fill-control); } .jv-lib-page .jv-doc__task > span:nth-child(2) { flex: 1; min-width: 0; }
 .jv-lib-page .jv-doc__task[data-done=true] > span:nth-child(2) { color: var(--ink-faint); text-decoration: line-through; }

@@ -63,7 +63,7 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | `ScreenHealthStepsDesktop` | Health steps, desktop | `pictures/ScreenHealthStepsDesktop.jpg` |  |
 | `ScreenHealthTrainingDesktop` | Health training, desktop | `pictures/ScreenHealthTrainingDesktop.jpg` |  |
 | `ScreenHomeDesktop` | Home, desktop | none |  |
-| `ScreenNotesDesktop` | Notes, desktop | `pictures/ScreenNotesDesktop.jpg` | Picture predates the always-editable note with tables (#2694); the preview is current. |
+| `ScreenNotesDesktop` | Notes, desktop | `pictures/ScreenNotesDesktop.jpg` | Picture predates the always-editable note with tables (#2694); the preview is current but not yet approved by Dan. |
 | `ScreenProactiveDesktop` | Proactive (desktop) | `pictures/ScreenProactiveDesktop.jpg` |  |
 | `ScreenSearchDesktop` | Search, desktop | `pictures/ScreenSearchDesktop.jpg` | superseded by ScreenGraphDesktop |
 | `ScreenSettingsAccountDesktop` | Settings: Account, desktop | `pictures/ScreenSettingsAccountDesktop.jpg` |  |
@@ -96,7 +96,7 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 |---|---|---|---|
 | `ScreenWidgetDesktop` | Windows widget: at rest, mini bar, chat | `pictures/ScreenWidgetDesktop.jpg` | picture out of date (10 Dec): ring button; the preview is current |
 | `ScreenWidgetMoreDesktop` | Windows widget: voice, More, docking and size | `pictures/ScreenWidgetMoreDesktop.jpg` | picture out of date (10 Dec): ring button; the preview is current |
-| `ScreenWidgetPagesDesktop` | Windows widget: Notes and Tasks | `pictures/ScreenWidgetPagesDesktop.jpg` | The note screen in the picture predates the shared editor (#2694); the preview is current. |
+| `ScreenWidgetPagesDesktop` | Windows widget: Notes and Tasks | `pictures/ScreenWidgetPagesDesktop.jpg` | The note screen in the picture predates the shared editor (#2694); the preview is current but its note screen is not yet approved by Dan. |
 
 ## iPhone
 
