@@ -178,6 +178,7 @@
 "voice.microphoneMuted" = "Microphone muted";
 "voice.connectionDropped" = "The connection dropped. Jarvis is trying again.";
 "voice.voiceStopped" = "Voice stopped";
+"voice.accessEndedUnconfirmed" = "Voice stopped on this iPhone because access ended. Jarvis could not confirm that the call closed.";
 "voice.startVoiceAgain" = "Start voice again";
 "voice.disableVideo" = "Disable video";
 "voice.acting" = "Working";

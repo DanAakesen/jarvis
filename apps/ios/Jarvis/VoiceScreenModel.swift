@@ -139,6 +139,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// screen is built again for every new session: signing in again is not an opening, so after a session change the
     /// screen rests and offers Start voice (`awaitsStart`) until Dan taps it (`VoiceAutomaticStart`).
     private var automaticStart = VoiceAutomaticStart()
+    /// A call stopped for lost access was never confirmed closed. It outlives the next sign-in's reset; Dan's own
+    /// start or End dismisses it.
+    @ObservationIgnored private var closeUnconfirmed = false
+    /// Moves on at Dan's start and End, so a late answer about an older call writes nothing over them.
+    @ObservationIgnored private var ownerActions = 0
     private var connectionPresentationMachine = VoiceConnectionPresentationStateMachine()
     private var interruptionMachine = VoiceAudioInterruptionStateMachine()
     private var isAudioInterrupted = false
@@ -506,6 +511,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         } else {
             endedByDan = false
         }
+        ownerActions += 1
+        closeUnconfirmed = false
         // A Voice start reads this device's setting from the server once, here, at the moment of the call: Realtime 2.1
         // by default, Live 1.2 only when it is chosen and available. The Watch and CarPlay have no Live path, so they
         // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal or a
@@ -1065,9 +1072,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// nothing wrong and offers Start voice (`awaitsStart`); only Dan's tap starts the next call, with a fresh read of
     /// the server's setting. Nothing here starts a call.
     func resetForNewSession() async {
-        await end(returnToChat: false)
+        await closeCall(returnToChat: false)
         guard !isEnding, !isStarting, sessionClient == nil, !live.isPreparing, !live.isRunning else { return }
-        errorMessage = nil
+        errorMessage = closeUnconfirmed ? JarvisVoiceLocalization.string(.accessEndedUnconfirmed) : nil
         microphoneDenied = false
         signInRequired = false
         startRefused = false
@@ -1077,6 +1084,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     func end(returnToChat: Bool = true) async {
+        ownerActions += 1
+        closeUnconfirmed = false
+        await closeCall(returnToChat: returnToChat)
+    }
+
+    /// `end` without dismissing the unconfirmed-close notice, for a new session's reset.
+    private func closeCall(returnToChat: Bool) async {
         guard !isEnding else { return }
         endedByDan = true
         // A start still waiting for the setting is over: its answer, when it comes, belongs to no call.
@@ -1108,22 +1122,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         resetTypedInput()
         stoppedWhileMinimized = false
         sessionStartedAt = nil
-        screenShareBridge.requestStop()
-        stopScreenShareMonitoring()
-        stopAudio()
-        cameraBackgroundObserver = nil
-        camera?.stop()
-        camera = nil
-        isCameraEnabled = false
-        isCameraStarting = false
-        isCameraInterrupted = false
-        isTorchOn = false
-        cameraUnavailable = false
-        isScreenSharing = false
-        visualInputUnavailable = false
-        updateLiveStream()
-        closePhoto()
-        sentMedia = []
+        releaseCapture()
         do {
             try await VoiceCallEnd.end(endingClient)
         } catch {
@@ -1149,6 +1148,77 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         activeResponseID = nil
         voiceState = returnToChat ? .ended : .idle
         isMuted = false
+    }
+
+    /// Stops everything that listens, watches or plays for a Realtime call. The caller owns the connection.
+    private func releaseCapture() {
+        screenShareBridge.requestStop()
+        stopScreenShareMonitoring()
+        stopAudio()
+        cameraBackgroundObserver = nil
+        camera?.stop()
+        camera = nil
+        isCameraEnabled = false
+        isCameraStarting = false
+        isCameraInterrupted = false
+        isTorchOn = false
+        cameraUnavailable = false
+        isScreenSharing = false
+        visualInputUnavailable = false
+        updateLiveStream()
+        closePhoto()
+        sentMedia = []
+    }
+
+    /// Account access ended (expired, revoked, signed out, or a request was refused), so the call stops now and not at
+    /// the next sign-in. Capture stops before anything is awaited, a pending start is dropped and the server is asked
+    /// once to close. Nothing is started, and running it again does nothing.
+    func stopForLostAccess() {
+        automaticStart.sessionChanged()
+        let startPending = startResolver.cancel() || isStarting
+        let endingClient = sessionClient
+        let liveOpened = live.isRunning
+        // Live's closing receipt is not observable here, and a Retry has already let go of the call it is replacing.
+        let closeUnobservable = liveOpened || connectionPresentationState == .retrying
+        // Stops following Live first, so its own end is not shown as a failed call.
+        liveTracking = false
+        liveBackgroundObserver = nil
+        live.leave()
+        guard startPending || endingClient != nil || liveOpened || isSessionActive || isMinimized else { return }
+        sessionGeneration += 1
+        isStarting = false
+        // Live hands its own draft to Chat, so the mirror of it is not handed over a second time.
+        if callModel == .live { typedDraft = ComposerDraft() }
+        resetTypedInput()
+        releaseCapture()
+        sessionClient = nil
+        httpClient = nil
+        voiceSessionID = nil
+        activeResponseID = nil
+        liveActivityStarted = false
+        liveActivitySessionID = nil
+        sessionStartedAt = nil
+        captions = VoiceCaptions()
+        isMuted = false
+        errorMessage = nil
+        connectionPresentationState = connectionPresentationMachine.apply(.ended)
+        voiceState = .idle
+
+        let activity = liveActivity
+        Task { await activity.end() }
+        let lease = JarvisBackgroundTaskLease()
+        lease.install(UIApplication.shared.beginBackgroundTask(withName: "End voice session") { [lease] in
+            _ = lease.end(synchronous: true)
+        })
+        let actions = ownerActions
+        Task {
+            defer { _ = lease.end(synchronous: true) }
+            var confirmed = !closeUnobservable
+            do { try await VoiceCallEnd.end(endingClient) } catch { confirmed = false }
+            guard !confirmed, ownerActions == actions else { return }
+            closeUnconfirmed = true
+            errorMessage = JarvisVoiceLocalization.string(.accessEndedUnconfirmed)
+        }
     }
 
     private func tearDownFailedEnd(_ error: any Error) async {
@@ -1679,8 +1749,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Sign-out, revocation or an expired session: nothing waiting or still running may reach the next account.
     /// Called synchronously, before the shell is replaced, so no end or failure path can slip a handoff in later.
     func invalidateTypedHandoff() {
+        // Stopping first: what a running call hands over is dropped with the rest.
+        stopForLostAccess()
         typedHandoffInbox.invalidate()
-        automaticStart.sessionChanged()
         sessionHandoffEpoch = nil
         stagedLaunchOrigin = nil
         stagedHomeBriefing = nil

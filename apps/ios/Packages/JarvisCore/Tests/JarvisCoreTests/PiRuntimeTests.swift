@@ -415,9 +415,14 @@ final class PiRuntimeTests: XCTestCase {
         let stateBeforeAcknowledgement = await client.state()
         XCTAssertFalse(closedBeforeAcknowledgement)
         XCTAssertNotEqual(stateBeforeAcknowledgement, .ended)
+        // Dan's End and a lost-access stop can both reach one call: it hangs up once.
+        let endingAgain = Task { try await VoiceCallEnd.end(client) }
 
         await socket.emit(#"{"type":"jarvis.session.ended"}"#)
         try await ending.value
+        try await endingAgain.value
+        let hangUps = await socket.sentTexts().filter { $0 == #"{"type":"jarvis.session.end"}"# }
+        XCTAssertEqual(hangUps.count, 1)
         let endedState = await client.state()
         let closedAfterAcknowledgement = await socket.wasClosed()
         XCTAssertEqual(endedState, .ended)
@@ -470,6 +475,15 @@ final class PiRuntimeTests: XCTestCase {
         let closeCodes = await socket.closeCodes()
         XCTAssertEqual(state, .failed)
         XCTAssertEqual(closeCodes, [1011])
+        // Access can be lost before the pending start reaches the socket: it then never connects.
+        do {
+            try await client.start(accessToken: "a.b.c")
+            XCTFail("Expected a stopped client to refuse to start")
+        } catch {
+            XCTAssertEqual(error as? VoiceProtocolError, .invalidState)
+        }
+        let connected = await socket.wasConnected()
+        XCTAssertFalse(connected)
     }
 
     func testVoiceEndSendFailureCannotClaimSuccessOrCloseCleanly() async throws {
@@ -985,12 +999,14 @@ private actor VoiceEndSocket: WebSocketTransport {
     private var pending: [String] = []
     private var sent: [String] = []
     private var closes: [UInt16] = []
+    private var connected = false
 
     init(failSessionEnd: Bool = false) {
         self.failSessionEnd = failSessionEnd
     }
 
-    func connect(url: URL, subprotocols: [String]) async throws {}
+    func connect(url: URL, subprotocols: [String]) async throws { connected = true }
+    func wasConnected() -> Bool { connected }
 
     func send(text: String) async throws {
         if failSessionEnd && text == #"{"type":"jarvis.session.end"}"# {

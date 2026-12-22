@@ -16,6 +16,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private var startingVoice = false
     private var stoppingVoice = false
     private var cancelledVoiceStarts = Set<UUID>()
+    private var voiceAccessStops = 0
     private var voice: VoiceSessionClient?
     private var voiceID: UUID?
     private var lastVoiceContact = Date.distantPast
@@ -158,6 +159,15 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         self.client = client; activate()
         Task { await refreshDictationCredential() }
     }
+    /// Access ended away from the sign-in gate, which disconnects: the relayed call and a start still being prepared
+    /// stop, and the Watch keeps its pairing.
+    func stopVoiceForLostAccess() {
+        voiceAccessStops += 1
+        // Only the call held now: the count above withholds one that is still being prepared.
+        guard let id = voiceID else { return }
+        Task { if voiceID == id { await stopVoice() } }
+    }
+
     @discardableResult
     func disconnect() async -> Bool {
         let authenticatedClient = client
@@ -655,6 +665,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             if dictation != nil { stopDictation() }
             startingVoice = true; defer { startingVoice = false }
             let voiceEpoch = generation
+            let accessStops = voiceAccessStops
             if let id = voiceID, await hasActiveVoice(id: id) {
                 resetInboundAudio()
                 voiceAudioSequence = WatchVoiceSequence(streamID: r.flag == true ? r.id : nil)
@@ -663,7 +674,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             }
             guard voiceEpoch == generation else { throw WatchFailure.signInRequired }
             guard let token = try await KeychainTokenStore().read() else { throw WatchFailure.signInRequired }
-            guard voiceEpoch == generation else { throw WatchFailure.signInRequired }
+            guard voiceEpoch == generation, accessStops == voiceAccessStops else { throw WatchFailure.signInRequired }
             guard !stoppingVoice,
                   VoiceLiveActivityActions.session?.liveActivitySessionID == nil else { throw WatchFailure.busy }
             guard cancelledVoiceStarts.remove(r.id) == nil else { throw WatchFailure.unavailable }
