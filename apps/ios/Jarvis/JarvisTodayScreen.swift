@@ -2,30 +2,40 @@ import JarvisCore
 import SwiftUI
 
 /// The Home header (`ScreenPhoneApp`): the shared transparent page header with the date as the title, how fresh the
-/// page is, and the one magnifier. Nothing else to press sits at the top.
+/// page is, and the magnifier with the Edit button beside it (#2689). Nothing else to press sits at the top.
 struct JarvisHomeHeader: View {
     let title: String
     let freshnessText: String?
     let freshnessState: JarvisFreshnessState
     var language: JarvisAppLanguage = .en
+    var onEdit: (() -> Void)?
 
     var body: some View {
         JarvisPageHeader(title: title, language: language, info: freshnessText.map { text in
             AnyView(JarvisFreshness(state: freshnessState, text: text).accessibilityIdentifier("today.freshness"))
+        }, topAction: onEdit.map { onEdit in
+            AnyView(JarvisIconButton(
+                title: JarvisTodayLocalization.string(.editHome, language: language),
+                systemImage: "pencil",
+                identifier: "home.edit",
+                hint: JarvisTodayLocalization.string(.editHomeHint, language: language),
+                action: onEdit
+            ))
         }) { EmptyView() }
     }
 }
 
-/// Home: the numbers of the day, the Today card (next up and a short dated list), what is due, and the composer that carries a draft into
+/// Home: the numbers of the day, the Home briefing card (the same message the Windows Home and the Lock Screen show), what is due, and the composer that carries a draft into
 /// Chat and Voice.
 struct JarvisTodayScreen: View {
     private enum Sheet: Identifiable {
-        case taskDetail(VaultTask), pinnedNote(VaultNote)
+        case taskDetail(VaultTask), pinnedNote(VaultNote), arrange
 
         var id: String {
             switch self {
             case .taskDetail(let task): "task.detail.\(task.id)"
             case .pinnedNote(let note): "note." + note.path
+            case .arrange: "home.arrange"
             }
         }
     }
@@ -43,8 +53,6 @@ struct JarvisTodayScreen: View {
     /// The voice call: while it is minimised its bar stands in the composer's place.
     var voiceModel: VoiceScreenModel? = nil
     var onRestoreVoice: () -> Void = {}
-    var onOpenEvent: (JarvisTodayCalendarEntry) -> Void = { _ in }
-    var onOpenTasks: () -> Void = {}
     var onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil
     /// Dictate (#2301): one thing said, filed as a task, a note or an order. Owned by the root view.
     let capture: JarvisDictateCapture
@@ -52,10 +60,26 @@ struct JarvisTodayScreen: View {
     /// Set by the Dictate widget or control; Home starts listening and clears it.
     @Binding var startCapture: Bool
     var onOpenChat: () -> Void = {}
+    /// The + above Dictate (#2523): the root opens the page that owns the action.
+    var onQuickAction: (JarvisQuickAction) -> Void = { _ in }
+    /// The delivery overview (#2688). Without a Factory client the card stays off Home.
+    var factoryClient: JarvisFactoryClient? = nil
+    @ObservedObject var delivery: FactoryDeliveryHomeModel
+    var onOpenFactory: () -> Void = {}
+
+    /// Fixture runs never read delivery: the Factory page's fixture answers each request once, in order.
+    private var deliveryClient: JarvisFactoryClient? { fixtureMode ? nil : factoryClient }
+
+    private func reloadDelivery() async {
+        await delivery.load(client: deliveryClient, force: true)
+    }
 
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var listExpanded = false
     @State private var sheet: Sheet?
+    /// The card order on this device (#2689). The arrange sheet edits a draft that is saved only on Done.
+    @State private var layout = JarvisHomeLayoutStore().load()
+    @State private var draftOrder: [String]?
     @State private var composerDraft = ComposerDraft()
     private var draft: String {
         get { composerDraft.text }
@@ -97,10 +121,7 @@ struct JarvisTodayScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: theme.spacing.medium) {
                 JarvisHealthSyncIssue(state: healthSyncState, language: language)
-                JarvisTodayActivityCard(model: model, language: language)
-                todayPanel
-                duePanel
-                pinnedNotes
+                ForEach(visibleSections) { section in card(section) }
                 if model.isShowingOfflineCopy {
                     Text(copy(.offline))
                         .font(JarvisFont.font(size: 12))
@@ -113,19 +134,22 @@ struct JarvisTodayScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.hidden)
+        .accessibilityIdentifier("today.list")
         .jarvisPageHeader {
             JarvisHomeHeader(title: dateTitle, freshnessText: freshnessText, freshnessState: freshnessState,
-                             language: language)
+                             language: language, onEdit: openArrange)
         }
         .environment(\.timeZone, calendar.timeZone)
-        .accessibilityIdentifier("today.list")
         .refreshable {
             async let pins: Void = model.refreshPinnedNotes(force: true)
+            async let overview: Void = reloadDelivery()
             healthSyncState = await onSyncAppleHealth?()
             guard !Task.isCancelled else { return }
             await model.refresh(force: true)
             await pins
+            await overview
         }
+        .modifier(HomeDeliveryUpdates(delivery: delivery, client: deliveryClient, fixtureMode: fixtureMode))
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .toolbar(.hidden, for: .navigationBar)
@@ -182,6 +206,60 @@ struct JarvisTodayScreen: View {
         }
     }
 
+    // MARK: Card order
+
+    private var hasPinnedNotes: Bool { !model.pinnedNotePaths.isEmpty && model.notesClient != nil }
+
+    /// The cards that have something to show now; the single place that decides it.
+    private var availableSections: Set<JarvisHomeSection> {
+        var sections: Set<JarvisHomeSection> = [.activity, .briefing, .due]
+        if hasPinnedNotes { sections.insert(.pinnedNotes) }
+        if delivery.isAvailable { sections.insert(.delivery) }
+        return sections
+    }
+
+    private var visibleSections: [JarvisHomeSection] { layout.visible(available: availableSections) }
+
+    @ViewBuilder private func card(_ section: JarvisHomeSection) -> some View {
+        switch section {
+        case .activity: JarvisTodayActivityCard(model: model, language: language)
+        case .briefing: todayPanel
+        case .delivery: FactoryDeliveryHomeCard(model: delivery, language: language, onOpen: onOpenFactory)
+        case .due: duePanel
+        case .pinnedNotes: pinnedNotes
+        }
+    }
+
+    private func title(of section: JarvisHomeSection) -> String {
+        switch section {
+        case .activity: copy(.sectionActivity)
+        case .briefing: copy(.sectionBriefing)
+        case .delivery: copy(.sectionDelivery)
+        case .due: copy(.panelDue)
+        case .pinnedNotes: copy(.pinnedNotes)
+        }
+    }
+
+    private func openArrange() {
+        draftOrder = nil
+        sheet = .arrange
+    }
+
+    /// Done keeps the draft. Cancel, and dismissing the sheet by swiping it down, leave the saved order as it was.
+    private func finishArrange(keep: Bool) {
+        if keep, let draftOrder {
+            var arranged = layout
+            arranged.apply(visibleOrder: draftOrder.compactMap(JarvisHomeSection.init(rawValue:)),
+                           available: availableSections)
+            if arranged != layout {
+                layout = arranged
+                JarvisHomeLayoutStore().save(arranged)
+            }
+        }
+        draftOrder = nil
+        sheet = nil
+    }
+
     // MARK: Header
 
     private var dateTitle: String {
@@ -207,66 +285,33 @@ struct JarvisTodayScreen: View {
 
     // MARK: Today panel
 
-    private var calendarSection: JarvisTodaySection<[JarvisTodayCalendarEntry]> { model.calendar }
-
     private var taskLists: JarvisTodayTaskLists? { model.taskData.value?.lists }
 
     private var todayKey: String { JarvisTodayTaskLists.dayKey(model.now, calendar: calendar) }
 
-    private var todaysEntries: [JarvisTodayCalendarEntry] {
-        (calendarSection.value ?? []).filter { calendar.isDate($0.start, inSameDayAs: model.now) }
-    }
-
-    private var briefIsToday: Bool {
-        guard let value = model.brief.value, value.state == "generated" else { return false }
-        return JarvisHealthLogic.day(value.generatedAt) == JarvisHealthPeriod.make(.today, now: model.now).startDate
-    }
-
-    private var briefTime: String? {
-        guard briefIsToday, let value = model.brief.value else { return nil }
-        let plain = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = plain.date(from: value.generatedAt) ?? fractional.date(from: value.generatedAt) else { return nil }
-        return JarvisTodayGreeting.timeText(date, language: language, calendar: calendar)
-    }
-
-    private var eventsSubtitle: String? {
-        let count = todaysEntries.count
-        guard calendarSection.value != nil, count > 0 else { return nil }
-        return count == 1 ? copy(.eventsOne) : String(format: copy(.eventsMany), count)
-    }
-
+    /// The Home briefing card: the shared store's message, the one the Windows Home and the Lock Screen show.
     private var todayPanel: some View {
-        JarvisHomeTodayPanel(
-            calendarSection: calendarSection,
-            taskSection: model.taskData,
-            subtitle: eventsSubtitle,
+        JarvisHomeBriefingPanel(
+            store: model.briefing,
             language: language,
-            calendar: calendar,
-            fixedNow: fixtureMode ? model.now : nil,
-            accessory: { panelFreshness },
-            onOpenEvent: onOpenEvent,
-            onOpenTask: { present(.taskDetail($0)) },
-            onOpenTasks: onOpenTasks,
-            onRetry: { Task { await model.refresh(force: true) } },
-            onRetryTasks: { Task { await model.refreshTasks() } }
+            onRetry: { Task { await model.briefing.reload() } }
         )
     }
 
-    /// Why the card shows older calendar or task data than the last attempt, so stale rows never read as fresh.
-    private var staleFailure: JarvisTodayFailure? {
-        let calendarFailure = calendarSection.value != nil ? calendarSection.failure : nil
-        let taskFailure = model.taskData.value != nil ? model.taskData.failure : nil
-        return [calendarFailure, taskFailure].compactMap { $0 }.first { $0 != .unavailable }
+    /// The Home message a Live call opened from here is for: the one Dan has selected on the card, only while the card is
+    /// shown and the message is true now. A card he hid, an expired message and a read that failed offer nothing, so the
+    /// call is a plain one. Its id and revision go to Live; its text never does.
+    private var briefingToDiscuss: JarvisHomeBriefingRef? {
+        guard visibleSections.contains(.briefing), let item = model.briefing.selected,
+              model.briefing.isCurrent(item) else { return nil }
+        return item.ref
     }
 
-    @ViewBuilder private var panelFreshness: some View {
-        if let failure = staleFailure {
-            JarvisFreshness(state: .stale, text: failure == .offline ? copy(.offline) : copy(.loadFailed))
-        } else if let briefTime {
-            JarvisFreshness(state: .partial, text: String(format: copy(.briefAt), briefTime))
-        }
+    /// Voice from Home. The message is staged just before Voice opens; only a call that is about to start in Live takes
+    /// it, and the root clears it when the navigation is refused.
+    private func openVoice() {
+        voiceModel?.stageHomeBriefing(briefingToDiscuss)
+        onVoice()
     }
 
     // MARK: Due panel
@@ -358,7 +403,7 @@ struct JarvisTodayScreen: View {
     // MARK: Pinned notes
 
     @ViewBuilder private var pinnedNotes: some View {
-        if !model.pinnedNotePaths.isEmpty, model.notesClient != nil {
+        if hasPinnedNotes {
             let strings = JarvisNotesCopy(language: language)
             VStack(alignment: .leading, spacing: theme.spacing.small) {
                 JarvisGroupHeading(title: copy(.pinnedNotes), count: model.pinnedNotePaths.count)
@@ -366,16 +411,20 @@ struct JarvisTodayScreen: View {
                                          count: typeSize.isAccessibilitySize ? 1 : 2), spacing: theme.spacing.small) {
                     ForEach(model.pinnedNotePaths, id: \.self) { path in
                         let location = JarvisNoteTitle.location(path: path)
+                        let title = model.pinnedNoteTitles[path] ?? JarvisNoteTitle.fileTitle(path: path)
+                        let locationLabel = location.isEmpty ? strings.vaultRoot : location
                         Button {
                             pinError = nil
                             pinAction = .open(path)
                         } label: {
-                            JarvisPinnedNoteTile(title: model.pinnedNoteTitles[path] ?? JarvisNoteTitle.fileTitle(path: path),
-                                                 location: location.isEmpty ? strings.vaultRoot : location,
+                            JarvisPinnedNoteTile(title: title,
+                                                 location: locationLabel,
                                                  opening: pinAction?.path == path || deletingPin == path)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("\(title), \(locationLabel)")
+                        .accessibilityIdentifier("today.pin." + path)
                         .jarvisDashboardSurface()
                         .jarvisPinnedNoteMenu(copy: strings, onUnpin: {
                             pinError = nil
@@ -388,7 +437,6 @@ struct JarvisTodayScreen: View {
                             pinAction = .delete(path)
                         })
                         .disabled(deletingPin != nil || pinAction?.path == path)
-                        .accessibilityIdentifier("today.pin." + path)
                         // On the tile whose menu asked for it, so it opens there (build 188).
                         .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
                             get: { pendingPinDeletion?.path == path }, set: { if !$0 { pendingPinDeletion = nil } }
@@ -520,6 +568,18 @@ struct JarvisTodayScreen: View {
         JarvisChatLocalization.string(key, language: language)
     }
 
+    /// The standalone capture cannot start: a fixture, the composer's own dictation, or a capture already running.
+    private var dictateUnavailable: Bool {
+        fixtureMode || dictation.isListening || dictation.isTranscribing || capture.isBusy
+    }
+
+    /// Dictate in the quick actions: the menu is already closed. The state is checked again because it may have
+    /// changed while the menu was open.
+    private func startCaptureFromMenu() {
+        guard !dictateUnavailable, voiceModel?.isMinimized != true else { return }
+        startCaptureNow()
+    }
+
     private func startCaptureNow() {
         dictation.stop()
         dictationFailed = false
@@ -536,56 +596,63 @@ struct JarvisTodayScreen: View {
 
     private func toggleDictation() {
         dictationFailed = false
-        dictation.toggle(client: dictationClient) {
-            composerDraft.appendDictation($0)
+        dictation.dictate(client: dictationClient) { transcript, sends in
+            if composerDraft.applyDictation(transcript, sends: sends) { sendDraft() }
         } failed: {
             dictationFailed = true
         }
     }
 
+    /// Dictate (the capture) is listening: it shows in the composer exactly as Chat's dictation does.
+    private var captureListening: Bool {
+        capture.phase == .dictating && captureDictation.isListening
+    }
+
     /// The Chat composer itself (`JarvisComposerBar`), the same component with the same lights: plus on the left,
     /// dictation and the voice or send ring on the right. Sending moves to Chat. A minimised call takes its place.
+    /// Dictate listens inside it too: the level dots replace the text row and the dictation button becomes its Stop.
+    /// Its answer line and the dictation error sit above it as the bar's notices, clear of the + (#2498).
     private var composer: some View {
-        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
-            JarvisDictateStatus(capture: capture, dictation: captureDictation, client: dictationClient,
-                                onOpenChat: onOpenChat)
-            if dictationFailed {
-                Text(chatCopy(.dictationUnavailable))
-                    .font(JarvisFont.font(size: 12))
-                    .foregroundStyle(design.palette.critical)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, theme.spacing.large)
-                    .accessibilityIdentifier("today.dictation.error")
-            }
-            JarvisComposerBar(
-                placeholder: chatCopy(.messagePlaceholder),
-                draft: $composerDraft,
-                isFocused: $composerFocused,
-                inputIdentifier: "today.input",
-                collapsesWhenUnfocused: true,
-                rimState: dictation.isListening ? .listening : (canSend ? .typing : .idle),
-                isRimAnimated: !fixtureMode,
-                waveformLevels: dictation.isListening ? dictation.levels : nil,
-                voice: voiceModel,
-                announcesVoiceStatus: sheet == nil,
-                onRestoreVoice: onRestoreVoice,
-                sends: sendCount,
-                onSubmit: sendDraft,
-                header: { EmptyView() },
-                leading: {
-                    JarvisComposerPlusMenu(
-                        title: chatCopy(.plusMenuLabel),
-                        hint: chatCopy(.plusMenuHint),
-                        identifier: "today.composer.plus",
-                        copy: chatCopy,
-                        screenShareDisabled: fixtureMode,
-                        videoDisabled: fixtureMode,
-                        attachDisabled: fixtureMode,
-                        cameraDisabled: fixtureMode && !usesCameraStub,
-                        onAction: handOffPlusAction
+        let listening = dictation.isListening || captureListening
+        let sendsAfterDictation = dictation.isSendRequested
+        return JarvisComposerBar(
+            placeholder: chatCopy(.messagePlaceholder),
+            draft: $composerDraft,
+            isFocused: $composerFocused,
+            inputIdentifier: "today.input",
+            collapsesWhenUnfocused: true,
+            rimState: listening ? .listening : (canSend ? .typing : .idle),
+            isRimAnimated: !fixtureMode,
+            waveformLevels: dictation.isListening ? dictation.levels
+                : (captureListening ? captureDictation.levels : nil),
+            voice: voiceModel,
+            announcesVoiceStatus: sheet == nil,
+            onRestoreVoice: onRestoreVoice,
+            sends: sendCount,
+            onSubmit: sendDraft,
+            header: { EmptyView() },
+            leading: {
+                JarvisComposerPlusMenu(
+                    title: chatCopy(.plusMenuLabel),
+                    hint: chatCopy(.plusMenuHint),
+                    identifier: "today.composer.plus",
+                    copy: chatCopy,
+                    screenShareDisabled: fixtureMode,
+                    videoDisabled: fixtureMode,
+                    attachDisabled: fixtureMode,
+                    cameraDisabled: fixtureMode && !usesCameraStub,
+                    onAction: handOffPlusAction
+                )
+            },
+            actions: {
+                if captureListening {
+                    JarvisComposerIconButton(
+                        title: "Stop and file",
+                        systemImage: "stop.circle.fill",
+                        identifier: "today.capture.stop",
+                        action: { capture.finish(dictation: captureDictation) }
                     )
-                },
-                actions: {
+                } else {
                     JarvisComposerIconButton(
                         title: chatCopy(dictation.buttonTitle),
                         systemImage: dictation.buttonImage,
@@ -593,26 +660,49 @@ struct JarvisTodayScreen: View {
                         isDisabled: fixtureMode || dictation.isTranscribing || capture.isBusy,
                         action: toggleDictation
                     )
-                    JarvisComposerTrailingButton(
-                        slot: canSend ? .send : .voice,
-                        title: chatCopy(canSend ? .sendMessage : .voiceMode),
-                        identifier: canSend ? "today.send" : "today.voice",
-                        action: {
-                            dictation.stop()
-                            if canSend { sendDraft() } else { onVoice() }
-                        }
-                    )
-                },
-                compactAccessory: {
-                    JarvisDictateButton(
-                        capture: capture,
-                        dictation: captureDictation,
-                        isDisabled: fixtureMode || dictation.isListening || dictation.isTranscribing,
-                        onStart: startCaptureNow
-                    )
                 }
-            )
-        }
+                JarvisComposerTrailingButton(
+                    slot: sendsAfterDictation || canSend || dictation.isListening ? .send : .voice,
+                    title: sendsAfterDictation ? chatCopy(.sendingDictation)
+                        : chatCopy(canSend || dictation.isListening ? .sendMessage : .voiceMode),
+                    identifier: canSend || dictation.isListening ? "today.send" : "today.voice",
+                    hint: dictation.isListening ? chatCopy(.sendDictationHint) : "",
+                    isDisabled: sendsAfterDictation,
+                    isBusy: sendsAfterDictation,
+                    action: {
+                        if dictation.isListening || (dictation.isTranscribing && canSend) {
+                            dictation.finishAndSend()
+                            return
+                        }
+                        dictation.stop()
+                        // As in Chat, Voice ends dictation; a capture not yet filed is dropped.
+                        capture.cancel(dictation: captureDictation)
+                        if canSend { sendDraft() } else { openVoice() }
+                    }
+                )
+            },
+            compactAccessory: {
+                // The one + beside the folded composer; Dictate is its first row (#2523). While listening the
+                // composer opens and Stop and file stays in its actions row.
+                JarvisQuickActionsButton(
+                    isDisabled: capture.isBusy,
+                    isBusy: (capture.phase == .dictating && captureDictation.isTranscribing) || capture.phase == .sending,
+                    isDictateDisabled: dictateUnavailable,
+                    onDictate: startCaptureFromMenu,
+                    onAction: onQuickAction
+                )
+            },
+            notices: {
+                JarvisDictateStatus(capture: capture, client: dictationClient, onOpenChat: onOpenChat)
+                if dictationFailed {
+                    Text(chatCopy(.dictationUnavailable))
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(design.palette.critical)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("today.dictation.error")
+                }
+            }
+        )
         .overlay(alignment: .top) { flyingBubble }
     }
 
@@ -621,6 +711,16 @@ struct JarvisTodayScreen: View {
     @ViewBuilder
     private func sheetContent(_ presented: Sheet) -> some View {
         switch presented {
+        case .arrange:
+            JarvisReorderSheet(
+                title: copy(.arrangeHome),
+                identifierPrefix: "home.arrange",
+                copy: JarvisNotesCopy(language: language),
+                items: visibleSections.map { JarvisReorderItem(path: $0.rawValue, title: title(of: $0), location: "") },
+                onChanged: { draftOrder = $0 },
+                onClose: { finishArrange(keep: true) },
+                onCancel: { finishArrange(keep: false) }
+            )
         case .taskDetail(let task):
             JarvisTaskDetailSheet(
                 task: task,
@@ -633,10 +733,29 @@ struct JarvisTodayScreen: View {
             )
         case .pinnedNote(let note):
             if let client = model.notesClient {
-                JarvisNoteEditorSheet(client: client, copy: JarvisNotesCopy(language: language), mode: .edit(note)) { _ in
-                    sheet = nil
-                    Task { await model.refreshPinnedNotes(force: true) }
-                }
+                JarvisNoteEditorSheet(
+                    client: client, copy: JarvisNotesCopy(language: language), mode: .edit(note),
+                    onSaved: { _ in
+                        sheet = nil
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
+                    },
+                    onDeleted: { _ in
+                        sheet = nil
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
+                    },
+                    onRelatedChanged: {
+                        Task {
+                            await model.refreshPinnedNotes(force: true)
+                            await model.refreshTasks()
+                        }
+                    }
+                )
             }
         }
     }

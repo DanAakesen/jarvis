@@ -19,7 +19,7 @@ This skill replaces `docs/ui/style-guide.md` and the look described in `.agents/
 4. No one-sided colour borders: no coloured stripe on one edge of a card, row, tile or event.
 5. No emoji. No placeholder or invented data in the product: show real data, a dash, or an honest empty state.
 6. As little text as possible; one title per panel.
-7. iPhone: nothing to press at the top of a page. Tabs, toggles and search float in a bar above the bottom navigation. The header holds only the title and passive information. Home and Chat keep one magnifier in the header.
+7. iPhone: nothing to press at the top of a page. Tabs, toggles and search float in a bar above the bottom navigation. The header holds only the title and passive information. Home and Chat keep one magnifier in the header, and Home adds one Edit button beside it (#2689).
 8. Calendar and Notes replace Apple's apps: full create, edit and delete, inline editing, repeats.
 9. Health: a session has no list of exercises; nutrition exists only on days he logged. Do not draw what the data does not have.
 10. No travel or driving Live Activities.
@@ -72,7 +72,7 @@ The previews are HTML and CSS. They are the specification, not the code to ship.
 
 ## Known gaps
 
-- The Graph is native on iPhone (`JarvisNotesGraphView`, model in `JarvisCore/Graph`); there is none yet for watchOS or Windows. The orb is native on Windows (`apps/windows/src/orb/filament-orb.ts`) and on iPhone as a component (`JarvisFilamentOrb` in `JarvisCore/Orb`) that only the Voice screen uses so far (Chat, Opening, the gate and the Live Activity still draw the old lattice orb); the Watch draws it in Voice (`WatchFilamentOrb`). The Watch's Home, Start a chat, Chat and Voice are built on the design (`apps/ios/Watch/WatchDesignSystem.swift`, `WatchComponents.swift`); its other screens (Agenda, Tasks, Notes, Menu, Health, Workouts, Lifts, Factory, Nutrition, Body Fat and the Home brief) use the same layer (`WatchPage.swift`, `WatchControls.swift`); its complications and Smart Stack card are built on the design (`apps/ios/Watch/WatchComplicationDesign.swift`).
+- The Graph is native on iPhone (`JarvisNotesGraphView`, model in `JarvisCore/Graph`); there is none yet for watchOS or Windows. The orb is native on Windows (`apps/windows/src/orb/filament-orb.ts`) and on iPhone as a component (`JarvisFilamentOrb` in `JarvisCore/Orb`) that only the Voice screen uses so far (Chat, Opening, the gate and the Live Activity still draw the old lattice orb); the Watch draws it in Voice (`WatchFilamentOrb`). The Watch's Home, Start a chat, Chat and Voice are built on the design (`apps/ios/Watch/WatchDesignSystem.swift`, `WatchComponents.swift`); its other screens (Agenda, Tasks, Notes, Menu, Health, Workouts, Lifts, Factory, Nutrition, Body Fat and the Home brief) use the same layer (`WatchPage.swift`, `WatchControls.swift`); its complications and Smart Stack card are built on the design (`apps/ios/Watch/WatchComplicationDesign.swift`), including the still Jarvis orb complication that returns to the glance unless the open page holds unsaved work or a live conversation.
 - The logo exists as PNG only (no SVG, no `.ico`).
 - Haptics and sound are not designed; use the platform defaults.
 - iPhone landscape is not designed.

@@ -40,11 +40,12 @@ private func lockWidget<Content: View>(
     _ kind: JarvisWidgetKind,
     name: JarvisWidgetCopy,
     families: [WidgetFamily],
-    @ViewBuilder view: @escaping (JarvisWidgetEntry) -> Content
+    @ViewBuilder view: @escaping (JarvisWidgetEntry) -> Content,
+    link: @escaping (JarvisWidgetEntry) -> URL? = { _ in nil }
 ) -> some WidgetConfiguration {
     StaticConfiguration(kind: kind.rawValue, provider: JarvisHomeWidgetProvider(topic: kind.topic)) { entry in
         view(entry)
-            .widgetURL(JarvisWidgetLink.url(for: kind.topic))
+            .widgetURL(link(entry) ?? JarvisWidgetLink.url(for: kind.topic))
     }
     .configurationDisplayName(name.text(language: .default))
     .supportedFamilies(families)
@@ -56,11 +57,23 @@ struct JarvisAgendaSmallWidget: Widget {
     }
 }
 
+struct JarvisDeliverySmallWidget: Widget {
+    var body: some WidgetConfiguration {
+        homeWidget(.deliverySmall, name: .delivery, family: .systemSmall) { JarvisDeliverySmallWidgetView(entry: $0) }
+    }
+}
+
+struct JarvisDeliveryMediumWidget: Widget {
+    var body: some WidgetConfiguration {
+        homeWidget(.deliveryMedium, name: .delivery, family: .systemMedium) { JarvisDeliveryMediumWidgetView(entry: $0) }
+    }
+}
+
 struct JarvisLockUpNextWidget: Widget {
     var body: some WidgetConfiguration {
-        lockWidget(.lockUpNext, name: .upNext, families: [.accessoryRectangular, .accessoryInline]) {
+        lockWidget(.lockUpNext, name: .displayNameHomeBriefing, families: [.accessoryRectangular, .accessoryInline]) {
             JarvisLockUpNextWidgetView(entry: $0)
-        }
+        } link: { $0.briefingLink }
     }
 }
 
@@ -78,7 +91,7 @@ struct JarvisLockFactoryWidget: Widget {
 
 struct JarvisLockTalkWidget: Widget {
     var body: some WidgetConfiguration {
-        lockWidget(.lockTalk, name: .talk, families: [.accessoryCircular]) { _ in JarvisLockTalkWidgetView() }
+        lockWidget(.lockTalk, name: .voice, families: [.accessoryCircular]) { _ in JarvisLockTalkWidgetView() }
     }
 }
 

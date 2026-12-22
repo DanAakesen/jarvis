@@ -15,6 +15,7 @@ enum JarvisSettingsLayout {
     static let swatch: CGFloat = 20
     static let editorMinimum: CGFloat = 96
     static let insetOutline: CGFloat = 1.5
+    static let backdropSample: CGFloat = 112
 }
 
 /// The mark on a field whose change is not saved yet: a small caution dot with a text label for assistive tech.
@@ -81,6 +82,26 @@ struct JarvisSettingsRow<Trailing: View>: View {
         .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
         .overlay(alignment: .top) { if showsDivider { JarvisDivider() } }
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// A read-only line of fixed text, such as one of the rules behind Home. It cannot be edited and has no control.
+struct JarvisSettingsReadOnlyLine: View {
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    let text: String
+    var showsDivider = true
+
+    var body: some View {
+        Text(text)
+            .font(JarvisFont.font(size: 13))
+            .foregroundStyle(design.palette.inkMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, theme.spacing.large)
+            .padding(.vertical, theme.spacing.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .top) { if showsDivider { JarvisDivider() } }
+            .textSelection(.enabled)
     }
 }
 

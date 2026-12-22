@@ -13,6 +13,11 @@ final class ChatDictation: ObservableObject {
     private var task: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
     private var session = UUID()
+    private var sendRequest = DictationSendRequest()
+
+    /// Listening or writing the words down: Send waits for the transcript instead of dropping it.
+    var isActive: Bool { isListening || isTranscribing }
+    @Published private(set) var isSendRequested = false
 
     var buttonTitle: JarvisChatLocalizationKey {
         if isListening { return .stopDictation }
@@ -25,6 +30,19 @@ final class ChatDictation: ObservableObject {
     }
 
     func toggle(client: JarvisClient?, update: @escaping (String) -> Void, failed: @escaping () -> Void) {
+        dictate(client: client, deliver: { text, _ in update(text) }, failed: failed)
+    }
+
+    /// Stops listening, waits for the final transcript, then sends it once. A failed, empty or cancelled dictation
+    /// sends nothing and leaves the draft as it was.
+    func finishAndSend() {
+        guard sendRequest.request(isDictating: isActive) else { return }
+        isSendRequested = true
+        finish()
+    }
+
+    /// `deliver` gets the transcript and whether Send was pressed meanwhile. A second call while listening stops.
+    func dictate(client: JarvisClient?, deliver: @escaping (String, Bool) -> Void, failed: @escaping () -> Void) {
         if isListening { finish(); return }
         guard task == nil else { return }
         guard let client else { failed(); return }
@@ -64,7 +82,9 @@ final class ChatDictation: ObservableObject {
                 let text = try await client.transcribeDictationAudio(recording)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 try Task.checkCancellation()
-                if text.isEmpty { failed() } else { update(text) }
+                let sends = self.sendRequest.take()
+                self.isSendRequested = false
+                if text.isEmpty { failed() } else { deliver(text, sends) }
             } catch {
                 if !Task.isCancelled { failed() }
             }
@@ -82,6 +102,8 @@ final class ChatDictation: ObservableObject {
 
     func stop() {
         session = UUID()
+        sendRequest.cancel()
+        isSendRequested = false
         // A failed startup can own an active session before isListening is set.
         audio.stop()
         task?.cancel()

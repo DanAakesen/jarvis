@@ -15,13 +15,17 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
     public var notes: Section<JarvisNotesWidgetData>
     public var home: Section<JarvisHomeWidgetData>
     public var agenda: Section<JarvisAgendaWidgetData>
+    public var homeBriefing: Section<JarvisHomeBriefingWidgetData>
+    public var delivery: Section<JarvisDeliveryWidgetData>
 
     public init(
         gym: Section<JarvisGymWidgetData> = .init(),
         factory: Section<JarvisFactoryWidgetData> = .init(),
         notes: Section<JarvisNotesWidgetData> = .init(),
         home: Section<JarvisHomeWidgetData> = .init(),
-        agenda: Section<JarvisAgendaWidgetData> = .init()
+        agenda: Section<JarvisAgendaWidgetData> = .init(),
+        homeBriefing: Section<JarvisHomeBriefingWidgetData> = .init(),
+        delivery: Section<JarvisDeliveryWidgetData> = .init()
     ) {
         composition = .init()
         version = Self.currentVersion
@@ -30,6 +34,8 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         self.notes = notes
         self.home = home
         self.agenda = agenda
+        self.homeBriefing = homeBriefing
+        self.delivery = delivery
     }
 
     /// Older snapshots still decode. Sections added since they were written start in the loading state.
@@ -42,6 +48,8 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         notes = try container.decodeIfPresent(Section<JarvisNotesWidgetData>.self, forKey: .notes) ?? .init()
         home = try container.decodeIfPresent(Section<JarvisHomeWidgetData>.self, forKey: .home) ?? .init()
         agenda = try container.decodeIfPresent(Section<JarvisAgendaWidgetData>.self, forKey: .agenda) ?? .init()
+        homeBriefing = try container.decodeIfPresent(Section<JarvisHomeBriefingWidgetData>.self, forKey: .homeBriefing) ?? .init()
+        delivery = try container.decodeIfPresent(Section<JarvisDeliveryWidgetData>.self, forKey: .delivery) ?? .init()
     }
 
     /// What the app last knew about one widget topic. `value` is kept when a later refresh fails, so the widget
@@ -214,6 +222,8 @@ public struct JarvisGymWidgetData: Codable, Equatable, Sendable {
 public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     public enum Status: String, Codable, Sendable {
         case running, awaiting, review, failed
+        /// Paused or stopped for a technical reason: it is not waiting for a decision, so it is never counted as one.
+        case waiting
     }
 
     /// An immediate action a widget button may perform. Anything needing details or a dialog is not listed here.
@@ -237,34 +247,44 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         }
     }
 
+    /// When the decisions behind the figures were checked, not when the phone wrote them.
     public var generatedAt: Date
+    /// The backend could not recheck those decisions. Absent in snapshots written before it was stored.
+    public var isStale: Bool?
     /// Start of the day of the last bar of `doneLast7Days`.
     public var lastDay: Date
     public var running: Int
     public var awaiting: Int
     public var review: Int
     public var failed: Int
+    /// Every paused or technically stopped task, also beyond the stored rows. Absent in snapshots written before it
+    /// was stored; those only have the rows to count.
+    public var waiting: Int?
     /// Tasks finished on each of the last seven days, oldest first.
     public var doneLast7Days: [Int]
     public var tasks: [Task]
 
     public init(
         generatedAt: Date,
+        isStale: Bool = false,
         lastDay: Date,
         running: Int,
         awaiting: Int,
         review: Int,
         failed: Int,
+        waiting: Int? = nil,
         doneLast7Days: [Int],
         tasks: [Task]
     ) {
         let days = JarvisWidgetSnapshot.days
         self.generatedAt = generatedAt
+        self.isStale = isStale
         self.lastDay = lastDay
         self.running = max(running, 0)
         self.awaiting = max(awaiting, 0)
         self.review = max(review, 0)
         self.failed = max(failed, 0)
+        self.waiting = waiting.map { max($0, 0) }
         let tail = Array(doneLast7Days.map { max($0, 0) }.suffix(days))
         self.doneLast7Days = Array(repeating: 0, count: days - tail.count) + tail
         self.tasks = Array(tasks.prefix(5))
@@ -279,6 +299,7 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         case .awaiting: awaiting
         case .review: review
         case .failed: failed
+        case .waiting: waiting ?? tasks.filter { $0.status == .waiting }.count
         }
     }
 }
@@ -353,11 +374,13 @@ public struct JarvisNotesWidgetData: Codable, Equatable, Sendable {
 /// What the Home widgets add to the Gym, Factory and Notes data they also show: what needs the user, and what is running.
 public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
     public var generatedAt: Date
+    public var isStale: Bool?
     public var approvals: Int
     public var running: Int
 
-    public init(generatedAt: Date, approvals: Int, running: Int) {
+    public init(generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int) {
         self.generatedAt = generatedAt
+        self.isStale = isStale
         self.approvals = max(approvals, 0)
         self.running = max(running, 0)
     }

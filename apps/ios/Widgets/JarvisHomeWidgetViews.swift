@@ -2,7 +2,7 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// Jarvis (small): the mark, a Talk button and a chat button. The header says when something waits on the user.
+/// Jarvis (small): the mark, a Voice button and a chat button. The header says when something waits on the user.
 struct JarvisHomeSmallWidgetView: View {
     let entry: JarvisWidgetEntry
 
@@ -16,10 +16,18 @@ struct JarvisHomeSmallWidgetView: View {
             )
             Spacer(minLength: 0)
             JarvisWidgetMark(size: 44)
+            if let age = JarvisWidgetAgenda.decisionsAsOf(entry) {
+                Text(age)
+                    .font(JarvisWidgetType.text(11.5))
+                    .foregroundStyle(JarvisWidgetTone.ink)
+                    .lineLimit(1)
+                    .padding(.top, 4)
+            }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
                 JarvisWidgetOpenButton(topic: .voice) {
-                    JarvisWidgetPill(icon: .micFill, title: JarvisWidgetCopy.talk.text(language: language), isPrimary: true)
+                    JarvisWidgetPill(icon: JarvisWidgetTopic.voice.launcherIcon,
+                                     title: JarvisWidgetTopic.voice.launcherTitle?.text(language: language), isPrimary: true)
                 }
                 JarvisWidgetOpenButton(topic: .chat) {
                     JarvisWidgetPill(icon: .ellipsisBubble, title: nil)
@@ -46,8 +54,8 @@ struct JarvisDictateWidgetView: View {
                 .lineLimit(2)
             Spacer(minLength: 0)
             JarvisWidgetOpenButton(topic: .dictate) {
-                JarvisWidgetPill(icon: .waveformBadgePlus, title: JarvisWidgetCopy.dictate.text(language: language),
-                                 isPrimary: true)
+                JarvisWidgetPill(icon: JarvisWidgetTopic.dictate.launcherIcon,
+                                 title: JarvisWidgetTopic.dictate.launcherTitle?.text(language: language), isPrimary: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -105,6 +113,9 @@ struct JarvisHomeMediumWidgetView: View {
                     .privacySensitive()
             }
             .frame(maxHeight: .infinity, alignment: .top)
+            if let line = JarvisWidgetAgenda.decisionLine(entry) {
+                JarvisWidgetFooter(text: line)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .jarvisWidgetSurface()
@@ -170,9 +181,12 @@ struct JarvisHomeLargeWidgetView: View {
     var body: some View {
         let language = entry.language
         VStack(alignment: .leading, spacing: 9) {
+            // An old count is a longer line, so the date beside it is shortened.
             JarvisWidgetHeader(
-                title: JarvisWidgetAgenda.longDay(entry.date, language: language),
-                trailing: JarvisWidgetAgenda.needsYou(entry),
+                title: JarvisWidgetAgenda.decisionsAsOf(entry) == nil
+                    ? JarvisWidgetAgenda.longDay(entry.date, language: language)
+                    : JarvisWidgetAgenda.shortDay(entry.date, language: language),
+                trailing: JarvisWidgetAgenda.decisionLine(entry),
                 trailingIsAccent: true
             )
             JarvisWidgetDivider()

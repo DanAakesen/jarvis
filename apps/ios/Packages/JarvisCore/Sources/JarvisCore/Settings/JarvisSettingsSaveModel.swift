@@ -95,7 +95,9 @@ public final class JarvisSettingsSaveModel {
     public var canEdit: Bool { saver != nil && response != nil && !readOnly }
     public var hasPending: Bool { !pending.isEmpty }
     private var hasValidPending: Bool {
-        pending.keys.contains { !invalid.contains($0) && !staged.contains($0) && !awaitingEmpty.contains($0) }
+        pending.keys.contains {
+            !isReadOnlyPath($0) && !invalid.contains($0) && !staged.contains($0) && !awaitingEmpty.contains($0)
+        }
     }
 
     // MARK: Reading
@@ -117,6 +119,12 @@ public final class JarvisSettingsSaveModel {
     public func isAwaitingEmpty(_ path: String) -> Bool { awaitingEmpty.contains(path) }
 
     public func options(_ name: String) -> [String] { response?.options[name]?.arrayValues ?? [] }
+
+    /// A list inside an object option, such as the fixed Home rules (`homeBriefingFixed`: `format`, `privacy`, `checks`,
+    /// `instruction` or `notice`).
+    public func options(_ name: String, group: String) -> [String] {
+        response?.options[name]?[group]?.arrayValues ?? []
+    }
 
     public func reasoningOptions(role: String, model: String) -> [String] {
         response?.options["roles"]?[role]?["reasoningEffortsByModel"]?[model]?.arrayValues ?? []
@@ -161,11 +169,30 @@ public final class JarvisSettingsSaveModel {
         }
     }
 
+    public var visibleRoleNames: [String] {
+        response?.visibleRoleNames ?? []
+    }
+
+    public func runtimeRole(_ role: String) -> JarvisRuntimeRoleAssignment? {
+        response?.runtimeRole(role)
+    }
+
+    public func isRoleReadOnly(_ role: String) -> Bool {
+        response?.isRoleReadOnly(role) == true
+    }
+
+    private func isReadOnlyPath(_ path: String) -> Bool {
+        guard path.hasPrefix("roles.") else { return false }
+        let parts = path.split(separator: ".").map(String.init)
+        guard parts.count >= 2 else { return false }
+        return isRoleReadOnly(parts[1])
+    }
+
     // MARK: Editing
 
     /// `path` is `area.key`, `area.key.field` or `roles.role.field`.
     public func set(_ path: String, _ value: JarvisSettingsValue, timing: Timing = .now) {
-        guard canEdit else { return }
+        guard canEdit, !isReadOnlyPath(path) else { return }
         keptText.remove(path)
         write(path, value, timing: timing)
         if path == "jarvis.model" {
@@ -234,7 +261,9 @@ public final class JarvisSettingsSaveModel {
         guard canEdit, let steps = undoSteps else { return }
         undoExpiry?.cancel()
         undoSteps = nil
-        for (path, value) in steps {
+        let writableSteps = steps.filter { !isReadOnlyPath($0.key) }
+        guard !writableSteps.isEmpty else { return }
+        for (path, value) in writableSteps {
             write(path, value, timing: .now)
             if pending[path] == value { undoWrites[path] = value }
         }
@@ -263,6 +292,10 @@ public final class JarvisSettingsSaveModel {
     }
 
     private func write(_ path: String, _ value: JarvisSettingsValue, timing: Timing) {
+        guard !isReadOnlyPath(path) else {
+            dropPending(path)
+            return
+        }
         undoWrites[path] = nil
         // A path that is being saved is compared with that save, not with the older server value.
         if inFlight[path] == nil, Self.same(stored(path), value) {
@@ -296,10 +329,21 @@ public final class JarvisSettingsSaveModel {
         if pending.isEmpty, status == .unsaved { status = .idle }
     }
 
-    /// Drops every edit the server already shows, except one that is being saved right now.
+    /// Drops every edit the server already shows, except one that is being saved right now, and strips any path
+    /// that became read-only.
     private func prune() {
-        for (path, value) in pending where inFlight[path] == nil && Self.same(stored(path), value) {
+        for (path, value) in pending where inFlight[path] == nil && (isReadOnlyPath(path) || Self.same(stored(path), value)) {
             pending[path] = nil
+            undoWrites[path] = nil
+        }
+        if let steps = undoSteps {
+            let filtered = steps.filter { !isReadOnlyPath($0.key) }
+            if filtered.isEmpty {
+                undoExpiry?.cancel()
+                undoSteps = nil
+            } else if filtered.count != steps.count {
+                undoSteps = filtered
+            }
         }
         let keys = Set(pending.keys)
         invalid.formIntersection(keys)
@@ -350,7 +394,7 @@ public final class JarvisSettingsSaveModel {
         while let base = response {
             prune()
             let snapshot = pending.filter {
-                !invalid.contains($0.key) && !staged.contains($0.key) && !awaitingEmpty.contains($0.key)
+                !isReadOnlyPath($0.key) && !invalid.contains($0.key) && !staged.contains($0.key) && !awaitingEmpty.contains($0.key)
             }
             guard !snapshot.isEmpty else { break }
             var state = JarvisSettingsEditState(base.settings)
@@ -389,11 +433,12 @@ public final class JarvisSettingsSaveModel {
 
     private func recordUndo(_ previous: [String: JarvisSettingsValue], isUndo: Bool) {
         undoExpiry?.cancel()
-        if isUndo || previous.isEmpty {
+        let writablePrevious = previous.filter { !isReadOnlyPath($0.key) }
+        if isUndo || writablePrevious.isEmpty {
             undoSteps = nil
             return
         }
-        undoSteps = previous
+        undoSteps = writablePrevious
         undoExpiry = Task { [sleeper] in
             try? await sleeper(.seconds(6))
             guard !Task.isCancelled else { return }

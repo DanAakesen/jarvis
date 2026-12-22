@@ -45,6 +45,28 @@ public final class JarvisFactoryClient: Sendable {
         ) { try Self.parseBoard($0, projectId: projectId) }
     }
 
+    /// The delivery overview (#2688). The server answers `no-store` but sends a validator, so the conditional read
+    /// still spares the body when nothing changed.
+    public func fetchOverview(projectId: String, validator: String?) async throws -> JarvisFetchResult<FactoryOverview> {
+        guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
+        return try await client.conditionalGet(
+            path: ["factory", "overview"],
+            queryItems: [URLQueryItem(name: "project", value: projectId)],
+            validator: validator
+        ) { try Self.parseOverview($0, projectId: projectId) }
+    }
+
+    static func parseOverview(_ response: HTTPResponse, projectId: String) throws -> FactoryOverview {
+        guard response.statusCode == 200,
+              response.body.count <= maximumResponseBytes,
+              let overview = try? JSONDecoder().decode(FactoryOverview.self, from: response.body),
+              overview.project.id == projectId,
+              overview.isConsistent else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return overview
+    }
+
     private static func parseProjects(_ response: HTTPResponse) throws -> [FactoryProject] {
         guard response.statusCode == 200,
               response.body.count <= maximumResponseBytes,
@@ -259,6 +281,59 @@ public final class JarvisFactoryClient: Sendable {
               let project = try? JSONDecoder().decode(FactoryProject.self, from: response.body),
               project.id == projectId,
               project.policy == policy else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return project
+    }
+
+    /// Read-only. The choices and cost wording come from the backend, never from this app.
+    public func projectDefaultsOptions() async throws -> FactoryProjectDefaultsOptions {
+        let response = try await client.performAuthenticatedRequest(
+            method: .get,
+            path: ["factory", "projects", "defaults-options"],
+            idempotent: true
+        )
+        guard response.statusCode == 200,
+              response.body.count <= Self.maximumResponseBytes,
+              let options = try? JSONDecoder().decode(FactoryProjectDefaultsOptions.self, from: response.body),
+              !options.sandboxSizes.isEmpty else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return options
+    }
+
+    /// Saves only what the owner changed. `mergeRules` `nil` leaves the rules alone; `.some(nil)` clears them (null on the wire).
+    public func updateProjectDefaults(
+        projectId: String,
+        sandboxSize: String? = nil,
+        mergeRules: String?? = nil,
+        maximumMergeRulesLength: Int = 4_000
+    ) async throws -> FactoryProject {
+        guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
+        var object: [String: Any] = [:]
+        if let sandboxSize {
+            guard ["1x2", "2x4"].contains(sandboxSize) else { throw JarvisFactoryClientError.invalidRequest }
+            object["sandbox_size"] = sandboxSize
+        }
+        if let mergeRules {
+            if let text = mergeRules {
+                guard text.utf16.count <= maximumMergeRulesLength else { throw JarvisFactoryClientError.invalidRequest }
+                object["merge_rules"] = text
+            } else {
+                object["merge_rules"] = NSNull()
+            }
+        }
+        guard !object.isEmpty else { throw JarvisFactoryClientError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch,
+            path: ["factory", "projects", projectId],
+            body: try JSONSerialization.data(withJSONObject: object),
+            idempotent: false
+        )
+        guard response.statusCode == 200,
+              response.body.count <= Self.maximumResponseBytes,
+              let project = try? JSONDecoder().decode(FactoryProject.self, from: response.body),
+              project.id == projectId else {
             throw JarvisFactoryClientError.invalidResponse
         }
         return project

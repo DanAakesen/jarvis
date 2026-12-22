@@ -20,6 +20,18 @@ extension EnvironmentValues {
     }
 }
 
+private struct JarvisHiddenHTMLDeliveriesKey: EnvironmentKey {
+    static let defaultValue: [HTMLDeliveryHide] = []
+}
+
+extension EnvironmentValues {
+    /// The saved Voice visuals whose live window is on screen right now; Chat leaves exactly these out of its replay.
+    var jarvisHiddenHTMLDeliveries: [HTMLDeliveryHide] {
+        get { self[JarvisHiddenHTMLDeliveriesKey.self] }
+        set { self[JarvisHiddenHTMLDeliveriesKey.self] = newValue }
+    }
+}
+
 /// One generated block inside an assistant message. It scrolls with the thread, has no handle, close button or
 /// dimming, and draws only from the stored block, so it never changes after the reply was written.
 struct JarvisChatBlockView<Lead: View>: View {
@@ -32,6 +44,8 @@ struct JarvisChatBlockView<Lead: View>: View {
     let hasLead: Bool
     let leadIsTitle: Bool
     var isExpanded = false
+    var nativeResult: ChatNativeResult? = nil
+    var onOpenNativeResult: ((ChatNativeResult) -> Void)? = nil
     let toggleWindow: () -> Void
     @ViewBuilder let lead: () -> Lead
 
@@ -64,6 +78,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                 HStack { Spacer(); expandButton }
             }
             preview
+            nativeResultButton
             if block.source.isPartial {
                 Label(block.source.reason ?? text(.blockPartial), systemImage: "exclamationmark.triangle")
                     .font(JarvisFont.font(.bodySmall))
@@ -88,9 +103,10 @@ struct JarvisChatBlockView<Lead: View>: View {
 
     private var expandedWindow: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: theme.spacing.small) {
                 Text(heading).font(JarvisFont.font(.heading)).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer()
+                nativeResultButton
                 JarvisSheetCloseButton(title: text(.close), action: toggleWindow)
                     .accessibilityIdentifier("chat.block.close.\(block.id)")
             }
@@ -132,6 +148,10 @@ struct JarvisChatBlockView<Lead: View>: View {
         switch block.content {
         case .view(.map), .view(.htmlApp):
             content(fullScreen: false)
+        // Plain prose is an ordinary answer: shown in full, never cut off and never opened as a window.
+        case .view where block.isPlainProse:
+            content(fullScreen: false)
+                .fixedSize(horizontal: false, vertical: true)
         default:
             content(fullScreen: false)
                 .fixedSize(horizontal: false, vertical: true)
@@ -187,6 +207,49 @@ struct JarvisChatBlockView<Lead: View>: View {
             JarvisIconButton(title: "\(text(.blockExpandVisual)), \(block.title)", systemImage: "arrow.up.left.and.arrow.down.right",
                              identifier: "chat.block.open.\(block.id)", showsBackground: false) {
                 toggleWindow()
+            }
+        }
+    }
+
+    @ViewBuilder private var nativeResultButton: some View {
+        if let nativeResult, let onOpenNativeResult, ChatNativeResult.isEligibleTargetBlock(block) {
+            JarvisLabelledButton(
+                title: Self.nativeResultTitle(nativeResult),
+                systemImage: Self.nativeResultIcon(nativeResult),
+                identifier: "chat.block.native.\(block.id)",
+                isCompact: true
+            ) {
+                onOpenNativeResult(nativeResult)
+            }
+        }
+    }
+
+    private static func nativeResultTitle(_ result: ChatNativeResult) -> String {
+        switch result.payload {
+        case .task:
+            return "Open task"
+        case .calendar, .calendarSchedule:
+            let count = result.payload.calendarLink?.events.count ?? 0
+            return count == 1 ? "Open event" : "Open events (\(count))"
+        case .training:
+            return "Explore training"
+        case .cost(let link):
+            switch link.source {
+            case .usage: return "Explore usage"
+            case .azure: return "Open Azure billing"
+            }
+        }
+    }
+
+    private static func nativeResultIcon(_ result: ChatNativeResult) -> String {
+        switch result.payload {
+        case .task: return "checklist"
+        case .calendar, .calendarSchedule: return "calendar"
+        case .training: return "figure.strengthtraining.traditional"
+        case .cost(let link):
+            switch link.source {
+            case .usage: return "chart.bar.xaxis"
+            case .azure: return "creditcard"
             }
         }
     }
@@ -284,7 +347,7 @@ private struct ChatImageArtifact: View {
     }
 
     private var loading: some View {
-        JarvisLoadingView(title: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
+        JarvisLoadingPlaceholder(shape: .block, label: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
             .frame(maxWidth: .infinity, minHeight: JarvisChatBlockMetrics.emptyStateHeight)
     }
 

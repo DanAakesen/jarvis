@@ -1,0 +1,482 @@
+import XCTest
+@testable import JarvisCore
+
+final class FactoryOverviewTests: XCTestCase {
+    private func steps(_ states: [String]) -> String {
+        let ids = ["queued", "coding", "pull_request", "checks", "review", "merged", "released"]
+        return "[" + zip(ids, states).map { "{\"id\":\"\($0)\",\"state\":\"\($1)\",\"detail\":null}" }.joined(separator: ",") + "]"
+    }
+
+    private func item(
+        _ number: Int, tone: String, action: String? = nil, priority: String = "null", steps stepList: String? = nil,
+        rollout: String = "null", area: String = "null"
+    ) -> String {
+        let actionJSON = action.map { "\"\($0)\"" } ?? "null"
+        let stepJSON = stepList ?? steps(Array(repeating: "pending", count: 7))
+        return """
+        {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)","title":"Issue \(number)"},\
+        "taskId":null,"worker":"CopilotLocal","priority":\(priority),"area":\(area),"milestone":null,"phase":null,\
+        "tone":"\(tone)","headline":"Headline \(number)","action":\(actionJSON),"steps":\(stepJSON),"pr":null,\
+        "rollout":\(rollout),"updatedAt":"2026-03-10T12:00:00Z","evidenceAt":"2026-03-10T12:00:00Z","stale":false}
+        """
+    }
+
+    private func overview(items: [String], counts: (Int, Int, Int, Int), total declaredTotal: Int? = nil) -> Data {
+        let total = declaredTotal ?? counts.0 + counts.1 + counts.2 + counts.3
+        return Data("""
+        {"project":{"id":"1","repo":"example/example"},"generatedAt":"2026-03-10T12:00:00Z","reconciledAt":null,\
+        "reason":"request","stale":false,"doneWindowHours":72,\
+        "counts":{"needsDan":\(counts.0),"working":\(counts.1),"queued":\(counts.2),"done":\(counts.3),"total":\(total)},\
+        "items":[\(items.joined(separator: ","))],"truncated":false,"drift":[]}
+        """.utf8)
+    }
+
+    private func parse(_ body: Data, status: Int = 200, project: String = "1") throws -> FactoryOverview {
+        try JarvisFactoryClient.parseOverview(HTTPResponse(statusCode: status, body: body), projectId: project)
+    }
+
+    func testPendingDeploymentAfterTheWorkerExitedIsStillWorkingAndNamesTheStep() throws {
+        let pendingRollout = """
+        {"status":"pending","basis":"exact","sha":null,"detail":"Deploy is running"}
+        """
+        let working = item(
+            7, tone: "working",
+            steps: steps(["complete", "complete", "complete", "complete", "complete", "complete", "current"]),
+            rollout: pendingRollout
+        )
+        let value = try parse(overview(items: [working], counts: (0, 1, 0, 0)))
+        let row = try XCTUnwrap(value.items.first)
+        XCTAssertEqual(row.tone, .working)
+        XCTAssertEqual(row.rollout?.status, .pending)
+        XCTAssertEqual(row.activeStep?.id, .released)
+        XCTAssertEqual(row.completedSteps, 6)
+        XCTAssertEqual(FactoryOverviewCopy.progress(row), "Step 7 of 7: Released")
+        XCTAssertEqual(FactoryOverviewCopy.rollout(.pending), "Deploying")
+    }
+
+    func testNeedsDanCarriesTheActionAndIsTheOnlyRedState() throws {
+        let blocked = item(
+            3, tone: "needs_dan", action: "Decide", priority: "\"high\"",
+            steps: steps(["complete", "complete", "needs_dan", "pending", "pending", "pending", "pending"]),
+            area: "{\"name\":\"daily\",\"source\":\"label\"}"
+        )
+        let value = try parse(overview(items: [blocked, item(4, tone: "queued")], counts: (1, 0, 1, 0)))
+        XCTAssertEqual(value.attention?.issue.number, 3)
+        XCTAssertEqual(value.items(in: .needsDan).first?.activeStep?.state, .needsDan)
+        XCTAssertEqual(value.items.first?.priority, .high)
+        XCTAssertEqual(value.items.first?.area?.name, "daily")
+        XCTAssertTrue(FactoryOverviewPriority.high < .low)
+    }
+
+    func testAttentionFallsBackToWorkingThenNothing() throws {
+        let value = try parse(overview(items: [item(1, tone: "working"), item(2, tone: "queued")], counts: (0, 1, 1, 0)))
+        XCTAssertEqual(value.attention?.issue.number, 1)
+        let quiet = try parse(overview(items: [item(2, tone: "queued")], counts: (0, 0, 1, 0)))
+        XCTAssertNil(quiet.attention)
+    }
+
+    func testPayloadsThatContradictThemselvesAreRejected() {
+        // Counts that do not add up, an action on a non-red row and a red row without one.
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued")], counts: (0, 0, 1, 0), total: 2)))
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued", action: "Decide")], counts: (0, 0, 1, 0))))
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "needs_dan")], counts: (1, 0, 0, 0))))
+        // Steps must be empty or the full seven in order.
+        let short = "[{\"id\":\"queued\",\"state\":\"complete\",\"detail\":null}]"
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued", steps: short)], counts: (0, 0, 1, 0))))
+        XCTAssertNoThrow(try parse(overview(items: [item(1, tone: "queued", steps: "[]")], counts: (0, 0, 1, 0))))
+        // Figures that cannot be true: a negative count, a repeated issue, rows above or below an untruncated total
+        // and a done window outside the contract.
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued")], counts: (-1, 1, 1, 0))))
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued"), item(1, tone: "queued")], counts: (0, 0, 2, 0))))
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued"), item(2, tone: "queued")], counts: (0, 0, 1, 0))))
+        XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued")], counts: (0, 0, 2, 0))))
+        let body = String(decoding: overview(items: [], counts: (0, 0, 0, 0)), as: UTF8.self)
+        XCTAssertThrowsError(try parse(Data(body.replacingOccurrences(of: ":72,", with: ":400,").utf8)))
+    }
+
+    // MARK: Home delivery (#2688)
+
+    private let checkedAt = FactoryOverviewTime.date("2026-03-10T12:00:00Z")!
+
+    private func project(_ id: String) -> FactoryProject {
+        FactoryProject(
+            id: id, name: "Example \(id)", repo: "example/example", defaultBranch: "main", defaultAgent: .codex,
+            policy: .deliverPullRequest, mergeRules: nil, sandboxSize: nil
+        )
+    }
+
+    /// Delivered, waiting on a deployment, waiting for Dan and without any step evidence.
+    private func mixedOverview() throws -> FactoryOverview {
+        let delivered = item(
+            1, tone: "done", steps: steps(Array(repeating: "complete", count: 7)),
+            rollout: #"{"status":"verified","basis":"exact","sha":null,"detail":"Live in production."}"#
+        )
+        let waiting = item(
+            2, tone: "working", steps: steps(Array(repeating: "complete", count: 6) + ["current"]),
+            rollout: #"{"status":"pending","basis":"exact","sha":null,"detail":"Deploy is running"}"#
+        )
+        let decision = item(
+            3, tone: "needs_dan", action: "Decide whether to retry",
+            steps: steps(["complete", "needs_dan"] + Array(repeating: "pending", count: 5))
+        )
+        let noEvidence = item(4, tone: "queued", steps: "[]")
+        return try parse(overview(items: [delivered, waiting, decision, noEvidence], counts: (1, 1, 1, 1)))
+    }
+
+    private func readDelivery(
+        _ value: FactoryOverview, projectError: (any Error)? = nil
+    ) async throws -> JarvisDeliveryLoad {
+        let list = [project("1")]
+        return try await FactoryDeliveryReader.load(
+            now: checkedAt.addingTimeInterval(60),
+            projects: { JarvisResolved(value: list, error: projectError) },
+            overview: { _ in JarvisResolved(value: value, error: nil) }
+        )
+    }
+
+    func testHomeDeliveryCountsMixedWorkAndLeadsWithWhatNeedsDan() async throws {
+        let load = try await readDelivery(mixedOverview())
+        XCTAssertFalse(load.isLastAvailable)
+        XCTAssertEqual([load.data.needsDan, load.data.working, load.data.queued, load.data.done], [1, 1, 1, 1])
+        // Delivered work is counted but not listed; the technical wait stays working, not something for Dan.
+        XCTAssertEqual(load.data.items.map(\.id), [3, 2, 4])
+        XCTAssertEqual(load.data.items.map(\.tone), [.needsDan, .working, .queued])
+        XCTAssertEqual(load.data.items[0].line, "Decide whether to retry")
+        XCTAssertEqual(load.data.items[1].stepsDone, 6)
+        XCTAssertEqual(load.data.items[2].stepCount, 0)
+        XCTAssertNil(load.data.items[2].stepName)
+
+        var state = FactoryDeliveryHomeState()
+        XCTAssertFalse(state.isAvailable)
+        state.finish(state.begin(), .success(load))
+        XCTAssertTrue(state.isAvailable)
+        XCTAssertFalse(state.isStale(at: checkedAt.addingTimeInterval(19 * 60)))
+        XCTAssertTrue(state.isStale(at: checkedAt.addingTimeInterval(21 * 60)))
+    }
+
+    func testHomeDeliveryShowsAnOlderCopyAsLastAvailableAndNeverGuessesWithoutOne() async throws {
+        let older = try await readDelivery(mixedOverview(), projectError: JarvisClientError.networkFailure)
+        XCTAssertTrue(older.isLastAvailable)
+        XCTAssertEqual(older.data.needsDan, 1)
+
+        // One project without any copy fails the read instead of reporting counts over the rest.
+        let list = [project("1"), project("2")]
+        let value = try mixedOverview()
+        do {
+            _ = try await FactoryDeliveryReader.load(
+                now: checkedAt,
+                projects: { JarvisResolved(value: list, error: nil) },
+                overview: { id in
+                    id == "1"
+                        ? JarvisResolved(value: value, error: nil)
+                        : JarvisResolved(value: nil, error: JarvisClientError.networkFailure)
+                }
+            )
+            XCTFail("A project without a copy must fail the read")
+        } catch {}
+
+        var state = FactoryDeliveryHomeState()
+        state.finish(state.begin(), .failure(JarvisClientError.networkFailure))
+        XCTAssertTrue(state.isAvailable)
+        XCTAssertNil(state.data)
+        state.finish(state.begin(), .success(try await readDelivery(value)))
+        state.finish(state.begin(), .failure(JarvisClientError.networkFailure))
+        XCTAssertEqual(state.data?.needsDan, 1)
+        XCTAssertTrue(state.isLastAvailable)
+        XCTAssertTrue(state.isStale(at: checkedAt.addingTimeInterval(60)))
+        XCTAssertEqual(
+            FactoryOverviewCopy.freshness(isLastAvailable: true, isStale: true, checked: "12:00"),
+            "Last available, checked 12:00"
+        )
+    }
+
+    func testHomeDeliveryDropsOlderReadsAndEverythingOnAnAccountChange() async throws {
+        let load = try await readDelivery(mixedOverview())
+        var state = FactoryDeliveryHomeState()
+        let first = state.begin()
+        let second = state.begin()
+        state.finish(first, .success(load))
+        XCTAssertNil(state.data)
+        state.finish(second, .success(load))
+        XCTAssertNotNil(state.data)
+
+        let running = state.begin()
+        state.clear()
+        XCTAssertFalse(state.isAvailable)
+        state.finish(running, .success(load))
+        XCTAssertNil(state.data)
+        XCTAssertFalse(state.isAvailable)
+    }
+
+    func testWrongStatusOrProjectIsAnInvalidResponse() {
+        let body = overview(items: [], counts: (0, 0, 0, 0))
+        XCTAssertThrowsError(try parse(body, status: 503))
+        XCTAssertThrowsError(try parse(body, project: "2"))
+        XCTAssertThrowsError(try parse(Data("{}".utf8)))
+    }
+
+    func testDeliveryWidgetKeepsOnlyOpenItemsNeedsDanFirstAndSaysWhereTheyStand() throws {
+        let blocked = item(
+            3, tone: "needs_dan", action: "Decide the label names", priority: "\"high\"",
+            steps: steps(["complete", "complete", "needs_dan", "pending", "pending", "pending", "pending"]),
+            area: "{\"name\":\"daily\",\"source\":\"label\"}"
+        )
+        let shipped = item(9, tone: "done", steps: steps(Array(repeating: "complete", count: 7)))
+        let list = [item(5, tone: "queued"), item(6, tone: "working"), shipped, blocked, item(7, tone: "working"), item(8, tone: "queued")]
+        let value = try parse(overview(items: list, counts: (1, 2, 2, 1)))
+        let data = JarvisWidgetBuilder.delivery(now: Date(timeIntervalSince1970: 1_773_144_060), overviews: [value])
+        XCTAssertEqual(data.items.map(\.id), [3, 6, 7])
+        XCTAssertEqual([data.needsDan, data.working, data.queued, data.done], [1, 2, 2, 1])
+        XCTAssertEqual(data.items.first?.line, "Decide the label names")
+        XCTAssertEqual(JarvisWidgetPhrase.deliveryDetail(data.items[0]), "PR open 2/7 \u{00b7} High \u{00b7} daily")
+        XCTAssertEqual(JarvisWidgetPhrase.deliveryNeedsYou(data, language: .default), "1 needs you")
+        XCTAssertEqual(JarvisWidgetKind.deliveryMedium.topic, .delivery)
+        XCTAssertEqual(JarvisWidgetLink.destination(for: JarvisWidgetLink.url(for: .delivery)), .softwareFactory)
+    }
+
+    func testDeliveryWidgetTurnsStaleWhenTheBackendStopsRecheckingAndKeepsTheNumbers() throws {
+        let value = try parse(overview(items: [item(6, tone: "working")], counts: (0, 1, 0, 0)))
+        let generated = try XCTUnwrap(FactoryOverviewTime.date("2026-03-10T12:00:00Z"))
+        let data = JarvisWidgetBuilder.delivery(now: generated.addingTimeInterval(60), overviews: [value])
+        XCTAssertEqual(data.generatedAt, generated)
+
+        func state(_ status: JarvisWidgetSnapshot.Section<JarvisDeliveryWidgetData>.Status, after: TimeInterval)
+            -> JarvisWidgetViewState<JarvisDeliveryWidgetData> {
+            let snapshot = JarvisWidgetSnapshot(delivery: .init(status: status, value: data))
+            return JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .delivery, now: generated.addingTimeInterval(after))
+                .entries[0].delivery
+        }
+        XCTAssertEqual(state(.ok, after: 10 * 60), .content(data, isStale: false))
+        XCTAssertEqual(state(.ok, after: 31 * 60), .content(data, isStale: true))
+        XCTAssertEqual(state(.error, after: 10 * 60), .content(data, isStale: true))
+
+        let plan = JarvisWidgetTimeline.plan(
+            for: .snapshot(JarvisWidgetSnapshot(delivery: .init(status: .ok, value: data))),
+            topic: .delivery, now: generated.addingTimeInterval(10 * 60)
+        )
+        XCTAssertEqual(plan.entries.last?.date, generated.addingTimeInterval(30 * 60))
+        XCTAssertEqual(plan.reloadAfter, generated.addingTimeInterval(25 * 60))
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        func asOf(_ data: JarvisDeliveryWidgetData, isStale: Bool, after: TimeInterval) -> String? {
+            JarvisWidgetPhrase.deliveryAsOf(
+                data, isStale: isStale, now: generated.addingTimeInterval(after), language: .default, calendar: utc
+            )
+        }
+        XCTAssertNil(asOf(data, isStale: false, after: 10 * 60))
+        XCTAssertEqual(asOf(data, isStale: true, after: 10 * 60), "As of 12:00")
+        var partial = data
+        partial.isStale = true
+        XCTAssertEqual(asOf(partial, isStale: false, after: 10 * 60), "As of 12:00")
+        let earlierDay = try XCTUnwrap(asOf(data, isStale: true, after: 86_400))
+        XCTAssertTrue(earlierDay.contains("Mar"))
+        XCTAssertFalse(earlierDay.contains("12:00"))
+
+        // An old "nothing there" is not shown as a current empty state.
+        let nothing = JarvisDeliveryWidgetData(generatedAt: generated, needsDan: 0, working: 0, queued: 0, done: 0, items: [])
+        let old = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: nothing))
+        XCTAssertEqual(
+            JarvisWidgetTimeline.plan(for: .snapshot(old), topic: .delivery, now: generated.addingTimeInterval(31 * 60))
+                .entries[0].delivery,
+            .content(nothing, isStale: true)
+        )
+    }
+
+    private func task(
+        _ id: String, state: String, ended: String = "null", issue: Int? = nil, checks: String? = nil
+    ) throws -> FactoryTaskRecord {
+        let pull = checks.map {
+            """
+            "checkConclusion":"\($0)","pullRequest":{"number":57,"state":"open",\
+            "url":"https://github.com/example/example/pull/57"},
+            """
+        } ?? ""
+        return try JSONDecoder().decode(FactoryTaskRecord.self, from: Data("""
+        {"id":"\(id)","projectId":"1","title":"Task \(id)","request":"Example","source":"board","agent":"codex",\
+        "issueNumber":\(issue.map(String.init) ?? "null"),\(pull)\
+        "state":"\(state)","priority":0,"attemptCount":1,"latestSessionEndReason":\(ended),\
+        "createdAt":"2026-03-10T11:00:00Z"}
+        """.utf8))
+    }
+
+    func testOneDecisionAndOneTechnicalFailureIsOneThingThatNeedsDanThroughADisconnectAndRetry() throws {
+        let value = try parse(overview(
+            items: [item(3, tone: "needs_dan", action: "Decide the label names")], counts: (1, 0, 0, 0)
+        ))
+        let tasks = [
+            try task("crashed", state: "NeedsAttention", ended: "\"crashed\""),
+            try task("paused", state: "Paused"),
+            // Stopped on the listed decision itself: one row, not two.
+            try task("decided", state: "Paused", issue: 3),
+        ]
+        let now = checkedAt.addingTimeInterval(60)
+        var snapshot = JarvisWidgetSnapshot()
+        func refresh(_ status: JarvisWidgetSnapshot.Section<JarvisDeliveryWidgetData>.Status, at date: Date) {
+            snapshot.delivery = .init(status: status, value: JarvisWidgetBuilder.delivery(now: date, overviews: [value]))
+            snapshot.updateFactory(
+                now: date, calendar: .current, language: .default, tasks: tasks, confirmations: []
+            )
+        }
+        func home() throws -> String {
+            JarvisWidgetPhrase.now(try XCTUnwrap(snapshot.home.value), language: .default)
+        }
+
+        refresh(.ok, at: now)
+        let factory = try XCTUnwrap(snapshot.factory.value)
+        XCTAssertEqual([factory.awaiting, factory.failed, factory.count(.waiting)], [1, 1, 1])
+        XCTAssertEqual(factory.tasks.map(\.status), [.awaiting, .failed, .waiting])
+        XCTAssertEqual(factory.tasks.map(\.action), [nil, .retry, .resume])
+        XCTAssertEqual(try home(), "1 needs you")
+
+        // Disconnected: the delivery copy is old, so what is built from it is marked old and keeps its numbers.
+        refresh(.offline, at: now.addingTimeInterval(60))
+        XCTAssertEqual(snapshot.factory.status, .offline)
+        XCTAssertEqual(snapshot.home.status, .offline)
+        XCTAssertEqual(try home(), "1 needs you")
+
+        refresh(.ok, at: now.addingTimeInterval(120))
+        XCTAssertEqual(snapshot.factory.status, .ok)
+        XCTAssertEqual(try home(), "1 needs you")
+
+        // Without any delivery copy the number is unknown: the last figures stay, and a first read shows none.
+        let lastFactory = snapshot.factory.value
+        snapshot.delivery = .init(status: .error)
+        snapshot.updateFactory(now: now, calendar: .current, language: .default, tasks: [], confirmations: [])
+        XCTAssertEqual(snapshot.factory, .init(status: .error, value: lastFactory))
+        var first = JarvisWidgetSnapshot(delivery: .init(status: .error))
+        first.updateFactory(now: now, calendar: .current, language: .default, tasks: tasks, confirmations: [])
+        XCTAssertNil(first.factory.value)
+        XCTAssertNil(first.home.value)
+        XCTAssertEqual(first.factory.status, .error)
+    }
+
+    func testFactoryAndHomeKeepTheCheckedTimeAndNeverReadAsQuietWhenNotCurrent() throws {
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0)))
+        let written = checkedAt.addingTimeInterval(60)
+        let current = JarvisWidgetBuilder.delivery(now: written, overviews: [value])
+        var partial = current
+        partial.isStale = true
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+
+        func check(
+            _ delivery: JarvisDeliveryWidgetData,
+            status: JarvisWidgetSnapshot.Section<JarvisDeliveryWidgetData>.Status = .ok,
+            after: TimeInterval = 120, line: String?
+        ) throws {
+            var snapshot = JarvisWidgetSnapshot(delivery: .init(status: status, value: delivery))
+            snapshot.updateFactory(now: written, calendar: utc, language: .default, tasks: [], confirmations: [])
+            XCTAssertEqual(snapshot.factory.value?.generatedAt, checkedAt)
+            let date = checkedAt.addingTimeInterval(after)
+            func entry(_ topic: JarvisWidgetTopic) -> JarvisWidgetEntry {
+                JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: topic, now: date).entries[0]
+            }
+
+            guard case .content(let home, let stale) = entry(.home).home else { return XCTFail("No Home figures") }
+            XCTAssertEqual(home.generatedAt, checkedAt)
+            XCTAssertEqual(stale, line != nil)
+            let age = JarvisWidgetPhrase.asOf(
+                home.generatedAt, isStale: stale, now: date, language: .default, calendar: utc
+            )
+            XCTAssertEqual(JarvisWidgetPhrase.decisionLine(home.approvals, asOf: age, language: .default), line)
+
+            // A current "nothing" is the empty state; an old one keeps its figures, marked old.
+            switch entry(.factory).factory {
+            case .empty: XCTAssertNil(line)
+            case .content(_, let factoryStale): XCTAssertEqual([factoryStale, line != nil], [true, true])
+            default: XCTFail("No Factory figures")
+            }
+        }
+
+        let old = "0 need you \u{00b7} As of 12:00"
+        try check(current, line: nil)
+        try check(current, status: .offline, line: old)
+        try check(partial, line: old)
+        try check(current, after: 31 * 60, line: old)
+    }
+
+    func testFailedAndPausedTasksNeverReadAsQuietAndAreCountedBeyondTheFiveRows() throws {
+        func factory(_ records: [FactoryTaskRecord]) -> JarvisFactoryWidgetData {
+            JarvisWidgetBuilder.factory(
+                now: checkedAt, calendar: .current, language: .default, tasks: records, confirmations: [],
+                decisions: JarvisDeliveryWidgetData(
+                    generatedAt: checkedAt, needsDan: 0, working: 0, queued: 0, done: 0, items: []
+                )
+            )
+        }
+        func line(_ data: JarvisFactoryWidgetData, asOf: String? = nil) -> String? {
+            JarvisWidgetPhrase.factoryAttention(data, asOf: asOf, language: .default)
+        }
+        let paused = try (1...6).map { try task("paused\($0)", state: "Paused") }
+        let crashed = try task("crashed", state: "NeedsAttention", ended: "\"crashed\"")
+
+        var data = factory(paused)
+        XCTAssertEqual(data.tasks.count, 5)
+        XCTAssertEqual(data.count(.waiting), 6)
+        XCTAssertEqual(line(data), "6 waiting")
+
+        data = factory(paused + [crashed])
+        XCTAssertEqual(line(data), "1 failed")
+        XCTAssertEqual(line(data, asOf: "As of 12:00"), "1 failed \u{00b7} As of 12:00")
+        data.awaiting = 2
+        XCTAssertEqual(line(data), "2 need you")
+        XCTAssertNil(line(factory([])))
+
+        // A snapshot stored before the total existed still decodes and counts its rows.
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(factory(paused))) as? [String: Any]
+        )
+        object["waiting"] = nil
+        let old = try JSONDecoder().decode(
+            JarvisFactoryWidgetData.self, from: JSONSerialization.data(withJSONObject: object)
+        )
+        XCTAssertNil(old.waiting)
+        XCTAssertEqual(line(old), "5 waiting")
+    }
+
+    func testAPullRequestWithFailedChecksIsFailedOnceAndAPassingOneStaysInReview() throws {
+        func factory(_ state: String, checks: String) throws -> JarvisFactoryWidgetData {
+            JarvisWidgetBuilder.factory(
+                now: checkedAt, calendar: .current, language: .default,
+                tasks: [try task("pr", state: state, checks: checks)], confirmations: [],
+                decisions: JarvisDeliveryWidgetData(
+                    generatedAt: checkedAt, needsDan: 0, working: 0, queued: 0, done: 0, items: []
+                )
+            )
+        }
+        func counts(_ data: JarvisFactoryWidgetData) -> [Int] {
+            [data.awaiting, data.failed, data.count(.waiting), data.review]
+        }
+        func attention(_ data: JarvisFactoryWidgetData) -> String? {
+            JarvisWidgetPhrase.factoryAttention(data, asOf: nil, language: .default)
+        }
+
+        let failed = try factory("Ready", checks: "failure")
+        XCTAssertEqual(counts(failed), [0, 1, 0, 0])
+        XCTAssertEqual(failed.tasks.map(\.status), [.failed])
+        XCTAssertEqual(failed.tasks.map(\.action), [nil])
+        XCTAssertEqual(attention(failed), "1 failed")
+        XCTAssertEqual(JarvisWidgetPhrase.factoryPullRequest(failed), "PR 57 \u{00b7} checks failed")
+        XCTAssertEqual(counts(try factory("Paused", checks: "failure")), [0, 1, 0, 0])
+
+        let passed = try factory("Ready", checks: "success")
+        XCTAssertEqual(counts(passed), [0, 0, 0, 1])
+        XCTAssertNil(attention(passed))
+        XCTAssertEqual(JarvisWidgetPhrase.factoryPullRequest(passed), "PR 57 \u{00b7} checks passed")
+    }
+
+    func testASnapshotWrittenBeforeTheDeliverySectionStillDecodes() throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoder.encode(JarvisWidgetSnapshot())) as? [String: Any]
+        )
+        object["delivery"] = nil
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let old = try decoder.decode(JarvisWidgetSnapshot.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(old.delivery.status, .loading)
+        XCTAssertNil(old.delivery.value)
+    }
+}

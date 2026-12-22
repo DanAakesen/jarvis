@@ -72,6 +72,22 @@ enum JarvisWidgetSamples {
         JarvisHomeWidgetData(generatedAt: now, approvals: 1, running: 2)
     }
 
+    /// One item that waits for Dan and two being worked, as the Delivery widget draws them.
+    static var delivery: JarvisDeliveryWidgetData {
+        JarvisDeliveryWidgetData(
+            generatedAt: now, needsDan: 1, working: 4, queued: 2, done: 3,
+            items: [
+                .init(id: 2688, title: "Factory project overview", tone: .needsDan,
+                      line: "Decide the priority and area labels", area: "Factory", priority: .high,
+                      stepsDone: 2, stepCount: 7, stepName: "PR open"),
+                .init(id: 2689, title: "Home layout", tone: .working, line: "Checks running",
+                      area: "iPhone", stepsDone: 3, stepCount: 7, stepName: "Checks"),
+                .init(id: 2686, title: "Windows integration", tone: .working, line: "Deploy is running",
+                      area: "Windows", stepsDone: 6, stepCount: 7, stepName: "Released"),
+            ]
+        )
+    }
+
     /// A made-up day around `now`: one meeting running, then a few later today and one tomorrow.
     static var agenda: JarvisAgendaWidgetData {
         let day = calendar.startOfDay(for: now)
@@ -94,12 +110,27 @@ enum JarvisWidgetSamples {
         ])
     }
 
+    /// The Home briefing as the widget keeps it: two messages in server order, the second expiring later.
+    static var homeBriefing: JarvisHomeBriefingWidgetData {
+        JarvisHomeBriefingWidgetData(
+            generatedAt: now, state: .ready, serverGeneratedAt: now,
+            entries: [
+                .init(id: "b1", revision: "r1", headline: "Your afternoon moves: board prep is at 16:30",
+                      highlights: ["Board prep at 16:30", "Leave by 14:20"], expiresAt: now.addingTimeInterval(2 * 3_600)),
+                .init(id: "b2", revision: "r1", headline: "Two approvals wait for you",
+                      highlights: ["Merge release PR", "Dependency update"], expiresAt: now.addingTimeInterval(6 * 3_600)),
+            ]
+        )
+    }
+
     static func entry(
         gym: JarvisWidgetViewState<JarvisGymWidgetData>? = nil,
         factory: JarvisWidgetViewState<JarvisFactoryWidgetData>? = nil,
         notes: JarvisWidgetViewState<JarvisNotesWidgetData>? = nil,
         home: JarvisWidgetViewState<JarvisHomeWidgetData>? = nil,
         agenda: JarvisWidgetViewState<JarvisAgendaWidgetData>? = nil,
+        briefing: JarvisWidgetViewState<JarvisHomeBriefingWidgetData>? = nil,
+        delivery: JarvisWidgetViewState<JarvisDeliveryWidgetData>? = nil,
         language: JarvisAppLanguage = .en
     ) -> JarvisWidgetEntry {
         var entry = JarvisWidgetEntry(
@@ -110,6 +141,8 @@ enum JarvisWidgetSamples {
             home: home ?? .content(Self.home, isStale: false)
         )
         entry.agenda = agenda ?? .content(Self.agenda, isStale: false)
+        entry.briefing = briefing ?? .content(Self.homeBriefing, isStale: false)
+        entry.delivery = delivery ?? .content(Self.delivery, isStale: false)
         // A populated gallery illustration; missing readings in real snapshots stay missing.
         switch entry.gym {
         case .loading: entry.composition = .loading

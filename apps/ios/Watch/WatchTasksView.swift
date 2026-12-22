@@ -34,6 +34,11 @@ struct WatchPersonalTaskEditor: View {
     private var editingTimeZone: TimeZone {
         source?.timeZone.flatMap(TimeZone.init(identifier:)) ?? .current
     }
+    /// Something entered and not yet saved, or a save on its way. The text fields report themselves; this also covers
+    /// a picker, a toggle or a choice changed on its own, which the draft shows as a difference from what the form opened with.
+    private var holdsWork: Bool {
+        savedResult == nil && (busy || draft.hasChanges(since: source, remindAtDue: remindAtDue))
+    }
     private var validationMessage: String? {
         if task != nil, remindAtDue,
            draft.fields.due == nil || draft.fields.time == nil || draft.fields.priority != .high {
@@ -46,10 +51,7 @@ struct WatchPersonalTaskEditor: View {
         self.task = task; self.saved = saved
         _source = State(initialValue: task)
         if let task {
-            var value = WatchTaskDraft(); value.mode = .manual
-            value.fields = .init(text: task.text, scope: task.scope, due: task.dueDate,
-                                 time: task.dueTime, priority: task.priority, notes: task.notes ?? "")
-            _draft = State(initialValue: value)
+            _draft = State(initialValue: WatchTaskDraft(editing: task))
             _customDue = State(initialValue: task.dueDate != nil)
             _includeTime = State(initialValue: task.dueTime != nil)
             _remindAtDue = State(initialValue: task.remindAtDue == true)
@@ -81,6 +83,7 @@ struct WatchPersonalTaskEditor: View {
         .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(busy)
         .watchDismissOnSignOut()
+        .watchKeepsOpen(.editing, when: holdsWork)
         .onChange(of: connection.signOutGeneration) { _, _ in
             storage = nil; draft = WatchTaskDraft(); failure = nil; refreshedSource = nil
         }
