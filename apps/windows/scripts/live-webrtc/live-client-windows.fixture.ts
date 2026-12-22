@@ -171,7 +171,7 @@ function makeTap(port: number, hostEntry?: HostEntry) {
   const injected: Frame[] = [];
   const order: string[] = [];
   const connects: Array<{ url: string; protocols: string[]; headers: Record<string, string> }> = [];
-  const sockets: Array<{ real: any; listeners: Array<(event: { data: unknown }) => void> }> = [];
+  const sockets: Array<{ real: any; dark?: boolean; listeners: Array<(event: { data: unknown }) => void> }> = [];
   let dropping: string | undefined;
   let lost = 0;
   const parse = (data: unknown) => JSON.parse(String(data)) as Frame;
@@ -179,9 +179,10 @@ function makeTap(port: number, hostEntry?: HostEntry) {
   const connect = (url: string, protocols: string[], headers: Record<string, string>) => {
     connects.push({ url, protocols: [...protocols], headers: { ...headers } });
     const real = connectVoiceWebSocket(`ws://127.0.0.1:${port}${new URL(url).pathname}`, protocols, headers);
-    const entry = { real, listeners: [] as Array<(event: { data: unknown }) => void> };
+    const entry = { real, dark: false, listeners: [] as Array<(event: { data: unknown }) => void> };
     sockets.push(entry);
     real.addEventListener('message', (event: { data: unknown }) => {
+      if (entry.dark) return;
       let frame = parse(event.data);
       if (dropping === frame.type) { dropping = undefined; lost += 1; return; }
       const bent = hostEntry !== undefined && frame.type === 'jarvis.live.entry';
@@ -203,9 +204,9 @@ function makeTap(port: number, hostEntry?: HostEntry) {
         const frame = parse(data);
         sent.push(frame);
         order.push(`frame:${String(frame.type)}`);
-        real.send(data);
+        if (!entry.dark) real.send(data);
       },
-      close(code?: number, reason?: string) { real.close(code, reason); },
+      close(code?: number, reason?: string) { if (!entry.dark) real.close(code, reason); },
       addEventListener(type: string, listener: (event: any) => void) {
         if (type === 'message') entry.listeners.push(listener);
         else real.addEventListener(type, listener);
@@ -224,6 +225,8 @@ function makeTap(port: number, hostEntry?: HostEntry) {
     forge(frame: Frame) { last().real.send(JSON.stringify(frame)); },
     /** SIMULATED: the connection goes. A clean close with a legal code: the socket cannot send a TCP reset. */
     loseSocket() { last().real.close(3000, 'rig'); },
+    /** SIMULATED: the line this socket is on goes dead. Nothing goes either way and neither side is told; a later socket works. */
+    goDark() { const entry = last(); entry.dark = true; cleanups.push(() => entry.real.close()); },
   };
 }
 
@@ -2348,7 +2351,7 @@ describe('Windows Live trial: the main and preload binding', () => {
 // UNVERIFIED here, because it needs a Chromium: the real RTCPeerConnection and getUserMedia, the <audio> playback, and the React hook (src/chat/useLiveTrialVoice.ts) around the controller.
 const CANDIDATE = 'a=candidate:1 1 udp 2130706431 192.0.2.7 9 typ host\r\n';
 type Track = { kind: string; enabled: boolean; stops: number; readyState?: string; stop(): void };
-function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gather?: boolean; video?: 'camera' | 'screen' } = {}) {
+function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gather?: boolean; video?: 'camera' | 'screen'; timers?: boolean } = {}) {
   const streams: Array<{ track: Track; getTracks(): Track[]; getAudioTracks(): Track[] }> = [];
   const pcs: any[] = [];
   const remote: Array<{ track: Frame; streams: unknown[] }> = [];
@@ -2357,10 +2360,13 @@ function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gath
   const late: Frame[] = [];
   const unavailable: Frame[] = [];
   const answered: Frame[] = [];
+  const statuses: string[] = [];
   const held = { offer: undefined as undefined | (() => void) };
   const counts = { ended: 0, versions: 100, cleared: 0 };
   class FakePc {
     iceGatheringState = options.gather ? 'gathering' : 'complete';
+    connectionState = 'new';
+    onconnectionstatechange: null | (() => void) = null;
     localDescription: { sdp: string } | null = null;
     ontrack: unknown = null;
     transceivers: Array<{ track?: Track; kind?: string; init: Frame }> = [];
@@ -2405,8 +2411,9 @@ function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gath
     openMicrophone: async () => { const opened = stream(); streams.push(opened); return opened; },
     createPeer: (opened: ReturnType<typeof stream>, picture?: Frame) => createLivePeer({ RTCPeerConnection: FakePc, stream: opened, onRemote: (track: Frame, handed: unknown[]) => { remote.push({ track, streams: handed }); }, after: c.w.clock.after, ...(picture ? { video: picture as never } : {}) }),
     video: { current: () => selected.feed },
+    ...(options.timers ? { after: c.w.clock.after } : {}),
     callbacks: {
-      patch: (values: Frame) => { patches.push(values); }, status: () => undefined, ended: () => { counts.ended += 1; },
+      patch: (values: Frame) => { patches.push(values); }, status: (text: string) => { statuses.push(text); }, ended: () => { counts.ended += 1; },
       // The shipped controls clear the notice with an empty message when a call begins; that is not a notice.
       error: (message: string) => { if (message) errors.push(message); else counts.cleared += 1; },
       late: (receipt: Frame) => { late.push(receipt); }, unavailable: (notice: Frame) => { unavailable.push(notice); }, answered: (found: Frame) => { answered.push(found); }, began: () => undefined,
@@ -2414,7 +2421,9 @@ function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gath
   });
   c.live.onEvent(controller.receive);
   return {
-    controller, streams, pcs, remote, patches, errors, late, unavailable, answered, held, counts, selected, makeFeed, replaced,
+    controller, streams, pcs, remote, patches, errors, late, unavailable, answered, statuses, held, counts, selected, makeFeed, replaced,
+    /** SIMULATED: what the newest call's media route says about itself. */
+    route(state: string) { const pc = pcs.at(-1); pc.connectionState = state; pc.onconnectionstatechange?.(); },
     /** A bare peer on its own fake microphone, for the rules of the peer itself. `timers` are the gathering waits it asked for. */
     peer() {
       const opened = stream();
@@ -2617,7 +2626,7 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     // REAL: the socket goes. Main is idle, so the page ends, once, and says so.
     w.tap.loseSocket();
     await until(() => !r.controller.active(), 'the call to end on the page');
-    expect({ errors: r.errors, ended: r.counts.ended, stopped: r.stopped(), closed: r.pcs[0].closed }).toEqual({ errors: [liveMessages.ended], ended: 1, stopped: true, closed: 1 });
+    expect({ errors: r.errors, ended: r.counts.ended, stopped: r.stopped(), closed: r.pcs[0].closed }).toEqual({ errors: [liveMessages.lost], ended: 1, stopped: true, closed: 1 });
     expect(r.patches.at(-1)).toMatchObject({ voice: false, voicePhase: 'idle', voiceText: null });
     expect(await r.controller.sendText(id(1), 'Too late')).toMatchObject({ status: 'refused' });
 
@@ -2644,6 +2653,89 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     next.controller.dispose();
     expect(next.stopped()).toBe(true);
     expectNoAuthority(w, r.patches, r.errors, next.patches, c.seen);
+  }, TEST_MS);
+
+  // SIMULATED dead network: the socket stays "open" to both sides and nothing crosses it, so only the manual clock ends a wait.
+  it('a dead line does not hold End or the next start: the microphone stops at once, an End the host never answered is said to be unconfirmed, and Dan can start again after one End or two', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c, { timers: true });
+    const begin = async () => {
+      expect(await r.controller.start()).toBe('live');
+      await until(() => r.voiceText() === 'ready', 'typed ready');
+    };
+
+    // Nobody starts again, so Dan is told that the end is not confirmed, after the transport's own two waits.
+    await begin();
+    w.tap.goDark();
+    r.controller.stop();
+    expect({ stopped: r.stopped(), active: r.controller.active(), errors: r.errors }).toEqual({ stopped: true, active: false, errors: [] });
+    await until(() => w.tap.sent.at(-1)!.type === 'jarvis.live.hangup', 'the hangup');
+    w.clock.advance(5000);
+    await until(() => w.tap.sent.at(-1)!.type === 'jarvis.live.end', 'the End behind the unanswered hangup');
+    w.clock.advance(3000);
+    await until(() => r.errors.length === 1, 'the unconfirmed End');
+    expect(r.errors).toEqual([liveMessages.confirm]);
+    expect(await c.live.state()).toMatchObject({ mode: 'idle' });
+
+    // One End, then Start at once: the start waits two seconds for the old End, not for both of the transport's waits.
+    await begin();
+    w.tap.goDark();
+    r.controller.stop();
+    const offers = r.offers().length;
+    const again = r.controller.start();
+    await quiet();
+    expect(r.offers()).toHaveLength(offers);
+    w.clock.advance(2000);
+    expect(await again).toBe('live');
+    await until(() => r.voiceText() === 'ready', 'typed ready after one End');
+
+    // End, Start, End, Start with the first End still unanswered: the newest start is not refused as "already running".
+    w.tap.goDark();
+    r.controller.stop();
+    const abandoned = r.controller.start();
+    r.controller.stop();
+    await begin();
+    w.clock.advance(2000);
+    expect(await abandoned).toBe('stopped');
+
+    // What the abandoned Ends had to say is never said over the newer call.
+    w.clock.advance(10_000);
+    await quiet();
+    expect({ active: r.controller.active(), errors: r.errors }).toEqual({ active: true, errors: [liveMessages.confirm] });
+    expect(await r.controller.sendText(id(1), 'Still here?')).toMatchObject({ status: 'accepted' });
+    expect(r.streams.slice(0, -1).every(opened => opened.track.stops > 0)).toBe(true);
+  }, TEST_MS);
+
+  // SIMULATED media route: the fake peer connection says what a real one would.
+  it('tells Dan when its own media route drops: reconnecting is shown, a failed route ends the call with the microphone off and the host told, and nothing starts again by itself', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c);
+    expect(await r.controller.start()).toBe('live');
+    await until(() => r.voiceText() === 'ready', 'typed ready');
+
+    r.route('connected');
+    r.route('disconnected');
+    expect(r.statuses.at(-1)).toBe('Reconnecting…');
+    r.controller.mute(true);
+    r.controller.mute(false);
+    expect(r.statuses.at(-1)).toBe('Reconnecting…');
+    r.route('connected');
+    expect(r.statuses.at(-1)).toBe('Listening');
+    expect(r.controller.active()).toBe(true);
+
+    r.route('failed');
+    expect({ errors: r.errors, ended: r.counts.ended, stopped: r.stopped(), closed: r.pcs[0].closed, active: r.controller.active() }).toEqual({ errors: [liveMessages.lost], ended: 1, stopped: true, closed: 1, active: false });
+    expect(r.patches.at(-1)).toMatchObject({ voice: false, voicePhase: 'idle' });
+    await until(() => w.harness.store.ended.length === 1, 'the conversation to end');
+    await quiet();
+    expect({ peers: r.pcs.length, offers: r.offers().length }).toEqual({ peers: 1, offers: 1 });
+
+    // A route that never came up says so instead.
+    expect(await r.controller.start()).toBe('live');
+    r.route('failed');
+    expect(r.errors).toEqual([liveMessages.lost, liveMessages.route]);
   }, TEST_MS);
 
   // The page half alone, on a stub of `jarvisLive` (SIMULATED: every host answer): which lines the list draws, which one a stop may name, and what each answer is allowed to say.

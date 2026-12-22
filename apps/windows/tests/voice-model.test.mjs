@@ -359,9 +359,9 @@ test("When another device takes the one Live call, this call ends with a plain n
   assert.equal(replaced.patches.at(-1).voice, false);
   // Without a notice channel the same words reach the error slot: the call never ends silently.
   assert.deepEqual((await liveCallThatEnds("replaced", { withNotice: false })).errors, [liveMessages.replaced]);
-  for (const reason of ["disconnected", "server_error"]) {
+  for (const [reason, said] of [["disconnected", liveMessages.lost], ["session_lost", liveMessages.lost], ["server_error", liveMessages.ended]]) {
     const other = await liveCallThatEnds(reason);
-    assert.deepEqual({ errors: other.errors, notices: other.notices, ended: other.ended }, { errors: [liveMessages.ended], notices: [], ended: 1 }, reason);
+    assert.deepEqual({ errors: other.errors, notices: other.notices, ended: other.ended }, { errors: [said], notices: [], ended: 1 }, reason);
   }
   for (const reason of ["end", "hangup", "signed_out"]) {
     const deliberate = await liveCallThatEnds(reason);

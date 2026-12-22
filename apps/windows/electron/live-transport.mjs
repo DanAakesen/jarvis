@@ -227,8 +227,8 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     for (const control of waiting) { control.cancel(); control.resolve(result); }
   }
 
-  /** The one terminal step. Whatever was waiting is settled, a typed message in flight is in doubt, and the renderer hears of the end once. */
-  function finish(current, reason) {
+  /** The one terminal step. Whatever was waiting is settled, a typed message in flight is in doubt, and the renderer hears of the end once, unless a newer call replaces it (`quiet`). */
+  function finish(current, reason, quiet = false) {
     if (current.finished) return;
     // A close or a lost socket while Dan's unshare waits for the host is the unshare that failed (the host closes 1011 for a revocation it could not confirm): the call ends visibly as that.
     const unsharing = current.unsharing;
@@ -239,16 +239,18 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     for (const cancel of [current.entryTimer, current.offerTimer, current.endTimer, unsharing?.cancel]) cancel?.();
     if (pending?.ws === current.ws) settleText({ status: "unconfirmed" });
     settleControls(current, { status: "unconfirmed" });
-    const result = { status: "ended", reason };
+    const result = { status: "ended", reason, ...unconfirmed(current) };
     current.phase = "ended";
     current.binding = undefined;
     const waiting = [current.starting, current.offering?.resolve, current.endResolve];
     current.starting = current.offering = current.endResolve = undefined;
     try { if (current.ws && current.ws.readyState <= 1) current.ws.close(1000, "Live ended"); } catch { /* the socket is gone already */ }
-    notify({ type: "live.ended", reason });
+    if (!quiet) notify({ type: "live.ended", reason });
     for (const resolve of waiting) resolve?.(result);
     unsharing?.resolve({ status: reason === "unshare_failed" ? "failed" : "closed", reason });
   }
+  /** Dan asked for the end and nothing from the host says it took it: no `ended`, no applied hangup, no closing handshake. */
+  const unconfirmed = current => (current.asked && !current.acknowledged ? { confirmed: false } : {});
   /** A frame this client cannot use ends the call: End goes first when a socket is open, so the host does not keep a call nobody holds. */
   function fail(current, reason) {
     try { if (current.ws?.readyState === 1) current.ws.send(JSON.stringify(endFrame())); } catch { /* closed below */ }
@@ -256,6 +258,8 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   }
 
   async function start() {
+    // A call Dan already asked to end never holds the next one back while its answer is awaited. The host replaces anything it still holds.
+    if (live() && (run.asked || run.ending)) finish(run, "end", true);
     if (live()) throw new Error(liveRefusals.running);
     const current = run = { n: ++calls, phase: "connecting", controls: new Map(), retained: new Map(), work: new Map(), lookups: new Map(), motion: createMotionLedger(), effectsRejected: 0, stale: 0, typedReady: false };
     const entered = new Promise(resolve => { current.starting = resolve; });
@@ -276,6 +280,8 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
 
   function onClose(current, ws, event) {
     if (current.ws !== ws || current.finished) return;
+    // 1006 is a line that dropped; any other code is the host's own closing handshake.
+    if (event.code !== 1006) current.acknowledged = true;
     finish(current, current.ending ? "end" : closeCodes.get(event.code) ?? "disconnected");
   }
 
@@ -361,6 +367,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (!ended) return;
     // `ended` names the call it ends; one about another grant is not about this one.
     if (ended.grantId !== undefined && current.binding && ended.grantId !== current.binding.grantId) return;
+    current.acknowledged = true;
     finish(current, ended.reason);
   }
 
@@ -644,6 +651,8 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const current = live();
     if (!current) return Promise.resolve({ status: "ended", reason: "end" });
     if (current.ending) return current.endPromise;
+    // A socket that never opened holds no call, so there is nothing the host has to confirm.
+    if (current.ws && current.ws.readyState !== 0) current.asked = true;
     const settled = closing(current, "end");
     // Nothing is stamped on this path, so End is possible before the entry, before the offer and before `ready`.
     if (current.ws?.readyState !== 1) { finish(current, "end"); return settled; }
@@ -666,9 +675,11 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const current = live();
     if (!current || current.ending) return end();
     if (current.phase !== "live" || !current.binding || (requestId !== undefined && !validRequestId(requestId))) return end();
+    current.asked = true;
     const result = await control(liveTypes.hangup, {}, requestId);
+    if (result.status === "applied") current.acknowledged = true;
     const still = live();
-    if (still !== current) return { status: "ended", reason: current.reason ?? "hangup" };
+    if (still !== current) return { status: "ended", reason: current.reason ?? "hangup", ...unconfirmed(current) };
     if (result.status === "applied" && !still.ending) return closing(still, "hangup");
     return end();
   }
