@@ -48,10 +48,10 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
  * lookup(path)                -> the authenticated GET of one press by its own id (/conversation/submissions/{id}); a response for 404, 409 and 503, a throw for a lost connection; absent without it
  * epoch()                     -> an opaque, synchronous name of the signed-in session, compared and never read: an answer that comes back after it changed settles nothing
  * origin, transport          the Live origin and the transport's own options (connect, timers)
- * windows                    `{ shared(captured), resolve(captured), revoke(tabId, grant), holds(tabId, grant) }`, for a tab Dan explicitly shared; absent means no share can be named (the offer is then exactly `{type, sdp}`):
+ * windows                    `{ shared(captured), resolve(captured), revoke(tabId, grant), holds(tabId, grant) }`; absent means no origin or share can be named (the offer is then exactly `{type, sdp}`):
  *                            `shared` -> `{ tabId, title }` of the tab THIS press shared (the composer's media intent, never the current focus) or nothing, synchronously; `resolve` -> `{ origin: {sessionId, surface,
  *                            tabId?}, grant? }` for that same capture, or throws; `revoke` releases a grant; `holds` says whether the browser panel still shares that tab under that grant (a port without it cannot share:
- *                            the call is the ordinary one). The trial calls `resolve` only for a share, and only when the entry advertised both `windowsContext` and `windowsUnshare` (a video share grants no tab). The returned `shareChanged()` is how the
+ *                            the call is the ordinary one). The trial calls `resolve` with no share when the entry advertised `windowsContext` (origin only), and for a share only when it also advertised `windowsUnshare` (a video share grants no tab). The returned `shareChanged()` is how the
  *                            panel's own stop reaches an open call (owner-service `voiceContextChanged`).
  */
 export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, epoch, windows, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
