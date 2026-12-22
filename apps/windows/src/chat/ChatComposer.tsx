@@ -12,7 +12,8 @@ import { currentFollowUp, forgetFollowUp, subscribeFollowUp } from "../home/brie
 import { ComposerBar } from "./ComposerBar";
 import { ComposerDock } from "./ComposerDock";
 import { VoiceBar } from "./VoiceBar";
-import { useVisualFeed } from "./useVisualFeed";
+import { NOT_SHARING, offeredSources, useVisualFeed } from "./useVisualFeed";
+import { inCall } from "./live-video";
 import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
 import { Button, IconButton } from "../design/Buttons";
@@ -64,7 +65,9 @@ export function ChatComposer({
     : state.voiceText === "reconnecting" ? "Voice is reconnecting. Your draft stays here." : state.voiceText === "waiting" ? refusals.waiting : state.voiceText === "briefing" ? refusals.briefing : state.micWait ? gateNotice : "";
   const voiceBlocked = inVoice && (state.voiceText !== "ready" || state.voiceSend === "sending");
   const [more, setMore] = useState(false);
-  const visual=useVisualFeed(false,state.liveShare?.state??null);
+  const liveShare=state.liveCall?state.liveShare??NOT_SHARING:null;
+  const liveSources=state.liveCall?state.liveVideo as ("camera"|"screen")[]|null:null;
+  const visual=useVisualFeed(false,liveShare);
   const [camera,setCamera]=useState(false);
   const picker=useRef<HTMLInputElement>(null);
   const pickerTicket=useRef<PickerTicket|undefined>(undefined);
@@ -85,6 +88,8 @@ export function ChatComposer({
   }
   const menu = useRef<HTMLDivElement>(null);
   const plus = useRef<HTMLButtonElement>(null);
+  // The choices a call offered are not left open after it ends.
+  useEffect(() => { if (!state.voice) setMore(false); }, [state.voice]);
   const dictating = state.input === "dictation";
   const text=dictating?chat.dictationText:state.draft;
   const wasDictating=useRef(false);
@@ -151,8 +156,12 @@ export function ChatComposer({
     }
     submit(text);
   };
-  // A Live call takes video only at its start (shared/live-voice.mjs): while one runs, the composer offers no source unless Dan stopped the call's video and may resume it.
-  const visualActions = state.liveCall && state.liveShare?.state !== "stopped" ? [] : visual.actions;
+  // "+" and the Voice stage offer camera and screen by one rule (`offeredSources`): on a Live call only where the call takes video, and from the start on a call whose host reserved it.
+  // A Realtime call takes nothing from here: a message typed into it carries no picture, and Jarvis asks for a frame only from the Voice stage's own share, so a choice made in "+" would
+  // show a preview that goes nowhere. A Live call still connecting (`inCall`) is not Realtime: a feed chosen then is offered to the call once it has started.
+  // A Live call has one capture at a time: while one is being asked for or running (from here or from the Voice stage), "+" offers no other one until it is stopped.
+  const realtimeCall=state.voice&&!state.liveCall&&!inCall();
+  const visualActions=realtimeCall||visual.busy?[]:offeredSources(visual.actions,liveShare,liveSources);
   const menuItems=[{ label: "Photos", Icon: Image },{ label: "Camera", Icon: Camera },{ label: "Files", Icon: File },...visualActions];
   function choose(label:string){
     setMore(false);
