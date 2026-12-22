@@ -38,6 +38,7 @@ import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.te
 import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFoundryService } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveSpokenReplies, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
 import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
@@ -5291,6 +5292,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const provider = simulatedProvider();
     const { auth, ownerSessions } = createAuth();
     const { logs } = options;
+    const clock = manualClock();
     const app = buildApp(config, logs
       ? createLogger({ logLevel: 'info' }, undefined, new Writable({ write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); } }))
       : createLogger({ logLevel: 'silent' }), {
@@ -5305,7 +5307,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         createLiveTrialModule({
           trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
           ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
-          clock: manualClock(),
+          clock,
         }),
         // The real Usage route, so a recorded call is read back the way a client reads it.
         ...(options.usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
@@ -5333,7 +5335,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
-    return { app, service, store, provider, device, sessionId, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
+    return { app, service, store, provider, device, sessionId, clock, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
   }
 
   it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
@@ -5414,9 +5416,13 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
 
     await until(() => provider.runs.length === 1, 'the spoken turn on the real executor');
-    expect(provider.runs[0]).toMatchObject({ messageId: '1', text: 'What is on my calendar today?' });
+    expect(provider.runs[0]).toMatchObject({ messageId: '2', text: 'What is on my calendar today?' });
     expect(JSON.stringify(provider.runs)).not.toContain('paraphrase');
-    expect(store.messages).toEqual([expect.objectContaining({ role: 'dan', text: 'What is on my calendar today?', sourceItemId: expect.stringMatching(/^live-spoken:[0-9a-f]{64}$/u) })]);
+    // What the model had said before he asked is in History as its own speech, ahead of his question.
+    expect(store.messages).toEqual([
+      expect.objectContaining({ role: 'jarvis', text: 'Hello Dan.', model: 'gpt-live-1.2' }),
+      expect.objectContaining({ role: 'dan', text: 'What is on my calendar today?', sourceItemId: expect.stringMatching(/^live-spoken:[0-9a-f]{64}$/u) }),
+    ]);
 
     provider.runs[0]!.finish('You have two meetings today, the first at ten.');
     await until(() => outputs().length === 1, 'the answer handed back to the model');
@@ -5424,18 +5430,219 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(String((outputs()[0]!.item as { output: string }).output)).toContain('two meetings');
     expect(provider.runs).toHaveLength(1);
     expect(store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
-    // PI's answer is stored once, after Dan's words, as PI's own result: never the model's speech ("Hello Dan."), never marked interrupted.
-    await until(() => store.messages.length === 2, 'PI\'s answer stored');
-    expect(store.messages[1]).toEqual({
-      id: '2',
+    // PI's answer is stored once, after Dan's words, as PI's own result, never marked interrupted.
+    await until(() => store.messages.length === 3, 'PI\'s answer stored');
+    expect(store.messages[2]).toEqual({
+      id: '3',
       sessionId: store.messages[0]!.sessionId,
       role: 'jarvis',
       text: 'You have two meetings today, the first at ten.',
       model: 'pi',
-      replyToTurnId: '1',
+      replyToTurnId: '2',
       sourceItemId: expect.stringMatching(/^live-answer:[0-9a-f]{64}$/u),
     });
     expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('stores what Jarvis said about what Dan shares once, when it ends: partial and repeated fragments add nothing and no PI turn runs', async () => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const say = (delta: string, start_ms: number, end_ms: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms, end_ms });
+    say('I can see a ', 1_000, 1_600);
+    say('red mug ', 1_600, 2_200);
+    say('red mug ', 1_600, 2_200);
+    say('on the desk.', 2_200, 3_000);
+    await quiet(200);
+    // Still being said: there is no partial message.
+    expect(store.messages).toEqual([]);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await until(() => store.messages.length === 1, 'the description stored');
+    expect(store.messages[0]).toEqual({
+      id: '1', sessionId: '1', role: 'jarvis', text: 'I can see a red mug on the desk.', model: 'gpt-live-1.2',
+      sourceItemId: expect.stringMatching(/^live-speech:[0-9a-f]{64}$/u),
+    });
+    expect(provider.runs).toEqual([]);
+  });
+
+  it('stores a PI answer once: only speech that repeats it word for word is skipped, and filler, descriptions and a file row stay', async () => {
+    const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall();
+    const say = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const hear = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const lines = () => store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`);
+    const settle = async () => { await quiet(200); clock.advance(LIVE_SPEECH_QUIET_MS); await quiet(200); };
+
+    hear('What is on my calendar?', 1_000);
+    service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 1_900, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    say('Let me check.', 2_000);
+    await quiet(200);
+    provider.runs[0]!.finish('Two meetings today. The first is the standup at nine.');
+    await until(() => store.messages.length === 3, 'the filler and the answer stored');
+    say('Right, here it is.', 3_000);
+    await settle();
+    say('I can see a red mug.', 8_000);
+    await settle();
+    say('Two meetings today.', 12_000);
+    await settle();
+    // A file he sends while the answer is being said: a row of his with no text.
+    await store.store.addMessage({ sessionId: '1', role: 'dan', text: '', model: null, sourceItemId: 'file-row' });
+    say('The first is the standup', 16_000);
+    await settle();
+    say('at nine.', 20_000);
+    await settle();
+    expect(lines()).toEqual([
+      'dan/-: What is on my calendar?',
+      'jarvis/gpt-live-1.2: Let me check.',
+      'jarvis/pi: Two meetings today. The first is the standup at nine.',
+      'jarvis/gpt-live-1.2: Right, here it is.',
+      'jarvis/gpt-live-1.2: I can see a red mug.',
+      'dan/-: ',
+    ]);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the typed turn');
+    provider.runs[1]!.finish('Nothing tomorrow.');
+    await until(() => commentary().length === 1, 'the answer written to Foundry');
+    say('Nothing tomorrow.', 24_000);
+    await settle();
+    // The typed turn stores its own answer, so what Jarvis says of it adds nothing.
+    expect(lines().slice(6)).toEqual(['dan/-: And tomorrow?', 'jarvis/-: Nothing tomorrow.']);
+
+    hear('What is this?', 27_000);
+    say('That is a mug.', 28_000);
+    await settle();
+    expect(lines().slice(8)).toEqual(['jarvis/gpt-live-1.2: That is a mug.']);
+    expect(provider.runs).toHaveLength(2);
+  });
+
+  it('keeps a short reply to Dan\'s new question even where it matches a PI answer just given, and stores nothing of those words', async () => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const say = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const hear = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const settle = async () => { await quiet(200); clock.advance(LIVE_SPEECH_QUIET_MS); await quiet(200); };
+    const ask = async (turn: number, words: string, answer: string, at: number) => {
+      const delegation = `delegation-${turn}`;
+      hear(words, at);
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.completed' } });
+      await until(() => provider.runs.length === turn, 'the spoken turn');
+      provider.runs[turn - 1]!.finish(answer);
+      await until(() => store.messages.some(message => message.model === 'pi' && message.text === answer), 'the answer stored');
+    };
+
+    await ask(1, 'Is the dentist booked?', 'Yes, it is on your calendar.', 1_000);
+    say('The dentist is all set.', 4_000);
+    await settle();
+    hear('Is the door closed?', 9_000);
+    say('Yes.', 10_000);
+    await settle();
+    await ask(2, 'And the light bill?', 'Your light bill reminder is on for Friday.', 20_000);
+    say('Your light bill reminder is', 22_000);
+    await settle();
+    hear('Is the lamp on or off?', 27_000);
+    say('On.', 28_000);
+    await settle();
+    expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
+      'dan/-: Is the dentist booked?',
+      'jarvis/pi: Yes, it is on your calendar.',
+      'jarvis/gpt-live-1.2: The dentist is all set.',
+      'jarvis/gpt-live-1.2: Yes.',
+      'dan/-: And the light bill?',
+      'jarvis/pi: Your light bill reminder is on for Friday.',
+      'jarvis/gpt-live-1.2: On.',
+    ]);
+    expect(provider.runs).toHaveLength(2);
+  });
+
+  it('keeps what Jarvis was saying when the call ends, and takes nothing that arrives after', async () => {
+    const { service, store, device, sessionId } = await startTrialCall();
+    const addMessage = store.store.addMessage.bind(store.store);
+    const inputs: Array<Parameters<typeof addMessage>[0]> = [];
+    (store.store as { addMessage: typeof addMessage }).addMessage = async input => { inputs.push(input); return addMessage(input); };
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'The screen shows a build error', start_ms: 0, end_ms: 900 });
+    await quiet(200);
+    device.end();
+    await until(() => store.messages.length === 1, 'the open speech stored');
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: ' on line ten.', start_ms: 900, end_ms: 1_500 });
+    await quiet();
+    expect(store.messages.map(message => message.text)).toEqual(['The screen shows a build error']);
+    // The conversation may already be closed by then; the real store refuses the write without this.
+    expect(inputs[0]).toMatchObject({ role: 'jarvis', allowEndedSession: true });
+  });
+
+  it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {
+    const logs: string[] = [];
+    const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall({ logs });
+    const addMessage = store.store.addMessage.bind(store.store);
+    const inputs: Array<Parameters<typeof addMessage>[0]> = [];
+    (store.store as { addMessage: typeof addMessage }).addMessage = async input => { inputs.push(input); return addMessage(input); };
+    const lines = () => store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Is the dentist booked?');
+    await until(() => provider.runs.length === 1, 'the typed turn');
+    provider.runs[0]!.finish('Yes, it is on your calendar.');
+    await until(() => commentary().length === 1, 'the answer written to Foundry');
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'The dentist is all set.', start_ms: 1_000, end_ms: 1_800 });
+    service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'Is the door closed?', start_ms: 5_000, end_ms: 5_800 });
+    await until(() => store.messages.length === 3, 'the first reply stored when Dan takes over');
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'Yes.', start_ms: 6_000, end_ms: 6_800 });
+    await quiet(200);
+    expect(store.messages).toHaveLength(3);
+
+    if (loss === 'connection_lost') {
+      service.closeSession(sessionId, 'connection_lost');
+    } else {
+      service.dropSideband(sessionId);
+      await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'degraded');
+    }
+    // Stored at the loss itself: the manual clock has not moved, so no quiet timer fired and the host has not given up yet.
+    await until(() => store.messages.length === 4, 'the open reply stored at the loss');
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+    if (loss === 'sideband_lost') {
+      for (let i = 0; i < 3; i += 1) service.failNextAttach(503);
+      await until(() => {
+        if (device.state() === 'between') return true;
+        clock.advance(250);
+        return false;
+      }, 'the epoch to end');
+    } else await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    await until(() => {
+      if (device.of('jarvis.live.ended').length === 1) return true;
+      clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+      return false;
+    }, 'session_lost');
+    expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost' })]);
+    await until(() => store.ended.length === 1, 'the conversation to end');
+    await quiet(200);
+    expect(lines()).toEqual([
+      'dan/-: Is the dentist booked?',
+      'jarvis/-: Yes, it is on your calendar.',
+      'jarvis/gpt-live-1.2: The dentist is all set.',
+      'jarvis/gpt-live-1.2: Yes.',
+    ]);
+    const replies = inputs.filter(input => input.sourceItemId?.startsWith('live-speech:'));
+    expect(replies.map(input => input.text)).toEqual(['The dentist is all set.', 'Yes.']);
+    expect(replies[1]).toMatchObject({ role: 'jarvis', allowEndedSession: true });
+    expect(logs.join('')).toContain('"msg":"voice.live_entry.speech_stored"');
+    expect(logs.join('')).not.toContain('all set');
+    expect(logs.join('')).not.toContain('door');
+    if (loss === 'sideband_lost') {
+      // The unreachable session's bounded cleanup runs on the manual clock; let it finish before the app closes.
+      await until(() => {
+        if (logs.join('').includes('voice.live_entry.orphan_unconfirmed') || logs.join('').includes('voice.live_entry.orphan_closed')) return true;
+        clock.advance(250);
+        return false;
+      }, 'the orphan cleanup');
+    }
   });
 
   it('stores PI\'s answer to a spoken question only while Dan\'s job is current, and keeps his next question after it in History', async () => {
@@ -5767,5 +5974,94 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d1')).toEqual({ status: 'words', text: 'Check my calendar.' });
     expect(words.read('d2')).toEqual({ status: 'words', text: 'And tomorrow? Please.' });
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
+  });
+
+  it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes one as a PI answer only where it repeats it', async () => {
+    const clock = manualClock();
+    const said: Array<{ text: string; voicesAnswer: boolean }> = [];
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push({ text: speech.text, voicesAnswer: speech.voices !== undefined }) });
+    const jarvis = (delta: string, start_ms: number) => replies.observe({ type: 'session.output_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const dan = (delta: string, start_ms: number) => replies.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const answer = () => replies.answered('Rain after noon. Take the blue umbrella.', async () => true);
+
+    jarvis('First ', 0);
+    dan('mm-hmm', 200); // over Jarvis: the sentence goes on
+    jarvis('thought.', 500);
+    jarvis('After a pause.', 3_000);
+    dan('Stop.', 4_000); // after Jarvis: his words end the message
+    jarvis('Okay,', 4_600);
+    replies.observe({ type: 'session.delegation.created', offset_ms: 5_200 }); // his request came before this speech: it stays open
+    expect(said).toHaveLength(2);
+    dan('What about Friday?', 4_700);
+    jarvis(' sure.', 5_100);
+    replies.observe({ type: 'session.delegation.created', offset_ms: 5_800 }); // his request came over it
+    expect(said.map(entry => entry.text)).toEqual(['First thought.', 'After a pause.', 'Okay, sure.']);
+
+    answer();
+    clock.advance(LIVE_SPEECH_VOICING_MS + 1);
+    jarvis('Rain after noon.', 7_500); // too long after the answer
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    answer();
+    jarvis('Blue umbrella.', 11_000); // two words, and not where the reading starts
+    dan('mm-hmm', 12_000); // does not end the reading
+    jarvis('the blue umbrella', 14_000); // three words from anywhere
+    answer();
+    jarvis('Rain after', 17_000); // as the answer begins
+    jarvis('NOON.', 20_000); // and goes on
+    jarvis('It will rain after noon.', 23_000); // not word for word
+    replies.lifecycle({ kind: 'ended' } as LiveLifecycleEvent);
+    jarvis('Rain after noon.', 23_000); // a new provider session: its own timeline, and no earlier answer
+    replies.end();
+    expect(said.slice(3)).toEqual([
+      { text: 'Rain after noon.', voicesAnswer: false },
+      { text: 'Blue umbrella.', voicesAnswer: false },
+      { text: 'the blue umbrella', voicesAnswer: true },
+      { text: 'Rain after', voicesAnswer: true },
+      { text: 'NOON.', voicesAnswer: true },
+      { text: 'It will rain after noon.', voicesAnswer: false },
+      { text: 'Rain after noon.', voicesAnswer: false },
+    ]);
+  });
+
+  it('takes speech after new words from Dan as a reply to him: after one word only three still repeat PI, after more none do', async () => {
+    const clock = manualClock();
+    const said: Array<[string, boolean]> = [];
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push([speech.text, speech.voices !== undefined]) });
+    const fragment = (side: 'input' | 'output', delta: string, start_ms: number) =>
+      replies.observe({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms: start_ms + 500 });
+    const jarvis = (delta: string, start_ms: number) => fragment('output', delta, start_ms);
+    const dan = (delta: string, start_ms: number) => fragment('input', delta, start_ms);
+    const settle = () => clock.advance(LIVE_SPEECH_QUIET_MS);
+    const answer = () => replies.answered('Yes, it is on your calendar.', async () => true);
+
+    answer();
+    jarvis('Yes, it is', 1_000);
+    settle();
+    dan('mm-hmm', 3_000);
+    jarvis('on', 4_000);
+    settle();
+    jarvis('on your calendar.', 8_000);
+    settle();
+
+    answer();
+    jarvis('Yes,', 12_000);
+    dan('Is the door open?', 12_100); // over a piece that had already begun
+    settle();
+    jarvis('It is.', 16_000);
+    settle();
+
+    answer();
+    jarvis('Yes.', 22_000);
+    dan('Is the window open?', 21_000); // said before it, delivered after it
+    settle();
+
+    expect(said).toEqual([
+      ['Yes, it is', true],
+      ['on', false],
+      ['on your calendar.', true],
+      ['Yes,', true],
+      ['It is.', false],
+      ['Yes.', false],
+    ]);
   });
 });

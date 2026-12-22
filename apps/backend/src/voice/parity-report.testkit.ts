@@ -469,9 +469,10 @@ export const channelDifferences: Rules = {
 };
 
 /**
- * What Live stores is PI's confirmed answer, once per answered turn (`live-entry-trial.ts`), never the speech GPT-Live makes of it. A turn that
- * did not answer (a failure, one stopped or replaced, or a verified read PI never wrote up, which the executor settles as `failed`) stores no
- * Jarvis message on Live, while Voice stores whatever the provider spoke. So the Live side is always the Voice side with some answers absent.
+ * Live stores PI's confirmed answer once per answered turn (`live-entry-trial.ts`), and GPT-Live's own speech as separate messages from its
+ * output transcript (`live-spoken-replies.ts`). These scenarios send no output transcript, so here the Live side is the Voice side with some
+ * answers absent: a turn that did not answer (a failure, one stopped or replaced, or a verified read PI never wrote up, which the executor
+ * settles as `failed`) has no Jarvis message unless Live says something, while Voice stores whatever the provider spoke.
  */
 const liveStoresAnswersOnly = (voice: readonly string[], live: readonly string[]): boolean =>
   live.length <= voice.length && live.every(text => voice.includes(text));
@@ -490,7 +491,7 @@ export const liveDifferences: Rules = {
     allowed: true, holds: ((voice: string[], live: string[]) => liveStoresAnswersOnly(voice, live)) as never,
   },
   'assistant messages stored: start with the spoken progress note': {
-    why: 'INTENTIONAL: a Live message is PI\'s own answer, so it never begins with a progress note GPT-Live spoke; Voice\'s stored transcript can',
+    why: 'INTENTIONAL: the answer message is PI\'s own, so it never begins with a progress note GPT-Live spoke (that note is a separate speech message); Voice\'s stored transcript can',
     allowed: true, holds: ((voice: boolean[], live: boolean[]) => live.length <= voice.length && live.every(value => !value)) as never,
   },
   'assistant stored model': {
@@ -516,7 +517,7 @@ export const liveDifferences: Rules = {
     allowed: true, holds: ((voice: boolean[], live: boolean[]) => live.length <= voice.length && live.every(value => !value)) as never,
   },
   'speech stored for turns that gave no answer': {
-    why: 'KNOWN GAP (Live): the failure GPT-Live speaks for a turn that gave no answer is the provider\'s speech, which Live never stores',
+    why: 'KNOWN GAP (Live): the failure GPT-Live speaks for a turn that gave no answer is stored only from its output transcript, which this synthetic provider does not send',
     allowed: true, holds: ((_voice: string[], live: string[]) => live.length === 0) as never,
   },
   'PI input carries the persona block': {
