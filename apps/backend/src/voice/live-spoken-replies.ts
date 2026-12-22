@@ -12,8 +12,10 @@
  * Messages are handed over in the order they started, so speech that began over Dan's follows his. Words of his that arrive after the
  * call ended, before Foundry's `session.closed`, are still taken: a sentence he was saying at the end waits for them.
  *
- * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at those bounds and,
- * when its text is exactly the request, gives back the stored message, so the request is in History once.
+ * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at those bounds and
+ * gives back the message that holds those fragments, even when it was saved before the tool call came and holds more than them, so
+ * the request is in History once. It goes by place on the timeline, never by text: the same words said twice stay two messages. A
+ * message is one request's only, and a new handoff ends the words of the one before it.
  *
  * Nothing links speech to a PI answer, so a message counts as that answer said aloud only when all of it repeats the answer word for
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
@@ -54,9 +56,10 @@ export interface LiveSpokenReplies {
   flush(): void;
   /**
    * A delegated request is Dan's words that start in [from, at): what he said before them is handed over as its own message. Returns
-   * the stored message of exactly `text`, resolving undefined when it could not be stored, or nothing when no message of his is it.
+   * the latest unclaimed message of his holding any of them, with `stored` resolving undefined when it could not be stored, or
+   * nothing when there is none.
    */
-  claim(from: number, at: number, text: string): Promise<string | undefined> | undefined;
+  claim(from: number, at: number): { readonly text: string; readonly stored: Promise<string | undefined> } | undefined;
   lifecycle(event: LiveLifecycleEvent): void;
   /** The grant ended: what was said is handed over, and only Dan's own late words are taken after it. */
   end(): void;
@@ -79,7 +82,9 @@ export function createLiveSpokenReplies(options: {
   let dan: LiveFragment[] = [];
   let heardAt = 0;
   let cancelHeard: (() => void) | undefined;
-  const heard: Array<{ readonly text: string; readonly start: number; stored?: Promise<string | undefined> }> = [];
+  const heard: Array<{ readonly text: string; readonly said: readonly LiveFragment[]; claimed?: boolean; stored?: Promise<string | undefined> }> = [];
+  // Where on the timeline Dan's latest handoff to the backend was made.
+  let handedOff = -1;
   // Messages that have ended, waiting until nothing that started before them is still being said.
   const held: Array<{ readonly start: number; readonly write: () => void }> = [];
   let ended = false;
@@ -98,10 +103,10 @@ export function createLiveSpokenReplies(options: {
     if (!dan.length) cancelHeard?.();
     const text = said.map(fragment => fragment.text).join('').trim();
     if (!text) return;
-    const message: (typeof heard)[number] = { text, start: said[0]!.start };
+    const message: (typeof heard)[number] = { text, said };
     heard.push(message);
     if (heard.length > HEARD_KEPT) heard.shift();
-    held.push({ start: message.start, write: () => { message.stored = options.heard(text); } });
+    held.push({ start: said[0]!.start, write: () => { message.stored = options.heard(text); } });
   };
 
   const hear = (fragment: LiveFragment): void => {
@@ -158,6 +163,13 @@ export function createLiveSpokenReplies(options: {
   return {
     observe: event => {
       if (event.type === 'session.delegation.created') {
+        const at = event.offset_ms;
+        if (typeof at === 'number' && at > handedOff) {
+          // Each handoff keeps its own words, so two late tool calls never need the same message.
+          closeDan(handedOff);
+          release();
+          handedOff = at;
+        }
         // Speech Dan has since talked over goes before his request; speech that began after his words stays open.
         if (open && open.start < danStart) close();
         return;
@@ -205,12 +217,13 @@ export function createLiveSpokenReplies(options: {
       if (answers.length > ANSWERS_KEPT) answers.shift();
     },
     flush,
-    claim: (from, at, text) => {
+    claim: (from, at) => {
       closeDan(from);
       closeDan(at);
-      const request = heard.find(message => message.text === text && message.start >= from && message.start < at);
-      release(request?.start ?? at);
-      return request?.stored;
+      const request = [...heard].reverse().find(message => !message.claimed && message.said.some(word => word.start >= from && word.start < at));
+      if (request) request.claimed = true;
+      release(request?.said[0]!.start ?? at);
+      return request?.stored && { text: request.text, stored: request.stored };
     },
     lifecycle: event => {
       if (ended) return;
@@ -220,6 +233,7 @@ export function createLiveSpokenReplies(options: {
         // The next provider session starts its own timeline.
         seen.clear();
         danStart = -1;
+        handedOff = -1;
         danWords.length = 0;
         answers.length = 0;
         heard.length = 0;

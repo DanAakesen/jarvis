@@ -76,7 +76,7 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *
  * A SPOKEN `ask_jarvis`. In Live the audio goes from the device straight to Foundry and the backend never hears it, so Dan's words are
  * the provider's own input transcript read from the call's sideband (`live-spoken-words.ts`, rule G1) and nothing else; the model's
- * paraphrase of the request is never used. The words are in History once as Dan's message (the message already stored for exactly them,
+ * paraphrase of the request is never used. The words are in History once as Dan's message (the message already stored that holds them,
  * below, or else one written for the request), pinned to the stop in view, and reach the same executor with that message id. With no
  * transcript on the session the model is told speech recognition is unavailable; with no words attributable to the delegation, to
  * repeat. PI's confirmed answer to that request is stored once, after it, as a Jarvis message with `model: 'pi'` and `replyToTurnId`
@@ -241,12 +241,14 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   // by another: the ask is abandoned before PI is called, the model stays silent, and the client is told (`stale`, `unavailable`).
   // Asks are serialized by the Live lane, so only one reads this at a time. The ask that was never dispatched leaves it for the next.
   let pending = context.homeBriefing;
+  // A saved message can hold more of Dan's words than PI was asked: follow-up context quotes the message its id names.
+  const savedWords = new Map<string, string>();
   const executor: VoiceToolExecutor = {
     execute: async run => {
       const { request: asked } = run;
       const isAsk = asked.tool === VOICE_TOOL_ASK_JARVIS;
       if (isAsk) {
-        history.record('dan', asked.turnId, asked.text);
+        history.record('dan', asked.turnId, savedWords.get(asked.messageId) ?? asked.text);
         history.stored('dan', asked.turnId, asked.messageId);
       }
       const card = isAsk ? pending : undefined;
@@ -406,14 +408,15 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const spoken = new Map<string, Promise<SpokenRequest>>();
   const storeSpoken = (delegationId: string, text: string): Promise<SpokenRequest> => {
     const view = context.acceptRequest();
-    // When History already takes exactly these words as a message of Dan's, that message is the request: never a second copy.
+    // When History already takes these words in a message of Dan's, that message is the request: never a second copy.
     const span = transcript.window(delegationId);
-    const claimed = span && replies.claim(span.from, span.at, text);
+    const claimed = span && replies.claim(span.from, span.at);
     const pending = (async (): Promise<SpokenRequest> => {
-      const held = await claimed;
-      if (held !== undefined) {
+      const held = await claimed?.stored;
+      if (claimed && held !== undefined) {
         context.signal.throwIfAborted();
         context.anchorRequest(held, view);
+        savedWords.set(held, claimed.text);
         return { text, messageId: held };
       }
       await writes;
