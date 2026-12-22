@@ -42,6 +42,8 @@ export interface PiVoiceTurn {
   readonly live?: PiVoiceLiveIdentity;
   readonly mail?: MailSnapshot;
   readonly homeBriefing?: import('../home/briefing.js').BriefingTurn;
+  /** What Dan sent into the Voice session; PI reads it as a Chat message's files. */
+  readonly attachments?: readonly import('../database/conversation-attachment-store.js').ConversationAttachmentContext[];
   /**
    * The authenticated owner request of this Voice connection. Only it lets `control_windows` act for a Windows-origin PI turn;
    * without it the tool refuses before dispatch. Bound for this message only and released when the turn ends.
@@ -434,6 +436,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.uiNavigationContext ? { uiNavigationContext: turn.uiNavigationContext } : {}),
           ...(fastPathNote ? { fastPathNote } : {}),
           ...(turn.homeBriefing ? { homeBriefing: turn.homeBriefing } : {}),
+          ...(turn.attachments ? { attachments: turn.attachments } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
           ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),
           ...(options.tool || turn.uiNavigationContext ? { onToolActivity } : {}),

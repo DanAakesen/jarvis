@@ -17,10 +17,12 @@ import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
   ConversationSubmissionReceivedError,
+  InvalidConversationAttachmentsError,
   type ConversationMessage,
   type ConversationSession,
   type ConversationStore,
 } from '../core/conversation-store.js';
+import type { ConversationAttachmentStore } from '../database/conversation-attachment-store.js';
 import { decideSubmission, decideTypedAnswer, decideUndispatched, typedAnswerSourceItemId, type SubmissionReceipt } from '../core/conversation-submissions.js';
 import { saveTypedAnswer, saveVoicePress, voicePressContext } from '../core/voice-press.js';
 import { registerNowRoutes } from '../core/now.js';
@@ -32,6 +34,7 @@ import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext, type LiveHomeBriefingPort, type LiveWindowsOriginPort } from './live-entry.js';
+import { createLiveConversationPhoto, createLivePhotos, LIVE_PHOTO_WINDOW_MS, type LivePhotoLook } from './live-photo.js';
 import { applyLiveObservation, summarizeLiveUsage, type LiveCallObservation, type LiveCallRow } from '../core/live-usage.js';
 import { connectLiveDevice, type LiveDevice } from './live-entry-client.testkit.js';
 import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.testkit.js';
@@ -117,6 +120,7 @@ interface FakeStore {
     readonly model?: string;
     readonly replyToTurnId?: string;
     readonly interrupted?: boolean;
+    readonly attachmentIds?: readonly string[];
     readonly submission?: { readonly owner: string; readonly id: string; readonly kind: string };
   }>;
   /** The next `createSession` waits until released. */
@@ -139,9 +143,50 @@ interface FakeStore {
   forgetReceipts(): void;
 }
 
+/** Chat's attachment store for synthetic uploads: an unused upload links to one message, and only the linked read finds it after that. */
+function createFakeFiles() {
+  type Row = { readonly contentType: string; readonly context: string; readonly status: 'ready' | 'failed'; linked: boolean; removed: boolean };
+  const rows = new Map<string, Row>();
+  const find = (owner: string, id: string, linked?: boolean) => {
+    const row = rows.get(id);
+    return owner === ownerId.toLowerCase() && row && !row.removed && (linked === undefined || row.linked === linked) ? row : undefined;
+  };
+  const metadata = (id: string, row: Row) => ({ id, name: 'private-name.jpg', contentType: row.contentType, size: 1_000, status: row.status });
+  return {
+    upload(context = 'A red mug on a desk.', contentType = 'image/jpeg', status: Row['status'] = 'ready'): string {
+      const id = `a0000000-0000-4000-8000-${String(rows.size + 1).padStart(12, '0')}`;
+      rows.set(id, { contentType, context, status, linked: false, removed: false });
+      return id;
+    },
+    // All or nothing, as the SQL transaction is.
+    link(ids: readonly string[]): boolean {
+      if (!ids.every(id => rows.get(id)?.linked === false)) return false;
+      for (const id of ids) rows.get(id)!.linked = true;
+      return true;
+    },
+    remove(id: string) { rows.get(id)!.removed = true; },
+    store: {
+      retentionDays: 30,
+      cleanupExpired: async () => 0,
+      getModelContext: async (owner: string, ids: readonly string[]) => ids.flatMap(id => {
+        const row = find(owner, id, false);
+        return row ? [{ ...metadata(id, row), context: row.context }] : [];
+      }),
+      read: async (owner: string, id: string) => {
+        const row = find(owner, id, true);
+        return row ? { ...metadata(id, row), content: row.context, offset: 0, nextOffset: null } : undefined;
+      },
+      readImageBytes: async (owner: string, id: string) => (find(owner, id) ? Buffer.from(`pixels of ${id}`) : null),
+    } as unknown as ConversationAttachmentStore,
+  };
+}
+type FakeFiles = ReturnType<typeof createFakeFiles>;
+
+const looked = async ({ image, question }: Parameters<LivePhotoLook>[0]) => `Looked at ${image.toString()} for: ${question}`;
+
 // Message ids are plain numbers, as in the SQL store: the work context orders owner messages by them. The receipt rules are the shared
 // ones (`core/conversation-submissions.ts`), applied in the SQL store's order, the way the storage owner's own tests do.
-function createFakeStore(): FakeStore {
+function createFakeStore(files?: FakeFiles): FakeStore {
   const created: FakeStore['created'] = [];
   const ended: FakeStore['ended'] = [];
   const messages: Array<FakeStore['messages'][number]> = [];
@@ -195,11 +240,13 @@ function createFakeStore(): FakeStore {
         if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
       }
       const id = String(messages.length + 1);
+      if (input.attachmentIds && !files?.link(input.attachmentIds)) throw new InvalidConversationAttachmentsError();
       messages.push({
         id,
         sessionId: input.sessionId,
         role: input.role,
         text: input.text,
+        ...(input.attachmentIds ? { attachmentIds: input.attachmentIds } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
         ...(input.interrupted ? { interrupted: true } : {}),
@@ -326,6 +373,8 @@ interface FakeStopLink {
 }
 
 interface HarnessOptions {
+  /** The server keeps attachments and can look at a photo; left out, it has neither. */
+  readonly photo?: { readonly files: FakeFiles; readonly look: LivePhotoLook };
   readonly enabled?: boolean;
   /** Give the host an in-memory usage store that folds each observation with the same `applyLiveObservation` the SQL store runs. */
   readonly usage?: boolean;
@@ -471,6 +520,7 @@ function simulatedProvider() {
     /** The two context notes PI was given for this turn, as Voice gives them. */
     readonly proactiveContext: string | undefined;
     readonly earlierTurns: string | undefined;
+    readonly attachments: unknown;
     readonly aborted: boolean;
     /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
     readonly homeBriefing: BriefingTurn | undefined;
@@ -502,6 +552,7 @@ function simulatedProvider() {
         text: input.text,
         proactiveContext: input.proactiveContext,
         earlierTurns: input.voiceConversationContext,
+        attachments: input.attachments,
         get aborted() { return signal.aborted; },
         homeBriefing: input.homeBriefing,
         carried: [],
@@ -526,7 +577,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
   const service = await startFakeFoundry();
   const ports = createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) });
   const clock = manualClock();
-  const store = createFakeStore();
+  const store = createFakeStore(options.photo?.files);
   const started: Started[] = [];
   const held = new Map<string, (answer: string) => void>();
   const cancels: Cancelled[] = [];
@@ -625,6 +676,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       ...(options.bindContext ? { bindContext: options.bindContext } : {}),
       ...(options.windowsOrigin ? { windowsOrigin: options.windowsOrigin } : {}),
       ...(options.homeBriefing ? { homeBriefing: () => options.homeBriefing } : {}),
+      ...(options.photo ? { photoLook: options.photo.look } : {}),
       ...(options.stopLink ? { stopLink: options.stopLink === 'throws' ? unbuildableStopLink : stopLink } : {}),
       bind: context => {
         binds.push(context);
@@ -712,6 +764,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
     auth,
     ownerSessions,
     conversationStore: store.store,
+    ...(options.photo ? { conversationAttachments: options.photo.files.store } : {}),
     piAgent: { warm: async () => undefined, async *stream() { yield 'unused'; } },
     modules,
     ...(options.classifier ? { reflexClassifier: options.classifier } : {}),
@@ -5214,6 +5267,136 @@ describe('Live entry: a lost socket is a lost call, not a lost conversation', ()
   });
 });
 
+describe('Live entry: Quick Photo, one still image Dan takes during the call', () => {
+  const sendPhoto = (device: LiveDevice, clientMessageId: string, attachmentId: string, extra: Readonly<Record<string, unknown>> = {}) =>
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.photo', clientMessageId, jarvisSessionId: device.binding()?.jarvisSessionId ?? '1', attachmentId, ...extra }));
+  const receipts = (device: LiveDevice) => device.of('jarvis.live.photo.receipt');
+  const notes = (harness: Harness, sessionId: string) =>
+    harness.service.received(sessionId).filter(frame => frame.type === 'session.thinking.append').map(frame => String(frame.content));
+  const forAsk = (harness: Harness, call: number, question = 'What is it?') => harness.binds[call]!.photo!.forAsk(question, new AbortController().signal);
+
+  it('refuses what is not a readable photo of his, storing and telling the model nothing, and keeps the call open', async () => {
+    const bare = await startHarness();
+    const without = bare.device();
+    await without.waitFor(() => without.state() === 'entry', 'the entry frame');
+    expect(without.of('jarvis.live.entry')[0]).not.toHaveProperty('photoVersion');
+
+    const files = createFakeFiles();
+    const document = files.upload('text', 'text/plain');
+    const unread = files.upload('', 'image/jpeg', 'failed');
+    const photo = files.upload();
+    const harness = await startHarness({ photo: { files, look: looked } });
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    expect(device.of('jarvis.live.entry')[0]).toMatchObject({ photoVersion: 1 });
+    sendPhoto(device, typedId(899), photo);
+    await device.waitFor(() => receipts(device).length === 1, 'the early refusal');
+    const call = await enter(harness, device);
+
+    sendPhoto(device, typedId(900), document);
+    sendPhoto(device, typedId(901), unread);
+    await device.waitFor(() => receipts(device).length === 3, 'the first refusals');
+    sendPhoto(device, typedId(902), 'a0000000-0000-4000-8000-000000000099');
+    sendPhoto(device, typedId(903), photo, { jarvisSessionId: '999' });
+    sendPhoto(device, typedId(904), photo, { video: true });
+    await device.waitFor(() => receipts(device).length === 6, 'the other refusals');
+
+    expect(receipts(device).map(frame => [frame.status, frame.reason]).sort()).toEqual([
+      ['rejected', 'attachment_unavailable'], ['rejected', 'conflict'], ['rejected', 'invalid'], ['rejected', 'not_a_photo'],
+      ['rejected', 'not_ready'], ['rejected', 'unreadable'],
+    ]);
+    expect(harness.store.messages).toEqual([]);
+    expect(notes(harness, call.sessionId)).toEqual([]);
+    expect(await forAsk(harness, 0)).toBeUndefined();
+    expect(device.state()).toBe('live');
+  });
+
+  it('saves a photo once, tells the model quietly that it is a still photo, and keeps it for a return to the conversation but not for a new call', async () => {
+    const files = createFakeFiles();
+    const attachmentId = files.upload();
+    const harness = await startHarness({ photo: { files, look: looked } });
+    const phone = { token: iphoneToken, path: '/voice/live' };
+    const first = harness.device(phone);
+    const call = await enter(harness, first);
+
+    sendPhoto(first, typedId(900), attachmentId);
+    await first.waitFor(() => receipts(first).length === 1, 'the receipt');
+    sendPhoto(first, typedId(900), attachmentId);
+    await first.waitFor(() => receipts(first).length === 2, 'the repeated receipt');
+    await quiet();
+    expect(receipts(first)).toEqual(Array(2).fill({ type: 'jarvis.live.photo.receipt', clientMessageId: typedId(900), status: 'accepted', attachmentId, messageId: '1' }));
+    expect(harness.store.messages).toEqual([expect.objectContaining({ sessionId: call.jarvisSessionId, role: 'dan', text: '', attachmentIds: [attachmentId] })]);
+    expect(notes(harness, call.sessionId)).toEqual([expect.stringMatching(/one still image, not video[^]*A red mug on a desk\./u)]);
+    expect(JSON.stringify(harness.service.received(call.sessionId))).not.toMatch(/private-name|pixels|a0000000/u);
+    expect(harness.service.received(call.sessionId).filter(frame => ['session.commentary.append', 'response.create', 'response.item.create'].includes(String(frame.type)))).toEqual([]);
+    expect(harness.started).toEqual([]);
+    expect(await forAsk(harness, 0)).toEqual([expect.objectContaining({ id: attachmentId, context: expect.stringContaining(`Looked at pixels of ${attachmentId} for: What is it?`) })]);
+
+    const before = harness.logged('voice.live_entry.ended');
+    first.close();
+    await until(() => harness.logged('voice.live_entry.ended') === before + 1, 'the call to end');
+    const second = harness.device(phone);
+    await second.waitFor(() => second.state() === 'entry', 'the entry frame');
+    second.offer(offerSdp(2), { resume: call.jarvisSessionId });
+    await second.waitFor(() => second.state() === 'live', 'jarvis.live.ready');
+    await until(() => harness.service.attached(harness.sid()) && notes(harness, harness.sid()).length === 1, 'the returned call told');
+    expect(await forAsk(harness, 1)).toEqual([expect.objectContaining({ id: attachmentId })]);
+    expect(harness.store.messages).toHaveLength(1);
+
+    second.end();
+    await closed(second);
+    const third = harness.device(phone);
+    const next = await enter(harness, third, 3);
+    await quiet();
+    expect(await forAsk(harness, 2)).toBeUndefined();
+    expect(notes(harness, next.sessionId)).toEqual([]);
+  });
+
+  it('says when it cannot look again, and drops a photo that is gone or older than its window', async () => {
+    const files = createFakeFiles();
+    const [removed, kept] = [files.upload(), files.upload()];
+    let now = 0;
+    const sent: Array<Record<string, unknown>> = [];
+    const told: string[] = [];
+    let session = 'fs-1';
+    const state = createLiveConversationPhoto();
+    const photos = createLivePhotos({
+      store: createFakeStore(files).store,
+      files: files.store,
+      look: async () => { throw new Error('vision is down'); },
+      ownerObjectId: ownerId,
+      conversation: () => '1',
+      state: () => state,
+      now: () => now,
+      send: frame => { sent.push(frame); },
+      saved: () => undefined,
+      model: () => ({ session, note: content => { told.push(content); return true; } }),
+      log: { info: () => undefined, warn: () => undefined },
+    });
+    const take = async (n: number, attachmentId: string) => {
+      photos.receive({ type: 'jarvis.live.photo', clientMessageId: typedId(n), jarvisSessionId: '1', attachmentId });
+      await photos.settled();
+      expect(sent.at(-1)).toMatchObject({ status: 'accepted', attachmentId });
+    };
+    const ask = () => photos.forAsk('What is it?', new AbortController().signal);
+
+    await take(1, removed);
+    files.remove(removed);
+    expect(await ask()).toBeUndefined();
+
+    await take(2, kept);
+    expect(await ask()).toEqual([expect.objectContaining({ id: kept, context: expect.stringContaining('A fresh look at the photo was not possible') })]);
+
+    now = LIVE_PHOTO_WINDOW_MS + 1;
+    session = 'fs-2';
+    photos.announce();
+    await photos.settled();
+    await quiet();
+    expect(await ask()).toBeUndefined();
+    expect(told).toHaveLength(2);
+  });
+});
+
 describe('Live entry: the ordinary Realtime route is neither read nor changed', () => {
   it('keeps /voice open and quiet while Live is entered and ended, and Live never ends the Realtime conversation', async () => {
     const harness = await startHarness({ voice: true });
@@ -5286,9 +5469,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly shareCamera?: boolean;
     /** Home as the app has it, and the card the iPhone's offer names. */
     readonly briefing?: { readonly port: LiveHomeBriefingPort; readonly ref: unknown };
+    /** The app keeps attachments and can look at a photo. */
+    readonly photo?: { readonly files: FakeFiles; readonly look: LivePhotoLook };
   } = {}) {
     const service = await startFakeFoundry();
-    const store = createFakeStore();
+    const store = createFakeStore(options.photo?.files);
     const provider = simulatedProvider();
     const { auth, ownerSessions } = createAuth();
     const { logs } = options;
@@ -5303,11 +5488,13 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ...(options.proactiveRead ? { proactiveConversationContext: { read: options.proactiveRead } as never } : {}),
       ...(options.usageStore ? { usageStore: options.usageStore } : {}),
       ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
+      ...(options.photo ? { conversationAttachments: options.photo.files.store } : {}),
       modules: [
         createLiveTrialModule({
           trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
           ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
           clock,
+          ...(options.photo ? { photoLook: options.photo.look } : {}),
         }),
         // The real Usage route, so a recorded call is read back the way a client reads it.
         ...(options.usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
@@ -5337,6 +5524,33 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await until(() => service.attached(sessionId), 'the sideband');
     return { app, service, store, provider, device, sessionId, clock, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
   }
+
+  it('a Quick Photo goes to PI with Dan\'s spoken and typed follow-ups, with a fresh look at its pixels for his words', async () => {
+    const files = createFakeFiles();
+    const attachmentId = files.upload();
+    const { service, provider, device, sessionId } = await startTrialCall({ photo: { files, look: looked } });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.photo', clientMessageId: typedId(900), jarvisSessionId: device.binding()!.jarvisSessionId, attachmentId }));
+    await device.waitFor(() => device.of('jarvis.live.photo.receipt').length === 1, 'the receipt');
+    expect(provider.runs).toEqual([]);
+
+    service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'What colour is the mug?', start_ms: 100, end_ms: 900 });
+    service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 1_000, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    const withPhoto = (question: string) => [expect.objectContaining({
+      id: attachmentId,
+      contentType: 'image/jpeg',
+      context: expect.stringMatching(new RegExp(`still photo[^]*not video[^]*A red mug on a desk\\.[^]*Looked at pixels of ${attachmentId} for: ${question}`, 'u')),
+    })];
+    expect(provider.runs[0]).toMatchObject({ text: 'What colour is the mug?', attachments: withPhoto('What colour is the mug\\?') });
+    provider.runs[0]!.finish('It is red.');
+
+    device.sendTyped('Is anything next to it?');
+    await until(() => provider.runs.length === 2, 'the typed turn');
+    expect(provider.runs[1]).toMatchObject({ text: 'Is anything next to it?', attachments: withPhoto('Is anything next to it\\?') });
+  });
 
   it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
     const rows = new Map<string, LiveCallRow>();

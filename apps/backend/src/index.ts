@@ -61,6 +61,7 @@ import {
 } from './voice/relay.js';
 import { createVoiceFrameCaptioner } from './voice/iphone-vision.js';
 import { createLiveTrialModule, createLiveTrialPorts } from './voice/live-entry-trial.js';
+import { createLivePhotoLook } from './voice/live-photo.js';
 import {
   createFoundryMaiTranscriptionConnector,
   createFoundryRealtimeConnector,
@@ -1380,19 +1381,18 @@ try {
     visionWatch = new VisionWatchService(screenVisionModel, visionUsage, createConversationStore(database.pool));
     visionWatchModule = createVisionWatchModule(visionWatch);
   }
-  const voiceVision = screenVision && settingsStore
-    ? createVoiceFrameCaptioner({
-      frameStore,
-      screenVision,
-      readVisionSettings: async () => {
-        const settings = await readSettings(settingsStore, await modelCatalogue.read());
-        return {
-          model: settings.roles.vision.model,
-          reasoningEffort: settings.roles.vision.reasoningEffort,
-          limitUsd: settings.global.visionDailyBudgetUsd,
-        };
-      },
-    })
+  const readVisionSettings = settingsStore
+    ? async () => {
+      const settings = await readSettings(settingsStore, await modelCatalogue.read());
+      return {
+        model: settings.roles.vision.model,
+        reasoningEffort: settings.roles.vision.reasoningEffort,
+        limitUsd: settings.global.visionDailyBudgetUsd,
+      };
+    }
+    : undefined;
+  const voiceVision = screenVision && readVisionSettings
+    ? createVoiceFrameCaptioner({ frameStore, screenVision, readVisionSettings })
     : undefined;
   const voiceRelayModule = config.foundryProjectEndpoint && config.foundryVoiceDeploymentName && credential
     ? createVoiceRelayModule({
@@ -1724,6 +1724,7 @@ try {
     modules.push(createLiveTrialModule({
       trial: config.liveTrial,
       ports: createLiveTrialPorts({ projectEndpoint: config.foundryProjectEndpoint, credential }),
+      ...(screenVision && readVisionSettings ? { photoLook: createLivePhotoLook(screenVision, readVisionSettings) } : {}),
     }));
   }
   const budgetAlertStore = alertActivityStore;

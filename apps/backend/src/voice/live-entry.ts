@@ -28,6 +28,16 @@ import {
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
 import {
+  createLiveConversationPhoto,
+  createLivePhotos,
+  LIVE_PHOTO_TYPE,
+  LIVE_PHOTO_VERSION,
+  type LiveCallPhoto,
+  type LiveConversationPhoto,
+  type LivePhotoLook,
+  type LivePhotoStore,
+} from './live-photo.js';
+import {
   answeredFromTransport,
   createLiveTypedInput,
   type LiveTypedContext,
@@ -205,6 +215,9 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * `jarvis.voice.home_briefing {status: "bound" | "stale" | "unavailable"}` frame, so Dan's client shows the notice, because the model
  * says nothing about a withheld ask. This host chooses no wording and gives the model no instruction about the briefing.
  *
+ * One still photo. Where the server can keep and look at one, the entry frame says `photoVersion: 1` and a ready call takes
+ * `jarvis.live.photo` (see `live-photo.ts`). The photo belongs to the conversation, so a return keeps it and a new call has none.
+ *
  * What Dan shares. An offer that carries video (a camera or a shared tab) is refused `video_not_permitted` unless it declares
  * `share: "camera" | "screen"`, the ONE source Dan is explicitly sharing on THIS offer, or `reserveVideo: true`, the video section
  * he keeps in the offer with nothing shared so he can start a source later in the same call (the entry frame says
@@ -289,6 +302,8 @@ export interface LiveEntryBindContext {
    * none. The join resolves it again for the ask it binds it to, and says what happened through `report`.
    */
   readonly homeBriefing?: LiveHomeBriefing;
+  /** The still photo Dan sent into this conversation, for the asks that follow. */
+  readonly photo?: LiveCallPhoto;
 }
 
 /**
@@ -334,6 +349,11 @@ export interface LiveEntryHostOptions {
    */
   readonly homeBriefing?: () => LiveHomeBriefingPort | undefined;
   /**
+   * Looks at the one still photo Dan sends into a call (`jarvis.live.photo`, see `live-photo.ts`). Without it, or on a server that
+   * keeps no attachments, the entry frame says nothing about photos and a photo is refused `unavailable`.
+   */
+  readonly photoLook?: LivePhotoLook;
+  /**
    * The Windows stop link. `createLiveEntryModule` supplies one per grant on `app.workspaceCommands.windowsBrowser` unless it is given
    * another (`(binding, report) => linkWindowsStopsToLive(channel, binding, report)`); a host built directly has none unless it passes
    * one. Built once per grant and closed once when it ends.
@@ -364,6 +384,10 @@ export interface LiveEntryConnection {
   readonly workContext?: Pick<WorkContext, 'acceptRequest' | 'noteRequest'>;
   /** The authenticated request of this socket, handed to the join as it is. The entry itself reads nothing from it. */
   readonly request?: FastifyRequest;
+  /** The server's attachment store, where Dan's photo already is. Absent: it keeps none. */
+  readonly photos?: LivePhotoStore;
+  /** Tells Dan's other clients that History changed. */
+  readonly refresh?: () => void;
   readonly log: LiveEntryLog;
   readonly send: (frame: LiveFrame) => void;
   readonly close: (code: number, reason: string) => void;
@@ -528,6 +552,7 @@ interface LiveConversationRef {
   readonly owner: string;
   readonly scope: LiveTypedScope;
   readonly ownerSession: string | undefined;
+  readonly photo: LiveConversationPhoto;
 }
 
 // The conversation of a call whose socket was lost after the client learned its id. The call itself is gone (grant, transport, stop
@@ -628,6 +653,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let returned = false;
     // True once a `ready` went out: the client then knows the conversation and may return to it.
     let readySent = false;
+    // The conversation's photo: this call's own until it returns to a conversation that has one.
+    let photoState = createLiveConversationPhoto();
+    let modelSession: string | undefined;
+    const photoNotes = new Set<string>();
     // True when the call that replaces this one is taking its conversation over, so this call does not end it.
     let handedOver = false;
     const ownerKey = ownerObjectId.toLowerCase();
@@ -787,6 +816,35 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       try { connection.send(frame); } catch (error) { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.send_failed'); }
     };
 
+    const photos = createLivePhotos({
+      store,
+      files: connection.photos,
+      look: options.photoLook,
+      ownerObjectId,
+      conversation: () => (!finished && readySent ? own?.id : undefined),
+      state: () => photoState,
+      now: () => clock.now(),
+      send,
+      saved: () => { connection.refresh?.(); },
+      model: () => {
+        const active = transport;
+        const session = modelSession;
+        if (!active || session === undefined || finished) return undefined;
+        return {
+          session,
+          note: content => {
+            const eventId = `photo_${newId()}`;
+            const outcome = active.appendContext(content, eventId);
+            log.info({ outcome }, 'voice.live_entry.photo_notice');
+            if (outcome !== 'sent' && outcome !== 'queued') return false;
+            photoNotes.add(eventId);
+            return true;
+          },
+        };
+      },
+      log,
+    });
+
     // While a connect is in flight every frame about the call waits until its outcome frame is sent, so a frame about an epoch
     // never reaches the client before that epoch's `jarvis.live.ready`.
     const hold = (run: () => void) => {
@@ -890,6 +948,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       } else if (event.kind === 'reattach_failed') {
         const { kind, ...failure } = event;
         log.warn({ outcome: kind, ...failure }, 'voice.live_entry.sideband');
+      } else if (event.kind === 'context' && photoNotes.delete(event.eventId)) {
+        log.info({ outcome: event.status, epoch: event.epoch }, 'voice.live_entry.photo_notice');
       } else if (event.kind === 'ended') {
         const started = readyAt.get(event.epoch);
         if (started !== undefined) callSecondsOf.set(event.epoch, (clock.now() - started) / 1000);
@@ -934,6 +994,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const lifecycle = (event: LiveLifecycleEvent) => {
       logEpoch(event);
       if (finished) return;
+      if (event.kind === 'ready') {
+        modelSession = event.providerSessionId;
+        photos.announce();
+      }
       // Only these two end the whole call at once. Every other end of an epoch leaves it open for a new offer.
       if (event.kind === 'ended' && (event.reason === 'hangup' || event.reason === 'content')) {
         const reason = event.reason;
@@ -1081,7 +1145,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // A return takes the conversation before anything awaits, so a second return of it finds it taken.
         if (wanted !== undefined) {
           returned = true;
-          own = { id: wanted, owner: ownerKey, scope, ownerSession: connection.ownerSessionId };
+          // The conversation's photo comes back with it.
+          photoState = (source === 'active' ? slot.active?.conversation() : slot.retained)?.photo ?? photoState;
+          own = { id: wanted, owner: ownerKey, scope, ownerSession: connection.ownerSessionId, photo: photoState };
           conversation = Promise.resolve(wanted);
           if (source === 'retained') slot.retained = undefined;
         }
@@ -1097,7 +1163,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         }
         const jarvisSessionId = await conversation!;
         if (finished) return;
-        own = { id: jarvisSessionId, owner: ownerKey, scope, ownerSession: connection.ownerSessionId };
+        own = { id: jarvisSessionId, owner: ownerKey, scope, ownerSession: connection.ownerSessionId, photo: photoState };
         const minted: LiveCallGrant = {
           jarvisSessionId,
           grantId: newId(),
@@ -1128,6 +1194,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           windowsOrigin: windowsOriginNow,
           sharing: source => transport?.snapshot().sharing.includes(source) ?? false,
           ...(named ? { homeBriefing: { ref: named.briefing.ref, port: named.port, report: reportBriefing } } : {}),
+          photo: photos,
         });
         if (verified) {
           log.info({ scope, outcome: 'bound', why: verified.origin.grant ? 'shared_tab' : 'origin_only' }, 'voice.live_entry.windows_context');
@@ -1453,6 +1520,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           else finish('end');
         } else if (typeof type === 'string' && CONTROL_TYPES.has(type)) control(frame);
         else if (type === TYPED) typedInput(frame);
+        else if (type === LIVE_PHOTO_TYPE) photos.receive(frame);
         else finish('invalid');
       },
       socketClosed() {
@@ -1464,7 +1532,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       async shutdown() {
         finish('shutdown');
         await teardown;
-        await Promise.allSettled([...inFlight]);
+        await Promise.allSettled([...inFlight, photos.settled()]);
         // A create or an attach that ended after the first `settle` has started its closer by now.
         settle(transport);
         await idle();
@@ -1493,6 +1561,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
       ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
       ...(options.homeBriefing?.() ? { homeBriefingVersion: 1 } : {}),
+      ...(connection.photos && options.photoLook ? { photoVersion: LIVE_PHOTO_VERSION } : {}),
       shares: ['camera', 'screen'],
       reserveVideo: true,
     });
@@ -1571,6 +1640,8 @@ function registerLiveEntryRoute(app: LiveEntryApp, host: LiveEntryHost): void {
       store,
       workContext: app.workContext,
       request,
+      ...(app.conversationAttachments ? { photos: app.conversationAttachments } : {}),
+      refresh: () => { app.nowEventHub.publish({ type: 'refresh' }); },
       log,
       send: frame => {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));

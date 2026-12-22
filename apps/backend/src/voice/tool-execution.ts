@@ -296,6 +296,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         if (resolved === 'abandon') return abandoned;
         homeBriefing = resolved;
       }
+      const attachments = run.resolveAttachments ? await run.resolveAttachments(captureSignal) : undefined;
+      // The look at a photo takes seconds, in which the request can be stopped or replaced.
+      if (run.resolveAttachments && !run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);
       const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
@@ -320,6 +323,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         ...(voiceConversationContext ? { voiceConversationContext } : {}),
+        ...(attachments ? { attachments } : {}),
         startedAt,
       });
       let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;

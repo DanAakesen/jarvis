@@ -1,4 +1,5 @@
 import type { MailSnapshot } from '../google/mail-selection.js';
+import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { StopMotion } from '../core/work-context.js';
@@ -113,6 +114,8 @@ export interface VoiceToolRun {
    * Resolves the turn's briefing, or 'abandon' when the adapter has ended the turn itself.
    */
   resolveBriefing?(signal: AbortSignal): Promise<BriefingTurn | 'abandon'>;
+  /** What Dan sent into the session that this PI turn reads as a Chat message's files. Run just before the turn is handed over. */
+  resolveAttachments?(signal: AbortSignal): Promise<readonly ConversationAttachmentContext[] | undefined>;
 }
 
 export type VoiceToolOutput = Readonly<Record<string, unknown>>;

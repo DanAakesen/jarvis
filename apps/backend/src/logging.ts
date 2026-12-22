@@ -128,8 +128,8 @@ const ownerSessionEvents = new Set([
 
 // The experimental, opt-in Live trial host entry: a call opened, an offer answered, a call ended, the Foundry sideband dropping or
 // recovering, an epoch ending, Foundry's cumulative usage and its `session.closed`, a Foundry session the broker reported as orphaned
-// and how each attempt and its close ended, how a typed press and its answer were saved, what a device stop receipt came to, and the
-// stages of what Dan shares (shared, delegated, called, answered, spoken) as counts and fixed words.
+// and how each attempt and its close ended, how a typed press and its answer were saved, what a device stop receipt came to, the
+// stages of what Dan shares (shared, delegated, called, answered, spoken) as counts and fixed words, and what a Quick Photo came to.
 const liveEntryEvents = new Set([
   'voice.live_entry.opened', 'voice.live_entry.offer', 'voice.live_entry.ended', 'voice.live_entry.failed',
   'voice.live_entry.orphan_reported', 'voice.live_entry.orphan_attempt', 'voice.live_entry.orphan_closed',
@@ -141,7 +141,7 @@ const liveEntryEvents = new Set([
   'voice.live_entry.typed_undispatched', 'voice.live_entry.typed_undispatched_failed', 'voice.live_entry.typed_stop',
   'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech', 'voice.live_entry.proactive_context_unavailable',
   'voice.live_entry.windows_context', 'voice.live_entry.home_briefing', 'voice.live_entry.answer_stored', 'voice.live_entry.speech_stored',
-  'voice.live_entry.shared_view',
+  'voice.live_entry.shared_view', 'voice.live_entry.photo', 'voice.live_entry.photo_notice', 'voice.live_entry.photo_look',
 ]);
 
 const events = new Set([

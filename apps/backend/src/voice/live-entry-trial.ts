@@ -4,6 +4,7 @@ import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
 import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, systemLiveClock, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import type { LivePhotoLook } from './live-photo.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenReplies, type LiveSpeech } from './live-spoken-replies.js';
@@ -72,6 +73,9 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * for PI's reply), only while the job is still current: a lookup Dan stopped, a turn that was superseded, a failure and a call that
  * ended leave no answer. It is PI's result, not a transcript. Typed Send is unchanged (its answer is stored by the host).
  *
+ * A still photo Dan sends into the call (`live-photo.ts`) goes to PI with each ask while it is current, as a Chat message's file does,
+ * with Jarvis's vision description and a fresh look for that ask. The one new model text is the quiet note that says it arrived.
+ *
  * What Jarvis SAID (`live-spoken-replies.ts`): the provider's transcript of the model's own speech is stored as Jarvis messages with
  * the Live deployment as `model`, as Realtime stores its spoken replies, so a description of the camera or screen reaches Chat.
  * It is what the provider generated, never proof Dan heard it, so it is never marked heard or interrupted, starts no PI turn and
@@ -102,6 +106,8 @@ export interface LiveTrialModuleOptions {
   readonly ports: LiveFoundryTrialPorts;
   readonly clock?: LiveClock;
   readonly bounds?: LiveBounds;
+  /** Jarvis's vision for the one still photo of a call (`live-photo.ts`). Absent: Live takes none. */
+  readonly photoLook?: LivePhotoLook;
 }
 
 /** The part of the Azure credential this needs, so a test or another host can supply its own. */
@@ -194,9 +200,11 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       const card = isAsk ? pending : undefined;
       // The card went stale between the check just made and the gateway's own read of it: the turn fails before PI sees it.
       const late: { status?: 'stale' | 'unavailable' } = {};
+      const photo = isAsk ? context.photo : undefined;
+      const asking: VoiceToolRun = photo ? { ...run, resolveAttachments: signal => photo.forAsk(asked.text, signal) } : run;
       const forRun: VoiceToolRun = card
         ? {
-            ...run,
+            ...asking,
             resolveBriefing: async captureSignal => {
               const item = await card.port.resolve(card.ref, AbortSignal.any([captureSignal, AbortSignal.timeout(LIVE_BRIEFING_READ_MS)])).catch(() => 'unavailable' as const);
               if (captureSignal.aborted) return 'abandon';
@@ -217,7 +225,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
               card.report('bound');
             },
           }
-        : run;
+        : asking;
       const settlement = await askExecutor.execute(forRun);
       if (late.status) return { kind: 'abandoned' };
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && lookupEnd(settlement) === 'answered') {
@@ -415,6 +423,7 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         sessionConfig: sessionBody,
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.bounds ? { bounds: options.bounds } : {}),
+        ...(options.photoLook ? { photoLook: options.photoLook } : {}),
         bind: context => bindLiveWork(app, context, { deployment: options.trial.deployment, clock: options.clock ?? systemLiveClock }),
         // The database-backed usage store records each call's provider-reported seconds and closure (migration 0158); absent without a database.
         ...(app.usageStore ? { usage: app.usageStore } : {}),

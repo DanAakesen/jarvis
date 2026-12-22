@@ -4,6 +4,7 @@ import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
   ConversationSubmissionReceivedError,
+  InvalidConversationAttachmentsError,
   type ConversationMessage,
   type ConversationStore,
   type TypedAnswerResult,
@@ -191,6 +192,45 @@ export async function saveVoicePress(store: Pick<ConversationStore, 'addMessage'
     if (error instanceof ConversationSubmissionReceivedError) return { status: 'saved', saved: savedFrom(error.receipt) };
     if (error instanceof ConversationSubmissionConflictError) return { status: 'conflict', reason: error.reason };
     if (error instanceof ConversationSubmissionJoinError) return { status: 'join_refused', reason: error.reason };
+    throw error;
+  }
+}
+
+/**
+ * Saves the files Dan sent into a call as one message of his with no words, linked in the same transaction as its receipt, so a
+ * resend of the same ID finds it (`saved`) instead of storing it twice. `unavailable` covers a file that is gone, expired, already
+ * linked elsewhere or not the owner's: nothing is stored.
+ */
+export async function saveVoiceAttachments(
+  store: Pick<ConversationStore, 'addMessage'>,
+  press: Pick<VoicePress, 'owner' | 'id' | 'sessionId'> & { readonly attachmentIds: readonly string[]; readonly retentionDays: number },
+): Promise<Exclude<VoicePressSave, { readonly status: 'join_refused' }>> {
+  if (!UUID.test(press.owner) || !UUID.test(press.id) || !BIGINT_ID.test(press.sessionId) ||
+      press.attachmentIds.length === 0 || !press.attachmentIds.every(id => UUID.test(id))) {
+    throw new TypeError('Invalid voice attachment');
+  }
+  try {
+    const message = await store.addMessage({
+      sessionId: press.sessionId,
+      role: 'dan',
+      text: '',
+      model: null,
+      attachmentIds: [...press.attachmentIds],
+      attachmentOwnerObjectId: press.owner,
+      attachmentRetentionDays: press.retentionDays,
+      submission: {
+        owner: press.owner.toLowerCase(),
+        id: submissionKey(press.id),
+        kind: 'voice',
+        // Sorted, so a retry that lists the same files in another order is still the same send.
+        payloadHash: createHash('sha256').update(JSON.stringify({ kind: 'voice', attachmentIds: [...press.attachmentIds].sort() })).digest('hex'),
+      },
+    });
+    return message ? { status: 'stored', message } : { status: 'unavailable' };
+  } catch (error) {
+    if (error instanceof ConversationSubmissionReceivedError) return { status: 'saved', saved: savedFrom(error.receipt) };
+    if (error instanceof ConversationSubmissionConflictError) return { status: 'conflict', reason: error.reason };
+    if (error instanceof InvalidConversationAttachmentsError) return { status: 'unavailable' };
     throw error;
   }
 }
