@@ -1,4 +1,4 @@
-// Run with Electron while the Vite dev server is listening on port 5178 (npx vite --port 5178).
+// Run with Electron while the Vite dev server is listening on port 5178 (npx vite --port 5178), or on JARVIS_PREVIEW_PORT.
 // Renders Home's briefing widget against a counted synthetic server and checks: the single read, no read on any rotation,
 // plain-text rendering with exact highlights, the controls and their hiding, hover / explicit pause / reduced motion,
 // confirmed feedback written once, the expire-while-dismissing race, owner isolation, the quiet / unavailable / old / offline
@@ -68,7 +68,7 @@ const setup = (async () => {
         // In the grid, the widget sits where Home puts it: the page's own padding and rows, with two siblings under it.
         const sibling = (name, rows) => R.createElement('section', { key: name, className: 'jv-panel jv-widget', 'data-widget': name, style: { '--w': 12, '--rows': rows } }, R.createElement('div', { style: { padding: 14 } }, name));
         return R.createElement('div', { className: 'jv', style: { position: 'fixed', inset: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', background: 'var(--page)' } },
-            R.createElement('div', { className: 'jv jv-home-page' + (state.editing ? ' is-editing' : ''), style: state.grid ? { width: state.width, flex: 'none' } : { width: state.width, flex: 'none', padding: 16 } },
+            R.createElement('div', { className: 'jv jv-home-page' + (state.editing ? ' is-editing' : ''), 'data-account': state.account ?? '', style: state.grid ? { width: state.width, flex: 'none' } : { width: state.width, flex: 'none', padding: 16 } },
                 R.createElement('div', { className: 'jv-home' }, R.createElement('div', { className: 'jv-widgets jv-layout-grid' + (state.editing ? ' is-editing' : '') },
                     state.hidden ? null : R.createElement('section', { className: 'jv-widget jv-briefing', 'data-widget': 'briefing', 'aria-label': 'Home', style: state.grid ? { '--w': 24, '--rows': 4 } : { '--w': 24, '--rows': 4, height: state.height } },
                         R.createElement(BriefingWidget, {
@@ -173,12 +173,16 @@ const setup = (async () => {
                 talk: (() => { const t = q('.jv-briefing__talk'); return t ? { round: parseFloat(getComputedStyle(t).borderTopLeftRadius) >= t.getBoundingClientRect().width / 2 - .5, ring: getComputedStyle(t).boxShadow !== 'none' } : null; })(),
             };
         },
-        // Words of one owner that are on screen at any instant, caught as the page changes and every frame.
-        watch(words) {
-            const hits = new Set(), sample = () => { const text = document.body.innerText; for (const word of words) if (text.includes(word)) hits.add(word); };
-            const observer = new MutationObserver(() => { if (!arming) sample(); }); let arming = true; setTimeout(() => { arming = false; }, 0); observer.observe(document.body, { subtree: true, childList: true, characterData: true });
-            let on = true, first = true; const tick = () => { if (on) { if (!first) sample(); first = false; requestAnimationFrame(tick); } }; tick();
-            window.fxWatch = () => { on = false; observer.disconnect(); return [...hits]; };
+        // Words of the last owner that are on screen at any instant once the page is drawn for the next owner, caught as the page changes and every frame.
+        // Before that the last owner is still the one on screen, so those instants say nothing; arming after the page is drawn would be an empty check.
+        watch(words, owner) {
+            const drawn = () => document.querySelector('.jv-home-page')?.dataset.account === owner;
+            if (drawn()) throw new Error('The watch must be armed before the page is drawn for ' + owner);
+            const hits = new Set(); let samples = 0;
+            const sample = () => { if (!drawn()) return; samples++; const text = document.body.innerText; for (const word of words) if (text.includes(word)) hits.add(word); };
+            const observer = new MutationObserver(sample); observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+            let on = true; const tick = () => { if (on) { sample(); requestAnimationFrame(tick); } }; tick();
+            window.fxWatch = () => { on = false; observer.disconnect(); return { hits: [...hits], samples }; };
         },
         many(count) {
             const more = ['Dinner is booked.', 'The car is ready.', 'Rain tomorrow.', 'A parcel arrives.'].map((text, at) => make('m' + at, text, 'A short line of detail for this one.', [text.split(' ')[0]]));
@@ -208,7 +212,7 @@ const setup = (async () => {
 const check = async () => {
     const assert = require('node:assert/strict');
     const window = new BrowserWindow({ show: false, width: 1200, height: 420, useContentSize: true, webPreferences: { sandbox: true, backgroundThrottling: false } });
-    const load = async () => { await window.loadURL('http://127.0.0.1:5178/scripts/check-hooks.html'); await window.webContents.executeJavaScript('(' + setup.toString() + ')()'); };
+    const load = async () => { await window.loadURL('http://127.0.0.1:' + (process.env.JARVIS_PREVIEW_PORT || 5178) + '/scripts/check-hooks.html'); await window.webContents.executeJavaScript('(' + setup.toString() + ')()'); };
     const run = code => window.webContents.executeJavaScript('(async()=>{try{return await (' + code + ')}catch(e){throw new Error(e&&e.message||String(e))}})()');
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     async function until(expression, what) {
@@ -408,18 +412,22 @@ const check = async () => {
     await until('fx.lead()==="Other owner first."');
     await run('fx.click("Next message")');
     await until('fx.lead()==="Other owner second."');
-    await run('fx.watch(["Other owner","Their own words","More of theirs"])');
+    await run('fx.watch(["Other owner","Their own words","More of theirs"], "dan")');
     await run('fx.set({account:"dan"})');
     await until('fx.lead()==="Saturday has opened up."');
     await sleep(500);
-    assert.deepEqual(await run('window.fxWatch()'), [], 'back to the first owner: nothing of the other owner appeared, not even while leaving');
+    const toDan = await run('window.fxWatch()');
+    assert.deepEqual(toDan.hits, [], 'back to the first owner: nothing of the other owner appeared, not even while leaving');
+    assert.ok(toDan.samples > 0, 'back to the first owner: the page was looked at once it was drawn for them');
     await run('fx.click("Next message")');
     await until('fx.lead()==="Mia\u2019s R&D note & the <b>plan</b>"');
-    await run('fx.watch(["Saturday","Mia","sister","opened up","walk along"])');
+    await run('fx.watch(["Saturday","Mia","sister","opened up","walk along"], "other")');
     await run('fx.set({account:"other"})');
     await until('fx.lead()==="Other owner first."||fx.lead()==="Other owner second."');
     await sleep(500);
-    assert.deepEqual(await run('window.fxWatch()'), [], 'to the other owner: nothing of the first owner appeared, not even while leaving');
+    const toOther = await run('window.fxWatch()');
+    assert.deepEqual(toOther.hits, [], 'to the other owner: nothing of the first owner appeared, not even while leaving');
+    assert.ok(toOther.samples > 0, 'to the other owner: the page was looked at once it was drawn for them');
     await eq('fx.lead()', 'Other owner first.', 'a new owner starts at the first message');
     await run('fx.reset()');    pass('Hidden or unmounted: no read. A new owner reads for themselves and shows nothing of the last one');
 
