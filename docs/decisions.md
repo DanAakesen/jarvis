@@ -21,6 +21,22 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · End a stranded Live call ([#2720](https://github.com/DanAakesen/jarvis/pull/2720))
+
+Allow five seconds for a replacement session while a call remains open. Let pending lookups finish before ending with session_lost. Hang-up and server shutdown bypass this wait. Record the stage of a failed sideband connection. Only session.closed confirms provider closure.
+
+### 2026-12-22 · Keep missing decision data visible in Windows Factory ([#2721](https://github.com/DanAakesen/jarvis/pull/2721))
+
+When the decision lookup fails, show its status and Retry in the task panel even if the list is empty. Keep the last available decision and its age visible until fresh data arrives. Only an open decision makes that status red.
+
+### 2026-12-22 · Show incomplete Windows Live usage ([#2718](https://github.com/DanAakesen/jarvis/pull/2718))
+
+Show missing reports as unknown and direct users to All time for undated calls. Label elapsed time as a lower bound when a listed call lacks a duration. Only the newest 20 calls are listed, so earlier gaps may go undetected. Show local call times and UTC reporting periods.
+
+### 2026-12-22 · Date Live usage by wall clock ([#2714](https://github.com/DanAakesen/jarvis/pull/2714))
+
+Use wall time for reporting dates and a monotonic clock for elapsed time. Process uptime had placed calls in 1970, outside recent reports. Preserve old records without inferring dates or charges. Three regression tests reproduced the error. The fix passed 285 focused checks and SQL CI. Deploy 1247 accepted the reviewed tree.
+
 ### 2026-12-22 · Use one Windows Voice button ([#2711](https://github.com/DanAakesen/jarvis/pull/2711))
 
 Read the saved device model from the server at each start. If Live cannot start, explain why and leave the call stopped. Switching silently to Realtime would change the voice, cost and privacy expectations. Offline checks confirmed a refused Live start opened neither a call nor the microphone.

@@ -1110,6 +1110,10 @@ describe('Live entry: a dropped sideband, a stale reconnect and the orphan clean
     const second = harness.sid();
     expect(second).not.toBe(call.sessionId);
     await until(() => harness.service.attached(second), 'the second sideband');
+    // The new offer arrived in time: the wait it answered ends nothing.
+    harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
     device.end();
     await closed(device);
     await until(() => harness.closes(second) === 1, 'the second session to be closed');
@@ -1118,6 +1122,73 @@ describe('Live entry: a dropped sideband, a stale reconnect and the orphan clean
     expect(harness.closes(call.sessionId)).toBe(1);
     expect(harness.closes(second)).toBe(1);
     expect(harness.store.ended).toHaveLength(1);
+  });
+
+  it.each(['the sideband cannot be reattached', 'Foundry reports the connection lost'])(
+    'ends the whole call when %s and no new offer follows, so a new call can start',
+    async loss => {
+      const harness = await startHarness();
+      const device = harness.device();
+      const call = await enter(harness, device);
+      if (loss === 'Foundry reports the connection lost') harness.service.closeSession(call.sessionId, 'connection_lost');
+      else {
+        await dropped(harness, device, call.sessionId);
+        for (const delay of PROPOSED_LIVE_BOUNDS.reattachDelaysMs) await failedReattach(harness, delay);
+      }
+      await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs - 1);
+      await quiet();
+      expect(device.of('jarvis.live.ended')).toEqual([]);
+      expect(device.closedWith()).toBeUndefined();
+
+      harness.clock.advance(1);
+      await closed(device);
+      expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost', grantId: call.grantId })]);
+      await until(() => harness.store.ended.length === 1, 'the conversation to end');
+
+      // Nothing waits for Foundry to confirm the first session: the next call opens at once.
+      const next = harness.device();
+      const second = await enter(harness, next, 2);
+      expect(second.grantId).not.toBe(call.grantId);
+      expect(second.sessionId).not.toBe(call.sessionId);
+
+      // The unreachable session is never confirmed closed. Its cleanup gives up on its own without touching the new call.
+      if (loss === 'the sideband cannot be reattached') {
+        await until(() => {
+          if (harness.logged('voice.live_entry.orphan_unconfirmed') === 1) return true;
+          harness.clock.advance(250);
+          return false;
+        }, 'the unconfirmed orphan');
+        expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
+        expect(next.of('jarvis.live.ended')).toEqual([]);
+        expect(next.state()).toBe('live');
+      }
+    },
+  );
+
+  it('waits for work that outlives the lost session before it ends the call, and never stops it', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the provider turn');
+    harness.service.closeSession(call.sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+
+    for (let window = 0; window < 3; window += 1) harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+    expect(harness.cancels).toEqual([]);
+
+    harness.held.get('call-1')!('Your next meeting is at ten.');
+    await until(() => {
+      if (device.of('jarvis.live.ended').length === 1) return true;
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+      return false;
+    }, 'the call to end after the work');
+    expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost' })]);
+    expect(harness.cancels).toEqual([]);
   });
 
   it('keeps an old epoch out of the new call: its end arrives after the new ready and is stale, and its controls are refused', async () => {
@@ -2052,6 +2123,26 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(device.of('jarvis.live.work.finished').find(frame => frame.callId === 'call-1')).toMatchObject({ outcome: 'answered', delegationId: 'delegation-1' });
     expect(harness.cancels).toHaveLength(1);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+  });
+
+  it('a typed lookup still running is waited for when the session is lost, and its answer is kept before the call ends', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await typedRunning(harness);
+    harness.service.closeSession(call.sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await until(() => harness.logged('voice.live_entry.typed_answer') === 1, 'the answer to be stored');
+    await until(() => {
+      if (device.of('jarvis.live.ended').length === 1) return true;
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+      return false;
+    }, 'the call to end after the lookup');
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+    expect(harness.cancels).toEqual([]);
   });
 
   it('an answer that arrives after Dan\'s stop is never stored, voiced or announced, even from a turn that ignored its cancel', async () => {
