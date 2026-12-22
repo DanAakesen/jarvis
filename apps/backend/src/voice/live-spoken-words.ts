@@ -32,7 +32,7 @@ export interface LiveSpokenWords {
   read(delegationId: string): LiveSpokenWordsRead;
 }
 
-interface Fragment {
+export interface LiveFragment {
   readonly text: string;
   readonly start: number;
   readonly end: number;
@@ -42,7 +42,8 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const millis = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined);
 
-function fragmentOf(event: Readonly<Record<string, unknown>>): Fragment | undefined {
+/** One transcript fragment with a readable place on the session timeline; either side's event has this shape. */
+export function readLiveFragment(event: Readonly<Record<string, unknown>>): LiveFragment | undefined {
   const start = millis(event.start_ms);
   const end = millis(event.end_ms);
   if (typeof event.delta !== 'string' || start === undefined || end === undefined || end < start) return undefined;
@@ -50,17 +51,17 @@ function fragmentOf(event: Readonly<Record<string, unknown>>): Fragment | undefi
 }
 
 export function createLiveSpokenWords(): LiveSpokenWords {
-  const input: Fragment[] = [];
-  const output: Fragment[] = [];
+  const input: LiveFragment[] = [];
+  const output: LiveFragment[] = [];
   // The first `offset_ms` seen for a delegation stays its offset.
   const offsets = new Map<string, number>();
   return {
     observe: event => {
       if (event.type === 'session.input_transcript.delta') {
-        const fragment = fragmentOf(event);
+        const fragment = readLiveFragment(event);
         if (fragment) input.push(fragment);
       } else if (event.type === 'session.output_transcript.delta') {
-        const fragment = fragmentOf(event);
+        const fragment = readLiveFragment(event);
         if (fragment) output.push(fragment);
       } else if (event.type === 'session.delegation.created') {
         const id = record(event.delegation)?.id;
