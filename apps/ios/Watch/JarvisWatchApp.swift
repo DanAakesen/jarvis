@@ -20,7 +20,7 @@ struct JarvisWatchApp: App {
 }
 
 enum WatchRoute: String, Hashable {
-    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, homeMessage, nutrition, logLift
+    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, homeMessage, nutrition, logLift, logSession
     #if DEBUG
     case complications, logLiftComplication, taskDetail, taskEdit, personalNewTask, project, factoryNewTask, newLift
     #endif
@@ -66,6 +66,7 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=new-task") { path = [.factoryNewTask] }
         if arguments.contains("--watch-screen=project") { path = [.project] }
         if arguments.contains("--watch-screen=log-lift") { path = [.logLift] }
+        if arguments.contains("--watch-screen=log-session") { path = [.logSession] }
         if arguments.contains("--watch-screen=log-lift-complication") { path = [.logLiftComplication] }
         _path = State(initialValue: path)
         #endif
@@ -81,7 +82,7 @@ struct WatchRoot: View {
                     WatchStartChatView(
                         talk: { path = [.chat]; Task { await model.startVoice() } },
                         dictate: { path = [.chat]; pendingDictation = true },
-                        write: { path = [.chat] }
+                        openChat: { path = [.chat] }
                     )
                     .watchCaptureReady("start-chat")
                 case .menu:
@@ -102,6 +103,7 @@ struct WatchRoot: View {
                     WatchLiftCaptureView {
                         path.append(.chat); Task { await model.startVoice() }
                     }.watchCaptureReady("log-lift")
+                case .logSession: WatchSessionLogView().watchCaptureReady("log-session")
                 #if DEBUG
                 case .complications: WatchComplicationPreviewView().watchCaptureReady("complications")
                 case .logLiftComplication:
@@ -161,6 +163,7 @@ struct WatchRoot: View {
             path = []
             pendingDictation = false
             WatchLiftCaptureModel.shared.reset()
+            WatchSessionLogModel.shared.reset()
             WatchActiveWork.shared.reset()
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in

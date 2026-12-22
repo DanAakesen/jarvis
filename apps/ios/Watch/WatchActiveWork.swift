@@ -14,9 +14,15 @@ final class WatchActiveWork {
     enum Kind { case editing, capturing }
 
     private var holders: [UUID: Kind] = [:]
+    /// Cancel in the system input is never reported, so Write holds for a limited time, not until a callback.
+    private static let writingHold: TimeInterval = 600
+    private var writingUntil = Date.distantPast
 
-    var isEditing: Bool { holders.values.contains(.editing) }
+    var isEditing: Bool { holders.values.contains(.editing) || writingUntil > Date() }
     var isCapturing: Bool { holders.values.contains(.capturing) }
+
+    func writingBegan() { writingUntil = Date().addingTimeInterval(Self.writingHold) }
+    func writingEnded() { writingUntil = .distantPast }
 
     func set(_ kind: Kind, for token: UUID, active: Bool) {
         if active { holders[token] = kind } else { holders[token] = nil }
@@ -25,7 +31,7 @@ final class WatchActiveWork {
     func release(_ token: UUID) { holders[token] = nil }
 
     /// Sign-out tears every page down; nothing of the last account's work may hold the next one's glance.
-    func reset() { holders.removeAll() }
+    func reset() { holders.removeAll(); writingEnded() }
 }
 
 extension View {

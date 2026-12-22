@@ -439,10 +439,12 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         let epoch = generation
         let reply: WatchReply
         do {
-            let data = try await perform(request, client: client)
+            var partial: Bool?
+            let data = try await perform(request, client: client, partial: &partial)
             guard (data?.count ?? 0) <= WatchLimits.payloadBytes else { throw WatchFailure.failed }
             guard epoch == generation else { return .init(id: request.id, failure: .signInRequired) }
-            reply = .init(id: request.id, data: data, voicePipeline: request.action == .startVoice && request.flag == true ? true : nil)
+            reply = .init(id: request.id, data: data, voicePipeline: request.action == .startVoice && request.flag == true ? true : nil,
+                          partial: partial)
         } catch {
             if let known = error as? JarvisWatchTasksClientError, case .failure(let detail) = known {
                 reply = .init(id: request.id, taskError: detail)
@@ -467,7 +469,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         }
         return reply
     }
-    private func perform(_ r: WatchRequest, client: JarvisClient) async throws -> Data? {
+    private func perform(_ r: WatchRequest, client: JarvisClient, partial: inout Bool?) async throws -> Data? {
         let health = JarvisHealthClient(client: client)
         switch r.action {
         case .snapshot:
@@ -624,10 +626,10 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             } catch JarvisClientError.signInRequired { throw WatchFailure.signInRequired }
             catch { throw WatchTaskMutationFailure.unknown }
         case .workouts:
-            guard try await health.capabilities().availableSources.contains(JarvisHealthSource.workouts.rawValue) else { throw WatchFailure.healthUnavailable }
-            let period = JarvisHealthPeriod.make(.sevenDays)
-            let result = try await health.query(.init(source: .workouts, period: period, limit: 30))
-            return try encode(WatchHealthHistory.items(from: result))
+            let since = WatchTraining.listStart(now: Date())
+            let training = try await watchTraining(client: client).read(since: since)
+            if !training.complete { partial = true }
+            return try encode(WatchTraining.rows(training.entries))
         case .lifts:
             guard try await health.capabilities().availableSources.contains(JarvisHealthSource.lifts.rawValue) else { throw WatchFailure.healthUnavailable }
             let result = try await health.query(.init(source: .lifts, limit: 30))
@@ -635,6 +637,11 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         case .captureLift:
             guard let capture = r.liftCapture else { throw WatchFailure.invalidRequest }
             return try encode(try await health.captureLift(capture))
+        case .logWorkout:
+            guard let session = r.sessionInput else { throw WatchFailure.invalidRequest }
+            _ = try await health.createWorkout(session.workout)
+            await JarvisAppCache.invalidateAll(.health)
+            return nil
         case .saveLift:
             guard let data = r.data, let value = try? JSONDecoder().decode(WatchLiftInput.self, from: data), value.isValid else { throw WatchFailure.invalidRequest }
             if let id = r.itemID {
@@ -1048,17 +1055,25 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         }
         result.dailyKcal = try? await healthSum(store, type: .activeEnergyBurned, start: result.dayStart, end: now).reduce(0, +)
         result.weeklyKcal = try? await healthSum(store, type: .activeEnergyBurned, start: result.weekStart, end: now).reduce(0, +)
-        let workouts: [HKWorkout]? = try? await withCheckedThrowingContinuation { continuation in
-            store.execute(HKSampleQuery(sampleType: .workoutType(), predicate: HKQuery.predicateForSamples(withStart: result.weekStart, end: now), limit: 500, sortDescriptors: nil) { _, samples, error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: samples as? [HKWorkout] ?? []) }
-            })
-        }
-        // Empty HealthKit reads cannot distinguish permission denial from no samples.
-        if let workouts, !workouts.isEmpty {
-            result.gym = workouts.filter { [.traditionalStrengthTraining, .functionalStrengthTraining].contains($0.workoutActivityType) }.count
-            result.runs = workouts.filter { $0.workoutActivityType == .running }.count
+        if let training = try? await watchTraining(client: client).read(since: result.weekStart) {
+            // Partial counts would replace good ones on the Watch and drop a workout Apple Health could not give.
+            if training.complete {
+                let counts = WatchTraining.counts(training.entries, since: result.weekStart, now: now)
+                result.gym = counts.gym
+                result.runs = counts.runs
+            } else {
+                result.trainingIncomplete = true
+            }
         }
         return result
+    }
+    private func watchTraining(client: JarvisClient) -> WatchTraining {
+        let health = JarvisHealthClient(client: client)
+        return WatchTraining(
+            saved: JarvisManualWorkoutSource(client: health),
+            device: JarvisHealthKitWorkoutSource(requestsAccess: false),
+            synced: JarvisSyncedWorkoutSource(client: health)
+        )
     }
     func publishSnapshotIfReachable() async {
         await refreshDictationCredential()

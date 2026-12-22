@@ -33,6 +33,7 @@ public enum WatchDesignMetrics {
     public static let ringLine = 1.5
     /// A ring button that cannot be used is drawn at this strength.
     public static let disabledOpacity = 0.4
+    public static let pressedOpacity = 0.7
     public static let tickCircle = 20.0
     public static let tickLine = 2.0
     public static let iconSmall = 12.0
@@ -41,13 +42,24 @@ public enum WatchDesignMetrics {
     // MARK: Glance
 
     /// The glance at the top of Home: the large time over the orb, the briefing, then the steps and the tasks.
-    public static let glanceOrb = 130.0
-    /// The time's box; the orb is centred on it and may be larger.
-    public static let glanceTimeHeight = 70.0
+    /// All of it belongs on the first screen, so a smaller screen or larger text takes the next set of sizes down.
+    public struct GlanceFit: Equatable, Sendable {
+        public let gap: Double
+        /// The time's box; the orb is centred on it and may be larger. The digits keep their size.
+        public let timeHeight: Double
+        public let orb: Double
+        public let graphHeight: Double
+        public let briefingLines: Int
+
+        public static let regular = GlanceFit(gap: WatchDesignMetrics.gap, timeHeight: 70, orb: 130,
+                                              graphHeight: 34, briefingLines: 2)
+        public static let compact = GlanceFit(gap: 4, timeHeight: 50, orb: 112, graphHeight: 22, briefingLines: 2)
+        public static let tight = GlanceFit(gap: 2, timeHeight: 48, orb: 100, graphHeight: 18, briefingLines: 1)
+    }
+
     public static let glanceOrbOpacity = 0.9
     /// Always On: the orb is a still and this much of its strength.
     public static let glanceOrbDimmedOpacity = 0.35
-    public static let glanceGraphHeight = 34.0
     public static let glanceGraphLine = 1.5
     /// The cumulative graph's fill under the line, as a share of the accent.
     public static let glanceGraphFill = 0.2
@@ -56,7 +68,6 @@ public enum WatchDesignMetrics {
     public static let glanceRingLine = 2.5
     /// The thin line between the steps and the tasks.
     public static let glanceDividerHeight = 38.0
-    public static let glanceBriefingLines = 2
 
     // MARK: Home rows
 
@@ -75,8 +86,6 @@ public enum WatchDesignMetrics {
 
     // MARK: Colour strengths
 
-    /// The accent over black behind the "Now" card.
-    public static let accentTint = 0.22
     /// The critical colour over black behind End and the not-sent mark.
     public static let criticalTint = 0.30
 

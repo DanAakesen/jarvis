@@ -4,12 +4,18 @@ import SwiftUI
 
 /// Workouts and Lifts: the latest rows the iPhone holds. A lift opens its editor; a workout opens its facts.
 struct WatchHealthList: View {
+    private struct Listing {
+        let rows: [[String: JSONValue]]
+        var incomplete = false
+    }
+
     var lifts: Bool
     @EnvironmentObject private var connection: WatchConnection
-    @StateObject private var loader = WatchLoader<[[String: JSONValue]]>()
+    @StateObject private var loader = WatchLoader<Listing>()
     @State private var showAdd = false
 
-    private var rows: [[String: JSONValue]] { loader.value ?? [] }
+    private var rows: [[String: JSONValue]] { loader.value?.rows ?? [] }
+    private var incomplete: Bool { loader.value?.incomplete == true }
     /// A row keeps its place by the id the iPhone gave it, so a reload that reorders the list cannot hand an open editor another lift.
     private var keyedRows: [(key: String, row: [String: JSONValue])] {
         rows.enumerated().map { index, row in (row["id"]?.stringValue ?? "row-\(index)", row) }
@@ -20,10 +26,15 @@ struct WatchHealthList: View {
             hasLoaded: loader.value != nil, isEmpty: rows.isEmpty, isLoading: loader.isLoading, failure: loader.failure,
             empty: lifts
                 ? .empty("No lifts recorded", message: "Log a lift and it appears here.", icon: .dumbbell)
+                : incomplete
+                ? .empty("Workouts not read", message: "Unlock your iPhone so Apple Health can be read.", icon: .figureRun)
                 : .empty("No workouts this week", message: "Workouts from the last 7 days appear here.", icon: .figureRun),
             reload: { await load() },
             clear: { loader.clear(); showAdd = false }
         ) {
+            if incomplete {
+                WatchNote(text: "Apple Health could not be read; workouts may be missing. Unlock iPhone.", kind: .caution)
+            }
             ForEach(keyedRows, id: \.key) { keyed in
                 let row = keyed.row
                 if lifts {
@@ -57,6 +68,13 @@ struct WatchHealthList: View {
         .sheet(isPresented: $showAdd) {
             NavigationStack { WatchLiftEditor { Task { await load() } } }
         }
+        .task(id: incomplete) {
+            // Ask again until the iPhone is unlocked and can read Apple Health.
+            while incomplete && !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                if connection.reachable && !connection.isSignedOut { await load() }
+            }
+        }
         .task {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--watch-screen=new-lift") { showAdd = true }
@@ -68,7 +86,7 @@ struct WatchHealthList: View {
         WatchRow {
             HStack(spacing: WatchDesignMetrics.gap) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(workoutName(row)).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(2)
+                    Text(WatchTraining.name(row)).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(2)
                     if let seconds = row["duration_seconds"]?.numberValue {
                         Text("\(Int(seconds / 60)) min").watchType(.small).foregroundStyle(WatchColor.inkMuted)
                     }
@@ -106,13 +124,15 @@ struct WatchHealthList: View {
         return "\(weight) kg · \(reps) × \(sets)"
     }
 
-    private func workoutName(_ row: [String: JSONValue]) -> String {
-        JarvisHealthLocalization.workoutName(row["workout_type"]?.stringValue, language: .en)
-    }
-
     private func load() async {
         await loader.load {
-            let result: [[String: JSONValue]] = try await connection.load(lifts ? .lifts : .workouts)
+            let result: Listing
+            if lifts {
+                result = Listing(rows: try await connection.load(.lifts))
+            } else {
+                let list = try await connection.loadWorkouts()
+                result = Listing(rows: list.rows, incomplete: list.incomplete)
+            }
             #if DEBUG
             WatchPreview.captureReady(lifts ? "lifts" : "workouts")
             #endif
@@ -127,7 +147,7 @@ struct WatchWorkoutDetail: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                Text(JarvisHealthLocalization.workoutName(row["workout_type"]?.stringValue, language: .en))
+                Text(WatchTraining.name(row))
                     .watchType(.headline).foregroundStyle(WatchColor.ink)
                 if let start = row["start_at"]?.stringValue ?? row["workout_date"]?.stringValue {
                     WatchFactRow(label: "Started", value: JarvisHealthLocalization.formattedDateTime(start, language: .en))
