@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Date Live usage by wall clock ([#2714](https://github.com/DanAakesen/jarvis/pull/2714))
+
+Use wall time for reporting dates and a monotonic clock for elapsed time. Process uptime had placed calls in 1970, outside recent reports. Preserve old records without inferring dates or charges. Three regression tests reproduced the error. The fix passed 285 focused checks and SQL CI. Deploy 1247 accepted the reviewed tree.
+
 ### 2026-12-22 · Use one Windows Voice button ([#2711](https://github.com/DanAakesen/jarvis/pull/2711))
 
 Read the saved device model from the server at each start. If Live cannot start, explain why and leave the call stopped. Switching silently to Realtime would change the voice, cost and privacy expectations. Offline checks confirmed a refused Live start opened neither a call nor the microphone.
