@@ -1,5 +1,5 @@
 // The task page when its decision report fails or is old: it says so, keeps saying so through a retry and clears on recovery.
-// Needs `npm run dev` (JARVIS_PREVIEW_PORT for another port). DECISION_SHOTS=<folder> saves pictures.
+// An awaiting-test issue is a blue test, not a red decision. Needs `npm run dev` (JARVIS_PREVIEW_PORT for another port). DECISION_SHOTS=<folder> saves pictures.
 const { app, BrowserWindow } = require('electron');
 const assert = require('node:assert/strict');
 const { mkdtempSync, writeFileSync } = require('node:fs');
@@ -17,7 +17,8 @@ const setup = async () => {
     const { sampleOverview } = await import('/src/factory/overview.ts');
     const { previewDelivery } = await import('/src/factory/delivery.ts');
     // The decision report answers as ok, stale (the server could not refresh it) or fail; hold keeps it pending until released.
-    let mode, root, held = [];
+    // testing labels #42 as awaiting a test, or makes the labels unreadable.
+    let mode, root, held = [], testing = false;
     window.jarvisWindow = {
         async workspace(operation, input) {
             if (operation === 'factoryOverview') {
@@ -27,7 +28,12 @@ const setup = async () => {
             }
             if (operation === 'factoryTask') return data.sampleDetail(input.id);
             if (operation === 'factoryTaskStatus') return previewDelivery(input.id);
-            if (operation === 'factoryBoard') return data.sampleBoard();
+            if (operation === 'factoryBoard') {
+                if (testing === 'unreadable') throw Error('Jarvis could not be reached.');
+                const board = data.sampleBoard();
+                if (testing) board.columns.flatMap(column => column.cards).find(card => card.issue.number === 42).issue.labels = ['needs-decision', 'awaiting-test'];
+                return board;
+            }
             return {};
         },
         onWorkspaceEvent: () => () => { }, openWebLink: async () => { },
@@ -35,14 +41,15 @@ const setup = async () => {
     Object.defineProperty(document, 'visibilityState', { get: () => 'visible' });
     const note = () => document.querySelector('.jv-ftask section[aria-label="Decision status"], .jv-ftask section[aria-label="Needs you"]');
     window.decision = {
-        open(id, first) {
+        open(id, first, labels = false) {
             mode = first;
+            testing = labels;
             root?.unmount();
             const host = document.createElement('div');
             host.className = 'jv jv-factory-page';
             document.body.replaceChildren(host);
             root = createRoot(host);
-            root.render(React.createElement(FactoryDetail, { account: 'fixture', id }));
+            root.render(React.createElement(FactoryDetail, { account: 'fixture-' + labels, id }));
         },
         set(next) { mode = next; held.splice(0).forEach(resolve => resolve()); },
         refresh() { window.dispatchEvent(new Event('jarvis-workspace-update')); },
@@ -54,6 +61,8 @@ const setup = async () => {
                 kind: section?.getAttribute('aria-label') ?? null,
                 text: section?.textContent ?? '',
                 red: !!section?.querySelector('.jv-status--critical'),
+                blue: !!section?.querySelector('.jv-status--info'),
+                pageRed: !!document.querySelector('.jv-ftask :is(.jv-status--critical, .is-critical, .is-needs_dan)'),
                 retry: button ? button.disabled ? 'busy' : 'ready' : 'none',
             };
         },
@@ -114,12 +123,20 @@ void app.whenReady().then(async () => {
 
     await run(`decision.open('32', 'ok')`);
     const needed = { task: '32', kind: 'Needs you', red: true };
-    await see('a current decision is red with no retry', { ...needed, text: /^Needs you(?!.*Last available)/, retry: 'none' });
+    await see('a current decision is red with no retry', { ...needed, text: /^To decide(?!.*Last available)/, retry: 'none' });
     await becomes('fail');
     await see('an old decision stays red and shows its age', { ...needed, text: /Last available · \d/, retry: 'ready' });
     await shot('decision-needed-stale');
     await press('ok');
-    await see('and is current again after a retry', { ...needed, text: /^Needs you(?!.*Last available)/, retry: 'none' });
+    await see('and is current again after a retry', { ...needed, text: /^To decide(?!.*Last available)/, retry: 'none' });
+
+    await run(`decision.open('32', 'ok', true)`);
+    await see('awaiting-test wins over needs-decision: a blue test, nothing red', { task: '32', kind: 'Needs you', blue: true, red: false, pageRed: false, text: /^To testTry it/ });
+    await shot('decision-test');
+    await run(`decision.open('32', 'ok', 'unreadable')`);
+    await see('unread labels are neither a decision nor a test', { task: '32', kind: 'Needs you', blue: false, red: false, text: /^Needs youRetry/, retry: 'ready' });
+    await run(`decision.open('31', 'ok', 'unreadable')`);
+    await see('and a task with nothing waiting says the test status is unknown', { task: '31', kind: 'Decision status', text: /^Test status unavailableRetry$/ });
 
     assert.deepEqual(errors, []);
     console.log('ok no console errors');

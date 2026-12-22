@@ -10,7 +10,8 @@ import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { columns, sampleJobs, sampleProjects, sampleReleases, states, titleCase, validProjects, validReleases, validTasks } from "./factory-data";
 import type { Project, Releases } from "./factory-data";
 import { tone } from "./FactoryDelivery";
-import { calm } from "../factory/delivery";
+import { agentRunning, calm } from "../factory/delivery";
+import { needsTest, toneNames } from "../factory/overview";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "./FactoryReadStatus";
 import { FactoryCreate, FactoryDetail, stateName, stateTone } from "./FactoryTask";
 import { FloorView } from "../factory/FloorView";
@@ -49,24 +50,30 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [query, read.data]);
   const search = query.trim().toLowerCase(), board = read.data;
   if (!board) return <section className="jv-panel jv-fac-fill"><FactoryState read={read} what="the board" /></section>;
+  // A test waits on Dan, so it is listed under Needs you only, whatever column its other labels or its task put it in.
+  const tests = board.columns.flatMap(c => c.cards).filter(c => needsTest(c.issue));
   return <>
     <div className="jv-fac-line">{read.error && <FactoryState read={read} what="the board" />}
       <span className={"jv-fresh" + (board.stale || read.error ? " is-stale" : "")}>{!window.jarvisWindow ? "Sample data" : (board.stale || read.error ? "Showing the last available board, read " : "GitHub ") + when(board.fetchedAt)}</span>
       <span className="jv-grow" /><span className="jv-sub">Columns follow the GitHub issue · Done shows the last 14 days</span></div>
     <div className="jv-kb">{Object.entries(columns).map(([id, name]) => {
-      const all = board.columns.find(c => c.id === id)?.cards ?? [];
+      const own = (board.columns.find(c => c.id === id)?.cards ?? []).filter(c => !needsTest(c.issue));
+      const all = id === "needs_dan" ? [...own, ...tests] : own;
       const cards = all.filter(c => /^#\d+$/.test(search) ? search === "#" + c.issue.number : !search || c.issue.title.toLowerCase().includes(search) || String(c.issue.number) === search.replace(/^#/, ""));
-      return <section className="jv-panel jv-kb__col" key={id} data-stage={id} aria-label={name}>
+      const testing = id === "needs_dan" ? cards.filter(c => needsTest(c.issue)).length : 0, deciding = id === "needs_dan" ? cards.length - testing : 0;
+      return <section className="jv-panel jv-kb__col" key={id} data-stage={id} data-waits={deciding ? "decide" : testing ? "test" : undefined} aria-label={name}>
         <header className="jv-panel__head"><h3>{name}</h3><span className="jv-count">{cards.length}</span><span className="jv-grow" />
           <CopyAction label={name + " issues"} disabled={!cards.length} value={() => copyIssues(cards.map(card => ({ card, lane: id })))} /></header>
         <div className="jv-kb__list jv-scroll">
+          {testing > 0 && <div className="jv-row jv-wrap">{deciding > 0 && <Status state="critical">{deciding} to decide</Status>}<Status state="info">{testing} to test</Status></div>}
           {cards.map(({ issue, pr, task }) => {
-            return <article key={issue.number} className={"jv-kb__card" + (id === "needs_dan" ? " is-you" : task?.state === "Running" ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
-              <div className="jv-row"><em>#{issue.number}</em>{task && <span className="jv-fac-tag">{titleCase(task.agent)}</span>}<span className="jv-grow" />
+            const test = needsTest(issue), decide = !test && id === "needs_dan", running = !test && !!task && agentRunning(task);
+            return <article key={issue.number} className={"jv-kb__card" + (test ? " is-test" : decide ? " is-you" : running ? " is-run" : "")} data-focused-issue={search === "#" + issue.number && !board.stale ? issue.number : undefined}>
+              <div className="jv-row"><em>#{issue.number}</em>{(test || decide) && <Status state={test ? "info" : "critical"}>{test ? toneNames.test : toneNames.needs_dan}</Status>}{task && <span className="jv-fac-tag">{titleCase(task.agent)}</span>}<span className="jv-grow" />
                 <GitHubLink repo={project.repo} kind="issues" id={issue.number} />{pr && <GitHubLink repo={project.repo} kind="pull" id={pr.number} />}</div>
               {task ? <button type="button" className="jv-link" aria-label={"Open task " + issue.title} onClick={() => onOpen(task.id)}><b>{issue.title}</b></button> : <b>{issue.title}</b>}
-              {task?.activity && <small className={task.state === "Running" ? "jv-wait" : undefined}>{task.activity}</small>}
-              {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={id === "needs_dan" ? tone(pr.checks) : calm(tone(pr.checks))}>{pr.checks}</Status></small>}
+              {!test && task?.activity && <small className={running ? "jv-wait" : undefined}>{task.activity}</small>}
+              {pr && <small><GitPullRequest size={12} aria-hidden="true" />{pr.draft ? "Draft " : ""}PR {pr.number}<span className="jv-grow" /><Status state={decide ? tone(pr.checks) : calm(tone(pr.checks))}>{pr.checks}</Status></small>}
               {issue.blockedBy.length > 0 && <small><Warning size={12} aria-hidden="true" />Blocked by {issue.blockedBy.map(n => "#" + n).join(", ")}</small>}
               {issue.labels.length > 0 && <IssueLabels labels={issue.labels} />}
             </article>;
@@ -100,9 +107,9 @@ function TaskList({ account, project, tick, onOpen }: ViewProps) {
           <td className="is-dim">{t.issueNumber ? "#" + t.issueNumber : "–"}</td>
           <td className="is-main"><button type="button" className="jv-link jv-trunc" title={t.title} onClick={event => { event.stopPropagation(); onOpen(t.id); }}>{t.title}</button></td>
           <td>{!t.issueNumber ? "–" : loading && !labels(t) ? <span className="jv-faint">…</span> : <IssueLabels labels={labels(t)} compact />}</td>
-          <td><Status state={stateTone(t.state)} live={t.state === "Running"}>{stateName(t.state)}</Status></td>
+          <td><Status state={t.state === "Running" && !agentRunning(t) ? "idle" : stateTone(t.state)} live={agentRunning(t)}>{t.state === "Running" && !agentRunning(t) ? "Session ended" : stateName(t.state)}</Status></td>
           <td className="jv-muted">{t.agent}</td>
-          <td className="jv-tasktable__text" title={t.activity ?? undefined}>{t.activity ? <span className={t.state === "Running" ? "jv-wait" : undefined}>{t.activity}</span> : "–"}</td>
+          <td className="jv-tasktable__text" title={t.activity ?? undefined}>{t.activity ? <span className={agentRunning(t) ? "jv-wait" : undefined}>{t.activity}</span> : "–"}</td>
           <td className="jv-mono jv-tasktable__text" title={t.branch ?? undefined}>{t.branch || "–"}</td>
           <td className="is-num">{t.attemptCount}</td>
           <td>{t.pullRequest ? "#" + t.pullRequest.number + (t.pullRequest.state ? " " + t.pullRequest.state : "") : "–"}</td>

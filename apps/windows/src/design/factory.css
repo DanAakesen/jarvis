@@ -27,7 +27,7 @@
 .jv-floorview:not(.is-custom) > .jv-panel-slot > .jv-panel { flex: none; }
 .jv-floorview:not(.is-custom) > .jv-panel-slot > .jv-floorpanel { flex: 0 0 auto; max-height: max(58%, 300px); }
 .jv-floorpanel .jv-legend { flex-wrap: nowrap; margin-right: var(--space-2); } .jv-floorpanel .jv-key { border-radius: 50%; width: 8px; height: 8px; }
-.jv-factory-page .jv-key.is-run { --c: var(--accent); } .jv-factory-page .jv-key.is-wait { --c: var(--ink-muted); } .jv-factory-page .jv-key.is-you { --c: var(--caution); background: transparent; box-shadow: inset 0 0 0 2px var(--caution); } .jv-factory-page .jv-key.is-bad { --c: var(--ink-faint); border-radius: 2px; transform: rotate(45deg); }
+.jv-factory-page .jv-key.is-run { --c: var(--accent); } .jv-factory-page .jv-key.is-wait { --c: var(--ink-muted); } .jv-factory-page .jv-key.is-you { --c: var(--caution); background: transparent; box-shadow: inset 0 0 0 2px var(--caution); } .jv-factory-page .jv-key.is-test { --c: var(--info); border-radius: 2px; } .jv-factory-page .jv-key.is-bad { --c: var(--ink-faint); border-radius: 2px; transform: rotate(45deg); }
 .jv-floor { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .jv-floor__head, .jv-floor__row { display: grid; grid-template-columns: 300px minmax(0, 1fr) 230px; align-items: center; gap: var(--space-3); padding: 0 var(--jv-pad); }
 .jv-floor__head { flex: none; height: 64px; border-bottom: 1px solid var(--line); align-items: stretch; } .jv-floor__head > .jv-sub { align-self: end; padding-bottom: 8px; }
@@ -46,6 +46,7 @@
 .jv-floor__t em { font-style: normal; font-weight: 500; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 .jv-floor__t small, .jv-floor__s small { min-height: 16px; font-size: 12px; line-height: 16px; color: var(--ink-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jv-floor__row.is-you .jv-floor__s b { color: var(--caution); }
+.jv-floor__row.is-test .jv-floor__s b { color: var(--info); }
 .jv-track { position: relative; display: grid; grid-template-columns: repeat(7, 1fr); height: 100%; }
 .jv-track i { position: relative; --c: var(--accent); background: linear-gradient(var(--grid), var(--grid)) 50% 0 / 1px 100% no-repeat; }
 .jv-track i::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 2px; margin-top: -1px; background: var(--track); }
@@ -58,8 +59,9 @@
 .jv-track i.is-next::after { width: 8px; height: 8px; margin: -4px; background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--line-strong); }
 .jv-track i.is-skip::after { display: none; }
 .jv-track i.is-now::after { width: 14px; height: 14px; margin: -7px; background: var(--c); box-shadow: 0 0 0 3px var(--surface); z-index: 1; display: block; }
-.jv-track i.is-wait { --c: var(--ink-muted); } .jv-track i.is-you { --c: var(--caution); } .jv-track i.is-bad { --c: var(--ink-faint); } .jv-track i.is-ok { --c: var(--positive); }
+.jv-track i.is-wait { --c: var(--ink-muted); } .jv-track i.is-you { --c: var(--caution); } .jv-track i.is-test { --c: var(--info); } .jv-track i.is-bad { --c: var(--ink-faint); } .jv-track i.is-ok { --c: var(--positive); }
 .jv-track i.is-bad::after { border-radius: 3px; transform: rotate(45deg); }
+.jv-track i.is-now.is-test::after { border-radius: 3px; }
 .jv-track i.is-run::after { animation: jv-token calc(1.8s / var(--m)) ease-out infinite; }
 /* Needs you is a ring, not a disc: with an orange accent the caution colour alone is too close to an agent working. */
 .jv-track i.is-now.is-you::after { background: var(--surface); box-shadow: inset 0 0 0 3.5px var(--c), 0 0 0 3px var(--surface); animation: jv-token-you calc(1.8s / var(--m)) ease-out infinite; }
@@ -124,13 +126,14 @@ button.jv-shiprow:hover { background: var(--fill-control); } .jv-shiprow .jv-mon
 .jv-kb:has([data-focused-issue]) { grid-template-columns: minmax(0, 440px); } .jv-kb:has([data-focused-issue]) .jv-kb__col:not(:has([data-focused-issue])) { display: none; }
 .jv-kb__col { min-height: 0; } .jv-kb__col .jv-panel__head { padding-right: var(--jv-pad); }
 .jv-kb__col h3::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--ink-faint); vertical-align: 1px; }
-.jv-kb__col[data-stage=needs_dan] h3::before { background: var(--caution); } .jv-kb__col[data-stage=in_progress] h3::before { background: var(--accent); } .jv-kb__col[data-stage=done] h3::before { background: var(--positive); }
+.jv-kb__col[data-stage=in_progress] h3::before { background: var(--accent); } .jv-kb__col[data-stage=done] h3::before { background: var(--positive); }
+.jv-kb__col[data-stage=needs_dan][data-waits=decide] h3::before { background: var(--critical); } .jv-kb__col[data-stage=needs_dan][data-waits=test] h3::before { background: var(--info); border-radius: 2px; }
 .jv-kb__list { display: flex; flex-direction: column; gap: 8px; padding: 8px; scrollbar-width: thin; } .jv-kb__list > p { padding: var(--space-1) var(--space-1); font-size: 12px; }
 .jv-kb__card { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line); min-width: 0; } .jv-kb__card:hover { box-shadow: inset 0 0 0 1px var(--line-strong); }
 .jv-kb__card em { font-style: normal; font-size: 11.5px; color: var(--ink-faint); font-variant-numeric: tabular-nums; } .jv-kb__card b { font-size: 12.5px; line-height: 17px; font-weight: 500; overflow-wrap: anywhere; } .jv-kb__card .jv-row { gap: 6px; }
 .jv-kb__card small { display: flex; align-items: center; gap: 4px; font-size: 11.5px; line-height: 15px; color: var(--ink-muted); overflow-wrap: anywhere; } .jv-kb__card small.jv-wait { display: block; }
 .jv-kb__card .jv-status { font-size: 11px; }
-.jv-kb__card.is-run { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); } .jv-kb__card.is-you { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--caution) 60%, transparent); }
+.jv-kb__card.is-run { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); } .jv-kb__card.is-you { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--critical) 60%, transparent); } .jv-kb__card.is-test { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--info) 60%, transparent); }
 
 /* Tasks */
 .jv-tasktable tbody tr { cursor: pointer; } .jv-tasktable td.is-main { min-width: 200px; } .jv-tasktable td.is-main .jv-link { display: block; max-width: 100%; font-weight: 500; }
@@ -198,10 +201,13 @@ html[data-motion=reduced] .jv-track b { display: none; }
 /* Delivery overview: one row per issue from queued to released, on the Floor.
    Done is green, working is yellow, queued is grey and red is only for what Dan must do or decide. Every state is a word as well as a colour and a shape. */
 .jv-dlv__item.is-needs_dan { --cur: var(--critical); } .jv-dlv__item.is-working { --cur: var(--caution); }
+.jv-dlv__item.is-test { --cur: var(--info); } .jv-dlv__item.is-needs_you { --cur: var(--ink-muted); }
 .jv-dlv__item.is-queued { --cur: var(--ink-muted); } .jv-dlv__item.is-done { --cur: var(--positive); }
 .jv-dlv__dot { flex: none; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--ink-faint)); }
 .jv-dlv__dot.is-needs_dan { --c: var(--critical); border-radius: 2px; transform: rotate(45deg); } .jv-dlv__dot.is-working { --c: var(--caution); } .jv-dlv__dot.is-done { --c: var(--positive); }
+.jv-dlv__dot.is-test { --c: var(--info); border-radius: 1px; } .jv-dlv__dot.is-needs_you { --c: var(--ink-muted); }
 .jv-dlv__dot.is-queued { background: none; box-shadow: inset 0 0 0 1.5px var(--ink-faint); }
+.jv-dlv__dot.is-needs_dan.is-none { --c: var(--ink-faint); }
 .jv-floorview:not(.is-custom) > .jv-panel-slot > .jv-dlvpanel { flex: 0 0 auto; max-height: 460px; }
 .jv-dlv__counts { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 8px var(--jv-pad); border-bottom: 1px solid var(--line); }
 .jv-dlv__counts .jv-chip { gap: 6px; } .jv-dlv__counts .jv-chip b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
@@ -215,6 +221,7 @@ html[data-motion=reduced] .jv-track b { display: none; }
 .jv-dlv__t em { font-style: normal; font-weight: 500; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 .jv-dlv__t small, .jv-dlv__s small { min-height: 16px; font-size: 12px; line-height: 16px; color: var(--ink-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jv-dlv__item.is-needs_dan .jv-dlv__s small { color: var(--critical); }
+.jv-dlv__item.is-test .jv-dlv__s small { color: var(--info); }
 .jv-dlv__tone { display: flex; align-items: center; gap: var(--space-2); min-height: 18px; }
 .jv-dlv__caret { display: grid; place-items: center; color: var(--ink-faint); }
 .jv-dlv__track { position: relative; display: flex; align-items: center; justify-content: space-between; height: 16px; }
@@ -222,7 +229,8 @@ html[data-motion=reduced] .jv-track b { display: none; }
 .jv-dlv__track i, .jv-dlv__steps li > i { position: relative; z-index: 1; box-sizing: border-box; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--line-strong); }
 :is(.jv-dlv__track i, .jv-dlv__steps li > i).is-complete { background: var(--positive); box-shadow: none; }
 :is(.jv-dlv__track i, .jv-dlv__steps li > i).is-current { width: 10px; height: 10px; background: var(--cur); box-shadow: 0 0 0 3px var(--surface); }
-.jv-dlv__item.is-queued :is(.jv-dlv__track i, .jv-dlv__steps li > i).is-current { background: var(--surface); box-shadow: inset 0 0 0 2px var(--cur), 0 0 0 3px var(--surface); }
+.jv-dlv__item:is(.is-queued, .is-needs_you) :is(.jv-dlv__track i, .jv-dlv__steps li > i).is-current { background: var(--surface); box-shadow: inset 0 0 0 2px var(--cur), 0 0 0 3px var(--surface); }
+.jv-dlv__item.is-test :is(.jv-dlv__track i, .jv-dlv__steps li > i).is-current { border-radius: 2px; }
 :is(.jv-dlv__track i, .jv-dlv__steps li > i).is-needs_dan { width: 10px; height: 10px; border-radius: 2px; transform: rotate(45deg); background: var(--critical); box-shadow: 0 0 0 3px var(--surface); }
 :is(.jv-dlv__track i, .jv-dlv__steps li > i).is-unknown { border: 1.5px dashed var(--ink-faint); box-shadow: none; }
 .jv-dlv__detail { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-3) var(--space-5); padding: var(--space-2) var(--jv-pad) var(--space-3); }

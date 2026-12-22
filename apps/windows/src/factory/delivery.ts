@@ -11,8 +11,8 @@ export type Delivery = {
   issue?: { number: number; url: string; state: "open" | "closed" | null; stateReason?: string | null } | null;
   branch?: { name: string; exists: boolean | null; isDefault: boolean; hasOpenPullRequest: boolean | null } | null;
 };
-/** Who has the ball: an agent, GitHub, the owner, nobody (blocked), or it is merged. */
-export type Ball = "run" | "wait" | "you" | "bad" | "ok";
+/** Who has the ball: an agent, GitHub, the owner to decide or resume, the owner to test, nobody (blocked), or it is merged. */
+export type Ball = "run" | "wait" | "you" | "test" | "bad" | "ok";
 export type FloorRow = { task: Job; status: Delivery | null; step: string; ball: Ball };
 
 export const stageIds = ["queued", "working", "pull_request", "checks", "review", "merge_queue", "merged"];
@@ -38,21 +38,27 @@ export const fallbackStages = (step: string): Stage[] => {
 /** The step a task is at when its delivery report could not be read: only what the task record itself says. */
 export const stepOf = (task: Job) => task.pullRequest?.state === "merged" ? "merged" : task.pullRequest ? "pull_request" : task.state === "Ready" || task.startedAt === null ? "queued" : "working";
 
+/** A task marked Running whose agent session has ended is a claim, not a running agent. */
+export const agentRunning = (task: { state: string; latestSessionEndReason?: string | null }) =>
+  task.state === "Running" && task.latestSessionEndReason !== "idle_expired" && task.latestSessionEndReason !== "crashed";
+
 export function ballOf(task: Job, status: Delivery | null): Ball {
   if ((status?.flowStep ?? stepOf(task)) === "merged") return "ok";
+  // An ended session with its pull request still open waits on GitHub; without one the work has stopped.
+  if (task.state === "Running" && !agentRunning(task) && task.pullRequest?.state !== "open") return "bad";
   // A running agent is still on it, even with a failed check: that is not "Stopped".
   if (task.state === "NeedsAttention" || task.state !== "Running" && status?.flowStages?.some(stage => stage.state === "blocked")) return "bad";
   if (status?.canMerge || task.state === "Paused") return "you";
-  return task.state === "Running" ? "run" : "wait";
+  return agentRunning(task) ? "run" : "wait";
 }
 /** A failed or blocked mark is red only when it waits on Dan's decision; otherwise it is the Factory's to fix. */
 export const calm = (tone: string, decision = false) => tone === "critical" && !decision ? "idle" : tone;
 
-/** The floor: one row per task, furthest along first, oldest first within a step. */
-export function floorRows(tasks: Job[], statuses: Record<string, Delivery | null | undefined>): FloorRow[] {
+/** The floor: one row per task, furthest along first, oldest first within a step. A task waiting for Dan's test is that before anything else. */
+export function floorRows(tasks: Job[], statuses: Record<string, Delivery | null | undefined>, isTest: (task: Job) => boolean = () => false): FloorRow[] {
   return tasks.map(task => {
     const status = statuses[task.id] ?? null;
-    return { task, status, step: status?.flowStep ?? stepOf(task), ball: ballOf(task, status) };
+    return { task, status, step: status?.flowStep ?? stepOf(task), ball: isTest(task) ? "test" : ballOf(task, status) };
   }).sort((a, b) => stageIds.indexOf(b.step) - stageIds.indexOf(a.step) || a.task.createdAt.localeCompare(b.task.createdAt) || a.task.id.localeCompare(b.task.id));
 }
 
