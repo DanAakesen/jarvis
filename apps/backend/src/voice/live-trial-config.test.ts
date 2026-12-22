@@ -280,7 +280,7 @@ describe('GPT-Live 1.2 trial: enter, run and end, offline over real loopback soc
   // handed the session to the host's closer at once. That closer used to try one attach and give up.
   it.each<[string, readonly number[], object]>([
     ['retried on the broker\'s reattach delays, closes the session from the second attach', PROPOSED_LIVE_BOUNDS.reattachDelaysMs, { status: 'closed', reason: 'close_requested', usage: {}, attempts: 2 }],
-    ['not retried (the earlier behaviour), leaves the session unconfirmed after one refused attach', [], { status: 'unconfirmed', why: 'attach_rejected', httpStatus: 503, attempts: 1 }],
+    ['not retried (the earlier behaviour), leaves the session unconfirmed after one refused attach', [], { status: 'unconfirmed', why: 'attach_rejected', httpStatus: 503, stage: 'upgrade', tokenMs: 0, attempts: 1 }],
   ])('a hangup that lands while the sideband is down, with the host close %s', async (_name, retryDelaysMs, expected) => {
     const rig = await createRig(createLiveTrialSessionConfig(validInput()), { closeOrphans: true, retryDelaysMs });
     await rig.transport.connect({ sdp });
@@ -344,6 +344,8 @@ describe('GPT-Live 1.2 trial: enter, run and end, offline over real loopback soc
       await settle();
     }
     expect(rig.lifecycle.find(event => event.kind === 'ended')).toMatchObject({ reason: 'sideband_lost', closeSent: false });
+    expect(rig.lifecycle.filter(event => event.kind === 'reattach_failed')).toEqual(PROPOSED_LIVE_BOUNDS.reattachDelaysMs.map((_delay, index) => (
+      { kind: 'reattach_failed', epoch: 1, attempt: index + 1, why: 'attach_rejected', httpStatus: 503, stage: 'upgrade', tokenMs: 0 })));
     expect(rig.orphans).toEqual([id]);
     expect(rig.sent(id)).not.toContain('session.close');
 
@@ -371,7 +373,7 @@ describe('GPT-Live 1.2 trial: enter, run and end, offline over real loopback soc
       if (why === 'no_confirmation') rig.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
       else rig.service.dropSideband(sessionId);
     }
-    expect(await closing).toEqual({ status: 'unconfirmed', why, attempts: 1, ...(why === 'attach_rejected' ? { httpStatus: 503 } : {}) });
+    expect(await closing).toEqual({ status: 'unconfirmed', why, attempts: 1, ...(why === 'attach_rejected' ? { httpStatus: 503, stage: 'upgrade', tokenMs: 0 } : {}) });
     await until(() => !rig.service.attached(sessionId), 'the host link to close');
     expect(rig.clock.pending()).toBe(0);
   });
@@ -395,7 +397,7 @@ describe('GPT-Live 1.2 trial: enter, run and end, offline over real loopback soc
       rig.clock.advance(delay);
     }
     // The last refusal is the one reported, with the number of attempts made.
-    expect(await closing).toEqual({ status: 'unconfirmed', why: 'attach_rejected', httpStatus: 404, attempts: delays.length + 1 });
+    expect(await closing).toEqual({ status: 'unconfirmed', why: 'attach_rejected', httpStatus: 404, stage: 'upgrade', tokenMs: 0, attempts: delays.length + 1 });
     expect(attempts).toEqual([[1, 'attach_rejected:503'], [2, 'attach_rejected:503'], [3, 'attach_rejected:503'], [4, 'attach_rejected:404']]);
     expect(rig.sent(sessionId)).toEqual([]);
     expect(rig.clock.pending()).toBe(0);

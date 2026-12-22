@@ -203,6 +203,44 @@ export interface LiveSidebandHandlers {
   readonly event: (event: Record<string, unknown>) => void;
   /** The link ended without us closing it. `closeCode` is the WebSocket close code when there was one (1000 and 1001 are an orderly end, 1006 a lost connection). */
   readonly dropped: (reason: string, closeCode?: number) => void;
+  /** How far the attach got, for diagnostics only. A port that cannot tell reports nothing. */
+  readonly stage?: (stage: LiveAttachStage) => void;
+}
+
+/** What an attach is waiting for: the credential, the network connection (DNS, TCP, TLS), or Foundry's answer to the upgrade. */
+export type LiveAttachStage = 'token' | 'connect' | 'upgrade';
+
+/** Why one attach failed. It says nothing about whether the session is over. */
+export interface LiveAttachFailure {
+  readonly why: 'attach_timeout' | 'attach_rejected' | 'attach_error';
+  readonly httpStatus?: number;
+  readonly stage?: LiveAttachStage;
+  /** How long the credential took, once it had answered. */
+  readonly tokenMs?: number;
+}
+
+const ATTACH_HTTP = /^live_sideband_http_(\d{3})$/;
+
+/** Follows one attach so that its failure, or its deadline (`failure()` with no error), can say what it was waiting for. */
+export function watchAttach(clock: LiveClock) {
+  const started = clock.now();
+  let stage: LiveAttachStage | undefined;
+  let tokenMs: number | undefined;
+  return {
+    stage(next: LiveAttachStage) {
+      stage = next;
+      if (next === 'connect') tokenMs = Math.round(clock.now() - started);
+    },
+    failure(rejected?: { readonly error: unknown }): LiveAttachFailure {
+      const status = rejected?.error instanceof Error ? ATTACH_HTTP.exec(rejected.error.message)?.[1] : undefined;
+      return {
+        why: !rejected ? 'attach_timeout' : status === undefined ? 'attach_error' : 'attach_rejected',
+        ...(status === undefined ? {} : { httpStatus: Number(status) }),
+        ...(stage === undefined ? {} : { stage }),
+        ...(tokenMs === undefined ? {} : { tokenMs }),
+      };
+    },
+  };
 }
 
 export interface LiveSidebandLink {
@@ -444,6 +482,7 @@ export type LiveLifecycleEvent =
   | { readonly kind: 'ready'; readonly epoch: number; readonly video: boolean; readonly providerSessionId: string }
   | { readonly kind: 'degraded'; readonly epoch: number; readonly closeCode?: number }
   | { readonly kind: 'recovered'; readonly epoch: number }
+  | ({ readonly kind: 'reattach_failed'; readonly epoch: number; readonly attempt: number } & LiveAttachFailure)
   /** Dan's share of one source began (`ready` or his own `started`), ended on his word (`stopped`), or was withdrawn by the server (`revoked`). The end of the session says `ended`. */
   | { readonly kind: 'share'; readonly epoch: number; readonly source: LiveShareSource; readonly state: 'started' | 'stopped' | 'revoked' }
   | { readonly kind: 'fallback'; readonly epoch: number; readonly reason: LiveFallbackReason }
@@ -1090,13 +1129,15 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     if (epoch.phase !== 'degraded' || !epoch.sessionId) return;
     epoch.linkGen += 1;
     const gen = epoch.linkGen;
-    const result = await bounded(clock, bounds.attachMs, signal => options.sideband.attach(epoch.sessionId as string, handlersFor(epoch, gen), signal), closeQuietly);
+    const watch = watchAttach(clock);
+    const result = await bounded(clock, bounds.attachMs, signal => options.sideband.attach(epoch.sessionId as string, { ...handlersFor(epoch, gen), stage: watch.stage }, signal), closeQuietly);
     if (epoch.phase !== 'degraded' || epoch.linkGen !== gen) {
       if (result.ok) closeQuietly(result.value);
       return;
     }
     if (!result.ok) {
       epoch.linkGen += 1;
+      options.onLifecycle?.({ kind: 'reattach_failed', epoch: epoch.n, attempt: attempt + 1, ...watch.failure(result.reason === 'deadline' ? undefined : { error: result.error }) });
       return scheduleReattach(epoch, attempt + 1);
     }
     epoch.link = result.value;

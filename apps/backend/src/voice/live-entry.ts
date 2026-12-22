@@ -588,7 +588,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       retryDelaysMs: bounds.reattachDelaysMs,
       onAttempt: (attempt, result) => {
         if (result.status === 'closed') log.info({ outcome: 'closed', attempt }, 'voice.live_entry.orphan_attempt');
-        else log.warn({ outcome: 'unconfirmed', attempt, why: result.why, ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}) }, 'voice.live_entry.orphan_attempt');
+        else {
+          const { why, httpStatus, stage, tokenMs } = result;
+          log.warn({ outcome: 'unconfirmed', attempt, why, httpStatus, stage, tokenMs }, 'voice.live_entry.orphan_attempt');
+        }
       },
     });
 
@@ -884,6 +887,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ outcome: 'dropped', epoch: event.epoch, ...(event.closeCode !== undefined ? { closeCode: event.closeCode } : {}) }, 'voice.live_entry.sideband');
       } else if (event.kind === 'recovered') {
         log.info({ outcome: 'recovered', epoch: event.epoch }, 'voice.live_entry.sideband');
+      } else if (event.kind === 'reattach_failed') {
+        const { kind, ...failure } = event;
+        log.warn({ outcome: kind, ...failure }, 'voice.live_entry.sideband');
       } else if (event.kind === 'ended') {
         const started = readyAt.get(event.epoch);
         if (started !== undefined) callSecondsOf.set(event.epoch, (clock.now() - started) / 1000);
