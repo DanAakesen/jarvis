@@ -1,89 +1,117 @@
 import Foundation
 import Observation
 
-/// Why a photo or a pick of files was not taken for a Live call. The limits and types are Chat's.
+/// Why a photo was not taken for a Live call. The limit and type are Chat's.
 public enum LiveAttachmentRefusal: Error, Equatable, Sendable {
-    case tooMany, tooLarge, imageTooLarge, unsupported, unreadable
+    case imageTooLarge, unreadable
 
     public var messageKey: JarvisVoiceLocalizationKey {
         switch self {
-        case .tooMany: .attachTooMany
-        case .tooLarge: .attachTooLarge
         case .imageTooLarge: .attachImageTooLarge
-        case .unsupported: .attachUnsupported
         case .unreadable: .attachUnreadable
         }
     }
 }
 
-/// One photo or one pick of files that Dan is sending into the running Live call.
-public struct LiveAttachment: Identifiable, Sendable, Equatable {
-    public enum Source: Sendable, Equatable {
-        case camera, files
-    }
-
-    /// The same for every retry of this attachment, so a receiver can tell a retry from a new one.
+/// The one still photo Dan is sending into the running Live call.
+public struct LiveAttachment: Sendable, Equatable {
+    /// The same for every retry of this photo, so a receiver can tell a retry from a new one.
     public let id: UUID
-    /// The call it was picked for. It goes into no other.
+    /// The call it was taken in. It goes into no other.
     public let sessionID: UUID
-    public let source: Source
-    /// One to five files, each one `JarvisChatClient.uploadAttachment` accepts.
-    public let files: [ChatAttachmentUpload]
+    public let upload: ChatAttachmentUpload
 
     /// A photo from Jarvis' camera, named and typed as Chat sends it.
     public static func photo(_ data: Data, sessionID: UUID) throws -> LiveAttachment {
         let upload = ChatAttachmentUpload(fileName: "Photo.jpg", contentType: "image/jpeg", data: data)
         guard data.count <= ChatAttachmentLimits.maximumImageBytes else { throw LiveAttachmentRefusal.imageTooLarge }
         guard JarvisChatClient.acceptsUpload(upload) else { throw LiveAttachmentRefusal.unreadable }
-        return LiveAttachment(id: UUID(), sessionID: sessionID, source: .camera, files: [upload])
-    }
-
-    /// The files Dan picked. All are taken or none is.
-    public static func reading(_ urls: [URL], sessionID: UUID) throws -> LiveAttachment {
-        guard !urls.isEmpty else { throw LiveAttachmentRefusal.unreadable }
-        guard urls.count <= ChatAttachmentLimits.maximumCount else { throw LiveAttachmentRefusal.tooMany }
-        return LiveAttachment(id: UUID(), sessionID: sessionID, source: .files, files: try urls.map(upload(from:)))
-    }
-
-    private static func upload(from url: URL) throws -> ChatAttachmentUpload {
-#if canImport(Darwin)
-        let hasAccess = url.startAccessingSecurityScopedResource()
-        defer { if hasAccess { url.stopAccessingSecurityScopedResource() } }
-#endif
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else {
-            throw LiveAttachmentRefusal.unreadable
-        }
-        // Sizes and type are checked before the file is loaded.
-        guard size <= ChatAttachmentLimits.maximumFileBytes else { throw LiveAttachmentRefusal.tooLarge }
-        guard let contentType = JarvisChatClient.uploadContentType(forFileName: url.lastPathComponent) else {
-            throw LiveAttachmentRefusal.unsupported
-        }
-        if contentType.hasPrefix("image/"), size > ChatAttachmentLimits.maximumImageBytes {
-            throw LiveAttachmentRefusal.imageTooLarge
-        }
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
-            throw LiveAttachmentRefusal.unreadable
-        }
-        let upload = ChatAttachmentUpload(fileName: url.lastPathComponent, contentType: contentType, data: data)
-        guard JarvisChatClient.acceptsUpload(upload) else { throw LiveAttachmentRefusal.unsupported }
-        return upload
+        return LiveAttachment(id: UUID(), sessionID: sessionID, upload: upload)
     }
 }
 
-/// The one attachment going into one call. The picker opens only for the call that asked, once that call has let go
-/// of its camera and screen; the draft stays until the call accepts it, Dan drops it or the call is over.
+/// The uploaded photo, for the call to keep as one message. A retry carries the same ids.
+public struct LiveAttachmentMessage: Sendable, Equatable {
+    public let clientMessageId: UUID
+    public let sessionID: UUID
+    public let attachmentId: String
+}
+
+/// `send` throws this when the call no longer has the uploaded photo (`attachment_unavailable`).
+public struct LiveAttachmentFilesGone: Error, Sendable {
+    public init() {}
+}
+
+/// `send` throws this when the call cannot read the uploaded photo (`unreadable`, `not_a_photo`). Nothing was stored.
+public struct LiveAttachmentUnreadable: Error, Sendable {
+    public init() {}
+}
+
+/// `send` throws this when the call is still busy with earlier photos (`busy`). Nothing was stored.
+public struct LiveAttachmentBusy: Error, Sendable {
+    public init() {}
+}
+
+/// The camera or the screen was not let go in time, or the call is no longer waiting for it.
+public struct LiveAttachmentNotReleased: Error, Sendable {
+    public init() {}
+}
+
+/// Why the photo is still here after a press.
+public enum LiveAttachmentFailure: Equatable, Sendable {
+    /// The photo did not upload, or the server has not finished reading it. Nothing was sent.
+    case notUploaded
+    /// The server cannot read the photo. Nothing was sent; the next press uploads it again.
+    case unreadable
+    /// The uploaded photo is gone. The next press uploads it again.
+    case filesGone
+    /// The call is busy with earlier photos. The next press repeats the same message.
+    case busy
+    /// The call refused it or did not answer. The next press repeats the same message.
+    case notConfirmed
+    /// This photo will not be sent again; Dan has to take a new one.
+    case declined
+}
+
+/// The one photo going into one call. The camera opens only for the call that asked, once that call has let go of
+/// its camera and screen; the photo stays until the call accepts it, Dan drops it or the call is over.
 @MainActor @Observable
 public final class LiveAttachmentDelivery {
     /// The call the latest request was made in.
     @ObservationIgnored public private(set) var sessionID: UUID?
     public private(set) var draft: LiveAttachment?
+    /// From the press until its answer: uploading, then with the call.
     public private(set) var isSending = false
-    public private(set) var hasFailed = false
+    /// The message was handed to the call and can no longer be taken back.
+    public private(set) var isWithCall = false
+    public private(set) var failure: LiveAttachmentFailure?
+    /// The server's id of the draft, once it can be read there.
+    @ObservationIgnored private var storedID: String?
     @ObservationIgnored private var attempt = 0
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var opening: Task<Void, Never>?
 
     public init() {}
+
+    /// For `prepare`, after capture was told to stop: returns once `isReleased` says it has. Throws when that takes
+    /// longer than `limit`, or as soon as `isWanted` is false, so nothing opens over a feed that is still capturing.
+    public static func awaitRelease(
+        within limit: Duration,
+        poll: Duration = .milliseconds(50),
+        isWanted: @MainActor () -> Bool,
+        isReleased: @MainActor () -> Bool,
+        sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws {
+        var waited = Duration.zero
+        while true {
+            try Task.checkCancellation()
+            guard isWanted() else { throw LiveAttachmentNotReleased() }
+            if isReleased() { return }
+            guard waited < limit else { throw LiveAttachmentNotReleased() }
+            try await sleep(poll)
+            waited += poll
+        }
+    }
 
     /// Binds to the running call and awaits `prepare`, replacing a request still waiting. `then` gets false when
     /// `prepare` threw, and is not called at all without a call or when the call changed meanwhile.
@@ -115,56 +143,98 @@ public final class LiveAttachmentDelivery {
         discard()
     }
 
-    /// Keeps `attachment` to send. The same files for the same call keep the draft's id, so a retry stays one
-    /// attachment.
+    /// Keeps `attachment` to send. The same photo for the same call keeps the draft's id, so a retry stays one
+    /// message.
     public func hold(_ attachment: LiveAttachment) {
-        guard !isSending, draft?.sessionID != attachment.sessionID || draft?.source != attachment.source
-            || draft?.files != attachment.files else { return }
+        guard !isSending, draft?.sessionID != attachment.sessionID || draft?.upload != attachment.upload
+        else { return }
         draft = attachment
-        hasFailed = false
+        storedID = nil
+        failure = nil
     }
 
-    /// Sends the draft once, and only while its call is the running one; a call while it is on its way does nothing.
-    /// `onDone` runs when there is nothing left to keep: the call accepted it, or is over.
+    /// Uploads the photo unless the server already has it and then sends it as one message, once, and only while its
+    /// call is the running one; a press while it is on its way does nothing. `onDone` runs when there is nothing left
+    /// to keep: the call accepted it, or is over.
     @discardableResult
     public func send(
-        using send: @escaping @MainActor (LiveAttachment) async throws -> Void,
+        upload: @escaping @MainActor (ChatAttachmentUpload) async throws -> ChatAttachmentDescriptor,
+        send: @escaping @MainActor (LiveAttachmentMessage) async throws -> Void,
         activeSessionID: @escaping @MainActor () -> UUID?,
         onDone: @escaping @MainActor () -> Void
     ) -> Task<Void, Never>? {
-        guard let draft, !isSending else { return nil }
+        guard let draft, !isSending, failure != .declined else { return nil }
         isSending = true
-        hasFailed = false
+        failure = nil
         attempt += 1
         let current = attempt
         let next = Task { [weak self] in
-            var isAccepted = false
-            if !Task.isCancelled, activeSessionID() == draft.sessionID {
-                do {
-                    try await send(draft)
-                    isAccepted = true
-                } catch {}
-            }
-            guard let self, current == self.attempt else { return }
-            if isAccepted || activeSessionID() != draft.sessionID {
+            guard let self else { return }
+            let kept = await self.deliver(
+                draft, attempt: current, upload: upload, send: send, activeSessionID: activeSessionID
+            )
+            guard current == self.attempt else { return }
+            if kept == nil || activeSessionID() != draft.sessionID {
                 self.discard()
                 onDone()
             } else {
                 self.isSending = false
-                self.hasFailed = true
+                self.isWithCall = false
+                self.failure = kept
             }
         }
         task = next
         return next
     }
 
-    /// Drops the draft and cancels a send on its way, whose late result then changes nothing.
+    /// Nil when the call accepted the message. A result for a dropped draft or an ended call is ignored by the caller.
+    private func deliver(
+        _ draft: LiveAttachment,
+        attempt current: Int,
+        upload: @MainActor (ChatAttachmentUpload) async throws -> ChatAttachmentDescriptor,
+        send: @MainActor (LiveAttachmentMessage) async throws -> Void,
+        activeSessionID: @MainActor () -> UUID?
+    ) async -> LiveAttachmentFailure? {
+        guard current == attempt, activeSessionID() == draft.sessionID else { return .notConfirmed }
+        if storedID == nil {
+            guard let copy = try? await upload(draft.upload) else { return .notUploaded }
+            guard current == attempt, activeSessionID() == draft.sessionID else { return .notConfirmed }
+            // Only a photo the server has read may go to the call.
+            guard copy.status == .ready else { return copy.status == .failed ? .unreadable : .notUploaded }
+            storedID = copy.id
+        }
+        guard let attachmentId = storedID else { return .notUploaded }
+        isWithCall = true
+        do {
+            try await send(LiveAttachmentMessage(
+                clientMessageId: draft.id, sessionID: draft.sessionID, attachmentId: attachmentId
+            ))
+            return nil
+        } catch is LiveAttachmentFilesGone {
+            if current == attempt { storedID = nil }
+            return .filesGone
+        } catch is LiveAttachmentUnreadable {
+            if current == attempt { storedID = nil }
+            return .unreadable
+        } catch is LiveAttachmentBusy {
+            return .busy
+        } catch is LiveAttachmentDeclined {
+            return .declined
+        } catch {
+            return .notConfirmed
+        }
+    }
+
+    /// Drops the draft and cancels a send on its way, whose late result then changes nothing. Nothing on the server is
+    /// deleted.
     public func discard() {
         attempt += 1
         task?.cancel()
         task = nil
         draft = nil
+        storedID = nil
         isSending = false
-        hasFailed = false
+        isWithCall = false
+        failure = nil
     }
 }

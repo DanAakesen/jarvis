@@ -4,8 +4,8 @@ import SwiftUI
 
 /// The "+" menu of a Live call, anchored to the button with Chat's popup rows. Each source is started only when Dan
 /// chooses it and stops only itself; the call, its audio and anything it is looking up go on. A call whose host did not
-/// take video says so: only a new call can share, and nothing starts one. Photo, switching camera and the speaker belong
-/// to the Realtime call's own audio and camera, so they are not here.
+/// take video says so: only a new call can share, and nothing starts one. Quick Photo (one still) does not need video.
+/// Switching camera is on the preview, and the speaker belongs to the Realtime call's own audio.
 struct LiveVoicePlusMenu: View {
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
@@ -20,6 +20,7 @@ struct LiveVoicePlusMenu: View {
                 windowRows
             } else {
                 sourceRows
+                photoRows
                 if !windows.isEmpty {
                     row(windowsTitle, systemImage: "macwindow", identifier: "voice.plus.windows", showsChevron: true) {
                         showsWindows = true
@@ -47,6 +48,14 @@ struct LiveVoicePlusMenu: View {
             let screenOn = model.liveShareIsBusy(.screen)
             let cameraOn = model.liveShareIsBusy(.camera)
             row(
+                cameraOn ? LiveVoiceCopy.stopVideo : LiveVoiceCopy.shareVideo,
+                systemImage: cameraOn ? "video.slash" : "video",
+                identifier: "voice.plus.video",
+                isDisabled: !cameraOn && !model.liveCanStartShare(.camera)
+            ) {
+                choose { if cameraOn { model.stopLiveShare(.camera) } else { model.startLiveShare(.camera) } }
+            }
+            row(
                 voice(screenOn ? .stopSharing : .shareScreen),
                 systemImage: screenOn ? "stop.circle" : "rectangle.on.rectangle",
                 identifier: "voice.plus.share",
@@ -54,14 +63,22 @@ struct LiveVoicePlusMenu: View {
             ) {
                 choose { if screenOn { model.stopLiveShare(.screen) } else { model.startLiveShare(.screen) } }
             }
-            row(
-                voice(cameraOn ? .disableVideo : .enableVideo),
-                systemImage: cameraOn ? "video.slash" : "video",
-                identifier: "voice.plus.video",
-                isDisabled: !cameraOn && !model.liveCanStartShare(.camera)
-            ) {
-                choose { if cameraOn { model.stopLiveShare(.camera) } else { model.startLiveShare(.camera) } }
-            }
+        }
+    }
+
+    @ViewBuilder
+    private var photoRows: some View {
+        let accepts = model.liveAcceptsAttachments
+        row(
+            LiveVoiceCopy.quickPhoto, systemImage: "camera", identifier: "voice.plus.photo",
+            isDisabled: !accepts || !model.canUseControls
+        ) {
+            choose { model.askForLivePhoto() }
+        }
+        // While the call connects, the host has not answered yet.
+        if !accepts && model.voiceState != .connecting && model.voiceState != .idle {
+            JarvisNote(title: LiveVoiceCopy.noPhoto)
+                .accessibilityIdentifier("voice.plus.photoUnavailable")
         }
     }
 

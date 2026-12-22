@@ -49,6 +49,51 @@ public enum LiveEntryEndpoint {
 
 public enum LiveEntryRefusal: String, Equatable, Sendable { case denied, fallback }
 
+/// Why the host stored nothing, or could not say, for the photo Dan approved. A reason this build does not know reads as
+/// `unavailable`: the same frame can be sent again.
+public enum LiveAttachmentRejection: String, Equatable, Sendable {
+    case notReady = "not_ready"
+    case busy
+    case attachmentUnavailable = "attachment_unavailable"
+    case notAPhoto = "not_a_photo"
+    case unreadable
+    case conflict
+    case invalid
+    case unavailable
+
+    /// What the refusal means for the photo still on the phone.
+    public var answer: LiveAttachmentAnswer {
+        switch self {
+        case .attachmentUnavailable: .filesGone
+        case .notAPhoto, .unreadable: .unreadable
+        case .busy: .busy
+        case .notReady: .refused
+        case .unavailable: .unsure
+        case .conflict, .invalid: .declined
+        }
+    }
+}
+
+/// The host's answer to `jarvis.live.photo`. It names no call: the socket it arrives on and the id the phone chose for
+/// the photo tie it to its send.
+public struct LiveAttachmentReceipt: Equatable, Sendable {
+    public enum Outcome: Equatable, Sendable {
+        case accepted(messageID: String)
+        case rejected(LiveAttachmentRejection)
+    }
+
+    public let clientMessageID: String
+    public let outcome: Outcome
+    /// The photo an acceptance names. Nil on a refusal.
+    public let attachmentID: String?
+
+    public init(clientMessageID: String, outcome: Outcome, attachmentID: String? = nil) {
+        self.clientMessageID = clientMessageID
+        self.outcome = outcome
+        self.attachmentID = attachmentID
+    }
+}
+
 /// What a frame on the entry socket is. A broker frame and a typed frame are the same shapes the session already reads.
 public enum LiveEntryFrame: Equatable, Sendable {
     /// First frame of every socket. Nothing is minted until the offer. `shares` are the sources the host will take as Dan's
@@ -56,7 +101,11 @@ public enum LiveEntryFrame: Equatable, Sendable {
     /// `reservesVideo` says the host takes `reserveVideo` on an offer (a video section kept with nothing shared); a host
     /// that does not send it would end the entry on that key, so the phone never writes it there.
     /// `homeBriefing` is the same for `homeBriefingRef` (`homeBriefingVersion: 1`): a host that can look up a Home message.
-    case entry(scope: String, maxSdpChars: Int, shares: Set<LiveShareSource>, reservesVideo: Bool, homeBriefing: Bool = false)
+    /// `attachments` (`photoVersion: 1`) says the host takes one still photo Dan uploaded with Chat's own upload.
+    case entry(
+        scope: String, maxSdpChars: Int, shares: Set<LiveShareSource>, reservesVideo: Bool, homeBriefing: Bool = false,
+        attachments: Bool = false)
+    case attachmentReceipt(LiveAttachmentReceipt)
     case ready(LiveReady)
     /// `denied` leaves the entry open for a corrected offer; `fallback` means no Live exists for this call.
     case refused(LiveEntryRefusal, reason: LiveCode)
@@ -90,7 +139,26 @@ enum LiveEntryWire {
             let shares = (object["shares"] as? [String] ?? []).compactMap(LiveShareSource.init(rawValue:))
             return .entry(
                 scope: scope, maxSdpChars: max, shares: Set(shares), reservesVideo: object["reserveVideo"] as? Bool == true,
-                homeBriefing: object["homeBriefingVersion"] as? Int == 1)
+                homeBriefing: object["homeBriefingVersion"] as? Int == 1,
+                attachments: object["photoVersion"] as? Int == 1)
+        case "jarvis.live.photo.receipt":
+            // Not a broker frame. One that cannot be read is skipped: the send times out and can be repeated, and the
+            // call is not ended for it.
+            guard let id = object["clientMessageId"] as? String, !id.isEmpty else { return .ignored(type: type) }
+            switch object["status"] as? String {
+            case "accepted":
+                guard let message = object["messageId"] as? String, !message.isEmpty,
+                      let photo = object["attachmentId"] as? String, !photo.isEmpty
+                else { return .ignored(type: type) }
+                return .attachmentReceipt(LiveAttachmentReceipt(
+                    clientMessageID: id, outcome: .accepted(messageID: message), attachmentID: photo))
+            case "rejected":
+                let reason = (object["reason"] as? String).flatMap(LiveAttachmentRejection.init(rawValue:))
+                return .attachmentReceipt(LiveAttachmentReceipt(
+                    clientMessageID: id, outcome: .rejected(reason ?? .unavailable)))
+            default:
+                return .ignored(type: type)
+            }
         case "jarvis.live.ready":
             guard let session = object["jarvisSessionId"] as? String, !session.isEmpty,
                   let grant = object["grantId"] as? String, !grant.isEmpty,
@@ -161,6 +229,16 @@ enum LiveEntryWire {
 
     private static func isEdgeSpace(_ scalar: Unicode.Scalar) -> Bool {
         scalar == "\u{FEFF}" || CharacterSet.whitespacesAndNewlines.contains(scalar)
+    }
+
+    /// The still photo Dan approved, by its Chat upload id. The host stores it once as a message of his.
+    /// `jarvisSessionID` is the conversation it was taken in, so it can never land in another one. The host refuses a
+    /// frame with any other key.
+    static func photo(clientMessageID: String, attachmentID: String, jarvisSessionID: String) throws -> String {
+        try json([
+            "type": "jarvis.live.photo", "clientMessageId": clientMessageID,
+            "attachmentId": attachmentID, "jarvisSessionId": jarvisSessionID,
+        ])
     }
 
     /// End at any moment, including before `ready`. The only key is `type`.

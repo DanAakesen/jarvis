@@ -63,6 +63,8 @@ final class LiveVoiceCall {
     private static let broadcastPoll: Duration = .milliseconds(500)
     /// How long an earlier request may take to end its broadcast: its lease (15 s) with a margin.
     private static let endingBroadcastWait: Duration = .seconds(20)
+    /// Above the 5 s after which the marker of a broadcast that died goes stale; a live one ends within a second.
+    private static let captureReleaseWait: Duration = .seconds(8)
 
     private(set) var failure: LiveVoiceFailure?
     private(set) var isPreparing = false
@@ -73,11 +75,21 @@ final class LiveVoiceCall {
     private(set) var briefingNotice: LiveBriefingNotice?
     /// Moves each time the system's broadcast sheet is asked for; Voice presents it.
     private(set) var broadcastPickerToken = 0
+    /// Dan hid the picture of what the camera sends. The camera goes on sending, and Voice still says so.
+    private(set) var isPreviewHidden = false
     private var revision = 0
+    private var notice: String?
     // What was said in this call, for Voice's captions. Kept in memory only, and dropped by the next start or Dan's End.
     @ObservationIgnored private var captionState = LiveCaptions()
 
     var captions: VoiceCaptions { captionState.captions }
+
+    // The running call's camera, for the picture of what it sends. The call's media owns it.
+    @ObservationIgnored private weak var cameraFeed: (any LiveCameraFeed)?
+    // Names one Start, so a photo taken in one call is never added to another.
+    @ObservationIgnored private var callID = UUID()
+    // The Jarvis conversation Quick Photo was opened in.
+    @ObservationIgnored private var attachmentConversation: String?
 
     @ObservationIgnored private var call: LiveEntryCall?
     @ObservationIgnored private var epoch: Int?
@@ -249,6 +261,29 @@ final class LiveVoiceCall {
         }
     }
 
+    /// What the camera is sending, while it is shared. The picture Dan is shown is the track the call sends, so there is
+    /// no second capture, and there is none once the share is over.
+    var cameraPreviewFeed: (any LiveCameraFeed)? {
+        switch status(.camera) {
+        case .starting, .on, .noPicture: cameraFeed
+        case .off, .preparing, .problem: nil
+        }
+    }
+
+    var canFlipCamera: Bool { cameraPreviewFeed?.canFlipCamera == true }
+
+    /// The call a photo can be added to; nil once it has ended, so what was taken for it is dropped.
+    var attachmentSessionID: UUID? { isRunning ? callID : nil }
+
+    /// The host of the running call takes a photo. It does not need the call to have video.
+    var acceptsAttachments: Bool {
+        _ = revision
+        return isLive && call?.client.acceptsAttachments == true
+    }
+
+    /// What became of the last photo, and what adding it turned off.
+    var attachmentNotice: String? { isRunning ? notice : nil }
+
     /// The source can be started now, in this call: the call has video (the offer carried it and the host accepted it),
     /// the host has not withdrawn the source, the source is not already running, and the call's own rules allow it.
     /// Another source that is running does not stop it: Dan is switching.
@@ -277,6 +312,8 @@ final class LiveVoiceCall {
             stopSource(waiting)
         }
         callShare = source
+        notice = nil
+        if source == .camera { isPreviewHidden = false }
         changeVideo { $0.requested(source) }
         videoSerial += 1
         let mine = videoSerial
@@ -329,6 +366,9 @@ final class LiveVoiceCall {
         movedToChat = false
         endReported = false
         callShare = source
+        isPreviewHidden = false
+        forgetAttachments()
+        callID = UUID()
         chatOrigin = origin
         homeBriefing = ref
         isPreparing = true
@@ -407,6 +447,7 @@ final class LiveVoiceCall {
         homeBriefing = nil
         briefingNotice = nil
         endVideo()
+        forgetAttachments()
         callShare = nil
         // The call's own events still count while it ends: they carry the handoff to Chat.
         if let call {
@@ -510,7 +551,7 @@ final class LiveVoiceCall {
             token: { try await Self.sessionToken() },
             transport: { LiveURLSessionTransport() },
             makeMedia: { [weak self] in
-                LiveVoiceNative.makeMedia(
+                let media = LiveVoiceNative.makeMedia(
                     session: {
                         guard let self, self.serial == mine else { return nil }
                         return self.call?.session
@@ -520,6 +561,8 @@ final class LiveVoiceCall {
                         guard let self, self.serial == mine else { return }
                         self.changeVideo { $0.captureFailed(source) }
                     })
+                if let self, self.serial == mine { self.cameraFeed = media }
+                return media
             },
             typedOwner: Self.typedOwner,
             typedOwnerEpoch: epoch,
@@ -725,6 +768,90 @@ final class LiveVoiceCall {
         changeVideo { $0.callEnded() }
     }
 
+    // MARK: Preview
+
+    func flipCamera() {
+        cameraPreviewFeed?.flipCamera()
+        changed()
+    }
+
+    /// Hiding the picture changes what Dan sees, never what the call sends.
+    func hidePreview() {
+        isPreviewHidden = true
+        changed()
+    }
+
+    func showPreview() {
+        isPreviewHidden = false
+        changed()
+    }
+
+    // MARK: Quick Photo
+
+    /// Awaited before the photo camera opens. Both shares are stopped first, so the viewfinder and the frozen photo are
+    /// never in what the call sends before Use, and they stay off until he starts them again. Stopping only asks: this
+    /// returns once the camera is let go and a screen broadcast started for Live has ended.
+    func prepareAttachment() async throws {
+        let id = callID
+        guard attachmentSessionID == id, acceptsAttachments, let conversation = call?.session.binding?.sessionId else {
+            throw LiveAttachmentSendError.notSent
+        }
+        attachmentConversation = conversation
+        var stopped: [LiveShareSource] = []
+        for source in LiveShareSource.allCases where videoState.status(source).isBusy {
+            stopShare(source)
+            stopped.append(source)
+        }
+        notice = LiveVoiceCopy.sharingStopped(stopped)
+        changed()
+        try await LiveAttachmentDelivery.awaitRelease(
+            within: Self.captureReleaseWait,
+            // A share Dan starts again meanwhile would show the photo camera to the call.
+            isWanted: {
+                self.attachmentSessionID == id
+                    && !LiveShareSource.allCases.contains { self.videoState.status($0).isBusy }
+            },
+            isReleased: { self.cameraFeed?.isCameraReleased != false && self.screen.occupant != .endingLive })
+    }
+
+    /// Uploads the approved photo as Chat does. Nothing reaches the call until its id is sent.
+    func uploadAttachment(_ file: ChatAttachmentUpload) async throws -> ChatAttachmentDescriptor {
+        try await JarvisChatClient(client: try JarvisComposition.makeClient(
+            accessTokenProvider: MissingVoiceAccessTokenProvider())).uploadAttachment(file)
+    }
+
+    /// Names the uploaded photo to the call it was taken in, once. Returns only when the host accepted it.
+    func sendAttachment(_ message: LiveAttachmentMessage) async throws {
+        try Task.checkCancellation()
+        guard message.sessionID == attachmentSessionID, let call, let conversation = attachmentConversation,
+              call.client.acceptsAttachments else { throw LiveAttachmentSendError.notSent }
+        let answer: LiveAttachmentAnswer
+        do {
+            switch try await call.client.sendAttachment(
+                clientMessageID: message.clientMessageId.uuidString.lowercased(),
+                attachmentID: message.attachmentId, jarvisSessionID: conversation) {
+            case .accepted: answer = .accepted
+            case .rejected(let reason): answer = reason.answer
+            }
+        } catch LiveAttachmentSendError.unanswered {
+            answer = .unsure
+        }
+        try answer.confirm()
+        guard message.sessionID == attachmentSessionID else { return }
+        notice = [LiveVoiceCopy.attached, notice].compactMap { $0 }.joined(separator: " ")
+        changed()
+    }
+
+    func dismissAttachmentNotice() {
+        notice = nil
+        changed()
+    }
+
+    private func forgetAttachments() {
+        notice = nil
+        attachmentConversation = nil
+    }
+
     // MARK: Watching
 
     private func startPolling(serial mine: Int) {
@@ -790,6 +917,7 @@ final class LiveVoiceCall {
             "\(session.pendingTypedHandoff?.id ?? 0)", session.draft,
             session.activeShare.map { "\($0)" } ?? "", "\(session.videoNegotiated)",
             "\(session.withdrawnShares.contains(.camera))", "\(session.withdrawnShares.contains(.screen))",
+            "\(call?.client.acceptsAttachments == true)",
         ].joined(separator: "|")
         changeVideo { $0.sending(session.activeShare) }
         if session.activeShare == .camera { changeVideo { $0.flow(session.cameraFlow) } }

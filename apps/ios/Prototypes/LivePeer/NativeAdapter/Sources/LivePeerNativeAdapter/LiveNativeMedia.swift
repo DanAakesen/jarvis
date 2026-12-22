@@ -2,6 +2,7 @@
 import AVFoundation
 import Foundation
 import LivePeerPrototype
+import UIKit
 import WebRTC
 
 // A `LiveMedia` over stasel/WebRTC 159.0.0 (unmodified upstream build, pinned in Package.swift).
@@ -10,11 +11,11 @@ import WebRTC
 // which delegate methods are required), and one unsigned Simulator build (arm64 and x86_64, Swift language mode 5,
 // Actions run 50705108915 on scratch commit b5995a7f4) resolved 159.0.0 and compiled this file with no diagnostics
 // under Prototypes/LivePeer. This file's text has changed since only in comments, apart from `videoFlowSample()`, the
-// `videoTrackState()` that reads the sender's track (`readyState`, `isEnabled`) and the statistics helpers at the end,
-// which have never been compiled against the library and were checked only for syntax
-// (their names, labels and nullability follow the library's published `RTCPeerConnection` and `RTCStatistics`
-// headers, not the 159.0.0 slice). Not checked, and nothing below has
-// run: a device-slice build, Swift 6 language mode, manual audio ownership on a device, interruption and route
+// `videoTrackState()` that reads the sender's track (`readyState`, `isEnabled`), the statistics helpers at the end,
+// and the camera preview, flip and release code (`RTCMTLVideoView`, `add(_:)`/`remove(_:)` on the track,
+// `stopCapture(completionHandler:)`), which have never been compiled against the library and were checked only for
+// syntax (their names, labels and nullability follow the library's published headers, not the 159.0.0 slice). Not
+// checked, and nothing below has run: a device-slice build, Swift 6 language mode, manual audio ownership on a device, interruption and route
 // behaviour, camera switching, ReplayKit and the data channel. A Simulator compile is not production readiness. Treat
 // every behaviour comment as the header's claim, not a measurement.
 //
@@ -145,6 +146,9 @@ public final class LiveNativeMedia: LiveMedia {
     private var cameraSource: RTCVideoSource?
     private var cameraTrack: RTCVideoTrack?
     private var cameraCapturer: RTCCameraVideoCapturer?
+    private var cameraPosition: AVCaptureDevice.Position
+    private var previews: [RTCMTLVideoView] = []
+    private var releasingCameras = 0
     private var screenSource: RTCVideoSource?
     private var screenTrack: RTCVideoTrack?
 
@@ -166,6 +170,7 @@ public final class LiveNativeMedia: LiveMedia {
         onEvent: @escaping @MainActor (LiveNativeEvent) -> Void
     ) {
         self.configuration = configuration
+        self.cameraPosition = configuration.cameraPosition
         self.handoff = handoff
         self.screenFeed = screenFeed
         self.onEvent = onEvent
@@ -336,6 +341,8 @@ public final class LiveNativeMedia: LiveMedia {
         microphone = nil
         videoSender = nil
         dataChannel = nil
+        previews.forEach { cameraTrack?.remove($0) }
+        previews.removeAll()
         cameraTrack = nil
         cameraSource = nil
         screenTrack = nil
@@ -380,15 +387,20 @@ public final class LiveNativeMedia: LiveMedia {
 
     private func startCamera(_ factory: RTCPeerConnectionFactory, _ sender: RTCRtpSender) {
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
-              let choice = Self.cameraChoice(position: configuration.cameraPosition, framesPerSecond: configuration.cameraFramesPerSecond)
+              let choice = Self.cameraChoice(position: cameraPosition, framesPerSecond: configuration.cameraFramesPerSecond)
         else { return deliver(.captureFailed(.camera)) }
         let source = cameraSource ?? factory.videoSource()
         cameraSource = source
         let track = cameraTrack ?? factory.videoTrack(with: source, trackId: "live-camera")
+        if cameraTrack == nil { previews.forEach { track.add($0) } }
         cameraTrack = track
         let capturer = RTCCameraVideoCapturer(delegate: source)
         cameraCapturer = capturer
         sender.track = track
+        run(capturer, choice)
+    }
+
+    private func run(_ capturer: RTCCameraVideoCapturer, _ choice: CameraChoice) {
         startCapture(capturer, choice) { [weak self] in
             DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.cameraFailed(capturer) } }
         }
@@ -402,8 +414,47 @@ public final class LiveNativeMedia: LiveMedia {
     }
 
     private func stopCamera() {
-        cameraCapturer?.stopCapture()
+        guard let capturer = cameraCapturer else { return }
         cameraCapturer = nil
+        releasingCameras += 1
+        stopCapture(capturer) { [weak self] in
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.releasingCameras -= 1 } }
+        }
+    }
+
+    /// False from the moment a camera runs until the library reports its capture session stopped, so a single photo can
+    /// wait for the camera to be free.
+    public var isCameraReleased: Bool { cameraCapturer == nil && releasingCameras == 0 }
+
+    public var canFlipCamera: Bool {
+        let positions = Set(RTCCameraVideoCapturer.captureDevices().map(\.position))
+        return positions.contains(.front) && positions.contains(.back)
+    }
+
+    /// Moves the running capturer to the other camera: the same track keeps sending and no second capture starts.
+    public func flipCamera() {
+        guard !closed, let capturer = cameraCapturer else { return }
+        let position: AVCaptureDevice.Position = cameraPosition == .back ? .front : .back
+        guard let choice = Self.cameraChoice(position: position, framesPerSecond: configuration.cameraFramesPerSecond)
+        else { return }
+        cameraPosition = position
+        run(capturer, choice)
+    }
+
+    /// A view of the track being sent, drawn unmirrored so it shows what leaves the phone. Release it with
+    /// `releaseCameraPreview`.
+    public func makeCameraPreview() -> UIView {
+        let view = RTCMTLVideoView(frame: .zero)
+        view.videoContentMode = .scaleAspectFit
+        previews.append(view)
+        cameraTrack?.add(view)
+        return view
+    }
+
+    public func releaseCameraPreview(_ view: UIView) {
+        guard let view = view as? RTCMTLVideoView else { return }
+        cameraTrack?.remove(view)
+        previews.removeAll { $0 === view }
     }
 
     private func startScreen(_ factory: RTCPeerConnectionFactory, _ sender: RTCRtpSender) {
@@ -482,6 +533,10 @@ private func startCapture(
     capturer.startCapture(with: choice.device, format: choice.format, fps: choice.framesPerSecond) { error in
         if error != nil { onFailure() }
     }
+}
+
+private func stopCapture(_ capturer: RTCCameraVideoCapturer, _ done: @escaping @Sendable () -> Void) {
+    capturer.stopCapture(completionHandler: done)
 }
 
 /// Resumes a continuation once, whichever of the library's answer and the timeout comes first.

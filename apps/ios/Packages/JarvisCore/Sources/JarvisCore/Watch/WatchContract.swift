@@ -354,6 +354,13 @@ public struct WatchHistoryMessage: Codable, Sendable {
         self.role = role
         self.text = WatchLimits.displayText(text, maximumBytes: WatchLimits.payloadBytes / 2)
     }
+    /// The Watch draws text only, so a message of files alone reads as their names.
+    public init(history message: ChatHistoryMessage) {
+        let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? message.attachments.map(\.name).joined(separator: "\n")
+            : message.text
+        self.init(id: message.id, role: message.role, text: text)
+    }
 }
 
 public struct WatchFactoryTask: Codable, Sendable, Identifiable {

@@ -14,9 +14,25 @@ enum LiveVoiceCopy {
     static let cameraStarting = "Starting the camera. Live cannot see it yet."
     static let restartCamera = "Restart camera"
     static let stopVideo = "Stop video"
+    static let shareVideo = "Share video"
     static let tryAgain = "Try again"
+    static let showPreview = "Show preview"
+    static let hidePreview = "Hide preview"
+    /// The "+" row for one still photo.
+    static let quickPhoto = "Quick Photo"
+    static let noPhoto = "Jarvis cannot take a photo in this call."
+    /// The host took the photo into the conversation. Nothing answers by itself, so the notice asks for a question.
+    static let attached = "Added. Ask your question."
 
     static func name(_ source: LiveShareSource) -> String { source == .camera ? "Camera" : "Screen" }
+
+    /// What opening Quick Photo turned off. It stays off until Dan starts it again. Short, so it fits the notice's two
+    /// lines beside `attached`.
+    static func sharingStopped(_ sources: [LiveShareSource]) -> String? {
+        guard !sources.isEmpty else { return nil }
+        let names = sources.enumerated().map { $0.offset == 0 ? name($0.element) : name($0.element).lowercased() }
+        return "\(names.joined(separator: " and ")) sharing stopped. Restart from +."
+    }
 
     static func withdrawn(_ source: LiveShareSource) -> String {
         "Live withdrew the \(name(source).lowercased()) for this call. Start a new call to share it again."

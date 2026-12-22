@@ -4,8 +4,9 @@ import XCTest
 @testable import LivePeerPrototype
 
 // SIMULATED host for the /voice/live entry. Every frame below is built to the shapes live-entry.ts and
-// live-entry-client.testkit.ts produce at b02dbd236, read from source; none is captured from a running server. The real
-// host, over a real socket, is exercised by LiveEntryLoopbackTests when it is given one.
+// live-entry-client.testkit.ts produce at b02dbd236 (the photo frames: live-photo.ts at a66c3d075), read from source;
+// none is captured from a running server. The real host, over a real socket, is exercised by LiveEntryLoopbackTests
+// when it is given one.
 
 /// An injected socket. The test is the host: it pushes the frames the host would send and reads what the phone wrote.
 final class FakeLiveSocket: WebSocketTransport, @unchecked Sendable {
@@ -120,11 +121,24 @@ enum HostFrames {
     /// `shares` is what the host advertises it will take on an offer; nil is a host from before that frame existed.
     /// `reserveVideo` is whether it also takes an offer that reserves video with nothing shared; nil leaves the key out.
     /// `homeBriefing` is the advertised `homeBriefingVersion`; nil leaves the key out, a host from before the handoff.
-    static func entry(max: Int = 65_536, shares: [String]? = nil, reserveVideo: Bool? = nil, homeBriefing: Int? = nil) -> String {
+    static func entry(
+        max: Int = 65_536, shares: [String]? = nil, reserveVideo: Bool? = nil, homeBriefing: Int? = nil,
+        photos: Int? = nil
+    ) -> String {
         let advertised = shares.map { #","shares":[\#($0.map { "\"\($0)\"" }.joined(separator: ","))]"# } ?? ""
         let reserve = reserveVideo.map { #","reserveVideo":\#($0)"# } ?? ""
         let briefing = homeBriefing.map { #","homeBriefingVersion":\#($0)"# } ?? ""
-        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)\#(reserve)\#(briefing)}"#
+        let photo = photos.map { #","photoVersion":\#($0)"# } ?? ""
+        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)\#(reserve)\#(briefing)\#(photo)}"#
+    }
+
+    /// The host's answer to `jarvis.live.photo`. It names no call.
+    static func photoReceipt(
+        _ clientMessageID: String, messageID: String = "m1", rejected reason: String? = nil, photo: String = "p1"
+    ) -> String {
+        let outcome = reason.map { #""status":"rejected","reason":"\#($0)""# }
+            ?? #""status":"accepted","messageId":"\#(messageID)","attachmentId":"\#(photo)""#
+        return #"{"type":"jarvis.live.photo.receipt","clientMessageId":"\#(clientMessageID)",\#(outcome)}"#
     }
 
     static func ready(session: String = "js-1", grant: String = "grant-1", epoch: Int = 1, video: Bool = false) -> String {

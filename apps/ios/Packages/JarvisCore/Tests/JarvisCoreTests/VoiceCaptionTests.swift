@@ -140,6 +140,20 @@ final class VoiceCaptionTests: XCTestCase {
         XCTAssertEqual(decoded.text, "Jarvis owns this reply.")
     }
 
+    func testAMessageOfFilesAloneReadsAsTheirNamesOnTheWatch() throws {
+        func watchText(_ text: String) throws -> String {
+            let raw = """
+            {"id":"1","sessionId":"9","channel":"voice","language":"en","role":"dan","text":"\(text)","model":null,
+             "interrupted":false,"voiceMinutes":null,"at":"2026-11-20T12:00:00.000Z","toolCalls":[],"blocks":[],
+             "attachments":[{"id":"a","name":"Plan.pdf","contentType":"application/pdf","size":1},
+                            {"id":"b","name":"Photo.jpg","contentType":"image/jpeg","size":1}]}
+            """
+            return WatchHistoryMessage(history: try JSONDecoder().decode(ChatHistoryMessage.self, from: Data(raw.utf8))).text
+        }
+        XCTAssertEqual(try watchText(""), "Plan.pdf\nPhoto.jpg")
+        XCTAssertEqual(try watchText("Look at these"), "Look at these")
+    }
+
     func testRestoredWatchHistoryUsesMessageOrderWhenTimestampsTie() throws {
         func message(id: String, role: ConversationRole) throws -> ChatHistoryMessage {
             let raw = """

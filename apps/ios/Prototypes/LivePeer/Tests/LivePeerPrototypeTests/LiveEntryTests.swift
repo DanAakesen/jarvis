@@ -1196,6 +1196,109 @@ final class LiveEntryTests: XCTestCase {
         client.release()
     }
 
+    // MARK: A photo Dan approved
+
+    private final class Waits { var count = 0 }
+
+    private func photoClient(
+        _ socket: FakeLiveSocket, receiptWait: @escaping LiveEntryClient.HangupWait = LiveEntryClient.defaultReceiptWait
+    ) async -> LiveEntryClient {
+        let client = LiveEntryClient(
+            baseURL: EntryRig.base, token: { EntryRig.token }, transport: { socket }, receiptWait: receiptWait)
+        let call = Task { await client.connect(offerSDP: "v=0") }
+        await eventually("the offer is written") { socket.sent.count == 1 }
+        socket.push(HostFrames.ready())
+        _ = await call.value
+        return client
+    }
+
+    private func photo(
+        _ client: LiveEntryClient, _ id: String = "c1", session: String = "js-1"
+    ) -> Task<LiveAttachmentReceipt.Outcome, any Error> {
+        Task { try await client.sendAttachment(clientMessageID: id, attachmentID: "p1", jarvisSessionID: session) }
+    }
+
+    private func assertSendFails(
+        _ send: Task<LiveAttachmentReceipt.Outcome, any Error>, _ expected: LiveAttachmentSendError, line: UInt = #line
+    ) async {
+        do {
+            _ = try await send.value
+            XCTFail("the send was expected to fail", line: line)
+        } catch { XCTAssertEqual(error as? LiveAttachmentSendError, expected, line: line) }
+    }
+
+    func testAPhotoIsNamedOnlyToAHostThatTakesOneAndOnlyInTheCallsConversation() async throws {
+        // An older host ends the entry on the unknown frame, so nothing is written to it.
+        let older = FakeLiveSocket()
+        let olderClient = await photoClient(older)
+        XCTAssertFalse(olderClient.acceptsAttachments)
+        await assertSendFails(photo(olderClient), .notSent)
+        XCTAssertEqual(older.sentTypes, ["jarvis.live.offer"])
+        olderClient.release()
+
+        let socket = FakeLiveSocket(greeting: HostFrames.entry(photos: 1))
+        let client = await photoClient(socket)
+        XCTAssertTrue(client.acceptsAttachments)
+        await assertSendFails(photo(client, session: "js-0"), .notSent)
+        XCTAssertEqual(socket.sentTypes, ["jarvis.live.offer"], "another conversation's photo never leaves the phone")
+
+        let accepted = photo(client)
+        await eventually("the photo is named") { socket.sent.count == 2 }
+        let frame = socket.sentObject(1)
+        XCTAssertEqual(keys(frame), ["type", "clientMessageId", "attachmentId", "jarvisSessionId"])
+        XCTAssertEqual(frame["type"] as? String, "jarvis.live.photo")
+        XCTAssertEqual(frame["attachmentId"] as? String, "p1")
+        XCTAssertEqual(frame["jarvisSessionId"] as? String, "js-1")
+        // Another send's answer, or an acceptance naming another photo, is not this one's.
+        socket.push(HostFrames.photoReceipt("other", messageID: "m0"))
+        socket.push(HostFrames.photoReceipt("c1", messageID: "m0", photo: "p0"))
+        socket.push(HostFrames.photoReceipt("c1"))
+        let outcome = try await accepted.value
+        XCTAssertEqual(outcome, .accepted(messageID: "m1"))
+
+        let refused = photo(client, "c2")
+        await eventually("the second photo is named") { socket.sent.count == 3 }
+        socket.push(HostFrames.photoReceipt("c2", rejected: "attachment_unavailable"))
+        let refusal = try await refused.value
+        XCTAssertEqual(refusal, .rejected(.attachmentUnavailable))
+        client.release()
+    }
+
+    func testALostReceiptOrSocketLeavesTheSendUnansweredAndNothingGoesAgainByItself() async throws {
+        let socket = FakeLiveSocket(greeting: HostFrames.entry(photos: 1))
+        let waits = Waits()
+        // The first wait for a receipt runs out at once; later ones wait for the host.
+        let client = await photoClient(socket, receiptWait: {
+            waits.count += 1
+            if waits.count > 1 { try? await Task.sleep(for: .seconds(60)) }
+        })
+        await assertSendFails(photo(client), .unanswered)
+
+        // The call reconnects on its socket: nothing goes until it is live again, then the same ids may.
+        let reconnect = Task { await client.connect(offerSDP: "v=0") }
+        await eventually("the new offer is written") { socket.sent.count == 3 }
+        XCTAssertFalse(client.acceptsAttachments)
+        await assertSendFails(photo(client), .notSent)
+        socket.push(HostFrames.ready(epoch: 2))
+        _ = await reconnect.value
+        await drain()
+        XCTAssertEqual(socket.sent.count, 3)
+
+        let again = photo(client)
+        await eventually("the same photo is named") { socket.sent.count == 4 }
+        XCTAssertEqual(socket.sentObject(3) as? [String: String], socket.sentObject(1) as? [String: String])
+        socket.push(HostFrames.photoReceipt("c1"))
+        let outcome = try await again.value
+        XCTAssertEqual(outcome, .accepted(messageID: "m1"))
+
+        let unanswered = photo(client, "c2")
+        await eventually("another photo is named") { socket.sent.count == 5 }
+        socket.drop()
+        await assertSendFails(unanswered, .unanswered)
+        await assertSendFails(photo(client, "c2"), .notSent)
+        XCTAssertEqual(socket.sent.count, 5)
+    }
+
     // MARK: The opening handshake
 
     /// The host speaks first, so its entry frame can arrive before the pong, and URLSession hands a pong over only while a
@@ -1250,6 +1353,41 @@ final class LiveEntryTests: XCTestCase {
                 try LiveEntryWire.decode(HostFrames.entry(homeBriefing: version)),
                 .entry(scope: "iphone", maxSdpChars: 65_536, shares: [], reservesVideo: false, homeBriefing: false),
                 "only version 1 is a contract this phone speaks")
+        }
+        XCTAssertEqual(
+            try LiveEntryWire.decode(HostFrames.entry(photos: 1)),
+            .entry(scope: "iphone", maxSdpChars: 65_536, shares: [], reservesVideo: false, attachments: true))
+        for version in [0, 2] {
+            XCTAssertEqual(
+                try LiveEntryWire.decode(HostFrames.entry(photos: version)),
+                .entry(scope: "iphone", maxSdpChars: 65_536, shares: [], reservesVideo: false),
+                "only version 1 is a contract this phone speaks")
+        }
+        XCTAssertEqual(
+            try LiveEntryWire.decode(HostFrames.photoReceipt("c1")),
+            .attachmentReceipt(LiveAttachmentReceipt(
+                clientMessageID: "c1", outcome: .accepted(messageID: "m1"), attachmentID: "p1")))
+        let reasons: [(String, LiveAttachmentRejection, LiveAttachmentAnswer)] = [
+            ("invalid", .invalid, .declined), ("conflict", .conflict, .declined), ("not_ready", .notReady, .refused),
+            ("busy", .busy, .busy), ("attachment_unavailable", .attachmentUnavailable, .filesGone),
+            ("not_a_photo", .notAPhoto, .unreadable), ("unreadable", .unreadable, .unreadable),
+            ("unavailable", .unavailable, .unsure), ("later_reason", .unavailable, .unsure),
+        ]
+        for (wire, reason, answer) in reasons {
+            XCTAssertEqual(
+                try LiveEntryWire.decode(HostFrames.photoReceipt("c1", rejected: wire)),
+                .attachmentReceipt(LiveAttachmentReceipt(clientMessageID: "c1", outcome: .rejected(reason))), wire)
+            XCTAssertEqual(reason.answer, answer, wire)
+        }
+        for unreadable in [
+            #"{"type":"jarvis.live.photo.receipt","status":"rejected","reason":"invalid"}"#,
+            #"{"type":"jarvis.live.photo.receipt","clientMessageId":"c1","status":"maybe"}"#,
+            #"{"type":"jarvis.live.photo.receipt","clientMessageId":"c1","status":"accepted","messageId":"m1"}"#,
+            #"{"type":"jarvis.live.photo.receipt","clientMessageId":"c1","status":"accepted","attachmentId":"p1"}"#,
+        ] {
+            XCTAssertEqual(
+                try LiveEntryWire.decode(unreadable), .ignored(type: "jarvis.live.photo.receipt"),
+                "an unreadable receipt neither settles nor ends anything")
         }
         XCTAssertEqual(
             try LiveEntryWire.decode(#"{"type":"jarvis.voice.home_briefing","status":"stale"}"#), .typed(.homeBriefing(.stale)))

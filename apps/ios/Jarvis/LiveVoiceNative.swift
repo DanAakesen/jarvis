@@ -4,6 +4,43 @@ import Foundation
 import ImageIO
 import LivePeerNativeAdapter
 import LivePeerPrototype
+import SwiftUI
+import UIKit
+
+/// The camera a Live call is sending. Its preview is that same track and a flip keeps it, so there is never a second
+/// capture.
+@MainActor
+protocol LiveCameraFeed: AnyObject {
+    var canFlipCamera: Bool { get }
+    /// False until a stopped camera's capture session has ended, so another camera can open.
+    var isCameraReleased: Bool { get }
+    func makeCameraPreview() -> UIView
+    func releaseCameraPreview(_ view: UIView)
+    func flipCamera()
+}
+
+extension LiveNativeMedia: LiveCameraFeed {}
+
+/// The picture that is being sent in this call. Give it `.id(ObjectIdentifier(feed))`: a new call has a new feed.
+struct LiveCameraPreview: UIViewRepresentable {
+    let feed: any LiveCameraFeed
+
+    func makeCoordinator() -> Coordinator { Coordinator(feed: feed) }
+
+    func makeUIView(context: Context) -> UIView { context.coordinator.feed.makeCameraPreview() }
+
+    func updateUIView(_ uiView: UIView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.feed.releaseCameraPreview(uiView)
+    }
+
+    @MainActor
+    final class Coordinator {
+        let feed: any LiveCameraFeed
+        init(feed: any LiveCameraFeed) { self.feed = feed }
+    }
+}
 
 /// The one file of the app that touches the WebRTC adapter. A Live call takes the microphone and speaker through
 /// WebRTC's own audio unit, so Voice's Realtime capture engine must not run beside it. `VoiceScreenModel` starts only one
@@ -162,7 +199,7 @@ enum LiveVoiceNative {
         session: @escaping @MainActor () -> LivePeerSession?,
         screen: LiveVoiceScreen,
         captureFailed: @escaping @MainActor (LiveShareSource) -> Void
-    ) -> any LiveMedia {
+    ) -> any LiveMedia & LiveCameraFeed {
         LiveNativeMedia(
             configuration: LiveNativeConfiguration(dataChannelLabel: LiveHostInputs.eventChannelLabel),
             handoff: LiveVoiceAudio(),
