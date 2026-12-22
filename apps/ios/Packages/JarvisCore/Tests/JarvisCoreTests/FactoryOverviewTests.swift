@@ -283,10 +283,18 @@ final class FactoryOverviewTests: XCTestCase {
         )
     }
 
-    private func task(_ id: String, state: String, ended: String = "null", issue: Int? = nil) throws -> FactoryTaskRecord {
-        try JSONDecoder().decode(FactoryTaskRecord.self, from: Data("""
+    private func task(
+        _ id: String, state: String, ended: String = "null", issue: Int? = nil, checks: String? = nil
+    ) throws -> FactoryTaskRecord {
+        let pull = checks.map {
+            """
+            "checkConclusion":"\($0)","pullRequest":{"number":57,"state":"open",\
+            "url":"https://github.com/example/example/pull/57"},
+            """
+        } ?? ""
+        return try JSONDecoder().decode(FactoryTaskRecord.self, from: Data("""
         {"id":"\(id)","projectId":"1","title":"Task \(id)","request":"Example","source":"board","agent":"codex",\
-        "issueNumber":\(issue.map(String.init) ?? "null"),\
+        "issueNumber":\(issue.map(String.init) ?? "null"),\(pull)\
         "state":"\(state)","priority":0,"attemptCount":1,"latestSessionEndReason":\(ended),\
         "createdAt":"2026-03-10T11:00:00Z"}
         """.utf8))
@@ -425,6 +433,37 @@ final class FactoryOverviewTests: XCTestCase {
         )
         XCTAssertNil(old.waiting)
         XCTAssertEqual(line(old), "5 waiting")
+    }
+
+    func testAPullRequestWithFailedChecksIsFailedOnceAndAPassingOneStaysInReview() throws {
+        func factory(_ state: String, checks: String) throws -> JarvisFactoryWidgetData {
+            JarvisWidgetBuilder.factory(
+                now: checkedAt, calendar: .current, language: .default,
+                tasks: [try task("pr", state: state, checks: checks)], confirmations: [],
+                decisions: JarvisDeliveryWidgetData(
+                    generatedAt: checkedAt, needsDan: 0, working: 0, queued: 0, done: 0, items: []
+                )
+            )
+        }
+        func counts(_ data: JarvisFactoryWidgetData) -> [Int] {
+            [data.awaiting, data.failed, data.count(.waiting), data.review]
+        }
+        func attention(_ data: JarvisFactoryWidgetData) -> String? {
+            JarvisWidgetPhrase.factoryAttention(data, asOf: nil, language: .default)
+        }
+
+        let failed = try factory("Ready", checks: "failure")
+        XCTAssertEqual(counts(failed), [0, 1, 0, 0])
+        XCTAssertEqual(failed.tasks.map(\.status), [.failed])
+        XCTAssertEqual(failed.tasks.map(\.action), [nil])
+        XCTAssertEqual(attention(failed), "1 failed")
+        XCTAssertEqual(JarvisWidgetPhrase.factoryPullRequest(failed), "PR 57 \u{00b7} checks failed")
+        XCTAssertEqual(counts(try factory("Paused", checks: "failure")), [0, 1, 0, 0])
+
+        let passed = try factory("Ready", checks: "success")
+        XCTAssertEqual(counts(passed), [0, 0, 0, 1])
+        XCTAssertNil(attention(passed))
+        XCTAssertEqual(JarvisWidgetPhrase.factoryPullRequest(passed), "PR 57 \u{00b7} checks passed")
     }
 
     func testASnapshotWrittenBeforeTheDeliverySectionStillDecodes() throws {

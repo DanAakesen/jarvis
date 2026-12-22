@@ -99,7 +99,7 @@ struct JarvisLockTasksWidgetView: View {
     }
 }
 
-/// The Factory: how many run, what needs attention, and the pull request that is ready.
+/// The Factory: how many run, what needs attention, and the pull request that failed or is in review.
 struct JarvisLockFactoryWidgetView: View {
     let entry: JarvisWidgetEntry
 
@@ -115,7 +115,7 @@ struct JarvisLockFactoryWidgetView: View {
                         .font(JarvisWidgetType.text(12))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                    if let third = data.tasks.first(where: { $0.status == .review })?.detail {
+                    if let third = JarvisWidgetPhrase.factoryPullRequest(data) {
                         Text(third)
                             .font(JarvisWidgetType.text(12))
                             .lineLimit(1)

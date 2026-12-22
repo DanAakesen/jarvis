@@ -219,6 +219,14 @@ public enum JarvisWidgetPhrase {
         return asOf.map { "\(line) \u{00b7} \($0)" } ?? line
     }
 
+    /// The pull request the Lock Screen names: one with failed checks or one in review, the failed one first unless a
+    /// decision is the line above it. A failed row with Retry is a crashed session, not a pull request.
+    public static func factoryPullRequest(_ data: JarvisFactoryWidgetData) -> String? {
+        let failed = data.tasks.first { $0.status == .failed && $0.action != .retry }
+        let review = data.tasks.first { $0.status == .review }
+        return (data.count(.awaiting) == 0 ? failed ?? review : review ?? failed)?.detail
+    }
+
     /// The Home "Now" phrase: what needs you first, then runs in progress, otherwise "All quiet".
     public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
         if data.approvals > 0 { return needsYou(data.approvals, language: language) }

@@ -131,8 +131,28 @@ public enum JarvisWidgetBuilder {
             rows.append(.init(id: "decision-\(offset)", title: "#\(item.id) \(item.title)", detail: item.line, status: .awaiting))
         }
         let decisionIssues = Set(decisions.items.filter { $0.tone == .needsDan }.map(\.id))
+        func pullRequestLine(_ number: Int, _ checks: JarvisWidgetCopy?) -> String {
+            let name = JarvisWidgetCopy.pullRequest.formatted(String(number), language: language)
+            return checks.map { "\(name) · \(text($0))" } ?? name
+        }
         for task in tasks {
             let listedAsDecision = task.issueNumber.map(decisionIssues.contains) ?? false
+            let stopped = task.state == .paused || task.state == .needsAttention
+            let crashed = task.state == .needsAttention && task.latestSessionEndReason == .crashed
+            // As on the Floor, failed checks on a pull request that is still open make the task failed, whether it
+            // runs or is stopped. A crashed task is already counted below.
+            if task.checkConclusion == "failure", let pullRequest = task.pullRequest, !crashed,
+               task.state != .done, task.state != .cancelled,
+               pullRequest.state != "closed", pullRequest.state != "merged" {
+                failed += 1
+                if !(stopped && listedAsDecision) {
+                    rows.append(.init(
+                        id: task.id, title: task.title, detail: pullRequestLine(pullRequest.number, .checksFailed),
+                        status: .failed, action: task.state == .paused ? .resume : nil
+                    ))
+                }
+                continue
+            }
             switch task.state {
             case .needsAttention where task.latestSessionEndReason == .crashed:
                 failed += 1
@@ -152,14 +172,15 @@ public enum JarvisWidgetBuilder {
             case .running, .pauseRequested, .ready:
                 if let pullRequest = task.pullRequest {
                     review += 1
-                    let checks: JarvisWidgetCopy = switch task.checkConclusion {
-                    case "failure": .checksFailed
+                    let checks: JarvisWidgetCopy? = switch task.checkConclusion {
+                    // Only a closed or merged pull request gets here with failed checks; they no longer count.
+                    case "failure": nil
                     case "success": .checksPassed
                     default: .checksRunning
                     }
                     rows.append(.init(
                         id: task.id, title: task.title,
-                        detail: "\(JarvisWidgetCopy.pullRequest.formatted(String(pullRequest.number), language: language)) · \(text(checks))",
+                        detail: pullRequestLine(pullRequest.number, checks),
                         status: .review
                     ))
                 } else if task.state != .ready {
