@@ -297,6 +297,8 @@ takes one frame per spoken request, a sent message takes one frame, and a Live c
 takes the track itself. Windows can show its capture indicator while sharing.
 The widget's call view has no composer: share before the call, or expand to the full
 window. Offline checks use simulated devices: `scripts/check-visual-input.cjs`.
+`npx electron scripts/check-live-view-delivery.cjs` captures a hidden fixture window of
+synthetic pages and checks at the far end of a loopback call that each new page arrives.
 
 The attachment retracts once the row expands, leaving a closed floating frame. Thin orange border fronts travel from both sides of the orb and meet opposite the header (at the top for bottom docking), then fade completely. Opening or changing views replays this finite cue; reduced motion draws the fronts at once instead of travelling. The selected option uses label weight without a filled tile. Collapsing in Orb only mode restores the resting attachment; Mini bar retains its floating header at the dock.
 
