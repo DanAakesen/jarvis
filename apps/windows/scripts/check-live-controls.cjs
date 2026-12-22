@@ -753,8 +753,8 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       {name:"providerConfirmed",what:"the provider confirmed every call: closure confirmed, no may-still-be-open note, and still no amount, since only the Azure bill shows a charge",
         ok:v=>v&&flat(kpi(v,2).value)==="2of2calls"&&/Provider confirmed every call/.test(kpi(v,2).foot)&&/Final · 2 calls/.test(kpi(v,0).foot)&&unknownCharge(v)&&v.note===""
           &&v.rows.length===2&&v.rows.every(r=>/Closed/.test(r[2]))},
-      {name:"olderBackend",what:"a server that does not report Live voice: an honest empty state that says it is not a zero figure, and no tiles",
-        ok:v=>v&&v.kpis.length===0&&/No Live voice reported/.test(v.text)&&/This is not a zero figure/.test(v.text)&&noMoney(v)},
+      {name:"olderBackend",what:"a report without Live figures for a dated period: an empty state that says actual usage is unknown and where older undated calls show, and no tiles",
+        ok:v=>v&&v.kpis.length===0&&/The server reported no Live calls for this period\.\s*Actual usage is unknown\. Older calls with no recorded date may appear only in All time\./.test(v.text)&&noMoney(v)},
     ];
     // Every asserted read is at the fixtures' own period, so each case is served exactly as the shared file has it. The page's first read, at its default period, is the one that
     // carries a fixture with only its period set to the one asked for (and is not asserted).
