@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Camera, Monitor, X } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "../design/Buttons";
 import { devicePreferences } from "../ui/device-preferences";
-import { publishFeed } from "./live-video";
+import { inCall, publishFeed, watchCallEnd } from "./live-video";
 
 type Choice = {id:string;name:string};
 type Feed = {source:"screen"|"camera";stream:MediaStream;label:string};
@@ -14,6 +14,8 @@ export function useVisualFeed(voice=false,shared:LiveShare=null) {
   const video=useRef<HTMLVideoElement>(null);
   const live=useRef<Feed|null>(null);
   const epoch=useRef(0);
+  // True while the choice or capture in hand was made during a Live call: it ends with that call (`watchCallEnd` below).
+  const forCall=useRef(false);
   const owner=useRef({});
   const [feed,setFeed]=useState<Feed|null>(null);
   const [choices,setChoices]=useState<Choice[]>();
@@ -23,6 +25,7 @@ export function useVisualFeed(voice=false,shared:LiveShare=null) {
 
   function stop() {
     epoch.current++;
+    forCall.current=false;
     release(live.current?.stream);
     live.current=null;
     publishFeed(owner.current,null);
@@ -30,10 +33,13 @@ export function useVisualFeed(voice=false,shared:LiveShare=null) {
   }
   useEffect(()=>{
     const off=api?.onMediaStop(stop);
+    // A pick still open, asking for permission or starting when the Live call ends stops with it, so a late grant never leaves the camera or screen running.
+    const over=watchCallEnd(()=>{if(forCall.current)stop();});
     const hide=()=>{if(document.hidden)stop();};
     document.addEventListener("visibilitychange",hide);
     return ()=>{
       off?.();
+      over();
       document.removeEventListener("visibilitychange",hide);
       epoch.current++;
       release(live.current?.stream);
@@ -48,6 +54,7 @@ export function useVisualFeed(voice=false,shared:LiveShare=null) {
   async function list(){
     if(!api)return;
     stop();
+    forCall.current=inCall();
     const request=epoch.current;
     setStarting(true);
     try{
@@ -60,6 +67,7 @@ export function useVisualFeed(voice=false,shared:LiveShare=null) {
   async function start(source:"camera"|"screen",choice?:Choice){
     if(!api||source==="screen"&&!choice)return;
     stop();
+    forCall.current=inCall();
     setStarting(true);
     const request=epoch.current;
     try{

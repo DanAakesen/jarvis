@@ -328,3 +328,41 @@ test("When another device takes the one Live call, this call ends with a plain n
     assert.deepEqual({ errors: deliberate.errors, notices: deliberate.notices, ended: deliberate.ended }, { errors: [], notices: [], ended: 1 }, reason);
   }
 });
+
+// A camera or screen choice still open, asking for permission or starting when the call ends must stop with it: the page is told, once, however the call ends.
+test("Every way a Live call ends tells the page the call is over, so a late camera or screen choice never outlives it", async () => {
+  const { createLiveVoice } = await import("../shared/live-voice.mjs");
+  const ways = {
+    "End": control => control.stop(),
+    "the server ends it": control => control.receive({ type: "live.ended", reason: "disconnected" }),
+    "another device takes it": control => control.receive({ type: "live.ended", reason: "replaced" }),
+    "the page goes away": control => control.dispose(),
+  };
+  const callWith = (seen, started) => createLiveVoice({
+    live: {
+      providePeer() {},
+      start: async () => started,
+      state: async () => ({ mode: "idle" }),
+      stop: async () => {},
+      settleFromHistory: async () => ({ verdicts: [], answers: [] }),
+    },
+    prepareMicrophone: async () => null,
+    openMicrophone: async () => ({ getTracks: () => [] }),
+    createPeer: () => ({ close() {} }),
+    video: { current: () => null, began: () => seen.push("began"), over: () => seen.push("over") },
+    callbacks: { patch() {}, status() {}, error() {}, ended() {}, replaced() {} },
+  });
+  for (const [name, end] of Object.entries(ways)) {
+    const seen = [];
+    const control = callWith(seen, { status: "started", mode: "live" });
+    assert.equal(await control.start(), "live");
+    assert.deepEqual(seen, ["began"], name);
+    end(control);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(seen, ["began", "over"], name);
+  }
+  // A press the host refuses is a call that ended before it began.
+  const refused = [];
+  assert.equal(await callWith(refused, { status: "refused", unavailable: true }).start(), "failed");
+  assert.deepEqual(refused, ["began", "over"]);
+});

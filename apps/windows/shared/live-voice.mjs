@@ -247,7 +247,7 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
  * @param {(stream: any, video?: {source: "camera" | "screen", stream: any}) => ReturnType<typeof createLivePeer>} options.createPeer the feed Dan selected before the press, if any: the peer offers it only to a host that takes its source
  * @param {LiveVoiceCallbacks} options.callbacks
  * @param {(ms: number, run: () => void) => () => void} [options.after] timer that returns its cancel; with it the note under the stop controls clears after a while, without it the note stays until the next stop
- * @param {{current: () => LiveFeed | null | undefined}} [options.video] the page's one selected feed
+ * @param {{current: () => LiveFeed | null | undefined, began?: () => void, over?: () => void}} [options.video] the page's one selected feed; `began` and `over` tell the page when the call starts and, however it ends, when the host has let go (so a choice still being made for it stops with it)
  */
 export function createLiveVoice({ live, prepareMicrophone, openMicrophone, createPeer, callbacks, after, video }) {
   let run = null;
@@ -274,6 +274,8 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     releaseFeed(mine);
     try { mine.peer?.close(); } catch { /* the device is gone already */ }
     for (const track of mine.stream?.getTracks() ?? []) track.stop();
+    // The page lets go of any choice it was still making for this call, whichever way the call ends (a pick that completes later must not leave a capture running).
+    try { video?.over?.(); } catch { /* the page is gone already */ }
   }
   function teardown(mine) {
     if (run !== mine) return false;
@@ -323,6 +325,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   async function start() {
     if (run) return "busy";
     const mine = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
+    video?.began?.();
     callbacks.error("");
     callbacks.began?.();
     callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", voiceNote: null, muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null, liveVideo: null });

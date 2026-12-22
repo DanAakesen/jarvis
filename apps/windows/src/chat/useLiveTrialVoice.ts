@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
 import { createLivePeer, createLiveVoice, liveMessages } from "../../shared/live-voice.mjs";
-import { currentFeed, watchFeeds } from "./live-video";
+import { callBegan, callOver, currentFeed, watchFeeds } from "./live-video";
 import { notify } from "../design/Feedback";
 import { createVoicePress, voiceModelMessages, voiceModels } from "./voice-model";
 import type { useDesktopVoice } from "./useDesktopVoice";
@@ -91,7 +91,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
       },
       createPeer:(stream,picture)=>createLivePeer({RTCPeerConnection:window.RTCPeerConnection,stream,onRemote:playRemote,after,video:picture}),
       // The feed Dan selected before the press, if any; only the offer can start video (shared/live-voice.mjs).
-      video:{current:currentFeed},
+      video:{current:currentFeed,began:callBegan,over:callOver},
       after,
       callbacks:{
         patch:values=>sink.current.patch(values),status:text=>sink.current.status(text),
