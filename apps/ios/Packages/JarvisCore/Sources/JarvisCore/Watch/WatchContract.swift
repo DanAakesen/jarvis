@@ -47,7 +47,7 @@ public enum WatchCodec {
 
 /// Allow-listed paired-device operations. Credentials use a separate Keychain-only channel.
 public enum WatchAction: String, Codable, Sendable {
-    case snapshot, history, sendTurn, tasks, workouts, lifts, saveLift, deleteLift, captureLift
+    case snapshot, history, sendTurn, tasks, workouts, lifts, saveLift, deleteLift, captureLift, logWorkout
     case dashboard, brief, agenda, bodyFat, notes, note, nutrition
     case createWatchTask, updateWatchTask, completeWatchTask
     case projects, factoryTasks, createFactoryTask, startVoice, voiceHeartbeat, audio, muteVoice, playbackCompleted, endVoice
@@ -73,7 +73,8 @@ public struct WatchRequest: Codable, Equatable, Sendable {
             (action != .createWatchTask || createWatchTaskRequest != nil) &&
             (action != .updateWatchTask || updateWatchTaskRequest != nil) &&
             (action != .completeWatchTask || completionWatchTask != nil) &&
-            (action != .captureLift || liftCapture != nil) && validDictation
+            (action != .captureLift || liftCapture != nil) &&
+            (action != .logWorkout || sessionInput != nil) && validDictation
     }
 
     private var validDictation: Bool {
