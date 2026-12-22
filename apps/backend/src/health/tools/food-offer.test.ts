@@ -77,6 +77,34 @@ describe('conversational food offers', () => {
     expect(result).toEqual({ status: 'unanswered' });
   });
 
+  it('accepts either message that shows the pending draft, but not a stale or unrelated one', async () => {
+    const meal = prepareMeal({ id: 'burger', idempotencyKey: 'entry-burger', mealName: 'double smash burger', mealType: 'lunch',
+      captureMethod: 'text', confidence: 'estimate', components: [], energyKcal: 850, proteinGrams: 45, fatGrams: 55,
+      occurredAt: original.at.toISOString(), provenance: {} }, original.at.toISOString());
+    const draft = { messageId: '3', meal };
+    const shown = message('4', 'jarvis', 'Double smash burger: 850 kcal. Save this estimate?', '2026-11-30T23:15:02Z');
+    const yes = message('5', 'dan', 'Yes', '2026-11-30T23:16:00Z');
+    const resolve = async (output: object, history = [original, offer, reply, shown]) => resolveFoodOffer({ source: yes, history, draft,
+      model: async () => JSON.stringify({ ...accepted, mealType: null, mealDate: null, ...output }) }, signal);
+    const approvedDraft = { status: 'approved', origin: 'draft', offerMessageId: '3', food: { energyKcal: 850, proteinGrams: 45 } };
+    expect(await resolve({ offerMessageId: '2' })).toMatchObject(approvedDraft);
+    expect(await resolve({ offerMessageId: '4', food: null })).toMatchObject(approvedDraft);
+    const changed = { ...offer, text: 'About 900 kcal for the double smash burger.' };
+    expect(await resolve({ offerMessageId: '2', food: { ...food, energyKcal: { value: 900, quote: '900 kcal' },
+      proteinGrams: null, fatGrams: null } }, [original, changed, reply, shown])).toEqual({ status: 'unanswered' });
+    expect(await resolve({ offerMessageId: '2', food: null })).toEqual({ status: 'unanswered' });
+    // Without quantities, only the question Dan is directly answering counts.
+    const recipe = message('41', 'jarvis', 'Want a recipe?', '2026-11-30T23:15:30Z');
+    expect(await resolveFoodOffer({ source: { ...yes, id: '50' }, history: [original, offer, reply, shown, recipe], draft,
+      model: async () => JSON.stringify({ ...accepted, offerMessageId: '4', food: null }) }, signal)).toEqual({ status: 'unanswered' });
+  });
+
+  it('reads quantities written with chat emphasis', async () => {
+    const bold = { ...offer, text: 'About **850** kcal, **45** g protein and **55** g fat for the double smash burger.' };
+    expect(await resolveFoodOffer({ source: reply, history: [original, bold], model: async () => JSON.stringify(accepted) }, signal))
+      .toMatchObject({ status: 'approved', food: { energyKcal: 850, proteinGrams: 45, fatGrams: 55 } });
+  });
+
   it('excludes foreign and later turns and avoids an extraction call when there was no prior offer', async () => {
     const model = vi.fn(async () => JSON.stringify(accepted));
     const result = await resolveFoodOffer({ ...input, model, history: [original, { ...offer, sessionId: '5' }, { ...offer, id: '4' }] }, signal);
