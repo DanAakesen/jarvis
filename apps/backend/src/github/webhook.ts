@@ -59,7 +59,7 @@ function repositoryName(payload: unknown): string | undefined {
 
 function invalidatesFactoryBoard(event: string): boolean {
   return event === 'issues' || event === 'pull_request' || event === 'pull_request_review' ||
-    event === 'check_run' || event === 'workflow_run';
+    event === 'check_run' || event === 'workflow_run' || event === 'deployment_status';
 }
 
 export function createGithubWebhookModule(options: WebhookOptions): BackendModule {

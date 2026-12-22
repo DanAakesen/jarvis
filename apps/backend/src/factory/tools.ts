@@ -12,6 +12,7 @@ import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { taskStates, type TaskState } from './task-lifecycle.js';
 import { factoryTasksReadout } from './task-readout.js';
+import { workStatusReadout } from './work-status-readout.js';
 import { factoryReleasesReadout } from './release-readout.js';
 import { factoryProjectsReadout } from './project-readout.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
@@ -960,6 +961,7 @@ export const factoryTools: readonly JarvisTool[] = [
     inputSchema: workStatusSchema,
     sensitive: true,
     reflexSafe: true,
+    readout: workStatusReadout,
     execute: (input, request, signal) => getWorkStatus(request.server, input as WorkStatusInput, signal),
   },
   {

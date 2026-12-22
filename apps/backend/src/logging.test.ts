@@ -890,8 +890,9 @@ describe('structured log export', () => {
     ['voice.live_entry.orphan_closed', { outcome: 'closed', reason: 'close_requested', seconds: 46.2, attempts: 2 }],
     ['voice.live_entry.orphan_unconfirmed', { outcome: 'unconfirmed', why: 'no_confirmation' }],
     ['voice.live_entry.orphan_unconfirmed', { outcome: 'unconfirmed', why: 'attach_rejected', httpStatus: 503, attempts: 4 }],
-    ['voice.live_entry.orphan_attempt', { outcome: 'unconfirmed', attempt: 2, why: 'attach_timeout' }],
+    ['voice.live_entry.orphan_attempt', { outcome: 'unconfirmed', attempt: 2, why: 'attach_timeout', stage: 'upgrade', tokenMs: 12 }],
     ['voice.live_entry.sideband', { outcome: 'dropped', epoch: 1, closeCode: 1006 }],
+    ['voice.live_entry.sideband', { outcome: 'reattach_failed', epoch: 1, attempt: 3, why: 'attach_rejected', httpStatus: 503, stage: 'upgrade', tokenMs: 0 }],
     ['voice.live_entry.epoch_ended', { reason: 'hangup', epoch: 1, closeSent: true, callSeconds: 216.4 }],
     ['voice.live_entry.session_usage', { epoch: 1, seconds: 120 }],
     ['voice.live_entry.session_closed', { reason: 'remote_hangup', epoch: 1, seconds: 41.5, callSeconds: 41.2 }],
@@ -913,8 +914,15 @@ describe('structured log export', () => {
     ['voice.live_entry.proactive_context_unavailable', { failure: 'timeout' }],
     ['voice.live_entry.offer', { scope: 'windows', outcome: 'denied', reason: 'windows_context_unavailable' }],
     ['voice.live_entry.windows_context', { scope: 'windows', outcome: 'bound', why: 'shared_tab' }],
+    ['voice.live_entry.offer', { scope: 'iphone', outcome: 'denied', reason: 'stale_briefing' }],
+    ['voice.live_entry.home_briefing', { scope: 'iphone', outcome: 'stale', where: 'ask' }],
     ['voice.live_entry.answer_stored', { outcome: 'stored' }],
     ['voice.live_entry.answer_stored', { outcome: 'failed', failure: 'TypeError' }],
+    ['voice.live_entry.shared_view', { stage: 'share', epoch: 1, source: 'camera', state: 'started' }],
+    ['voice.live_entry.shared_view', { stage: 'delegation', epoch: 1, target: 'responses', sharing: 'screen', inputFragments: 0, sinceInputMs: 500 }],
+    ['voice.live_entry.shared_view', { stage: 'call', epoch: 1, tool: 'watch_for_change', sharing: 'both', inputFragments: 2 }],
+    ['voice.live_entry.shared_view', { stage: 'result', epoch: 1, tool: 'report_observation', source: 'camera', then: 'respond', watch: true, status: 'not_recorded', reason: 'not_sharing' }],
+    ['voice.live_entry.shared_view', { stage: 'spoke', epoch: 1, after: 'report_observation', ms: 820 }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
     ['proactive.tibo_stream', { state: 'connected', gapMs: 18004 }],
     ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
@@ -950,7 +958,7 @@ describe('structured log export', () => {
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
     logger.warn({
-      attempt: 0, attempts: 11, httpStatus: 99, closeCode: 5000, seconds: -1, callSeconds: 86_401, closeSent: 'yes', reason: 'Session fs_abc123', why: 'attach rejected',
+      attempt: 0, attempts: 11, httpStatus: 99, closeCode: 5000, seconds: -1, callSeconds: 86_401, closeSent: 'yes', reason: 'Session fs_abc123', why: 'attach rejected', tokenMs: 1.5,
     }, 'voice.live_entry.orphan_attempt');
     logger.warn({ attempt: 10, attempts: 10, httpStatus: 599, closeCode: 4999, seconds: 12.34, callSeconds: 86_400, closeSent: false }, 'voice.live_entry.session_closed');
     expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.live_entry.orphan_attempt' });

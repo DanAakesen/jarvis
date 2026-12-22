@@ -1,6 +1,18 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {fieldsFor,settingsPatch} from "../src/ui/settings-fields.ts";
+import {fieldsFor,getPath,settingsPatch} from "../src/ui/settings-fields.ts";
+import {workspaceRequest} from "../electron/workspace-request.mjs";
+
+test("the shared camera and screen instruction is an ordinary Instructions text on /settings, and a blank value is a real value that is shown and sent as blank",()=>{
+  const path="voice.sharedViewInstruction";
+  const field=fieldsFor({settings:{voice:{sharedViewInstruction:"x"}},options:{}}).Instructions.find(f=>f.path===path);
+  assert.deepEqual({kind:field.kind,limit:field.limit},{kind:"long",limit:2000});
+  // The page shows a field only when the server reports it, and a blank value is reported, not missing.
+  assert.equal(getPath({voice:{minimizeWindowsOnVoiceStart:false}},path),undefined);
+  assert.equal(getPath({voice:{sharedViewInstruction:""}},path),"");
+  // One ordinary settings change, never the per-device voice route.
+  assert.deepEqual(workspaceRequest("saveSettings",settingsPatch({[path]:""})),{method:"PATCH",path:"/settings",body:{settings:{voice:{sharedViewInstruction:""}}}});
+});
 
 test("legacy presence settings stay out of Instructions and unrelated edits",()=>{
   const personality={responseStyle:"concise",modeInstructions:{present:"legacy",away:"legacy",on_the_move:"legacy"}};

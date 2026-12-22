@@ -3,6 +3,12 @@ import type { Board, Job, Project } from "./factory-data";
 export type FactoryTarget = { taskId?: string; issueNumber?: number };
 export type FactoryLocation = FactoryTarget & { projectId: string; commandId: string };
 
+/** What Factory shows for a destination: a task on its own, else its issue found on the board. */
+export function factoryLanding({ taskId, issueNumber }: FactoryTarget) {
+  const issue = !taskId && issueNumber;
+  return { view: issue ? "Board" as const : "Tasks" as const, detail: taskId ?? "", query: issue ? "#" + issue : "" };
+}
+
 // Issue numbers are repository-local. Never infer a project from the first hit.
 export async function resolveFactory(
   target: FactoryTarget,

@@ -21,6 +21,50 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Show incomplete Windows Live usage ([#2718](https://github.com/DanAakesen/jarvis/pull/2718))
+
+Show missing reports as unknown and direct users to All time for undated calls. Label elapsed time as a lower bound when a listed call lacks a duration. Only the newest 20 calls are listed, so earlier gaps may go undetected. Show local call times and UTC reporting periods.
+
+### 2026-12-22 · Date Live usage by wall clock ([#2714](https://github.com/DanAakesen/jarvis/pull/2714))
+
+Use wall time for reporting dates and a monotonic clock for elapsed time. Process uptime had placed calls in 1970, outside recent reports. Preserve old records without inferring dates or charges. Three regression tests reproduced the error. The fix passed 285 focused checks and SQL CI. Deploy 1247 accepted the reviewed tree.
+
+### 2026-12-22 · Use one Windows Voice button ([#2711](https://github.com/DanAakesen/jarvis/pull/2711))
+
+Read the saved device model from the server at each start. If Live cannot start, explain why and leave the call stopped. Switching silently to Realtime would change the voice, cost and privacy expectations. Offline checks confirmed a refused Live start opened neither a call nor the microphone.
+
+### 2026-12-22 · Share delivery evidence across Factory, Chat and Voice ([#2708](https://github.com/DanAakesen/jarvis/pull/2708))
+
+Reserve red for open issues labelled needs-decision. Show technical waits in grey with the reason and active recovery in yellow. A missing deployment run alone cannot prove delivery. Require a default-branch merge and evidence of deployment or a complete file list and workflow filters showing no deployment was needed. When the model gives no answer, use the same status in English or Danish without repeating the action.
+
+### 2026-12-22 · Keep the saved background when changing styles ([#2709](https://github.com/DanAakesen/jarvis/pull/2709))
+
+Store the private photo separately from the active background style. Dots, colour and unrelated settings preserve the photo. Only an explicit removal or replacement clears it. A background wake cannot remove it. The next upload or background save cleans up abandoned uploads older than an hour.
+
+### 2026-12-22 · Keep the selected Home briefing through Live ([#2707](https://github.com/DanAakesen/jarvis/pull/2707))
+
+Validate the selected message ID and revision before starting a call and again when Live first delegates a question to Jarvis. Use the selection once. If it has expired or cannot be checked, tell the client and withhold that request. Never substitute a newer briefing or automatically replay the question. Later questions can continue without the selection.
+
+### 2026-12-22 · Separate Mail recovery from import ([#2703](https://github.com/DanAakesen/jarvis/pull/2703))
+
+Migration 0159 prepares storage while the mirror stays off by default. Ordinary Mail and PI search keep using Gmail directly. Enabling the mirror permits an authenticated read, including a background search, to start import. A cold mirror must confirm the linked mailbox before serving it. Attachment eviction uses a sequence because two writes can share a timestamp. SQL Server tests verified ordering and account isolation. Reader recovery for damaged messages works independently of the mirror.
+
+### 2026-12-22 · Bind visual decisions to the active share ([#2704](https://github.com/DanAakesen/jarvis/pull/2704))
+
+The transport identifies the active source. Stopping, switching or reconnecting retires observations tied to the previous source. Offline tests confirmed that unrelated work continues. The editable instruction allows proactive observations without a prior request. Diagnostics record stages and counts only. Keep shareContext disabled until a production caller handles refusals and Dan approves its wording. Real perception and spontaneous speech still need device verification.
+
+### 2026-12-22 · Switch video during a Live call ([#2701](https://github.com/DanAakesen/jarvis/pull/2701))
+
+An advertised video reservation lets a compatible client add a camera or screen on the same connection. Capture still requires an explicit choice. A switch stops the old source before starting the new one and preserves unrelated work. The optional shareContext signal remains disabled. Offline checks covered switching during a lookup. Real provider negotiation, perception and billing remain unverified.
+
+### 2026-12-21 · Make Home briefing instructions editable ([#2702](https://github.com/DanAakesen/jarvis/pull/2702))
+
+Home can address Dan and ask questions. Its generator and PI review receive the editable instruction separately from evidence and keep their own existing format and privacy guidance. A deliberately blank instruction stays blank. The planned Settings integration exposes the guidance and explains when credential-like text is withheld without repeating it. The calendar Daily brief stays separate. Offline checks covered both paths. Actual generated messages and device delivery still need verification.
+
+### 2026-12-21 · Choose the Voice model per device ([#2699](https://github.com/DanAakesen/jarvis/pull/2699))
+
+Voice settings v3 stores the iPhone and Windows choices separately. Realtime is the default. Changing the choice leaves an active call alone. If Live becomes unavailable, preserve the saved choice and show its status without silently switching models. Older clients preserve the choice on the new backend. After a backend rollback, writing settings can lose it.
+
 ### 2026-12-21 · Consolidate Windows on main ([#2686](https://github.com/DanAakesen/jarvis/pull/2686))
 
 New Windows work starts on main so Chat, encrypted Mail, Usage and Live share one baseline. Older signed-in sessions use an in-memory identifier for local matching without changing server authentication. Camera and screen sharing grant no browser control. A tab grant requires both windowsContext and windowsUnshare. The reviewed merge tree matched the qualified head and the preview differed only in documentation.

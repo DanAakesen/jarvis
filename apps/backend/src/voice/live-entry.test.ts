@@ -12,6 +12,7 @@ import { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
 import { registerUsageRoutes, type UsageStore } from '../core/usage.js';
+import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
@@ -29,7 +30,8 @@ import { registerWindowsBrowserReceipt } from '../core/windows-browser.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
-import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext, type LiveWindowsOriginPort } from './live-entry.js';
+import type { BriefingTurn } from '../home/briefing.js';
+import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext, type LiveHomeBriefingPort, type LiveWindowsOriginPort } from './live-entry.js';
 import { applyLiveObservation, summarizeLiveUsage, type LiveCallObservation, type LiveCallRow } from '../core/live-usage.js';
 import { connectLiveDevice, type LiveDevice } from './live-entry-client.testkit.js';
 import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.testkit.js';
@@ -38,8 +40,9 @@ import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFo
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
+import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
-import { PROPOSED_LIVE_BOUNDS, type LiveClock, type LiveEffectOutcome } from './live-webrtc.js';
+import { PROPOSED_LIVE_BOUNDS, type LiveClock, type LiveEffectOutcome, type LiveLifecycleEvent } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent, type PiVoiceTurns } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, GPT_REALTIME_DEPLOYMENT } from './realtime-protocol.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
@@ -347,6 +350,8 @@ interface HarnessOptions {
   readonly classifier?: ReflexClassifier;
   /** Replaces the module's own Windows origin verification. Left out, the module verifies on the app's own Windows channel. */
   readonly windowsOrigin?: LiveWindowsOriginPort;
+  /** The Home briefing the host can resolve a `homeBriefingRef` against; left out, the host has none and its entry does not advertise it. */
+  readonly homeBriefing?: LiveHomeBriefingPort;
   /** `false`: the join's cancel is recorded in `cancels` but does not end the held run, as a turn that ignores its cancel would. Default: it ends it. */
   readonly cancelEndsTurn?: boolean;
   /** Also mount the app's own Windows stream `/now/events` and its receipt route, the two routes a real Windows app uses. */
@@ -357,6 +362,8 @@ interface HarnessOptions {
    * own record is the evidence.
    */
   readonly realTurns?: PiVoiceAgent;
+  /** Offer the trial entry's shared-view tools on the call, over the app's own Decision classifier and Windows channel. */
+  readonly sharedView?: boolean;
 }
 
 interface Harness {
@@ -464,6 +471,8 @@ function simulatedProvider() {
     readonly proactiveContext: string | undefined;
     readonly earlierTurns: string | undefined;
     readonly aborted: boolean;
+    /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
+    readonly homeBriefing: BriefingTurn | undefined;
     /** The words of every correction this turn's follow-up requests carried. */
     readonly carried: string[];
     finish(reply: string): void;
@@ -493,6 +502,7 @@ function simulatedProvider() {
         proactiveContext: input.proactiveContext,
         earlierTurns: input.voiceConversationContext,
         get aborted() { return signal.aborted; },
+        homeBriefing: input.homeBriefing,
         carried: [],
         finish: text => finish(text),
         fail: error => fail(typeof error === 'string' ? new Error(error) : error),
@@ -613,13 +623,19 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
         : {}),
       ...(options.bindContext ? { bindContext: options.bindContext } : {}),
       ...(options.windowsOrigin ? { windowsOrigin: options.windowsOrigin } : {}),
+      ...(options.homeBriefing ? { homeBriefing: () => options.homeBriefing } : {}),
       ...(options.stopLink ? { stopLink: options.stopLink === 'throws' ? unbuildableStopLink : stopLink } : {}),
       bind: context => {
         binds.push(context);
         // The join owner's spoken storage: it takes the request view FIRST, stores Dan's utterance once, pins the stop in view only
         // where it CREATES the message, and hands the stored id to the broker as the words' message.
         const spoken = new Map<string, string>();
+        const sharedView = options.sharedView && context.request
+          ? createLiveSharedView({ request: context.request, origin: () => context.windowsOrigin?.(), sharing: context.sharing })
+          : undefined;
+        if (sharedView) context.signal.addEventListener('abort', () => { sharedView.end(); }, { once: true });
         return {
+          ...(sharedView ? { sideTools: (epoch: number) => sharedView.sideTools(epoch), onLifecycle: (event: LiveLifecycleEvent) => { sharedView.lifecycle(event); } } : {}),
           executor: real?.executor ?? executor,
           stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
             cancels.push({ identity, tool });
@@ -803,8 +819,8 @@ describe('Live entry: a valid entry and End, from an iPhone and from Windows', (
     const harness = await startHarness();
     const device = harness.device({ token, path: '/voice/live' });
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares.
-    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
+    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares and keep a video section reserved.
+    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
     await quiet();
     // Delivery of the entry frame minted nothing: no conversation, no grant, no paid session.
     expect(harness.store.created).toEqual([]);
@@ -1094,6 +1110,10 @@ describe('Live entry: a dropped sideband, a stale reconnect and the orphan clean
     const second = harness.sid();
     expect(second).not.toBe(call.sessionId);
     await until(() => harness.service.attached(second), 'the second sideband');
+    // The new offer arrived in time: the wait it answered ends nothing.
+    harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
     device.end();
     await closed(device);
     await until(() => harness.closes(second) === 1, 'the second session to be closed');
@@ -1102,6 +1122,73 @@ describe('Live entry: a dropped sideband, a stale reconnect and the orphan clean
     expect(harness.closes(call.sessionId)).toBe(1);
     expect(harness.closes(second)).toBe(1);
     expect(harness.store.ended).toHaveLength(1);
+  });
+
+  it.each(['the sideband cannot be reattached', 'Foundry reports the connection lost'])(
+    'ends the whole call when %s and no new offer follows, so a new call can start',
+    async loss => {
+      const harness = await startHarness();
+      const device = harness.device();
+      const call = await enter(harness, device);
+      if (loss === 'Foundry reports the connection lost') harness.service.closeSession(call.sessionId, 'connection_lost');
+      else {
+        await dropped(harness, device, call.sessionId);
+        for (const delay of PROPOSED_LIVE_BOUNDS.reattachDelaysMs) await failedReattach(harness, delay);
+      }
+      await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs - 1);
+      await quiet();
+      expect(device.of('jarvis.live.ended')).toEqual([]);
+      expect(device.closedWith()).toBeUndefined();
+
+      harness.clock.advance(1);
+      await closed(device);
+      expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost', grantId: call.grantId })]);
+      await until(() => harness.store.ended.length === 1, 'the conversation to end');
+
+      // Nothing waits for Foundry to confirm the first session: the next call opens at once.
+      const next = harness.device();
+      const second = await enter(harness, next, 2);
+      expect(second.grantId).not.toBe(call.grantId);
+      expect(second.sessionId).not.toBe(call.sessionId);
+
+      // The unreachable session is never confirmed closed. Its cleanup gives up on its own without touching the new call.
+      if (loss === 'the sideband cannot be reattached') {
+        await until(() => {
+          if (harness.logged('voice.live_entry.orphan_unconfirmed') === 1) return true;
+          harness.clock.advance(250);
+          return false;
+        }, 'the unconfirmed orphan');
+        expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
+        expect(next.of('jarvis.live.ended')).toEqual([]);
+        expect(next.state()).toBe('live');
+      }
+    },
+  );
+
+  it('waits for work that outlives the lost session before it ends the call, and never stops it', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the provider turn');
+    harness.service.closeSession(call.sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+
+    for (let window = 0; window < 3; window += 1) harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+    expect(harness.cancels).toEqual([]);
+
+    harness.held.get('call-1')!('Your next meeting is at ten.');
+    await until(() => {
+      if (device.of('jarvis.live.ended').length === 1) return true;
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+      return false;
+    }, 'the call to end after the work');
+    expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost' })]);
+    expect(harness.cancels).toEqual([]);
   });
 
   it('keeps an old epoch out of the new call: its end arrives after the new ready and is stale, and its controls are refused', async () => {
@@ -1433,6 +1520,40 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
       expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 262, unconfirmedCalls: 0, mayStillBeCharging: false });
       expect(harness.usageRows().map(row => [row.providerSeconds, row.providerSecondsFinal]).sort()).toEqual([[216, true], [46, true]].sort());
       keepsProviderIdsInternal(harness, [a.device, b.device], sessionsOf(a.call, b.call));
+    });
+
+    // UNPROVEN on Foundry: whether an idle video section or a shared track bills. What the host does is fixed here: its row has no video field,
+    // so a call that reserved video and shared it is recorded as the provider reports it, exactly as an audio call is. SIMULATED: the figures.
+    it('records a call that reserved video and switched sources exactly as an audio call: the provider seconds and the closure, with no video line or estimate', async () => {
+      const harness = await startHarness({ usage: true });
+      const reservedDevice = harness.device();
+      await reservedDevice.waitFor(() => reservedDevice.state() === 'entry', 'the entry frame');
+      reservedDevice.offer(offerSdp(1, ['audio', 'video', 'application']), { reserveVideo: true });
+      await reservedDevice.waitFor(() => reservedDevice.state() === 'live', 'jarvis.live.ready');
+      const reserved = { ...reservedDevice.binding()!, sessionId: harness.sid() };
+      await until(() => harness.service.attached(reserved.sessionId), 'the sideband');
+      for (const [source, state] of [['camera', 'started'], ['screen', 'started'], ['screen', 'stopped']] as const) {
+        const id = reservedDevice.control('jarvis.live.share', { source, state });
+        await reservedDevice.waitFor(() => reservedDevice.results.has(id), `the ${source} ${state} result`);
+        expect(reservedDevice.results.get(id)!.result).toMatchObject({ status: 'applied' });
+      }
+      reservedDevice.end();
+      await closed(reservedDevice);
+      await until(() => harness.closes(reserved.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(reserved.sessionId, 'close_requested', { seconds: 90 });
+
+      const audioDevice = harness.device();
+      const audio = await enter(harness, audioDevice);
+      audioDevice.end();
+      await closed(audioDevice);
+      await until(() => harness.closes(audio.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(audio.sessionId, 'close_requested', { seconds: 90 });
+
+      await until(() => harness.usageRows().length === 2 && harness.usageRows().every(row => row.closure === 'confirmed'), 'both rows to confirm');
+      const [first, second] = harness.usageRows();
+      expect(Object.keys(first!).sort()).toEqual(Object.keys(second!).sort());
+      expect(harness.usageRows().map(row => [row.providerSeconds, row.providerSecondsFinal, row.closure])).toEqual([[90, true, 'confirmed'], [90, true, 'confirmed']]);
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 180, unconfirmedCalls: 0, cost: { status: 'unverified', usd: null, dkk: null } });
     });
 
     it('records a duplicated close signal once and never reads an unknown duration as zero', async () => {
@@ -2002,6 +2123,26 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(device.of('jarvis.live.work.finished').find(frame => frame.callId === 'call-1')).toMatchObject({ outcome: 'answered', delegationId: 'delegation-1' });
     expect(harness.cancels).toHaveLength(1);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+  });
+
+  it('a typed lookup still running is waited for when the session is lost, and its answer is kept before the call ends', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await typedRunning(harness);
+    harness.service.closeSession(call.sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await until(() => harness.logged('voice.live_entry.typed_answer') === 1, 'the answer to be stored');
+    await until(() => {
+      if (device.of('jarvis.live.ended').length === 1) return true;
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+      return false;
+    }, 'the call to end after the lookup');
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+    expect(harness.cancels).toEqual([]);
   });
 
   it('an answer that arrives after Dan\'s stop is never stored, voiced or announced, even from a turn that ignored its cancel', async () => {
@@ -3480,18 +3621,25 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     const tabGrant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
     const video = ['audio', 'video', 'application'] as const;
 
-    /** `said` replaces the words kept for a call; call 2 is an unrelated lookup and every other call asks to scroll. */
-    async function sharing(said: Readonly<Record<string, string>> = {}) {
+    /**
+     * `said` replaces the words kept for a call; call 2 is an unrelated lookup and every other call asks to scroll. `shared` offers the two
+     * shared-view tools on the call, and then Decision is a stand-in that meets the condition when `meets` accepts the framed report; with
+     * no `shared`, it is the spy that would answer "stop" to any words.
+     */
+    async function sharing(said: Readonly<Record<string, string>> = {}, shared?: { readonly meets: (frame: string) => boolean }) {
       const silent = new Set<string>();
       const asked: string[] = [];
       const classifier: ReflexClassifier = {
         classify: async (text, targets) => {
           asked.push(text);
+          const judged = targets.find(({ choice }) => choice === VISUAL_JUDGE_CHOICE);
+          if (judged) return { addressed: true, intent: 'chat', confidence: 0.99, needsConfirmation: false, wholeRequest: true, target: shared?.meets(text) ? judged : null };
           return { addressed: true, intent: 'action', confidence: 0.99, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null };
         },
       };
       const harness = await startHarness({
         boundOrigin: true, windowsRoutes: true, classifier, words: id => said[id] ?? (id === 'call-2' ? lookup : 'Scroll down.'), unspoken: id => silent.has(id),
+        ...(shared ? { sharedView: true } : {}),
       });
       const app = await connectWindowsApp(harness);
       expect(harness.app.workspaceCommands.updateSnapshot(
@@ -3503,10 +3651,10 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     }
     type Sharing = Awaited<ReturnType<typeof sharing>>;
 
-    /** The offer Dan's Windows app sends: the shared tab, and `share` only when he is sharing it. */
-    async function join(w: Sharing, kinds: readonly string[], share?: 'screen') {
+    /** The offer Dan's Windows app sends: the shared tab, `share` only when he is sharing it, and `reserveVideo` when he keeps the video section for a later start. */
+    async function join(w: Sharing, kinds: readonly string[], share?: 'camera' | 'screen', reserveVideo = false) {
       w.device.offer(offerSdp(1, kinds), {
-        windowsOrigin: { sessionId: w.app.sessionId, surface: 'browser', tabId: sharedTab }, windowsTabGrant: tabGrant, ...(share ? { share } : {}),
+        windowsOrigin: { sessionId: w.app.sessionId, surface: 'browser', tabId: sharedTab }, windowsTabGrant: tabGrant, ...(share ? { share } : {}), ...(reserveVideo ? { reserveVideo: true } : {}),
       });
       await w.device.waitFor(() => w.device.state() === 'live', 'jarvis.live.ready');
       const sessionId = w.harness.sid();
@@ -3547,6 +3695,12 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     };
     const stopFrames = (w: Sharing) => w.app.frames.filter(frame => frame.kind === 'act' && (frame.input as { mode?: string }).mode === 'stop');
     const scrolling = (w: Sharing) => w.channel.scrollState(ownerId, w.app.sessionId, sharedTab, tabGrant)?.continuousScrollActive;
+    /** What Dan's app tells the host: it starts or stops one source, and the host answers once. */
+    const shareControl = async (w: Sharing, source: 'camera' | 'screen', state: 'started' | 'stopped') => {
+      const id = w.device.control('jarvis.live.share', { source, state });
+      await w.device.waitFor(() => w.device.results.has(id), `the ${source} ${state} result`);
+      return w.device.results.get(id)!.result;
+    };
 
     // The sequence an independent review reproduced on the first version of this change, which kept Dan's earlier words and offered them
     // to Decision on any later silent call: a scroll, a spoken Stop that is confirmed, a new scroll, then an unrelated call.
@@ -3647,6 +3801,83 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
       expect(device.state()).toBe('live');
     });
 
+    // Dan starts with audio and keeps the video section for later; the host learns of each start and stop from his app, and nothing here is a
+    // new call, a hidden restart or a new offer. SIMULATED: what the model sees, as above. Not shown: that Foundry accepts the unused video
+    // section or that the device's own capture starts and stops with these frames.
+    it('starts with audio and the video reserved, then camera, screen, camera and Stop sharing on one call while a scroll and a lookup run on, and End releases everything', async () => {
+      const w = await sharing();
+      const { harness, device } = w;
+      const live = await join(w, video, undefined, true);
+      expect(device.of('jarvis.live.ready')).toMatchObject([{ video: true }]);
+
+      const first = await ask(w, live, 1);
+      await startScroll(w, first);
+      harness.held.get('call-1')!('The page is scrolling.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the scroll call to finish');
+      const other = await ask(w, live, 2);
+      expect(other.request.text).toBe(lookup);
+
+      // Nothing is shared until his app says so: camera, then the screen on the same sender, then the camera again, then Stop sharing.
+      for (const [source, state] of [['camera', 'started'], ['screen', 'started'], ['camera', 'started'], ['camera', 'stopped'], ['camera', 'stopped']] as const) {
+        expect(await shareControl(w, source, state), `${source} ${state}`).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(device.state()).toBe('live');
+        expect(other.signal.aborted).toBe(false);
+        expect(scrolling(w)).toBe(true);
+        expect(stopFrames(w)).toEqual([]);
+      }
+      expect(device.of('jarvis.live.share.revoke')).toEqual([]);
+
+      // The audio and the lookup went on through all of it: a call with no new words is still "please repeat", and the lookup still answers.
+      expect(JSON.parse(await silentCall(w, live, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+      harness.held.get('call-2')!('Priya organised it.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-2' && frame.outcome === 'answered'), 'the lookup to finish');
+      expect(harness.service.creates).toHaveLength(1);
+      expect(harness.sid()).toBe(live.sessionId);
+      expect(w.channel.isRevoked(tabGrant)).toBe(false);
+      expect(w.asked).toEqual([]);
+
+      // End releases the call, its Foundry session and the shared tab, and sends nothing else.
+      device.end();
+      await closed(device);
+      await until(() => harness.closes(live.sessionId) === 1, 'session.close at Foundry');
+      await until(() => w.channel.isRevoked(tabGrant), 'the share to be revoked with the call');
+      expect(device.of('jarvis.live.ended')).toMatchObject([{ reason: 'end' }]);
+      expect(harness.service.creates).toHaveLength(1);
+    });
+
+    it('lets a share start with the other declared, never keeps a reservation across a new offer, and tells the device when the call has no video to share', async () => {
+      // Declared screen plus a reservation: the screen shares from ready and the camera may be switched to.
+      const both = await sharing();
+      await join(both, video, 'screen', true);
+      expect(await shareControl(both, 'camera', 'started')).toMatchObject({ status: 'applied' });
+      expect(await shareControl(both, 'screen', 'started')).toMatchObject({ status: 'applied' });
+
+      // A later offer on the same call states its own consent: without the reservation the camera has none.
+      both.device.offer(offerSdp(2, video), { share: 'screen' });
+      await both.device.waitFor(() => both.device.of('jarvis.live.ready').length === 2, 'the second ready');
+      expect(await shareControl(both, 'camera', 'started')).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+      expect(await shareControl(both, 'screen', 'started')).toMatchObject({ status: 'applied' });
+
+      // A reservation on an offer with no video section gains none: the start is refused, the device is told to drop it, the call goes on.
+      const audio = await sharing();
+      const call = await join(audio, ['audio', 'application'], undefined, true);
+      expect(audio.device.of('jarvis.live.ready')).toMatchObject([{ video: false }]);
+      expect(await shareControl(audio, 'camera', 'started')).toEqual({ status: 'rejected', reason: 'video_not_negotiated' });
+      expect(audio.device.of('jarvis.live.share.revoke')).toMatchObject([{ source: 'camera', reason: 'video_not_negotiated' }]);
+      expect(audio.device.state()).toBe('live');
+      expect(audio.harness.service.creates).toHaveLength(1);
+      expect(JSON.parse(await silentCall(audio, call, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+    });
+
+    it('refuses a reservation that is not a plain boolean as an invalid offer', async () => {
+      const bad = await startHarness();
+      const badDevice = bad.device();
+      await badDevice.waitFor(() => badDevice.state() === 'entry', 'the entry frame');
+      badDevice.offer(offerSdp(1, video), { reserveVideo: 'yes' });
+      await closed(badDevice);
+      expect(bad.service.creates).toEqual([]);
+    });
+
     it('refuses an unknown share source as an invalid offer, and an offer that names a share and no video shares nothing', async () => {
       const bad = await startHarness();
       const badDevice = bad.device();
@@ -3663,6 +3894,154 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
       expect(audio.device.results.get(started)!.result).toMatchObject({ status: 'rejected', reason: 'video_not_permitted' });
       expect(JSON.parse(await silentCall(audio, audioCall, 3))).toMatchObject({ status: 'uncorrelated_turn' });
       expect(audio.device.state()).toBe('live');
+    });
+
+    // The shared-view tools on the real app. REAL: the entry, the transport and its share state, the app's own Windows channel with its stop command
+    // and receipt, the one executor lane, and both tools. SIMULATED: what the model sees (every report is a frame the test sends) and Decision,
+    // which here meets the condition only for a report that says the heading is at the top. No frame of video is involved.
+    describe('the shared-view tools on the real call', () => {
+      const pricing = 'Scroll down until you reach the Pricing heading, then stop.';
+      const atTop = 'The Pricing heading is now at the top of the shared tab.';
+      const meets = (frame: string) => frame.includes('is now at the top');
+      /** The model calls a side tool with no new words of Dan's; the output it is handed back. */
+      const callTool = (w: Pick<Sharing, 'harness'>, live: { readonly sessionId: string }, n: number, name: string, args: Record<string, unknown>) => {
+        const delegation = `delegation-${n}`;
+        const { service } = w.harness;
+        service.emit(live.sessionId, { type: 'session.delegation.created', delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${delegation}` } });
+        service.emit(live.sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
+        service.emit(live.sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.completed' } });
+        return outputOf(w, live, n).then(output => JSON.parse(output) as Record<string, unknown>);
+      };
+      const report = (w: Sharing, live: { readonly sessionId: string }, n: number, observation: string, watchId?: unknown) => callTool(w, live, n, LIVE_TOOL_REPORT_OBSERVATION, {
+        source: 'screen', observation, ...(typeof watchId === 'string' ? { watch_id: watchId } : {}),
+      });
+
+      it('stops the scroll once when a report shows the Pricing heading, never for an unrelated or repeated report, and leaves the other lookup running', async () => {
+        const w = await sharing({ 'call-3': pricing, 'call-7': pricing }, { meets });
+        const { harness } = w;
+        const live = await join(w, video, 'screen');
+        await startScroll(w, await ask(w, live, 1));
+        harness.held.get('call-1')!('The page is scrolling.');
+        const other = await ask(w, live, 2);
+        expect(other.request.text).toBe(lookup);
+
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ ok: true, status: 'armed', then: 'stop_scroll' });
+        expect(harness.started.map(run => run.callId)).toEqual(['call-1', 'call-2']);
+
+        // A report about something else, and one that is delayed: the scroll runs on and nothing is sent.
+        expect(await report(w, live, 4, 'A table of contact details is on screen.', armed.watch_id)).toMatchObject({ ok: true, status: 'condition_not_met' });
+        expect(stopFrames(w)).toEqual([]);
+        expect(scrolling(w)).toBe(true);
+
+        // The report that shows it: one stop reaches the app, and the answer carries the app's own confirmation.
+        const met = report(w, live, 5, atTop, armed.watch_id);
+        await until(() => stopFrames(w).length === 1, 'the one stop to reach the app');
+        expect(await post(harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+        expect(await met).toMatchObject({ ok: true, status: 'condition_met', action: 'stop_scroll', stopped: true });
+        expect(scrolling(w)).toBe(false);
+
+        // The same report again, and the same request again: no second stop, and no question to Decision about either. Exactly the two framed
+        // reports reached Decision; the stop itself asked it nothing.
+        expect(await report(w, live, 6, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        expect(await callTool(w, live, 7, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' })).toMatchObject({ ok: false, status: 'not_registered', reason: 'no_scroll_running' });
+        await quiet();
+        expect(stopFrames(w)).toHaveLength(1);
+        expect(w.asked.map(text => text.startsWith('Dan\'s request:'))).toEqual([true, true]);
+
+        // The unrelated lookup was neither stopped nor answered by any of this, and finishes as its own answer.
+        expect(harness.cancels).toEqual([]);
+        expect(other.signal.aborted).toBe(false);
+        expect(harness.started).toHaveLength(2);
+        harness.held.get('call-2')!('Priya organised it.');
+        expect(await outputOf(w, live, 2)).toContain('Priya organised it.');
+        expect(w.device.state()).toBe('live');
+      });
+
+      it('answers an unprompted report with no registration and no new words of Dan\'s, and hands the model a continuation to tell him', async () => {
+        const w = await sharing({}, { meets: () => false });
+        const live = await join(w, video, 'screen');
+        expect(await report(w, live, 1, 'A build error banner just appeared at the top of the page.')).toEqual({ ok: true, status: 'noted' });
+        const frames = w.harness.service.received(live.sessionId);
+        const output = frames.findIndex(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === 'call-1');
+        expect(output).toBeGreaterThanOrEqual(0);
+        await until(() => w.harness.service.received(live.sessionId).findIndex(frame => frame.type === 'response.create') > output, 'the response that tells Dan');
+        expect(w.harness.started).toEqual([]);
+        expect(w.harness.cancels).toEqual([]);
+        expect(w.asked).toEqual([]);
+        expect(stopFrames(w)).toEqual([]);
+      });
+
+      it('does not record an unprompted report when Dan is not sharing, however meaningful it sounds', async () => {
+        const idle = await sharing({}, { meets: () => false });
+        const alone = await join(idle, ['audio', 'application']);
+        expect(await report(idle, alone, 1, 'A build error banner just appeared.')).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+        expect(idle.asked).toEqual([]);
+        expect(idle.harness.started).toEqual([]);
+      });
+
+      it('ends the watch when Dan\'s share ends: a later report of the heading is not recorded, a restarted share has no stale watch, and the scroll is untouched', async () => {
+        const w = await sharing({ 'call-3': pricing }, { meets });
+        const { device } = w;
+        const live = await join(w, video, 'screen');
+        await startScroll(w, await ask(w, live, 1));
+        w.harness.held.get('call-1')!('The page is scrolling.');
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ status: 'armed' });
+
+        const ended = device.control('jarvis.live.share', { source: 'screen', state: 'stopped' });
+        await device.waitFor(() => device.results.has(ended), 'the share stop result');
+        expect(await report(w, live, 4, atTop, armed.watch_id)).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+
+        const resumed = device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+        await device.waitFor(() => device.results.has(resumed), 'the share start result');
+        expect(await report(w, live, 5, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toEqual([]);
+        expect(scrolling(w)).toBe(true);
+        expect(w.asked).toEqual([]);
+        expect(device.state()).toBe('live');
+      });
+
+      it('follows a switch between camera and screen: the old request ends, the running scroll goes on, and only a new request stops it, once', async () => {
+        const w = await sharing({ 'call-3': pricing, 'call-8': pricing }, { meets });
+        const { device } = w;
+        const live = await join(w, video, 'screen', true);
+        await startScroll(w, await ask(w, live, 1));
+        w.harness.held.get('call-1')!('The page is scrolling.');
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ status: 'armed' });
+
+        // The camera takes the sender: Dan's screen request ends, but a switch is not a stop, so the scroll it was about runs on.
+        expect(await shareControl(w, 'camera', 'started')).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(await report(w, live, 4, atTop, armed.watch_id)).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+        expect(await callTool(w, live, 5, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' })).toMatchObject({ ok: false, status: 'not_registered', reason: 'not_sharing' });
+        expect(scrolling(w)).toBe(true);
+        expect(stopFrames(w)).toEqual([]);
+
+        // Back on the screen the old request is not revived: its report is noted and never judged.
+        expect(await shareControl(w, 'screen', 'started')).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(await report(w, live, 6, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toEqual([]);
+        expect(w.asked).toEqual([]);
+
+        // Dan asks again: that request stops the scroll once, and a repeat of the report sends nothing more.
+        const again = await callTool(w, live, 8, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(again).toMatchObject({ ok: true, status: 'armed' });
+        expect(again.watch_id).not.toBe(armed.watch_id);
+        const met = report(w, live, 9, atTop, again.watch_id);
+        await until(() => stopFrames(w).length === 1, 'the one stop to reach the app');
+        expect(await post(w.harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+        expect(await met).toMatchObject({ ok: true, status: 'condition_met', action: 'stop_scroll', stopped: true });
+        expect(await report(w, live, 10, atTop, again.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toHaveLength(1);
+        expect(w.asked.map(text => text.startsWith('Dan\'s request:'))).toEqual([true]);
+        expect(device.state()).toBe('live');
+        // The host leaves the transport's share record off, so nothing about what is shared was written to the model.
+        expect(w.harness.service.received(live.sessionId).filter(frame => frame.type === 'session.thinking.append')).toEqual([]);
+      });
     });
   });
 });
@@ -3872,6 +4251,211 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     await quiet();
     expect(device.state()).toBe('entry');
     expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+});
+
+const homeCard = { id: 'briefing-1', revision: 'rev-1' };
+
+/** Home as a host reads it: one card at one revision, and every ref the host asked about. */
+function fakeHome() {
+  const home = {
+    revision: homeCard.revision,
+    mode: 'ok' as 'ok' | 'unavailable' | 'throws' | 'held',
+    reads: [] as Array<{ id: string; revision: string }>,
+    release: (() => undefined) as () => void,
+  };
+  let held: Promise<void> | undefined;
+  const port: LiveHomeBriefingPort = {
+    resolve: async ref => {
+      home.reads.push({ id: ref.id, revision: ref.revision });
+      if (home.mode === 'throws') throw new Error('home failed');
+      if (home.mode === 'unavailable') return 'unavailable';
+      if (home.mode === 'held') await (held ??= new Promise<void>(resolve => { home.release = resolve; }));
+      return ref.id === homeCard.id && ref.revision === home.revision ? { headline: 'Dentist', body: 'The dentist moved to ten.' } : 'stale';
+    },
+  };
+  return { home, port };
+}
+
+describe('Live entry: the Home briefing an offer names is found current before the call begins, and is never replaced by another', () => {
+  const card = homeCard;
+  const iphonePath = { token: iphoneToken, path: '/voice/live' };
+  const windowsPath = { token: windowsToken, path: '/voice/live' };
+  const nothingMade = (harness: Harness) => [harness.store.created.length, harness.binds.length, harness.service.creates.length];
+  const refusedFor = (device: LiveDevice, reason: string) => device.of('jarvis.live.refused').filter(frame => frame.reason === reason);
+
+  async function offered(device: LiveDevice, context: { homeBriefingRef?: unknown } | undefined) {
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), context);
+  }
+
+  it.each([
+    { client: 'iPhone', device: iphonePath },
+    { client: 'Windows', device: windowsPath },
+  ])('$client: a host that can read Home says so on the entry, and a current card is read once and handed to the call with no origin needed', async ({ device: path }) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(path);
+    await offered(device, { homeBriefingRef: card });
+    expect(device.frames[0]).toMatchObject({ type: 'jarvis.live.entry', homeBriefingVersion: 1 });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([card]);
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.binds[0]!.homeBriefing).toMatchObject({ ref: card, port });
+    // The log says only the fixed words, never the card or its ids.
+    expect(harness.logs.join('\n')).not.toContain(card.id);
+  });
+
+  it('a call whose offer names no briefing never reads Home and binds none', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, undefined);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([]);
+    expect(harness.binds[0]!.homeBriefing).toBeUndefined();
+  });
+
+  it.each([
+    ['stale_briefing', 'a card Home replaced or dismissed', (home: ReturnType<typeof fakeHome>['home']) => { home.revision = 'rev-2'; }],
+    ['briefing_unavailable', 'a Home that cannot answer', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'unavailable'; }],
+    ['briefing_unavailable', 'a Home that throws', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'throws'; }],
+  ])('%s: %s denies the offer, nothing is created, bound or replaced, and a corrected offer then enters on the same socket', async (reason, _name, change) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    change(home);
+    await offered(device, { homeBriefingRef: card });
+    await device.waitFor(() => refusedFor(device, reason).length === 1, 'the refusal');
+    expect(refusedFor(device, reason)[0]).toEqual({ type: 'jarvis.live.refused', status: 'denied', reason });
+    expect(device.state()).toBe('entry');
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+    // The exact ref was the only thing asked about: a newer card never stands in for it.
+    expect(home.reads).toEqual([card]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.offer"') && line.includes(`"reason":"${reason}"`))).toHaveLength(1);
+
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.state() === 'live', 'ready after a corrected offer');
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+    expect(harness.binds[0]!.homeBriefing).toBeUndefined();
+    expect(home.reads).toEqual([card]);
+  });
+
+  it('a host with no Home refuses an offer that names a briefing, and does not advertise it, rather than ignoring it', async () => {
+    const harness = await startHarness();
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    expect(device.frames[0]).not.toHaveProperty('homeBriefingVersion');
+    await device.waitFor(() => refusedFor(device, 'briefing_unavailable').length === 1, 'the refusal');
+    expect(device.state()).toBe('entry');
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+
+  it.each([
+    ['an unknown key', { ...card, extra: true }],
+    ['an empty id', { ...card, id: '' }],
+    ['a revision that is not a string', { ...card, revision: 7 }],
+    ['a token over 128 characters', { ...card, id: 'x'.repeat(129) }],
+    ['no revision', { id: card.id }],
+    ['a string, not a ref', 'briefing-1'],
+    ['null', null],
+  ])('%s is not a briefing ref: the entry is ended as invalid and Home is never asked', async (_name, ref) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: ref });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+    expect(home.reads).toEqual([]);
+  });
+
+  it('a refused offer from a second socket leaves the call the first one holds exactly as it was', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const first = harness.device(iphonePath);
+    await offered(first, { homeBriefingRef: card });
+    await first.waitFor(() => first.state() === 'live', 'the first call');
+    const sessionId = harness.sid();
+    home.revision = 'rev-2';
+    const second = harness.device(iphonePath);
+    await offered(second, { homeBriefingRef: card });
+    await second.waitFor(() => refusedFor(second, 'stale_briefing').length === 1, 'the refusal');
+    await quiet();
+    expect(first.state()).toBe('live');
+    expect(first.closedWith()).toBeUndefined();
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+    expect(harness.closes(sessionId)).toBe(0);
+    expect(harness.store.ended).toEqual([]);
+  });
+
+  it('a reconnect may repeat the ref or say nothing, and neither reads Home again nor changes what the call was bound with', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    home.revision = 'rev-2';
+    device.offer(offerSdp(2), { homeBriefingRef: card });
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    device.offer(offerSdp(3));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 3, 'the reconnect that says nothing');
+    expect(home.reads).toEqual([card]);
+    expect(harness.binds).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it.each([
+    ['another card', { id: card.id, revision: 'rev-2' }, card],
+    ['a card added to a call that had none', card, undefined],
+  ])('a reconnect that names %s ends the entry as invalid and binds nothing new', async (_name, again, first) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, first ? { homeBriefingRef: first } : undefined);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    const reads = home.reads.length;
+    device.offer(offerSdp(2), { homeBriefingRef: again });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.service.creates).toHaveLength(1);
+    expect(home.reads).toHaveLength(reads);
+  });
+
+  it.each([
+    ['drops the ref', undefined],
+    ['changes the ref', { ...card, revision: 'rev-2' }],
+  ])('while the call opens, a retry that %s is invalid and creates nothing', async (_name, changed) => {
+    const { home, port } = fakeHome();
+    home.mode = 'held';
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    await until(() => home.reads.length === 1, 'Home to be asked');
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.offer', sdp: offerSdp(1), ...(changed ? { homeBriefingRef: changed } : {}) }));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+
+  it('while the call opens, the same offer again is a retry: Home is read once and one session is created', async () => {
+    const { home, port } = fakeHome();
+    home.mode = 'held';
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.offer', sdp: offerSdp(1), homeBriefingRef: card }));
+    await until(() => home.reads.length === 1, 'Home to be asked');
+    await quiet();
+    home.release();
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([card]);
+    expect(harness.service.creates).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
   });
 });
 
@@ -4690,18 +5274,33 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   });
 
   /** The app's own wiring for one authenticated iPhone call: the real executor over the real PI turns, a simulated provider and a fake Foundry. */
-  async function startTrialCall(options: { readonly proactiveRead?: (owner: string) => Promise<string | undefined>; readonly usageStore?: UsageStore } = {}) {
+  async function startTrialCall(options: {
+    readonly proactiveRead?: (owner: string) => Promise<string | undefined>;
+    readonly usageStore?: UsageStore;
+    /** What the app's Settings store holds, read at each offer; left out, the app has no store. */
+    readonly settingsStore?: SettingsStore;
+    /** Collects the app's own log lines (otherwise the log is silent). */
+    readonly logs?: string[];
+    /** The iPhone offers a video section and starts sharing its camera on the offer. */
+    readonly shareCamera?: boolean;
+    /** Home as the app has it, and the card the iPhone's offer names. */
+    readonly briefing?: { readonly port: LiveHomeBriefingPort; readonly ref: unknown };
+  } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
     const provider = simulatedProvider();
     const { auth, ownerSessions } = createAuth();
-    const app = buildApp(config, createLogger({ logLevel: 'silent' }), {
+    const { logs } = options;
+    const app = buildApp(config, logs
+      ? createLogger({ logLevel: 'info' }, undefined, new Writable({ write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); } }))
+      : createLogger({ logLevel: 'silent' }), {
       auth,
       ownerSessions,
       conversationStore: store.store,
       piAgent: provider.agent as never,
       ...(options.proactiveRead ? { proactiveConversationContext: { read: options.proactiveRead } as never } : {}),
       ...(options.usageStore ? { usageStore: options.usageStore } : {}),
+      ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
       modules: [
         createLiveTrialModule({
           trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
@@ -4712,6 +5311,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         ...(options.usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
       ],
     });
+    if (options.briefing) app.homeBriefing = options.briefing.port;
     await app.listen({ port: 0, host: '127.0.0.1' });
     const device = connectLiveDevice({
       port: (app.server.address() as AddressInfo).port,
@@ -4728,7 +5328,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     // The authenticated device enters and the call is up: the real app minted the grant from the owner-session socket.
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    device.offer(offerSdp(1));
+    const offerContext = { ...(options.shareCamera ? { share: 'camera' } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}) };
+    device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
     await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
@@ -4738,9 +5339,14 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
     const rows = new Map<string, LiveCallRow>();
     const usageStore: UsageStore = {
-      list: async () => ({ entries: [], totalEntries: '0', ...(rows.size > 0 ? { liveUsage: summarizeLiveUsage([...rows.values()]) } : {}) }),
+      // The period filter of the SQL read: the host clock here starts at 0, as `performance.now()` does, and a row dated by it is outside every period.
+      list: async (from, to) => {
+        const liveUsage = summarizeLiveUsage([...rows.values()].filter(row => row.startedAt < to && (from === null || row.startedAt >= from)));
+        return { entries: [], totalEntries: '0', ...(liveUsage ? { liveUsage } : {}) };
+      },
       recordLiveCall: async observation => { rows.set(observation.providerSessionId, applyLiveObservation(rows.get(observation.providerSessionId), observation)); },
     };
+    const before = Date.now();
     const { app, service, device, sessionId } = await startTrialCall({ usageStore });
     const report = async () => (await app.inject({ method: 'GET', url: '/usage?period=7d', headers: { authorization: `Bearer ${iphoneToken}` } })).json() as {
       liveUsage?: { calls: number; providerSeconds: number | null; unreportedCalls: number; unconfirmedCalls: number; mayStillBeCharging: boolean; cost: unknown; recent: Array<Record<string, unknown>> };
@@ -4753,6 +5359,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const open = await report();
     expect(open.liveUsage).toMatchObject({ calls: 1, providerSeconds: 21, unreportedCalls: 0, unconfirmedCalls: 1, mayStillBeCharging: true, cost: { status: 'unverified', usd: null, dkk: null } });
     expect(open.liveUsage!.recent).toHaveLength(1);
+    expect(Date.parse(String(open.liveUsage!.recent[0]!.startedAt))).toBeGreaterThanOrEqual(before);
 
     service.closeSession(sessionId, 'close_requested', { seconds: 23 });
     await until(() => rows.get(sessionId)?.closure === 'confirmed', 'the receipt in the ledger');
@@ -4909,6 +5516,237 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await until(() => provider.runs.length === 1, 'the turn runs without it');
     expect(provider.runs[0]!.proactiveContext).toBeUndefined();
     expect(device.closedWith()).toBeUndefined();
+  });
+
+  // What Dan shares, as the app wires it. REAL: the trial module, the app's Settings read, the session body the fake Foundry receives and the
+  // two tools running on the Live host. SIMULATED: Foundry, and every frame the model would send; no model looks at any video here.
+  describe('the shared-view tools and the visible Instructions text', () => {
+    const settingsWith = (stored: Record<string, string>): SettingsStore => ({ read: async () => stored, write: async () => undefined }) as SettingsStore;
+    const toolNames = (session: Record<string, unknown>) => ((session.delegation as { responses: { tools: Array<{ name: string }> } }).responses.tools).map(tool => tool.name);
+    const instructionsOf = (session: Record<string, unknown>) => ({
+      live: String(session.instructions),
+      responses: String((session.delegation as { responses: { instructions: string } }).responses.instructions),
+    });
+    const baseline = buildRealtimeInstructions({ language: 'en' });
+
+    it('offers both tools beside the three Voice tools and the default Instructions text in both places, with no Settings stored', async () => {
+      const { service } = await startTrialCall({ settingsStore: settingsWith({}) });
+      const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
+      expect(toolNames(session)).toEqual(expect.arrayContaining([LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]));
+      expect(toolNames(session)).toHaveLength(buildRealtimeTools({}).length + 2);
+      const { live, responses } = instructionsOf(session);
+      expect(live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+      expect(responses).toBe(live);
+      expect(defaultSettings.voice.sharedViewInstruction).toContain('even when he hasn\'t asked you to watch for anything');
+    });
+
+    it('offers the same text when the app has no Settings store, and falls back to it, with a log, when the store cannot be read', async () => {
+      const none = await startTrialCall();
+      expect(instructionsOf(none.service.creates[0]!.session).live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+
+      const broken = await startTrialCall({ settingsStore: { read: async () => { throw new Error('private detail'); }, write: async () => undefined } as SettingsStore });
+      const { live } = instructionsOf(broken.service.creates[0]!.session);
+      expect(live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+      expect(live).not.toContain('private detail');
+      expect(toolNames(broken.service.creates[0]!.session)).toContain(LIVE_TOOL_REPORT_OBSERVATION);
+    });
+
+    it('reads Dan\'s edit at the next offer, and a blank text drops only the text: both tools stay', async () => {
+      const stored: Record<string, string> = { 'voice.shared_view_instruction': JSON.stringify('Say nothing about my screen unless I ask.') };
+      const { service, device } = await startTrialCall({ settingsStore: settingsWith(stored) });
+      expect(instructionsOf(service.creates[0]!.session).live).toBe(`${baseline}\n\nSay nothing about my screen unless I ask.`);
+
+      stored['voice.shared_view_instruction'] = JSON.stringify('   ');
+      device.offer(offerSdp(2));
+      await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second offer');
+      expect(service.creates).toHaveLength(2);
+      const blank = service.creates[1]!.session;
+      expect(instructionsOf(blank).live).toBe(baseline);
+      expect(instructionsOf(blank).responses).toBe(baseline);
+      expect(toolNames(blank)).toEqual(expect.arrayContaining([LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]));
+    });
+
+    it('answers a report with no share, and no registration of any kind, as not recorded, through the app\'s own tools, and runs no Voice work', async () => {
+      const { service, provider, sessionId } = await startTrialCall();
+      service.emit(sessionId, { type: 'session.delegation.created', delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+      service.emit(sessionId, {
+        type: 'response.event', delegation_id: 'delegation-1',
+        event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: LIVE_TOOL_REPORT_OBSERVATION, arguments: JSON.stringify({ source: 'screen', observation: 'A build error banner is showing.' }) } },
+      });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+      await until(() => JSON.stringify(service.received(sessionId)).includes('not_sharing'), 'the answer to the report');
+      const frames = service.received(sessionId);
+      const output = frames.find(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+      expect(JSON.parse(String((output!.item as { output: unknown }).output))).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+      expect(frames.some(frame => frame.type === 'response.create')).toBe(true);
+      expect(provider.runs).toEqual([]);
+    });
+
+    // The next live test of "Jarvis notices what I share while I stay silent" reads these rows. REAL: the trial wiring, the transport's share lifecycle
+    // and the tools. SIMULATED: every provider frame. The log carries stages and counts, never a word of Dan's, an observation or the model's text.
+    it('logs the share, an unprompted delegation, the observation, the model\'s speech and a refused stale report as stages, with no content', async () => {
+      const logs: string[] = [];
+      const { service, device, sessionId } = await startTrialCall({ logs, shareCamera: true });
+      const stages = () => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"')).map(line => JSON.parse(line) as Record<string, unknown>);
+      const delegate = (n: number, name: string, args: Record<string, unknown>, offset_ms: number) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+        return until(() => service.received(sessionId).some(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === `call-${n}`), `the answer to call-${n}`);
+      };
+      const report = (n: number, offset_ms: number) => delegate(n, LIVE_TOOL_REPORT_OBSERVATION, { source: 'camera', observation: `PRIVATE-OBSERVATION-${n}` }, offset_ms);
+      expect(stages()).toEqual([expect.objectContaining({ stage: 'share', source: 'camera', state: 'started', epoch: 1 })]);
+
+      // The model delegates with nothing from Dan, reports what it sees, and then speaks.
+      await report(1, 4_000);
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'PRIVATE-SPEECH', start_ms: 4_500, end_ms: 5_000 });
+      await until(() => stages().some(row => row.stage === 'spoke'), 'the model speech to be seen');
+      expect(stages().slice(1)).toEqual([
+        expect.objectContaining({ stage: 'delegation', target: 'responses', sharing: 'camera', inputFragments: 0 }),
+        expect.objectContaining({ stage: 'call', tool: LIVE_TOOL_REPORT_OBSERVATION, sharing: 'camera', inputFragments: 0 }),
+        expect.objectContaining({ stage: 'result', tool: LIVE_TOOL_REPORT_OBSERVATION, source: 'camera', status: 'noted', epoch: 1 }),
+        expect.objectContaining({ stage: 'spoke', after: LIVE_TOOL_REPORT_OBSERVATION }),
+      ]);
+      expect(stages().find(row => row.stage === 'delegation')).not.toHaveProperty('sinceInputMs');
+
+      // A delegation after Dan spoke says so in numbers; the words themselves are not logged.
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'PRIVATE-WORDS', start_ms: 6_000, end_ms: 6_400 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 6_900, delegation: { id: 'delegation-2', type: 'delegation', target: 'responses', response_id: 'resp_2' } });
+      await until(() => stages().filter(row => row.stage === 'delegation').length === 2, 'the second delegation');
+      expect(stages().filter(row => row.stage === 'delegation')[1]).toMatchObject({ inputFragments: 1, sinceInputMs: 500 });
+
+      // Dan stops sharing: the old source is over, and a report about it afterwards is refused as such.
+      const stop = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await device.waitFor(() => device.results.has(stop), 'the share stop result');
+      await report(3, 8_000);
+      const rows = stages();
+      expect(rows).toContainEqual(expect.objectContaining({ stage: 'share', source: 'camera', state: 'stopped', epoch: 1 }));
+      expect(rows.filter(row => row.stage === 'call').at(-1)).toMatchObject({ sharing: 'none' });
+      expect(rows.filter(row => row.stage === 'result').at(-1)).toMatchObject({ status: 'not_recorded', reason: 'not_sharing', source: 'camera' });
+
+      const everything = logs.join('\n');
+      for (const secret of ['PRIVATE-OBSERVATION', 'PRIVATE-SPEECH', 'PRIVATE-WORDS', 'delegation-1', 'call-1', 'resp_1', sessionId]) expect(everything).not.toContain(secret);
+    });
+  });
+
+  describe('the Home briefing Dan opened Live from', () => {
+    const speakAsk = (service: FakeFoundryService, sessionId: string, n: number, words: string, at: number) => {
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+    };
+    const notices = (device: LiveDevice) => device.of('jarvis.voice.home_briefing');
+    const toModel = (service: FakeFoundryService, sessionId: string) => service.received(sessionId).filter(frame => frame.type === 'response.item.create'
+      && (frame.item as { type?: string }).type === 'function_call_output').map(frame => frame.item as { call_id: string; output: string });
+    const named = (read: { id: string; revision: string }) => read.id === homeCard.id && read.revision === homeCard.revision;
+    const signal = () => new AbortController().signal;
+
+    it('the first spoken ask carries exactly the card Dan opened Live from, the client is told once, and a later ask carries nothing', async () => {
+      const { home, port } = fakeHome();
+      const { service, store, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await until(() => provider.runs.length === 1, 'the first spoken turn');
+      expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toEqual({ headline: 'Dentist', body: 'The dentist moved to ten.' });
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
+      // Home was only ever asked about the one ref, and the card's text is in no frame, no stored line and no log: only PI's turn holds it.
+      expect(home.reads.every(named)).toBe(true);
+      expect(JSON.stringify([device.frames, store.messages, service.received(sessionId)])).not.toContain('The dentist moved');
+
+      provider.runs[0]!.finish('Done.');
+      await until(() => toModel(service, sessionId).length === 1, 'the answer handed back to the model');
+      speakAsk(service, sessionId, 2, 'And after that?', 2_000);
+      await until(() => provider.runs.length === 2, 'the second spoken turn');
+      expect(provider.runs[1]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toHaveLength(1);
+      expect(device.closedWith()).toBeUndefined();
+    });
+
+    it.each([
+      ['stale', 'a newer briefing replaced it since the tap', (home: ReturnType<typeof fakeHome>['home']) => { home.revision = 'rev-2'; }],
+      ['unavailable', 'Home cannot answer', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'unavailable'; }],
+      ['unavailable', 'Home throws', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'throws'; }],
+    ])('%s: when %s, the ask is withheld before PI is called, the client is told, nothing stands in for the card and the call stays open', async (status, _name, change) => {
+      const { home, port } = fakeHome();
+      const { service, store, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      const stored = store.messages.length;
+      change(home);
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await device.waitFor(() => notices(device).length === 1, 'the notice');
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status }]);
+      await until(() => toModel(service, sessionId).length === 1, 'the withheld ask handed back to the model');
+      expect(JSON.parse(toModel(service, sessionId)[0]!.output)).toMatchObject({ ok: false, status: 'cancelled_before_dispatch' });
+      expect(provider.runs).toHaveLength(0);
+      expect(home.reads.every(named)).toBe(true);
+      expect(device.state()).toBe('live');
+      expect(device.closedWith()).toBeUndefined();
+      // Dan's words are his own and stay; the briefing is not asked about again, and the next ask runs without it and without a second notice.
+      expect(store.messages.slice(stored).map(message => message.role)).toEqual(['dan']);
+      home.mode = 'ok';
+      speakAsk(service, sessionId, 2, 'Never mind, what is next?', 2_000);
+      await until(() => provider.runs.length === 1, 'the next spoken turn');
+      // The withheld question is not asked again behind Dan's back: the only turn PI ever got is the one he asked next, unbound.
+      expect(provider.runs[0]!.text).toBe('Never mind, what is next?');
+      expect(provider.runs[0]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toHaveLength(1);
+    });
+
+    it('a card replaced between the ask\'s own check and the gateway\'s read ends that turn, tells the client after "bound", and stays silent', async () => {
+      const { home, port } = fakeHome();
+      const { service, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await until(() => provider.runs.length === 1, 'the spoken turn');
+      home.revision = 'rev-2';
+      const late = await provider.runs[0]!.homeBriefing!.resolve(signal()).catch((error: unknown) => error);
+      expect(late).toMatchObject({ status: 'stale' });
+      provider.runs[0]!.fail(late as Error);
+      await device.waitFor(() => notices(device).length === 2, 'the second notice');
+      expect(notices(device).map(frame => frame.status)).toEqual(['bound', 'stale']);
+      await until(() => toModel(service, sessionId).length === 1, 'the turn handed back to the model');
+      expect(JSON.parse(toModel(service, sessionId)[0]!.output)).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+      expect(device.closedWith()).toBeUndefined();
+    });
+
+    it('a typed press is the first ask too: it carries the card and the client is told', async () => {
+      const { port } = fakeHome();
+      const { provider, device } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      device.sendTyped('What does that say?');
+      await until(() => provider.runs.length === 1, 'the typed turn');
+      expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toMatchObject({ headline: 'Dentist' });
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
+    });
+
+    it('a typed press that meets a newer briefing is saved and told stale, is never run unbound, not even when the same press is sent again, and the call stays open', async () => {
+      const { home, port } = fakeHome();
+      const { provider, device } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      home.revision = 'rev-2';
+      device.sendTyped('What does that say?');
+      await device.waitFor(() => notices(device).length === 1 && device.typed.view().saved.length === 1, 'the notice and the saved receipt');
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'stale' }]);
+      device.sendRaw(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: typedId(1), text: 'What does that say?' }));
+      await quiet();
+      expect(provider.runs).toHaveLength(0);
+      expect(notices(device)).toHaveLength(1);
+      expect(device.closedWith()).toBeUndefined();
+
+      // Dan's own next press is a new question: it runs, without the briefing and without a second notice.
+      device.sendTyped('What is next today?');
+      await until(() => provider.runs.length === 1, 'the next typed turn');
+      expect(provider.runs[0]).toMatchObject({ text: 'What is next today?', homeBriefing: undefined });
+      expect(notices(device)).toHaveLength(1);
+    });
+
+    it('a call that named no briefing hands PI none and sends no notice, even where Home is available', async () => {
+      const { home, port } = fakeHome();
+      const { service, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: undefined } });
+      speakAsk(service, sessionId, 1, 'What is next?', 100);
+      await until(() => provider.runs.length === 1, 'the spoken turn');
+      expect(provider.runs[0]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toEqual([]);
+      expect(home.reads).toEqual([]);
+    });
   });
 
   it('takes for each delegation only the words Dan said after the last turn boundary and before it, and nothing it cannot place', () => {

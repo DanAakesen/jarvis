@@ -17,7 +17,9 @@ import { GPT_REALTIME_DEPLOYMENT } from './realtime-protocol.js';
  *  C2 `session.model` is the deployment NAME (it may differ from the model id), required and immutable. That the account offers
  *     model `gpt-live-1.2` version `2026-12-18` in Sweden Central was verified by the owner from the account, not from Learn.
  *  C3 A client-actionable function call reaches Jarvis only through a Responses delegation; a `client` delegation carries no tool
- *     call (live-delegation.ts), so this body always asks for `responses` and the tools are the backend's.
+ *     call (live-delegation.ts), so this body always asks for `responses` and the tools are the backend's. They are only in
+ *     `delegation.responses.tools`, never on the Live model itself (C1 gives `session` no tool field), so only the backend model
+ *     Live delegates to can call them. That Live delegates with no spoken request, or perceives the shared video, is documented nowhere.
  *  C4 `delegation.responses.model` names a Responses-capable deployment. Whether it must live on the same resource, and what it
  *     costs per call, is unverified and is the owner's decision.
  *  C5 A hosted tool such as `web_search` runs on the service with normal Responses charges, outside the Voice tool execution

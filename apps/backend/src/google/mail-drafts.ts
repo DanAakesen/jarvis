@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { mailDraftSchema, mailAttachmentSchema, type MailDraft, type MailDraftCreate, type MailDraftPatch,
   type MailAddress, type MailAttachmentRef } from '@jarvis/contracts';
-import { check, digest, fault, MailFault, MiB, opaque, openMailbox, type Mailbox } from './mail-session.js';
-import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage,
+import { check, DamagedContent, digest, fault, MailFault, MiB, opaque, openMailbox, type Mailbox } from './mail-session.js';
+import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage, verified,
   type DraftFile, type RawMessage } from './mail-mime.js';
 import { message } from './mail-read.js';
 import type { DraftSource, MailStore } from './mail-store.js';
@@ -34,8 +34,10 @@ async function replyRecipients(box: Mailbox, original: RawMessage, input: MailDr
     };
     const source = envelope(original,box);
     if (['reply-to','to','cc'].some(key => header(original.payload,key) && !addresses(header(original.payload,key)).length)) return review;
-    const sender = source.replyTo.length ? source.replyTo : [source.from];
-    const own = self.has(source.from.email.toLowerCase());
+    // Without a Reply-To or a verified From there is nobody to address; Dan chooses the recipient.
+    const sender = source.replyTo.length ? source.replyTo : verified(source.from) ? [source.from] : [];
+    if (!sender.length) return review;
+    const own = verified(source.from) && self.has(source.from.email.toLowerCase());
     const to = input.to ?? (own ? source.to : sender).filter(other);
     const cc = input.cc ?? (input.mode === 'reply_all' ? [...source.to,...source.cc].filter(other) : []);
     return { to, cc, bcc:explicit.bcc };
@@ -68,7 +70,7 @@ async function filesFor(box: Mailbox, store: MailStore, source: RawMessage | und
   const loaded: DraftFile[] = [];
   for (const f of files) {
     const data = await f.get();
-    check(data.length === f.attachment.size,503,'incomplete_content');
+    if (data.length !== f.attachment.size) throw new DamagedContent('incomplete_content');
     loaded.push({attachment:f.attachment,data});
   }
   return loaded;
@@ -79,6 +81,8 @@ export async function getDraft(box: Mailbox, store: MailStore, draftId: string, 
   check(value.id === draftId);
   const raw = gmailMessage.parse(value.message);
   const mail = await readMessage(box,raw);
+  // Saving would overwrite the Gmail draft with the part that could be read.
+  if (mail.contentGap) throw new DamagedContent('incomplete_content');
   const revision = digest('draft',draftId,mail.revision);
   check(expected === undefined || revision === expected);
   const source: DraftSource = await store.source(box.accountId,draftId) ?? { mode:'compose', refs:references(raw,false) };
@@ -102,11 +106,13 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
       check(!patch.threadId || patch.threadId === raw.threadId);
       const mail = await readMessage(box,raw);
       const forward = mode === 'forward';
+      // A forward copies the body, so it must be whole. A reply needs only the header.
+      if (forward && mail.contentGap && mail.contentGap.status !== 'alternative') throw new DamagedContent('incomplete_content');
       const recipients = await replyRecipients(box,raw,patch);
       source = { mode, threadId:raw.threadId, messageId, refs:forward ? [] : references(raw,true),
         ...('recipientReviewRequired' in recipients ? {recipientReviewRequired:true} : {}) };
       base = { ...recipients, subject:(forward ? 'Fwd: ' : /^re:/iu.test(mail.subject) ? '' : 'Re: ') + mail.subject,
-        ...(forward ? { text:`\n\n---------- Forwarded message ----------\nFrom: ${mail.from.email}\nDate: ${mail.at}\nSubject: ${mail.subject}\n\n${mail.text}`,
+        ...(forward ? { text:`\n\n---------- Forwarded message ----------\nFrom: ${verified(mail.from) ? mail.from.email : 'Unknown sender'}\nDate: ${mail.at}\nSubject: ${mail.subject}\n\n${mail.text}`,
           attachments:mail.attachments.map(f => ({attachmentId:f.id})) } : {}) };
     }
   } else {
@@ -124,7 +130,9 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
   }
   const edit = { ...base, ...patch };
   const files = await filesFor(box,store,raw,edit.attachments ?? []);
-  const rich = edit.html ? inertHtml(edit.html) : undefined;
+  // New text without new HTML would leave the old HTML alternative, which recipients' clients show first.
+  const html = patch.text !== undefined && patch.html === undefined && patch.text !== base.text ? undefined : edit.html;
+  const rich = html ? inertHtml(html) : undefined;
   const draft = mailDraftSchema.parse({ draftId:draftId ?? 'new', revision:'pending', mode:source.mode,
     to:edit.to ?? [], cc:edit.cc ?? [], bcc:edit.bcc ?? [], subject:edit.subject ?? '',
     text:patch.text ?? (patch.html ? rich?.text : base.text) ?? '', html:rich?.html, attachments:files.map(f => f.attachment) });

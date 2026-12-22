@@ -430,7 +430,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const realtimeVoice=useDesktopVoice(owner,voiceCallbacks);
   // Only a Live press can be in doubt about a reply (shared/chat.mjs): its notices are marked, the Realtime ones above are not.
   const liveCallbacks={...voiceCallbacks,unavailable:(notice:ReplyUnavailable)=>reduce({type:"native-unavailable",...notice,live:true})};
-  // The shipped Realtime controls. Where the Live trial is present (window.jarvisLive) Live is a separate, explicit start beside them (`liveEntry`, `startLive`).
+  // The shipped Realtime controls. Where the Live host is present (window.jarvisLive) the one Voice press starts the Voice model this device chose, Realtime 2.1 or Live 1.2 (`useLiveTrialVoice`).
   const voice=useLiveTrialVoice(owner,liveCallbacks,realtimeVoice);
   /** What the call shows for typed messages: one is on its way, or some are still unconfirmed, or none. */
   const voiceState=(sending:boolean)=>reduce({type:"native-patch",patch:{voiceSend:sending?"sending":presses.count?"unconfirmed":null}});
@@ -726,8 +726,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     }
     if(event.type==="retry"){void api.resumeChat().then(found=>{if(!found)void history();}).catch(e=>setError(e.message));return;}
     if(event.type==="voice"){if(event.active)void voice.start(event.homeBriefingRef as {id:string;revision:string}|undefined);else voice.stop();return;}
-    // The explicit Live press: one deliberate start, never a wake, a briefing or the ordinary Voice press.
-    if(event.type==="live"){if(event.active&&!state.voice)void voice.startLive();return;}
     if(event.type==="capture"&&event.input==="voice")return;
     if(event.type==="mute"&&state.voice){voice.mute(!state.muted);return;}
     if(event.type==="capture"&&event.input==="dictation"){
@@ -884,6 +882,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       :!files?"Its files are no longer attached here.":"";
     return {id:mine.id,kind:mine.kind,text:keptExcerpt(mine.raw),files:mine.names??[],context:mine.brief?"Home message":mine.mail?"Mail message":null,canRetry:!!api&&!why,why};
   }):[];
-  return { state, dispatch, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, liveEntry:voice.liveEntry, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  return { state, dispatch, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:(activity || status)+(state.voice&&state.voiceNote?" · "+state.voiceNote:""), error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;

@@ -229,9 +229,12 @@ export async function readFactoryDelivery(
 
   let deployment: FactoryDeliverySummary['deployment'] = null;
   if (livePull?.state === 'merged' && livePull.mergeSha && project && issuer) {
-    const run = await createGitHubActionsRunClient(issuer)
-      .latestDeployment(project.repo, livePull.baseBranch ?? project.default_branch, undefined, livePull.mergeSha)
-      .catch(() => null);
+    // A run on another branch is not delivery.
+    const run = (livePull.baseBranch ?? project.default_branch) === project.default_branch
+      ? await createGitHubActionsRunClient(issuer)
+        .latestDeployment(project.repo, project.default_branch, undefined, livePull.mergeSha)
+        .catch(() => null)
+      : null;
     deployment = {
       status: !run ? 'unknown' : run.status !== 'completed' ? 'pending' :
         run.conclusion === 'success' ? 'verified' : run.conclusion === 'skipped' ? 'unknown' : 'failed',

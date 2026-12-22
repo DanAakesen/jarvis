@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { isVoiceSettingsScope, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
+import {
+  homeBriefingRefSchema, isVoiceSettingsScope, mailSelectionSchema,
+  type HomeBriefingRef, type HomeBriefingVoiceStatus, type MailSelection,
+} from '@jarvis/contracts';
 import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 import WebSocket from 'ws';
 import type { ConversationStore } from '../core/conversation-store.js';
@@ -14,6 +17,7 @@ import {
 import { linkWindowsStopsToLive } from '../core/windows-live-effect.js';
 import { isWindowsClientId, isWindowsOriginInput, withVoiceTab, type WindowsOriginInput, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { RequestPin, RequestView, WorkContext } from '../core/work-context.js';
+import type { HomeBriefingService } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
 import type { LiveFrame, LiveOwnerWordsResult } from './live-delegation.js';
 import {
@@ -82,6 +86,10 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * `settled()` and `shutdown()` wait for those closers. Whether Foundry confirmed (`closed`) or the host does not know (`unconfirmed`)
  * is in the server log only, never claimed to the device. Only Foundry's `session.closed` is `closed`: a refused or silent sideband,
  * and the device closing its own peer connection, do not confirm that the provider closed the session.
+ *
+ * An epoch that ends reconnectably (a lost sideband or peer, an expiry) leaves the call open for a new offer. If none comes within
+ * `bounds.reofferMs`, the host ends the call (`jarvis.live.ended` `session_lost`), so a client that does not reconnect is not left
+ * holding a dead call. Work the broker kept running is waited for first. This does not wait for, or claim, the provider's closure.
  *
  * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
  * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
@@ -185,18 +193,38 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * tab or selection changes (they go stale in a long call and need a revisioned update frame), screenshots, UI navigation and draft
  * context, and any origin for a typed press (a typed lookup has no `delegationId`, so the Windows app cannot confirm a stamp for it).
  *
+ * The Home briefing Dan discusses. The FIRST offer of either scope may carry `homeBriefingRef {id, revision}`, the shared ref (`homeBriefingRefSchema`)
+ * of the one Home card he opened Live from. The entry frame says `homeBriefingVersion: 1` (the Realtime ready frame's word) only when the host can read Home
+ * (`LiveEntryHostOptions.homeBriefing`, `app.homeBriefing` on the app), and a client sends the key only when it sees that. Before the call
+ * begins the host asks Home (`resolve`, the same exact-revision check Chat and Realtime make): a card that is gone or replaced is
+ * `jarvis.live.refused {status: "denied", reason: "stale_briefing"}`, and a Home that cannot answer, or a host with no Home, is
+ * `reason: "briefing_unavailable"`. The entry stays open, nothing is created, replaced or ended, no newer card is bound in its place and no
+ * model is called. A malformed ref ends the entry as `invalid`; a reconnect may repeat the same ref or say nothing, never change or add one
+ * (a return to a lost conversation is a new first offer and may carry one). The join receives it as `bindContext.homeBriefing`; Home is
+ * asked again when the ask runs, which is where a card replaced since the tap is caught. `report` sends the contract's own
+ * `jarvis.voice.home_briefing {status: "bound" | "stale" | "unavailable"}` frame, so Dan's client shows the notice, because the model
+ * says nothing about a withheld ask. This host chooses no wording and gives the model no instruction about the briefing.
+ *
  * What Dan shares. An offer that carries video (a camera or a shared tab) is refused `video_not_permitted` unless it declares
- * `share: "camera" | "screen"`, the ONE source Dan is explicitly sharing on THIS offer (the entry frame says
- * `shares: ["camera","screen"]`, so a client that does not see it never sends one). The declaration is the consent: it is read from
- * the offer, never from an earlier one or from a frame later, and the transport records it only for an answer that negotiated video
- * (`snapshot().sharing`, the `share` lifecycle event). The grant is still minted with no media of its own. What removes the record
- * today: the device's own `jarvis.live.share {state: "stopped"}`, a new offer that does not declare it, and the end of the call. That
- * changes what the host knows, and nothing more. It does not cut the provider's view of the track (only the device stopping its
- * track, or the call ending, does), it does not revoke the Windows tab grant, and it stops no work, because no work is registered as
- * depending on a share (`shareDependents` is not supplied). The transport's `revokeShare`, which asks the device to drop a share and
- * ends the call when it does not, has no caller in this host. What the model perceives in the video, and whether it acts on it, are
- * Foundry's and cannot be observed here: the backend never receives a frame, and a call with no spoken request stays `uncorrelated`
- * ("please repeat"), never a stop, whatever is shared.
+ * `share: "camera" | "screen"`, the ONE source Dan is explicitly sharing on THIS offer, or `reserveVideo: true`, the video section
+ * he keeps in the offer with nothing shared so he can start a source later in the same call (the entry frame says
+ * `shares: ["camera","screen"]` and `reserveVideo: true`, so a client that does not see them never sends them). The declaration is
+ * the consent: it is read from the offer, never from an earlier one, and the transport records it only for an answer that negotiated
+ * video (`snapshot().sharing`, the `share` lifecycle event). A call whose offer had no video section never gains one: that is a new
+ * call, which only Dan starts. With a reservation, the device's own `jarvis.live.share {source, state: "started"}` starts a source and
+ * a started source while another shares is a switch (the first one stopped, the second started, never both), with no new offer, call
+ * or restart. The grant is still minted with no media of its own. What removes the record: the device's own `jarvis.live.share
+ * {state: "stopped"}`, a switch, a new offer that does not declare it, and the end of the call. That changes what the host knows,
+ * and nothing more. It does not cut the provider's view of the track (only the device stopping its track, or the call ending, does),
+ * it does not revoke the Windows tab grant, and it stops no work, because no work is registered as depending on a share
+ * (`shareDependents` is not supplied): a lookup or a scroll keeps running through a start, a switch and a stop. The transport's
+ * `revokeShare`, which asks the device to drop a share and ends the call when it does not, has no caller in this host. The model
+ * keeps frames it already received after a Stop or a switch. The transport's `shareContext` (one quiet factual record per change,
+ * never an instruction, W4a) is disabled: this host does not set it, because it has no proven production caller and nothing here
+ * handles a refused write, so a refusal would be lost without a trace.
+ * What the model perceives in the video, and whether it acts on it, are Foundry's and cannot be observed here: the backend never
+ * receives a frame, and an `ask_jarvis` call with no spoken request stays `uncorrelated` ("please repeat"), never a stop, whatever is
+ * shared. The shared-view tool `report_observation` needs no spoken words, and a call it makes still carries no authority.
  *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before
@@ -221,6 +249,12 @@ LiveTransportOptions,
    * logged and never reaches the broker. Orphan closes attach their own sideband and are not observed.
    */
   readonly observeProvider?: (event: Readonly<Record<string, unknown>>) => void;
+  /**
+   * Every lifecycle event of this grant's transport (share started, stopped or revoked, an epoch ended, the call ended), seen after
+   * the host's own handling, for a join that keeps state tied to the shared source. Observation only: a throw is logged and goes no
+   * further, and it cannot change what the transport or the client sees.
+   */
+  readonly onLifecycle?: (event: LiveLifecycleEvent) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -248,6 +282,27 @@ export interface LiveEntryBindContext {
    * SPOKEN requests only; a typed turn never carries it (`bindContext` refuses typed context).
    */
   readonly windowsOrigin?: () => WindowsTurnOrigin | undefined;
+  /** Whether Dan is sharing this source right now (camera or screen), read from the transport's own record and never from a frame. False before the transport exists. */
+  readonly sharing: (source: LiveShareSource) => boolean;
+  /**
+   * The Home briefing this call's first offer named, already found current at the offer (see the header). Absent for a call that named
+   * none. The join resolves it again for the ask it binds it to, and says what happened through `report`.
+   */
+  readonly homeBriefing?: LiveHomeBriefing;
+}
+
+/**
+ * How the host reads Home for the briefing a first offer names: only an exact `{id, revision}` that Home still holds is an item,
+ * anything else is `'stale'` (replaced or dismissed) or `'unavailable'`. `createLiveEntryModule` supplies `app.homeBriefing`; a host
+ * built directly has none, and then an offer that names a briefing is refused, never ignored.
+ */
+export type LiveHomeBriefingPort = Pick<HomeBriefingService, 'resolve'>;
+
+export interface LiveHomeBriefing {
+  readonly ref: HomeBriefingRef;
+  readonly port: LiveHomeBriefingPort;
+  /** Tells Dan's client what became of the briefing with the shared `jarvis.voice.home_briefing` frame. Fixed words only; the card's text never goes in it. */
+  readonly report: (status: HomeBriefingVoiceStatus['status']) => void;
 }
 
 /**
@@ -265,13 +320,19 @@ export interface LiveWindowsOriginPort {
 export interface LiveEntryHostOptions {
   /** Provider ports. Loopback only unless the host that built them opted out; this module never builds them. */
   readonly ports: LiveFoundryTrialPorts;
-  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. */
-  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>>;
+  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. */
+  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
   /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
   readonly bindContext?: (context: LiveTypedContext) => string | undefined;
   /** Verifies the Windows origin (and shared tab) a first offer names. Default: none, so such an offer is refused. */
   readonly windowsOrigin?: LiveWindowsOriginPort;
+  /**
+   * Reads Home for the briefing a first offer names, when the host can. Called when an offer arrives, because Home registers its port
+   * after this module is built; undefined means no briefing can be discussed, the entry frame does not advertise it and an offer
+   * that names one is refused `briefing_unavailable`. `createLiveEntryModule` supplies `() => app.homeBriefing` unless given another.
+   */
+  readonly homeBriefing?: () => LiveHomeBriefingPort | undefined;
   /**
    * The Windows stop link. `createLiveEntryModule` supplies one per grant on `app.workspaceCommands.windowsBrowser` unless it is given
    * another (`(binding, report) => linkWindowsStopsToLive(channel, binding, report)`); a host built directly has none unless it passes
@@ -343,10 +404,10 @@ export const systemLiveClock: LiveClock = {
 const safeFailure = (error: unknown): string => (error instanceof Error ? error.name.replace(/[^A-Za-z0-9_]/gu, '').slice(0, 60) || 'Error' : 'unknown');
 
 type EndReason =
-  | 'end' | 'hangup' | 'content' | 'replaced' | 'revoked' | 'shutdown' | 'failed' | 'refused' | 'invalid' | 'typed' | 'socket';
+  | 'end' | 'hangup' | 'content' | 'replaced' | 'revoked' | 'shutdown' | 'failed' | 'refused' | 'invalid' | 'typed' | 'socket' | 'session_lost';
 
 // A reason the client is told about with `jarvis.live.ended`. A refused offer already said so, and a gone socket cannot hear.
-const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed']);
+const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed', 'session_lost']);
 // Foundry's own `session.closed` reasons, so a provider string never reaches a log field.
 const FOUNDRY_CLOSE_REASONS: ReadonlySet<string> = new Set(['close_requested', 'expired', 'content', 'remote_hangup', 'connection_lost']);
 const closeReasonWord = (reason: string | undefined): string =>
@@ -363,6 +424,7 @@ const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
   invalid: [1008, 'Invalid live event'],
   typed: [1008, 'Invalid typed input'],
   socket: [1000, 'Socket closed'],
+  session_lost: [1000, 'Live ended'],
 };
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const TYPED = 'jarvis.voice.input_text';
@@ -386,11 +448,18 @@ interface VerifiedOfferContext {
   readonly key: string;
 }
 
-// An allow-list, not a pass-through: `share` names only what the transport knows how to declare. Anything else ends the entry as invalid.
-function readOfferShare(frame: Readonly<Record<string, unknown>>): LiveShareSource | undefined | 'invalid' {
-  const { share } = frame;
-  if (share === undefined) return undefined;
-  return share === 'camera' || share === 'screen' ? share : 'invalid';
+// An allow-list, not a pass-through: `share` names only what the transport knows how to declare, and `reserveVideo` is a plain boolean.
+// Anything else ends the entry as invalid.
+interface OfferVideo {
+  readonly share: LiveShareSource | undefined;
+  readonly reserve: boolean;
+}
+
+function readOfferVideo(frame: Readonly<Record<string, unknown>>): OfferVideo | 'invalid' {
+  const { share, reserveVideo } = frame;
+  if (share !== undefined && share !== 'camera' && share !== 'screen') return 'invalid';
+  if (reserveVideo !== undefined && typeof reserveVideo !== 'boolean') return 'invalid';
+  return { share, reserve: reserveVideo === true };
 }
 
 function readOfferContext(frame: Readonly<Record<string, unknown>>, scope: LiveTypedScope): OfferContext | undefined | 'invalid' {
@@ -400,6 +469,32 @@ function readOfferContext(frame: Readonly<Record<string, unknown>>, scope: LiveT
   if (tab === undefined) return { origin, tab: undefined, key: JSON.stringify([origin.sessionId, origin.surface, origin.tabId ?? null, null]) };
   if (origin.surface !== 'browser' || !isWindowsClientId(tab)) return 'invalid';
   return { origin, tab, key: JSON.stringify([origin.sessionId, origin.surface, origin.tabId ?? null, tab]) };
+}
+
+// The Home card a first offer names, in the shared ref's own shape (`homeBriefingRefSchema`, strict, bounded tokens). `key` is only for
+// comparing two offers' words; it is never a permission, and nothing is bound until Home confirms the exact revision.
+interface OfferBriefing {
+  readonly ref: HomeBriefingRef;
+  readonly key: string;
+}
+
+function readOfferBriefing(frame: Readonly<Record<string, unknown>>): OfferBriefing | undefined | 'invalid' {
+  if (frame.homeBriefingRef === undefined) return undefined;
+  const parsed = homeBriefingRefSchema.safeParse(frame.homeBriefingRef);
+  return parsed.success ? { ref: parsed.data, key: JSON.stringify([parsed.data.id, parsed.data.revision]) } : 'invalid';
+}
+
+export const LIVE_BRIEFING_READ_MS = 5_000;
+
+// Home's answer for the exact revision, bounded as Chat's and Realtime's are. Only a card Home still holds is `bound`; a replaced or
+// dismissed one is `stale`; a Home that cannot answer, throws or runs out of time is `unavailable`. The card's text is never kept here.
+async function readBriefing(port: LiveHomeBriefingPort, ref: HomeBriefingRef, signal: AbortSignal): Promise<HomeBriefingVoiceStatus['status']> {
+  try {
+    const item = await port.resolve(ref, AbortSignal.any([signal, AbortSignal.timeout(LIVE_BRIEFING_READ_MS)]));
+    return item === 'stale' ? 'stale' : item === 'unavailable' ? 'unavailable' : 'bound';
+  } catch {
+    return 'unavailable';
+  }
 }
 
 // An answer storage did not store as new. Named so the typed input's error log tells it apart from a thrown storage failure.
@@ -493,7 +588,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       retryDelaysMs: bounds.reattachDelaysMs,
       onAttempt: (attempt, result) => {
         if (result.status === 'closed') log.info({ outcome: 'closed', attempt }, 'voice.live_entry.orphan_attempt');
-        else log.warn({ outcome: 'unconfirmed', attempt, why: result.why, ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}) }, 'voice.live_entry.orphan_attempt');
+        else {
+          const { why, httpStatus, stage, tokenMs } = result;
+          log.warn({ outcome: 'unconfirmed', attempt, why, httpStatus, stage, tokenMs }, 'voice.live_entry.orphan_attempt');
+        }
       },
     });
 
@@ -505,7 +603,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let finished = false;
     let opening = false;
     let openingSdp: string | undefined;
-    let openingShare: LiveShareSource | undefined;
+    let openingVideo: OfferVideo | undefined;
     let transport: LiveTransport | undefined;
     // The Live usage hook for this call's grant. Its writes outlive the call (a close receipt and an orphan close arrive after it).
     let usageRecorder: ReturnType<typeof createLiveUsageRecorder> | undefined;
@@ -519,6 +617,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // True while the broker answers a control the client just sent: its frames go out at once, in order, never held.
     let immediate = false;
     let pendingFinish: EndReason | undefined;
+    // The canceller of the wait for a new offer after an epoch ended and left the call open.
+    let cancelReoffer: (() => void) | undefined;
     // True while the broker handles a `jarvis.live.hangup`: it stops the call's runs before it reports the end, and the call is final
     // from the first of those callbacks, but `finish` waits for the control result. A receipt is HTTP and never lands inside that
     // synchronous window, so a report made in it can only be the transport's own re-entry: it is refused, never recorded or sent.
@@ -536,6 +636,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // offer can only repeat them. Set once, when the grant is minted; no later frame rebinds it, and the client's words are never a stamp.
     let windowsContext: VerifiedOfferContext | undefined;
     let openingContext: string | undefined;
+    // The Home briefing this call's first offer named, by the offer's own words, so a reconnect offer can only repeat them. It is only
+    // a record of what was named: nothing is bound from it after the call begins, and `begin` has already found it current.
+    let briefing: OfferBriefing | undefined;
+    let openingBriefing: string | undefined;
     // The view taken when a typed frame arrived, for the one `persist` the broker calls synchronously inside that `receive`. It is
     // spent there, before any await, so it belongs to that request only and a later write can never reuse it.
     let accepting: { readonly id: string; readonly view: RequestView } | undefined;
@@ -725,6 +829,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       } catch (error) {
         log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error');
       }
+      cancelReoffer?.();
       abort.abort();
       if (slot.active === entry) slot.active = undefined;
       held.length = 0;
@@ -782,6 +887,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ outcome: 'dropped', epoch: event.epoch, ...(event.closeCode !== undefined ? { closeCode: event.closeCode } : {}) }, 'voice.live_entry.sideband');
       } else if (event.kind === 'recovered') {
         log.info({ outcome: 'recovered', epoch: event.epoch }, 'voice.live_entry.sideband');
+      } else if (event.kind === 'reattach_failed') {
+        const { kind, ...failure } = event;
+        log.warn({ outcome: kind, ...failure }, 'voice.live_entry.sideband');
       } else if (event.kind === 'ended') {
         const started = readyAt.get(event.epoch);
         if (started !== undefined) callSecondsOf.set(event.epoch, (clock.now() - started) / 1000);
@@ -809,10 +917,24 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
     };
 
+    // A lost session leaves the call open for a new offer, but a client that sends none would keep a dead call (and its microphone)
+    // open for ever, so the host ends it. Work the broker kept running and a lookup still running are waited for first, because
+    // ending the call would stop them; Dan's End still ends it at once.
+    const awaitReoffer = () => {
+      cancelReoffer?.();
+      cancelReoffer = clock.after(bounds.reofferMs, () => {
+        if (finished || !transport) return;
+        const view = transport.snapshot();
+        const working = view.ledger.some(entry => entry.outcome === 'detached') || view.lookups.some(lookup => lookup.outcome === 'running');
+        if (connecting > 0 || (view.phase === 'ended' && working)) awaitReoffer();
+        else if (view.phase === 'ended') finish('session_lost');
+      });
+    };
+
     const lifecycle = (event: LiveLifecycleEvent) => {
       logEpoch(event);
       if (finished) return;
-      // Only these two end the whole call. Every other end of an epoch, `replaced` included, leaves the call open for a new offer.
+      // Only these two end the whole call at once. Every other end of an epoch leaves it open for a new offer.
       if (event.kind === 'ended' && (event.reason === 'hangup' || event.reason === 'content')) {
         const reason = event.reason;
         hold(() => typed?.lifecycle(event));
@@ -821,19 +943,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         return;
       }
       hold(() => typed?.lifecycle(event));
+      if (event.kind === 'ended' && event.reconnectable) awaitReoffer();
     };
 
-    const connect = async (sdp: string, share: LiveShareSource | undefined): Promise<void> => {
+    const connect = async (sdp: string, video: OfferVideo): Promise<void> => {
       const active = transport;
       if (!active || finished) return;
-      // The same offer is the same SDP declaring the same share: a different declaration is not a retry.
-      const offered = `${share ?? ''}|${sdp}`;
+      // The same offer is the same SDP declaring the same share and reservation: a different declaration is not a retry.
+      const offered = `${video.share ?? ''}|${video.reserve ? 'reserve' : ''}|${sdp}`;
       if (inFlightSdp === offered) return;
       inFlightSdp = offered;
       connectSeq += 1;
       const seq = connectSeq;
       connecting += 1;
-      const attempt = active.connect({ sdp, ...(share ? { share } : {}) });
+      const attempt = active.connect({ sdp, ...(video.share ? { share: video.share } : {}), ...(video.reserve ? { reserveVideo: true } : {}) });
       inFlight.add(attempt);
       let result: LiveConnectResult;
       try {
@@ -893,6 +1016,25 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       send({ type: 'jarvis.live.refused', status: 'denied', reason: 'windows_context_unavailable' });
     };
 
+    // The one answer to an offer whose Home briefing is gone, replaced or unreadable (or that names one on a host with no Home): the entry
+    // stays open, nothing was created, replaced or ended, no newer card is bound in its place, and no call starts by itself. The words
+    // are Chat's own (`stale_briefing`, `briefing_unavailable`); the client decides whether to offer again without the briefing.
+    const denyBriefing = (reason: 'stale_briefing' | 'briefing_unavailable') => {
+      opening = false;
+      openingSdp = undefined;
+      openingBriefing = undefined;
+      log.info({ scope, outcome: 'denied', reason }, 'voice.live_entry.offer');
+      send({ type: 'jarvis.live.refused', status: 'denied', reason });
+    };
+
+    // What became of the briefing at an ask: the shared voice frame, in order with the transport's own frames (held while a connect is in
+    // flight), and a log of the fixed word only. The model says nothing about a withheld ask, so this frame is how Dan's client knows.
+    const reportBriefing = (status: HomeBriefingVoiceStatus['status']) => {
+      if (finished) return;
+      log.info({ scope, outcome: status, where: 'ask' }, 'voice.live_entry.home_briefing');
+      hold(() => { send({ type: 'jarvis.voice.home_briefing', status }); });
+    };
+
     // The origin a spoken request carries: the one verified at the offer, minus a shared-tab grant that has been revoked since (the
     // Windows app ended the share, or the call that carried it ended). It is never rebuilt from a frame and never gains a grant.
     const windowsOriginNow = (): WindowsTurnOrigin | undefined => {
@@ -913,8 +1055,24 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return undefined;
     };
 
-    const begin = async (sdp: string, wanted: string | undefined, verified: VerifiedOfferContext | undefined, share: LiveShareSource | undefined): Promise<void> => {
+    const begin = async (
+      sdp: string,
+      wanted: string | undefined,
+      verified: VerifiedOfferContext | undefined,
+      video: OfferVideo,
+      named: { readonly briefing: OfferBriefing; readonly port: LiveHomeBriefingPort } | undefined,
+    ): Promise<void> => {
       try {
+        // Home is asked before anything is created, replaced or ended, so a card that is gone leaves a call this owner already has as it
+        // was. The exact `{id, revision}` is all that is checked: a newer card never stands in for it, and nothing falls back.
+        if (named) {
+          const found = await readBriefing(named.port, named.briefing.ref, abort.signal);
+          if (finished) return;
+          if (found !== 'bound') {
+            denyBriefing(found === 'stale' ? 'stale_briefing' : 'briefing_unavailable');
+            return;
+          }
+        }
         const source = wanted === undefined ? undefined : claimReturn(wanted);
         if (wanted !== undefined && source === undefined) {
           denyReturn();
@@ -949,6 +1107,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         };
         grant = minted;
         windowsContext = verified;
+        briefing = named?.briefing;
         const recorder = createLiveUsageRecorder({
           sink: options.usage,
           jarvisSessionId,
@@ -967,6 +1126,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           anchorRequest,
           request: connection.request,
           windowsOrigin: windowsOriginNow,
+          sharing: source => transport?.snapshot().sharing.includes(source) ?? false,
+          ...(named ? { homeBriefing: { ref: named.briefing.ref, port: named.port, report: reportBriefing } } : {}),
         });
         if (verified) {
           log.info({ scope, outcome: 'bound', why: verified.origin.grant ? 'shared_tab' : 'origin_only' }, 'voice.live_entry.windows_context');
@@ -1013,7 +1174,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool);
           };
         }
-        const { observeProvider, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, ...transportBindings } = bindings;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
         // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
         const sideband: LiveSidebandPort = {
@@ -1044,7 +1205,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           sessionConfig: options.sessionConfig,
           client: frame => { hold(() => { send(frame); }); },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
-          onLifecycle: event => { recorder.lifecycle(event); lifecycle(event); },
+          onLifecycle: event => {
+            recorder.lifecycle(event);
+            lifecycle(event);
+            if (observeLifecycle) {
+              try { observeLifecycle(event); } catch (error) { log.warn({ where: 'observe_lifecycle', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+            }
+          },
           // The broker reports each orphan once and runs the host's ONE closer for it; the host records it (one row per provider session)
           // and logs it without the id.
           onOrphan: sessionId => { recorder.orphanReported(sessionId); log.warn({ scope }, 'voice.live_entry.orphan_reported'); },
@@ -1127,7 +1294,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           },
           onError: error => { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.typed_error'); },
         });
-        await connect(sdp, share);
+        await connect(sdp, video);
       } catch (error) {
         fail(error);
       }
@@ -1136,14 +1303,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const offer = (frame: Readonly<Record<string, unknown>>) => {
       const sdp = frame.sdp;
       const wanted = frame.jarvisSessionId;
-      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant', 'share']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant', 'homeBriefingRef', 'share', 'reserveVideo']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
         finish('invalid');
         return;
       }
-      // What Dan shares on THIS offer, or nothing. It is his own explicit declaration for the video this very SDP carries, never read
-      // from an earlier offer: the transport accepts it only for an answer that negotiated video, and a share needs a new offer.
-      const share = readOfferShare(frame);
-      if (share === 'invalid') {
+      // What Dan declares on THIS offer for the video this very SDP carries: a source he shares now, a reserved video section he may
+      // switch later, both or neither. Never read from an earlier offer, and the transport accepts it only for an answer that
+      // negotiated video: a call without a video section never gains one (that is a new call, which only Dan starts).
+      const video = readOfferVideo(frame);
+      if (video === 'invalid') {
         finish('invalid');
         return;
       }
@@ -1159,9 +1327,16 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         finish('invalid');
         return;
       }
+      // The Home card Dan opened Live from, in the shared ref's own shape; a malformed one ends the entry.
+      const card = readOfferBriefing(frame);
+      if (card === 'invalid') {
+        finish('invalid');
+        return;
+      }
       if (transport) {
         // A later offer on the same call is a reconnect: the same grant, a new epoch, the old epoch ended as `replaced`. It may name
-        // only this call's own conversation, and only repeat the Windows context it was bound with (or say nothing, and keep it): it can never change or add one.
+        // only this call's own conversation, and only repeat the Windows context and the Home briefing it was bound with (or say
+        // nothing, and keep them): it can never change or add one. The briefing is not read again here: it was found current when the call began.
         if (wanted !== undefined && wanted !== own?.id) {
           finish('invalid');
           return;
@@ -1170,12 +1345,25 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           finish('invalid');
           return;
         }
-        void connect(sdp, share);
+        if (card !== undefined && card.key !== briefing?.key) {
+          finish('invalid');
+          return;
+        }
+        void connect(sdp, video);
         return;
       }
       if (opening) {
         // The same offer again while the call is opening is a retry; anything else waits for the answer (L3).
-        if (sdp !== openingSdp || named?.key !== openingContext || share !== openingShare) finish('invalid');
+        if (
+          sdp !== openingSdp || named?.key !== openingContext || card?.key !== openingBriefing ||
+          video.share !== openingVideo?.share || video.reserve !== openingVideo?.reserve
+        ) finish('invalid');
+        return;
+      }
+      // A briefing is never silently dropped: a host with no Home refuses the offer, so Dan's client does not believe it is discussing it.
+      const homePort = card === undefined ? undefined : options.homeBriefing?.();
+      if (card !== undefined && !homePort) {
+        denyBriefing('briefing_unavailable');
         return;
       }
       // The context is checked before the call begins, because beginning replaces the call this owner already has: a context that does
@@ -1200,9 +1388,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
       opening = true;
       openingSdp = sdp;
-      openingShare = share;
+      openingVideo = video;
       openingContext = named?.key;
-      void begin(sdp, wanted, verified, share);
+      openingBriefing = card?.key;
+      void begin(sdp, wanted, verified, video, card && homePort ? { briefing: card, port: homePort } : undefined);
     };
 
     const control = (frame: Readonly<Record<string, unknown>>) => {
@@ -1292,15 +1481,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
     log.info({ scope }, 'voice.live_entry.opened');
     // `windowsContext` says this host can verify the Windows origin a first offer names. A client that does not see it names none: an older
-    // host ends the entry as invalid for the unknown offer key, and a host built without a verifier refuses it. `shares` says an offer
-    // may declare the one source Dan shares (`share`), and a client that does not see it never sends one.
+    // host ends the entry as invalid for the unknown offer key, and a host built without a verifier refuses it. `homeBriefingVersion: 1`
+    // (the word the Realtime ready frame uses) says the first offer may name the Home card Dan opened Live from (`homeBriefingRef`), on
+    // either scope; a client that does not see it sends none. `shares` says an offer may declare the one source Dan shares (`share`), and
+    // `reserveVideo` says it may keep a video section with nothing shared and switch sources later in the same call. A client that does
+    // not see them never sends them.
     send({
       type: 'jarvis.live.entry',
       experimental: true,
       scope,
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
       ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
+      ...(options.homeBriefing?.() ? { homeBriefingVersion: 1 } : {}),
       shares: ['camera', 'screen'],
+      reserveVideo: true,
     });
     return entry;
   };
@@ -1434,7 +1628,7 @@ export function createLiveEntryModule(options: LiveEntryModuleOptions): BackendM
         isRevoked: grant => app.workspaceCommands.windowsBrowser.isRevoked(grant),
         revoke: grant => { app.workspaceCommands.windowsBrowser.revokeGrant(grant); },
       };
-      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin });
+      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin, homeBriefing: options.homeBriefing ?? (() => app.homeBriefing) });
       registerLiveEntryRoute(app, host);
       // A conversation a lost socket left open for its owner is not any connection's to end, so the app's own shutdown ends it.
       app.shutdownConnections.add(() => host.endRetained());

@@ -1,0 +1,164 @@
+import { readoutText, type ReadoutLanguage } from '../core/list-readout.js';
+import type { JarvisTool } from '../core/tool-registry.js';
+import { taskStateWords } from './task-readout.js';
+
+type Words = Readonly<Record<string, Readonly<Record<ReadoutLanguage, string>>>>;
+
+const shownPullRequests = 3;
+const verdicts: Words = {
+  delivered: { en: 'delivered', da: 'leveret' },
+  in_progress: { en: 'in progress', da: 'i gang' },
+  waiting: { en: 'waiting', da: 'venter' },
+  unconfirmed: { en: 'not confirmed', da: 'ikke bekræftet' },
+  needs_attention: { en: 'needs your decision', da: 'kræver din beslutning' },
+  not_started: { en: 'no sign that work has started', da: 'ingen tegn på, at arbejdet er startet' },
+};
+const issueStates: Words = {
+  open: { en: 'open', da: 'åben' },
+  closed: { en: 'closed', da: 'lukket' },
+};
+const pullStates: Words = {
+  open: { en: 'open', da: 'åben' },
+  draft: { en: 'a draft', da: 'et udkast' },
+  merged: { en: 'merged', da: 'merget' },
+  closed: { en: 'closed without merging', da: 'lukket uden at være merget' },
+};
+const pullChecks: Words = {
+  pending: { en: 'checks pending', da: 'checks venter' },
+  passed: { en: 'checks passed', da: 'checks bestået' },
+  failed: { en: 'checks failed', da: 'checks fejlede' },
+};
+const deploymentStates: Words = {
+  verified: { en: 'verified', da: 'bekræftet' },
+  not_required: { en: 'not needed', da: 'ikke nødvendig' },
+  failed: { en: 'failed', da: 'fejlede' },
+  pending: { en: 'pending', da: 'afventer' },
+  unknown: { en: 'not confirmed', da: 'ikke bekræftet' },
+};
+const otherState: Readonly<Record<ReadoutLanguage, string>> = { en: 'in another state', da: 'i en anden tilstand' };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const known = (words: Words, key: unknown): key is string => typeof key === 'string' && Object.hasOwn(words, key);
+const number = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+/** Why the work waits, rebuilt from the tool's own warnings: only their issue and pull request numbers are read, never their text. */
+function waitReasons(warnings: unknown, language: ReadoutLanguage): string[] {
+  if (!Array.isArray(warnings)) return [];
+  const words = wording[language];
+  return warnings.flatMap((warning) => {
+    if (typeof warning !== 'string') return [];
+    const links = /^Blocked by (#\d+(?:, #\d+)*)\.$/u.exec(warning)?.[1];
+    if (links) return [words.blockedBy(links)];
+    if (warning === 'Blocked: the issue carries the blocked label.') return [words.blockedLabel];
+    const elsewhere = /^PR #(\d+) merged into .+; it is not delivered\.$/u.exec(warning)?.[1];
+    return elsewhere ? [words.otherBranch(Number(elsewhere))] : [];
+  });
+}
+
+/** "2 running, 1 done": how many of the values are in each known state, in the order the words are declared. */
+function tally(values: readonly unknown[], words: Words, language: ReadoutLanguage): string {
+  const counts = new Map<string, number>();
+  for (const value of values) {
+    const key = known(words, value) ? value : '';
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const named = Object.keys(words).filter(key => counts.has(key)).map(key => `${counts.get(key)} ${words[key]![language]}`);
+  const rest = counts.get('');
+  return [...named, ...(rest ? [`${rest} ${otherState[language]}`] : [])].join(', ');
+}
+
+/** Open work that is failing comes first, so it is never the pull request that falls outside the first few. */
+function pullRank(pull: Record<string, unknown>): number {
+  if (pull.state === 'merged') return 3;
+  if (pull.state === 'closed') return 2;
+  return pull.checks === 'failed' ? 0 : 1;
+}
+
+const wording = {
+  en: {
+    status: (project: string, verdict: string) => `Status for ${project || 'that project'}: ${verdict}.`,
+    partialRead: (project: string) => `Here is what I could read for ${project || 'that project'}.`,
+    nothing: (project: string) => `I couldn't read the status of that work${project ? ` in ${project}` : ''}, so I can't say where it stands.`,
+    issue: (issue: number, state: string | undefined) => state ? `Issue #${issue} is ${state}.` : `Issue #${issue}.`,
+    deliveredIssueOpen: (issue: number) => `Issue #${issue} is still open.`,
+    tasks: (count: number, tallied: string) => `${count} Factory ${count === 1 ? 'task' : 'tasks'}: ${tallied}.`,
+    noTask: 'I found no Factory task for it.',
+    pull: (pull: number, state: string, checks: string | undefined) => `Pull request #${pull}: ${state}${checks ? `, ${checks}` : ''}.`,
+    morePulls: (rest: number) => `${rest} more pull ${rest === 1 ? 'request is' : 'requests are'} not listed.`,
+    deployments: (count: number, tallied: string) => `${count === 1 ? 'Deployment of the merged change' : 'Deployments of the merged changes'}: ${tallied}.`,
+    blockedBy: (issues: string) => `It is blocked by ${issues}.`,
+    blockedLabel: 'It is labelled blocked.',
+    otherBranch: (pull: number) => `Pull request #${pull} merged into another branch, so it is not delivered.`,
+    incomplete: 'Some of it could not be read, so this may be incomplete.',
+  },
+  da: {
+    status: (project: string, verdict: string) => `Status for ${project || 'det projekt'}: ${verdict}.`,
+    partialRead: (project: string) => `Det her kunne jeg læse for ${project || 'det projekt'}.`,
+    nothing: (project: string) => `Jeg kunne ikke læse status for det arbejde${project ? ` i ${project}` : ''}, så jeg kan ikke sige, hvor langt det er.`,
+    issue: (issue: number, state: string | undefined) => state ? `Issue #${issue} er ${state}.` : `Issue #${issue}.`,
+    deliveredIssueOpen: (issue: number) => `Issue #${issue} er stadig åben.`,
+    tasks: (count: number, tallied: string) => `${count} Factory-${count === 1 ? 'opgave' : 'opgaver'}: ${tallied}.`,
+    noTask: 'Jeg fandt ingen Factory-opgave til det.',
+    pull: (pull: number, state: string, checks: string | undefined) => `Pull request #${pull}: ${state}${checks ? `, ${checks}` : ''}.`,
+    morePulls: (rest: number) => `${rest} ${rest === 1 ? 'pull request' : 'pull requests'} mere er ikke nævnt.`,
+    deployments: (count: number, tallied: string) => `Udrulning af ${count === 1 ? 'den mergede ændring' : 'de mergede ændringer'}: ${tallied}.`,
+    blockedBy: (issues: string) => `Arbejdet er blokeret af ${issues}.`,
+    blockedLabel: 'Sagen har mærkatet blocked.',
+    otherBranch: (pull: number) => `Pull request #${pull} er merget til en anden branch, så den er ikke leveret.`,
+    incomplete: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',
+  },
+};
+
+/**
+ * What Dan is told from a finished `get_work_status` read when the model wrote no answer: the verdict and the typed evidence under it (the
+ * issue's number and state, how many Factory tasks are in each state, each pull request's state and checks, the merged change's
+ * deployment: verified live, not needed, pending, failed or not confirmed) and why it waits (blocked-by numbers, the blocked label, a merge
+ * into another branch), never a title, a label, an activity text, a warning's text, a link or a commit id, which are untrusted or raw. The tool's verdict is
+ * never stronger than what was read: when `partial` is set, or `delivered` is not backed by a merged pull request and a verified (or not
+ * needed) deployment, the status is told as incomplete, with no verdict, and a status that read nothing never says "none" or "not started". A failure is
+ * told by the typed evidence ("checks failed", "Deployment of the merged change: 1 failed") and never as a request: only `needs_attention`, which the
+ * tool gives for an explicit `needs-decision` label on an open issue (even when its change is delivered), says it needs Dan. A verified delivery with its issue still open and no such label is told as delivered.
+ */
+export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _input, language) => {
+  const lang: ReadoutLanguage = language === 'da' ? 'da' : 'en';
+  if (!isRecord(result) || !known(verdicts, result.verdict) || typeof result.partial !== 'boolean') return undefined;
+  const { tasks = [], pullRequests = [], deployments = [], issue = null, project = null } = result;
+  if (!Array.isArray(tasks) || !Array.isArray(pullRequests) || !Array.isArray(deployments)) return undefined;
+  if ((issue !== null && !(isRecord(issue) && number(issue.number))) || (project !== null && !isRecord(project))) return undefined;
+  const pulls = pullRequests.filter(isRecord);
+  if (pulls.length !== pullRequests.length || !pulls.every(pull => number(pull.number) && known(pullStates, pull.state))) return undefined;
+
+  const words = wording[lang];
+  const name = readoutText(isRecord(project) ? project.name : undefined);
+  const issueState = isRecord(issue) && known(issueStates, issue.state) ? issue.state : undefined;
+  const deliveryBacked = pulls.some(pull => pull.state === 'merged')
+    && deployments.some(deployment => isRecord(deployment) && (deployment.status === 'verified' || deployment.status === 'not_required'));
+  const incomplete = result.partial || (result.verdict === 'delivered' && !deliveryBacked);
+  if (incomplete && !issue && tasks.length === 0 && pulls.length === 0 && deployments.length === 0) return words.nothing(name);
+  if (!incomplete && !issue && tasks.length === 0 && pulls.length === 0) return undefined;
+
+  const shown = [...pulls].sort((left, right) => pullRank(left) - pullRank(right)).slice(0, shownPullRequests);
+  const issueNumber = isRecord(issue) ? issue.number as number : undefined;
+  const sentences = [
+    incomplete ? words.partialRead(name) : words.status(name, verdicts[result.verdict]![lang]),
+    issueNumber === undefined ? undefined : result.verdict === 'delivered' && !incomplete && issueState === 'open'
+      ? words.deliveredIssueOpen(issueNumber)
+      : words.issue(issueNumber, issueState ? issueStates[issueState]![lang] : undefined),
+    ...waitReasons(result.warnings, lang),
+    tasks.length > 0
+      ? words.tasks(tasks.length, tally(tasks.map(task => isRecord(task) ? task.state : undefined), taskStateWords, lang))
+      : incomplete ? undefined : words.noTask,
+    ...shown.map(pull => words.pull(
+      pull.number as number,
+      pull.state === 'open' && pull.draft === true ? pullStates.draft![lang] : pullStates[pull.state as string]![lang],
+      pull.state === 'open' && known(pullChecks, pull.checks) ? pullChecks[pull.checks]![lang] : undefined,
+    )),
+    pulls.length > shown.length ? words.morePulls(pulls.length - shown.length) : undefined,
+    deployments.length > 0
+      ? words.deployments(deployments.length, tally(deployments.map(deployment => isRecord(deployment) ? deployment.status : undefined), deploymentStates, lang))
+      : undefined,
+    incomplete ? words.incomplete : undefined,
+  ];
+  return sentences.filter((sentence): sentence is string => sentence !== undefined).join(' ');
+};

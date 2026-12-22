@@ -1,7 +1,7 @@
 import { listReadout } from '../core/list-readout.js';
 import type { JarvisTool } from '../core/tool-registry.js';
 
-const states: Readonly<Record<string, Readonly<Record<'da' | 'en', string>>>> = {
+export const taskStateWords: Readonly<Record<string, Readonly<Record<'da' | 'en', string>>>> = {
   Ready: { en: 'ready', da: 'klar' },
   Running: { en: 'running', da: 'kører' },
   PauseRequested: { en: 'pausing', da: 'sættes på pause' },
@@ -16,7 +16,7 @@ const factoryTasks = listReadout({
   noun: { en: { one: 'Factory task', many: 'Factory tasks' }, da: { one: 'Factory-opgave', many: 'Factory-opgaver' } },
   describe: (task, language) => [
     task.title,
-    typeof task.state === 'string' && Object.hasOwn(states, task.state) ? states[task.state]![language] : undefined,
+    typeof task.state === 'string' && Object.hasOwn(taskStateWords, task.state) ? taskStateWords[task.state]![language] : undefined,
   ],
 });
 

@@ -154,6 +154,68 @@ describe('shared Backdrop', () => {
     expect((await restarted.image(revision)).statusCode).toBe(200);
   });
 
+  it('keeps the picture through blank or edited Home and Live instruction saves, alone or with a mode change', async () => {
+    const { boot, pictures, values } = start();
+    const device = boot();
+    const { revision } = (await device.upload(await picture(800, 600))).json() as { revision: string };
+    await device.save({ backdrop: 'image', 'backdrop-image': revision });
+    const patch = (settings: Record<string, unknown>) => device.app.inject({ method: 'PATCH', url: '/settings', headers, payload: { settings } });
+
+    for (const settings of [
+      { homeBriefing: { instruction: '' } },
+      { voice: { sharedViewInstruction: '' } },
+      { homeBriefing: { instruction: 'Keep it calm.' }, voice: { sharedViewInstruction: 'Only react to what I ask.' }, appearance: { backdrop: 'dots' } },
+      { appearance: { backdrop: 'image' }, homeBriefing: { instruction: '' }, voice: { sharedViewInstruction: '' } },
+    ]) {
+      expect((await patch(settings)).statusCode, JSON.stringify(settings)).toBe(200);
+      expect(await device.profile()).toMatchObject({ 'backdrop-image': revision });
+      expect(pictures.pictures.has(revision)).toBe(true);
+    }
+    expect(await device.profile()).toMatchObject({ backdrop: 'image', 'backdrop-image': revision });
+    // Blank instructions are kept as saved (stored as JSON), and a Backdrop save leaves them alone.
+    const blank = { 'homeBriefing.instruction': '""', 'voice.shared_view_instruction': '""' };
+    expect(values).toMatchObject(blank);
+    expect((await device.save({ backdrop: 'dots' })).statusCode).toBe(200);
+    expect(values).toMatchObject(blank);
+  });
+
+  it('settles two devices editing at once on one choice and never points at a missing picture', async () => {
+    const { boot, pictures } = start();
+    const phone = boot();
+    const windows = boot();
+    const first = (await phone.upload(await picture(800, 600))).json() as { revision: string };
+    await phone.save({ backdrop: 'image', 'backdrop-image': first.revision });
+
+    // Windows replaces the picture while the phone still shows the first one.
+    const second = (await windows.upload(await picture(600, 800))).json() as { revision: string };
+    expect((await windows.save({ backdrop: 'image', 'backdrop-image': second.revision })).statusCode).toBe(200);
+    expect(pictures.pictures.has(first.revision)).toBe(false);
+
+    // The phone's stale choice is refused and changes nothing; its other saves keep the newer picture.
+    const stale = await phone.save({ backdrop: 'image', 'backdrop-image': first.revision });
+    expect(stale.statusCode).toBe(400);
+    expect(stale.json()).toEqual({ error: 'The picture is no longer available. Choose it again.' });
+    expect(await phone.profile()).toMatchObject({ backdrop: 'image', 'backdrop-image': second.revision });
+    expect((await phone.save({ backdrop: 'color', 'backdrop-color': '#201c1a' })).statusCode).toBe(200);
+    // Windows still shows the picture, and saving only the mode follows the last write without touching it.
+    expect((await windows.save({ backdrop: 'image' })).statusCode).toBe(200);
+    expect(await phone.profile()).toMatchObject({ backdrop: 'image', 'backdrop-color': '#201c1a', 'backdrop-image': second.revision });
+
+    // Both devices choosing in the same moment: the last write wins and the chosen picture exists.
+    const third = (await phone.upload(await picture(500, 700))).json() as { revision: string };
+    const fourth = (await windows.upload(await picture(700, 500))).json() as { revision: string };
+    const results = await Promise.all([
+      phone.save({ backdrop: 'image', 'backdrop-image': third.revision }),
+      windows.save({ backdrop: 'image', 'backdrop-image': fourth.revision }),
+      phone.save({ backdrop: 'dots' }),
+    ]);
+    expect(results.map((result) => result.statusCode)).toEqual([200, 200, 200]);
+    const saved = (await windows.profile())['backdrop-image'] as string;
+    expect([third.revision, fourth.revision]).toContain(saved);
+    expect(pictures.pictures.has(saved)).toBe(true);
+    expect((await phone.image(saved)).statusCode).toBe(200);
+  });
+
   it('does not fail a removal when the stored copy cannot be deleted and sweeps it with the next Backdrop save', async () => {
     const { boot, pictures } = start();
     const device = boot();

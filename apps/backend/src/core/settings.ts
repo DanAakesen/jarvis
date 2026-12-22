@@ -104,6 +104,8 @@ export interface Settings {
   };
   voice: {
     minimizeWindowsOnVoiceStart: boolean;
+    /** What Live is told about the camera or screen Dan shares: when to notice and react, and when to register a request. Dan edits it; blank removes it. */
+    sharedViewInstruction: string;
   };
   timeouts: TimeoutSettings;
   memory: MemorySettings;
@@ -241,6 +243,7 @@ export const defaultSettings: Settings = {
   },
   voice: {
     minimizeWindowsOnVoiceStart: false,
+    sharedViewInstruction: 'While Dan shares his camera or screen, use your judgment to notice and respond to what matters, even when he hasn\'t asked you to watch for anything. When Dan asks you to watch for something and react, register the request once. Report relevant observations from the shared camera or screen as they occur, without waiting for another spoken instruction.',
   },
   timeouts: {
     toolTimeoutSeconds: 30,
@@ -321,6 +324,7 @@ const settingKeys = {
   },
   voice: {
     minimizeWindowsOnVoiceStart: 'voice.minimize_windows_on_voice_start',
+    sharedViewInstruction: 'voice.shared_view_instruction',
   },
   timeouts: {
     toolTimeoutSeconds: 'timeouts.tool_timeout_seconds',
@@ -430,6 +434,7 @@ function validSetting(
   }
   if (area === 'voice') {
     if (key === 'minimizeWindowsOnVoiceStart') return typeof value === 'boolean';
+    if (key === 'sharedViewInstruction') return validInstruction(value);
   }
   if (area === 'timeouts') {
     if (!Object.hasOwn(timeoutSettingsBounds, key)) return false;
@@ -621,6 +626,7 @@ const settingsPatchSchema = {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
             minimizeWindowsOnVoiceStart: { type: 'boolean' },
+            sharedViewInstruction: { type: 'string', maxLength: 2_000 },
           },
         },
         timeouts: {

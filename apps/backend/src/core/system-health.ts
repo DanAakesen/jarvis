@@ -36,11 +36,22 @@ export class SystemHealthDiagnostics {
     }), { invalid: 0, failed: 0 });
   }
 
+  /**
+   * Health keeps every failure: the verdict no longer encodes them (a failure is not a request for Dan), so a failed deployment, failed
+   * checks, a pull request closed without merging or a task that needs attention still make the work check degraded. A verified delivery
+   * stays verified: an earlier failed attempt does not degrade it.
+   */
   recordWork(status: WorkStatus): void {
-    this.work = { status: status.partial ? 'unknown' : status.verdict === 'needs_attention' ? 'degraded' : 'ok',
+    const failing = status.verdict !== 'delivered' && (status.deployments.some((deployment) => deployment.status === 'failed') ||
+      status.pullRequests.some((pull) => pull.state === 'closed' || (pull.state === 'open' && pull.checks === 'failed')) ||
+      status.tasks.some((task) => task.state === 'NeedsAttention'));
+    const attention = failing || status.verdict === 'needs_attention' || status.verdict === 'waiting';
+    const unconfirmed = status.partial || (status.verdict === 'unconfirmed' && !failing);
+    this.work = { status: unconfirmed ? 'unknown' : attention ? 'degraded' : 'ok',
       checkedAt: new Date(this.now()).toISOString(),
       detail: status.partial ? 'Latest work lookup was incomplete.' :
-        status.verdict === 'needs_attention' ? 'Latest work lookup needs attention.' : 'Latest work lookup needs no attention.' };
+        attention ? 'Latest work lookup needs attention.' :
+          status.verdict === 'unconfirmed' ? 'Latest work lookup could not confirm delivery.' : 'Latest work lookup needs no attention.' };
   }
 
   peekWork() { return this.work; }

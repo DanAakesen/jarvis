@@ -1,11 +1,12 @@
-// The renderer half of the optional Live trial (never the default). Two pieces, both pure and injected so the same code runs in the page and in the offline check
+// The renderer half of the Live call. Two pieces, both pure and injected so the same code runs in the page and in the offline check
 // (scripts/live-webrtc/live-client-windows.fixture.ts):
 //   - `createLivePeer`: the media peer the main process asks for (`owner:live-peer`: createOffer, applyAnswer, close). One audio sendrecv section and exactly one
 //     `oai-events` data channel that the device never writes to, the platform's default RTC configuration (no server-supplied ICE, no credential), and
 //     one non-trickle offer made once. A video section (sendonly) is added only for a feed Dan explicitly selected before the call whose source the host's entry takes (merged host `2b0cd93e3` `shares`),
-//     and the offer then names that `share`. A second offer, an answer before an offer, a second answer and anything after close are refused, never replayed.
+//     and the offer then names that `share`. A host whose entry advertised `reserveVideo` (backend `0bd7fdf63`, main `515948461`) is also offered a sendonly video section that carries NO track (`reserveVideo: true`): nothing is captured until Dan
+//     chooses a source during the call. A second offer, an answer before an offer, a second answer and anything after close are refused, never replayed.
 //   - `createLiveVoice`: the shared Voice controls' Live path. It has the same shape as the Realtime hook's controls (start, stop, mute, sendText) and is reached
-//     only when `window.jarvisLive` exists, i.e. the private preview package or the unpackaged opt-in trial. It never holds a token, an account key, a grant, an epoch or a session id: the page
+//     only when `window.jarvisLive` exists (every package). It never holds a token, an account key, a grant, an epoch or a session id: the page
 //     opens the microphone and supplies the peer, and everything else stays in main (electron/live-trial-main.mjs).
 // What the controller shows comes from the page-safe events main forwards (`publicEvent`, shared/live-wire.mjs). Those carry no session, grant or epoch, so a work
 // event is never tied to a call by its call id alone: the controller keeps one list of the work THIS call announced, keyed by executor and call id (and delegation id for provider
@@ -23,6 +24,8 @@ export const liveMessages = Object.freeze({
   unavailable: "Live is not available right now. You can use Voice instead.",
   ending: "Live is still ending the last call. Try again in a moment.",
   ended: "The Live call ended unexpectedly.",
+  // Another device started its own Live call, which the server allows once per person. A calm notice, never an error.
+  replaced: "Live moved to your other device, so this call ended here.",
   confirm: "Could not confirm the end of voice.",
   route: "Live could not find a route to Jarvis. Check the network and try again.",
   microphone: "Live needs the microphone.",
@@ -35,7 +38,8 @@ export const liveMessages = Object.freeze({
   videoStopUnconfirmed: "Video stopped on this PC. Jarvis did not confirm it.",
   videoRefused: "Jarvis did not accept the video again. It stays off.",
   videoSource: "Resume with the same source you started with.",
-  videoResume: "The video could not be resumed. It stays off.",
+  videoResume: "The video could not be started. It stays off.",
+  videoBetween: "Live is reconnecting. Choose the video again when it is back.",
 });
 
 /**
@@ -79,7 +83,7 @@ const deliberateEnd = new Set(["end", "hangup", "reset", "signed_out"]);
 const WORK_LIMIT = 128;
 const NOTE_MS = 10_000;
 const windowsContextReason = "windows_context_unavailable";
-const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null });
+const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceNote: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null, liveVideo: null });
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 /** The host's answer to a stop in the words of what it said, never of what happened. */
@@ -126,6 +130,7 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
   let offering = false;
   let sender;
   let taken;
+  let refused = false;
   const gone = () => { if (closed) throw new Error("The Live peer is closed."); };
   const liveVideoTrack = feed => feed?.getVideoTracks().find(track => track.readyState !== "ended");
   /** The capture stops at once and nothing more is sent: the track ends here, then the sender lets go of it. */
@@ -144,8 +149,11 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
   }));
 
   return {
-    /** The one offer. With `shares` naming the feed's source and a live video track it carries one sendonly video section and returns `{sdp, share}`; otherwise it is the audio offer and returns the bare SDP. */
-    async createOffer({ shares = [] } = {}) {
+    /**
+     * The one offer. With `shares` naming the feed's source and a live video track it carries one sendonly video section and returns `{sdp, share}`; otherwise it is the audio offer and returns the bare SDP.
+     * With `reserveVideo` (asked only of a host that advertised it) it keeps a sendonly video section that carries no track, so nothing is captured until Dan chooses a source, and adds `reserveVideo: true`.
+     */
+    async createOffer({ shares = [], reserveVideo = false } = {}) {
       gone();
       if (offering) throw new Error("The Live peer already made its offer.");
       offering = true;
@@ -155,9 +163,12 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
       pc.ontrack = event => { if (!closed && event.track?.kind === "audio") onRemote(event.track, event.streams ?? []); };
       pc.addTransceiver(track, { direction: "sendrecv", streams: [stream] });
       const picture = video && shares.includes(video.source) ? liveVideoTrack(video.stream) : undefined;
+      const reserved = reserveVideo === true && shares.length > 0;
       if (picture) {
         sender = pc.addTransceiver(picture, { direction: "sendonly", streams: [video.stream] }).sender;
         taken = picture;
+      } else if (reserved) {
+        sender = pc.addTransceiver("video", { direction: "sendonly" }).sender;
       }
       channel = pc.createDataChannel(EVENTS_CHANNEL);
       const description = await pc.createOffer();
@@ -169,7 +180,7 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
       // An offer with no candidate has no route to Jarvis: say so now instead of waiting for a call that cannot connect.
       if (typeof sdp !== "string" || !CANDIDATE.test(sdp)) throw new Error(liveMessages.route);
       offer = sdp;
-      return picture ? { sdp, share: video.source } : sdp;
+      return picture || reserved ? { sdp, ...(picture ? { share: video.source } : {}), ...(reserved ? { reserveVideo: true } : {}) } : sdp;
     },
     async applyAnswer(sdp, { video: negotiated } = {}) {
       gone();
@@ -177,19 +188,19 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
       if (answered) throw new Error("The Live offer was already answered.");
       if (typeof sdp !== "string" || sdp === "") throw new Error("The Live answer is not a description.");
       answered = true;
-      // A host that did not negotiate the video shares nothing, so the capture it was offered stops now.
-      if (negotiated === false) stopVideo();
+      // A host that did not negotiate the video shares nothing, so the capture it was offered stops now and a later choice finds no video to use.
+      if (negotiated === false) { refused = true; stopVideo(); }
       await pc.setRemoteDescription({ type: "answer", sdp });
       gone();
     },
-    /** True once a feed went into the offer: from then on the capture is the call's to stop. */
+    /** True once a video section went into the offer: from then on the capture is the call's to stop. */
     offeredVideo() { return sender !== undefined; },
     stopVideo,
-    /** Resumes after a stop: the same negotiated sender carries the new capture, with no new offer. */
+    /** Puts a capture on the video section the offer opened (a stop's resume, or Dan's later choice on a reserved call), with no new offer. A swap replaces what was sent before. */
     async attachVideo(feed) {
       gone();
       const track = liveVideoTrack(feed);
-      if (!sender || !track) throw new Error("The Live call has no video to resume.");
+      if (!sender || refused || !track) throw new Error("The Live call has no video to resume.");
       await sender.replaceTrack(track);
       gone();
       taken = track;
@@ -219,6 +230,7 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
  * @property {(notice: {messageId: string, reason: "timeout" | "ambiguous"}) => void} [unavailable]
  * @property {(found: {messageId: string, answerMessageId: string, sessionId: string}) => void} [answered] main's exact lookup located the answer of a press called ambiguous: its ids, to be found in the original History
  * @property {() => void} [began]
+ * @property {(text: string) => void} [replaced] another device took the account's one Live call (`live.ended` with reason `replaced`): said once, as a notice and not as an error; without it the same words go to `error`
  * @property {(tab: {id: string, title: string} | null) => void} [shared] the tab the Live call took, for the visible "Sharing" row: given only once the host accepted the offer that named it, and `null` when the call is over
  */
 
@@ -252,6 +264,13 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   }
   function release(mine) {
     mine.noteOff?.();
+    // A choice still waiting for the host's word is dropped with the call: its capture stops here and nothing of it was ever attached.
+    if (mine.starting) {
+      const attempt = mine.starting;
+      mine.starting = null;
+      attempt.ended = true;
+      try { attempt.feed.stop(); } catch { /* the page's feed is gone already */ }
+    }
     releaseFeed(mine);
     try { mine.peer?.close(); } catch { /* the device is gone already */ }
     for (const track of mine.stream?.getTracks() ?? []) track.stop();
@@ -292,17 +311,21 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     const state = await live.state().catch(() => null);
     if (run !== mine || state?.mode === "live") return;
     teardown(mine);
-    if (!deliberateEnd.has(reason)) callbacks.error(reason === "unshare_failed" ? liveMessages.unshare : liveMessages.ended);
+    if (reason === "replaced") {
+      // The calm channel when the page has one; the same words in the error slot otherwise, so the call never ends silently.
+      if (callbacks.replaced) callbacks.replaced(liveMessages.replaced);
+      else callbacks.error(liveMessages.replaced);
+    } else if (!deliberateEnd.has(reason)) callbacks.error(reason === "unshare_failed" ? liveMessages.unshare : liveMessages.ended);
     callbacks.ended();
     void settle();
   }
 
   async function start() {
     if (run) return "busy";
-    const mine = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set() };
+    const mine = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
     callbacks.error("");
     callbacks.began?.();
-    callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null });
+    callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", voiceNote: null, muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null, liveVideo: null });
     callbacks.status("Opening microphone…");
     try {
       await leaving;
@@ -332,7 +355,12 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         // The row is shown only for what the host took: "taken" is the host's own acceptance of the offer that named the tab, and the title is the page's own words.
         if (result.sharing === "taken" && tab && typeof tab.id === "string" && typeof tab.title === "string") { mine.shared = true; callbacks.shared?.({ id: tab.id, title: tab.title }); }
         else if (result.sharing === "unavailable") callbacks.patch({ liveNote: liveMessages.sharingUnavailable });
+        mine.reserved = reservedBy(result);
         shareBegan(mine, result, picture);
+        publishShare(mine);
+        // A feed Dan selected while the call was connecting missed the offer: on a call that reserved video it is his choice now, and goes through the same mid-call path.
+        const later = video?.current();
+        if (later && later !== picture && mine.reserved.size > 0) void startVideo(later);
         void settle();
         return "live";
       }
@@ -370,13 +398,24 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     callbacks.status(muted ? "Microphone muted" : mine.between ? "Reconnecting…" : "Listening");
   }
 
-  // ---- continuous video (merged host `2b0cd93e3`) ----------------------------------------------------------------------------------------------
+  // ---- continuous video (merged host `2b0cd93e3`; mid-call choice: backend `0bd7fdf63`, main `515948461`) ------------------------------------------------------------
   // Video begins only in the offer: the page's explicitly selected feed goes into it when the host's entry takes its source, and the offer then declares that one `share`. Here the call
   // only follows the share: Dan's Stop ends the actual capture track on this PC FIRST (the host cannot: ending a share changes only what it knows, never the provider's view of the track, and stops no work) and then tells the host
   // (`stopped`: the call, the tab's grant and any running work stay); `started` in the same epoch resumes it with a new capture of the
   // SAME source; and when the host withdraws consent (`live.share.revoke`) the capture stops at once, `started` is never sent and only a new Live call can share again. The video is no grant of the browser (live-trial.mjs).
+  // A host that advertised `reserveVideo` and negotiated the video (the started result's `reserved`) also lets Dan choose camera or screen AFTER the call began: the offer kept a video section with no capture, the device announces
+  // `started` FIRST and attaches the capture only once the host applied it, so nothing leaves this PC before the host accepted it. Dan switches source by stopping, then choosing the other one: the page offers no
+  // direct switch. Any call without that reservation keeps exactly the behaviour above: nothing can be chosen after the offer.
   const shareView = share => ({ source: share.source, label: share.label, state: share.state });
-  const publishShare = mine => { if (run === mine) callbacks.patch({ liveShare: mine.share ? shareView(mine.share) : null }); };
+  /** What Dan may still choose mid-call: the reserved sources the host has not withdrawn, or null when this call reserved nothing. */
+  const choosable = mine => (mine.reserved.size === 0 ? null : ["camera", "screen"].filter(source => mine.reserved.has(source) && !mine.revoked.has(source)));
+  const publishShare = mine => { if (run === mine) callbacks.patch({ liveShare: mine.share ? shareView(mine.share) : null, liveVideo: choosable(mine) }); };
+  /** The sources the host reserved for this call: only when it advertised the reservation, took the offer's video and negotiated it. */
+  const reservedBy = result => new Set(result?.video === true && Array.isArray(result.reserved) ? result.reserved.filter(source => source === "camera" || source === "screen") : []);
+  const tellStopped = (mine, source) => {
+    if (mine.revoked.has(source)) return;
+    try { void Promise.resolve(live.share(source, "stopped")).catch(() => undefined); } catch { /* the call is gone already */ }
+  };
 
   /** What the started result and the offer settled about the video. */
   function shareBegan(mine, result, picture) {
@@ -409,30 +448,53 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     if (run === mine && result?.status !== "applied") say(mine, liveMessages.videoStopUnconfirmed);
   }
 
-  /** The page's feed ended by itself (the window closed, the picker's own stop, the camera unplugged): the same stop. */
+  /** The page's feed ended by itself (the window closed, the picker's own stop, the camera unplugged): the same stop, or the end of a choice the host was still being asked about. */
   function videoEnded(feed) {
     const mine = run;
+    if (mine?.starting?.feed === feed) mine.starting.ended = true;
     if (mine?.share?.state === "running" && mine.feed === feed) void stopVideo();
   }
 
-  /** A feed Dan selected after Stop: it resumes only the source the call declared, and only when the host accepts `started`. */
-  async function resumeVideo(feed) {
+  /**
+   * A feed Dan selected after the offer. A call that reserved video lets him choose either reserved source (never one the host withdrew), at the start or after a Stop; any other call resumes only the
+   * source it declared after a Stop. The host is asked first and the capture is attached only when it applied: a refusal, a failed attach, the feed ending or the call ending first leaves nothing attached and the
+   * capture stopped, and a host that already applied `started` is told `stopped` so it never keeps a share this device does not send.
+   */
+  async function startVideo(feed) {
     const mine = run;
-    const share = mine?.share;
-    if (!mine?.live || !share || share.state !== "stopped" || share.resuming) return;
-    if (feed.source !== share.source) { try { feed.stop(); } catch { /* gone already */ } say(mine, liveMessages.videoSource); return; }
-    share.resuming = true;
+    const source = feed?.source;
+    if (!mine?.live || mine.starting || (source !== "camera" && source !== "screen")) return;
+    const share = mine.share;
+    if (share?.state === "running" || share?.state === "revoked") return;
+    const drop = () => { try { feed.stop(); } catch { /* gone already */ } };
+    if (mine.reserved.size > 0) {
+      if (!choosable(mine).includes(source)) { drop(); say(mine, liveMessages.videoRevoked); return; }
+    } else {
+      if (!share) return;
+      if (source !== share.source) { drop(); say(mine, liveMessages.videoSource); return; }
+    }
+    if (mine.between) { drop(); say(mine, liveMessages.videoBetween); return; }
+    const attempt = mine.starting = { feed, ended: false };
+    const finish = () => { if (mine.starting === attempt) mine.starting = null; };
     let result;
-    try { result = await live.share(share.source, "started"); } catch { result = { status: "unconfirmed", reason: "send_failed" }; }
-    share.resuming = false;
-    const lost = () => { try { feed.stop(); } catch { /* gone already */ } };
-    if (run !== mine || share.state !== "stopped") { lost(); return; }
-    if (result?.status !== "applied") { lost(); say(mine, liveMessages.videoRefused); return; }
-    try { await mine.peer.attachVideo(feed.stream); } catch { lost(); say(mine, liveMessages.videoResume); return; }
-    if (run !== mine || share.state !== "stopped") { lost(); return; }
+    try { result = await live.share(source, "started"); } catch { result = { status: "unconfirmed", reason: "send_failed" }; }
+    if (run !== mine) { drop(); return; }
+    if (attempt.ended || mine.revoked.has(source)) { finish(); drop(); if (result?.status === "applied") tellStopped(mine, source); return; }
+    if (result?.status !== "applied") { finish(); drop(); say(mine, liveMessages.videoRefused); return; }
+    let attached = true;
+    try { await mine.peer.attachVideo(feed.stream); } catch { attached = false; }
+    if (run !== mine) { drop(); return; }
+    if (!attached || attempt.ended || mine.revoked.has(source)) {
+      finish();
+      try { mine.peer.stopVideo?.(); } catch { /* the capture is gone already */ }
+      drop();
+      tellStopped(mine, source);
+      if (!attached && !attempt.ended && !mine.revoked.has(source)) say(mine, liveMessages.videoResume);
+      return;
+    }
+    finish();
     mine.feed = feed;
-    share.label = feed.label;
-    share.state = "running";
+    mine.share = { source, label: feed.label, state: "running" };
     publishShare(mine);
   }
 
@@ -443,9 +505,9 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     if (share?.source === source && share.state !== "revoked") {
       share.state = "revoked";
       releaseFeed(mine);
-      publishShare(mine);
       say(mine, liveMessages.videoRevoked);
     }
+    publishShare(mine);
     try { void Promise.resolve(live.share(source, "stopped")).catch(() => undefined); } catch { /* the call is gone already */ }
   }
 
@@ -633,7 +695,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   }
 
   return {
-    start, stop, mute, sendText, receive, stopAll, stopOne, stopVideo, videoEnded, resumeVideo,
+    start, stop, mute, sendText, receive, stopAll, stopOne, stopVideo, videoEnded, startVideo,
     active: () => run !== null,
     /** The page is going away: the device and the stream stop, and no callback runs. */
     dispose() {

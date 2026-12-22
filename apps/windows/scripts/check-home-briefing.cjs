@@ -18,6 +18,13 @@ const setup = (async () => {
     await import('/src/home/home.css');
     const { BriefingWidget } = await import('/src/home/BriefingWidget.tsx');
     const { forgetBriefing, currentFollowUp, forgetFollowUp } = await import('/src/home/briefing-store.mjs');
+    const { voiceModels } = await import('/src/chat/voice-model.ts');
+    // What the device's Voice model is, as the server's profile says it: the same answer Settings publishes and every Voice press reads.
+    const voiceProfile = model => ({
+        scope: 'windows', revision: '1'.repeat(64), voice: 'marin', turnDetectionEagerness: 'medium', startupGreetingEnabled: true, noiseReduction: 'near_field', interruptResponse: true, speed: 1, englishStyle: 'natural',
+        options: { voices: ['marin', 'cedar'], turnDetectionEagerness: ['auto', 'medium'], noiseReduction: ['near_field', 'off'], speed: { min: 0.25, max: 1.5, step: 0.05 }, interruptResponse: true, englishStyle: ['natural', 'british_masculine'], voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: true }] },
+        appliesTo: 'next_session', voiceModel: model,
+    });
 
     const calls = [], events = [];
     const iso = ms => new Date(Date.now() + ms).toISOString();
@@ -79,7 +86,7 @@ const setup = (async () => {
     window.fx = {
         calls, events, state, srv, fast: false,
         make, fixtures, iso,
-        reset() { forgetBriefing(); calls.length = 0; events.length = 0; srv.state = 'ready'; srv.items = fixtures(); srv.fail = null; srv.gone = false; srv.outcome = 'queued'; srv.retry = null; srv.owners = {}; srv.delay = 30; srv.generatedAt = iso(-60_000); },
+        reset() { forgetBriefing(); voiceModels.reset(); calls.length = 0; events.length = 0; srv.state = 'ready'; srv.items = fixtures(); srv.fail = null; srv.gone = false; srv.outcome = 'queued'; srv.retry = null; srv.owners = {}; srv.delay = 30; srv.generatedAt = iso(-60_000); },
         mount(over = {}) {
             root?.unmount();
             document.body.replaceChildren();
@@ -108,6 +115,7 @@ const setup = (async () => {
         blurWindow() { document.hasFocus = () => false; window.dispatchEvent(new Event('blur')); }, focusWindow() { document.hasFocus = () => true; window.dispatchEvent(new Event('focus')); },
         stage: () => q('.jv-briefing__stage'),
         followUp: () => currentFollowUp(), clearFollowUp: () => forgetFollowUp(),
+        voiceModel: model => { voiceModels.bind(state.account, async () => voiceProfile(model)); voiceModels.publish(state.account, voiceProfile(model)); },
         colours() {
             const probe = document.createElement('span');
             probe.style.color = 'var(--accent-ink)';
@@ -523,6 +531,35 @@ const check = async () => {
     await eq('fx.events', ['chat'], 'clicking the text continues in Chat');
     await run('fx.clearFollowUp()');
     pass('Follow-up is explicit: the exact message and revision are kept, a vote moves it to the canonical revision, nothing is sent, rotation holds, and a second voice session is refused');
+
+    // 12b. Live 1.2 takes no Home message yet: Talk about this says so, keeps the message, and starts nothing (no voice session, no other call); Chat still works; Realtime 2.1 is unchanged.
+    await run('fx.reset()');
+    await run('fx.mount()');
+    await until('fx.lead()');
+    const talk = '(()=>{const b=document.querySelector(".jv-briefing__talk");return b?{label:b.getAttribute("aria-label"),tip:b.dataset.tip,ariaDisabled:b.getAttribute("aria-disabled"),disabled:b.disabled}:null;})()';
+    await eq(talk, { label: 'Talk about this', tip: 'Talk about this', ariaDisabled: null, disabled: false }, 'on Realtime 2.1 Talk about this is the ordinary control');
+    await run('fx.voiceModel("live")');
+    await until('document.querySelector(".jv-briefing__talk").getAttribute("aria-disabled")==="true"');
+    await eq(talk, { label: 'Talk about this, not available with Live 1.2', tip: 'Not available with Live 1.2', ariaDisabled: 'true', disabled: false }, 'with Live 1.2 the control is named unavailable, and stays reachable so the reason can be read');
+    await eq('Number(getComputedStyle(document.querySelector(".jv-briefing__talk")).opacity)<1', true, 'the unavailable state is drawn, not only named');
+    await run('document.querySelector(".jv-briefing__talk").click()');
+    await until('document.body.innerText.includes("Live 1.2 cannot talk about a Home message yet. Nothing started.")');
+    await eq('fx.events', [], 'no voice session and no microphone: nothing carries the message to another call');
+    await eq('fx.followUp()', null, 'the message was not frozen into a follow-up');
+    await eq('fx.ops()', ['homeBriefing'], 'no confirmation read for a press that starts nothing');
+    await eq('document.body.innerText.includes("Saturday has opened up.")', true, 'the message stays on screen');
+    await shot('briefing-live-unavailable-dark', 'Saturday has opened up.');
+    await run('fx.click("Continue in Chat")');
+    await until('fx.events.length===1');
+    await eq('fx.events', ['chat'], 'Continue in Chat still takes the exact message');
+    await run('fx.clearFollowUp()');
+    await run('fx.voiceModel("realtime")');
+    await until('document.querySelector(".jv-briefing__talk").getAttribute("aria-disabled")===null');
+    await run('fx.click("Talk about this")');
+    await until('fx.events.length===2');
+    await eq('fx.events', ['chat', 'voice:a:r1'], 'back on Realtime 2.1, Talk about this gives Voice exactly the message and revision that were open');
+    await run('fx.clearFollowUp()');
+    pass('Talk about this on a device that uses Live 1.2 says it is not available and starts nothing, Chat still takes the message, and Realtime 2.1 is unchanged');
 
     // 13. Edit mode: handles, no briefing interaction, no rotation.
     await run('fx.reset()');

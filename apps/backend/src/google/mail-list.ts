@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { matchesView, readThread, summarize, summaryMessage, message } from './mail-read.js';
-import { needsReply } from './mail-needs-reply.js';
+import { needsReply, type NeedsReplyOptions } from './mail-needs-reply.js';
+import { createMailReads, type MailReads } from './mail-readable.js';
 import { createCooldown, createLimiter, createQuota, newTally, quotaUnits, type Quota } from './mail-throttle.js';
 import { aborted, bindMailbox, boundedMap, check, cursor, digest, MailFault, resume, type Mailbox } from './mail-session.js';
 
@@ -27,7 +28,8 @@ function listPath(box: Mailbox, q: MailThreadsQuery) {
   return {scope,path:(drafts ? '/drafts?' : '/threads?') + params};
 }
 
-async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'], own: ReadonlySet<string>) {
+async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'], own: ReadonlySet<string>,
+  needs: NeedsReplyOptions = {}) {
   if (folder === 'drafts') {
     check(row.message,503,'incomplete_content');
     const entry = await summaryMessage(box,row.message.id);
@@ -37,7 +39,7 @@ async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'
   const {entries,history} = await readThread(box,row.id,'summary');
   // Only a candidate that passes the header checks costs a full message read.
   const wanted = folder === 'needs_reply'
-    ? await needsReply(box,entries,own,async id => { const raw = await message(box,id); check(raw.threadId === row.id); return raw; })
+    ? await needsReply(box,entries,own,async id => { const raw = await message(box,id); check(raw.threadId === row.id); return raw; },needs)
     : matchesView(box,entries,folder);
   return {item:wanted ? summarize(box,entries) : undefined, historyId:history};
 }
@@ -46,6 +48,8 @@ type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 
 export interface MailListMetrics {
   stage:Stage; reason:string; durationMs:number; profileMs:number; listMs:number; rows:number;
   hydrated:number; reused:number; vanished:number; shared:boolean;
+  /** Needs reply candidates whose text could not be read; they are left out, never guessed. Absent when none. */
+  unreadable?:number;
   /** Gmail calls this run made and the quota units they cost. `budget` marks a page cut short by our own per-minute budget. */
   calls:number; units:number; budget:boolean;
 }
@@ -63,8 +67,9 @@ type Run = {promise:Promise<MailPage>,stop:AbortController,metrics:MailListMetri
 // per-minute quota budget, and a throttle pauses the mailbox for the wait Google asked for, so navigation cannot multiply
 // Gmail calls. Only successfully validated summaries survive a request. No MIME, query, draft or write preconditions.
 export function createMailList(google: GoogleApiClient | undefined, owner: string, cooldown = createCooldown(owner), gapMs = 160,
-  options: {quota?: Quota, observe?: (account: string, thread: string, history: string) => void} = {}) {
+  options: {quota?: Quota, observe?: (account: string, thread: string, history: string) => void, reads?: MailReads} = {}) {
   const quota = options.quota ?? createQuota();
+  const reads = options.reads ?? createMailReads();
   const summaries = new Map<string,{item:MailThread | undefined,expires:number}>();
   const own = new Map<string,{addresses:Set<string>,expires:number}>();
   const running = new Map<string,Run>();
@@ -131,7 +136,9 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       }
       metrics.hydrated++;
       let result;
-      try { result = await hydrate(box,row,q.folder,aliases); }
+      try {
+        result = await hydrate(box,row,q.folder,aliases,{read:(b,raw) => reads.read(b,raw),onUnreadable:() => { metrics.unreadable = (metrics.unreadable ?? 0) + 1; }});
+      }
       catch (error) {
         if (missing || !(error instanceof GoogleApiError && error.kind === 'not-found')) throw error;
         missing = target(row);

@@ -1,6 +1,6 @@
 // Offline harness for Chat checks: the real Electron window, the real preload and the real chat transport around a synthetic
 // chat server and synthetic voice events. No account, device, network or live data. Used by check-chat-voice-typing.cjs and
-// check-chat-modes.cjs. With the `live` option the optional Live trial's preload is registered too (check-live-controls.cjs). Build first (vite build) and run with Electron: npx electron scripts/check-chat-voice-typing.cjs
+// check-chat-modes.cjs. With the `live` option the Live host's preload is registered too (check-live-controls.cjs). Build first (vite build) and run with Electron: npx electron scripts/check-chat-voice-typing.cjs
 const {app,BrowserWindow,WebContentsView,View,session,screen,ipcMain}=require("electron");
 const {join}=require("node:path");
 const {mkdtempSync,readFileSync,rmSync,mkdirSync,writeFileSync,writeSync}=require("node:fs");
@@ -275,7 +275,9 @@ function run(options,scenario){
           case "notes":return {notes:[],hasMore:false};
           case "tasks":return {items:[]};
           case "calendar":return {events:[]};
-      case "folderOrder":return {orders:[]};
+          case "folderOrder":return {orders:[]};
+          // An older server: it refuses the version 3 voice read with its unsupported-version error. Ordinary Voice is Realtime and no Voice model choice exists.
+          case "voiceSettings":return {refused:{status:400,message:"version must be 1 or 2, and version 2 requires scope=windows"}};
           default:return {};
         }
       },
@@ -290,7 +292,7 @@ function run(options,scenario){
       };
       if(channel==="owner:voice-frame")ipcMain.on(channel,(event,frame)=>{if(event.sender===wc)voice?.send(frame);});else ipcMain.handle(channel,handle);
     }
-    // With `live` the real optional-Live preload (window.jarvisLive) is registered as main.mjs does, and its owner channels answer what a check says (synthetic main process).
+    // With `live` the real Live host preload (window.jarvisLive) is registered as main.mjs does for every package, and its owner channels answer what a check says (synthetic main process).
     if(options.live){
       const livePreload=join(__dirname,"../electron/live-trial-preload.cjs");
       wc.session.registerPreloadScript({type:"frame",filePath:livePreload});
