@@ -1,14 +1,15 @@
 import JarvisCore
 import SwiftUI
 
-/// "Start a chat": the page the round chat button on Home opens. Talk starts a voice session, Dictate records a
-/// message and Write opens the composer. When there is a conversation on the Watch, a row continues it.
+/// "Start a chat": the page the time and orb on Home open. Talk starts a voice session, Dictate records a
+/// message and Write opens the system input, then shows the text in Chat for Dan to send. When there is a
+/// conversation on the Watch, a row continues it.
 struct WatchStartChatView: View {
     @EnvironmentObject private var model: WatchModel
     @EnvironmentObject private var connection: WatchConnection
     let talk: () -> Void
     let dictate: () -> Void
-    let write: () -> Void
+    let openChat: () -> Void
 
     var body: some View {
         ScrollView {
@@ -30,7 +31,7 @@ struct WatchStartChatView: View {
     @ViewBuilder
     private var options: some View {
         if let last = model.messages.last {
-            Button(action: write) {
+            Button(action: openChat) {
                 WatchRow {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Last chat").watchType(.label).foregroundStyle(WatchColor.accentInk)
@@ -44,9 +45,16 @@ struct WatchStartChatView: View {
         }
         WatchPill(title: "Talk", icon: .waveform, kind: .go, identifier: "watch.startChat.talk", action: talk)
         WatchPill(title: "Dictate", icon: .micFill, identifier: "watch.startChat.dictate", action: dictate)
-        WatchPill(title: "Write", icon: .pencil, identifier: "watch.startChat.write", action: write)
+        if model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            WatchWriteLink(identifier: "watch.startChat.write", write: { model.draft = $0; openChat() }) {
+                WatchPillLabel(title: "Write", icon: .pencil)
+            }
+        } else {
+            // A draft is already waiting. Chat shows it, so writing can never replace it.
+            WatchPill(title: "Write", icon: .pencil, identifier: "watch.startChat.write", action: openChat)
+        }
         if !connection.reachable {
-            Text("iPhone not reachable. Talk and Write need a connection.")
+            Text("iPhone not reachable. Talk and sending need a connection.")
                 .watchType(.small).foregroundStyle(WatchColor.inkMuted)
         }
     }

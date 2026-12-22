@@ -7,7 +7,8 @@ import WatchKit
 /// snapshots do not carry is left out or shown as a dash. The briefing message is the iPhone's current Home briefing
 /// message, not the Daily brief. The wording and the freshness rules are `WatchGlance`
 /// (JarvisCore); this file draws them. Where each part leads is `configuration`, so the navigation can change
-/// without touching the layout.
+/// without touching the layout. All of it belongs on the first screen (`WatchDesignMetrics.GlanceFit`). watchOS has
+/// no way to hide its own clock, so the glance is laid out below it.
 struct WatchGlanceView: View {
     let health: WatchHealthSnapshot?
     let dashboard: WatchDashboardSnapshot?
@@ -22,13 +23,28 @@ struct WatchGlanceView: View {
     @StateObject private var battery = WatchBatteryMonitor()
     @State private var isShown = false
     @State private var isScrolledIn = true
+    /// The height of the first screen below the system clock. Nil until it is measured.
+    @State private var screenHeight: CGFloat?
 
     var body: some View {
         // The time is the point of the screen, so the glance keeps its own clock on the minute rather than on the
         // Home page's refresh. Always On redraws it once a minute as well.
         TimelineView(.everyMinute) { context in
-            content(WatchGlance(health: health, dashboard: dashboard, isSignedOut: isSignedOut, now: context.date),
-                    now: context.date)
+            let glance = WatchGlance(health: health, dashboard: dashboard, isSignedOut: isSignedOut, now: context.date)
+            WatchFirstScreen(height: screenHeight) {
+                ViewThatFits(in: .vertical) {
+                    content(glance, now: context.date, fit: .regular)
+                    content(glance, now: context.date, fit: .compact)
+                    content(glance, now: context.date, fit: .tight)
+                }
+            }
+        }
+        .background(alignment: .top) {
+            Color.clear
+                .containerRelativeFrame(.vertical)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { screenHeight = $0 }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
         .onAppear {
             isShown = true
@@ -40,15 +56,15 @@ struct WatchGlanceView: View {
 
     // MARK: Layout
 
-    private func content(_ glance: WatchGlance, now: Date) -> some View {
+    private func content(_ glance: WatchGlance, now: Date, fit: WatchDesignMetrics.GlanceFit) -> some View {
         let privacy = WatchGlancePrivacy.visibility(isLuminanceReduced: isDimmed)
         let signedIn = glance.session == .signedIn
-        return VStack(alignment: .leading, spacing: CGFloat(WatchDesignMetrics.gap)) {
+        return VStack(alignment: .leading, spacing: CGFloat(fit.gap)) {
             header(now: now, stale: glance.hasStaleData).zIndex(1)
-            timeBlock(now: now, showsOrb: signedIn)
+            timeBlock(now: now, showsOrb: signedIn, fit: fit)
             if signedIn {
-                if privacy.showsBriefing { briefing(glance.briefing, now: now).zIndex(1) }
-                if privacy.showsCounts { counts(glance) }
+                if privacy.showsBriefing { briefing(glance.briefing, now: now, fit: fit).zIndex(1) }
+                if privacy.showsCounts { counts(glance, fit: fit) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -79,7 +95,7 @@ struct WatchGlanceView: View {
     }
 
     @ViewBuilder
-    private func timeBlock(now: Date, showsOrb: Bool) -> some View {
+    private func timeBlock(now: Date, showsOrb: Bool, fit: WatchDesignMetrics.GlanceFit) -> some View {
         let time = now.formatted(.dateTime.hour().minute())
         let route = showsOrb ? configuration.orb.route(voiceActive: voiceActive) : nil
         let face = Text(time)
@@ -87,9 +103,11 @@ struct WatchGlanceView: View {
             .foregroundStyle(WatchColor.ink)
             .lineLimit(1)
             .minimumScaleFactor(0.5)
+            // The box is shorter than the line in the smaller sizes; the digits must not shrink with it.
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity)
-            .frame(height: CGFloat(WatchDesignMetrics.glanceTimeHeight))
-            .background { if showsOrb { orb } }
+            .frame(height: CGFloat(fit.timeHeight))
+            .background { if showsOrb { orb(size: fit.orb) } }
             .contentShape(Rectangle())
             .onScrollVisibilityChange(threshold: 0.25) { isScrolledIn = $0 }
             .accessibilityElement(children: .ignore)
@@ -104,12 +122,12 @@ struct WatchGlanceView: View {
         }
     }
 
-    private var orb: some View {
+    private func orb(size: Double) -> some View {
         let moves = WatchGlanceMotion.orb(
             isSceneActive: scenePhase == .active, isOnScreen: isShown && isScrolledIn,
             isLuminanceReduced: isDimmed, reduceMotion: reduceMotion,
             isLowPowerMode: battery.isLowPowerMode) == .live && !Self.isFixture
-        return WatchFilamentOrb(activity: .idle, size: CGFloat(WatchDesignMetrics.glanceOrb),
+        return WatchFilamentOrb(activity: .idle, size: CGFloat(size),
                                 isPaused: scenePhase != .active, isStill: !moves)
             .opacity(isDimmed ? WatchDesignMetrics.glanceOrbDimmedOpacity : WatchDesignMetrics.glanceOrbOpacity)
             .allowsHitTesting(false)
@@ -119,12 +137,12 @@ struct WatchGlanceView: View {
     // MARK: Briefing
 
     @ViewBuilder
-    private func briefing(_ briefing: WatchGlance.Briefing, now: Date) -> some View {
+    private func briefing(_ briefing: WatchGlance.Briefing, now: Date, fit: WatchDesignMetrics.GlanceFit) -> some View {
         let part = VStack(alignment: .leading, spacing: 2) {
             if let headline = briefing.headline {
                 Text(Self.highlighted(headline, terms: briefing.highlights))
                     .watchType(.body).foregroundStyle(WatchColor.ink)
-                    .lineLimit(WatchDesignMetrics.glanceBriefingLines)
+                    .lineLimit(fit.briefingLines)
             }
             if let line = briefing.eventLine(at: now) {
                 Text(line).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
@@ -157,9 +175,9 @@ struct WatchGlanceView: View {
 
     // MARK: Steps and tasks
 
-    private func counts(_ glance: WatchGlance) -> some View {
+    private func counts(_ glance: WatchGlance, fit: WatchDesignMetrics.GlanceFit) -> some View {
         HStack(alignment: .bottom, spacing: CGFloat(WatchDesignMetrics.gap)) {
-            link(configuration.steps) { stepsPart(glance.steps) }
+            link(configuration.steps) { stepsPart(glance.steps, graphHeight: fit.graphHeight) }
             Rectangle().fill(WatchColor.line).frame(width: 1, height: CGFloat(WatchDesignMetrics.glanceDividerHeight))
                 .accessibilityHidden(true)
             link(configuration.tasks) { tasksPart(glance.tasks) }
@@ -179,15 +197,15 @@ struct WatchGlanceView: View {
         }
     }
 
-    private func stepsPart(_ steps: WatchGlance.Steps?) -> some View {
+    private func stepsPart(_ steps: WatchGlance.Steps?, graphHeight: Double) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             if let steps {
                 Text(steps.count.formatted()).watchType(.glanceCount)
                     .foregroundStyle(steps.isCurrent ? WatchColor.ink : WatchColor.inkMuted)
                     .lineLimit(1).minimumScaleFactor(0.6)
                 if steps.hasGraph {
-                    WatchGlanceStepsGraph(points: steps.graphPoints, isCurrent: steps.isCurrent)
-                        .frame(height: CGFloat(WatchDesignMetrics.glanceGraphHeight))
+                    WatchGlanceStepsGraph(points: steps.graphPoints)
+                        .frame(height: CGFloat(graphHeight))
                 }
             } else {
                 Text("—").watchType(.glanceCount).foregroundStyle(WatchColor.inkFaint)
@@ -203,7 +221,7 @@ struct WatchGlanceView: View {
 
     private func tasksPart(_ tasks: WatchGlance.Tasks?) -> some View {
         HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
-            WatchGlanceTaskRing(open: tasks?.open, isCurrent: tasks?.isCurrent ?? false)
+            WatchGlanceTaskRing(isKnown: tasks != nil)
             if let tasks {
                 if tasks.open > 0 {
                     Text(tasks.open.formatted()).watchType(.glanceCount)
@@ -273,11 +291,11 @@ extension WatchGlanceRoute {
 
 // MARK: - Parts
 
-/// Steps so far today as a running total: a gold line with a soft fill under it, ending on a dot at the latest hour.
-/// The graph scales to the hours measured and to today's count, so it tells the shape of the day, not a goal.
+/// Steps so far today as a running total: a line in the theme's primary colour with a soft fill under it, ending on a
+/// dot at the latest hour. The graph scales to the hours measured and to today's count, so it tells the shape of the
+/// day, not a goal. A count that is not current is told by its muted number and the header's caution mark.
 private struct WatchGlanceStepsGraph: View {
     let points: [WatchGlance.Steps.Point]
-    let isCurrent: Bool
 
     var body: some View {
         Canvas { context, size in
@@ -288,7 +306,7 @@ private struct WatchGlanceStepsGraph: View {
             func position(_ point: WatchGlance.Steps.Point) -> CGPoint {
                 CGPoint(x: dot / 2 + CGFloat(point.x) * width, y: dot / 2 + CGFloat(1 - point.y) * height)
             }
-            let color = isCurrent ? WatchColor.accent : WatchColor.inkMuted
+            let color = WatchColor.accent
             var line = Path()
             line.move(to: position(first))
             for point in points.dropFirst() { line.addLine(to: position(point)) }
@@ -309,22 +327,41 @@ private struct WatchGlanceStepsGraph: View {
     }
 }
 
-/// A ring with a check. The iPhone's snapshots carry the tasks still open and not a completed count, so the ring has
-/// no progress to show: it is complete and green when nothing is open, and a plain outline while tasks remain.
+/// A ring with a check in green. The iPhone's snapshots carry the tasks still open and not a completed count, so the
+/// ring has no progress to show; the number beside it says what is left.
 private struct WatchGlanceTaskRing: View {
-    let open: Int?
-    let isCurrent: Bool
+    /// False when the snapshot carries no tasks, so the ring stays muted and claims nothing.
+    let isKnown: Bool
 
     var body: some View {
-        let isClear = open == 0 && isCurrent
         ZStack {
-            Circle().strokeBorder(isClear ? WatchColor.positive : WatchColor.inkFaint,
+            Circle().strokeBorder(isKnown ? WatchColor.positive : WatchColor.inkFaint,
                                   lineWidth: CGFloat(WatchDesignMetrics.glanceRingLine))
             JarvisIcon(.checkmark).font(WatchFonts.icon())
-                .foregroundStyle(isClear ? WatchColor.positive : WatchColor.inkMuted)
+                .foregroundStyle(isKnown ? WatchColor.positive : WatchColor.inkMuted)
         }
         .frame(width: CGFloat(WatchDesignMetrics.glanceRing), height: CGFloat(WatchDesignMetrics.glanceRing))
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Layout
+
+/// Offers its content the height of the first screen, so it can pick the sizes that fit, inside a scroll view that
+/// offers no height of its own. It takes only the height the content uses; content that still does not fit scrolls.
+private struct WatchFirstScreen: Layout {
+    let height: CGFloat?
+
+    private func offer(_ proposal: ProposedViewSize) -> ProposedViewSize {
+        ProposedViewSize(width: proposal.width, height: height ?? proposal.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(offer(proposal)) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: offer(proposal))
     }
 }
 

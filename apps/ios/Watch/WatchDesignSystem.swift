@@ -83,8 +83,6 @@ enum WatchColor {
     static var data2: Color { palette.data2 }
     static var data3: Color { palette.data3 }
     static var data4: Color { palette.data4 }
-    /// The "Now" card: the accent as a tint over black.
-    static var nowCard: Color { palette.accent.opacity(WatchDesignMetrics.accentTint) }
     /// End and the not-sent mark: the critical colour as a tint over black.
     static var criticalSoft: Color { palette.critical.opacity(WatchDesignMetrics.criticalTint) }
 

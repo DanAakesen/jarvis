@@ -81,7 +81,7 @@ struct WatchRoot: View {
                     WatchStartChatView(
                         talk: { path = [.chat]; Task { await model.startVoice() } },
                         dictate: { path = [.chat]; pendingDictation = true },
-                        write: { path = [.chat] }
+                        openChat: { path = [.chat] }
                     )
                     .watchCaptureReady("start-chat")
                 case .menu:

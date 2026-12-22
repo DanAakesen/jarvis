@@ -1,11 +1,11 @@
 import JarvisCore
 import SwiftUI
 
-/// Home: the glance, then one scroll with the next event, the rest of today, tasks, this week's training, recent
-/// notes and the pages. The glance (`WatchGlanceView`) is the top of the page and the rest scrolls beneath it. The
-/// round chat button sits top left in the toolbar; the system draws the time top right. Everything shown
-/// comes from the dashboard and health snapshots the iPhone already sends; a part the snapshot does not carry is
-/// left out, never filled in.
+/// Home: the glance, then one scroll with the rest of today, tasks, this week's training, recent notes and the pages.
+/// The glance (`WatchGlanceView`) is the first screen and the rest scrolls beneath it; its orb starts a chat, so Home
+/// has no toolbar button of its own, and the system draws the time top right. Everything shown comes from the
+/// dashboard and health snapshots the iPhone already sends; a part the snapshot does not carry is left out, never
+/// filled in.
 struct WatchHomeView: View {
     let voiceActive: Bool
     /// Counts the returns to the glance (the Jarvis orb complication, the idle return); each one scrolls Home back to
@@ -66,17 +66,6 @@ struct WatchHomeView: View {
         }
         .background(WatchColor.ground)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                NavigationLink(value: voiceActive ? WatchRoute.chat : WatchRoute.startChat) {
-                    WatchChatButtonLabel()
-                }
-                .buttonStyle(.plain)
-                .disabled(connection.isSignedOut)
-                .accessibilityLabel(voiceActive ? "Resume voice" : "Start a chat")
-                .accessibilityIdentifier("watch.home.chat")
-            }
-        }
         .task(id: connection.reachable) { await refresh() }
         .task(id: connection.reachable) { await refreshWorkouts() }
         .onChange(of: connection.dashboardError) { _, error in
@@ -101,68 +90,45 @@ struct WatchHomeView: View {
             }
             .accessibilityElement(children: .combine)
         }
-        NavigationLink(value: WatchRoute.agenda) { nowCard(summary, agendaKnown: snapshot?.agenda != nil, now: now) }
-            .buttonStyle(.plain)
-        today(summary)
+        today(summary, agendaKnown: snapshot?.agenda != nil)
         tasks(summary, snapshot: snapshot, now: now)
         training(now: now)
         notes(snapshot?.notes)
         allPages
     }
 
-    private func nowCard(_ summary: WatchHomeSummary, agendaKnown: Bool, now: Date) -> some View {
-        WatchCard(fill: WatchColor.nowCard) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
-                    JarvisIcon(.calendar).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
-                    Text("Now").watchType(.label).foregroundStyle(WatchColor.accentInk)
-                    Spacer(minLength: CGFloat(WatchDesignMetrics.gap))
-                    if let next = summary.next {
-                        Text(WatchHomeSummary.untilText(from: now, to: next.start))
-                            .watchType(.label).foregroundStyle(WatchColor.inkMuted)
-                    }
-                }
-                if let next = summary.next {
-                    Text(next.title).watchType(.headline).foregroundStyle(WatchColor.ink).lineLimit(2)
-                    let detail = [next.location, WatchHomeSummary.durationText(from: next.start, to: next.end)]
-                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-                    Text(detail).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
-                } else {
-                    Text(agendaKnown ? "Nothing planned" : "Agenda unavailable")
-                        .watchType(.headline).foregroundStyle(WatchColor.ink)
-                }
-                if let late = WatchHomeSummary.lateText(count: summary.lateCount, isLowerBound: summary.lateCountIsLowerBound) {
-                    HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
-                        WatchStatusMark(kind: .critical)
-                        Text(late).watchType(.small).foregroundStyle(WatchColor.critical)
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Opens your agenda")
-    }
-
+    /// The event on now or next, then the rest of today. The first also says where it is.
     @ViewBuilder
-    private func today(_ summary: WatchHomeSummary) -> some View {
-        if !summary.later.isEmpty {
+    private func today(_ summary: WatchHomeSummary, agendaKnown: Bool) -> some View {
+        let events = Array(([summary.next].compactMap { $0 } + summary.later).prefix(4))
+        if !agendaKnown || !events.isEmpty {
             WatchSectionLabel(title: "Today")
+            if !agendaKnown {
+                NavigationLink(value: WatchRoute.agenda) {
+                    WatchRow { Text("Agenda unavailable").watchType(.rowTitle).foregroundStyle(WatchColor.inkMuted) }
+                }
+                .buttonStyle(.plain)
+            }
             let colors = [WatchColor.data1, WatchColor.data2, WatchColor.data3, WatchColor.data4]
-            ForEach(Array(summary.later.prefix(3).enumerated()), id: \.element.id) { index, event in
+            ForEach(Array(events.enumerated()), id: \.element.id) { index, event in
                 NavigationLink(value: WatchRoute.agenda) {
                     WatchRow {
-                        HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
-                            Text(event.start.formatted(.dateTime.hour().minute()))
-                                .watchType(.time).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
-                                .frame(minWidth: CGFloat(WatchDesignMetrics.timeColumn), alignment: .leading)
-                            Capsule().fill(colors[index % colors.count])
-                                .frame(width: CGFloat(WatchDesignMetrics.dataBarWidth),
-                                       height: CGFloat(WatchDesignMetrics.dataBarHeight))
-                            Text(event.title).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(1)
-                            Spacer(minLength: 0)
-                            Text(WatchHomeSummary.durationText(from: event.start, to: event.end))
-                                .watchType(.small).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
+                                Text(event.start.formatted(.dateTime.hour().minute()))
+                                    .watchType(.time).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+                                    .frame(minWidth: CGFloat(WatchDesignMetrics.timeColumn), alignment: .leading)
+                                Capsule().fill(colors[index % colors.count])
+                                    .frame(width: CGFloat(WatchDesignMetrics.dataBarWidth),
+                                           height: CGFloat(WatchDesignMetrics.dataBarHeight))
+                                Text(event.title).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(1)
+                                Spacer(minLength: 0)
+                                Text(WatchHomeSummary.durationText(from: event.start, to: event.end))
+                                    .watchType(.small).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+                            }
+                            if index == 0, let location = event.location, !location.isEmpty {
+                                Text(location).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+                            }
                         }
                     }
                 }
@@ -177,6 +143,13 @@ struct WatchHomeView: View {
         let open = summary.tasks.filter { !$0.done }
         if snapshot?.todayTasks != nil {
             WatchSectionLabel(title: "Tasks", trailing: summary.taskTotal > 0 ? "\(summary.taskTotal) left" : nil)
+            if let late = WatchHomeSummary.lateText(count: summary.lateCount, isLowerBound: summary.lateCountIsLowerBound) {
+                HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
+                    WatchStatusMark(kind: .critical)
+                    Text(late).watchType(.small).foregroundStyle(WatchColor.critical)
+                }
+                .accessibilityElement(children: .combine)
+            }
             if open.isEmpty {
                 WatchRow { Text("No tasks due today").watchType(.rowTitle).foregroundStyle(WatchColor.inkMuted) }
             }
