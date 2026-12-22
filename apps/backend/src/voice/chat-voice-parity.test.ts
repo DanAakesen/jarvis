@@ -1537,7 +1537,7 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
     }
   });
 
-  it.concurrent('S24 a lookup in flight: PI writes a progress note, Chat shows it, and neither Voice nor Live speaks it (shared, not a Live-only gap)', async () => {
+  it.concurrent('S24 a lookup in flight: PI writes a progress note, Chat shows it, Live hands it to GPT-Live before the result, and Voice does not speak it', async () => {
     const { rows, liveRows, chat, voice, live, voiceWorld, liveWorld } = await runBoth({
       title: 'S24 A lookup in flight: "what is on my calendar tomorrow" (held calendar read)',
       world: { google: syntheticGoogle },
@@ -1561,20 +1561,23 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
       async live(world, call) {
         call.say('What is on my calendar tomorrow?');
         await world.foundry.reached('slow');
+        // The note is with GPT-Live while the lookup is still held, and no result is yet.
+        await until(() => call.commentary().length > 0, 'the progress note');
+        expect(call.commentary()).toEqual([{ delegationId: null, content: 'Checking your calendar.' }]);
+        expect(call.outputs()).toEqual([]);
         world.foundry.release('slow');
         await liveTurn(world, call, 1);
       },
       rules: warmedBeforehand,
     });
     expect(chat.turns[0]!.progress).toEqual(['Checking your calendar.']);
-    // PI wrote the note on every surface; ordinary Voice and Live both give `createPiVoiceTurns` a `speak` that does nothing for it.
     for (const world of [voiceWorld, liveWorld!]) {
       const notes = world.taps.filter(tap => tap.channel === 'voice').flatMap(tap => tap.chunks).filter(chunk => typeof chunk !== 'string' && chunk.type === 'acknowledgment');
       expect(notes).toHaveLength(1);
     }
     expect(voice.turns[0]).toMatchObject({ kind: 'reply', reply: 'You have two events tomorrow.', progress: [] });
-    expect(live!.turns[0]).toMatchObject({ kind: 'reply', reply: 'You have two events tomorrow.', progress: [] });
-    expect(live!.commentary.parts).toBe(0);
+    expect(live!.turns[0]).toMatchObject({ kind: 'reply', reply: 'You have two events tomorrow.', progress: ['Checking your calendar.'] });
+    expect(live!.commentary.parts).toBe(1);
     expectParity(rows);
     expectParity(liveRows!, ['voice', 'live']);
   });

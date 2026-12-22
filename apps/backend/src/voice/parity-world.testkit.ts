@@ -113,8 +113,11 @@ export interface LiveCall {
   say(text: string): string;
   /** The delegation ids of the utterances Dan has spoken, in order. */
   delegations(): string[];
-  /** The `session.commentary.append` frames the backend wrote: the progress notes Live speaks, which are none while the Live host's `speak` is a no-op. */
-  commentary(): Array<{ delegationId: unknown; content: string }>;
+  /**
+   * The `session.commentary.append` frames the backend wrote: PI's note while a lookup runs. A note names no delegation (`delegationId`
+   * null), so `before` is the delegation of the next result the backend wrote after it.
+   */
+  commentary(): Array<{ delegationId: unknown; content: string; before?: string }>;
   /** The `ask_jarvis` results handed back to the model, by delegation, exactly as it received them: the answer Live speaks. */
   outputs(): Array<{ delegationId: string; output: Record<string, unknown> }>;
   /** Every frame the backend wrote to the provider's sideband. */
@@ -822,9 +825,12 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
       },
       delegations: () => [...delegationIds],
       outputs,
-      commentary: () => liveService.received(providerSession)
-        .filter(frame => frame.type === 'session.commentary.append')
-        .map(frame => ({ delegationId: frame.delegation_id, content: String(frame.content) })),
+      commentary: () => liveService.received(providerSession).flatMap((frame, index, frames) => {
+        if (frame.type !== 'session.commentary.append') return [];
+        const result = frames.slice(index + 1).find(later => later.type === 'response.item.create')?.item as { call_id?: string } | undefined;
+        const before = result?.call_id?.replace(/-call$/u, '');
+        return [{ delegationId: frame.delegation_id, content: String(frame.content), ...(before ? { before } : {}) }];
+      }),
       sideband: () => liveService.received(providerSession),
       async end() {
         if (device.state() !== 'live') return;
