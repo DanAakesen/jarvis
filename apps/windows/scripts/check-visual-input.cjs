@@ -5,7 +5,7 @@ const {join}=require('node:path');
 app.setPath('userData',mkdtempSync(join(tmpdir(),'jarvis-stage-check-')));
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required');
-const deadline=setTimeout(()=>{console.error('Desktop check timed out');app.exit(1)},60000);
+const deadline=setTimeout(()=>{console.error('Desktop check timed out');app.exit(1)},90000);
 // Needs the vite dev server on 127.0.0.1:5178. Every source is a drawn canvas: nothing on this PC is captured.
 void app.whenReady().then(async()=>{
  const win=new BrowserWindow({width:1280,height:840,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
@@ -33,10 +33,12 @@ void app.whenReady().then(async()=>{
    ctx.fillStyle="orange";
    setInterval(()=>ctx.fillRect(0,0,640,360),50);
    let track,photo,feed,selected,handedBack,refusal;
+   const tracks=[];
    function stream(options){
      check(options.audio===false,"audio requested");
      const stream=canvas.captureStream(10);
      track=stream.getVideoTracks()[0];
+     tracks.push(track);
      return stream;
    }
    const jarvis={kind:"jarvis",id:"window:77:0",name:"Jarvis window"};
@@ -140,8 +142,58 @@ void app.whenReady().then(async()=>{
    cameraAction();await wait(playing);
    call.callBegan();call.callOver();
    check(track.readyState==="live"&&!!feed.sample(),"a feed chosen before the call was stopped by the call ending");
+   // A feed chosen before the call is the call's one capture: another choice is refused until Stop.
+   call.callBegan();cameraAction();await wait(()=>feed.error.includes("Stop the sharing in hand"));
+   check(track.readyState==="live"&&!!feed.sample(),"a refused choice took the running feed away");
+   call.callOver();feed.stop();await gone("Stop before a call's own choice");
    call.callBegan();cameraAction();await wait(playing);
    call.callOver();await gone("camera started for a call");
+
+   // A Live call holds one capture, whichever composer asks for another.
+   const liveTracks=()=>tracks.filter(t=>t.readyState==="live").length;
+   const onCall=async share=>{
+     root.render(React.createElement(VisualShareProvider,{chat:{state:{liveCall:!!share,liveShare:share},live:false}},React.createElement(Probe),React.createElement(ShareStatus)));
+     await new Promise(r=>setTimeout(r,60));
+   };
+   const caption=()=>host.querySelector(".visual-feed small").innerText;
+   const refused=()=>feed.error.includes("Stop the sharing in hand");
+   call.callBegan();await onCall({state:"off"});
+   check(liveTracks()===0,"a capture was left over");
+   delayed();cameraAction();await wait(()=>grant);
+   feed.actions[2].run("popover");await wait(refused);
+   grant();await wait(playing);
+   check(liveTracks()===1,"a second pick while starting left two captures");
+   feed.setError("");await wait(()=>!feed.error);
+   feed.actions[1].run("popover");await wait(refused);
+   navigator.mediaDevices.getUserMedia=async o=>stream(o);
+   feed.actions[2].run("popover");await new Promise(r=>setTimeout(r,150));
+   check(!feed.picking&&liveTracks()===1&&feed.busy,"a second pick while sharing was taken");
+   await onCall({state:"running",source:"camera",label:"Camera"});
+   check(caption()==="Shared live with Jarvis","the shared camera was not named as shared");
+   await onCall({state:"running",source:"screen",label:second.name});
+   check(caption()==="Not shared with Jarvis yet","a preview of another source read as shared");
+   feed.stop();await gone("Stop on a call");
+   check(liveTracks()===0,"Stop left a capture on");
+   await onCall({state:"stopped",source:"camera",label:"Camera"});
+   cameraAction();await wait(playing);
+   check(liveTracks()===1,"a choice after Stop was refused");
+   feed.stop();await gone("Stop after a second choice");
+   delayed();cameraAction();await wait(()=>grant);
+   call.callOver();call.callBegan();grant();
+   await wait(()=>liveTracks()===0&&!preview()&&!host.querySelector("[role=status]"));
+   navigator.mediaDevices.getUserMedia=async o=>stream(o);
+   screenAction();await wait(()=>feed.picking);
+   cameraAction();await wait(playing);
+   check(!feed.picking&&liveTracks()===1,"an open picker survived the capture");
+   call.callOver();await gone("End");
+
+   // Without a call a new Chat choice replaces the old one, and a call beginning and ending leaves it alone.
+   await onCall(null);
+   cameraAction();await wait(playing);cameraAction();await new Promise(r=>setTimeout(r,150));await wait(playing);
+   check(liveTracks()===1,"a second Chat choice did not replace the first");
+   call.callBegan();call.callOver();await new Promise(r=>setTimeout(r,60));
+   check(liveTracks()===1&&!!feed.sample(),"a Chat capture was stopped by a call");
+   feed.stop();await gone("Chat Stop");
 
    screenAction();await wait(()=>feed.picking);feed.chooseMonitor(main);await wait(playing);
    window.__check={wait,preview,playing,stop:()=>feed.stop()};
@@ -182,6 +234,6 @@ void app.whenReady().then(async()=>{
  const held=await wc.executeJavaScript(`document.documentElement.hasAttribute("data-interactive")`);
  if(held)throw Error("drag left the window click-blocking");
  await wc.executeJavaScript(`window.__check.stop();window.__check.wait(()=>!window.__check.preview())`);
- console.log("Photo, Jarvis and monitor identity, wrong source, external end, preview move and clamp, stop, late grant and a choice outliving a Live call passed.");
+ console.log("Photo, Jarvis and monitor identity, wrong source, external end, preview move and clamp, stop, late grant, a choice outliving a Live call and one capture at a time on a call passed.");
  clearTimeout(deadline);app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

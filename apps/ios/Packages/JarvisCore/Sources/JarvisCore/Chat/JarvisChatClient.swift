@@ -104,7 +104,8 @@ public final class JarvisChatClient: Sendable {
         attachmentIds: [String] = [],
         screenContext: String? = nil,
         visualContext: ChatVisualContext? = nil,
-        draftRevision: Int? = nil
+        draftRevision: Int? = nil,
+        submissionId: ChatSubmissionID? = nil
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
         try validateTurn(text: text, attachmentIds: attachmentIds, screenContext: screenContext)
         guard screenContext == nil || visualContext == nil else { throw JarvisChatClientError.invalidScreenContext }
@@ -114,13 +115,25 @@ public final class JarvisChatClient: Sendable {
             attachmentIds: attachmentIds.isEmpty ? nil : attachmentIds,
             screenContext: screenContext,
             visualContext: visualContext,
-            draftRevision: draftRevision
+            draftRevision: draftRevision,
+            submissionId: submissionId?.rawValue
         ))
         let response = try await client.performChatStream(
             method: .post,
             path: ["conversation", "sessions", sessionId, "turns"],
-            body: body
+            body: body,
+            additionalSuccessStatuses: [409]
         )
+        if response.statusCode == 409 {
+            let refused = try await Self.readBoundedBody(response)
+            // The server checks a stored press before every other refusal, so its answer is read first.
+            if let answer = Self.submissionAnswer(from: refused, sentID: submissionId) { throw answer }
+            if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
+                throw JarvisChatClientError.draftAlreadySent(refusal)
+            }
+            // A busy conversation, a changed tab or any 409 this client does not recognise keeps its old meaning.
+            throw JarvisClientError.httpStatus(409)
+        }
         return eventStream(from: response, sessionId: sessionId)
     }
 
@@ -182,24 +195,38 @@ public final class JarvisChatClient: Sendable {
 
     /// Adds a follow-up message to the turn that is still running, so the user can steer it mid-answer.
     /// Returns the persisted message so the optimistic row can be replaced by identity.
-    /// A nil result means no turn is active any more; it does not resubmit the text.
-    public func steerTurn(sessionId: String, text: String, turnId: String? = nil, draftRevision: Int? = nil) async throws -> ChatMessage? {
+    /// A nil result means no turn is active any more; it does not resubmit the text. A draft revision the server has
+    /// already sent throws `draftAlreadySent`: nothing was stored, and it is never read as "no turn is active". A reply
+    /// that is still stopping throws `turnStopping`: nothing was stored either, and it is never sent again from here.
+    /// The turn id goes in `X-Jarvis-Turn-Id`, so the server refuses a Steer meant for any other reply.
+    /// A press the server already stored throws `submissionReceived` (it proves storage only), and one whose id the
+    /// server holds for different words throws `submissionConflict`; both are read before any other refusal.
+    public func steerTurn(
+        sessionId: String, text: String, turnId: String? = nil, draftRevision: Int? = nil,
+        submissionId: ChatSubmissionID? = nil
+    ) async throws -> ChatMessage? {
         guard Self.validID(sessionId) else { throw JarvisChatClientError.invalidResponse }
         try validateTurn(text: text, attachmentIds: [], screenContext: nil)
-        do {
-            let response = try await client.performAuthenticatedRequest(
-                method: .post,
-                path: ["conversation", "sessions", sessionId, "steer"],
-                headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
-                body: try encode(SteerTurnRequest(draftRevision: draftRevision, text: text)),
-                idempotent: false
-            )
-            guard response.statusCode == 202 else { throw JarvisChatClientError.invalidResponse }
-            return try Self.decodeMessage(response.body, expectedRole: .dan, sessionId: sessionId)
-        } catch let error as JarvisClientError {
-            if case .httpStatus(409) = error { return nil }
-            throw error
+        let response = try await client.performAuthenticatedRequest(
+            method: .post,
+            path: ["conversation", "sessions", sessionId, "steer"],
+            headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
+            body: try encode(SteerTurnRequest(
+                draftRevision: draftRevision, text: text, submissionId: submissionId?.rawValue
+            )),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        if response.statusCode == 409 {
+            if let answer = Self.submissionAnswer(from: response.body, sentID: submissionId) { throw answer }
+            if let refusal = Self.draftRefusal(from: response.body, sessionId: sessionId, requestedRevision: draftRevision) {
+                throw JarvisChatClientError.draftAlreadySent(refusal)
+            }
+            if Self.refusalCode(from: response.body) == "turn_stopping" { throw JarvisChatClientError.turnStopping }
+            return nil
         }
+        guard response.statusCode == 202 else { throw JarvisChatClientError.invalidResponse }
+        return try Self.decodeMessage(response.body, expectedRole: .dan, sessionId: sessionId)
     }
 
     public func cancelTurn(sessionId: String, messageId: String) async throws -> Bool {
@@ -251,6 +278,50 @@ public final class JarvisChatClient: Sendable {
         return page
     }
 
+    /// What the server holds for one press, read exactly and without sending anything (`GET
+    /// /conversation/submissions/{id}`, owner scoped, no words). It does not depend on any History page, so a press far
+    /// back is found. Only a validated 200 for exactly this press is `stored`; every other answer, a failed connection
+    /// and an unreadable body are `unknown`, and none of them says whether the words were sent. Only cancellation is
+    /// thrown.
+    public func submission(_ expectation: StoredSubmissionExpectation) async throws -> StoredSubmissionLookup {
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .get,
+                path: ["conversation", "submissions", expectation.submissionID.rawValue],
+                queryItems: expectation.queryItems,
+                headers: ["Cache-Control": "no-store"],
+                idempotent: true,
+                additionalSuccessStatuses: [400, 404, 409, 503]
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return .unknown(.failed)
+        }
+        switch response.statusCode {
+        case 200:
+            guard let stored = StoredSubmissionLookup.parse(response.body, expecting: expectation) else {
+                return .unknown(.unreadable)
+            }
+            return .stored(stored)
+        case 404: return .unknown(.notFound)
+        case 409: return .unknown(.conflict)
+        case 503: return .unknown(.unavailable)
+        default: return .unknown(.refused)
+        }
+    }
+
+    /// The one stored message `id` of conversation `sessionId`, read through the History cursor with one row (the
+    /// cursor is one past the id, so the message is the newest row) instead of paging back. Nil unless that exact
+    /// message came back. A message found this way is only a stored message: it is never proof that a request was
+    /// carried out.
+    public func storedMessage(id: String, sessionId: String) async throws -> ChatHistoryMessage? {
+        guard let before = StoredMessageID.cursorIncluding(id), Self.validID(sessionId) else { return nil }
+        let page = try await history(limit: 1, before: before, sessionId: sessionId)
+        return page.messages.first { $0.id == id && $0.sessionId == sessionId }
+    }
+
     /// Resolve a fresh owner-authorized read URL. Never persist the short-lived capability.
     public func attachmentURL(id: String) async throws -> URL {
         guard Self.validUUID(id) else { throw JarvisChatClientError.invalidAttachmentIDs }
@@ -272,23 +343,39 @@ public final class JarvisChatClient: Sendable {
         return value.url
     }
 
-    public func uploadAttachment(_ upload: ChatAttachmentUpload) async throws -> ChatAttachmentDescriptor {
-        let filename = upload.fileName.replacingOccurrences(of: "\\", with: "/")
-        let basename = filename.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
-        let fileExtension = basename.split(separator: ".", omittingEmptySubsequences: false).last?.lowercased() ?? ""
-        let expectedType = Self.imageContentTypes[fileExtension] ?? Self.documentContentTypes[fileExtension]
-        let typeMatches = upload.contentType == expectedType ||
+    /// The content type the upload route expects for this file name, or nil when it does not take the type.
+    public static func uploadContentType(forFileName fileName: String) -> String? {
+        let fileExtension = fileExtension(of: basename(of: fileName))
+        return imageContentTypes[fileExtension] ?? documentContentTypes[fileExtension]
+    }
+
+    /// Whether the upload route takes this file: its types, name rules and size limits.
+    public static func acceptsUpload(_ upload: ChatAttachmentUpload) -> Bool {
+        let basename = basename(of: upload.fileName)
+        let fileExtension = fileExtension(of: basename)
+        let typeMatches = upload.contentType == uploadContentType(forFileName: basename) ||
             fileExtension == "md" && upload.contentType == "text/plain" ||
             fileExtension == "csv" && upload.contentType == "application/csv"
-        let maximumBytes = Self.imageContentTypes[fileExtension] == nil
+        let maximumBytes = imageContentTypes[fileExtension] == nil
             ? ChatAttachmentLimits.maximumFileBytes
             : ChatAttachmentLimits.maximumImageBytes
-        guard !upload.data.isEmpty, upload.data.count <= maximumBytes,
-              !basename.isEmpty, basename.unicodeScalars.count <= 255,
-              !upload.fileName.contains("\r"), !upload.fileName.contains("\n"),
-              typeMatches else {
-            throw JarvisChatClientError.invalidUpload
-        }
+        return !upload.data.isEmpty && upload.data.count <= maximumBytes &&
+            !basename.isEmpty && basename.unicodeScalars.count <= 255 &&
+            !upload.fileName.contains("\r") && !upload.fileName.contains("\n") &&
+            typeMatches
+    }
+
+    private static func basename(of fileName: String) -> String {
+        let normalized = fileName.replacingOccurrences(of: "\\", with: "/")
+        return normalized.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+    }
+
+    private static func fileExtension(of basename: String) -> String {
+        basename.split(separator: ".", omittingEmptySubsequences: false).last?.lowercased() ?? ""
+    }
+
+    public func uploadAttachment(_ upload: ChatAttachmentUpload) async throws -> ChatAttachmentDescriptor {
+        guard Self.acceptsUpload(upload) else { throw JarvisChatClientError.invalidUpload }
 
         let boundary = "JarvisBoundary-\(UUID().uuidString)"
         var body = Data()
@@ -579,8 +666,98 @@ public final class JarvisChatClient: Sendable {
     }
 
     private static func validID(_ value: String) -> Bool {
-        value.range(of: #"^[1-9][0-9]{0,18}$"#, options: .regularExpression) != nil &&
-            Int64(value) != nil
+        StoredMessageID.isValid(value)
+    }
+
+    /// Reads a refusal body, at most 16 KiB. An unreadable or oversized body yields empty data, so the caller treats the
+    /// 409 as one it does not recognise.
+    private static func readBoundedBody(_ response: HTTPStreamResponse) async throws -> Data {
+        var data = Data()
+        do {
+            for try await chunk in response.body {
+                data.append(chunk)
+                if data.count > 16 * 1024 { return Data() }
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return Data()
+        }
+        return data
+    }
+
+    private static func refusalCode(from data: Data) -> String? {
+        guard data.count <= 16 * 1024 else { return nil }
+        return (try? JSONDecoder().decode(DraftAlreadySentBody.self, from: data))?.code
+    }
+
+    /// Decodes a `draft_already_sent` refusal for the exact revision this request carried. Anything else, including a
+    /// refusal for another revision or session or one sent without a revision, is not recognised and returns nil.
+    ///
+    /// A refusal tagged `superseded_composite` is the one shape whose sent revision lies below the refused one. It is
+    /// recognised only with a newer current revision and without a stored message or turn, because nothing was stored.
+    /// The message it may name for the older send is never read. Any other `reason` keeps the plain rules.
+    static func draftRefusal(from data: Data, sessionId: String, requestedRevision: Int?) -> DraftAlreadySent? {
+        guard let requestedRevision, data.count <= 16 * 1024,
+              let body = try? JSONDecoder().decode(DraftAlreadySentBody.self, from: data),
+              body.code == "draft_already_sent",
+              let revision = body.draftRevision, revision == requestedRevision, revision >= 1,
+              let sent = body.sentRevision, (1...2_147_483_646).contains(sent)
+        else { return nil }
+        if let echoed = body.sessionId, echoed != sessionId { return nil }
+        if sent < revision {
+            guard body.reason == "superseded_composite",
+                  let current = body.currentRevision, current > revision, current <= 2_147_483_647,
+                  body.messageId == nil, body.turnId == nil
+            else { return nil }
+            return DraftAlreadySent(
+                draftRevision: revision, sentRevision: sent, sessionId: sessionId, currentRevision: current
+            )
+        }
+        var messageId: String?
+        if let value = body.messageId {
+            // The server names the stored message only for the revision it sent.
+            guard validID(value), revision == sent else { return nil }
+            messageId = value
+        }
+        var turnId: String?
+        if let value = body.turnId {
+            guard let messageId, value == messageId else { return nil }
+            turnId = value
+        }
+        return DraftAlreadySent(
+            draftRevision: revision, sentRevision: sent, messageId: messageId, sessionId: sessionId, turnId: turnId
+        )
+    }
+
+    /// Decodes the server's answer about a press it already holds (HTTP 409, `submission_received` or
+    /// `submission_conflict`) for the id this request carried. Anything else, including an answer for another id, a
+    /// request sent without an id, an unknown kind or a receipt that contradicts itself, is not recognised and returns
+    /// nil, so the 409 keeps the meaning it had before the id existed. The conversation the answer names is carried
+    /// as is: whether it is the conversation the press was posted for is the press's check, not the route's.
+    static func submissionAnswer(from data: Data, sentID: ChatSubmissionID?) -> JarvisChatClientError? {
+        guard let sentID, data.count <= 16 * 1024,
+              let body = try? JSONDecoder().decode(SubmissionAnswerBody.self, from: data),
+              sentID.matches(body.submissionId)
+        else { return nil }
+        switch body.code {
+        case "submission_conflict":
+            return .submissionConflict(sentID)
+        case "submission_received":
+            guard let rawKind = body.kind, let kind = ChatSubmissionReceipt.Kind(rawValue: rawKind),
+                  let sessionId = body.sessionId, validID(sessionId),
+                  let messageId = body.messageId, validID(messageId),
+                  let sourceTurnId = body.sourceTurnId, validID(sourceTurnId)
+            else { return nil }
+            if kind == .turn, sourceTurnId != messageId { return nil }
+            if let turnId = body.turnId, !(validID(turnId) && turnId == sourceTurnId) { return nil }
+            return .submissionReceived(ChatSubmissionReceipt(
+                submissionID: sentID, kind: kind, sessionID: sessionId, messageID: messageId,
+                sourceTurnID: sourceTurnId, turnID: body.turnId
+            ))
+        default:
+            return nil
+        }
     }
 
     private static func validUUID(_ value: String) -> Bool {
@@ -607,6 +784,7 @@ private struct SendTurnRequest: Encodable {
     let screenContext: String?
     let visualContext: ChatVisualContext?
     let draftRevision: Int?
+    let submissionId: String?
 }
 
 private struct PiFailureBody: Decodable {
@@ -614,9 +792,31 @@ private struct PiFailureBody: Decodable {
     let code: String?
 }
 
+private struct SubmissionAnswerBody: Decodable {
+    let code: String?
+    let submissionId: String?
+    let kind: String?
+    let sessionId: String?
+    let messageId: String?
+    let sourceTurnId: String?
+    let turnId: String?
+}
+
+private struct DraftAlreadySentBody: Decodable {
+    let code: String?
+    let draftRevision: Int?
+    let sentRevision: Int?
+    let messageId: String?
+    let sessionId: String?
+    let turnId: String?
+    let reason: String?
+    let currentRevision: Int?
+}
+
 private struct SteerTurnRequest: Encodable {
     let draftRevision: Int?
     let text: String
+    let submissionId: String?
 }
 
 private struct ActiveTurnsResponse: Decodable {

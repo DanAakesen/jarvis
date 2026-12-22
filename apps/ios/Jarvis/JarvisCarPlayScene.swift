@@ -888,7 +888,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             guard let self, self.voiceGeneration == generation else { return }
             Task {
                 if self.voice.connectionPresentationState == .lost { await self.voice.retryNow() }
-                else { await self.voice.retryIfNeeded() }
+                else { await self.voice.retryIfNeeded(requestedByDan: true) }
             }
         }
         retry.title = JarvisCarPlayPresentation.VoiceActionKind.retry.title

@@ -182,6 +182,21 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard let data = reply.data else { throw WatchFailure.failed }
         return try JSONDecoder().decode(T.self, from: data)
     }
+    /// The Workouts list. When the iPhone could not read Apple Health, what it did read is added to the last complete
+    /// list; `reliable` is false when there is no complete list to add it to.
+    func loadWorkouts() async throws -> (rows: [[String: JSONValue]], incomplete: Bool, reliable: Bool) {
+        let reply = try await request(.init(action: .workouts))
+        guard let data = reply.data else { throw WatchFailure.failed }
+        let rows = try JSONDecoder().decode([[String: JSONValue]].self, from: data)
+        let store = WatchSnapshotStore.appGroup()
+        guard reply.partial == true else {
+            try? store?.save(data, kind: .workouts)
+            return (rows, false, true)
+        }
+        let kept = store?.load(.workouts).flatMap { try? JSONDecoder().decode([[String: JSONValue]].self, from: $0) }
+        let merged = WatchTraining.keeping(kept ?? [], adding: rows, since: WatchTraining.listStart(now: Date()))
+        return (merged, true, kept != nil)
+    }
     func refresh() async {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return }
@@ -205,13 +220,16 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             if current != reachable { updateReachability() }
             if reachable && (first || dashboardError != nil || dashboard?.isCurrent(at: Date()) != true || snapshot?.isCurrent(at: Date()) != true) {
                 await refresh()
+            } else if reachable && snapshot?.trainingIncomplete == true {
+                // Ask again until the iPhone can read Apple Health and its uploaded rows.
+                await refreshHealth()
             }
             first = false
             do { try await Task.sleep(for: .seconds(15)) } catch { return }
             connecting = false
         }
     }
-    private func refreshHealth() async {
+    func refreshHealth() async {
         let epoch = cacheGeneration
         do {
             let value: WatchHealthSnapshot = try await load(.snapshot)
@@ -302,25 +320,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         var value = incoming
         if let old = snapshot {
             guard incoming.generatedAt >= old.generatedAt else { return }
-            // The Watch reads steps itself, so an older iPhone count must not roll them back.
-            value = value.keepingHigherSteps(from: old)
-            var retained = false
-            if value.steps == nil, let steps = old.steps {
-                value.steps = steps; value.hourlySteps = old.hourlySteps; value.stepsAt = old.stepsAt; retained = true
-            }
-            if value.stepGoal == nil, let v = old.stepGoal { value.stepGoal = v; retained = true }
-            if value.gym == nil, let v = old.gym { value.gym = v; retained = true }
-            if value.gymGoal == nil, let v = old.gymGoal { value.gymGoal = v; retained = true }
-            if value.runs == nil, let v = old.runs { value.runs = v; retained = true }
-            if value.runGoal == nil, let v = old.runGoal { value.runGoal = v; retained = true }
-            if value.dailyKcal == nil, let v = old.dailyKcal { value.dailyKcal = v; retained = true }
-            if value.weeklyKcal == nil, let v = old.weeklyKcal { value.weeklyKcal = v; retained = true }
-            if value.tasksToday == nil, let v = old.tasksToday { value.tasksToday = v; retained = true }
-            if retained {
-                value.generatedAt = old.generatedAt
-                value.dayStart = old.dayStart
-                value.weekStart = old.weekStart
-            }
+            value = incoming.retaining(old)
         }
         persist(value)
         WidgetCenter.shared.reloadAllTimelines()
@@ -363,6 +363,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             if let brief = old.brief, value.brief == nil || brief.generatedAt > value.brief!.generatedAt {
                 value.brief = brief
             }
+            // The Home briefing is replaced, never kept longer than the iPhone says: the copy handed over last wins.
+            value.homeBriefing = WatchHomeBriefing.newer(incoming.homeBriefing, old.homeBriefing)
             if retained { value.generatedAt = old.generatedAt }
         }
         guard let bounded = try? value.bounded(), let data = try? JSONEncoder().encode(bounded),

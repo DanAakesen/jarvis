@@ -248,8 +248,12 @@ public struct JarvisProactiveStatus: Codable, Equatable, Sendable {
     public let sources: [JarvisProactiveSourceStatus]
     public let background: PiBrainStatus?
 
+    private enum CodingKeys: String, CodingKey {
+        case paused, quietNow, nextSlotAt, lastRun, budget, sources, background
+    }
+
     public init(
-        paused: Bool, quietNow: Bool, nextSlotAt: String?, lastRun: JarvisProactiveRun?,
+        paused: Bool, quietNow: Bool = false, nextSlotAt: String?, lastRun: JarvisProactiveRun?,
         budget: JarvisProactiveBudget, sources: [JarvisProactiveSourceStatus],
         background: PiBrainStatus? = nil
     ) {
@@ -260,6 +264,17 @@ public struct JarvisProactiveStatus: Codable, Equatable, Sendable {
         self.budget = budget
         self.sources = sources
         self.background = background
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        paused = try container.decode(Bool.self, forKey: .paused)
+        quietNow = try container.decodeIfPresent(Bool.self, forKey: .quietNow) ?? false
+        nextSlotAt = try container.decodeIfPresent(String.self, forKey: .nextSlotAt)
+        lastRun = try container.decodeIfPresent(JarvisProactiveRun.self, forKey: .lastRun)
+        budget = try container.decode(JarvisProactiveBudget.self, forKey: .budget)
+        sources = try container.decode([JarvisProactiveSourceStatus].self, forKey: .sources)
+        background = try container.decodeIfPresent(PiBrainStatus.self, forKey: .background)
     }
 
     var isValid: Bool {
@@ -295,44 +310,199 @@ public struct JarvisProactiveToggle<ID: Codable & Hashable & Sendable>: Codable,
     }
 }
 
+/// Briefing and digest times, Danish local time, as `HH:MM`.
+public struct JarvisProactiveSchedule: Codable, Equatable, Sendable {
+    public struct Briefing: Codable, Equatable, Sendable {
+        public var morning: String
+        public var evening: String
+
+        public init(morning: String, evening: String) {
+            self.morning = morning
+            self.evening = evening
+        }
+    }
+
+    public var briefingTimes: Briefing
+    public var digestTimes: [String]
+
+    public init(briefingTimes: Briefing, digestTimes: [String]) {
+        self.briefingTimes = briefingTimes
+        self.digestTimes = digestTimes
+    }
+
+    public static let digestCountRange = 1...6
+
+    public static func isValidTime(_ value: String) -> Bool {
+        value.range(of: "^([01][0-9]|2[0-3]):[0-5][0-9]$", options: .regularExpression) != nil
+    }
+
+    /// Minutes after midnight for a valid `HH:MM`, nil otherwise.
+    public static func minutes(_ value: String) -> Int? {
+        guard isValidTime(value), let hours = Int(value.prefix(2)), let minutes = Int(value.suffix(2)) else { return nil }
+        return hours * 60 + minutes
+    }
+
+    public static func time(minutes: Int) -> String {
+        let clamped = min(max(minutes, 0), 24 * 60 - 1)
+        return String(format: "%02d:%02d", clamped / 60, clamped % 60)
+    }
+
+    /// The time a new digest slot starts at: an hour after the last one, never past 23:59. Nil when no valid slot is left.
+    public static func nextDigestTime(after values: [String]) -> String? {
+        guard values.count < digestCountRange.upperBound,
+              let last = values.last.flatMap(minutes(_:)), last < 24 * 60 - 1 else { return nil }
+        return time(minutes: min(last + 60, 24 * 60 - 1))
+    }
+
+    /// One to six strictly increasing times.
+    public static func isValidDigestList(_ values: [String]) -> Bool {
+        digestCountRange.contains(values.count) && values.allSatisfy(isValidTime)
+            && zip(values, values.dropFirst()).allSatisfy { $0 < $1 }
+    }
+
+    /// The morning briefing is strictly before the evening one; equal or reversed times are refused by the server.
+    public static func isValidBriefingOrder(morning: String, evening: String) -> Bool {
+        guard let first = minutes(morning), let second = minutes(evening) else { return false }
+        return first < second
+    }
+
+    public var isValid: Bool {
+        Self.isValidBriefingOrder(morning: briefingTimes.morning, evening: briefingTimes.evening)
+            && Self.isValidDigestList(digestTimes)
+    }
+
+    private enum CodingKeys: String, CodingKey { case briefingTimes, digestTimes }
+}
+
+/// What the stream counted today against the owner's X post allowance; `received` is nil when it could not be read.
+public struct JarvisXDailyPosts: Decodable, Equatable, Sendable {
+    public let utcDay: String?
+    public let received: Int?
+    public let cap: Int
+    public let remaining: Int?
+    public let pausedByCap: Bool
+}
+
+public enum JarvisXAllowance {
+    public static let range = 0...1_000
+}
+
+public enum JarvisXAllowanceWrite: Equatable, Sendable {
+    case saved(cap: Int, posts: JarvisXDailyPosts?)
+    case conflict(currentCap: Int?)
+}
+
+/// A news feed with its priority, as the server sends and accepts it (`newsFeedItems`).
+public struct JarvisNewsFeedItem: Codable, Equatable, Sendable {
+    public let url: String
+    public let priority: JarvisSourcePriority
+
+    public init(url: String, priority: JarvisSourcePriority) {
+        self.url = url
+        self.priority = priority
+    }
+}
+
 public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let paused: Bool
     public let monthlyBudgetDkk: Int
+    public let monthlyBudgetMaxDkk: Int
     public let backgroundTurnsPerDay: Int
     public let sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]
     public let categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public let suggestionScope: JarvisProactiveScope
     public let newsFeeds: [String]
+    /// `nil` when the server does not rank feeds, or sent a list that does not match `newsFeeds`: feeds are then
+    /// plain addresses and no priority is shown or sent.
+    public let newsFeedItems: [JarvisNewsFeedItem]?
     public let brainInstructions: String?
     public let revision: String
     public let preferences: [String]
+    /// Owner controls the deployed backend may not send yet. `nil` means "not offered", never zero or off.
+    public let dailyOutreachLimit: Int?
+    public let dailyXWatchChecksLimit: Int?
+    public let repositoryEvents: Bool?
+    public let schedule: JarvisProactiveSchedule?
+    /// Read-only here: saved by its own guarded write (`JarvisProactiveClient.updateXDailyPostCap`).
+    public internal(set) var xDailyPostCap: Int?
+    public internal(set) var xDailyPosts: JarvisXDailyPosts?
+
+    private enum CodingKeys: String, CodingKey {
+        case paused, monthlyBudgetDkk, monthlyBudgetMaxDkk, backgroundTurnsPerDay
+        case sources, categories, suggestionScope, newsFeeds, newsFeedItems, brainInstructions, revision, preferences
+        case dailyOutreachLimit, dailyXWatchChecksLimit, repositoryEvents, schedule
+        case xDailyPostCap, xDailyPosts
+    }
 
     public init(
         paused: Bool = false,
         monthlyBudgetDkk: Int = 50,
+        monthlyBudgetMaxDkk: Int = JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk,
         backgroundTurnsPerDay: Int = 12,
         sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]? = nil,
         categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
         suggestionScope: JarvisProactiveScope = .all,
         newsFeeds: [String] = [],
+        newsFeedItems: [JarvisNewsFeedItem]? = nil,
         brainInstructions: String? = nil,
         revision: String = String(repeating: "a", count: 64),
-        preferences: [String] = []
+        preferences: [String] = [],
+        dailyOutreachLimit: Int? = nil,
+        dailyXWatchChecksLimit: Int? = nil,
+        repositoryEvents: Bool? = nil,
+        schedule: JarvisProactiveSchedule? = nil,
+        xDailyPostCap: Int? = nil,
+        xDailyPosts: JarvisXDailyPosts? = nil
     ) {
+        self.dailyOutreachLimit = dailyOutreachLimit
+        self.dailyXWatchChecksLimit = dailyXWatchChecksLimit
+        self.repositoryEvents = repositoryEvents
+        self.schedule = schedule
+        self.xDailyPostCap = xDailyPostCap
+        self.xDailyPosts = xDailyPosts
         self.paused = paused
         self.monthlyBudgetDkk = monthlyBudgetDkk
+        self.monthlyBudgetMaxDkk = monthlyBudgetMaxDkk
         self.backgroundTurnsPerDay = backgroundTurnsPerDay
         self.sources = sources ?? JarvisProactiveSourceID.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
         self.categories = categories ?? JarvisProactiveCategory.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
         self.suggestionScope = suggestionScope
         self.newsFeeds = newsFeeds
+        self.newsFeedItems = newsFeedItems
         self.brainInstructions = brainInstructions
         self.revision = revision
         self.preferences = preferences
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        paused = try container.decode(Bool.self, forKey: .paused)
+        monthlyBudgetDkk = try container.decode(Int.self, forKey: .monthlyBudgetDkk)
+        monthlyBudgetMaxDkk = try container.decodeIfPresent(Int.self, forKey: .monthlyBudgetMaxDkk)
+            ?? JarvisProactiveLimits.defaultMonthlyBudgetMaxDkk
+        backgroundTurnsPerDay = try container.decode(Int.self, forKey: .backgroundTurnsPerDay)
+        sources = try container.decode([JarvisProactiveToggle<JarvisProactiveSourceID>].self, forKey: .sources)
+        categories = try container.decode([JarvisProactiveToggle<JarvisProactiveCategory>].self, forKey: .categories)
+        suggestionScope = try container.decode(JarvisProactiveScope.self, forKey: .suggestionScope)
+        let feeds = try container.decode([String].self, forKey: .newsFeeds)
+        newsFeeds = feeds
+        let items = try? container.decodeIfPresent([JarvisNewsFeedItem].self, forKey: .newsFeedItems)
+        newsFeedItems = items.flatMap { $0.map(\.url) == feeds ? $0 : nil }
+        brainInstructions = try container.decodeIfPresent(String.self, forKey: .brainInstructions)
+        revision = try container.decode(String.self, forKey: .revision)
+        preferences = try container.decode([String].self, forKey: .preferences)
+        // Optional owner controls decode leniently: a malformed one is "not offered", not a failed settings read.
+        dailyOutreachLimit = try? container.decodeIfPresent(Int.self, forKey: .dailyOutreachLimit)
+        dailyXWatchChecksLimit = try? container.decodeIfPresent(Int.self, forKey: .dailyXWatchChecksLimit)
+        repositoryEvents = try? container.decodeIfPresent(Bool.self, forKey: .repositoryEvents)
+        schedule = (try? container.decodeIfPresent(JarvisProactiveSchedule.self, forKey: .schedule)).flatMap { $0.isValid ? $0 : nil }
+        xDailyPostCap = try? container.decodeIfPresent(Int.self, forKey: .xDailyPostCap)
+        xDailyPosts = try? container.decodeIfPresent(JarvisXDailyPosts.self, forKey: .xDailyPosts)
+    }
+
     var isValid: Bool {
-        JarvisProactiveLimits.budgetRange.contains(monthlyBudgetDkk)
+        monthlyBudgetMaxDkk >= 0
+            && JarvisProactiveLimits.budgetRange(max: monthlyBudgetMaxDkk).contains(monthlyBudgetDkk)
             && JarvisProactiveLimits.backgroundTurnsRange.contains(backgroundTurnsPerDay)
             && sources.count == JarvisProactiveSourceID.allCases.count
             && Set(sources.map(\.id)).count == sources.count
@@ -346,13 +516,26 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
 }
 
 public enum JarvisProactiveLimits {
-    public static let budgetRange = 0...100
+    public static let defaultMonthlyBudgetMaxDkk = 100
+    public static let budgetRange = 0...defaultMonthlyBudgetMaxDkk
+    public static func budgetRange(max: Int) -> ClosedRange<Int> { 0...Swift.max(0, max) }
     public static let brainInstructionsLength = 16_000
     public static let preferenceCount = 12
     public static let preferenceLength = 300
     public static let feedCount = 10
     public static let feedLength = 300
     public static let backgroundTurnsRange = 1...30
+}
+
+/// Only the schedule parts that changed.
+public struct JarvisProactiveSchedulePatch: Encodable, Equatable, Sendable {
+    public var briefingTimes: JarvisProactiveSchedule.Briefing?
+    public var digestTimes: [String]?
+
+    public init(briefingTimes: JarvisProactiveSchedule.Briefing? = nil, digestTimes: [String]? = nil) {
+        self.briefingTimes = briefingTimes
+        self.digestTimes = digestTimes
+    }
 }
 
 /// Only the fields that changed. Fields left `nil` are not sent, so the backend keeps its values.
@@ -364,7 +547,13 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]?
     public var suggestionScope: JarvisProactiveScope?
     public var newsFeeds: [String]?
+    /// Sent instead of `newsFeeds` when the server ranks feeds: the server rejects both in one write.
+    public var newsFeedItems: [JarvisNewsFeedItem]?
     public var brainInstructions: String?
+    public var dailyOutreachLimit: Int?
+    public var dailyXWatchChecksLimit: Int?
+    public var repositoryEvents: Bool?
+    public var schedule: JarvisProactiveSchedulePatch?
     public let expectedRevision: String
 
     public init(
@@ -375,9 +564,18 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
         categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
         suggestionScope: JarvisProactiveScope? = nil,
         newsFeeds: [String]? = nil,
+        newsFeedItems: [JarvisNewsFeedItem]? = nil,
         brainInstructions: String? = nil,
+        dailyOutreachLimit: Int? = nil,
+        dailyXWatchChecksLimit: Int? = nil,
+        repositoryEvents: Bool? = nil,
+        schedule: JarvisProactiveSchedulePatch? = nil,
         expectedRevision: String
     ) {
+        self.dailyOutreachLimit = dailyOutreachLimit
+        self.dailyXWatchChecksLimit = dailyXWatchChecksLimit
+        self.repositoryEvents = repositoryEvents
+        self.schedule = schedule
         self.paused = paused
         self.monthlyBudgetDkk = monthlyBudgetDkk
         self.backgroundTurnsPerDay = backgroundTurnsPerDay
@@ -385,13 +583,16 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
         self.categories = categories
         self.suggestionScope = suggestionScope
         self.newsFeeds = newsFeeds
+        self.newsFeedItems = newsFeedItems
         self.brainInstructions = brainInstructions
         self.expectedRevision = expectedRevision
     }
 
     public var isEmpty: Bool {
         paused == nil && monthlyBudgetDkk == nil && sources == nil && categories == nil
-            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && brainInstructions == nil
+            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && newsFeedItems == nil
+            && brainInstructions == nil
+            && dailyOutreachLimit == nil && dailyXWatchChecksLimit == nil && repositoryEvents == nil && schedule == nil
     }
 }
 
@@ -401,6 +602,9 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
     case invalidFeed
     case tooManyFeeds
     case tooManyPreferences
+    case dailyLimitOutOfRange
+    case invalidScheduleTime
+    case briefingOrder
 
     public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
@@ -408,6 +612,9 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
         case .invalidBrainInstructions: .editorIssueBrainInstructions
         case .invalidFeed, .tooManyFeeds: .editorIssueFeeds
         case .tooManyPreferences: .editorIssuePreferences
+        case .dailyLimitOutOfRange: .editorIssueDailyLimit
+        case .invalidScheduleTime: .editorIssueScheduleTime
+        case .briefingOrder: .editorIssueBriefingOrder
         }
     }
 }
@@ -415,28 +622,66 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
 /// The values being edited. Budget and feeds stay as text while typing and are checked before they are saved.
 public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     public var budgetText: String
+    public let monthlyBudgetMaxDkk: Int
     public var backgroundTurnsPerDay: Int
     public var sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public var scope: JarvisProactiveScope
     public var feedsText: String
+    /// Priorities other than Normal, by feed address. Only used when the server ranks feeds.
+    public private(set) var feedPriorities: [String: JarvisSourcePriority]
+    public let ranksFeeds: Bool
     public var brainInstructions: String?
     public var preferences: [String]
+    /// `nil` while the backend does not offer the control; a control is never invented.
+    public var dailyOutreachLimit: Int?
+    public var dailyXWatchChecksLimit: Int?
+    public var repositoryEvents: Bool?
+    public var briefingMorning: String?
+    public var briefingEvening: String?
+    public var digestTimes: [String]?
+
+    public static let dailyLimitRange = 0...24
 
     public init(_ settings: JarvisProactiveConfig) {
+        dailyOutreachLimit = settings.dailyOutreachLimit
+        dailyXWatchChecksLimit = settings.dailyXWatchChecksLimit
+        repositoryEvents = settings.repositoryEvents
+        briefingMorning = settings.schedule?.briefingTimes.morning
+        briefingEvening = settings.schedule?.briefingTimes.evening
+        digestTimes = settings.schedule?.digestTimes
         budgetText = String(settings.monthlyBudgetDkk)
+        monthlyBudgetMaxDkk = settings.monthlyBudgetMaxDkk
         backgroundTurnsPerDay = settings.backgroundTurnsPerDay
         sources = settings.sources
         categories = settings.categories
         scope = settings.suggestionScope
         feedsText = settings.newsFeeds.joined(separator: "\n")
+        ranksFeeds = settings.newsFeedItems != nil
+        feedPriorities = Dictionary(
+            (settings.newsFeedItems ?? []).filter { $0.priority != .normal }.map { (Self.feedKey($0.url), $0.priority) },
+            uniquingKeysWith: { first, _ in first }
+        )
         brainInstructions = settings.brainInstructions
         preferences = settings.preferences
     }
 
+    public var budgetRange: ClosedRange<Int> {
+        JarvisProactiveLimits.budgetRange(max: monthlyBudgetMaxDkk)
+    }
+
     public var budget: Int? {
-        let trimmed = budgetText.trimmingCharacters(in: .whitespaces)
-        guard let value = Int(trimmed), JarvisProactiveLimits.budgetRange.contains(value) else { return nil }
+        Self.parseWholeBudget(budgetText, max: monthlyBudgetMaxDkk)
+    }
+
+    public static func parseWholeBudget(_ raw: String, max: Int) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+              let value = Int(trimmed),
+              JarvisProactiveLimits.budgetRange(max: max).contains(value) else {
+            return nil
+        }
         return value
     }
 
@@ -444,6 +689,62 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         feedsText.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+
+    /// The address the backend treats as the feed's identity: lower-case scheme and host, no fragment, an empty path as
+    /// `/`. Two spellings of one address share one priority, as they do on the server.
+    public static func feedKey(_ value: String) -> String {
+        guard var components = URLComponents(string: value) else { return value }
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        components.fragment = nil
+        if components.path.isEmpty { components.path = "/" }
+        return components.string ?? value
+    }
+
+    /// Priorities are stored by `feedKey`, so look them up and change them through these two functions.
+    public func feedPriority(for feed: String) -> JarvisSourcePriority { feedPriorities[Self.feedKey(feed)] ?? .normal }
+
+    public mutating func setFeedPriority(_ priority: JarvisSourcePriority, for feed: String) {
+        guard ranksFeeds else { return }
+        let key = Self.feedKey(feed)
+        if priority == .normal { feedPriorities[key] = nil } else { feedPriorities[key] = priority }
+    }
+
+    public mutating func addFeed(_ feed: String) {
+        feedsText = (feeds + [feed]).joined(separator: "\n")
+    }
+
+    public mutating func removeFeed(at index: Int) {
+        var current = feeds
+        guard current.indices.contains(index) else { return }
+        let removed = current.remove(at: index)
+        feedsText = current.joined(separator: "\n")
+        let key = Self.feedKey(removed)
+        if !current.contains(where: { Self.feedKey($0) == key }) { feedPriorities[key] = nil }
+    }
+
+    /// Adopts another draft's feed list and priorities; priorities are kept only where this server ranks feeds.
+    fileprivate mutating func takeFeeds(from other: JarvisProactiveSettingsDraft) {
+        feedsText = other.feedsText
+        feedPriorities = ranksFeeds ? other.feedPriorities : [:]
+    }
+
+    /// Every feed with its priority, in order, each address once: the server refuses a ranked list that names one
+    /// address twice, and a repeated address has one priority.
+    var feedItems: [JarvisNewsFeedItem] {
+        var seen = Set<String>()
+        return feeds.filter { seen.insert(Self.feedKey($0)).inserted }
+            .map { JarvisNewsFeedItem(url: $0, priority: feedPriority(for: $0)) }
+    }
+
+    /// Whether the feed list as typed differs from the server's, comparing addresses the way the server does so a
+    /// repeated or differently spelled address on the server does not read as an edit.
+    private func feedsDiffer(from settings: JarvisProactiveConfig) -> Bool {
+        let mine = feeds.map { ($0, feedPriority(for: $0)) }
+        let theirs = (settings.newsFeedItems ?? []).map { ($0.url, $0.priority) }
+        guard mine.count == theirs.count else { return true }
+        return zip(mine, theirs).contains { Self.feedKey($0.0) != Self.feedKey($1.0) || $0.1 != $1.1 }
     }
 
     static func isValidFeed(_ value: String) -> Bool {
@@ -464,6 +765,16 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if feeds.count > JarvisProactiveLimits.feedCount { result.append(.tooManyFeeds) }
         if !feeds.allSatisfy(Self.isValidFeed) { result.append(.invalidFeed) }
         if preferences.count > JarvisProactiveLimits.preferenceCount { result.append(.tooManyPreferences) }
+        let limits = [dailyOutreachLimit, dailyXWatchChecksLimit].compactMap { $0 }
+        if !limits.allSatisfy({ Self.dailyLimitRange.contains($0) }) { result.append(.dailyLimitOutOfRange) }
+        let briefings = [briefingMorning, briefingEvening].compactMap { $0 }
+        let digestValid = digestTimes.map(JarvisProactiveSchedule.isValidDigestList) ?? true
+        let briefingsValid = briefings.allSatisfy(JarvisProactiveSchedule.isValidTime)
+        if !briefingsValid || !digestValid { result.append(.invalidScheduleTime) }
+        if briefingsValid, let morning = briefingMorning, let evening = briefingEvening,
+           !JarvisProactiveSchedule.isValidBriefingOrder(morning: morning, evening: evening) {
+            result.append(.briefingOrder)
+        }
         return result
     }
 
@@ -486,8 +797,24 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         }
         if !changedCategories.isEmpty { patch.categories = changedCategories }
         if scope != settings.suggestionScope { patch.suggestionScope = scope }
-        if feeds != settings.newsFeeds { patch.newsFeeds = feeds }
+        if ranksFeeds {
+            if feedsDiffer(from: settings) { patch.newsFeedItems = feedItems }
+        } else if feeds != settings.newsFeeds {
+            patch.newsFeeds = feeds
+        }
         if brainInstructions != settings.brainInstructions { patch.brainInstructions = brainInstructions }
+        if let limit = dailyOutreachLimit, limit != settings.dailyOutreachLimit { patch.dailyOutreachLimit = limit }
+        if let limit = dailyXWatchChecksLimit, limit != settings.dailyXWatchChecksLimit {
+            patch.dailyXWatchChecksLimit = limit
+        }
+        if let enabled = repositoryEvents, enabled != settings.repositoryEvents { patch.repositoryEvents = enabled }
+        var schedule = JarvisProactiveSchedulePatch()
+        if let morning = briefingMorning, let evening = briefingEvening,
+           morning != settings.schedule?.briefingTimes.morning || evening != settings.schedule?.briefingTimes.evening {
+            schedule.briefingTimes = .init(morning: morning, evening: evening)
+        }
+        if let digestTimes, digestTimes != settings.schedule?.digestTimes { schedule.digestTimes = digestTimes }
+        if schedule != JarvisProactiveSchedulePatch() { patch.schedule = schedule }
         return patch
     }
 }
@@ -504,6 +831,7 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
     public private(set) var saved: JarvisProactiveConfig
     public var draft: JarvisProactiveSettingsDraft
     public private(set) var state: JarvisProactiveSaveState = .idle
+    private var sentDraft: JarvisProactiveSettingsDraft?
 
     public init(settings: JarvisProactiveConfig) {
         saved = settings
@@ -511,66 +839,284 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
     }
 
     public var isDirty: Bool { draft != JarvisProactiveSettingsDraft(saved) }
-    public var canConfirm: Bool { state != .saving && draft.isValid && isDirty }
+    /// True when the draft is valid and produces a non-empty patch against `saved`.
+    public var hasPendingPatch: Bool {
+        guard let patch = draft.patch(from: saved) else { return false }
+        return !patch.isEmpty
+    }
+    public var isFailed: Bool {
+        if case .failed = state { return true }
+        return false
+    }
+    public var canConfirm: Bool { state != .saving && hasPendingPatch }
     public var canRetry: Bool {
-        if case .failed = state { return draft.isValid }
+        if case .failed = state { return hasPendingPatch }
         return false
     }
 
-    /// Starts a save. Returns the patch to send, or `nil` when there is nothing valid to save.
+    /// Starts a save. Captures the sent snapshot so edits made while the request is in flight can be preserved
+    /// when `saveSucceeded(_:)` adopts the server response.
     public mutating func beginSave() -> JarvisProactiveSettingsPatch? {
         guard state != .saving, let patch = draft.patch(from: saved), !patch.isEmpty else { return nil }
+        sentDraft = draft
         state = .saving
         return patch
     }
 
+    /// Adopts the server's saved response and rebases only edits made since `beginSave()` captured the sent snapshot.
     public mutating func saveSucceeded(_ settings: JarvisProactiveConfig) {
-        saved = settings
-        draft = JarvisProactiveSettingsDraft(settings)
-        state = .saved
+        let baseline = sentDraft ?? JarvisProactiveSettingsDraft(saved)
+        let merged = Self.merge(draft: draft, since: baseline, onto: settings, yielding: [])
+        sentDraft = nil
+        saved = carryingGuarded(settings)
+        draft = merged
+        state = (merged == JarvisProactiveSettingsDraft(settings)) ? .saved : .idle
+    }
+
+    /// The ordinary settings write does not own the X allowance: its response omits it, so the held allowance stays.
+    private func carryingGuarded(_ settings: JarvisProactiveConfig) -> JarvisProactiveConfig {
+        var adopted = settings
+        adopted.xDailyPostCap = saved.xDailyPostCap
+        adopted.xDailyPosts = saved.xDailyPosts
+        return adopted
+    }
+
+    /// Adopts the result of a guarded X allowance write without touching the draft.
+    public mutating func adoptGuarded(xCap: Int? = nil, xPosts: JarvisXDailyPosts? = nil) {
+        if let xCap {
+            saved.xDailyPostCap = xCap
+            saved.xDailyPosts = xPosts
+        }
     }
 
     public mutating func saveFailed(_ error: Error) {
+        sentDraft = nil
         state = .failed(JarvisInsightsFailure(error))
     }
 
-    /// After a conflict: adopt the newer saved values and revision but keep what was typed.
-    public mutating func rebase(onto settings: JarvisProactiveConfig) {
+    /// Clears a previous failure before an explicit retry or a new user edit.
+    public mutating func clearFailure() {
+        if case .failed = state { state = .idle }
+    }
+
+    /// The settings the owner changed here that someone else changed to a different value since `saved` was read.
+    /// Edits to other fields never conflict; they merge.
+    public func conflicts(with settings: JarvisProactiveConfig) -> [JarvisProactiveSettingsField] {
         let prior = JarvisProactiveSettingsDraft(saved)
-        var merged = JarvisProactiveSettingsDraft(settings)
-        if draft.budgetText != prior.budgetText { merged.budgetText = draft.budgetText }
-        if draft.backgroundTurnsPerDay != prior.backgroundTurnsPerDay { merged.backgroundTurnsPerDay = draft.backgroundTurnsPerDay }
-        if draft.scope != prior.scope { merged.scope = draft.scope }
-        if draft.feedsText != prior.feedsText { merged.feedsText = draft.feedsText }
-        if draft.brainInstructions != prior.brainInstructions { merged.brainInstructions = draft.brainInstructions }
-        for index in merged.sources.indices {
-            let id = merged.sources[index].id
-            if let edited = draft.sources.first(where: { $0.id == id }),
-               edited != prior.sources.first(where: { $0.id == id }) { merged.sources[index] = edited }
-        }
-        for index in merged.categories.indices {
-            let id = merged.categories[index].id
-            if let edited = draft.categories.first(where: { $0.id == id }),
-               edited != prior.categories.first(where: { $0.id == id }) { merged.categories[index] = edited }
-        }
+        let remote = JarvisProactiveSettingsDraft(settings)
+        let mine = Set(Self.differences(prior, draft))
+        let theirs = Set(Self.differences(prior, remote))
+        return Self.differences(draft, remote).filter { mine.contains($0) && theirs.contains($0) }
+    }
+
+    /// After a conflict or reload: adopt the newer saved values and revision while keeping unsaved edits. A field
+    /// listed in `yielding` takes the newer value instead of the owner's; every other edit is kept.
+    public mutating func rebase(onto settings: JarvisProactiveConfig, yielding: [JarvisProactiveSettingsField] = []) {
+        let prior = JarvisProactiveSettingsDraft(saved)
+        let merged = Self.merge(draft: draft, since: prior, onto: settings, yielding: Set(yielding))
         saved = settings
         draft = merged
         if case .failed(.conflict) = state { state = .idle }
     }
 
     public mutating func discard() {
+        sentDraft = nil
         draft = JarvisProactiveSettingsDraft(saved)
         state = .idle
     }
+
+    /// The fields whose values differ, in a fixed order.
+    private static func differences(
+        _ lhs: JarvisProactiveSettingsDraft, _ rhs: JarvisProactiveSettingsDraft
+    ) -> [JarvisProactiveSettingsField] {
+        var result: [JarvisProactiveSettingsField] = []
+        if lhs.budgetText != rhs.budgetText { result.append(.budget) }
+        if lhs.backgroundTurnsPerDay != rhs.backgroundTurnsPerDay { result.append(.turns) }
+        if lhs.scope != rhs.scope { result.append(.scope) }
+        if lhs.feedsText != rhs.feedsText || lhs.feedPriorities != rhs.feedPriorities { result.append(.feeds) }
+        if lhs.brainInstructions != rhs.brainInstructions { result.append(.brainInstructions) }
+        if lhs.dailyOutreachLimit != rhs.dailyOutreachLimit { result.append(.outreachLimit) }
+        if lhs.dailyXWatchChecksLimit != rhs.dailyXWatchChecksLimit { result.append(.xChecksLimit) }
+        if lhs.repositoryEvents != rhs.repositoryEvents { result.append(.repositoryEvents) }
+        if lhs.briefingMorning != rhs.briefingMorning { result.append(.morning) }
+        if lhs.briefingEvening != rhs.briefingEvening { result.append(.evening) }
+        if lhs.digestTimes != rhs.digestTimes { result.append(.digestTimes) }
+        for source in JarvisProactiveSourceID.allCases
+        where lhs.sources.first(where: { $0.id == source }) != rhs.sources.first(where: { $0.id == source }) {
+            result.append(.source(source))
+        }
+        for category in JarvisProactiveCategory.allCases
+        where lhs.categories.first(where: { $0.id == category }) != rhs.categories.first(where: { $0.id == category }) {
+            result.append(.category(category))
+        }
+        return result
+    }
+
+    private static func merge(
+        draft: JarvisProactiveSettingsDraft,
+        since baseline: JarvisProactiveSettingsDraft,
+        onto settings: JarvisProactiveConfig,
+        yielding: Set<JarvisProactiveSettingsField>
+    ) -> JarvisProactiveSettingsDraft {
+        var merged = JarvisProactiveSettingsDraft(settings)
+        let edited = Set(differences(baseline, draft)).subtracting(yielding)
+        if edited.contains(.budget) { merged.budgetText = draft.budgetText }
+        if edited.contains(.turns) { merged.backgroundTurnsPerDay = draft.backgroundTurnsPerDay }
+        if edited.contains(.scope) { merged.scope = draft.scope }
+        if edited.contains(.feeds) { merged.takeFeeds(from: draft) }
+        if edited.contains(.brainInstructions) { merged.brainInstructions = draft.brainInstructions }
+        if edited.contains(.outreachLimit) { merged.dailyOutreachLimit = draft.dailyOutreachLimit }
+        if edited.contains(.xChecksLimit) { merged.dailyXWatchChecksLimit = draft.dailyXWatchChecksLimit }
+        if edited.contains(.repositoryEvents) { merged.repositoryEvents = draft.repositoryEvents }
+        if edited.contains(.morning) { merged.briefingMorning = draft.briefingMorning }
+        if edited.contains(.evening) { merged.briefingEvening = draft.briefingEvening }
+        if edited.contains(.digestTimes) { merged.digestTimes = draft.digestTimes }
+        for index in merged.sources.indices {
+            let id = merged.sources[index].id
+            if edited.contains(.source(id)), let mine = draft.sources.first(where: { $0.id == id }) {
+                merged.sources[index] = mine
+            }
+        }
+        for index in merged.categories.indices {
+            let id = merged.categories[index].id
+            if edited.contains(.category(id)), let mine = draft.categories.first(where: { $0.id == id }) {
+                merged.categories[index] = mine
+            }
+        }
+        return merged
+    }
+}
+
+/// One setting of the Proactive Settings draft, named so a clash with a remote change can be listed.
+public enum JarvisProactiveSettingsField: Hashable, Sendable {
+    case budget, turns, scope, feeds, brainInstructions
+    case outreachLimit, xChecksLimit, repositoryEvents
+    case morning, evening, digestTimes
+    case source(JarvisProactiveSourceID)
+    case category(JarvisProactiveCategory)
 }
 
 public enum JarvisProactiveStatusLine: Equatable, Sendable {
     case checking
     case off
     case unavailable
-    case quietHours(next: Date?)
     case nextCheck(Date)
     case none
+}
+
+/// What a finding thumb says about the vote of the message the finding was sent as, and so what the write is protected by.
+public enum JarvisLinkedVoteGuard: Equatable, Sendable {
+    /// Nothing is sent: only for a server independently confirmed to keep no revisions.
+    case unguarded
+    /// The vote must still carry this revision.
+    case revision(String)
+    /// A literal JSON `null`: the lookup confirmed that no message is linked, so the write is refused if one has appeared.
+    case absent
+}
+
+/// What the exact single-item read says about the vote of the message a finding was sent as (`outreachRevision`).
+public enum JarvisFindingLink: Equatable, Sendable {
+    /// A message is linked and its vote carries this revision (64 hex).
+    case linked(String)
+    /// An explicit `null`: the server confirmed that no message is linked.
+    case unlinked
+    /// The server did not say: the field is missing, malformed or flagged unavailable. Never read as unlinked.
+    case unknown
+
+    init(body: Data) {
+        guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { self = .unknown; return }
+        if (object["outreachRevisionUnavailable"] as? Bool) == true { self = .unknown; return }
+        guard let value = object["outreachRevision"] else { self = .unknown; return }
+        if value is NSNull { self = .unlinked; return }
+        if let revision = value as? String, Self.isRevision(revision) { self = .linked(revision) } else { self = .unknown }
+    }
+
+    private static func isRevision(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+}
+
+/// A finding thumb the backend saved on the finding but could not mirror onto the message it was sent as, with what the
+/// finding and that message held when the thumb was given. A retry is judged against this, never replayed blind.
+public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
+    /// A linked message as the phone showed it when the thumb was given.
+    public struct LinkedState: Equatable, Sendable {
+        public let rating: String?
+        public let note: String
+        public let ratedAt: String?
+        /// The server's revision of the vote then, when it supplied one.
+        public let revision: String?
+        /// When the message was created: the newest linked message is the one the server orders a finding thumb by.
+        public let createdAt: String
+
+        init(_ record: JarvisOutreachRecord) {
+            rating = record.rating
+            note = record.ratingNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            ratedAt = record.ratedAt
+            revision = record.revision
+            createdAt = record.createdAt
+        }
+
+        /// Whether `record` is this state still. A rated time the phone never knew (a partial save it laid over) cannot
+        /// prove a change, so only a known one is compared.
+        func isStill(_ record: JarvisOutreachRecord) -> Bool {
+            let now = LinkedState(record)
+            return now.rating == rating && now.note == note && (ratedAt == nil || now.ratedAt == ratedAt)
+        }
+    }
+
+    public let up: Bool
+    /// The linked messages as the server held them just before the thumb was first sent (a fresh read, never the phone's
+    /// list); nil when that read failed, so the baseline is unknown and a retry may only touch messages that carry no rating.
+    public let linkedBefore: [String: LinkedState]?
+
+    /// The first send carried a revision, so a retry must carry one too and is never sent without.
+    public let guarded: Bool
+
+    /// The revision the owner's list displayed for the newest linked message, when it showed one. It authorizes the write
+    /// instead of the revision read just before it, so a vote made elsewhere in between is never adopted.
+    public let displayedRevision: String?
+
+    /// The first send carried `null`: the lookup confirmed that no message was linked, so a retry must carry `null` too.
+    public let absent: Bool
+
+    public init(
+        up: Bool, linked: [JarvisOutreachRecord]?, guarded: Bool = false, displayedRevision: String? = nil, absent: Bool = false
+    ) {
+        self.up = up
+        self.displayedRevision = displayedRevision
+        self.absent = absent
+        let before = linked.map { Dictionary($0.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first }) }
+        linkedBefore = before
+        self.guarded = guarded || absent || (displayedRevision ?? Self.newestRevision(before)) != nil
+    }
+
+    /// The same thumb judged against a fresher read. The displayed revision is dropped: a retry has just been checked
+    /// against the baseline, so the revision just read stands for the vote it still is.
+    func settingLinked(_ linked: [JarvisOutreachRecord]?) -> JarvisUnconfirmedFindingThumb {
+        JarvisUnconfirmedFindingThumb(up: up, linked: linked, guarded: guarded, absent: absent)
+    }
+
+    /// The protection a send of this thumb carries: `null` when it was first sent as unlinked, otherwise the revision.
+    var linkedVote: JarvisLinkedVoteGuard {
+        if absent { return .absent }
+        return expectedRevision.map { .revision($0) } ?? .unguarded
+    }
+
+    /// The revision to send with the finding's thumb: the displayed one, otherwise that of the newest linked message (the
+    /// one the server orders the write by) when the server supplied one. With none known, or several whose newest cannot
+    /// be told apart, no single vote orders the write, so none is sent.
+    var expectedRevision: String? { displayedRevision ?? Self.newestRevision(linkedBefore) }
+
+    private static func newestRevision(_ linked: [String: LinkedState]?) -> String? {
+        guard let linked, !linked.isEmpty else { return nil }
+        let states = Array(linked.values)
+        guard let index = JarvisProactiveLogic.newestIndex(createdAt: states.map(\.createdAt)) else { return nil }
+        return states[index].revision
+    }
+
+    var feedback: String { up ? "useful" : "wrong" }
+    var rating: String { up ? "up" : "down" }
 }
 
 public enum JarvisProactiveLogic {
@@ -583,15 +1129,120 @@ public enum JarvisProactiveLogic {
         guard background.allowsProactiveWakes else { return .off }
         if status.lastRun?.status == .running { return .checking }
         let next = status.nextSlotAt.flatMap(JarvisInsightsDates.parse)
-        if status.quietNow { return .quietHours(next: next) }
         if let next { return .nextCheck(next) }
         return .none
+    }
+
+    /// The next check is a real instant (`nextSlotAt`), so it reads on the phone's own clock like on Windows: a clock
+    /// time on the phone's current day, otherwise with its date. The 07:00 and 18:00 Copenhagen slots are the server's
+    /// schedule; only how an instant is shown follows the device.
+    public static func nextCheckText(
+        _ date: Date, language: JarvisAppLanguage, calendar: Calendar = .current, now: Date = Date()
+    ) -> String {
+        JarvisInsightsDates.moment(date, language: language, calendar: calendar, now: now)
     }
 
     /// "Check now" is refused by the backend while paused or out of budget, so the button follows suit.
     public static func canCheckNow(_ status: JarvisProactiveStatus) -> Bool {
         !status.paused && status.background?.allowsProactiveWakes == true
             && status.budget.state != .exhausted && status.lastRun?.status != .running
+    }
+
+    /// What a finding thumb whose linked message was not confirmed (503 `linked_feedback_unavailable`) may do on an
+    /// explicit retry, judged from a fresh read of the finding and of the message(s) it was sent as. Only `.replay` sends
+    /// anything; every other answer leaves the newer state alone.
+    public enum LinkedThumbDecision: Equatable, Sendable {
+        /// Both records still hold what they held when the thumb was given: send the same request again.
+        case replay
+        /// Every linked message already carries the thumb: the mirror happened, so there is nothing to send.
+        case alreadySynced
+        /// The finding or a linked message was changed by another device since: the newer state wins.
+        case superseded
+        /// The finding, or the message it was sent as, is no longer there.
+        case missing
+    }
+
+    /// Decides a retry of a finding thumb whose linked message was not confirmed. The finding must still carry the thumb
+    /// that was given. Each linked message that does not carry it yet must still be exactly as the server held it right
+    /// after the mirror failed (rating, note and rated time, which tells a vote flipped and flipped back); a message not
+    /// seen then, or any message when that read failed, must hold no rating at all. A newer state anywhere means no
+    /// replay, so a remote vote or note on the message is never overwritten by a stale retry.
+    public static func linkedThumbDecision(
+        pending: JarvisUnconfirmedFindingThumb, finding: JarvisProactiveItem?, linked: [JarvisOutreachRecord]
+    ) -> LinkedThumbDecision {
+        guard let finding else { return .missing }
+        guard finding.feedback == pending.feedback else { return .superseded }
+        guard let before = pending.linkedBefore else {
+            // No baseline: only a message with no rating of its own is known to be safe to write to.
+            if linked.isEmpty { return .missing }
+            let behind = linked.filter { $0.rating != pending.rating }
+            if behind.isEmpty { return .alreadySynced }
+            return behind.contains { $0.rating != nil } ? .superseded : .replay
+        }
+        if linked.isEmpty { return before.isEmpty ? .replay : .missing }
+        if before.keys.contains(where: { id in !linked.contains { $0.id == id } }) { return .missing }
+        let behind = linked.filter { $0.rating != pending.rating }
+        if behind.isEmpty { return .alreadySynced }
+        for record in behind {
+            if let base = before[record.id] {
+                guard base.isStill(record) else { return .superseded }
+            } else if record.rating != nil {
+                return .superseded
+            }
+        }
+        return .replay
+    }
+
+    /// Which of several linked messages is the newest, by creation time: the one the server orders a finding thumb by. Nil
+    /// when there are none, or when it cannot be told (a time that does not read, or two messages created at the same time).
+    public static func newestIndex(createdAt: [String]) -> Int? {
+        guard !createdAt.isEmpty else { return nil }
+        if createdAt.count == 1 { return 0 }
+        let dates = createdAt.compactMap(JarvisInsightsDates.parse)
+        guard dates.count == createdAt.count, let newest = dates.max(), dates.filter({ $0 == newest }).count == 1 else { return nil }
+        return dates.firstIndex(of: newest)
+    }
+
+    /// What the finding held when an Outreach thumb was saved on the message but not mirrored onto the finding.
+    public enum FindingBase: Equatable, Sendable {
+        /// The finding could not be read then, so only a finding with no thumb of its own is known to be safe to write to.
+        case unread
+        /// The finding's thumb (`useful`, `wrong` or nil) read right after the mirror failed.
+        case held(String?)
+    }
+
+    /// The other direction of `linkedThumbDecision`: the message holds the thumb and its mirror onto the finding failed.
+    /// The mirror writes the finding without looking at it, so a retry is replayed only while the finding still holds what
+    /// it held when the mirror failed. A finding that already carries the thumb needs nothing; any other thumb on it was
+    /// given elsewhere and stays.
+    public static func linkedFindingDecision(up: Bool, base: FindingBase, finding: JarvisProactiveItem?) -> LinkedThumbDecision {
+        guard let finding else { return .missing }
+        if finding.feedback == (up ? "useful" : "wrong") { return .alreadySynced }
+        switch base {
+        case .held(let held): return finding.feedback == held ? .replay : .superseded
+        case .unread: return finding.feedback == nil ? .replay : .superseded
+        }
+    }
+
+    /// A tap on the thumb a finding already holds changes nothing, except right after a save of that same thumb failed
+    /// without a confirmed answer: the finding may hold the thumb while the message it came from does not, and sending
+    /// the same request again repairs that mirror.
+    public static func isRedundantThumb(_ action: JarvisProactiveItemAction, current: String?, lastSaveFailed: Bool) -> Bool {
+        guard !lastSaveFailed else { return false }
+        switch action {
+        case .useful: return current == "useful"
+        case .wrong: return current == "wrong"
+        default: return false
+        }
+    }
+
+    /// `true` for a useful thumb, `false` for a not-useful one, nil for any other action.
+    public static func thumb(_ action: JarvisProactiveItemAction) -> Bool? {
+        switch action {
+        case .useful: true
+        case .wrong: false
+        default: nil
+        }
     }
 
     /// Tomorrow 07:00 Danish time.
@@ -709,28 +1360,28 @@ public enum JarvisProactiveLogic {
         }
     }
 
-    public static func todayCount(_ items: [JarvisProactiveItem], now: Date) -> Int {
-        let todayKey = JarvisInsightsDates.dayKey(now)
+    public static func todayCount(_ items: [JarvisProactiveItem], now: Date, calendar: Calendar = .current) -> Int {
+        let todayKey = JarvisInsightsDates.dayKey(now, in: calendar)
         return items.filter { item in
             guard let date = JarvisInsightsDates.parse(item.createdAt) else { return false }
-            return JarvisInsightsDates.dayKey(date) == todayKey
+            return JarvisInsightsDates.dayKey(date, in: calendar) == todayKey
         }.count
     }
 
-    /// Groups items by Danish calendar day (newest day first, newest item first within each day).
+    /// Groups items by the day on this phone (newest day first, newest item first within each day), as Windows does.
     public static func dayGroups(
         _ items: [JarvisProactiveItem],
         now: Date,
-        language: JarvisAppLanguage
+        language: JarvisAppLanguage,
+        calendar: Calendar = .current
     ) -> [JarvisProactiveDayGroup] {
-        let calendar = JarvisInsightsDates.calendar
-        let todayKey = JarvisInsightsDates.dayKey(now)
+        let todayKey = JarvisInsightsDates.dayKey(now, in: calendar)
         let yesterdayDate = calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
-        let yesterdayKey = JarvisInsightsDates.dayKey(yesterdayDate)
+        let yesterdayKey = JarvisInsightsDates.dayKey(yesterdayDate, in: calendar)
         var grouped: [(key: String, date: Date?, items: [JarvisProactiveItem])] = []
         var indices: [String: Int] = [:]
         for (item, date) in newestFirst(items) {
-            let key = date.map(JarvisInsightsDates.dayKey) ?? "unknown"
+            let key = date.map { JarvisInsightsDates.dayKey($0, in: calendar) } ?? "unknown"
             if let existing = indices[key] {
                 grouped[existing].items.append(item)
             } else {
@@ -745,7 +1396,7 @@ public enum JarvisProactiveLogic {
             } else if entry.key == yesterdayKey {
                 title = JarvisInsightsLocalization.string(.yesterday, language: language)
             } else if let date = entry.date {
-                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language)
+                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language, in: calendar)
             } else {
                 title = entry.key
             }
@@ -897,7 +1548,7 @@ public final class JarvisProactiveClient: Sendable {
     private func fetchItems(state: String, validator: String?) async throws -> JarvisFetchResult<[JarvisProactiveItem]> {
         try await client.conditionalGet(
             path: ["proactive", "items"],
-            queryItems: [URLQueryItem(name: "state", value: state)],
+            queryItems: [URLQueryItem(name: "state", value: state), URLQueryItem(name: "limit", value: "100")],
             validator: validator
         ) {
             let envelope: ItemsEnvelope = try self.decode($0)
@@ -927,7 +1578,7 @@ public final class JarvisProactiveClient: Sendable {
     private func items(state: String) async throws -> [JarvisProactiveItem] {
         let envelope: ItemsEnvelope = try await get(
             ["proactive", "items"],
-            query: [URLQueryItem(name: "state", value: state)]
+            query: [URLQueryItem(name: "state", value: state), URLQueryItem(name: "limit", value: "100")]
         )
         return Self.usable(envelope.items.elements)
     }
@@ -1007,8 +1658,46 @@ public final class JarvisProactiveClient: Sendable {
         return value
     }
 
-    public func apply(_ action: JarvisProactiveItemAction, to itemID: String) async throws -> JarvisProactiveItem {
-        let body: [String: String]
+    /// Saves the shared daily X post allowance on its own, guarded by the value the owner saw.
+    public func updateXDailyPostCap(_ cap: Int, expected: Int) async throws -> JarvisXAllowanceWrite {
+        guard JarvisXAllowance.range.contains(cap), JarvisXAllowance.range.contains(expected) else {
+            throw JarvisInsightsError.invalidRequest
+        }
+        struct Body: Encodable { let xDailyPostCap: Int; let expectedXDailyPostCap: Int }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch,
+            path: ["proactive", "settings"],
+            body: try JSONEncoder().encode(Body(xDailyPostCap: cap, expectedXDailyPostCap: expected)),
+            idempotent: false,
+            additionalSuccessStatuses: [409]
+        )
+        if response.statusCode == 409 {
+            struct Conflict: Decodable { struct Current: Decodable { let xDailyPostCap: Int }; let current: Current }
+            let current = (try? JSONDecoder().decode(Conflict.self, from: response.body))?.current.xDailyPostCap
+            return .conflict(currentCap: current)
+        }
+        struct Reply: Decodable { let xDailyPostCap: Int; let xDailyPosts: JarvisXDailyPosts? }
+        guard response.statusCode == 200, let value = try? JSONDecoder().decode(Reply.self, from: response.body),
+              JarvisXAllowance.range.contains(value.xDailyPostCap) else {
+            throw JarvisInsightsError.invalidResponse
+        }
+        return .saved(cap: value.xDailyPostCap, posts: value.xDailyPosts)
+    }
+
+    /// `expectedRevision` applies to a thumb only: the `revision` of the message the finding was sent as, as it was read before
+    /// the tap. The server then writes the pair only while that vote is unchanged and otherwise answers 409.
+    public func apply(
+        _ action: JarvisProactiveItemAction, to itemID: String, expectedRevision: String? = nil
+    ) async throws -> JarvisProactiveItem {
+        try await apply(action, to: itemID, linkedVote: expectedRevision.map { .revision($0) } ?? .unguarded)
+    }
+
+    /// A thumb with the protection of the linked vote it was prepared under: a revision, or `.absent` (JSON `null`) when
+    /// the lookup confirmed that no message is linked, so a link that appeared since refuses the write with 409.
+    public func apply(
+        _ action: JarvisProactiveItemAction, to itemID: String, linkedVote: JarvisLinkedVoteGuard
+    ) async throws -> JarvisProactiveItem {
+        var body: [String: String]
         switch action {
         case .seen: body = ["action": "seen"]
         case .fewer(let enabled): body = ["action": enabled ? "fewer" : "undo_fewer"]
@@ -1019,19 +1708,67 @@ public final class JarvisProactiveClient: Sendable {
         }
         guard let encodedID = itemID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               !itemID.contains("/") else { throw JarvisInsightsError.invalidRequest }
+        // A thumb also rates the message the finding was sent as; the backend answers 503 when that mirror fails.
+        let isThumb: Bool
+        switch action {
+        case .useful, .wrong: isThumb = true
+        default: isThumb = false
+        }
+        let guarded = isThumb && linkedVote != .unguarded
+        let encoded: Data
+        if guarded {
+            encoded = try JSONEncoder().encode(GuardedThumbBody(action: body["action"] ?? "", linkedVote: linkedVote))
+        } else {
+            encoded = try JSONEncoder().encode(body)
+        }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["proactive", "items", encodedID, "feedback"],
-            body: try JSONEncoder().encode(body),
-            idempotent: true
+            body: encoded,
+            idempotent: true,
+            additionalSuccessStatuses: isThumb ? (guarded ? [503, 409] : [503]) : []
         )
+        try JarvisLinkedFeedback.check(response)
         let item: JarvisProactiveItem = try decode(response)
         guard item.isValid else { throw JarvisInsightsError.invalidResponse }
         return item
     }
 
+    private struct GuardedThumbBody: Encodable {
+        let action: String
+        let linkedVote: JarvisLinkedVoteGuard
+        private enum Keys: String, CodingKey { case action, expectedRevision }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode(action, forKey: .action)
+            switch linkedVote {
+            case .revision(let revision): try c.encode(revision, forKey: .expectedRevision)
+            case .absent: try c.encodeNil(forKey: .expectedRevision)
+            case .unguarded: break
+            }
+        }
+    }
+
+    /// The finding with what the server says about the vote of the message it was sent as, read for one tap. The answer is
+    /// `.unknown` whenever the server did not say (a field that is missing, malformed or flagged unavailable): never read
+    /// that as "unlinked".
+    public func itemWithLink(id: String) async throws -> (item: JarvisProactiveItem, link: JarvisFindingLink) {
+        guard UUID(uuidString: id) != nil else { throw JarvisInsightsError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["proactive", "items", id], idempotent: true
+        )
+        let item: JarvisProactiveItem = try decode(response)
+        guard item.isValid, item.id.lowercased() == id.lowercased() else { throw JarvisInsightsError.invalidResponse }
+        return (item, JarvisFindingLink(body: response.body))
+    }
+
     private struct ItemsEnvelope: Decodable { let items: JarvisLossyArray<JarvisProactiveItem> }
     private struct RunsEnvelope: Decodable { let runs: JarvisLossyArray<JarvisProactiveRun> }
+
+    /// The same checked read for reads kept in other files (the wake log).
+    func read<Value: Decodable>(_ path: [String], query: [URLQueryItem]) async throws -> Value {
+        try await get(path, query: query)
+    }
 
     private func get<Value: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> Value {
         let response = try await client.performAuthenticatedRequest(

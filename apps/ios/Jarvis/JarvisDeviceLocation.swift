@@ -233,6 +233,7 @@ final class JarvisDeviceLocation: NSObject, CLLocationManagerDelegate, Observabl
                error == .signInRequired || error == .notOwner || error == .httpStatus(403) {
                 disableBackgroundUpdatesForAccountSuspension()
                 JarvisComposition.setAccountAccessSuspended(true)
+                JarvisWatchBridge.shared.stopVoiceForLostAccess()
             }
             return false
         }

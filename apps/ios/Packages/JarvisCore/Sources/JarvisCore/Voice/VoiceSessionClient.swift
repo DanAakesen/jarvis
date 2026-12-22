@@ -258,9 +258,24 @@ public actor VoiceSessionClient {
     private var receiveTask: Task<Void, Never>?
     private var reconnectAttempts = 0
     private var isConnected = false {
-        didSet { if !isConnected { microphoneReady = false } }
+        didSet {
+            if !isConnected {
+                microphoneReady = false
+                typedInputReady = false
+                typedAcceptsMicrophoneSuspended = false
+                if oldValue {
+                    work.connectionLost()
+                    publishWork()
+                }
+            }
+        }
     }
     private var microphoneReady = false
+    /// Set only by this connection's `input_text.ready`; a dropped socket clears it, so an old server never allows typing.
+    private var typedInputReady = false
+    /// What this connection's latest `input_text.ready` said about `microphoneSuspended`; cleared on every drop and
+    /// replaced by each new `ready`, so a reconnect to an older relay never keeps it.
+    private var typedAcceptsMicrophoneSuspended = false
     private var isMuted = false
     private var cameraState: Bool?
     private var endTask: Task<Void, Error>?
@@ -268,6 +283,11 @@ public actor VoiceSessionClient {
     private var pendingEndResult: EndAcknowledgementResult?
     private let endAcknowledgementTimeout: Duration
     private var seenEventIDs = Set<String>()
+    /// What this connection's relay can stop and what it listed, per connection. Never read by anything that sends audio,
+    /// typed text or Live frames.
+    private var work = VoiceWorkControl()
+    private let workStopTimeout: Duration
+    private let onWorkChange: @Sendable (VoiceWorkControl) -> Void
 
     public init(
         baseURL: URL,
@@ -275,16 +295,20 @@ public actor VoiceSessionClient {
         clock: any ChatClock = ContinuousChatClock(),
         reconnectPolicy: VoiceReconnectPolicy = VoiceReconnectPolicy(),
         endAcknowledgementTimeout: Duration = .seconds(6),
+        workStopTimeout: Duration = .seconds(8),
         onMessage: @escaping @Sendable (VoiceServerMessage) -> Void = { _ in },
-        onStateChange: @escaping @Sendable (VoiceSessionState) -> Void = { _ in }
+        onStateChange: @escaping @Sendable (VoiceSessionState) -> Void = { _ in },
+        onWorkChange: @escaping @Sendable (VoiceWorkControl) -> Void = { _ in }
     ) {
         self.baseURL = baseURL
         self.transport = transport
         self.clock = clock
         self.reconnectPolicy = reconnectPolicy
         self.endAcknowledgementTimeout = endAcknowledgementTimeout
+        self.workStopTimeout = workStopTimeout
         self.onMessage = onMessage
         self.onStateChange = onStateChange
+        self.onWorkChange = onWorkChange
     }
 
     public func state() -> VoiceSessionState {
@@ -356,6 +380,65 @@ public actor VoiceSessionClient {
         try await send(.playbackCompleted(responseID: responseID, audible: audible))
     }
 
+    /// Sends one typed message once. It throws `invalidState` without writing when this connection has not
+    /// announced typed input. A thrown transport error leaves the outcome unknown: the caller must not resend.
+    /// `captureSuspended` is the caller's live reading at Send time that capture is temporarily held (a system audio
+    /// interruption or Apple Maps speaking). It reaches the wire only when this connection's relay advertised it and
+    /// Dan's own mute is off; it never changes mute and is never inferred from silence.
+    public func sendInputText(clientMessageID: String, text: String, captureSuspended: Bool = false) async throws {
+        guard typedInputReady, isLive, !isReconnecting else { throw VoiceProtocolError.invalidState }
+        let suspended = captureSuspended && typedAcceptsMicrophoneSuspended && !isMuted
+        try await send(.inputText(clientMessageID: clientMessageID, text: text, microphoneSuspended: suspended))
+    }
+
+    /// What this connection's relay lists as running and what happened to each stop Dan asked for.
+    public func workState() -> VoiceWorkControl {
+        work
+    }
+
+    /// Asks the relay to stop one listed lookup, by the exact pair it listed. It throws `invalidState` without writing
+    /// when this connection's relay did not advertise stopping, the pair is not in the set it listed, a stop for it is
+    /// already under way or settled, or the connection is not live. A thrown transport error, or no answer in time, leaves
+    /// the outcome unconfirmed: nothing is sent again by itself, and nothing is carried to another connection.
+    public func stopWork(_ ref: VoiceWorkRef) async throws {
+        guard isLive, isConnected, !isReconnecting, let pending = work.beginStop(ref) else {
+            throw VoiceProtocolError.invalidState
+        }
+        publishWork()
+        let timeout = workStopTimeout
+        Task { [weak self, clock] in
+            try? await clock.sleep(for: timeout)
+            await self?.expireWorkStop(pending)
+        }
+        do {
+            try await send(pending.message)
+        } catch {
+            expireWorkStop(pending)
+            throw error
+        }
+    }
+
+    /// Clears a settled stop from the list. A stop still waiting for the relay stays.
+    public func dismissWork(_ ref: VoiceWorkRef) {
+        work.dismiss(ref)
+        publishWork()
+    }
+
+    private func expireWorkStop(_ pending: VoiceWorkControl.PendingStop) {
+        work.unconfirm(pending)
+        publishWork()
+    }
+
+    private func publishWork() {
+        onWorkChange(work)
+    }
+
+    private func resetWork() {
+        guard !work.isEmpty else { return }
+        work.reset()
+        publishWork()
+    }
+
     public func end() async throws {
         if let endTask {
             try await endTask.value
@@ -417,6 +500,7 @@ public actor VoiceSessionClient {
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
+        resetWork()
         await transport.close(code: closeCode)
         clearCredentials()
         endpoint = nil
@@ -449,11 +533,26 @@ public actor VoiceSessionClient {
         if let eventID = message.eventID, !remember(eventID) { return }
         if isReconnecting, isResponseEvent(message) { return }
         if case .audioDelta(_, _, let id, _) = message, !machine.acceptsAudio(for: id) { return }
+        if case .inputTextReady(_, _, let accepts) = message, isConnected, !isReconnecting {
+            typedInputReady = true
+            typedAcceptsMicrophoneSuspended = accepts
+        }
+        // Only on a live, current connection: the relay's work frames never carry over from an earlier one.
+        if isConnected, !isReconnecting {
+            switch message {
+            case .workStopReady, .workActive, .workStopResult:
+                work.receive(message)
+                publishWork()
+            default:
+                break
+            }
+        }
         if case .sessionEnded = message {
             apply(.sessionEnded)
             guard machine.state == .ended else { return }
             onMessage(message)
             isConnected = false
+            resetWork()
             finishEndWait(.acknowledged)
             await transport.close(code: 1000)
             clearCredentials()
@@ -495,7 +594,8 @@ public actor VoiceSessionClient {
         case .responseCancelled(let responseID):
             apply(.responseCancelled(responseID: responseID))
         case .sessionEnded, .transcriptionCompleted, .transcriptionDelta, .assistantTranscriptDelta,
-            .visualContext, .screenContextUnavailable, .unknown:
+            .visualContext, .screenContextUnavailable, .toolStarted, .toolFinished, .inputTextReady,
+            .inputTextReceipt, .replyUnavailable, .workStopReady, .workActive, .workStopResult, .homeBriefing, .unknown:
             break
         }
     }

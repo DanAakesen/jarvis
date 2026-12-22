@@ -3,18 +3,14 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// The Lock Screen widgets: the next entry, the tasks left today, the Factory, Talk and Dictate. They draw in the system's
+/// The Lock Screen widgets: the Home briefing, the tasks left today, the Factory, Talk and Dictate. They draw in the system's
 /// vibrant style, so colour carries no meaning here; every line reads on its own.
-private enum JarvisLockCopy {
-    /// "Planning · 13:00".
-    static func headline(_ event: JarvisAgendaWidgetData.Event, language: JarvisAppLanguage) -> String {
-        "\(event.title) \u{00b7} \(JarvisWidgetPhrase.time(event.start, language: language))"
-    }
-}
 
-/// Up next, rectangular or as the line above the clock.
+/// The Home briefing's current message, rectangular or as the line above the clock. Same item as the Home briefing page on
+/// Windows, in the room of three lines. A tap opens the full message.
 struct JarvisLockUpNextWidgetView: View {
     @Environment(\.widgetFamily) private var environmentFamily
+    @Environment(\.dynamicTypeSize) private var typeSize
     let entry: JarvisWidgetEntry
     /// The debug previews draw outside a widget, where the environment has no family.
     var familyOverride: WidgetFamily?
@@ -23,48 +19,47 @@ struct JarvisLockUpNextWidgetView: View {
     var body: some View {
         let language = entry.language
         Group {
-            if case .content(let data, _) = entry.agenda {
-                content(data, language: language)
-            } else {
-                message(JarvisWidgetCopy.nothingPlanned.text(language: language))
+            switch entry.briefingGlance {
+            case .current(let current): content(current, language: language)
+            case .empty: message(JarvisWidgetCopy.noBriefing.text(language: language))
+            case .notCurrent: message(JarvisWidgetCopy.openApp.text(language: language))
             }
         }
-        // Event titles, times and places are redacted while the device is locked.
+        // The message is redacted while the device is locked.
         .privacySensitive()
         .containerBackground(for: .widget) { Color.clear }
     }
 
     @ViewBuilder
-    private func content(_ data: JarvisAgendaWidgetData, language: JarvisAppLanguage) -> some View {
-        let upcoming = data.upcoming(at: entry.date)
-        if let next = upcoming.first {
+    private func content(_ current: JarvisHomeBriefingWidgetData.Entry, language: JarvisAppLanguage) -> some View {
+        Group {
             if family == .accessoryInline {
                 Label {
-                    Text(JarvisWidgetPhrase.inlineUpNext(next, language: language))
+                    Text(JarvisHomeBriefingGlance.inline(current))
                 } icon: {
-                    JarvisIcon(.calendar)
+                    JarvisIcon(.docText)
                 }
             } else {
+                // Three lines at most: a headline of two lines and, only when the headline leaves a highlight unsaid,
+                // one line of it. Without that line, or at the largest text sizes, the headline gets the third line.
+                let secondary = JarvisHomeBriefingGlance.highlightsLine(current)
+                let showsSecondary = typeSize < .xxxLarge && !secondary.isEmpty
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(JarvisLockCopy.headline(next, language: language))
+                    Text(current.headline)
                         .font(JarvisWidgetType.text(13.5, .semibold))
-                        .lineLimit(1)
-                    Text(JarvisWidgetAgenda.detail(next, language: language))
-                        .font(JarvisWidgetType.text(12))
-                        .lineLimit(1)
-                    if let following = upcoming.dropFirst().first {
-                        Text(JarvisWidgetCopy.then.formatted(
-                            following.title, JarvisWidgetPhrase.time(following.start, language: language), language: language
-                        ))
-                        .font(JarvisWidgetType.text(12))
-                        .lineLimit(1)
+                        .lineLimit(showsSecondary ? 2 : 3)
+                        .minimumScaleFactor(0.85)
+                    if showsSecondary {
+                        Text(secondary)
+                            .font(JarvisWidgetType.text(12))
+                            .lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else {
-            message(JarvisWidgetCopy.nothingMoreToday.text(language: language))
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(JarvisHomeBriefingGlance.accessibilityLabel(current, language: language))
     }
 
     @ViewBuilder
@@ -104,22 +99,23 @@ struct JarvisLockTasksWidgetView: View {
     }
 }
 
-/// The Factory: how many run, how many wait for you, and the pull request that is ready.
+/// The Factory: how many run, what needs attention, and the pull request that failed or is in review.
 struct JarvisLockFactoryWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
         Group {
-            if case .content(let data, _) = entry.factory {
+            if case .content(let data, let stale) = entry.factory {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title(data, language: language))
                         .font(JarvisWidgetType.text(13.5, .semibold))
                         .lineLimit(1)
-                    Text(second(data, language: language))
+                    Text(second(data, stale: stale))
                         .font(JarvisWidgetType.text(12))
                         .lineLimit(1)
-                    if let third = data.tasks.first(where: { $0.status == .review })?.detail {
+                        .minimumScaleFactor(0.8)
+                    if let third = JarvisWidgetPhrase.factoryPullRequest(data) {
                         Text(third)
                             .font(JarvisWidgetType.text(12))
                             .lineLimit(1)
@@ -141,19 +137,20 @@ struct JarvisLockFactoryWidgetView: View {
         return "\(JarvisWidgetCopy.factory.text(language: language)) \u{00b7} \(data.count(.running)) \(running)"
     }
 
-    private func second(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> String {
-        let waiting = data.count(.awaiting)
-        guard waiting > 0 else { return JarvisWidgetCopy.allQuiet.text(language: language) }
-        return JarvisWidgetCopy.needsYouCount.formatted(String(waiting), language: language)
+    /// "All quiet" only while the figures are current and nothing waits, failed or is stuck.
+    private func second(_ data: JarvisFactoryWidgetData, stale: Bool) -> String {
+        let age = JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
+        return JarvisWidgetPhrase.factoryAttention(data, asOf: age, language: entry.language)
+            ?? JarvisWidgetCopy.allQuiet.text(language: entry.language)
     }
 }
 
-/// Talk: the mark; a tap opens the app's voice page.
+/// Voice: the mark; a tap opens the app's voice page.
 struct JarvisLockTalkWidgetView: View {
     var body: some View {
         JarvisWidgetMark(size: 30)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(JarvisWidgetCopy.talk.text(language: .default))
+            .accessibilityLabel(JarvisWidgetTopic.voice.launcherText)
             .containerBackground(for: .widget) { AccessoryWidgetBackground() }
     }
 }
@@ -161,10 +158,10 @@ struct JarvisLockTalkWidgetView: View {
 /// Dictate: one glyph; a tap opens Home already listening for one capture.
 struct JarvisLockDictateWidgetView: View {
     var body: some View {
-        JarvisIcon(.waveformBadgePlus)
+        JarvisIcon(JarvisWidgetTopic.dictate.launcherIcon)
             .font(JarvisWidgetType.text(22, .semibold))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(JarvisWidgetCopy.dictate.text(language: .default))
+            .accessibilityLabel(JarvisWidgetTopic.dictate.launcherText)
             .containerBackground(for: .widget) { AccessoryWidgetBackground() }
     }
 }
@@ -174,22 +171,23 @@ struct JarvisDictateControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "jarvis.control.dictate") {
             ControlWidgetButton(action: OpenJarvisPageIntent(.dictate)) {
-                Label(JarvisWidgetCopy.dictate.text(language: .default),
-                      systemImage: JarvisIconName.waveformBadgePlus.rawValue)
+                Label(JarvisWidgetTopic.dictate.launcherText,
+                      systemImage: JarvisWidgetTopic.dictate.launcherIcon.rawValue)
             }
         }
-        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetCopy.dictate.text(language: .default)))
+        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetTopic.dictate.launcherText))
     }
 }
 
-/// The Control Centre control that opens the voice page.
+/// The Control Centre control that opens the voice page. Its kind keeps the old "talk" name so a control already
+/// placed stays; it draws Voice and the composer's waveform.
 struct JarvisTalkControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "jarvis.control.talk") {
             ControlWidgetButton(action: OpenJarvisPageIntent(.voice)) {
-                Label(JarvisWidgetCopy.talk.text(language: .default), systemImage: "mic.fill")
+                Label(JarvisWidgetTopic.voice.launcherText, systemImage: JarvisWidgetTopic.voice.launcherIcon.rawValue)
             }
         }
-        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetCopy.talk.text(language: .default)))
+        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetTopic.voice.launcherText))
     }
 }

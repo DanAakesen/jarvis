@@ -1,17 +1,19 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import { AppWindow, Camera, Monitor, X } from "@phosphor-icons/react";
 import { Button, IconButton } from "../design/Buttons";
 import { notify } from "../design/Feedback";
 import { devicePreferences } from "../ui/device-preferences";
 import { capturedMatches } from "../../shared/capture-source.mjs";
-import { inCall, publishFeed, watchCallEnd } from "./live-video";
+import { captureHeld, captureState, currentCall, holdCapture, publishFeed, watchCallEnd, watchCaptures } from "./live-video";
 import { SharePreview, shareIcons } from "./SharePreview";
 import type { PreviewChat } from "./usePreviewChat";
 
 type Source = "screen" | "camera";
 export type Choice = { kind: "jarvis" | "screen"; id: string; name: string };
 type Feed = { kind: keyof typeof shareIcons; source: Source; stream: MediaStream; label: string; forCall: boolean };
-type LiveShare = "running" | "stopped" | "revoked" | "off" | null;
+/** The Live call's continuous video as the page knows it: `state` is "off" when nothing is shared (`null`: no Live call), and `source` and `label` name the capture that is shared, stopped or revoked. */
+export type LiveShare = { state: "running" | "stopped" | "revoked" | "off"; source?: Source; label?: string } | null;
+export const NOT_SHARING: LiveShare = { state: "off" };
 type ShareAction = { label: string; Icon: ComponentType<{ size?: number }>; source: Source; run: (by: string) => void };
 const release = (stream?: MediaStream) => stream?.getTracks().forEach(track => track.stop());
 
@@ -30,8 +32,10 @@ type VisualShare = {
   error: string;
   setError: (message: string) => void;
   sent: string;
+  /** A Live call has its one capture (asked for or running), so no other source is offered until it is stopped. */
+  busy: boolean;
 };
-const none: VisualShare = { actions: [], picking: null, chooseMonitor: () => {}, cancelPick: () => {}, cancel: () => {}, stop: () => {}, sample: () => undefined, starting: false, feed: null, error: "", setError: () => {}, sent: "" };
+const none: VisualShare = { actions: [], picking: null, chooseMonitor: () => {}, cancelPick: () => {}, cancel: () => {}, stop: () => {}, sample: () => undefined, starting: false, feed: null, error: "", setError: () => {}, sent: "", busy: false };
 const Share = createContext<VisualShare>(none);
 export const useVisualFeed = () => useContext(Share);
 
@@ -39,13 +43,16 @@ export const useVisualFeed = () => useContext(Share);
 export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; children: ReactNode }) {
   const api = window.jarvisWindow;
   const voice = !!chat?.state.voice;
-  const shared: LiveShare = chat?.state.liveCall ? chat.state.liveShare?.state ?? "off" : null;
+  const shared: LiveShare = chat?.state.liveCall ? chat.state.liveShare ?? NOT_SHARING : null;
   const video = useRef<HTMLVideoElement | null>(null);
   const live = useRef<Feed | null>(null);
   // Everything still pending (the list, the permission, the capture) is dropped when this moves.
   const attempt = useRef(0);
   // True while the pending choice was made during a call: it ends with that call, like a feed chosen during one.
   const pendingForCall = useRef(false);
+  // The number of the Live call the choice or capture in hand was made in (0: none), so only that call's end stops it.
+  const bound = useRef(0);
+  const busy = useSyncExternalStore(watchCaptures, captureState) === 2;
   const owner = useRef({});
   const voiceNow = useRef(voice);
   voiceNow.current = voice;
@@ -60,6 +67,11 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
     pendingForCall.current = false;
     setPicking(null);
     setStarting(false);
+    // Releases a capture still being asked for; a running feed is left alone.
+    if (!live.current) {
+      bound.current = 0;
+      publishFeed(owner.current, null);
+    }
   }
   function drop() {
     const old = live.current;
@@ -74,14 +86,24 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
     setPaused(false);
     setError("");
   }
-  function callEnded() {
+  // Voice is over (either kind): what was chosen during it ends with it.
+  function voiceEnded() {
     if (live.current?.forCall) stop();
     else if (pendingForCall.current) cancel();
   }
+  // One capture at a time on a Live call: another choice while one is being asked for or running leaves it alone and says what to do. With no call a new choice replaces the old one.
+  function refused() {
+    if (!captureHeld()) return false;
+    setPicking(null);
+    setError("Stop the sharing in hand before choosing another source.");
+    return true;
+  }
+  // Still wanted: nothing dropped the choice, and the call it was made in is still the one that is on.
+  const wanted = (request: number, call: number) => attempt.current === request && (call === 0 || currentCall() === call);
   useEffect(() => {
     const off = api?.onMediaStop(stop);
     // A choice or capture made during a Live call ends with it, so a late grant never leaves the camera or screen running.
-    const over = watchCallEnd(callEnded);
+    const over = watchCallEnd(call => { if (bound.current === call) stop(); });
     const hide = () => { if (document.hidden) stop(); };
     document.addEventListener("visibilitychange", hide);
     return () => {
@@ -94,39 +116,41 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
   }, [api]);
   const hadVoice = useRef(voice);
   useEffect(() => {
-    if (hadVoice.current && !voice) callEnded();
+    if (hadVoice.current && !voice) voiceEnded();
     hadVoice.current = voice;
   }, [voice]);
 
   /** "Jarvis" is this app's own window and "screen" one whole display; nothing stands in for either. */
   async function share(kind: Choice["kind"], by: string) {
-    if (!api) return;
+    if (!api || refused()) return;
     cancel();
     setError("");
     const request = attempt.current;
-    pendingForCall.current = inCall() || voiceNow.current;
+    const call = bound.current = currentCall();
+    pendingForCall.current = !!call || voiceNow.current;
     setStarting(true);
     let offered: Choice[];
     try {
       offered = (await api.listDisplays()).filter(item => item.kind === kind);
     } catch {
-      if (attempt.current !== request) return;
+      if (!wanted(request, call)) return;
       cancel();
       setError("Could not list screens. Try again.");
       return;
     }
-    if (attempt.current !== request) return;
-    if (offered.length === 1) return capture(offered[0]);
+    if (!wanted(request, call)) return;
     setStarting(false);
+    if (offered.length === 1) return capture(offered[0]);
     if (offered.length) setPicking({ owner: by, monitors: offered });
     else setError(kind === "jarvis" ? "The Jarvis window cannot be shared right now. Nothing is shared in its place." : "Windows offers no screen to share.");
   }
 
   async function capture(choice?: Choice) {
-    if (!api) return;
+    if (!api || refused()) return;
     stop();
     const request = attempt.current;
-    const forCall = inCall() || voiceNow.current;
+    const call = bound.current = holdCapture(owner.current);
+    const forCall = !!call || voiceNow.current;
     pendingForCall.current = forCall;
     setStarting(true);
     let stream: MediaStream | undefined;
@@ -135,11 +159,11 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
       const camera = devicePreferences().camera;
       if (choice) await api.chooseDisplay(choice.id).catch(reason => { failed = reason?.message || failed; throw reason; });
       else await api.prepareCamera();
-      if (attempt.current !== request) return;
+      if (!wanted(request, call)) return;
       stream = choice
         ? await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false })
         : await navigator.mediaDevices.getUserMedia({ video: { ...(camera ? { deviceId: { exact: camera } } : {}), width: { ideal: 1280 } }, audio: false });
-      if (attempt.current !== request) return release(stream);
+      if (!wanted(request, call)) return release(stream);
       const track = stream.getVideoTracks()[0];
       // This track is what leaves the PC, so it has to be the thing Dan chose.
       if (choice && !capturedMatches(choice, track.getSettings())) {
@@ -162,9 +186,15 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
       setFeed(picked);
     } catch {
       release(stream);
-      if (attempt.current === request) setError(failed);
+      if (wanted(request, call)) setError(failed);
     } finally {
-      if (attempt.current === request) setStarting(false);
+      if (attempt.current === request) {
+        if (!wanted(request, call)) stop();
+        else {
+          setStarting(false);
+          if (!live.current) publishFeed(owner.current, null);
+        }
+      }
     }
   }
 
@@ -222,7 +252,10 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
   }, [api, feed, bridged]);
 
   const cancelPick = useCallback((by: string) => setPicking(old => old?.owner === by ? null : old), []);
-  const sent = shared === "running" ? "Shared live with Jarvis" : shared !== null ? "Not shared with Jarvis yet" : voice ? "One frame per spoken request" : "One frame with each sent message";
+  // Only the capture the call actually sends reads as shared.
+  const sent = shared
+    ? shared.state === "running" && feed && shared.source === feed.source && shared.label === feed.label ? "Shared live with Jarvis" : "Not shared with Jarvis yet"
+    : voice ? "One frame per spoken request" : "One frame with each sent message";
   const value: VisualShare = {
     actions: [
       { label: "Share Jarvis window", Icon: AppWindow, source: "screen", run: by => void share("jarvis", by) },
@@ -231,7 +264,7 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
     ],
     picking,
     chooseMonitor: choice => void capture(choice),
-    cancelPick, cancel, stop, sample, starting, error, setError, sent,
+    cancelPick, cancel, stop, sample, starting, error, setError, sent, busy,
     feed: feed && { kind: feed.kind, label: feed.label },
   };
   return <Share.Provider value={value}>
@@ -261,6 +294,6 @@ export function ShareStatus() {
  * no video or whose video Jarvis ended.
  */
 export function offeredSources<T extends {source:"camera"|"screen"}>(actions:T[],live:LiveShare,choices:("camera"|"screen")[]|null=null):T[] {
-  const open=live===null||live==="stopped"||(live==="off"&&!!choices?.length);
+  const open=live===null||live.state==="stopped"||(live.state==="off"&&!!choices?.length);
   return open?actions.filter(({source})=>!choices||choices.includes(source)):[];
 }

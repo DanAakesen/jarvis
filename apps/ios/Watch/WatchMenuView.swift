@@ -19,6 +19,7 @@ struct WatchMenuView: View {
     ]
     private static let health = [
         Item(title: "Log lift", icon: .plusCircle, route: .logLift),
+        Item(title: "Log session", icon: .plusCircle, route: .logSession),
         Item(title: "Workouts", icon: .figureRun, route: .workouts),
         Item(title: "Manage lifts", icon: .dumbbell, route: .lifts),
         Item(title: "Nutrition", icon: .forkKnife, route: .nutrition),
@@ -79,6 +80,7 @@ struct WatchHealthPage: View {
                 WatchSectionLabel(title: "More")
                 link("Workouts", .figureRun, .workouts)
                 link("Log lift", .plusCircle, .logLift)
+                link("Log session", .plusCircle, .logSession)
                 link("Manage lifts", .dumbbell, .lifts)
                 link("Nutrition", .forkKnife, .nutrition)
                 link("Body fat", .chartLineUptrendXyaxis, .bodyFat)
@@ -115,12 +117,13 @@ struct WatchHealthPage: View {
 
     @ViewBuilder
     private func week(_ health: WatchHealthSnapshot) -> some View {
-        if health.gym != nil || health.runs != nil {
+        if health.gym != nil || health.runs != nil || health.trainingIncomplete == true {
             WatchCard {
                 VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
                     Text("This week").watchType(.label).foregroundStyle(WatchColor.inkMuted)
                     if let gym = health.gym { meter("Gym", gym, health.gymGoal, WatchColor.data1) }
                     if let runs = health.runs { meter("Run", runs, health.runGoal, WatchColor.data2) }
+                    if health.trainingIncomplete == true { WatchNote.trainingNotUpdated }
                 }
             }
         }

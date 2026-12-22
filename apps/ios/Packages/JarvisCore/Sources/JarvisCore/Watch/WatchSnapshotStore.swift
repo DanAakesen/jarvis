@@ -2,7 +2,8 @@ import Foundation
 
 public struct WatchSnapshotStore {
     public enum Kind: String {
-        case health, dashboard
+        /// `workouts` is the last Workouts list the iPhone read completely.
+        case health, dashboard, workouts
 
         var key: String { "watch.\(rawValue)" }
         var fileName: String { "watch-\(rawValue).json" }
@@ -43,7 +44,7 @@ public struct WatchSnapshotStore {
     }
 
     public func clear() {
-        for kind in [Kind.health, .dashboard] {
+        for kind in [Kind.health, .dashboard, .workouts] {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(kind.fileName))
             defaults?.removeObject(forKey: kind.key)
         }

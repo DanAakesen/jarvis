@@ -52,7 +52,7 @@ struct JarvisNotesGraphView: View {
             if let prepared = current {
                 content(prepared)
             } else {
-                JarvisLoadingView(title: copy.loading)
+                JarvisLoadingPlaceholder(shape: .block, label: copy.loading)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
