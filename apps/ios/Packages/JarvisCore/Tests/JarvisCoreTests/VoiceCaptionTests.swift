@@ -284,4 +284,72 @@ final class VoiceCaptionTests: XCTestCase {
             accuracy: 0.001
         )
     }
+
+    // MARK: Live 1.2
+
+    private func said(
+        _ speaker: ConversationRole, _ delta: String, _ startMs: Double, _ endMs: Double, id: String? = nil
+    ) -> LiveTranscriptFragment {
+        .init(speaker: speaker, delta: delta, eventID: id, startMs: startMs, endMs: endMs)
+    }
+
+    private func lines(_ live: LiveCaptions) -> [String] {
+        live.captions.entries.map { "\($0.speaker == .dan ? "Dan" : "Jarvis"): \($0.text)" }
+    }
+
+    func testLiveDecodesOnlyTranscriptEvents() {
+        let spoken = #"{"type":"session.input_transcript.delta","event_id":"e1","delta":"Hi","start_ms":10,"end_ms":20}"#
+        XCTAssertEqual(LiveTranscriptFragment.decode(Data(spoken.utf8)), said(.dan, "Hi", 10, 20, id: "e1"))
+        // Unreadable optional fields do not cost the words.
+        let reply = #"{"type":"session.output_transcript.delta","delta":"Hello","start_ms":"soon"}"#
+        XCTAssertEqual(
+            LiveTranscriptFragment.decode(Data(reply.utf8)), LiveTranscriptFragment(speaker: .jarvis, delta: "Hello"))
+        for other in [
+            #"{"type":"session.delegation.created","delta":"Hi"}"#,
+            #"{"type":"session.output_transcript.delta","delta":""}"#,
+            #"{"type":"session.output_transcript.delta"}"#,
+            "not json",
+            #"{"type":"session.output_transcript.delta","delta":"\#(String(repeating: "a", count: 70_000))"}"#,
+        ] {
+            XCTAssertNil(LiveTranscriptFragment.decode(Data(other.utf8)))
+        }
+    }
+
+    func testLiveCaptionsKeepASpeakersTurnTogetherThroughOverlapAndLateWords() {
+        var live = LiveCaptions()
+        XCTAssertTrue(live.receive(said(.dan, " What is", 1_000, 1_400, id: "1")))
+        XCTAssertTrue(live.receive(said(.jarvis, " Mm", 1_300, 1_500, id: "2")))
+        XCTAssertTrue(live.receive(said(.dan, " the time?", 1_450, 1_900, id: "3")))
+        XCTAssertFalse(live.receive(said(.dan, " the time?", 1_450, 1_900, id: "3")), "a repeated event adds nothing")
+        XCTAssertTrue(live.receive(said(.jarvis, " It is six.", 2_600, 3_400, id: "4")))
+        // His last word lands after the reply started.
+        XCTAssertTrue(live.receive(said(.dan, " Please", 1_950, 2_200, id: "5")))
+        XCTAssertEqual(lines(live), ["Dan: What is the time? Please", "Jarvis: Mm", "Jarvis: It is six."])
+    }
+
+    func testLiveCaptionsStartANewEntryForANewTurn() {
+        var live = LiveCaptions()
+        live.receive(said(.dan, "Hi", 0, 300))
+        live.receive(said(.jarvis, "Hello, Dan.", 800, 1_600))
+        live.receive(said(.dan, "Hello", 2_400, 2_700))
+        live.receive(said(.jarvis, "Hello again, Dan.", 3_100, 3_900))
+        live.receive(said(.jarvis, " Anything else?", 6_500, 7_000))
+        XCTAssertFalse(live.receive(said(.jarvis, " ", 9_500, 9_600)), "silence alone opens no entry")
+        XCTAssertEqual(lines(live), [
+            "Dan: Hi", "Jarvis: Hello, Dan.", "Dan: Hello", "Jarvis: Hello again, Dan.", "Jarvis: Anything else?",
+        ])
+    }
+
+    func testLiveCaptionsShowATypedTurnOnceAndItsSpokenReplyAfterIt() {
+        var live = LiveCaptions()
+        live.receive(said(.jarvis, "Morning.", 0, 500))
+        XCTAssertTrue(live.typed("Hi", messageID: "m1"))
+        XCTAssertFalse(live.typed("Hi", messageID: "m1"))
+        live.receive(said(.jarvis, "Hello, Dan.", 4_000, 4_800))
+        XCTAssertTrue(live.typed("Hi", messageID: "m2"))
+        live.receive(said(.jarvis, "Hello again.", 5_600, 6_200))
+        XCTAssertEqual(lines(live), [
+            "Jarvis: Morning.", "Dan: Hi", "Jarvis: Hello, Dan.", "Dan: Hi", "Jarvis: Hello again.",
+        ])
+    }
 }

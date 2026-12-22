@@ -260,6 +260,8 @@ public enum LivePeerEvent: Equatable, Sendable {
     case homeBriefingInterrupted(VoiceHomeBriefingStatus)
     /// Live received a saved message. Only the host's `typedReachedLive` evidence produces this; a receipt never does.
     case typedReachedLive(messageID: String)
+    /// A piece of what Dan or Jarvis said, from the provider's data channel. It is shown as captions and never logged.
+    case transcript(LiveTranscriptFragment)
 }
 
 /// Device-side state machine for one Live call: handshake, identity, mute and interruption holds, playback cut and
@@ -659,6 +661,12 @@ public final class LivePeerSession {
         default:
             whenPeerReleased?()
         }
+    }
+
+    /// A raw event from the provider's data channel. Only transcript text is used, and only while the call is up.
+    public func receiveProviderEvent(_ data: Data) {
+        guard phase == .live || phase == .degraded, let fragment = LiveTranscriptFragment.decode(data) else { return }
+        onEvent(.transcript(fragment))
     }
 
     /// The peer connection failed or closed under the call. Work the broker kept is not reported ended: the broker owns
