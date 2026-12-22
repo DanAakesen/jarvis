@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { defaultSettings, readSettings } from '../core/settings.js';
+import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
-import { createLiveEntryModule, LIVE_ENTRY_MODULE_ID, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
+import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
@@ -10,7 +11,7 @@ import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live
 import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
-import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRequest } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
 import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
@@ -36,8 +37,7 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *    Windows and navigation flags. The Live wire has no frame that carries a UI-navigation session, a screen capture or iPhone
  *    vision to the backend (the camera and screen share is WebRTC video sent to Foundry, which the documented contract describes
  *    only as audio input, so what the model perceives is unproven), so those inputs are no-ops
- *    here, and so is the Home briefing (it needs `homeBriefingRef` and an instruction change). The iPhone's origin needs no frame: the
- *    executor derives it on the server (`phoneVoiceOrigin`).
+ *    here. The iPhone's origin needs no frame: the executor derives it on the server (`phoneVoiceOrigin`).
  *  - A Windows origin on a TYPED request, and a Mail selection on any request: a typed lookup has no `delegationId`, so the Windows app
  *    treats it as never device motion and cannot confirm a stamp on it, and a selection needs a revisioned update frame that does not
  *    exist yet. Both stay absent; a request that needs them is marked unbound, never guessed.
@@ -45,7 +45,10 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * What IS carried from the first offer: a Windows origin on a SPOKEN request is the one the offer named and the host verified
  * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A call whose offer named none gets
  * none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of the ask answer as on any call; a request to act
- * on a Windows tab or screen does not).
+ * on a Windows tab or screen does not). The Home card the offer named (`homeBriefingRef`, either scope) is read again by the first ask
+ * that reaches dispatch and goes to PI as that turn's selection, exactly as Chat's and Realtime's does (see `bindLiveWork`). No
+ * instruction or model text changes: whether GPT-Live delegates a question about the briefing instead of answering from its own
+ * memory is the model's choice and is unproven.
  *
  * What Dan shares (`live-shared-view.ts`): the two side tools run on the Live host, not in the Voice executor. `report_observation`
  * works with no earlier registration; `watch_for_change` records Dan's own verified words once. Both end with the call and with each
@@ -168,12 +171,47 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
   // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
   // Whether the model then SPOKE that answer is not known on Live, so a Jarvis line is what Jarvis answered, never what was heard.
   // A SPOKEN answer is also stored once in the conversation, below, as PI's own result and never as the model's speech.
+  //
+  // The Home card the call was opened from (`context.homeBriefing`) goes to PI for the FIRST ask that reaches dispatch, as Chat's and
+  // Realtime's briefing does: the shared executor asks `resolveBriefing` just before it hands the turn over, and nothing else is
+  // asked of Home. A card Home no longer holds (a newer briefing, a feedback, a refresh) or cannot answer for is never replaced
+  // by another: the ask is abandoned before PI is called, the model stays silent, and the client is told (`stale`, `unavailable`).
+  // Asks are serialized by the Live lane, so only one reads this at a time. The ask that was never dispatched leaves it for the next.
+  let pending = context.homeBriefing;
   const executor: VoiceToolExecutor = {
     execute: async run => {
       const { request: asked } = run;
       const isAsk = asked.tool === VOICE_TOOL_ASK_JARVIS;
       if (isAsk) history.record('dan', asked.turnId, asked.text);
-      const settlement = await askExecutor.execute(run);
+      const card = isAsk ? pending : undefined;
+      // The card went stale between the check just made and the gateway's own read of it: the turn fails before PI sees it.
+      const late: { status?: 'stale' | 'unavailable' } = {};
+      const forRun: VoiceToolRun = card
+        ? {
+            ...run,
+            resolveBriefing: async captureSignal => {
+              const item = await card.port.resolve(card.ref, AbortSignal.any([captureSignal, AbortSignal.timeout(LIVE_BRIEFING_READ_MS)])).catch(() => 'unavailable' as const);
+              if (captureSignal.aborted) return 'abandon';
+              if (typeof item === 'string') {
+                pending = undefined;
+                card.report(item);
+                return 'abandon';
+              }
+              return briefingTurn(card.ref, card.port, () => !context.signal.aborted, status => {
+                late.status = status;
+                card.report(status);
+              });
+            },
+            dispatched: () => {
+              run.dispatched();
+              if (pending !== card) return;
+              pending = undefined;
+              card.report('bound');
+            },
+          }
+        : run;
+      const settlement = await askExecutor.execute(forRun);
+      if (late.status) return { kind: 'abandoned' };
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && lookupEnd(settlement) === 'answered') {
         const { answer } = settlement.output;
         if (typeof answer === 'string') {

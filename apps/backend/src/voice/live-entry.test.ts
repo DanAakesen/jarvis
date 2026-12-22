@@ -30,7 +30,8 @@ import { registerWindowsBrowserReceipt } from '../core/windows-browser.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
-import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext, type LiveWindowsOriginPort } from './live-entry.js';
+import type { BriefingTurn } from '../home/briefing.js';
+import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext, type LiveHomeBriefingPort, type LiveWindowsOriginPort } from './live-entry.js';
 import { applyLiveObservation, summarizeLiveUsage, type LiveCallObservation, type LiveCallRow } from '../core/live-usage.js';
 import { connectLiveDevice, type LiveDevice } from './live-entry-client.testkit.js';
 import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.testkit.js';
@@ -349,6 +350,8 @@ interface HarnessOptions {
   readonly classifier?: ReflexClassifier;
   /** Replaces the module's own Windows origin verification. Left out, the module verifies on the app's own Windows channel. */
   readonly windowsOrigin?: LiveWindowsOriginPort;
+  /** The Home briefing the host can resolve a `homeBriefingRef` against; left out, the host has none and its entry does not advertise it. */
+  readonly homeBriefing?: LiveHomeBriefingPort;
   /** `false`: the join's cancel is recorded in `cancels` but does not end the held run, as a turn that ignores its cancel would. Default: it ends it. */
   readonly cancelEndsTurn?: boolean;
   /** Also mount the app's own Windows stream `/now/events` and its receipt route, the two routes a real Windows app uses. */
@@ -468,6 +471,8 @@ function simulatedProvider() {
     readonly proactiveContext: string | undefined;
     readonly earlierTurns: string | undefined;
     readonly aborted: boolean;
+    /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
+    readonly homeBriefing: BriefingTurn | undefined;
     /** The words of every correction this turn's follow-up requests carried. */
     readonly carried: string[];
     finish(reply: string): void;
@@ -497,6 +502,7 @@ function simulatedProvider() {
         proactiveContext: input.proactiveContext,
         earlierTurns: input.voiceConversationContext,
         get aborted() { return signal.aborted; },
+        homeBriefing: input.homeBriefing,
         carried: [],
         finish: text => finish(text),
         fail: error => fail(typeof error === 'string' ? new Error(error) : error),
@@ -617,6 +623,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
         : {}),
       ...(options.bindContext ? { bindContext: options.bindContext } : {}),
       ...(options.windowsOrigin ? { windowsOrigin: options.windowsOrigin } : {}),
+      ...(options.homeBriefing ? { homeBriefing: () => options.homeBriefing } : {}),
       ...(options.stopLink ? { stopLink: options.stopLink === 'throws' ? unbuildableStopLink : stopLink } : {}),
       bind: context => {
         binds.push(context);
@@ -3982,7 +3989,7 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
 
   async function enterWith(harness: Harness, device: LiveDevice, context: Context, version = 1) {
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    device.offer(offerSdp(version), context);
+    device.offer(offerSdp(1), context);
     await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
     const sessionId = harness.sid();
     await until(() => harness.service.attached(sessionId), 'the sideband');
@@ -4153,6 +4160,211 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     await quiet();
     expect(device.state()).toBe('entry');
     expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+});
+
+const homeCard = { id: 'briefing-1', revision: 'rev-1' };
+
+/** Home as a host reads it: one card at one revision, and every ref the host asked about. */
+function fakeHome() {
+  const home = {
+    revision: homeCard.revision,
+    mode: 'ok' as 'ok' | 'unavailable' | 'throws' | 'held',
+    reads: [] as Array<{ id: string; revision: string }>,
+    release: (() => undefined) as () => void,
+  };
+  let held: Promise<void> | undefined;
+  const port: LiveHomeBriefingPort = {
+    resolve: async ref => {
+      home.reads.push({ id: ref.id, revision: ref.revision });
+      if (home.mode === 'throws') throw new Error('home failed');
+      if (home.mode === 'unavailable') return 'unavailable';
+      if (home.mode === 'held') await (held ??= new Promise<void>(resolve => { home.release = resolve; }));
+      return ref.id === homeCard.id && ref.revision === home.revision ? { headline: 'Dentist', body: 'The dentist moved to ten.' } : 'stale';
+    },
+  };
+  return { home, port };
+}
+
+describe('Live entry: the Home briefing an offer names is found current before the call begins, and is never replaced by another', () => {
+  const card = homeCard;
+  const iphonePath = { token: iphoneToken, path: '/voice/live' };
+  const windowsPath = { token: windowsToken, path: '/voice/live' };
+  const nothingMade = (harness: Harness) => [harness.store.created.length, harness.binds.length, harness.service.creates.length];
+  const refusedFor = (device: LiveDevice, reason: string) => device.of('jarvis.live.refused').filter(frame => frame.reason === reason);
+
+  async function offered(device: LiveDevice, context: { homeBriefingRef?: unknown } | undefined) {
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), context);
+  }
+
+  it.each([
+    { client: 'iPhone', device: iphonePath },
+    { client: 'Windows', device: windowsPath },
+  ])('$client: a host that can read Home says so on the entry, and a current card is read once and handed to the call with no origin needed', async ({ device: path }) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(path);
+    await offered(device, { homeBriefingRef: card });
+    expect(device.frames[0]).toMatchObject({ type: 'jarvis.live.entry', homeBriefingVersion: 1 });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([card]);
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.binds[0]!.homeBriefing).toMatchObject({ ref: card, port });
+    // The log says only the fixed words, never the card or its ids.
+    expect(harness.logs.join('\n')).not.toContain(card.id);
+  });
+
+  it('a call whose offer names no briefing never reads Home and binds none', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, undefined);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([]);
+    expect(harness.binds[0]!.homeBriefing).toBeUndefined();
+  });
+
+  it.each([
+    ['stale_briefing', 'a card Home replaced or dismissed', (home: ReturnType<typeof fakeHome>['home']) => { home.revision = 'rev-2'; }],
+    ['briefing_unavailable', 'a Home that cannot answer', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'unavailable'; }],
+    ['briefing_unavailable', 'a Home that throws', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'throws'; }],
+  ])('%s: %s denies the offer, nothing is created, bound or replaced, and a corrected offer then enters on the same socket', async (reason, _name, change) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    change(home);
+    await offered(device, { homeBriefingRef: card });
+    await device.waitFor(() => refusedFor(device, reason).length === 1, 'the refusal');
+    expect(refusedFor(device, reason)[0]).toEqual({ type: 'jarvis.live.refused', status: 'denied', reason });
+    expect(device.state()).toBe('entry');
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+    // The exact ref was the only thing asked about: a newer card never stands in for it.
+    expect(home.reads).toEqual([card]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.offer"') && line.includes(`"reason":"${reason}"`))).toHaveLength(1);
+
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.state() === 'live', 'ready after a corrected offer');
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+    expect(harness.binds[0]!.homeBriefing).toBeUndefined();
+    expect(home.reads).toEqual([card]);
+  });
+
+  it('a host with no Home refuses an offer that names a briefing, and does not advertise it, rather than ignoring it', async () => {
+    const harness = await startHarness();
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    expect(device.frames[0]).not.toHaveProperty('homeBriefingVersion');
+    await device.waitFor(() => refusedFor(device, 'briefing_unavailable').length === 1, 'the refusal');
+    expect(device.state()).toBe('entry');
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+
+  it.each([
+    ['an unknown key', { ...card, extra: true }],
+    ['an empty id', { ...card, id: '' }],
+    ['a revision that is not a string', { ...card, revision: 7 }],
+    ['a token over 128 characters', { ...card, id: 'x'.repeat(129) }],
+    ['no revision', { id: card.id }],
+    ['a string, not a ref', 'briefing-1'],
+    ['null', null],
+  ])('%s is not a briefing ref: the entry is ended as invalid and Home is never asked', async (_name, ref) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: ref });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+    expect(home.reads).toEqual([]);
+  });
+
+  it('a refused offer from a second socket leaves the call the first one holds exactly as it was', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const first = harness.device(iphonePath);
+    await offered(first, { homeBriefingRef: card });
+    await first.waitFor(() => first.state() === 'live', 'the first call');
+    const sessionId = harness.sid();
+    home.revision = 'rev-2';
+    const second = harness.device(iphonePath);
+    await offered(second, { homeBriefingRef: card });
+    await second.waitFor(() => refusedFor(second, 'stale_briefing').length === 1, 'the refusal');
+    await quiet();
+    expect(first.state()).toBe('live');
+    expect(first.closedWith()).toBeUndefined();
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+    expect(harness.closes(sessionId)).toBe(0);
+    expect(harness.store.ended).toEqual([]);
+  });
+
+  it('a reconnect may repeat the ref or say nothing, and neither reads Home again nor changes what the call was bound with', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    home.revision = 'rev-2';
+    device.offer(offerSdp(2), { homeBriefingRef: card });
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    device.offer(offerSdp(3));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 3, 'the reconnect that says nothing');
+    expect(home.reads).toEqual([card]);
+    expect(harness.binds).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it.each([
+    ['another card', { id: card.id, revision: 'rev-2' }, card],
+    ['a card added to a call that had none', card, undefined],
+  ])('a reconnect that names %s ends the entry as invalid and binds nothing new', async (_name, again, first) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, first ? { homeBriefingRef: first } : undefined);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    const reads = home.reads.length;
+    device.offer(offerSdp(2), { homeBriefingRef: again });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.service.creates).toHaveLength(1);
+    expect(home.reads).toHaveLength(reads);
+  });
+
+  it.each([
+    ['drops the ref', undefined],
+    ['changes the ref', { ...card, revision: 'rev-2' }],
+  ])('while the call opens, a retry that %s is invalid and creates nothing', async (_name, changed) => {
+    const { home, port } = fakeHome();
+    home.mode = 'held';
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    await until(() => home.reads.length === 1, 'Home to be asked');
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.offer', sdp: offerSdp(1), ...(changed ? { homeBriefingRef: changed } : {}) }));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+
+  it('while the call opens, the same offer again is a retry: Home is read once and one session is created', async () => {
+    const { home, port } = fakeHome();
+    home.mode = 'held';
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.offer', sdp: offerSdp(1), homeBriefingRef: card }));
+    await until(() => home.reads.length === 1, 'Home to be asked');
+    await quiet();
+    home.release();
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([card]);
+    expect(harness.service.creates).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
   });
 });
 
@@ -4980,6 +5192,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly logs?: string[];
     /** The iPhone offers a video section and starts sharing its camera on the offer. */
     readonly shareCamera?: boolean;
+    /** Home as the app has it, and the card the iPhone's offer names. */
+    readonly briefing?: { readonly port: LiveHomeBriefingPort; readonly ref: unknown };
   } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
@@ -5006,6 +5220,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         ...(options.usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
       ],
     });
+    if (options.briefing) app.homeBriefing = options.briefing.port;
     await app.listen({ port: 0, host: '127.0.0.1' });
     const device = connectLiveDevice({
       port: (app.server.address() as AddressInfo).port,
@@ -5022,7 +5237,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     // The authenticated device enters and the call is up: the real app minted the grant from the owner-session socket.
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), options.shareCamera ? { share: 'camera' } : undefined);
+    const offerContext = { ...(options.shareCamera ? { share: 'camera' } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}) };
+    device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
     await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
@@ -5313,6 +5529,103 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
       const everything = logs.join('\n');
       for (const secret of ['PRIVATE-OBSERVATION', 'PRIVATE-SPEECH', 'PRIVATE-WORDS', 'delegation-1', 'call-1', 'resp_1', sessionId]) expect(everything).not.toContain(secret);
+    });
+  });
+
+  describe('the Home briefing Dan opened Live from', () => {
+    const speakAsk = (service: FakeFoundryService, sessionId: string, n: number, words: string, at: number) => {
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+    };
+    const notices = (device: LiveDevice) => device.of('jarvis.voice.home_briefing');
+    const toModel = (service: FakeFoundryService, sessionId: string) => service.received(sessionId).filter(frame => frame.type === 'response.item.create'
+      && (frame.item as { type?: string }).type === 'function_call_output').map(frame => frame.item as { call_id: string; output: string });
+    const named = (read: { id: string; revision: string }) => read.id === homeCard.id && read.revision === homeCard.revision;
+    const signal = () => new AbortController().signal;
+
+    it('the first spoken ask carries exactly the card Dan opened Live from, the client is told once, and a later ask carries nothing', async () => {
+      const { home, port } = fakeHome();
+      const { service, store, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await until(() => provider.runs.length === 1, 'the first spoken turn');
+      expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toEqual({ headline: 'Dentist', body: 'The dentist moved to ten.' });
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
+      // Home was only ever asked about the one ref, and the card's text is in no frame, no stored line and no log: only PI's turn holds it.
+      expect(home.reads.every(named)).toBe(true);
+      expect(JSON.stringify([device.frames, store.messages, service.received(sessionId)])).not.toContain('The dentist moved');
+
+      provider.runs[0]!.finish('Done.');
+      await until(() => toModel(service, sessionId).length === 1, 'the answer handed back to the model');
+      speakAsk(service, sessionId, 2, 'And after that?', 2_000);
+      await until(() => provider.runs.length === 2, 'the second spoken turn');
+      expect(provider.runs[1]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toHaveLength(1);
+      expect(device.closedWith()).toBeUndefined();
+    });
+
+    it.each([
+      ['stale', 'a newer briefing replaced it since the tap', (home: ReturnType<typeof fakeHome>['home']) => { home.revision = 'rev-2'; }],
+      ['unavailable', 'Home cannot answer', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'unavailable'; }],
+      ['unavailable', 'Home throws', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'throws'; }],
+    ])('%s: when %s, the ask is withheld before PI is called, the client is told, nothing stands in for the card and the call stays open', async (status, _name, change) => {
+      const { home, port } = fakeHome();
+      const { service, store, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      const stored = store.messages.length;
+      change(home);
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await device.waitFor(() => notices(device).length === 1, 'the notice');
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status }]);
+      await until(() => toModel(service, sessionId).length === 1, 'the withheld ask handed back to the model');
+      expect(JSON.parse(toModel(service, sessionId)[0]!.output)).toMatchObject({ ok: false, status: 'cancelled_before_dispatch' });
+      expect(provider.runs).toHaveLength(0);
+      expect(home.reads.every(named)).toBe(true);
+      expect(device.state()).toBe('live');
+      expect(device.closedWith()).toBeUndefined();
+      // Dan's words are his own and stay; the briefing is not asked about again, and the next ask runs without it and without a second notice.
+      expect(store.messages.slice(stored).map(message => message.role)).toEqual(['dan']);
+      home.mode = 'ok';
+      speakAsk(service, sessionId, 2, 'Never mind, what is next?', 2_000);
+      await until(() => provider.runs.length === 1, 'the next spoken turn');
+      expect(provider.runs[0]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toHaveLength(1);
+    });
+
+    it('a card replaced between the ask\'s own check and the gateway\'s read ends that turn, tells the client after "bound", and stays silent', async () => {
+      const { home, port } = fakeHome();
+      const { service, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await until(() => provider.runs.length === 1, 'the spoken turn');
+      home.revision = 'rev-2';
+      const late = await provider.runs[0]!.homeBriefing!.resolve(signal()).catch((error: unknown) => error);
+      expect(late).toMatchObject({ status: 'stale' });
+      provider.runs[0]!.fail(late as Error);
+      await device.waitFor(() => notices(device).length === 2, 'the second notice');
+      expect(notices(device).map(frame => frame.status)).toEqual(['bound', 'stale']);
+      await until(() => toModel(service, sessionId).length === 1, 'the turn handed back to the model');
+      expect(JSON.parse(toModel(service, sessionId)[0]!.output)).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+      expect(device.closedWith()).toBeUndefined();
+    });
+
+    it('a typed press is the first ask too: it carries the card and the client is told', async () => {
+      const { port } = fakeHome();
+      const { provider, device } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      device.sendTyped('What does that say?');
+      await until(() => provider.runs.length === 1, 'the typed turn');
+      expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toMatchObject({ headline: 'Dentist' });
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
+    });
+
+    it('a call that named no briefing hands PI none and sends no notice, even where Home is available', async () => {
+      const { home, port } = fakeHome();
+      const { service, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: undefined } });
+      speakAsk(service, sessionId, 1, 'What is next?', 100);
+      await until(() => provider.runs.length === 1, 'the spoken turn');
+      expect(provider.runs[0]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toEqual([]);
+      expect(home.reads).toEqual([]);
     });
   });
 
