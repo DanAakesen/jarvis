@@ -587,6 +587,40 @@ describe('Windows Live client: work that keeps running across an epoch', () => {
     await until(() => w.harness.store.ended.length === 1, 'the conversation to end');
     await until(() => w.harness.closes(w.harness.sid()) === 1, 'the second session to be closed');
   }, TEST_MS);
+
+  // SIMULATED host frames: the host announces the registration of a watch (`watch_for_change`) as brief work under its own call and delegation (the host's own transport test pins that shape); this host does not run it.
+  it('takes a watch registration announced beside running work as brief work of its own: the call, the running work and its stop stay untouched, and the registration leaves nothing behind', async () => {
+    const w = await world();
+    const { sid, grant } = await enterLive(w);
+    w.harness.voiceAsk(sid, 'delegation-1', 'call-1');
+    await until(() => w.harness.started.length === 1, 'the provider work turn');
+    await until(() => w.events.some(event => event.type === 'live.work'), 'the work announcement');
+    const mark = callMark(w, sid);
+    const own = { jarvisSessionId: grant.jarvisSessionId, grantId: grant.grantId, epoch: 1 };
+    const seen = w.events.length;
+    const sent = w.tap.sent.length;
+
+    w.tap.inject({ type: 'jarvis.live.work.started', callId: 'call-watch', delegationId: 'delegation-watch', tool: 'watch_for_change', ...own });
+    w.tap.inject({ type: 'jarvis.live.work.finished', callId: 'call-watch', delegationId: 'delegation-watch', outcome: 'answered', ...own });
+    await until(() => w.events.length === seen + 2, 'the registration to be announced and finished');
+    expect(w.events.slice(seen)).toEqual([
+      { type: 'live.work', phase: 'started', callId: 'call-watch', delegationId: 'delegation-watch', tool: 'watch_for_change' },
+      { type: 'live.work', phase: 'finished', callId: 'call-watch', delegationId: 'delegation-watch', outcome: 'answered' },
+    ]);
+    // Nothing was asked of the host, the running work was not stopped or answered, and the call is as it was.
+    expect(w.tap.sent.slice(sent)).toEqual([]);
+    expect(w.harness.started).toHaveLength(1);
+    expect(w.harness.started[0]!.signal.aborted).toBe(false);
+    expect(w.transport.state()).toMatchObject({ staleDropped: 0, effectsRejected: 0, stopped: [] });
+    expectCallUntouched(w, sid, mark);
+
+    // The running work's own finish still arrives once, under its own identity.
+    w.harness.held.get('call-1')!('Done.');
+    await until(() => works(w).some(event => event.phase === 'finished' && event.callId === 'call-1'), 'the running work to finish');
+    expect(works(w).filter(event => event.callId === 'call-1').map(event => event.phase)).toEqual(['started', 'finished']);
+    expect(w.events.filter(event => event.type === 'live.notice')).toEqual([]);
+    expectNoAuthority(w);
+  }, TEST_MS);
 });
 
 const stamped = { stopLink: true, spokenOrigin: () => ({ clientId: '7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21', ownerId, surface: 'desktop' }) } as Parameters<typeof startHarness>[0];
@@ -2700,6 +2734,57 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     expect(timers).toEqual([]);
     expect(await controller.stopAll()).toBeUndefined();
     expect(live.stopAllWork).toHaveBeenCalledTimes(2);
+  }, TEST_MS);
+
+  // SIMULATED host frames, in the shape the host's own tests pin for the registration of a watch: `started` under its own call and delegation, then `finished` when the answer is sent.
+  it('lists the model\'s watch registration (watch_for_change) as brief work of its own: the call, the running lookup line, its Stop and the notes stay as they were, and nothing is left behind', async () => {
+    const track = { enabled: true, stops: 0, stop() { this.stops += 1; } };
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const peer = { setMuted(value: boolean) { track.enabled = !value; }, muted: () => !track.enabled, close() {} };
+    const live = {
+      providePeer() {}, start: async () => ({ status: 'started', mode: 'live' }), stop: async () => ({ status: 'ended' }), state: async () => ({ mode: 'live' }), settleFromHistory: async () => ({ verdicts: [] }),
+      stopAllWork: vi.fn(async () => ({ status: 'applied' })), stopWork: vi.fn(async (..._args: unknown[]) => ({ status: 'applied' })), stopRetained: vi.fn(async () => ({ status: 'applied' })),
+    };
+    const patches: Frame[] = [];
+    const errors: string[] = [];
+    let ended = 0;
+    const controller = createLiveVoice({
+      live, prepareMicrophone: async () => undefined, openMicrophone: async () => stream, createPeer: () => peer,
+      callbacks: { patch: (values: Frame) => { patches.push(values); }, status: () => undefined, ended: () => { ended += 1; }, error: (message: string) => { if (message) errors.push(message); } },
+    });
+    const rows = () => (patches.filter(values => 'liveWork' in values).at(-1)?.liveWork ?? []) as Frame[];
+    const work = (phase: string, callId: string, delegationId: string, extra: Frame) => controller.receive({ type: 'live.work', phase, callId, delegationId, ...extra });
+    expect(await controller.start()).toBe('live');
+    work('started', 'call-ask', 'd-ask', { tool: 'ask_jarvis' });
+    const ask = { key: 'provider:call-ask:d-ask', executor: 'provider', tool: 'ask_jarvis', phase: 'running', stoppable: true };
+    expect(rows()).toEqual([ask]);
+    const began = patches.length;
+
+    work('started', 'call-watch', 'd-watch', { tool: 'watch_for_change' });
+    expect(rows()).toEqual([ask, { key: 'provider:call-watch:d-watch', executor: 'provider', tool: 'watch_for_change', phase: 'running', stoppable: true }]);
+    work('finished', 'call-watch', 'd-watch', { outcome: 'answered' });
+    expect(rows()).toEqual([ask]);
+    // A repeat or a late start of a finished registration is the same line, never a new one.
+    work('started', 'call-watch', 'd-watch', { tool: 'watch_for_change' });
+    work('finished', 'call-watch', 'd-watch', { outcome: 'answered' });
+    expect(rows()).toEqual([ask]);
+    // Every outcome the host gives a registration ends only that line.
+    for (const outcome of ['stopped', 'share_ended', 'session_ended']) {
+      work('started', `call-${outcome}`, `d-${outcome}`, { tool: 'watch_for_change' });
+      work('finished', `call-${outcome}`, `d-${outcome}`, { outcome });
+      expect(rows()).toEqual([ask]);
+    }
+    // Only the work list was drawn: no notice, no error, no end of the call, and no stop was asked for anything.
+    expect(patches.slice(began).filter(values => Object.keys(values).some(key => key !== 'liveWork'))).toEqual([]);
+    expect({ errors, ended, stops: [live.stopWork.mock.calls.length, live.stopAllWork.mock.calls.length, live.stopRetained.mock.calls.length] }).toEqual({ errors: [], ended: 0, stops: [0, 0, 0] });
+
+    // A registration that shares the lookup's delegation makes that lookup's name ambiguous only while it runs; afterwards a Stop names the lookup's delegation alone.
+    work('started', 'call-watch-2', 'd-ask', { tool: 'watch_for_change' });
+    expect(rows().find(row => row.key === ask.key)).toMatchObject({ stoppable: false });
+    work('finished', 'call-watch-2', 'd-ask', { outcome: 'answered' });
+    expect(rows()).toEqual([ask]);
+    await controller.stopOne(ask.key);
+    expect(live.stopWork.mock.calls).toEqual([['d-ask']]);
   }, TEST_MS);
 });
 

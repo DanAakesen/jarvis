@@ -33,6 +33,7 @@ export const sections: Record<string, { title?: string; note?: string; paths: st
   Instructions: [
     { paths: ["identity.description", "aboutMe.text", "personality.responseStyle", "presentation.showWork"] },
     { title: "Daily brief", paths: ["homeBrief.instruction", "homeBrief.maxVisibleLines"] },
+    { title: "Camera and screen", paths: ["voice.sharedViewInstruction"] },
   ],
   Voice: [
     { title: "Voice workspace", note: "Shared preference on /settings. Applies the next time you start Voice.", paths: ["voice.minimizeWindowsOnVoiceStart"] },
@@ -65,6 +66,7 @@ export const help: Record<string, string> = {
   "identity.description": "Personality and rules.",
   "aboutMe.text": "What Jarvis should always know about you.",
   "presentation.showWork": "Show the steps and tools Jarvis used under an answer.",
+  "voice.sharedViewInstruction": "Live reads this while you share a camera or screen, from your next Live call. Empty sends none; Live’s built-in rules and watch tools stay.",
   "voice.minimizeWindowsOnVoiceStart": "Clears the screen so only Jarvis is in front.",
   "memory.automaticCapture": "Jarvis saves facts worth keeping from conversations.",
   "memory.captureHealthAndFinance": "Off: these stay out of memory unless you ask.",
