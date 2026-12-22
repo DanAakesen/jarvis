@@ -30,6 +30,7 @@ import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-tri
 import {
   answeredFromTransport,
   createLiveTypedInput,
+  createLiveTypedWorkspace,
   type LiveTypedContext,
   type LiveTypedInput,
   type LiveTypedSave,
@@ -196,7 +197,9 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * is left off it, and the grant is revoked when the call ends however it ends, as a Realtime connection's close does. The iPhone origin
  * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection and later
  * tab or selection changes (they go stale in a long call and need a revisioned update frame), screenshots, UI navigation and draft
- * context, and any origin for a typed press (a typed lookup has no `delegationId`, so the Windows app cannot confirm a stamp for it).
+ * context. A typed press gets the same verified origin, read at Send and dropped whole if the share is revoked or the epoch is
+ * replaced before its turn runs (`createLiveTypedWorkspace`), but no `liveWork` name: a typed lookup has no `delegationId`, so the
+ * Windows app cannot confirm a stamp for it.
  *
  * The Home briefing Dan discusses. The FIRST offer of either scope may carry `homeBriefingRef {id, revision}`, the shared ref (`homeBriefingRefSchema`)
  * of the one Home card he opened Live from. The entry frame says `homeBriefingVersion: 1` (the Realtime ready frame's word) only when the host can read Home
@@ -240,8 +243,9 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * is no tab grant on this call from now on, and it never echoes the grant. A port that does not confirm the revocation fails the call
  * (`failed`, the grant ends with it); success is never reported unverified. It only ever ends a share: it never adds, changes or
  * revives one, a reconnect that repeats the first offer's context keeps the share ended, and a new share is a new call (a return to the
- * conversation included) with a fresh grant. A typed press never carries a grant (it has no origin at all), so a muted or typed turn
- * cannot use a share either way. The frame is for the Windows scope only and is advertised by `windowsUnshare: true` on the entry
+ * conversation included) with a fresh grant. A typed press still waiting under the ended share runs with no Windows origin, and one
+ * sent afterwards gets the origin without the grant, so neither a muted nor a typed turn can use it. The frame is for the Windows
+ * scope only and is advertised by `windowsUnshare: true` on the entry
  * frame; an older host ends the entry as `invalid` for it, so a client sends it, and offers a `windowsTabGrant`, only after seeing
  * that flag.
  *
@@ -302,8 +306,8 @@ export interface LiveEntryBindContext {
   /**
    * The Windows origin the host verified for this call's first offer (a Windows scope that named a running Windows app of this owner,
    * and optionally its shared tab), read again at each spoken request: a tab grant revoked since is dropped from it, the origin is
-   * never rebuilt from a later frame. Undefined for a call that named none, so a request is then `windowsScopeUnbound`. It is for
-   * SPOKEN requests only; a typed turn never carries it (`bindContext` refuses typed context).
+   * never rebuilt from a later frame. Undefined for a call that named none, so a request is then `windowsScopeUnbound`. The join
+   * puts it on SPOKEN requests; a typed turn gets it from the host (`createLiveTypedWorkspace`), never from its frame.
    */
   readonly windowsOrigin?: () => WindowsTurnOrigin | undefined;
   /** Whether Dan is sharing this source right now (camera or screen), read from the transport's own record and never from a frame. False before the transport exists. */
@@ -1235,10 +1239,30 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             },
           }, signal),
         };
+        // The Jarvis turn for a saved typed message, on the transport's one ask lane. A message a `saved` press found already stored
+        // belongs to an earlier dispatch: the broker acknowledges it as existing and never runs it here a second time.
+        const answeredTurn = answeredFromTransport({
+          transport: () => transport,
+          signal: abort.signal,
+          isCurrent: () => !finished,
+          newEventId: newId,
+          store: storeAnswer,
+        });
+        // A typed turn reaches the Windows workspace verified for this call, never one that has been revoked before it runs.
+        const typedWorkspace = createLiveTypedWorkspace({
+          request: connection.request,
+          ownerId: ownerObjectId,
+          signal: abort.signal,
+          origin: windowsOriginNow,
+          isRevoked: grant => options.windowsOrigin?.isRevoked(grant) === true,
+          isCurrent: (grantId, epoch) => answeredTurn.grantId() === grantId && answeredTurn.epoch() === epoch,
+          onError: error => { log.warn({ where: 'typed_stop', failure: safeFailure(error) }, 'voice.live_entry.error'); },
+        });
         // Read once per call: a reconnect keeps what the call started with, and a saved change reaches the next call.
         let callSession: ReturnType<LiveEntryHostOptions['sessionConfig']> | undefined;
         const created: LiveTransport = createLiveTransport({
           ...transportBindings,
+          executor: typedWorkspace.executor(transportBindings.executor),
           ...(bindings.stopRunningWork ? { stopRunningWork: guardTypedStop(bindings.stopRunningWork) } : {}),
           // The host's trusted words, with this call's name on the Windows origin when (and only when) this grant may stamp it.
           resolveOwnerWords: (call, signal) => {
@@ -1288,15 +1312,6 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             onError: error => { log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error'); },
           });
         }
-        // The Jarvis turn for a saved typed message, on the transport's one ask lane. A message a `saved` press found already stored
-        // belongs to an earlier dispatch: the broker acknowledges it as existing and never runs it here a second time.
-        const answeredTurn = answeredFromTransport({
-          transport: () => transport,
-          signal: abort.signal,
-          isCurrent: () => !finished,
-          newEventId: newId,
-          store: storeAnswer,
-        });
         // The same turn, recorded for the one thing the broker's stop cannot tell the join: which turn it was, for which grant and epoch.
         // A record is made only for an id with no open record, so a reused id never replaces the turn Dan's stop must still reach, and it
         // is dropped when its run settles. The broker settles a stopped lookup after it has called `stopRunningWork`, so a stop finds it.
@@ -1315,7 +1330,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         typed = createLiveTypedInput({
           scope,
           jarvisSessionId,
-          persist: persistTurn,
+          persist: typedWorkspace.persist(persistTurn),
           onUndispatched: markUndispatched,
           send: (frame, binding) => {
             // The binding is the host's scoping and never leaves the server; a frame another call owns is not this socket's to send.
@@ -1324,7 +1339,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           },
           close: (code, reason) => { finish('typed', { code, reason }); },
           bindContext: options.bindContext ?? refuseWindowsContext,
-          ...(typedMode === 'answered' ? { answered } : {}),
+          ...(typedMode === 'answered' ? { answered: typedWorkspace.answered(answered) } : {}),
           // What happened to a stored answer's spoken append, and what the provider's transcript showed after it: fixed words and the
           // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
           onOutcome: outcome => {

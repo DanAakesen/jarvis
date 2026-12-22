@@ -53,12 +53,12 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *    vision to the backend (the camera and screen share is WebRTC video sent to Foundry, which the documented contract describes
  *    only as audio input, so what the model perceives is unproven), so those inputs are no-ops
  *    here. The iPhone's origin needs no frame: the executor derives it on the server (`phoneVoiceOrigin`).
- *  - A Windows origin on a TYPED request, and a Mail selection on any request: a typed lookup has no `delegationId`, so the Windows app
- *    treats it as never device motion and cannot confirm a stamp on it, and a selection needs a revisioned update frame that does not
- *    exist yet. Both stay absent; a request that needs them is marked unbound, never guessed.
+ *  - A Mail selection on any request: it needs a revisioned update frame that does not exist yet. It stays absent; a request that
+ *    needs it is marked unbound, never guessed.
  *
  * What IS carried from the first offer: a Windows origin on a SPOKEN request is the one the offer named and the host verified
- * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A call whose offer named none gets
+ * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A TYPED request gets the same
+ * origin from the host (`createLiveTypedWorkspace`), but no `liveWork` name (it has no `delegationId`). A call whose offer named none gets
  * none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of the ask answer as on any call; a request to act
  * on a Windows tab or screen does not). The Home card the offer named (`homeBriefingRef`, either scope) is read again by the first ask
  * that reaches dispatch and goes to PI as that turn's selection, exactly as Chat's and Realtime's does (see `bindLiveWork`). No

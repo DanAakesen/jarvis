@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import { voiceInputTextMaxChars } from '@jarvis/contracts';
+import type { FastifyRequest } from 'fastify';
+import { rememberFastPathAnswer, scrollMotionAtCue } from '../core/reflex.js';
+import { stopSharedScrollForTurn } from '../core/scroll-stop.js';
+import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import type { StopMotion } from '../core/work-context.js';
 import { lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
-import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
 
 /*
  * Typed text beside a Foundry GPT-Live call: the host side of `jarvis.voice.input_text`, offline and unwired. It is the existing
@@ -59,7 +64,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *  T10 `windowsOrigin`, `windowsTabGrant` and `mailSelection` are on the frame that binds the call only (Windows 04b44a9ce). This
  *     module does not know which frame that is; `bindContext` is the host's and a refusal closes the socket.
  *  T11 A typed turn answered through the existing Jarvis turn is `ask_jarvis` with `typed: true` on the transport's one ask lane (W14),
- *     text only: the Windows origin and Mail selection are bound by the host's `bindContext` and are not forwarded here.
+ *     text only: the frame's Windows origin and Mail selection are bound by the host's `bindContext` and are never forwarded. The
+ *     turn's Windows origin is the one the host verified for the call (`createLiveTypedWorkspace`).
  *  T12 A session-level `session.commentary.append` with no delegation open (`delegation_id: null`) is assumed to be voiced by the live
  *     model. UNVERIFIED (W13), and Dan's first real Live 1.2 call suggests it is NOT: three typed answers were stored and handed to Live
  *     as exactly that frame and none was audible. Learn documents a `commentary.append` spoken only for a real client delegation, calls
@@ -1002,5 +1008,119 @@ export function answeredFromTransport(options: {
     },
     store: options.store,
     speak: (content, eventId) => options.transport()?.appendSpoken(content, eventId) ?? 'unavailable',
+  };
+}
+
+interface TypedSend {
+  readonly origin: WindowsTurnOrigin;
+  readonly expectedMotion?: StopMotion | null;
+  /** The grant and epoch the turn was accepted under, known once it is asked. */
+  call?: { readonly grantId: string; readonly epoch: number };
+}
+
+/**
+ * Binds a typed turn to the Windows workspace Dan typed it in. The origin and the running scroll are read when Send is accepted, from
+ * the host's verified call and never from the frame. The turn gets them only if, when its lookup runs, the call is still in the same
+ * epoch and the share has not been revoked; otherwise it gets no Windows origin at all, not a narrower one. Without an origin (an
+ * iPhone call, or no verified origin) every wrapper passes through.
+ *
+ * While a scroll runs on the shared tab, a typed stop goes to the Windows app at once, past a busy lookup, bound to that scroll.
+ */
+export function createLiveTypedWorkspace(options: {
+  /** The entry socket's authenticated request. Absent: no scroll is read and no targeted stop is sent. */
+  readonly request?: FastifyRequest | undefined;
+  readonly ownerId: string;
+  /** The call's signal. */
+  readonly signal: AbortSignal;
+  /** The origin a spoken ask of this call would carry now. */
+  readonly origin: () => WindowsTurnOrigin | undefined;
+  readonly isRevoked: (grant: string) => boolean;
+  /** Whether this grant and epoch are still the live call. */
+  readonly isCurrent: (grantId: string, epoch: number) => boolean;
+  readonly onError?: (error: unknown) => void;
+}): {
+  readonly persist: (inner: LiveTypedInputOptions['persist']) => LiveTypedInputOptions['persist'];
+  readonly answered: (inner: NonNullable<LiveTypedInputOptions['answered']>) => NonNullable<LiveTypedInputOptions['answered']>;
+  readonly executor: (inner: VoiceToolExecutor) => VoiceToolExecutor;
+} {
+  const sends = new Map<string, TypedSend>();
+  const usable = (send: TypedSend): boolean =>
+    !options.signal.aborted && send.call !== undefined && options.isCurrent(send.call.grantId, send.call.epoch) &&
+    !(send.origin.grant !== undefined && options.isRevoked(send.origin.grant));
+
+  // Resolves to the reply when the stop was all Dan asked, and to `undefined` when the message still belongs to Jarvis.
+  const stopAtSend = (turn: LiveTypedAnswerRequest, send: TypedSend): Promise<string | undefined> | undefined => {
+    const { request } = options;
+    const classifier = request?.server.reflexClassifier;
+    const { origin, expectedMotion } = send;
+    // Only a scroll known to be running at Send is stopped: with none, or none known, one found later is newer.
+    if (!request || !classifier || !origin.tabId || !origin.grant || !expectedMotion || !usable(send)) return undefined;
+    return stopSharedScrollForTurn(request, classifier, {
+      text: turn.text,
+      origin,
+      turnId: turn.clientMessageId,
+      signal: options.signal,
+      expectedMotion,
+    }).then(
+      result => {
+        if (result.status === 'not_stopped') return undefined;
+        rememberFastPathAnswer(options.ownerId, 'voice', turn.jarvisSessionId, result.outcome.note);
+        return result.outcome.wholeRequest ? result.outcome.reply : undefined;
+      },
+      (error: unknown) => {
+        options.onError?.(error);
+        return undefined;
+      },
+    );
+  };
+
+  return {
+    persist: inner => turn => {
+      const origin = options.origin();
+      if (origin) {
+        const expectedMotion = options.request ? scrollMotionAtCue(options.request, origin) : undefined;
+        sends.set(turn.clientMessageId, { origin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) });
+      }
+      return inner(turn);
+    },
+    answered: inner => {
+      // Set while an earlier turn is still deciding on a stop, so later turns reach the ask lane in Send order.
+      let joining: Promise<unknown> | undefined;
+      return {
+        ...inner,
+        run: (turn, onDispatched, hold) => {
+          const send = sends.get(turn.clientMessageId);
+          if (send) send.call = { grantId: turn.grantId, epoch: turn.epoch };
+          const ask = () => inner.run(turn, onDispatched, hold);
+          const forget = () => { if (sends.get(turn.clientMessageId) === send) sends.delete(turn.clientMessageId); };
+          const stopping = send && stopAtSend(turn, send);
+          const earlier = joining;
+          if (!stopping && !earlier) return send ? ask().finally(forget) : ask();
+          // `asked` is wrapped so that the next turn waits for this one to join the lane, not for its answer.
+          const decided = (async () => {
+            const reply = await stopping;
+            if (reply !== undefined) return { asked: Promise.resolve<LiveTypedAnswer>({ status: 'text', text: reply }) };
+            await earlier;
+            return { asked: ask() };
+          })();
+          const joined: Promise<unknown> = Promise.allSettled([earlier, decided]).then(() => {
+            if (joining === joined) joining = undefined;
+          });
+          joining = joined;
+          return decided.then(({ asked }) => asked).finally(forget);
+        },
+      };
+    },
+    executor: inner => ({
+      execute: run => {
+        const send = run.request.typed ? sends.get(run.request.turnId) : undefined;
+        if (!send || !usable(send)) return inner.execute(run);
+        const { origin, expectedMotion } = send;
+        return inner.execute({
+          ...run,
+          request: { ...run.request, windowsOrigin: origin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) },
+        });
+      },
+    }),
   };
 }

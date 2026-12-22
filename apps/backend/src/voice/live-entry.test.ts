@@ -4246,6 +4246,36 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: named('call-2', call.grantId) });
   });
 
+  it.each([
+    ['the share is revoked', async (w: Awaited<ReturnType<typeof world>>) => { w.channel.revokeGrant(tabGrant); }],
+    ['the call reconnects', async (w: Awaited<ReturnType<typeof world>>, device: LiveDevice) => {
+      device.offer(offerSdp(2), shared(w.app.sessionId));
+      await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    }],
+  ])('a typed Send carries the workspace and share Dan typed it in, and loses all of it if %s before its lookup runs', async (_name, interrupt) => {
+    const w = await world();
+    const { harness, app } = w;
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, shared(app.sessionId));
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Read me the first paragraph.');
+    await until(() => harness.started.length === 1, 'the typed turn');
+    expect(harness.started[0]!.request).toMatchObject({ typed: true, text: 'Read me the first paragraph.' });
+    expect(harness.started[0]!.request.windowsOrigin).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant });
+
+    // The second one waits behind the first, and is bound again when its turn comes.
+    await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
+    device.sendTyped('And the next one.');
+    await until(() => harness.store.messages.filter(message => message.role === 'dan').length === 2, 'the second press stored');
+    await interrupt(w, device);
+    expect(harness.started).toHaveLength(1);
+    harness.held.get(harness.started[0]!.callId)!('Done.');
+    await until(() => harness.started.length === 2, 'the queued typed turn');
+    expect(harness.started[1]!.request).toMatchObject({ typed: true, text: 'And the next one.' });
+    expect(harness.started[1]!.request).not.toHaveProperty('windowsOrigin');
+    expect(harness.store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['Read me the first paragraph.', 'And the next one.']);
+  });
+
   it('an unshare in mid-call ends the shared tab at once and says so once: the next spoken ask, a reconnect and a typed turn carry no grant, and the call keeps its origin and its name', async () => {
     const { harness, app, channel } = await world();
     const device = harness.device(windowsPath);
@@ -4276,12 +4306,12 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     harness.held.get('call-3')!('Done.');
     await device.waitFor(() => device.of('jarvis.live.work.finished').length === 3, 'the third ask to finish');
 
-    // A muted, typed turn never carries an origin, so it cannot carry the share either.
+    // A muted, typed turn gets the origin a spoken one would, so it cannot carry the ended share either.
     await device.waitFor(() => device.typed.view().ready, 'typed ready');
     device.sendTyped('Read me the first paragraph.');
     await until(() => harness.started.length === 4, 'the typed turn');
     expect(harness.started[3]!.request).toMatchObject({ typed: true });
-    expect(harness.started[3]!.request.windowsOrigin).toBeUndefined();
+    expect(harness.started[3]!.request.windowsOrigin).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne });
     expect(device.closedWith()).toBeUndefined();
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"outcome":"unshared"'))).toHaveLength(2);
     expect(harness.logs.join('\n')).not.toContain(tabGrant);
@@ -6484,6 +6514,54 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       provider.runs[0]!.finish('Maja Hansen organized it.');
       await until(() => outputs().length === 2, 'the lookup answer');
       expect(outputs()[1]).toMatchObject({ call_id: 'call-1', output: expect.stringContaining('Maja Hansen') as string });
+    });
+
+    it.each([
+      ['the scroll that ran at Send', false, ['continuous', 'stop']],
+      ['never a scroll that replaced it', true, ['continuous', 'continuous']],
+    ])('sends a typed stop past a working lookup to %s', async (_name, replaced, modes) => {
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const app: { scroll?: () => Promise<void> } = {};
+      const decided: string[] = [];
+      const trial = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [], shared },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            decided.push(text);
+            const stop = text === 'Stop scrolling.';
+            if (stop && replaced) await app.scroll!();
+            return { addressed: true, intent: stop ? 'action' : 'question', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: stop ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null };
+          },
+        },
+      });
+      const { store, provider, device } = trial;
+      app.scroll = trial.windows!.scroll!;
+      await app.scroll();
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      device.sendTyped('Who organized yesterday\'s meeting?');
+      await until(() => provider.runs.length === 1, 'the working lookup');
+      await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
+
+      device.sendTyped('Stop scrolling.');
+      const answers = () => store.messages.filter(message => message.role === 'jarvis');
+      if (replaced) await until(() => decided.includes('Stop scrolling.') && shared.frames.length === 2, 'the Decision over the replaced scroll');
+      else await until(() => answers().length === 1, 'the stop answered while the lookup works');
+      expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(modes);
+      expect(provider.runs).toHaveLength(1);
+      expect(provider.runs[0]!.aborted).toBe(false);
+      expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['Who organized yesterday\'s meeting?', 'Stop scrolling.']);
+
+      provider.runs[0]!.finish('Maja Hansen organized it.');
+      // A stop that did not apply leaves the whole message with Jarvis, in Send order.
+      if (replaced) {
+        await until(() => provider.runs.length === 2, 'the message handed to Jarvis');
+        expect(provider.runs[1]).toMatchObject({ text: 'Stop scrolling.' });
+        expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(modes);
+      } else {
+        await until(() => answers().length === 2, 'the lookup answer');
+        expect(provider.runs).toHaveLength(1);
+      }
     });
 
     it('offers both tools beside the three Voice tools and the default Instructions text in both places, with no Settings stored', async () => {
