@@ -100,7 +100,7 @@ void app.whenReady().then(async()=>{
  },label);
  const openIssues=await copyList("open Factory issues");
  assert.match(openIssues,/#37 Restore keyboard focus · Labels: bug, desktop/);
- assert.match(openIssues,/#45 Refine the navigation rail/);
+ assert.match(openIssues,/#55 Keep the window size after restart/);
  assert.doesNotMatch(openIssues,/#29 /);
  // Typing anywhere on Home starts a message in the composer.
  await run(()=>document.activeElement?.blur());
