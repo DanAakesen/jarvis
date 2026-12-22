@@ -5429,6 +5429,48 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs).toHaveLength(2);
   });
 
+  it('keeps a short reply to Dan\'s new question even where it matches a PI answer just given, and stores nothing of those words', async () => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const say = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const hear = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const settle = async () => { await quiet(200); clock.advance(LIVE_SPEECH_QUIET_MS); await quiet(200); };
+    const ask = async (turn: number, words: string, answer: string, at: number) => {
+      const delegation = `delegation-${turn}`;
+      hear(words, at);
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.completed' } });
+      await until(() => provider.runs.length === turn, 'the spoken turn');
+      provider.runs[turn - 1]!.finish(answer);
+      await until(() => store.messages.some(message => message.model === 'pi' && message.text === answer), 'the answer stored');
+    };
+
+    await ask(1, 'Is the dentist booked?', 'Yes, it is on your calendar.', 1_000);
+    say('The dentist is all set.', 4_000);
+    await settle();
+    hear('Is the door closed?', 9_000);
+    say('Yes.', 10_000);
+    await settle();
+    await ask(2, 'And the light bill?', 'Your light bill reminder is on for Friday.', 20_000);
+    say('Your light bill reminder is', 22_000);
+    await settle();
+    hear('Is the lamp on or off?', 27_000);
+    say('On.', 28_000);
+    await settle();
+    expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
+      'dan/-: Is the dentist booked?',
+      'jarvis/pi: Yes, it is on your calendar.',
+      'jarvis/gpt-live-1.2: The dentist is all set.',
+      'jarvis/gpt-live-1.2: Yes.',
+      'dan/-: And the light bill?',
+      'jarvis/pi: Your light bill reminder is on for Friday.',
+      'jarvis/gpt-live-1.2: On.',
+    ]);
+    expect(provider.runs).toHaveLength(2);
+  });
+
   it('keeps what Jarvis was saying when the call ends, and takes nothing that arrives after', async () => {
     const { service, store, device, sessionId } = await startTrialCall();
     const addMessage = store.store.addMessage.bind(store.store);
@@ -5820,6 +5862,48 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       { text: 'NOON.', voicesAnswer: true },
       { text: 'It will rain after noon.', voicesAnswer: false },
       { text: 'Rain after noon.', voicesAnswer: false },
+    ]);
+  });
+
+  it('takes speech after new words from Dan as a reply to him: after one word only three still repeat PI, after more none do', async () => {
+    const clock = manualClock();
+    const said: Array<[string, boolean]> = [];
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push([speech.text, speech.voices !== undefined]) });
+    const fragment = (side: 'input' | 'output', delta: string, start_ms: number) =>
+      replies.observe({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms: start_ms + 500 });
+    const jarvis = (delta: string, start_ms: number) => fragment('output', delta, start_ms);
+    const dan = (delta: string, start_ms: number) => fragment('input', delta, start_ms);
+    const settle = () => clock.advance(LIVE_SPEECH_QUIET_MS);
+    const answer = () => replies.answered('Yes, it is on your calendar.', async () => true);
+
+    answer();
+    jarvis('Yes, it is', 1_000);
+    settle();
+    dan('mm-hmm', 3_000);
+    jarvis('on', 4_000);
+    settle();
+    jarvis('on your calendar.', 8_000);
+    settle();
+
+    answer();
+    jarvis('Yes,', 12_000);
+    dan('Is the door open?', 12_100); // over a piece that had already begun
+    settle();
+    jarvis('It is.', 16_000);
+    settle();
+
+    answer();
+    jarvis('Yes.', 22_000);
+    dan('Is the window open?', 21_000); // said before it, delivered after it
+    settle();
+
+    expect(said).toEqual([
+      ['Yes, it is', true],
+      ['on', false],
+      ['on your calendar.', true],
+      ['Yes,', true],
+      ['It is.', false],
+      ['Yes.', false],
     ]);
   });
 });
