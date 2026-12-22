@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Keep the selected Home briefing through Live ([#2707](https://github.com/DanAakesen/jarvis/pull/2707))
+
+Validate the selected message ID and revision before starting a call and again when Live first delegates a question to Jarvis. Use the selection once. If it has expired or cannot be checked, tell the client and withhold that request. Never substitute a newer briefing or automatically replay the question. Later questions can continue without the selection.
+
 ### 2026-12-22 · Separate Mail recovery from import ([#2703](https://github.com/DanAakesen/jarvis/pull/2703))
 
 Migration 0159 prepares storage while the mirror stays off by default. Ordinary Mail and PI search keep using Gmail directly. Enabling the mirror permits an authenticated read, including a background search, to start import. A cold mirror must confirm the linked mailbox before serving it. Attachment eviction uses a sequence because two writes can share a timestamp. SQL Server tests verified ordering and account isolation. Reader recovery for damaged messages works independently of the mirror.
