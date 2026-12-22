@@ -173,6 +173,8 @@ html[data-theme=light] .jv-briefing__in { --jv-glint: color-mix(in srgb, var(--a
 .jv-briefing__tools .jv-briefing__talk:hover:not(:disabled):not([aria-disabled=true]), .jv-briefing__tools .jv-briefing__talk:focus-visible { color: var(--accent-ink); background: color-mix(in srgb, var(--accent-ink) 16%, transparent); }
 /* Not available (a call is open, or this device uses Live 1.2): dimmed and still named by its tip; the ring stays so the control keeps its place. */
 .jv-briefing__tools .jv-briefing__talk:disabled, .jv-briefing__tools .jv-briefing__talk[aria-disabled=true] { opacity: .5; cursor: not-allowed; }
+/* Its hint is longer than the others and Talk is third from the end, so it opens leftwards from the button's right edge and stays inside the stage. */
+.jv .jv-briefing__tools .jv-briefing__talk:is(:disabled, [aria-disabled=true])::after { left: auto; right: 0; transform: none; }
 .jv-briefing__tools .jv-icon-btn[aria-pressed=true] { color: var(--accent-ink); }
 .jv-briefing__dots { display: flex; align-items: center; justify-content: center; margin-inline: 2px; }
 .jv-briefing__dot { position: relative; flex: none; width: 16px; height: var(--size-control-sm); padding: 0; border: 0; background: none; cursor: pointer; transition: width var(--jv-base) var(--jv-ease); }

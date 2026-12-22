@@ -918,6 +918,25 @@ const check = async () => {
     await resize(1200, 420);
     pass('Quiet, unavailable, loading and the notice: the text, the placeholder bars, Retry and the notice never sit under a control, narrow and wide; the notice stays below the message');
 
+    // 15a2b. Live 1.2 chosen: the dimmed Talk has the longest hint, and it still opens inside the card with no sideways scroll, narrow and wide.
+    for (const wide of [false, true]) {
+        const name = wide ? 'wide' : '320';
+        await run('fx.reset()');
+        await run('fx.many(3)');
+        await resize(wide ? 1400 : 700, 900);
+        await run('fx.mount({grid:true,width:' + (wide ? 1300 : 420) + '})');
+        await until('fx.lead()');
+        await run('fx.voiceModel("live")');
+        await until('document.querySelector(".jv-briefing__talk").getAttribute("aria-disabled")==="true"');
+        await run('fx.fitWidth(' + (wide ? 1200 : 320) + ')');
+        await sleep(250);
+        const live = await run('fx.layout()');
+        assert.ok(!live.sideScroll && live.barInside, name + ': with Live 1.2 the unavailable Talk hint opens inside the card and nothing scrolls sideways: ' + JSON.stringify({ tips: live.tipsOut, side: live.stageSide }));
+    }
+    await run('fx.reset()');
+    await resize(1200, 420);
+    pass('Live 1.2 chosen: the dimmed Talk about this keeps its longer hint inside the card and nothing scrolls sideways, narrow and wide');
+
     // 15a3. Edit mode: the handles and the controls share no area and the message keeps its first line at the top left.
     for (const wide of [false, true]) {
         await run('fx.reset()');
