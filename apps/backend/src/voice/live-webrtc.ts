@@ -231,12 +231,14 @@ export interface LiveBounds {
   readonly maxLiveFailures: number;
   /** How many answered control request ids are remembered, so a retry is answered, not applied twice. */
   readonly maxRequestRecords: number;
+  /** How long the entry host waits for a new offer after an epoch ended reconnectably, before it ends the call. */
+  readonly reofferMs: number;
 }
 
 /**
  * PROPOSED and not confirmed by the owner, but the production default: when the trial is enabled, the entry host and its transport use
- * these values unless a host injects others. They bound only creation, attach, close, share, reattach, outbox, failures and request
- * memory; none is a call duration, idle or spend limit.
+ * these values unless a host injects others. They bound only creation, attach, close, share, reattach, outbox, failures, request
+ * memory and the wait for a new offer after a lost session; none is a call duration, idle or spend limit.
  */
 export const PROPOSED_LIVE_BOUNDS: LiveBounds = {
   createMs: 8000,
@@ -247,6 +249,7 @@ export const PROPOSED_LIVE_BOUNDS: LiveBounds = {
   maxOutbox: 64,
   maxLiveFailures: 2,
   maxRequestRecords: 64,
+  reofferMs: 5000,
 };
 
 export type LiveEndReason =

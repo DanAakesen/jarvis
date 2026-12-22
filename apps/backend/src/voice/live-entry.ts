@@ -87,6 +87,10 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * is in the server log only, never claimed to the device. Only Foundry's `session.closed` is `closed`: a refused or silent sideband,
  * and the device closing its own peer connection, do not confirm that the provider closed the session.
  *
+ * An epoch that ends reconnectably (a lost sideband or peer, an expiry) leaves the call open for a new offer. If none comes within
+ * `bounds.reofferMs`, the host ends the call (`jarvis.live.ended` `session_lost`), so a client that does not reconnect is not left
+ * holding a dead call. Work the broker kept running is waited for first. This does not wait for, or claim, the provider's closure.
+ *
  * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
  * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
  * to `persist`) and BEFORE any model or tool effect, and only a `stored` result may dispatch. The press hashes the context both
@@ -400,10 +404,10 @@ export const systemLiveClock: LiveClock = {
 const safeFailure = (error: unknown): string => (error instanceof Error ? error.name.replace(/[^A-Za-z0-9_]/gu, '').slice(0, 60) || 'Error' : 'unknown');
 
 type EndReason =
-  | 'end' | 'hangup' | 'content' | 'replaced' | 'revoked' | 'shutdown' | 'failed' | 'refused' | 'invalid' | 'typed' | 'socket';
+  | 'end' | 'hangup' | 'content' | 'replaced' | 'revoked' | 'shutdown' | 'failed' | 'refused' | 'invalid' | 'typed' | 'socket' | 'session_lost';
 
 // A reason the client is told about with `jarvis.live.ended`. A refused offer already said so, and a gone socket cannot hear.
-const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed']);
+const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed', 'session_lost']);
 // Foundry's own `session.closed` reasons, so a provider string never reaches a log field.
 const FOUNDRY_CLOSE_REASONS: ReadonlySet<string> = new Set(['close_requested', 'expired', 'content', 'remote_hangup', 'connection_lost']);
 const closeReasonWord = (reason: string | undefined): string =>
@@ -420,6 +424,7 @@ const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
   invalid: [1008, 'Invalid live event'],
   typed: [1008, 'Invalid typed input'],
   socket: [1000, 'Socket closed'],
+  session_lost: [1000, 'Live ended'],
 };
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const TYPED = 'jarvis.voice.input_text';
@@ -609,6 +614,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // True while the broker answers a control the client just sent: its frames go out at once, in order, never held.
     let immediate = false;
     let pendingFinish: EndReason | undefined;
+    // The canceller of the wait for a new offer after an epoch ended and left the call open.
+    let cancelReoffer: (() => void) | undefined;
     // True while the broker handles a `jarvis.live.hangup`: it stops the call's runs before it reports the end, and the call is final
     // from the first of those callbacks, but `finish` waits for the control result. A receipt is HTTP and never lands inside that
     // synchronous window, so a report made in it can only be the transport's own re-entry: it is refused, never recorded or sent.
@@ -819,6 +826,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       } catch (error) {
         log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error');
       }
+      cancelReoffer?.();
       abort.abort();
       if (slot.active === entry) slot.active = undefined;
       held.length = 0;
@@ -903,10 +911,24 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
     };
 
+    // A lost session leaves the call open for a new offer, but a client that sends none would keep a dead call (and its microphone)
+    // open for ever, so the host ends it. Work the broker kept running and a lookup still running are waited for first, because
+    // ending the call would stop them; Dan's End still ends it at once.
+    const awaitReoffer = () => {
+      cancelReoffer?.();
+      cancelReoffer = clock.after(bounds.reofferMs, () => {
+        if (finished || !transport) return;
+        const view = transport.snapshot();
+        const working = view.ledger.some(entry => entry.outcome === 'detached') || view.lookups.some(lookup => lookup.outcome === 'running');
+        if (connecting > 0 || (view.phase === 'ended' && working)) awaitReoffer();
+        else if (view.phase === 'ended') finish('session_lost');
+      });
+    };
+
     const lifecycle = (event: LiveLifecycleEvent) => {
       logEpoch(event);
       if (finished) return;
-      // Only these two end the whole call. Every other end of an epoch, `replaced` included, leaves the call open for a new offer.
+      // Only these two end the whole call at once. Every other end of an epoch leaves it open for a new offer.
       if (event.kind === 'ended' && (event.reason === 'hangup' || event.reason === 'content')) {
         const reason = event.reason;
         hold(() => typed?.lifecycle(event));
@@ -915,6 +937,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         return;
       }
       hold(() => typed?.lifecycle(event));
+      if (event.kind === 'ended' && event.reconnectable) awaitReoffer();
     };
 
     const connect = async (sdp: string, video: OfferVideo): Promise<void> => {
