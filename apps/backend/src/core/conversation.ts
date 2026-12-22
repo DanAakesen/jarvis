@@ -54,6 +54,7 @@ import { mapVisionErrorReason, type VoiceFrameCaptioner } from '../voice/iphone-
 import { registerConversationSummaryRoutes } from './conversation-summary.js';
 import { approvalDeciderFor } from './approval-interpreter.js';
 import { readRuntimeTests, runtimeTestUnavailableMessage } from './runtime-test-availability.js';
+import { safeErrorFields } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import { failureWords } from '../pi/tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
@@ -500,7 +501,7 @@ return {
     const markAsked = (owner: string | undefined, subject: AttachedSubject | null | undefined) => {
       if (!owner || !subject?.finding) return;
       void app.proactiveConversationContext?.markAsked?.(owner, subject.finding.itemId)
-        .catch(() => app.log.warn('proactive.asked_marker_failed'));
+        .catch((error: unknown) => app.log.warn(safeErrorFields(error), 'proactive.asked_marker_failed'));
     };
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
     // A stop is acknowledged at once, but the session is reusable only when the turn has unwound and left `activeTurns`: work that

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { InboxIndex, InboxIndexRow } from '../inbox/item-index.js';
 import { isInboxId, withoutIdComment } from '../inbox/note.js';
 import type { InboxItem, InboxStore } from '../inbox/store.js';
+import { safeErrorFields } from '../logging.js';
 import { VaultFileTooLargeError } from '../vault/github-client.js';
 import { findingMaterial, type AttachedSubject } from './conversation-context.js';
 import type { ProactiveItemsStore } from './store.js';
@@ -252,8 +253,8 @@ export function registerProactiveInboxRoutes<Logger extends FastifyBaseLogger>(
     void reply.code(403).send({ error: 'forbidden' });
     return false;
   };
-  const unavailable = (request: FastifyRequest, reply: FastifyReply) => {
-    request.log.warn('proactive.inbox_unavailable');
+  const unavailable = (request: FastifyRequest, reply: FastifyReply, error: unknown) => {
+    request.log.warn(safeErrorFields(error), 'proactive.inbox_unavailable');
     return reply.code(503).send({ error: 'inbox_unavailable' });
   };
 
@@ -270,8 +271,8 @@ export function registerProactiveInboxRoutes<Logger extends FastifyBaseLogger>(
     try {
       // `chatSubject` tells a client that this server binds a card's subject to a Chat message.
       return { ...await view.list(state, limit, AbortSignal.timeout(20_000)), chatSubject: true };
-    } catch {
-      return unavailable(request, reply);
+    } catch (error) {
+      return unavailable(request, reply, error);
     }
   });
 
@@ -280,8 +281,8 @@ export function registerProactiveInboxRoutes<Logger extends FastifyBaseLogger>(
     try {
       const card = await view.get(request.params.id, AbortSignal.timeout(20_000));
       return card ? { card, chatSubject: true } : reply.code(404).send({ error: 'not_found' });
-    } catch {
-      return unavailable(request, reply);
+    } catch (error) {
+      return unavailable(request, reply, error);
     }
   });
 }
