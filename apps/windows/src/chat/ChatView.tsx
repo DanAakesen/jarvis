@@ -4,7 +4,7 @@ import { SentAttachment } from "./SentAttachment";
 import { ReplyHeading, ReplyContent } from "./ReplyContent";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatReading, ChatResultSlot, type Reading } from "./ChatResultSlot";
-import {VoiceSharing} from "./useVisualFeed";
+import {VoiceSharing,NOT_SHARING} from "./useVisualFeed";
 import { openedUnverified, placeTools, type ActivityMessage } from "./ToolActivity";
 import { lazy, Suspense, type UIEvent, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -716,7 +716,7 @@ export function ChatView({
         }
       }}
     >
-      {chat.live&&state.voice&&<VoiceSharing slot={shareSlot} preview={previewSlot} live={state.liveCall?state.liveShare?.state??"off":null} choices={state.liveCall?state.liveVideo:null}/>}
+      {chat.live&&state.voice&&<VoiceSharing slot={shareSlot} preview={previewSlot} live={state.liveCall?state.liveShare??NOT_SHARING:null} choices={state.liveCall?state.liveVideo:null}/>}
       {!interactive&&<VoiceDock dock={dock} chat={chat} full={full}>
       {state.voice&&<ChatOrbStage activity={chat.orbState} still={reduced || !backgroundMotion} levels={chat.levels}/>}
       <AnimatePresence initial={false}>

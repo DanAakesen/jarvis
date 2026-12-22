@@ -666,6 +666,10 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     const plain=["Photos","Camera","Files"],both=[...plain,"Share window or screen","Live camera"];
     const stopVideo=async()=>{live.next.push({status:"applied"});await press("Stop video",'[aria-label="Live video"]');};
     const none=a=>a.length===1&&a[0]===null;
+    // The lookups on the call, apart from the Video row. Releasing or refusing a capture never touches them.
+    const lookups=()=>wc.executeJavaScript("[...document.querySelectorAll('.jv-livework__row')].filter(r=>!r.closest('[aria-label=\"Live video\"]')).map(r=>({tool:r.querySelector('.jv-livework__tool')?.textContent??'',phase:r.dataset.phase}))");
+    const stopsSent=()=>live.controls.filter(c=>c.kind!=="share").length;
+    const lookupRuns=s=>s.length===1&&s[0].tool==="find_answer"&&s[0].phase==="running";
     live.reserved=true;
     await wc.executeJavaScript("("+mediaStubs.toString()+")()");
     await wc.executeJavaScript("("+videoStubs.toString()+")()");
@@ -676,6 +680,9 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       const offer=await askPeer({id:1,op:"offer",shares:["camera","screen"],reserveVideo:true}),answer=await askPeer({id:2,op:"answer",sdp:"v=0\r\n",video:true});
       await is("the reserved call's offer keeps one video section with no capture, and takes the host's answer",
         {offer:offer?.ok===true&&offer.reserveVideo===true,answer:answer?.ok===true,video:await media("video")},s=>s.offer&&s.answer&&none(s.video));
+      work("started",{callId:"typed_2001",tool:"find_answer"});
+      await expect("a lookup runs on the call, apart from the Video row",lookups,lookupRuns);
+      const sentBefore=stopsSent();
       await expect("+ offers camera and screen from the start of the call, after Photos, Camera and Files, and opening it asks for no capture and tells the host nothing",
         async()=>({list:await items(),shares:shares().length,asked:(await capture("asked")).length}),s=>s.list.join("|")===both.join("|")&&s.shares===0&&s.asked===0);
       // A display chosen from "+": the host is asked first, and only its answer lets the capture leave this PC.
@@ -688,11 +695,12 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       await expect("a display chosen in + is announced to the host once, then shared on the call's video section: the row says Sharing screen and the preview says it is shared live",
         async()=>({shares:shares(),row:await videoRow(),video:await media("video"),caption:await caption()}),
         s=>s.shares.join()==="screen started"&&s.row.length===1&&/Sample display/.test(s.row[0])&&/Sharing screen/.test(s.row[0])&&s.video.join()==="live"&&s.caption.join()==="Shared live with Jarvis");
-      await expect("while the screen is shared + offers neither camera nor screen",async()=>({list:await items()}),s=>s.list.join("|")===plain.join("|"));
+      await expect("while the screen is shared + offers neither camera nor screen, and no second capture was asked for",async()=>({list:await items(),asked:await capture("asked")}),s=>s.list.join("|")===plain.join("|")&&s.asked.join()==="screen");
       await stopVideo();
       await expect("Stop ends the capture here and tells the host once, the call goes on, and + offers camera and screen again",
         async()=>({shares:shares(),video:await media("video"),tracks:await capture("tracks"),row:await videoRow(),list:await items(),running:live.running}),
         s=>s.shares.join()==="screen started,screen stopped"&&none(s.video)&&s.tracks.join()==="ended"&&s.row.length===1&&/Stopped/.test(s.row[0])&&/Choose camera or screen to share again/.test(s.row[0])&&s.list.join("|")===both.join("|")&&s.running);
+      await expect("the lookup kept running through the share and its Stop, and the host was sent no stop for it",async()=>({rows:await lookups(),sent:stopsSent()-sentBefore}),s=>lookupRuns(s.rows)&&s.sent===0);
       // The camera is the other source of the same call: no switch, only a new choice after the Stop.
       live.next.push({status:"applied"});
       await pick("Live camera");
@@ -717,6 +725,18 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
         async()=>({stops:live.stops-stops,tracks:await capture("tracks"),row:await videoRow(),preview:await wc.executeJavaScript("document.querySelectorAll('.visual-feed').length"),
           left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice-controls,.jv-vbar').length"),list:await items()}),
         s=>s.stops===1&&s.tracks.at(-1)==="ended"&&s.row.length===0&&s.preview===0&&s.left===0&&s.list.join("|")===both.join("|"));
+      // A display picker still open when the call ends is closed with it, and nothing is captured for it.
+      await p("type","");
+      await pressVoice();
+      await until(async()=>await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the reserved Live call");
+      const askedBefore=(await capture("asked")).length,toldBefore=shares().length;
+      await pick("Share window or screen");
+      await until(()=>wc.executeJavaScript("!!document.querySelector('.visual-feed select')"),"the display picker");
+      await press("End voice and return to typing",dockControls);
+      await expect("End closes a display picker left open: no picker, no capture asked for or alive, no share announced, and + is the ordinary list",
+        async()=>({picker:await wc.executeJavaScript("document.querySelectorAll('.visual-feed').length"),asked:(await capture("asked")).length-askedBefore,alive:(await capture("tracks")).filter(t=>t==="live").length,
+          running:live.running,told:shares().length-toldBefore,list:await items()}),
+        s=>s.picker===0&&s.asked===0&&s.alive===0&&s.running===false&&s.told===0&&s.list.join("|")===both.join("|"));
       // A call whose host reserved nothing offers no camera or screen in + and shares nothing.
       live.reserved=false;
       const sent=shares().length;
