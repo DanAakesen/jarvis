@@ -16,6 +16,8 @@ enum JarvisSettingsLayout {
     static let editorMinimum: CGFloat = 96
     static let insetOutline: CGFloat = 1.5
     static let backdropSample: CGFloat = 112
+    /// The narrowest a note is squeezed to before a control that must stay whole moves below it.
+    static let noteBesideControl: CGFloat = 150
 }
 
 /// The mark on a field whose change is not saved yet: a small caution dot with a text label for assistive tech.
@@ -30,7 +32,8 @@ struct JarvisSettingsDot: View {
     }
 }
 
-/// One row: a title with an optional note and dot, then the control on its right (below it at large text sizes).
+/// One row: a title with an optional note and dot, then the control on its right (below it at large text sizes, and,
+/// for a control that must stay whole, whenever it does not fit beside the label).
 struct JarvisSettingsRow<Trailing: View>: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -41,39 +44,20 @@ struct JarvisSettingsRow<Trailing: View>: View {
     var error: String?
     var trailingFills = false
     var showsDivider = true
+    var keepsTrailingWhole = false
     @ViewBuilder let trailing: () -> Trailing
 
     var body: some View {
-        let palette = design.palette
-        let stacked = dynamicTypeSize.isAccessibilitySize
-        let layout = stacked
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.xSmall))
-            : AnyLayout(HStackLayout(spacing: theme.spacing.medium))
         VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-            layout {
-                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                    HStack(spacing: theme.spacing.xSmall) {
-                        Text(title)
-                            .font(JarvisFont.font(size: 14, weight: .medium))
-                            .foregroundStyle(palette.ink)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if isUnsaved { JarvisSettingsDot() }
-                    }
-                    if let note {
-                        Text(note)
-                            .font(JarvisFont.font(size: 12))
-                            .foregroundStyle(palette.inkMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .layoutPriority(1)
-                if !stacked && !trailingFills { Spacer(minLength: theme.spacing.xSmall) }
-                trailing()
+            if keepsTrailingWhole && !dynamicTypeSize.isAccessibilitySize {
+                besideOrBelow
+            } else {
+                stackedByTextSize
             }
             if let error {
                 Text(error)
                     .font(JarvisFont.font(size: 12))
-                    .foregroundStyle(palette.critical)
+                    .foregroundStyle(design.palette.critical)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -82,6 +66,51 @@ struct JarvisSettingsRow<Trailing: View>: View {
         .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
         .overlay(alignment: .top) { if showsDivider { JarvisDivider() } }
         .accessibilityElement(children: .contain)
+    }
+
+    private var stackedByTextSize: some View {
+        let stacked = dynamicTypeSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.xSmall))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.medium))
+        return layout {
+            label().layoutPriority(1)
+            if !stacked && !trailingFills { Spacer(minLength: theme.spacing.xSmall) }
+            trailing()
+        }
+    }
+
+    private var besideOrBelow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: theme.spacing.medium) {
+                label(noteIdealWidth: JarvisSettingsLayout.noteBesideControl)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                trailing().fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                label()
+                trailing()
+            }
+        }
+    }
+
+    private func label(noteIdealWidth: CGFloat? = nil) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+            HStack(spacing: theme.spacing.xSmall) {
+                Text(title)
+                    .font(JarvisFont.font(size: 14, weight: .medium))
+                    .foregroundStyle(design.palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if isUnsaved { JarvisSettingsDot() }
+            }
+            if let note {
+                Text(note)
+                    .font(JarvisFont.font(size: 12))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(idealWidth: noteIdealWidth, alignment: .leading)
+            }
+        }
     }
 }
 
@@ -241,7 +270,9 @@ struct JarvisSettingsDropdownRow: View {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
         VStack(spacing: 0) {
-            JarvisSettingsRow(title: title, note: note, isUnsaved: isUnsaved, showsDivider: showsDivider) {
+            JarvisSettingsRow(
+                title: title, note: note, isUnsaved: isUnsaved, showsDivider: showsDivider, keepsTrailingWhole: true
+            ) {
                 Button {
                     isOpen.toggle()
                 } label: {
@@ -249,12 +280,13 @@ struct JarvisSettingsDropdownRow: View {
                         Text(selectedTitle)
                             .font(JarvisFont.font(size: 13, weight: .semibold))
                             .foregroundStyle(palette.ink)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                         JarvisIcon(isOpen ? .chevronUp : .chevronDown)
                             .font(JarvisFont.font(size: 11, weight: .medium))
                             .foregroundStyle(palette.inkMuted)
                     }
                     .padding(.horizontal, theme.spacing.small)
+                    .padding(.vertical, theme.spacing.xxSmall)
                     .frame(minHeight: theme.size.touchTarget)
                     .background {
                         shape.fill(palette.fillControl)
