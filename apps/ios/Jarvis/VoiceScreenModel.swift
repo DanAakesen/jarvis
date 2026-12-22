@@ -759,6 +759,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard liveTracking, !isSyncingLive else { return }
         isSyncingLive = true
         defer { isSyncingLive = false }
+        if captions != live.captions { captions = live.captions }
         let next: VoiceSessionState
         if live.hasEnded {
             next = .failed
@@ -865,6 +866,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         errorMessage = nil
         microphoneDenied = false
         signInRequired = false
+        captions = VoiceCaptions()
         connectionPresentationState = connectionPresentationMachine.apply(.ended)
         voiceState = returnToChat ? .ended : .idle
         await liveActivity.end()

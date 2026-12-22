@@ -63,6 +63,10 @@ final class LiveVoiceCall {
     /// Moves each time the system's broadcast sheet is asked for; Voice presents it.
     private(set) var broadcastPickerToken = 0
     private var revision = 0
+    // What was said in this call, for Voice's captions. Kept in memory only, and dropped by the next start or Dan's End.
+    @ObservationIgnored private var captionState = LiveCaptions()
+
+    var captions: VoiceCaptions { captionState.captions }
 
     @ObservationIgnored private var call: LiveEntryCall?
     @ObservationIgnored private var epoch: Int?
@@ -277,6 +281,7 @@ final class LiveVoiceCall {
         homeBriefing ref: JarvisHomeBriefingRef? = nil
     ) {
         guard canStart else { return }
+        captionState = LiveCaptions()
         failure = nil
         briefingNotice = nil
         movedToChat = false
@@ -294,6 +299,7 @@ final class LiveVoiceCall {
 
     /// End a running call, or cancel one that is still preparing.
     func end() {
+        captionState = LiveCaptions()
         if isPreparing {
             leave()
             return
@@ -369,6 +375,7 @@ final class LiveVoiceCall {
         stopWatching()
         call = nil
         epoch = nil
+        captionState = LiveCaptions()
         failure = nil
         movedToChat = false
         fingerprint = ""
@@ -507,6 +514,13 @@ final class LiveVoiceCall {
             if let offer { deliver(offer) } else if end.reconnectable { matchHolds() }
         case .typedHandoff(let offer):
             deliver(offer)
+        case .transcript(let fragment):
+            // Captions only: nothing else about the call moved.
+            if captionState.receive(fragment) { onChange?() }
+            return
+        case .typedSaved(let text, let messageID):
+            // A typed message is not in Live's transcript of Dan's audio, so its caption comes from the save.
+            if isLive, captionState.typed(text, messageID: messageID) { onChange?() }
         case .homeBriefing(let status):
             // The host answers the first ask once. A message that was taken says nothing. One that changed or went by then
             // withheld the ask, and the call stays open: the notice stays until Dan dismisses it, and the message is spent.

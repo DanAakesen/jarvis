@@ -276,7 +276,7 @@ private struct VoiceCaptionsButton: View {
             ),
             text: "CC",
             tone: model.isCaptionsEnabled ? .on : .normal,
-            isEnabled: model.controlsLookLive && model.callModel != .live,
+            isEnabled: model.controlsLookLive,
             identifier: "voice.captions"
         ) {
             if !model.isCaptionsEnabled && expandedWindow {

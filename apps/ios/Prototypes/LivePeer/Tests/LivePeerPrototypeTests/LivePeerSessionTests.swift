@@ -135,6 +135,18 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(released, 1, "released once, however many times the broker settles")
     }
 
+    func testTranscriptTextIsReportedOnlyWhileTheCallIsLive() async {
+        let event = Data(#"{"type":"session.output_transcript.delta","delta":"Hello"}"#.utf8)
+        let rig = await Rig.live()
+        rig.session.receiveProviderEvent(event)
+        rig.session.receiveProviderEvent(Data(#"{"type":"session.delegation.created"}"#.utf8))
+        rig.session.hangUp()
+        rig.session.receiveProviderEvent(event)
+        XCTAssertEqual(
+            rig.events.filter { if case .transcript = $0 { true } else { false } },
+            [.transcript(LiveTranscriptFragment(speaker: .jarvis, delta: "Hello"))])
+    }
+
     // MARK: Delayed reply
 
     func testAReplyAfterHangUpIsNotAppliedAndItsSessionIsHungUp() async {

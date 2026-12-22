@@ -25,7 +25,7 @@ import WebRTC
 //   starts and takes the session back after it stopped.
 // - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
 //   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
-// - It does not interpret data-channel messages, name provider events or decide what a speech segment is.
+// - It does not decode data-channel messages, name provider events or decide what a speech segment is.
 
 /// One STUN or TURN server. The broker issues none (the fixture's `hostInputs.iceConfiguration`), so the default
 /// configuration has none and the platform's defaults apply. A server-issued credential would be a new client contract.
@@ -601,13 +601,15 @@ extension LivePeerSession {
     /// - An audio interruption holds the microphone, as the Voice engine's interruption does.
     /// - Losing or resetting the media services, a failed peer connection or a closed one ends the call as reconnectable.
     /// - A source that could not start is stopped, so the broker is told the share ended.
-    /// - Route changes and data-channel traffic need no session call. `disconnected` can recover, so it waits.
+    /// - A text message on the data channel is the provider's own event; the session takes its transcript text.
+    /// - Route changes need no session call. `disconnected` can recover, so it waits.
     public func handleNative(_ event: LiveNativeEvent) {
         switch event {
         case .audioInterruptionBegan: setAudioInterrupted(true)
         case .audioInterruptionEnded: setAudioInterrupted(false)
         case .audioMediaServicesLost, .audioMediaServicesReset, .connection(.failed), .connection(.closed): transportLost()
         case let .captureFailed(source): stopShare(source)
+        case let .dataMessage(data, isBinary: false): receiveProviderEvent(data)
         case .audioRouteChanged, .connection, .dataChannel, .dataMessage: break
         }
     }
