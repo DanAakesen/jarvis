@@ -40,6 +40,8 @@ The Watch opens on **Home**: first the glance (the date and the Watch's battery,
 
 Widgets and Live Activities are glanceable summaries and routes back into the real screen. They are not second editors.
 
+Not yet checked on a device: the five status rows of the small Software Factory widget (Running, Needs you, In review, Failed, Waiting) are sized by estimate. All five must show unclipped on the smallest widget at the Spacious density.
+
 ## Web
 
 `apps/web` is the browser surface: a centred Jarvis stage for Chat and Voice, plus **Notes**, **Software Factory** (kanban, tasks, releases), **Usage**, **Status** and **Settings**. **Health** and **Proactive** are feature-gated. With push on but Proactive off, the Proactive item route opens only test items. `/daily` redirects to Health, `/knowledge` to Notes and `/tasks` to the task list in Notes.
