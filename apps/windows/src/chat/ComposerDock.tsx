@@ -9,7 +9,9 @@ type Props = {
   /** During Ask Jarvis dictation the trailing button is Send: it finishes the dictation and sends the final text. */
   dictationSend?: boolean; slot: "stop" | "send" | "voice"; sendLabel: string;
   more: boolean; setMore: (open: boolean) => void; plus: RefObject<HTMLButtonElement | null>; menu: RefObject<HTMLDivElement | null>;
-  menuItems: { label: string; Icon: ComponentType<{ size?: number }> }[]; choose: (label: string) => void; menuDisabled: boolean;
+  menuItems: { label: string; Icon: ComponentType<{ size?: number }>; disabled?: boolean }[]; choose: (label: string) => void; menuDisabled: boolean;
+  /** A heading when the menu asks one question, such as which screen to share. */
+  menuLabel?: string;
   send: () => void; stop: () => void; voice: () => void; toggleDictation: () => void; cancelDictation: () => void;
   draft: (text: string) => void; paste: (files: File[]) => void; reduced: boolean;
   /** The one-line reason Voice cannot take a typed message right now; the Send button is disabled while it is set. */
@@ -169,8 +171,9 @@ export function ComposerDock(p: Props) {
     <span ref={fx} className="jv-dock__fx" aria-hidden="true"><Trace glow /><Trace /><span ref={ripples} className="jv-dock__rps" /></span>
     {p.voiceBand}
     <div className="jv-dock__extras">{p.children}</div>
-    {p.more && <div ref={p.menu} className="jv-float jv-menu jv-dock__menu" role="menu" aria-label="Add to conversation" tabIndex={-1}>
-      {p.menuItems.map(({ label, Icon }) => <button type="button" key={label} className="jv-menu-row" role="menuitem" disabled={p.menuDisabled} onClick={() => p.choose(label)}><Icon size={16} />{label}</button>)}
+    {p.more && <div ref={p.menu} className="jv-float jv-menu jv-dock__menu" role="menu" aria-label={p.menuLabel ?? "Add to conversation"} tabIndex={-1}>
+      {p.menuLabel && <span className="jv-menu-head" aria-hidden="true">{p.menuLabel}</span>}
+      {p.menuItems.map(({ label, Icon, disabled = p.menuDisabled }) => <button type="button" key={label} className="jv-menu-row" role="menuitem" disabled={disabled} onClick={() => p.choose(label)}><Icon size={16} />{label}</button>)}
     </div>}
     <div className="jv-dock__row">
       <button ref={p.plus} type="button" className="jv-icon-btn jv-dock__plus" aria-label="Add to conversation" aria-haspopup="menu" aria-expanded={p.more}

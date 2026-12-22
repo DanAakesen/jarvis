@@ -288,7 +288,7 @@ test("Voice settings v2 adds the version query and englishStyle only for version
   });
   assert.deepEqual(workspaceRequest("voiceSettings",{version:1}),{method:"GET",path:"/settings/voice?scope=windows"});
   assert.deepEqual(workspaceRequest("voiceSettings",{version:3}),{method:"GET",path:"/settings/voice?scope=windows&version=3"});
-  assert.throws(()=>workspaceRequest("voiceSettings",{version:4}),/Invalid voice settings request/);
+  assert.throws(()=>workspaceRequest("voiceSettings",{version:5}),/Invalid voice settings request/);
   const body={expectedRevision:rev,voice:"cedar",englishStyle:"british_masculine"};
   assert.deepEqual(workspaceRequest("saveVoiceSettings",{...body,version:2}),{
     method:"PATCH",path:"/settings/voice?scope=windows&version=2",body,
@@ -325,8 +325,27 @@ test("Voice settings v3 adds the Voice model, 'realtime' or 'live' (null resets 
   });
 });
 
-test("Only a voice_model_unavailable 422 from a Voice save is a refusal the page can act on, and it carries the profile the server holds",()=>{
+test("Voice settings v4 adds a partial Live object with only its four keys, and only on version 4",()=>{
+  const rev="a".repeat(64);
+  assert.deepEqual(workspaceRequest("voiceSettings",{version:4}),{method:"GET",path:"/settings/voice?scope=windows&version=4"});
+  const live={voice:"marin",startupGreetingEnabled:false,reasoningEffort:null,verbosity:"low"};
+  assert.deepEqual(workspaceRequest("saveVoiceSettings",{expectedRevision:rev,live,voiceModel:"live",englishStyle:"natural",version:4}),{
+    method:"PATCH",path:"/settings/voice?scope=windows&version=4",body:{expectedRevision:rev,live,voiceModel:"live",englishStyle:"natural"},
+  });
+  for(const invalid of [null,[],{},{speed:1},{voice:5},{startupGreetingEnabled:"yes"},{reasoningEffort:""},{verbosity:2}]){
+    assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,live:invalid,version:4}),/Invalid voice settings/);
+  }
+  assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,live,version:3}),/Invalid voice settings/);
+});
+
+test("Only an unavailable Voice model or Live setting 422 from a Voice save is a refusal the page can act on, and it carries the profile the server holds",()=>{
   const current={scope:"windows",revision:"b".repeat(64),voiceModel:"live"};
+  assert.deepEqual(voiceSettingsRefusal("saveVoiceSettings",422,{error:"voice_setting_unavailable",setting:"live.verbosity",message:"no",current}),{
+    refused:{status:422,message:"voice_setting_unavailable",setting:"live.verbosity",current},
+  });
+  assert.deepEqual(voiceSettingsRefusal("saveVoiceSettings",422,{error:"voice_setting_unavailable",setting:"live.other"}),{
+    refused:{status:422,message:"voice_setting_unavailable"},
+  });
   assert.deepEqual(voiceSettingsRefusal("saveVoiceSettings",422,{error:"voice_model_unavailable",model:"live",message:"Live is down",current}),{
     refused:{status:422,message:"voice_model_unavailable",model:"live",current},
   });

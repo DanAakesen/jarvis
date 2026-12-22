@@ -2,8 +2,8 @@
 // the real Windows page (src/chat), the real Live host preload (window.jarvisLive) and the real Live controller around a SYNTHETIC main process and a SYNTHETIC server: the device's
 // Voice settings answer what this script says, the owner:live-* channels answer what this script says, no host, no relay, no account, no network, no paid call. The microphone is an
 // oscillator stream that is never played. It proves, on the rendered page and the calls that reach main:
-//  - an older server (it refuses the version 3 voice read with its legacy unsupported-version error) keeps Voice on Realtime 2.1, with no standalone Live button, also when it appears mid-session;
-//    the call it starts is labelled "Realtime 2.1 (available choice)", nothing is saved and the label leaves with the call;
+//  - an older server (it refuses the version 3 voice read with its legacy unsupported-version error) starts nothing and says why, with no standalone Live button, also when it appears mid-session;
+//    no other model stands in for the chosen one and nothing is saved;
 //  - a device set to Live: the usual Voice button starts exactly one Live call (no Realtime start, no second start, one microphone start even for a double press), there is no standalone Live
 //    button, and End ends that call once;
 //  - every press reads the device's Voice model again (fresh, version 3, Windows scope): switching the model between presses, without relaunching, applies from the next press;
@@ -74,13 +74,9 @@ run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input
     await until(async()=>(await dock()).voice,"the Voice button");
     await expect("a server with no Voice model choice shows the one Voice button and no standalone Live button",dock,d=>d.entry===0&&d.voice);
     await pressVoice();
-    await expect("Voice on that server starts Realtime 2.1 once and never opens Live",async()=>counts(),c=>c.realtime===1&&c.live===0,8000);
+    await expect("the page says this server offers no Voice model choice and that nothing started",async()=>p("alert"),a=>a.some(t=>/This server offers no Voice model choice\. Nothing started/.test(t)),8000);
     await is("the older server's refusal was asked for the Windows scope at version 3, fresh, and nothing else was tried",server.inputs.at(-1),i=>i?.version===3&&i?.fresh===true);
-    await expect("the call says which model started: Realtime 2.1 as the available choice, never an unlabelled Realtime",async()=>wc.executeJavaScript("document.body.innerText"),t=>/Realtime 2\.1 \(available choice\)/.test(t),8000);
-    await is("pressing Voice saved nothing, so the server's own choice is not overwritten",server.saves,n=>n===0);
-    await press("End voice and return to typing");
-    await expect("End ends the Realtime call",async()=>calls.stop,n=>n>=1);
-    await expect("the label leaves with the call",async()=>wc.executeJavaScript("document.body.innerText"),t=>!/Realtime 2\.1 \(available choice\)/.test(t),8000);
+    await is("no Realtime start, no Live start, no microphone and nothing saved: no model stands in for the chosen one",{c:counts(),mic:await p("mic"),saves:server.saves},s=>s.c.live===0&&s.c.realtime===0&&s.mic===0&&s.saves===0);
   });
 
   await step("device set to Live: the usual Voice button starts one Live call",async()=>{
@@ -156,7 +152,7 @@ run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input
       const before=counts();
       await openFresh();
       await pressVoice();
-      await expect("the page says nothing started and why ("+mode+")",async()=>p("alert"),a=>a.some(t=>/Could not check which Voice model this device uses\. Nothing started\./.test(t)),8000);
+      await expect("the page says nothing started and why ("+mode+")",async()=>p("alert"),a=>a.some(t=>/Could not check the chosen Voice model\. Nothing started\./.test(t)),8000);
       await is("no Live start, no Realtime start and no microphone: no silent fallback to either provider ("+mode+")",{c:counts(),mic:await p("mic")},s=>s.c.live===before.live&&s.c.realtime===before.realtime&&s.mic===0);
       server.mode="offered";
       await pressVoice();

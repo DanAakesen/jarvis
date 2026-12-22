@@ -1,12 +1,13 @@
 // Offline: Interactive Chat is one continuous transcript. Every loaded turn keeps the full message components, one size and one
-// width, and a new reply never shrinks, fades, remounts or restyles the turns above it. Previous exchange, Next exchange, History
-// and search only scroll to anchors in that transcript; History alone lists compact previews.
+// width, and a new reply never shrinks, fades, remounts or restyles the turns above it. History and search only scroll to anchors
+// in that transcript; History alone lists compact previews.
 // Same real preload, real chat transport and synthetic history/SSE as check-chat-modes, with paged history.
-// Proves, in the real Electron window: no earlier-turn previews, no Open exchange, no faded turn; long and short prior replies,
-// several proactive replies and a heading/list/code/table reply read in full; Interactive prints the words Manual prints; a new
-// reply leaves the earlier DOM nodes and their style untouched; a reader who scrolled back is not moved by streaming; Previous,
-// Next and History scroll and the counter follows the reading line; a mode switch and older-history pagination keep the reading
-// line; Studio keeps its exchange; narrow, wide, dark and light; Voice, the microphone and live calls are never used.
+// Proves, in the real Electron window: no earlier-turn previews, no Open exchange, no faded turn; no exchange bar or message
+// count; long and short prior replies, several proactive replies and a heading/list/code/table reply read in full; Interactive
+// prints the words Manual prints; a new reply leaves the earlier DOM nodes and their style untouched; a reader who scrolled back
+// is not moved by streaming; History scrolls and marks the exchange being read and still loads older turns; a mode switch and
+// older-history pagination keep the reading line; Studio keeps its exchange; narrow, wide, dark and light; Voice, the microphone
+// and live calls are never used.
 // Screenshots: CHAT_SHOTS or ./chat-shots. Build first, then: npx electron scripts/check-chat-continuity.cjs
 const {run}=require("./chat-harness.cjs");
 
@@ -35,7 +36,7 @@ const REPORT=[
 const TABLE={version:1,id:"5d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c11",type:"view",title:"Release checks",source:{label:"Jarvis",issuedAt:new Date(now).toISOString()},summary:"Review progress.",
   data:{view:{version:1,renderer:"table",title:"Release checks",source:{id:"now",status:"complete"},data:{columns:["Area","Checks"],rows:[["Calendar",2],["Notes",3]]}}}};
 const older=[];
-for(let n=0;n<10;n++){
+for(let n=0;n<20;n++){
   older.push(row(100+n*2,"dan","Earlier question number "+(n+1)+".",(900-n*30)*minute));
   older.push(row(101+n*2,"jarvis","Earlier answer number "+(n+1)+".",(900-n*30)*minute-minute));
 }
@@ -74,7 +75,8 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   const ev=js=>wc.executeJavaScript(js);
   const shot=name=>h.shot(name);
   const mode=name=>press(name==="manual"?"Manual":"Interactive",".jv-mode-switch");
-  const nav=label=>press(label,".jv-ic-nav");
+  const reading=()=>h.reading(), pick=n=>h.pickExchange(n);
+  const barGone=()=>ev(`(()=>{const c=document.querySelector(".jv-chat");return !c.querySelector(".jv-ic-nav")&&!/messages loaded|Previous exchange|Next exchange|Latest exchange/.test(c.querySelector(":scope > .jv-pagehead").textContent)&&!!c.querySelector('.jv-pagehead .jv-ic-tools [aria-label="History"]')})()`);
   const ids=()=>ev(`[...document.querySelectorAll(".jv-chatscroll [data-message]")].map(e=>e.dataset.message)`);
   const count=needle=>ev(`document.querySelector(".jv-chatscroll").textContent.split(${JSON.stringify(needle)}).length-1`);
   const scroll=top=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll");s.style.scrollBehavior="auto";s.scrollTop=${top};})()`);
@@ -87,7 +89,6 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
       return [e.dataset.message,{top:Math.round(r.top-t),h:Math.round(r.height),alpha:+alpha.toFixed(2),font:g?parseFloat(getComputedStyle(g).fontSize):0,width:Math.round((g||e).getBoundingClientRect().width),user:e.classList.contains("is-user"),text:(g||e).textContent.trim()}];}));})()`);
   const leads=()=>ev(`[...document.querySelectorAll(".jv-chatscroll .jv-reply p.jv-lead")].map(e=>({id:e.closest("[data-message]").dataset.message,size:parseFloat(getComputedStyle(e).fontSize),width:Math.round(e.getBoundingClientRect().width)}))`);
   const marks=()=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),t=s.getBoundingClientRect().top;return [...s.querySelectorAll("[data-exchange-start]")].map(e=>({id:e.dataset.exchangeStart,top:Math.round(e.getBoundingClientRect().top-t)}))})()`);
-  const counter=()=>ev(`document.querySelector(".jv-ic-nav__pos")?.textContent`);
   const stamp=()=>ev(`document.querySelectorAll(".jv-chatscroll [data-message]").forEach(e=>e.setAttribute("data-stamp","kept"))`);
   const stamped=()=>ev(`[...document.querySelectorAll(".jv-chatscroll [data-message][data-stamp]")].map(e=>e.dataset.message)`);
   const lineOf=id=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),e=s.querySelector('[data-message="${id}"]');return e?Math.round(e.getBoundingClientRect().top-s.getBoundingClientRect().top):null})()`);
@@ -124,24 +125,23 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   await expect("owner messages are right-aligned bubbles",()=>ev(`(()=>{const s=document.querySelector(".jv-thread").getBoundingClientRect();return [...document.querySelectorAll(".jv-turn.is-user .jv-bubble")].every(b=>{const r=b.getBoundingClientRect();return r.right>=s.right-4&&r.left>s.left+40})})()`),v=>v===true);
   await expect("each reply carries the Jarvis identity",()=>ev(`[...document.querySelectorAll(".jv-chatscroll .jv-turn.is-reply")].every(e=>e.querySelector(".jv-reply-head"))`),v=>v===true);
 
-  // Previous and Next only scroll; the transcript is never swapped.
-  const total=Number((await counter()).split(" of ")[1]);
-  await expect("the counter starts on the newest exchange",counter,c=>c===total+" of "+total);
+  // History only scrolls; the transcript is never swapped.
+  await expect("there is no exchange bar or message count, and History is in the header",barGone,v=>v===true);
+  const total=await h.inHistory("return b.length;");
+  await expect("History marks the newest exchange as being read",reading,c=>c===total+" of "+total);
   await stamp();
   const before=await pos();
-  await nav("Previous exchange");
-  await expect("Previous exchange scrolls up through the same transcript and the counter follows",async()=>({top:(await pos()).top,c:await counter(),ids:(await ids()).length}),s=>s.top<before.top&&s.c===(total-1)+" of "+total&&s.ids===PAGE,8000);
+  await pick(1);
+  await expect("choosing the previous exchange scrolls up through the same transcript",async()=>({top:(await pos()).top,c:await reading(),ids:(await ids()).length}),s=>s.top<before.top&&s.c===(total-1)+" of "+total&&s.ids===PAGE,8000);
   await expect("the exchange it went to is at the top",async()=>(await marks()).find(x=>x.id==="230")?.top,t=>t>=0&&t<=40);
   await shot("02-interactive-wide-dark-previous");
-  await nav("Previous exchange");await nav("Previous exchange");
-  await expect("Previous again reaches the agenda exchange, still the same transcript",async()=>({c:await counter(),ids:(await ids()).length,stamped:(await stamped()).length}),s=>s.c===(total-3)+" of "+total&&s.ids===PAGE&&s.stamped===PAGE,8000);
-  await nav("Next exchange");
-  await expect("Next exchange moves down one exchange",counter,c=>c===(total-2)+" of "+total,8000);
-  await nav("Latest exchange");
-  await expect("Latest exchange returns to the newest reply",async()=>({c:await counter(),rest:(await marks()).at(-1).top}),s=>s.c===total+" of "+total&&s.rest<=40,8000);
+  await pick(3);
+  await expect("History reaches the agenda exchange, still the same transcript",async()=>({c:await reading(),ids:(await ids()).length,stamped:(await stamped()).length}),s=>s.c===(total-3)+" of "+total&&s.ids===PAGE&&s.stamped===PAGE,8000);
+  await pick(0);
+  await expect("the newest History entry returns to the newest reply",async()=>({c:await reading(),rest:(await marks()).at(-1).top}),s=>s.c===total+" of "+total&&s.rest<=40,8000);
 
   // History: the only compact previews. A jump scrolls, and nothing in the transcript changes.
-  await press("History",".jv-ic-nav");
+  await press("History",".jv-ic-tools");
   await expect("History lists every loaded exchange, newest first, and offers older ones",()=>ev(`(()=>{const b=[...document.querySelectorAll(".jv-ic-history__list button")];return {n:b.length,first:b[0]?.textContent,more:b.at(-1)?.textContent}})()`),s=>s.n>=total&&/Plan the cabin weekend/.test(s.first)&&/Load earlier/.test(s.more));
   await shot("03-interactive-wide-dark-history");
   await ev(`[...document.querySelectorAll(".jv-ic-history__list button")].find(b=>/agenda today/.test(b.textContent)).click()`);
@@ -152,16 +152,16 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   // Studio keeps the exchange it was opened on, even while reading on.
   await toMark("220");await sleep(700);
   await expect("the result is inline before Studio opens",()=>ev(`document.querySelectorAll(".jv-chatscroll .inline-result").length`),n=>n===1);
-  await press("Studio",".jv-ic-nav");
+  await press("Studio",".jv-ic-tools");
   await expect("Studio shows the same result beside the conversation once",()=>ev(`({studio:document.querySelectorAll(".jv-ic-studio .inline-result").length,inline:document.querySelectorAll(".jv-chatscroll .inline-result").length})`),s=>s.studio===1&&s.inline===0);
   await shot("05-interactive-wide-dark-studio");
-  await nav("Latest exchange");
+  await pick(0);
   await expect("reading on does not move the result out of Studio",()=>ev(`({studio:document.querySelectorAll(".jv-ic-studio .inline-result").length,inline:document.querySelectorAll(".jv-chatscroll .inline-result").length})`),s=>s.studio===1&&s.inline===0);
   await press("Close Studio");
   await expect("closing Studio returns the result inline",()=>ev(`document.querySelectorAll(".jv-chatscroll .inline-result").length`),n=>n===1);
 
   // A new reply while following: the turns above are the same nodes, the same size, the same words.
-  await nav("Latest exchange");await sleep(500);
+  await pick(0);await sleep(500);
   await stamp();
   const stylesBefore=await styles();
   await until(()=>p("type","And what about tomorrow?"),"type follow-up");await sleep(250);
@@ -178,11 +178,11 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
     return {same:Object.keys(stylesBefore).every(id=>now[id]===stylesBefore[id]),kept:kept.length===Object.keys(stylesBefore).length,duplicate:all.length-new Set(all).size};
   },s=>s.same&&s.kept&&s.duplicate===0);
   await expect("the previous reply is still readable above, not previewed",async()=>{const l=await layout();return {text:l["241"].text.includes("blue tent pegs"),alpha:l["241"].alpha};},s=>s.text&&s.alpha===1);
-  await expect("the counter counts the new exchange once",counter,c=>c===(total+1)+" of "+(total+1));
+  await expect("History lists the new exchange once, as the one being read",reading,c=>c===(total+1)+" of "+(total+1));
   await shot("06-interactive-wide-dark-new-reply");
   await expect("Time and Copy sit beside the Jarvis name, readable, never out by the sun",()=>ev(`(()=>{const h=[...document.querySelectorAll(".jv-chatscroll .jv-reply-head")].at(-1),b=h.querySelector(":scope > b").getBoundingClientRect(),el=h.querySelector(".jv-reply-meta"),m=el.getBoundingClientRect();return {gap:Math.round(m.left-b.right),op:getComputedStyle(el).opacity,time:!!el.textContent.trim()}})()`),s=>s.gap>=0&&s.gap<=48&&s.op==="1"&&s.time);
   await expect("the top edge of the transcript does not fade readable lines",()=>ev(`getComputedStyle(document.querySelector(".jv-chatscroll")).maskImage`),m=>!/^linear-gradient\([^,]+, rgba\(0, 0, 0, 0\)/.test(m));
-  await expect("wide: the message count is whole",()=>ev(`(()=>{const e=document.querySelector(".jv-pagehead .jv-sub");return !!e&&getComputedStyle(e).display!=="none"&&e.scrollWidth<=e.clientWidth})()`),v=>v===true);
+  await expect("a new reply brings back no exchange bar or message count",barGone,v=>v===true);
 
   // A reader who scrolled back mid-stream keeps the line while the reply grows and lands.
   await until(()=>p("type","Anything else I should know?"),"type second follow-up");await sleep(250);
@@ -200,7 +200,7 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   await sleep(600);
   await expect("after the reply arrives the line is where it was and Jump to latest is offered",async()=>({line:await lineOf(readingId),jump:await ev(`!!document.querySelector(".jv-chat__jump")`)}),s=>near(s.line,lineBefore,3)&&s.jump);
   await ev(`document.querySelector(".jv-chat__jump").click()`);
-  await expect("Jump to latest returns to the newest exchange",async()=>({c:await counter(),total,m:(await marks()).at(-1).top,h:(await pos()).h}),s=>{const [a,b]=s.c.split(" of ").map(Number);return a===b&&b>=s.total+2&&s.m>=0&&s.m<s.h;},8000);
+  await expect("Jump to latest returns to the newest exchange",async()=>({c:await reading(),total,m:(await marks()).at(-1).top,h:(await pos()).h}),s=>{const [a,b]=s.c.split(" of ").map(Number);return a===b&&b>=s.total+2&&s.m>=0&&s.m<s.h;},8000);
 
   // Mode switch from a scrolled position keeps the reading line, both ways.
   await toMark("210");await sleep(600);
@@ -210,7 +210,7 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   await expect("Manual keeps the reading line",async()=>({line:await lineOf(anchorId),was:lineA}),s=>near(s.line,s.was,6));
   await mode("interactive");await sleep(700);
   await expect("Interactive returns to the same reading line",async()=>({line:await lineOf(anchorId),was:lineA}),s=>near(s.line,s.was,6));
-  await expect("the counter names the exchange being read, not the newest",counter,c=>/^\d+ of /.test(c)&&c!==(total+2)+" of "+(total+2));
+  await expect("History marks the exchange being read, not the newest",reading,c=>/^\d+ of /.test(c)&&c!==(total+2)+" of "+(total+2));
 
   // Search jumps scroll the transcript and nothing around it: the page header stays, the match is in view and the line survives a mode switch.
   const chrome=()=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),h=document.querySelector(".jv-chat > .jv-pagehead").getBoundingClientRect();let up=0;for(let n=s.parentElement;n;n=n.parentElement)up+=n.scrollTop;return {head:h.top>=0&&h.bottom>0,up,page:document.scrollingElement.scrollTop}})()`);
@@ -222,10 +222,10 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
     await ev(`document.querySelector('.jv-chatsearch [aria-label="Clear search"]')?.click()`);
   };
   const inScroller=id=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),e=s.querySelector('[data-message="${id}"]');if(!e)return null;const r=e.getBoundingClientRect(),t=s.getBoundingClientRect();return {top:Math.round(r.top-t.top),bottom:Math.round(r.bottom-t.top),h:s.clientHeight}})()`);
-  await nav("Latest exchange");await sleep(600);
+  await pick(0);await sleep(600);
   await search("dentist","Interactive");
   await expect("a search jump in Interactive keeps the page header and shows the match inside the transcript",async()=>({c:await chrome(),at:await inScroller("211")}),s=>s.c.head&&s.c.up===0&&s.c.page===0&&s.at&&s.at.top>=0&&s.at.top<s.at.h-40,8000);
-  await expect("the counter names the exchange the match belongs to",async()=>({c:await counter(),want:(await marks()).findIndex(m=>m.id==="210")+1}),s=>/^(\d+) of /.test(s.c)&&Number(s.c.split(" of ")[0])===s.want);
+  await expect("History marks the exchange the match belongs to",async()=>({c:await reading(),want:(await marks()).findIndex(m=>m.id==="210")+1}),s=>/^(\d+) of /.test(s.c)&&Number(s.c.split(" of ")[0])===s.want);
   await shot("15-interactive-wide-dark-search-jump");
   await mode("manual");await sleep(700);
   await expect("the match stays in view when Manual takes over",async()=>({at:await inScroller("211"),c:await chrome()}),s=>s.at&&s.at.top>=0&&s.at.top<s.at.h-40&&s.c.head&&s.c.up===0);
@@ -238,23 +238,28 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   const manualId=await firstSeen(), manualLine=await lineOf(manualId);
   await expect("Manual is mid-thread, not following",()=>ev(`!!document.querySelector(".jv-chat__jump")`),v=>v===true);
   await mode("interactive");await sleep(900);
-  await expect("Interactive lands on the line Manual was reading and is not at the newest exchange",async()=>({line:await lineOf(manualId),c:await counter(),jump:await ev(`!!document.querySelector(".jv-chat__jump")`)}),s=>near(s.line,manualLine,6)&&s.jump&&Number(s.c.split(" of ")[0])<Number(s.c.split(" of ")[1]),8000);
+  await expect("Interactive lands on the line Manual was reading and is not at the newest exchange",async()=>({line:await lineOf(manualId),c:await reading(),jump:await ev(`!!document.querySelector(".jv-chat__jump")`)}),s=>near(s.line,manualLine,6)&&s.jump&&Number(s.c.split(" of ")[0])<Number(s.c.split(" of ")[1]),8000);
   await mode("manual");await sleep(900);
   await expect("Manual returns to that line",async()=>({line:await lineOf(manualId)}),s=>near(s.line,manualLine,6));
   await search("Thanks","Manual");
   await expect("Manual search jump also scrolls only the transcript",async()=>({c:await chrome(),at:await inScroller("230")}),s=>s.c.head&&s.c.up===0&&s.c.page===0&&s.at&&s.at.top>=0&&s.at.top<s.at.h-20,10000);
   await mode("interactive");await sleep(700);
-  await nav("Latest exchange");await sleep(500);
+  await pick(0);await sleep(500);
 
-  // Older history joins the transcript above the reader without moving them.
+  // Older history joins the transcript above the reader without moving them, from History and by scrolling up.
+  const beforeMore=(await ids()).length;
+  await h.inHistory(`document.querySelector(".jv-ic-history__more").click();`);
+  await expect("History still loads earlier conversations, each turn once",async()=>{const all=await ids();return {n:all.length,dup:all.length-new Set(all).size};},s=>s.n>beforeMore&&s.dup===0,10000);
+  await sleep(800);
+  const beforeScroll=(await ids()).length;
   await scroll(0);
-  await expect("scrolling to the top loads older turns once and keeps every turn once",async()=>{const all=await ids();return {n:all.length,dup:all.length-new Set(all).size,old:await count("Earlier answer number 5.")};},s=>s.dup===0&&s.old===1,10000);
+  await expect("scrolling to the top loads older turns once and keeps every turn once",async()=>{const all=await ids();return {n:all.length,dup:all.length-new Set(all).size,old:await count("Earlier question number 1.")};},s=>s.n>beforeScroll&&s.dup===0&&s.old===1,10000);
   await sleep(800);
   await scroll(0);await sleep(300);
   const seen=await firstSeen(), lineP=await lineOf(seen);
   await sleep(1200);
   await expect("older pages keep the reading line and never duplicate",async()=>{const all=await ids();return {line:await lineOf(seen),dup:all.length-new Set(all).size};},s=>near(s.line,lineP,8)&&s.dup===0,8000);
-  await nav("Latest exchange");
+  await pick(0);
   await shot("07-interactive-wide-dark-after-older");
 
   // Several complete exchanges read together on a tall window: nothing shrinks, fades or becomes a preview.
@@ -266,16 +271,16 @@ run({name:"chat-continuity",seed,firstId:1000,shots:process.env.CHAT_SHOTS,timeo
   },s=>s.inView>=3&&s.faded===0,8000);
   await shot("16-interactive-wide-dark-several-exchanges");
   await h.resize(1360,940);await sleep(500);
-  await nav("Latest exchange");await sleep(500);
+  await pick(0);await sleep(500);
 
   // Narrow and light, same transcript.
   await h.resize(760,900);
   await expect("narrow: nothing overflows and the newest exchange is in view",async()=>({m:(await marks()).at(-1).top,h:(await pos()).h,overflow:await ev(`document.querySelector(".jv-chatscroll").scrollWidth>document.querySelector(".jv-chatscroll").clientWidth+1`)}),s=>s.m>=0&&s.m<s.h&&!s.overflow,8000);
   await shot("08-interactive-narrow-dark");
-  await expect("narrow: the message count is hidden cleanly instead of cut off",()=>ev(`(()=>{const e=document.querySelector(".jv-pagehead .jv-sub");return !e||getComputedStyle(e).display==="none"||e.scrollWidth<=e.clientWidth})()`),v=>v===true);
+  await expect("narrow: the header fits, with History as a named icon and no message count",async()=>({gone:await barGone(),fits:await ev(`(()=>{const h=document.querySelector(".jv-chat > .jv-pagehead"),b=h.querySelector('[aria-label="History"]');return h.scrollWidth<=h.clientWidth+1&&b.getBoundingClientRect().right<=h.getBoundingClientRect().right&&getComputedStyle(b.querySelector("span")).display==="none"})()`)}),s=>s.gone&&s.fits);
   await search("dentist","Narrow");
   await expect("narrow: a search jump keeps the page header and shows the match",async()=>({c:await chrome(),at:await inScroller("211")}),s=>s.c.head&&s.c.up===0&&s.c.page===0&&s.at&&s.at.top>=0&&s.at.top<s.at.h-40,8000);
-  await nav("Previous exchange");await sleep(700);
+  await pick(1);await sleep(700);
   await shot("09-interactive-narrow-dark-previous");
   await h.resize(1360,940);
   await p("theme","light");await sleep(600);

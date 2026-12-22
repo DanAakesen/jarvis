@@ -1,6 +1,6 @@
 // Offline: Horizon Chat. The SAME multi-turn conversation in Manual and in Interactive (Voice off), over the real preload, the real chat
 // transport and synthetic history/SSE. Proves: both modes carry the one thread with verbatim text, Interactive is one continuous
-// transcript where previous/next/history/latest only scroll to an exchange, the lead split and time highlights never change the words,
+// transcript with no exchange bar or message count where History only scrolls to an exchange, the lead split and time highlights never change the words,
 // Studio shows real blocks once beside the conversation, a live turn survives a mode toggle (draft, reply, Insights) and no Voice,
 // microphone or live call is used. check-chat-continuity covers the paged history and the stability of earlier turns.
 // Screenshots: CHAT_SHOTS or ./chat-shots. Build first, then: npx electron scripts/check-chat-modes.cjs
@@ -40,14 +40,13 @@ run({name:"chat-modes",seed,shots:process.env.CHAT_SHOTS,timeout:420000},async h
   const turns=()=>ev(`[...document.querySelectorAll(".jv-chatscroll [data-message]")].map(e=>({id:e.dataset.message,user:e.classList.contains("is-user"),text:e.textContent.trim()}))`);
   const bodies=()=>ev(`Object.fromEntries([...document.querySelectorAll(".jv-chatscroll .jv-reply .jarvis-markdown")].map(e=>[e.closest("[data-message]").dataset.message,e.textContent.trim()]))`);
   const mode=name=>press(name==="manual"?"Manual":"Interactive",".jv-mode-switch");
-  const nav=label=>press(label,".jv-ic-nav");
+  const reading=()=>h.reading(), pick=n=>h.pickExchange(n);
   const scroller=()=>ev(`(()=>{const e=document.querySelector(".jv-chatscroll");return e?{top:e.scrollTop,max:e.scrollHeight-e.clientHeight}:null})()`);
   // The distance of an exchange's first message from the top of the transcript: near zero once navigation has scrolled to it.
   const markTop=id=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),m=s.querySelector('[data-exchange-start="${id}"]');return m?Math.round(m.getBoundingClientRect().top-s.getBoundingClientRect().top):null})()`);
   const atTop=id=>async()=>{const t=await markTop(id);return t!==null&&t>=0&&t<=40;};
   // A short newest exchange rests where the end of the thread allows, so it is only required to start inside the reading area.
   const inView=id=>async()=>{const t=await markTop(id);return t!==null&&t>=0&&t<await ev(`document.querySelector(".jv-chatscroll").clientHeight`);};
-  const counter=()=>ev(`document.querySelector(".jv-ic-nav__pos")?.textContent`);
   // Scrolls only the transcript, as a wheel would.
   const toMark=id=>ev(`(()=>{const s=document.querySelector(".jv-chatscroll"),m=s.querySelector('[data-exchange-start="${id}"]');s.style.scrollBehavior="auto";s.scrollTop+=m.getBoundingClientRect().top-s.getBoundingClientRect().top-24;})()`);
 
@@ -61,13 +60,13 @@ run({name:"chat-modes",seed,shots:process.env.CHAT_SHOTS,timeout:420000},async h
   // Interactive: the same thread as one continuous transcript.
   await mode("interactive");
   await expect("Interactive shows every message of the same thread once, with no earlier-turn previews",async()=>({ids:(await turns()).map(t=>t.id).join(),previews:await ev(`document.querySelectorAll("[class*='jv-ic-earlier'],[data-prior-exchange],.jv-ic-cue").length`)}),s=>s.ids==="1,2,3,4,5,6,7,8"&&s.previews===0);
-  await expect("Interactive offers previous, next, history and Latest",()=>ev(`[...document.querySelectorAll(".jv-ic-nav button")].map(b=>b.textContent.trim())`),l=>l.includes("Previous exchange")&&l.includes("Next exchange")&&l.some(x=>x.includes("History")));
-  await expect("the nav shows where the reading position is",counter,t=>t==="4 of 4",8000);
+  await expect("there is no exchange bar, exchange counter or loaded message count, and History sits in the header",()=>ev(`(()=>{const h=document.querySelector(".jv-chat > .jv-pagehead");return {bar:!!document.querySelector(".jv-ic-nav"),text:h.textContent,old:[...document.querySelectorAll(".jv-chat button")].some(b=>/(Previous|Next|Latest) exchange/.test(b.textContent)),history:!!h.querySelector('.jv-ic-tools [aria-label="History"]')}})()`),s=>!s.bar&&!s.old&&s.history&&!/loaded|\d+ of \d+/.test(s.text));
+  await expect("History marks the newest exchange as the one being read",reading,t=>t==="4 of 4",8000);
   // The newest exchange is short, so it rests where the end of the thread allows: fully in view, not necessarily at the top.
   await expect("the newest exchange is in view at rest",inView("7"),v=>v===true,8000);
   await shot("02-interactive-wide-dark-latest-paragraph");
-  await nav("Previous exchange");
-  await expect("Previous exchange scrolls to the Row at five reply and the counter follows",async()=>({at:await atTop("5")(),pos:await counter(),ids:(await turns()).length}),s=>s.at&&s.pos==="3 of 4"&&s.ids===8,8000);
+  await pick(1);
+  await expect("choosing the third exchange in History scrolls to the Row at five reply",async()=>({at:await atTop("5")(),pos:await reading(),ids:(await turns()).length}),s=>s.at&&s.pos==="3 of 4"&&s.ids===8,8000);
   const lead=await expect("the lead is split without changing the words and times get the accent",()=>ev(`(()=>{const m=document.querySelector('.jv-chatscroll [data-message="6"] .jarvis-markdown');const lead=m?.querySelector("p.jv-lead");return {all:lead?.textContent,a:lead?.querySelector(".jv-lead__a")?.textContent,b:lead?.querySelector(".jv-lead__b")?.textContent,times:[...m.querySelectorAll(".jv-time")].map(e=>e.textContent),text:m.textContent.trim(),links:[...m.querySelectorAll("a")].map(a=>a.textContent)}})()`),
     s=>s.a==="Row at five."&&s.b==="Take the evening slowly."&&s.all===ROW_AT_FIVE&&s.times.includes("18:35")&&s.times.includes("19:00"));
   const manualRow=manualBodies["6"];
@@ -79,8 +78,8 @@ run({name:"chat-modes",seed,shots:process.env.CHAT_SHOTS,timeout:420000},async h
   await shot("03-interactive-wide-dark-row-at-five");
 
   // Ordinary long reply keeps ordinary reading type and every word.
-  await nav("Previous exchange");await nav("Previous exchange");
-  await expect("the oldest exchange is reached by scrolling the same thread",async()=>({at:await atTop("1")(),ids:(await turns()).length,pos:await counter()}),s=>s.at&&s.ids===8&&s.pos==="1 of 4",8000);
+  await pick(3);
+  await expect("the oldest exchange is reached by scrolling the same thread",async()=>({at:await atTop("1")(),ids:(await turns()).length,pos:await reading()}),s=>s.at&&s.ids===8&&s.pos==="1 of 4",8000);
   const longText=await expect("an ordinary long reply is not split or highlighted as a headline",()=>ev(`(()=>{const m=document.querySelector('.jv-chatscroll [data-message="2"] .jarvis-markdown');return {text:m.textContent.trim(),lead:!!m.querySelector(".jv-lead__b"),items:m.querySelectorAll("li").length,links:m.querySelectorAll("a").length}})()`),
     s=>!s.lead&&s.items===3&&s.links===1);
   await expect("long Interactive text matches Manual verbatim",async()=>longText.text===manualBodies["2"],v=>v===true);
@@ -94,25 +93,25 @@ run({name:"chat-modes",seed,shots:process.env.CHAT_SHOTS,timeout:420000},async h
   function passedNote(text){h.passed.push(text);}
 
   // History keeps every exchange reachable and is the only place with compact previews.
-  await press("History",".jv-ic-nav");
+  await press("History",".jv-ic-tools");
   await expect("History lists every exchange, newest first",()=>ev(`[...document.querySelectorAll(".jv-ic-history__list button")].map(b=>b.querySelector(".jv-trunc")?.textContent)`),l=>l.length===4&&/miss the boat/.test(l[0])&&/cabin weekend/.test(l[3]));
   await shot("05-interactive-wide-dark-history");
   await ev(`document.querySelectorAll(".jv-ic-history__list button")[1].click()`);
   await expect("choosing a history entry scrolls to that exchange, closes the list and keeps every turn",async()=>({at:await atTop("5")(),ids:(await turns()).length,open:await ev(`!!document.querySelector(".jv-ic-history__list")`)}),s=>s.at&&s.ids===8&&!s.open,8000);
-  await nav("Latest exchange");
-  await expect("Latest exchange returns to the newest reply",async()=>({at:await inView("7")(),pos:await counter()}),s=>s.at&&s.pos==="4 of 4",8000);
+  await pick(0);
+  await expect("the newest History entry returns to the newest reply",async()=>({at:await inView("7")(),pos:await reading()}),s=>s.at&&s.pos==="4 of 4",8000);
 
   // Studio: the real block opens beside the conversation, once.
   await toMark("3");await sleep(600);
-  await expect("the exchange with a result is the one being read",counter,t=>t==="2 of 4",8000);
+  await expect("the exchange with a result is the one being read",reading,t=>t==="2 of 4",8000);
   await expect("the result is inline before Studio opens",()=>ev(`document.querySelectorAll(".jv-chatscroll .inline-results, .jv-chatscroll .inline-result").length`),n=>n>=1);
-  await press("Studio",".jv-ic-nav");
+  await press("Studio",".jv-ic-tools");
   await expect("Studio opens the same block beside the conversation and never duplicates it",()=>ev(`({studio:document.querySelectorAll(".jv-ic-studio .inline-result").length,inline:document.querySelectorAll(".jv-chatscroll .inline-result").length,dock:document.querySelector(".jv-dock").getBoundingClientRect().right<=document.querySelector(".jv-ic-studio").getBoundingClientRect().left+2})`),
     s=>s.studio===1&&s.inline===0&&s.dock);
   await shot("06-interactive-wide-dark-studio");
   await press("Close Studio");
   await expect("Studio closes and the result returns inline",()=>ev(`({studio:!!document.querySelector(".jv-ic-studio"),inline:document.querySelectorAll(".jv-chatscroll .inline-result").length})`),s=>!s.studio&&s.inline===1);
-  await nav("Latest exchange");
+  await pick(0);
 
   // A live turn through the real transport. Mode toggles never touch it.
   const events=[];
@@ -140,7 +139,7 @@ run({name:"chat-modes",seed,shots:process.env.CHAT_SHOTS,timeout:420000},async h
   h.rows.push(reply);h.send("done",reply);h.close();
   await expect("the finished turn is one exchange with one reply and a folded Insights",()=>ev(`({replies:[...document.querySelectorAll(".jv-reply")].filter(e=>e.textContent.includes("Row at six this time.")).length,live:!!document.querySelector(".jv-ic-insights.is-live"),draft:document.querySelector(".jv-dock textarea").value})`),
     s=>s.replies===1&&!s.live&&s.draft==="A draft that must survive.");
-  await expect("a new exchange arrives as the newest one without a second request",async()=>({send:calls.send,pos:await counter()}),s=>s.send===1&&s.pos==="5 of 5");
+  await expect("a new exchange arrives as the newest one without a second request",async()=>({send:calls.send,pos:await reading()}),s=>s.send===1&&s.pos==="5 of 5");
 
   // Navigation keeps the mode and the draft; reloading keeps the mode.
   await press("Calendar",".jv-rail");await sleep(400);
@@ -149,16 +148,19 @@ run({name:"chat-modes",seed,shots:process.env.CHAT_SHOTS,timeout:420000},async h
   await until(()=>p("type",""),"clear draft");
 
   // Narrow and light, same conversation.
-  await ev(`document.querySelector(".jv-ic-nav")&&true`);
   await h.resize(760,900);
   await shot("09-interactive-narrow-dark");
-  await nav("Latest exchange").catch(()=>{});
+  await press("History",".jv-ic-tools");
+  await expect("narrow: History stays named in the header and its list fits inside Chat",()=>ev(`(()=>{const c=document.querySelector(".jv-chat").getBoundingClientRect(),h=document.querySelector(".jv-chat > .jv-pagehead"),l=document.querySelector(".jv-ic-history__list").getBoundingClientRect(),b=h.querySelector('[aria-label="History"]').getBoundingClientRect();return {button:b.width>0&&b.right<=c.right,list:l.left>=c.left&&l.right<=c.right&&l.bottom<=c.bottom,overflow:h.scrollWidth>h.clientWidth+1}})()`),s=>s.button&&s.list&&!s.overflow);
+  await shot("09b-interactive-narrow-dark-history");
+  await press("History",".jv-ic-tools");
+  await pick(0);
   await mode("manual");await shot("10-manual-narrow-dark");
   await h.resize(1360,940);
   await p("theme","light");await sleep(600);
   await shot("11-manual-wide-light");
   await mode("interactive");
-  await expect("a follower switching to Interactive rests on the newest exchange",counter,t=>/^(\d+) of \1$/.test(t||""),8000);await sleep(400);
+  await expect("a follower switching to Interactive rests on the newest exchange",reading,t=>/^(\d+) of \1$/.test(t||""),8000);await sleep(400);
   await toMark("5");await sleep(600);
   await expect("light theme: the Row at five reply is in view",atTop("5"),v=>v===true);
   await shot("12-interactive-wide-light-row-at-five");

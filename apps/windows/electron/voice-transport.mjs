@@ -100,6 +100,8 @@ export function createVoiceTransport({ origin, owner, emit, origins, request, re
     settleStop(key,{status:result.status,...(result.reason?{reason:result.reason}:{})});
   }
   let socket=null, epoch=0, ready=false, ending=false, timer, reconnectTimer, attempts=0, running=false;
+  // The settings this call's latest ready reported, sent back only when the same call reconnects. Never logged.
+  let callSettings;
   // The server starts every connection muted and ends it on audio that comes before `jarvis.microphone.active`; `micActive` is per connection.
 let captured,wire,connected=false,micActive=false;
   // The Windows context the server holds for this call: the first audio of a connection binds it, and on a server that
@@ -185,7 +187,7 @@ let captured,wire,connected=false,micActive=false;
     cancelCapture();source=vision=undefined;
     revokeHeld();
     captured=wire=bound=boundOn=offered=brief=undefined;optIn=false;connected=false;updates=false;revision=0;mailHeld=null;
-    timingHandshake=false;audioSent=false;
+    timingHandshake=false;audioSent=false;callSettings=undefined;
     settleText({status:"unconfirmed"});unconfirmed.clear();accepted.clear();textInput=false;suspendedOk=false;typedBound=false;gate=undefined;clearWork();
     ++epoch;running=false;ending=false;ready=false;
     clearTimeout(timer);clearTimeout(reconnectTimer);
@@ -243,7 +245,9 @@ let captured,wire,connected=false,micActive=false;
     // A call about a Home message needs to say where it began; without that nothing is connected at all.
     if(optIn&&!next)throw new Error(briefingVoiceRefusals.origin);
     wire=optIn?{origin:next.origin,capture:next.capture,tabId:next.tabId}:next;connected=true;updates=false;revision=0;offered=undefined;timingHandshake=false;audioSent=false;micActive=false;suspendedOk=false;
-    const ws=connect(url.href,["jarvis.voice.v2","jarvis.auth."+value.token],optIn?HOME_BRIEFING_VOICE_HEADERS:WINDOWS_VOICE_SCOPE_HEADER);
+    const target=new URL(url);
+    if(callSettings)target.searchParams.set("callSettings",callSettings);
+    const ws=connect(target.href,["jarvis.voice.v2","jarvis.auth."+value.token],optIn?HOME_BRIEFING_VOICE_HEADERS:WINDOWS_VOICE_SCOPE_HEADER);
     negotiatedTiming=false;
     socket=ws;
     timing.socketConnect(attempts);
@@ -258,6 +262,8 @@ let captured,wire,connected=false,micActive=false;
         // ready event, so a server that does not answer with the capability never gets one frame of audio.
         if(optIn&&(event.homeBriefingVersion!==1||!next)){finish("failed",briefingVoiceRefusals.capability);return;}
         clearTimeout(timer);ready=true;attempts=0;
+        // A server that does not offer this refuses the parameter.
+        callSettings=event.callSettingsReconnect===true&&event.voiceSettings?JSON.stringify(event.voiceSettings):undefined;
         textInput=false;suspendedOk=false;clearWork();
         updates=!optIn&&event.windowsVoiceContextUpdates===true&&!!next;
         vision=!optIn&&event.windowsVision&&next?event.sessionId:undefined;

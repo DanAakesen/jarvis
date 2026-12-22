@@ -1,9 +1,9 @@
 import { isLegacyVoiceVersionRefusal, isVoiceSettings, normalizeVoiceProfile, voiceModelAvailable, type VoiceModel } from "../ui/voice-settings.ts";
 
 /**
- * Which Voice model this device's calls use. The server's per-device Voice profile is the only authority (Settings → Voice writes it, every Voice press reads it): nothing is kept on
- * this PC, so a relaunch reads the same answer again. `offered: false` is a server that answers the version 3 read with the legacy "unsupported version" refusal or lists no Voice
- * model: there every call is Realtime and says so ("Realtime 2.1 (available choice)").
+ * Which Voice model calls use. The server's Voice profile is the only authority (Settings → Voice writes it, every Voice press reads it; a current server keeps one choice for this
+ * PC and iPhone): nothing is kept on this PC, so a relaunch reads the same answer again. `offered: false` is a server that answers the version 3 read with the legacy "unsupported version" refusal or lists no Voice
+ * model: there a press starts nothing, because no other model stands in for the chosen one.
  */
 export type VoiceModelChoice = { offered: false } | { offered: true; model: VoiceModel; liveAvailable: boolean };
 
@@ -20,26 +20,23 @@ export function voiceModelChoiceFromRead(answer: unknown): VoiceModelChoice | nu
 }
 
 export const voiceModelMessages = Object.freeze({
-  unknown: "Could not check which Voice model this device uses. Nothing started. Try again.",
-  noLiveHost: "This device uses Live 1.2, but this Windows app cannot start Live. Nothing started. Choose Realtime 2.1 in Settings → Voice.",
+  unknown: "Could not check the chosen Voice model. Nothing started. Try again.",
+  noLiveHost: "Voice is set to Live 1.2, but this Windows app cannot start Live. Nothing started. Choose Realtime 2.1 in Settings → Voice.",
   unavailable: "Live 1.2 is not available right now. Nothing started. Choose Realtime 2.1 in Settings → Voice to talk meanwhile.",
-  // A server that offers no Voice model choice (for example after a rollback) leaves Realtime 2.1 as the only one: the page and the call say so, and the saved choice is not touched.
-  realtimeOnly: "This server offers no Voice model choice right now. Realtime 2.1 is the available choice, and your saved choice is not changed.",
+  // For example after a server rollback.
+  noChoice: "This server offers no Voice model choice. Nothing started, and your saved choice is not changed.",
 });
 
-/** Shown beside the call's status while Realtime 2.1 runs because it is the only choice the server offers. */
-export const voiceModelCallNote = "Realtime 2.1 (available choice)";
-
-export type VoiceStartPlan = { route: "realtime"; note?: string } | { route: "live" } | { route: "refuse"; message: string };
+export type VoiceStartPlan = { route: "realtime" } | { route: "live" } | { route: "refuse"; message: string };
 
 /**
- * What one Voice press does. Realtime 2.1 is the default and the answer for a server that offers no choice; there the call is labelled as the available choice, so Dan can see which
- * model is starting. Live starts only when this device chose it, once, and a Home message he opened the call from goes with it (the Live host refuses a card that has changed, by itself and
- * in words: shared/live-voice.mjs). A press never changes provider on its own: when the choice cannot be read or Live is not reachable from this build, nothing starts and the message says why.
+ * What one Voice press does: it starts the chosen model, once (Realtime 2.1 is the server's default until Dan chooses), and a Home message he opened the call from goes with it (the Live
+ * host refuses a card that has changed, by itself and in words: shared/live-voice.mjs). A press never changes provider on its own: when the choice cannot be read or the server offers
+ * none, or Live is not reachable from this build, nothing starts and the message says why.
  */
 export function planVoiceStart(choice: VoiceModelChoice | null, press: { liveHost: boolean }): VoiceStartPlan {
   if (!choice) return { route: "refuse", message: voiceModelMessages.unknown };
-  if (!choice.offered) return { route: "realtime", note: voiceModelCallNote };
+  if (!choice.offered) return { route: "refuse", message: voiceModelMessages.noChoice };
   if (choice.model === "realtime") return { route: "realtime" };
   if (!press.liveHost) return { route: "refuse", message: voiceModelMessages.noLiveHost };
   if (!choice.liveAvailable) return { route: "refuse", message: voiceModelMessages.unavailable };
@@ -58,35 +55,54 @@ export function createVoicePress(run: {
   choice: () => Promise<VoiceModelChoice | null>;
   liveHost: () => boolean;
   liveActive: () => boolean;
-  realtime: (briefing?: HomeBriefingRef, note?: string) => Promise<void>;
+  realtime: (briefing?: HomeBriefingRef) => Promise<void>;
   live: (briefing?: HomeBriefingRef) => Promise<void>;
   refuse: (message: string) => void;
+  /** True while a press is still asking which model to use, so the page can say Voice is starting. */
+  choosing?: (active: boolean) => void;
 }) {
   let epoch = 0;
   let starting = false;
+  let choosing = false;
+  const choose = (active: boolean) => {
+    if (choosing === active) return;
+    choosing = active;
+    run.choosing?.(active);
+  };
   async function start(briefing?: HomeBriefingRef): Promise<void> {
     if (starting || run.liveActive()) return;
     starting = true;
     const mine = ++epoch;
     try {
+      choose(true);
       const plan = planVoiceStart(await run.choice(), { liveHost: run.liveHost() });
       if (mine !== epoch) return;
-      if (plan.route === "refuse") run.refuse(plan.message);
-      else if (plan.route === "live") await run.live(briefing);
-      else await run.realtime(briefing, plan.note);
+      if (plan.route === "refuse") {
+        choose(false);
+        run.refuse(plan.message);
+        return;
+      }
+      // The call shows its own progress from the moment it starts.
+      const call = plan.route === "live" ? run.live(briefing) : run.realtime(briefing);
+      choose(false);
+      await call;
     } finally {
-      if (mine === epoch) starting = false;
+      if (mine === epoch) {
+        starting = false;
+        choose(false);
+      }
     }
   }
   function cancel() {
     epoch++;
     starting = false;
+    choose(false);
   }
   return { start, cancel };
 }
 
 /**
- * The device's Voice model per signed-in owner. Every press reads the server's profile again (no cache, no shared read that began before the press), bounded so the browser's user
+ * The chosen Voice model per signed-in owner. Every press reads the server's profile again (no cache, no shared read that began before the press), bounded so the browser's user
  * activation is still valid when the microphone is asked for. An answer that cannot be confirmed (failed, slow, malformed, or a different owner by then) is `null`: the press refuses
  * and never guesses, and a late answer reaches no press.
  */

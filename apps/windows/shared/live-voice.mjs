@@ -28,6 +28,7 @@ export const liveMessages = Object.freeze({
   // The call about a Home message is open and the host withheld the FIRST question it met, before Jarvis answered: the call stays up, and the next question is asked without the message.
   briefingStale: briefingCallNotices.stale,
   briefingUnavailable: briefingCallNotices.unavailable,
+  lost: "Live lost the connection. Start Live again.",
   // Another device started its own Live call, which the server allows once per person. A calm notice, never an error.
   replaced: "Live moved to your other device, so this call ended here.",
   confirm: "Could not confirm the end of voice.",
@@ -86,10 +87,12 @@ const CANDIDATE = /^a=candidate:/mu;
 const deliberateEnd = new Set(["end", "hangup", "reset", "signed_out"]);
 const WORK_LIMIT = 128;
 const NOTE_MS = 10_000;
+// How long a new start waits for the host's word on the last live call's end.
+const END_WAIT_MS = 2000;
 const windowsContextReason = "windows_context_unavailable";
 // The refusals of a call about a Home message, as the trial reports them (electron/live-trial.mjs `briefing_capability`, the host's own `stale_briefing` and `briefing_unavailable`). Each ends the press with nothing started, in the words Realtime uses for the same cause.
 const briefingRefusals = Object.freeze({ briefing_capability: briefingCallRefusals.capability, stale_briefing: briefingCallRefusals.stale, briefing_unavailable: briefingCallRefusals.unavailable });
-const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceNote: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null, liveVideo: null });
+const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null, liveVideo: null });
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 /** The host's answer to a stop in the words of what it said, never of what happened. */
@@ -125,18 +128,21 @@ function stopWord(result) {
  * @param {(track: any, streams: any[]) => void} options.onRemote Jarvis's audio, to be played
  * @param {(ms: number, run: () => void) => () => void} options.after timer that returns its cancel
  * @param {number} [options.gatherMs] how long the offer waits for its own candidates
+ * @param {number} [options.releaseMs] how long a closed, silent connection is kept so the host and the provider can end the session before this PC leaves it
  * @param {{source: "camera" | "screen", stream: {getVideoTracks(): any[]}}} [options.video] the feed Dan explicitly selected before the call: it is offered only when the host's entry takes its source (`createOffer({shares})`)
  */
-export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gatherMs = 3000, video }) {
+export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gatherMs = 3000, releaseMs = 2000, video }) {
   let pc;
   let channel;
   let closed = false;
   let offer;
   let answered = false;
   let offering = false;
+  let videoLine;
   let sender;
   let taken;
   let refused = false;
+  let changed = () => {};
   const gone = () => { if (closed) throw new Error("The Live peer is closed."); };
   const liveVideoTrack = feed => feed?.getVideoTracks().find(track => track.readyState !== "ended");
   /** The capture stops at once and nothing more is sent: the track ends here, then the sender lets go of it. */
@@ -167,15 +173,17 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
       if (!track) throw new Error(liveMessages.microphone);
       pc = new RTCPeerConnection({});
       pc.ontrack = event => { if (!closed && event.track?.kind === "audio") onRemote(event.track, event.streams ?? []); };
+      pc.onconnectionstatechange = () => { if (!closed) changed(pc.connectionState); };
       pc.addTransceiver(track, { direction: "sendrecv", streams: [stream] });
       const picture = video && shares.includes(video.source) ? liveVideoTrack(video.stream) : undefined;
       const reserved = reserveVideo === true && shares.length > 0;
       if (picture) {
-        sender = pc.addTransceiver(picture, { direction: "sendonly", streams: [video.stream] }).sender;
+        videoLine = pc.addTransceiver(picture, { direction: "sendonly", streams: [video.stream] });
         taken = picture;
       } else if (reserved) {
-        sender = pc.addTransceiver("video", { direction: "sendonly" }).sender;
+        videoLine = pc.addTransceiver("video", { direction: "sendonly" });
       }
+      sender = videoLine?.sender;
       channel = pc.createDataChannel(EVENTS_CHANNEL);
       const description = await pc.createOffer();
       gone();
@@ -198,10 +206,16 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
       if (negotiated === false) { refused = true; stopVideo(); }
       await pc.setRemoteDescription({ type: "answer", sdp });
       gone();
+      // An answer can keep the video section and still not receive it (`a=inactive`): replaceTrack then succeeds while nothing leaves this PC.
+      if (["inactive", "recvonly", "stopped"].includes(videoLine?.currentDirection)) { refused = true; stopVideo(); }
     },
     /** True once a video section went into the offer: from then on the capture is the call's to stop. */
     offeredVideo() { return sender !== undefined; },
+    /** True when the answer takes no video, whatever the host reported: nothing chosen on this call can be sent. */
+    videoRefused() { return refused; },
     stopVideo,
+    /** Hears the media route's own state (`disconnected`, `connected`, `failed`) until the peer is closed. */
+    onConnection(listener) { changed = listener; },
     /** Puts a capture on the video section the offer opened (a stop's resume, or Dan's later choice on a reserved call), with no new offer. A swap replaces what was sent before. */
     async attachVideo(feed) {
       gone();
@@ -214,14 +228,20 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
     setMuted(value) { for (const track of stream.getAudioTracks()) track.enabled = !value; },
     /** What the microphone itself says: every audio track disabled. Nothing on the wire carries this, so it is the only truth of the mute. */
     muted() { const tracks = stream.getAudioTracks(); return tracks.length > 0 && tracks.every(track => !track.enabled); },
+    /** The microphone, the picture and Jarvis's voice stop at once; the connection itself is dropped later (`releaseMs`), so the hangup reaches the host while this PC is still there. */
     close() {
       if (closed) return;
       closed = true;
-      if (pc) pc.ontrack = null;
+      if (pc) pc.ontrack = pc.onconnectionstatechange = null;
       stopVideo();
-      try { channel?.close(); } catch { /* the channel is gone already */ }
-      try { pc?.close(); } catch { /* the connection is gone already */ }
       for (const track of stream.getTracks()) track.stop();
+      for (const { track } of pc?.getReceivers?.() ?? []) { track.enabled = false; track.stop(); }
+      const drop = () => {
+        try { channel?.close(); } catch { /* the channel is gone already */ }
+        try { pc?.close(); } catch { /* the connection is gone already */ }
+      };
+      // The host answers a hangup before the provider confirms the close, so no answer releases it early. A connection with no answer yet has no media to leave.
+      if (answered) after(releaseMs, drop); else drop();
     },
   };
 }
@@ -257,6 +277,8 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
  */
 export function createLiveVoice({ live, prepareMicrophone, openMicrophone, createPeer, callbacks, after, video }) {
   let run = null;
+  // The last call started: what an earlier call's end has to say is not said over a newer press.
+  let latest = null;
   // A stop in flight: the next start waits for main to have ended the last call, so a quick End and Start never meets "busy".
   let leaving = Promise.resolve();
 
@@ -297,6 +319,47 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     return "failed";
   };
 
+  const within = (promise, ms) => new Promise(resolve => {
+    const cancel = after(ms, resolve);
+    void promise.then(() => { cancel(); resolve(); });
+  });
+  /**
+   * Tells main to end the call. The next start waits for that, but only briefly for a call that was live: a dead line must not hold Dan's restart,
+   * and main drops the unanswered call when the new one begins. A call still being set up is waited for in full, or main would answer "busy".
+   */
+  function hangUp(mine, report) {
+    const stopped = live.stop().then(
+      result => { if (report && latest === mine && result?.hangup?.confirmed === false) callbacks.error(liveMessages.confirm); },
+      () => { if (report && latest === mine) callbacks.error(liveMessages.confirm); },
+    );
+    leaving = mine.live && after ? within(stopped, END_WAIT_MS) : stopped;
+    void stopped.then(() => settle());
+  }
+  /** The call is over on this PC at once, microphone included. Nothing starts again by itself. */
+  function lose(mine, message) {
+    if (!teardown(mine)) return;
+    callbacks.error(message);
+    hangUp(mine, false);
+    callbacks.ended();
+  }
+  /**
+   * The media route is what this PC can see itself: a dead network ends nothing on the wire, so without this the call would keep listening to nobody.
+   * Between the host's sessions the route is the host's, and it says how that ends.
+   */
+  function connection(mine, state) {
+    if (run !== mine || mine.between) return;
+    if (state === "failed") lose(mine, mine.connected ? liveMessages.lost : liveMessages.route);
+    else if (state === "connected") {
+      mine.connected = true;
+      if (!mine.interrupted) return;
+      mine.interrupted = false;
+      callbacks.status(mine.peer.muted?.() ? "Microphone muted" : "Listening");
+    } else if (state === "disconnected" && mine.live) {
+      mine.interrupted = true;
+      callbacks.status("Reconnecting…");
+    }
+  }
+
   /**
    * History proves a press saved only as storage: it clears Dan's draft like a receipt would, and anything else stays in doubt, never sent again. The same read also
    * hands on the answer ids that an exact lookup located for a press whose reply the host called ambiguous (`answered`): the page then looks for that exact row in the
@@ -323,7 +386,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       // The calm channel when the page has one; the same words in the error slot otherwise, so the call never ends silently.
       if (callbacks.replaced) callbacks.replaced(liveMessages.replaced);
       else callbacks.error(liveMessages.replaced);
-    } else if (!deliberateEnd.has(reason)) callbacks.error(reason === "unshare_failed" ? liveMessages.unshare : liveMessages.ended);
+    } else if (!deliberateEnd.has(reason)) callbacks.error(reason === "unshare_failed" ? liveMessages.unshare : reason === "disconnected" || reason === "session_lost" ? liveMessages.lost : liveMessages.ended);
     callbacks.ended();
     void settle();
   }
@@ -331,11 +394,11 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   /** `briefing` is the Home message `{id, revision}` Dan opened the call from, handed to main untouched: main checks it, and the host decides whether it is still the card. */
   async function start(briefing) {
     if (run) return "busy";
-    const mine = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
+    const mine = latest = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
     video?.began?.();
     callbacks.error("");
     callbacks.began?.();
-    callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", voiceNote: null, muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null, liveVideo: null });
+    callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null, liveVideo: null });
     callbacks.status("Opening microphone…");
     try {
       await leaving;
@@ -351,6 +414,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       const picture = video?.current() ?? null;
       mine.peer = createPeer(stream, picture ? { source: picture.source, stream: picture.stream } : undefined);
       mine.feed = picture;
+      mine.peer.onConnection?.(state => connection(mine, state));
       live.providePeer(mine.peer);
       const result = await live.start(briefing);
       if (run !== mine) return "stopped";
@@ -394,9 +458,8 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     const mine = run;
     if (!mine) return;
     teardown(mine);
-    leaving = live.stop().then(() => undefined, () => { callbacks.error(liveMessages.confirm); });
+    hangUp(mine, true);
     callbacks.ended();
-    void leaving.then(() => settle());
   }
 
   function mute(value) {
@@ -406,7 +469,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     // The microphone's own tracks are the truth: nothing on the wire carries the mute, so the state shown is read back from them.
     const muted = typeof mine.peer.muted === "function" ? mine.peer.muted() : value;
     callbacks.patch({ muted });
-    callbacks.status(muted ? "Microphone muted" : mine.between ? "Reconnecting…" : "Listening");
+    callbacks.status(muted ? "Microphone muted" : mine.between || mine.interrupted ? "Reconnecting…" : "Listening");
   }
 
   // ---- continuous video (merged host `2b0cd93e3`; mid-call choice: backend `0bd7fdf63`, main `515948461`) ------------------------------------------------------------
@@ -435,9 +498,12 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       if (picture && result.sharing !== "unavailable") say(mine, liveMessages.videoUnavailable);
       return;
     }
-    if (!mine.feed || mine.feed.source !== result.share || result.video !== true) {
+    const unsent = mine.peer.videoRefused?.() === true;
+    if (!mine.feed || mine.feed.source !== result.share || result.video !== true || unsent) {
       // Declared but not negotiated: the host shares nothing, so the capture it was offered stops now.
       releaseFeed(mine);
+      // A host that reported video counts the declared share as running, so it is told it stopped.
+      if (unsent && result.video === true) tellStopped(mine, result.share);
       say(mine, liveMessages.videoNotTaken);
       return;
     }
@@ -485,6 +551,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       if (source !== share.source) { drop(); say(mine, liveMessages.videoSource); return; }
     }
     if (mine.between) { drop(); say(mine, liveMessages.videoBetween); return; }
+    if (mine.peer.videoRefused?.()) { drop(); say(mine, liveMessages.videoNotTaken); return; }
     const attempt = mine.starting = { feed, ended: false };
     const finish = () => { if (mine.starting === attempt) mine.starting = null; };
     let result;
@@ -676,7 +743,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         if (validReady(event)) { mine.ready = true; if (mine.live && !mine.between) callbacks.patch({ voiceText: "ready" }); }
         return;
       case "live.phase":
-        if (event.phase === "between") { mine.between = true; mine.ready = false; if (mine.live) { callbacks.patch({ voiceText: "reconnecting" }); callbacks.status("Reconnecting…"); } }
+        if (event.phase === "between") { mine.between = true; mine.ready = false; mine.interrupted = false; if (mine.live) { callbacks.patch({ voiceText: "reconnecting" }); callbacks.status("Reconnecting…"); } }
         else if (event.phase === "live" && mine.between) { mine.between = false; if (mine.live) { callbacks.patch({ voiceText: "waiting" }); callbacks.status("Listening"); } }
         return;
       case "live.ended":
