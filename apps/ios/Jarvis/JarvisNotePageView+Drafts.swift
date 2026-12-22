@@ -20,14 +20,17 @@ extension JarvisNotePageView {
             draftStored = false
             return false
         }
+        let isNew = baseline == nil
+        // A refused text is stored as held while it is unchanged, so a restart, a reopened page and the background
+        // resend all leave it alone; an edit drops the hold and the draft is sent as usual.
         let body = JarvisNoteDraftBody(
             path: baseline?.path ?? createPath ?? unconfirmedCreate, folder: folder, title: draftTitle,
-            content: baseline == nil ? bodyText : draftContent, baseContent: baseline?.content
-        )
+            content: isNew ? bodyText : draftContent, baseContent: baseline?.content
+        ).holding(held, isNew: isNew)
         do {
             let record = try JarvisDraftRecord(
                 kind: .note, key: draftKey, baseVersion: baseline?.sha, idempotencyKey: draftIdempotencyKey,
-                isNew: baseline == nil, body: body
+                isNew: isNew, body: body, needsOwner: body.isHeld(isNew: isNew)
             )
             try JarvisDraftStore.shared.write(record)
             draftStored = true

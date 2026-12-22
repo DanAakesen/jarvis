@@ -109,6 +109,21 @@ retain the `daily` namespace.
   estimate. Approval after midnight keeps the requested meal date unless Dan changes it.
   When a newer conversation offer is accepted, it supersedes an unanswered draft for
   an earlier meal. Retrying the same message returns the same meal.
+  One approval can cover several days: PI passes `mealDates` (1–7 dates) to
+  `confirm_estimate`, and the approved estimate is logged on each day in one
+  transaction, at the same Copenhagen clock time. The receipt lists every day. Each
+  extra day has its own stable key, and a deleted entry is never recreated.
+  Only the current Chat or Voice PI turn can pass `mealDates`. Before anything is
+  written, including the first day, the set must equal the days the reply interpreter
+  lists from Dan's words (his reply names none: the estimate's own day). An extra,
+  missing or different day asks for clarification and saves nothing. Without a
+  configured interpreter, the yes/no decider can save only the estimate's own day.
+  Retrying the same reply returns what it saved and lists any other requested day as
+  not logged; it never adds days.
+  When a reply already states its own calorie figure for the meal, the server does
+  not append a Frida reference list, so a partial ingredient subtotal cannot compete
+  with the complete estimate Dan approves. Per-100 g/ml reference figures do not
+  count as the meal's figure.
 - `health_food_review` looks up components and handles estimates, corrections
   and deletion. Lookup never writes. For a requested reference-based estimate,
   the server resolves the components and derives the nutrients again; it does

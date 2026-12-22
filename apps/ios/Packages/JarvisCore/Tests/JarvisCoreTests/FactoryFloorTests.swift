@@ -67,6 +67,17 @@ final class FactoryFloorTests: XCTestCase {
         let summary = FactoryFloor.summary(from: floorBoard, now: now, calendar: calendar)
         XCTAssertEqual(summary, FactoryFloorSummary(running: 3, coding: 1, needsYou: 2, failing: 1, mergedToday: 1))
         XCTAssertEqual(summary.running, FactoryFloor.floorRows(from: floorBoard).running.count)
+
+        // A technical failure outside "Needs you" still counts as failing; a restarted task does not.
+        let mixed = try board(
+            needs: [card(11, task: "110", state: "NeedsAttention")],
+            progress: [
+                card(12, task: "120", state: "NeedsAttention", ended: "crashed"),
+                card(13, task: "130", ended: "crashed"),
+            ]
+        )
+        let figures = FactoryFloor.summary(from: mixed, now: now, calendar: calendar)
+        XCTAssertEqual([figures.needsYou, figures.failing], [1, 1])
     }
 
     func testKeptDraftMovesToTheSelectedProjectAndSaysSoOnlyWhenItHadWords() {

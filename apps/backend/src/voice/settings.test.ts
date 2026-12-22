@@ -1238,6 +1238,43 @@ describe('Voice relay startup settings and interruption enforcement', () => {
       }
     });
 
+  it('never imports the other device\'s earlier values through reads or call starts, and shares each field only once it is changed', async () => {
+    const earlier = {
+      windows: { voice: 'echo', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: false, interruptResponse: false },
+      iphone: { voice: 'ash', speed: 0.8, turnDetectionEagerness: 'high', startupGreetingEnabled: true, interruptResponse: true },
+    };
+    const { store, writeSpy } = createMemorySettingsStore({
+      [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({ shared: {}, ...earlier, updatedAt: '2026-01-01T00:00:00.000Z' }),
+    });
+    const devices = { windows: windowsSessionToken, iphone: iphoneSessionToken } as const;
+    let app: Awaited<ReturnType<typeof openVoiceHarness>>['app'] | undefined;
+    for (const scope of ['windows', 'iphone'] as const) {
+      const call = await openVoiceHarness({ token: devices[scope], store });
+      await call.waitReady();
+      expect(call.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({ voiceScope: scope, voiceSettings: earlier[scope] });
+      app = call.app;
+    }
+    expect(writeSpy).not.toHaveBeenCalled();
+
+    const expected: Record<keyof typeof devices, Record<string, unknown>> = { windows: { ...earlier.windows }, iphone: { ...earlier.iphone } };
+    const request = (scope: keyof typeof devices, payload?: Record<string, unknown>) => app!.inject({
+      method: payload ? 'PATCH' : 'GET', url: `/settings/voice?scope=${scope}&version=3`,
+      headers: { authorization: `Bearer ${devices[scope]}` }, ...(payload ? { payload } : {}),
+    });
+    for (const [from, field, value] of [
+      ['windows', 'voice', 'sage'], ['iphone', 'speed', 1.4], ['windows', 'turnDetectionEagerness', 'medium'],
+      ['iphone', 'startupGreetingEnabled', false], ['windows', 'interruptResponse', true],
+    ] as const) {
+      const saved = await request(from, { expectedRevision: (await request(from)).json().revision, [field]: value });
+      expect(saved.statusCode).toBe(200);
+      expected.windows[field] = value;
+      expected.iphone[field] = value;
+      // Every field not yet changed still differs, so nothing else moved with this one.
+      expect((await request('windows')).json()).toMatchObject(expected.windows);
+      expect((await request('iphone')).json()).toMatchObject(expected.iphone);
+    }
+  });
+
   it('applies persisted overrides on next session, honors startupGreetingEnabled override, and prevents barge-in cancellation when interruptResponse is false', async () => {
     const confirmRendered = vi.fn();
     const continuity: Pick<OwnerGreetingContinuity, 'prepareVoiceStartupGreeting'> = {

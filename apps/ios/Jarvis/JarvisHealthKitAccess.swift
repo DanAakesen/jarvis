@@ -48,9 +48,12 @@ enum JarvisHealthKitAccess {
 /// Strength workouts carry no muscle group in Health, so they show as strength training; the combined store merges
 /// their measurements into a matching log within two hours without counting the workout twice.
 struct JarvisHealthKitWorkoutSource: JarvisGymLogStore {
+    /// False for background Watch requests, which never show a permission prompt.
+    var requestsAccess = true
+
     func entries(since: Date) async throws -> [JarvisGymLogEntry] {
         let store = HKHealthStore()
-        try await JarvisHealthKitAccess.requestReadAccess(store)
+        if requestsAccess { try await JarvisHealthKitAccess.requestReadAccess(store) }
         let descriptor = HKSampleQueryDescriptor(
             predicates: [.workout(HKQuery.predicateForSamples(withStart: since, end: nil, options: .strictStartDate))],
             sortDescriptors: [SortDescriptor(\.startDate, order: .reverse)],
@@ -72,11 +75,9 @@ struct JarvisHealthKitWorkoutSource: JarvisGymLogStore {
 
     static func session(_ type: HKWorkoutActivityType) -> JarvisGymSessionType {
         switch type {
-        case .traditionalStrengthTraining, .functionalStrengthTraining, .coreTraining, .flexibility:
+        case .traditionalStrengthTraining, .functionalStrengthTraining:
             .strength
-        case .running, .walking, .hiking, .cycling, .swimming, .rowing, .elliptical, .stairClimbing,
-             .highIntensityIntervalTraining, .mixedCardio, .jumpRope, .crossTraining, .cardioDance,
-             .handCycling, .wheelchairWalkPace, .wheelchairRunPace, .stairs, .stepTraining:
+        case .running:
             .cardio
         default:
             .other

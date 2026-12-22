@@ -4,6 +4,14 @@ import JarvisCore
 /// In-memory settings only. Native field editing checks never write owner settings.
 actor JarvisSettingsFixtureTransport: HTTPTransport {
     private var settings: Data
+    private var piModel = "gpt-5.4"
+    private var piReasoningEffort = "medium"
+    private var piVersion = 1
+    private let piModels = ["gpt-5.4", "gpt-5.4-mini"]
+    private let piReasoningEffortsByModel: [String: [String]] = [
+        "gpt-5.4": ["low", "medium", "high"],
+        "gpt-5.4-mini": ["none", "low", "medium"],
+    ]
     private var training = ["gymSessionsPerWeek": 4, "runSessionsPerWeek": 1, "dailySteps": 6000]
     private var nutrition = ["restingKcal": 2200, "deficitKcal": 300, "proteinGrams": 160]
     private var reads: [String: Int] = [:]
@@ -39,6 +47,42 @@ actor JarvisSettingsFixtureTransport: HTTPTransport {
                 "items": items, "count": items.count, "limit": 50, "offset": 0, "hasMore": false,
             ]))
         }
+        if request.url.path == "/api/settings/pi" {
+            if request.method == .patch {
+                guard let data = request.body,
+                      let patch = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let model = patch["model"] as? String,
+                      let effort = patch["reasoningEffort"] as? String,
+                      let expectedVersion = patch["expectedVersion"] as? String else {
+                    return HTTPResponse(statusCode: 400, body: try JSONSerialization.data(withJSONObject: [
+                        "error": "Invalid PI settings payload.",
+                    ]))
+                }
+                guard expectedVersion == "v\(piVersion)" else {
+                    return HTTPResponse(statusCode: 409, body: try JSONSerialization.data(withJSONObject: [
+                        "error": "PI settings changed on the server.",
+                        "code": "version_conflict",
+                    ]))
+                }
+                guard piModels.contains(model),
+                      piReasoningEffortsByModel[model]?.contains(effort) == true else {
+                    return HTTPResponse(statusCode: 422, body: try JSONSerialization.data(withJSONObject: [
+                        "error": "Unsupported PI model or reasoning effort.",
+                    ]))
+                }
+                piModel = model
+                piReasoningEffort = effort
+                piVersion += 1
+            }
+            let body: [String: Any] = [
+                "model": piModel,
+                "reasoningEffort": piReasoningEffort,
+                "version": "v\(piVersion)",
+                "models": piModels,
+                "reasoningEffortsByModel": piReasoningEffortsByModel,
+            ]
+            return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: body))
+        }
         if request.url.path == "/api/settings/appearance" {
             let root = try JSONSerialization.jsonObject(with: settings) as! [String: Any]
             let values = root["settings"] as! [String: Any]
@@ -52,6 +96,91 @@ actor JarvisSettingsFixtureTransport: HTTPTransport {
             return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: [
                 "month": "2026-12", "watches": [entry],
             ] as [String: Any]))
+        }
+        if request.url.path == "/api/models/deployment-options", request.method == .get {
+            let queryItems = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let modelFilter = queryItems.first(where: { $0.name == "model" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let versionFilter = queryItems.first(where: { $0.name == "version" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let allModels: [[String: Any]] = [
+                [
+                    "model": "gpt-5.4",
+                    "version": "2026-04-01",
+                    "format": "OpenAI",
+                    "isDefaultVersion": true,
+                    "skus": [
+                        [
+                            "sku": "GlobalStandard",
+                            "minCapacity": 1,
+                            "maxCapacity": 100,
+                            "capacityStep": 1,
+                            "defaultCapacity": 10,
+                            "availableCapacity": 50,
+                            "quotaRemaining": 80,
+                            "regions": ["swedencentral", "eastus2"],
+                            "versionUpgradeOptions": ["OnceNewDefaultVersionAvailable", "NoAutoUpgrade"],
+                            "supportsContentFilter": true,
+                        ],
+                    ],
+                ],
+            ]
+            let filtered = allModels.filter { item in
+                let matchesModel = modelFilter.isEmpty
+                    || (item["model"] as? String)?.caseInsensitiveCompare(modelFilter) == .orderedSame
+                let matchesVersion = versionFilter.isEmpty
+                    || (item["version"] as? String) == versionFilter
+                return matchesModel && matchesVersion
+            }
+            let body: [String: Any] = [
+                "schemaVersion": 1,
+                "region": "swedencentral",
+                "models": filtered,
+                "contentFilters": ["Microsoft.DefaultV2"],
+                "deployments": [
+                    [
+                        "name": "gpt-5.4",
+                        "model": "gpt-5.4",
+                        "version": "2026-04-01",
+                        "sku": "GlobalStandard",
+                        "capacity": 10,
+                        "provisioningState": "Succeeded",
+                        "versionUpgradeOption": "OnceNewDefaultVersionAvailable",
+                        "raiPolicyName": "Microsoft.DefaultV2",
+                        "editableFields": ["capacity", "versionUpgradeOption", "raiPolicyName"],
+                    ],
+                ],
+            ]
+            return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: body))
+        }
+        if request.url.path == "/api/models", request.method == .get {
+            let body: [String: Any] = [
+                "source": "arm",
+                "deployments": [
+                    [
+                        "name": "gpt-5.4",
+                        "model": "gpt-5.4",
+                        "version": "2026-04-01",
+                        "sku": "GlobalStandard",
+                        "capacity": 10,
+                        "capabilities": ["chat"],
+                        "reasoningEfforts": ["low", "medium", "high"],
+                    ],
+                ],
+            ]
+            return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: body))
+        }
+        if request.url.path == "/api/models/deployments", request.method == .post {
+            let payload = request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let name = (payload["model"] as? String) ?? "deployment"
+            return HTTPResponse(statusCode: 202, body: try JSONSerialization.data(withJSONObject: [
+                "status": "running", "name": name,
+            ]))
+        }
+        if request.url.path.hasPrefix("/api/models/deployments/"),
+           request.method == .patch || request.method == .delete {
+            let name = String(request.url.path.dropFirst("/api/models/deployments/".count))
+            return HTTPResponse(statusCode: 202, body: try JSONSerialization.data(withJSONObject: [
+                "status": "running", "name": name,
+            ]))
         }
         if request.url.path == "/api/settings" {
             if request.method == .patch, let data = request.body,

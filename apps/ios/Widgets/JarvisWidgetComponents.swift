@@ -14,7 +14,7 @@ enum JarvisWidgetPalette {
         switch status {
         case .running: JarvisWidgetTone.data2
         case .awaiting: JarvisWidgetTone.accent
-        case .review: JarvisWidgetTone.inkFaint
+        case .review, .waiting: JarvisWidgetTone.inkFaint
         case .failed: JarvisWidgetTone.critical
         }
     }

@@ -73,6 +73,48 @@ private enum PreviewStates {
             JarvisWidgetSamples.entry(agenda: .offline),
         ]
     }
+
+    /// Delivery: counts and items, an overview the backend could not recheck (stale), nothing open, loading, empty,
+    /// error and offline.
+    static var delivery: [JarvisWidgetEntry] {
+        let quiet = JarvisDeliveryWidgetData(
+            generatedAt: JarvisWidgetSamples.now, needsDan: 0, working: 0, queued: 0, done: 5, items: []
+        )
+        var stale = JarvisWidgetSamples.delivery
+        stale.isStale = true
+        stale.generatedAt = JarvisWidgetSamples.now.addingTimeInterval(-50 * 60)
+        return [
+            JarvisWidgetSamples.entry(),
+            JarvisWidgetSamples.entry(delivery: .content(quiet, isStale: false)),
+            JarvisWidgetSamples.entry(delivery: .content(stale, isStale: true)),
+            JarvisWidgetSamples.entry(delivery: .loading),
+            JarvisWidgetSamples.entry(delivery: .empty),
+            JarvisWidgetSamples.entry(delivery: .error),
+            JarvisWidgetSamples.entry(delivery: .offline),
+        ]
+    }
+
+    /// Home briefing: a current message, one with a long headline, stale, nothing right now, loading, error and offline.
+    static var briefing: [JarvisWidgetEntry] {
+        let long = JarvisHomeBriefingWidgetData(
+            generatedAt: JarvisWidgetSamples.now, state: .ready, serverGeneratedAt: JarvisWidgetSamples.now,
+            entries: [.init(
+                id: "b3", revision: "r1",
+                headline: "Your afternoon moves because the board prep call and the design review now overlap",
+                highlights: ["Board prep at 16:30", "Design review stays at 15:00"],
+                expiresAt: JarvisWidgetSamples.now.addingTimeInterval(3_600)
+            )]
+        )
+        return [
+            JarvisWidgetSamples.entry(),
+            JarvisWidgetSamples.entry(briefing: .content(long, isStale: false)),
+            JarvisWidgetSamples.entry(briefing: .content(JarvisWidgetSamples.homeBriefing, isStale: true)),
+            JarvisWidgetSamples.entry(briefing: .empty),
+            JarvisWidgetSamples.entry(briefing: .loading),
+            JarvisWidgetSamples.entry(briefing: .error),
+            JarvisWidgetSamples.entry(briefing: .offline),
+        ]
+    }
 }
 
 /// The `#Preview` timeline closure is a result builder that takes one entry per expression, so each state is listed
@@ -87,14 +129,17 @@ private enum PreviewStates {
 }
 
 #Preview("Lock up next", as: .accessoryRectangular) { JarvisLockUpNextWidget() } timeline: {
-    PreviewStates.agenda[0]
-    PreviewStates.agenda[1]
-    PreviewStates.agenda[3]
+    PreviewStates.briefing[0]
+    PreviewStates.briefing[1]
+    PreviewStates.briefing[2]
+    PreviewStates.briefing[3]
+    PreviewStates.briefing[4]
 }
 
 #Preview("Lock up next inline", as: .accessoryInline) { JarvisLockUpNextWidget() } timeline: {
-    PreviewStates.agenda[0]
-    PreviewStates.agenda[1]
+    PreviewStates.briefing[0]
+    PreviewStates.briefing[1]
+    PreviewStates.briefing[3]
 }
 
 #Preview("Lock tasks", as: .accessoryCircular) { JarvisLockTasksWidget() } timeline: {
@@ -188,6 +233,26 @@ private enum PreviewStates {
     PreviewStates.factory[4]
     PreviewStates.factory[5]
     PreviewStates.factory[6]
+}
+
+#Preview("Delivery small", as: .systemSmall) { JarvisDeliverySmallWidget() } timeline: {
+    PreviewStates.delivery[0]
+    PreviewStates.delivery[1]
+    PreviewStates.delivery[2]
+    PreviewStates.delivery[3]
+    PreviewStates.delivery[4]
+    PreviewStates.delivery[5]
+    PreviewStates.delivery[6]
+}
+
+#Preview("Delivery medium", as: .systemMedium) { JarvisDeliveryMediumWidget() } timeline: {
+    PreviewStates.delivery[0]
+    PreviewStates.delivery[1]
+    PreviewStates.delivery[2]
+    PreviewStates.delivery[3]
+    PreviewStates.delivery[4]
+    PreviewStates.delivery[5]
+    PreviewStates.delivery[6]
 }
 
 #Preview("Notes small", as: .systemSmall) { JarvisNotesSmallWidget() } timeline: {

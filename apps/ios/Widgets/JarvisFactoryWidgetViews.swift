@@ -3,7 +3,19 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-private let statusOrder: [JarvisFactoryWidgetData.Status] = [.running, .awaiting, .review, .failed]
+private let statusOrder: [JarvisFactoryWidgetData.Status] = [.running, .awaiting, .review, .failed, .waiting]
+
+/// "As of 12:00" once the figures are not current.
+private func asOf(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry) -> String? {
+    JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
+}
+
+/// "0 need you · As of 12:00" under the task rows once the figures are not current. While they are, the rows say it.
+private func agedDecisionLine(_ data: JarvisFactoryWidgetData, stale: Bool, entry: JarvisWidgetEntry) -> String? {
+    asOf(data, stale: stale, entry: entry).flatMap {
+        JarvisWidgetPhrase.decisionLine(data.count(.awaiting), asOf: $0, language: entry.language)
+    }
+}
 
 private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy {
     switch status {
@@ -11,18 +23,23 @@ private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy
     case .awaiting: .awaiting
     case .review: .review
     case .failed: .failed
+    case .waiting: .waiting
     }
 }
 
-/// Status list (small): four rows with a dot, label and count.
+/// Status list (small): five rows with a dot, label and count.
 struct JarvisFactoryStatusWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
-            VStack(alignment: .leading, spacing: 6) {
-                JarvisWidgetHeader(title: JarvisWidgetCopy.factory.text(language: language))
+            // The rows spread over the height; the small gap lets all five fit the smallest widget.
+            VStack(alignment: .leading, spacing: 2) {
+                JarvisWidgetHeader(
+                    title: JarvisWidgetCopy.factory.text(language: language),
+                    trailing: asOf(data, stale: stale, entry: entry)
+                )
                 ForEach(statusOrder, id: \.self) { status in
                     HStack(spacing: 8) {
                         Circle().fill(JarvisWidgetPalette.status(status)).frame(width: 7, height: 7)
@@ -61,10 +78,19 @@ struct JarvisFactoryDoneWidgetView: View {
                     title: JarvisWidgetCopy.factory.text(language: language),
                     trailing: JarvisWidgetCopy.done.text(language: language)
                 )
-                Text("\(data.doneTotal)")
-                    .font(JarvisWidgetType.text(30, .semibold))
-                    .tracking(-0.6)
-                    .foregroundStyle(JarvisWidgetTone.ink)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(data.doneTotal)")
+                        .font(JarvisWidgetType.text(30, .semibold))
+                        .tracking(-0.6)
+                        .foregroundStyle(JarvisWidgetTone.ink)
+                    if let age = asOf(data, stale: stale, entry: entry) {
+                        Text(age)
+                            .font(JarvisWidgetType.text(11.5))
+                            .foregroundStyle(JarvisWidgetTone.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                }
                 JarvisWidgetBarChart(
                     values: data.doneLast7Days,
                     labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
@@ -161,6 +187,9 @@ struct JarvisFactoryMediumWidgetView: View {
                     }
                 }
                 Spacer(minLength: 0)
+                if let line = agedDecisionLine(data, stale: stale, entry: entry) {
+                    JarvisWidgetFooter(text: line)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .jarvisWidgetStaleAppearance(stale)
@@ -198,6 +227,10 @@ struct JarvisFactoryLargeWidgetView: View {
                     Text(JarvisWidgetCopy.noTasks.text(language: language))
                         .font(JarvisWidgetType.text(12))
                         .foregroundStyle(JarvisWidgetTone.ink)
+                }
+                if let line = agedDecisionLine(data, stale: stale, entry: entry) {
+                    Spacer(minLength: 0)
+                    JarvisWidgetFooter(text: line)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

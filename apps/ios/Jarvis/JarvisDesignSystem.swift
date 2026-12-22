@@ -113,6 +113,126 @@ extension EnvironmentValues {
     }
 }
 
+/// The personal backdrop the page draws: the owner's choice from the shared Appearance and, for a picture, the picture
+/// as it is on this phone. The app root sets it (`jarvisBackdropRoot()`); every other target draws the dotted page.
+struct JarvisBackdropState: Equatable {
+    var choice = JarvisBackdropChoice.dots
+    var picture: JarvisBackdropPicture?
+}
+
+/// A picture of the personal backdrop with the readability layer measured from it. Text on a picture is kept readable
+/// by a layer of the page colour; the layer is only as strong as the part of the picture under it needs (see
+/// `JarvisBackdropRules.veil`), so a dark photo in a dark mode is shown nearly as it is. The layer is a small mask
+/// made off the main thread, once per display mode, and drawn stretched over the whole picture.
+@MainActor @Observable final class JarvisBackdropPicture: Equatable {
+    let image: UIImage
+    /// The layer per display mode. Absent until the picture has been measured, and for a picture that cannot be.
+    private(set) var masks: [JarvisThemeMode: UIImage] = [:]
+    @ObservationIgnored private var preparing: [JarvisThemeMode: Task<Void, Never>] = [:]
+
+    init(_ image: UIImage) {
+        self.image = image
+    }
+
+    nonisolated static func == (lhs: JarvisBackdropPicture, rhs: JarvisBackdropPicture) -> Bool { lhs === rhs }
+
+    /// Measures the picture and makes its layer for `mode`, once; every view that draws the picture waits for the same work.
+    func prepare(mode: JarvisThemeMode) async {
+        if masks[mode] != nil { return }
+        if let running = preparing[mode] {
+            await running.value
+            return
+        }
+        let image = image
+        let task = Task { @MainActor [weak self] in
+            let mask = await Task.detached(priority: .userInitiated) { JarvisBackdropPicture.mask(of: image, mode: mode) }.value
+            self?.masks[mode] = mask
+            self?.preparing[mode] = nil
+        }
+        preparing[mode] = task
+        await task.value
+    }
+
+    /// The picture reduced to the measuring size, flattened on a mid grey, measured, and the layer it needs as a mask:
+    /// black with the layer's strength as alpha. Nil when the picture cannot be read.
+    nonisolated private static func mask(of image: UIImage, mode: JarvisThemeMode) -> UIImage? {
+        let source = image.size
+        guard source.width >= 1, source.height >= 1,
+              let size = JarvisBackdropRules.measureSize(width: Int(source.width * image.scale), height: Int(source.height * image.scale)),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8,
+                                      bytesPerRow: size.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: size.width, height: size.height)
+        context.interpolationQuality = .high
+        context.setFillColor(gray: 128.0 / 255.0, alpha: 1)
+        context.fill(bounds)
+        // UIKit draws top down and honours the picture's orientation; the context's rows then run top down too.
+        context.translateBy(x: 0, y: CGFloat(size.height))
+        context.scaleBy(x: 1, y: -1)
+        UIGraphicsPushContext(context)
+        image.draw(in: bounds)
+        UIGraphicsPopContext()
+        let pixels = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: size.width * size.height * 4))
+        guard let grid = JarvisBackdropRules.toneGrid(rgba: pixels, width: size.width, height: size.height) else { return nil }
+        let veil = JarvisBackdropRules.veil(of: grid, mode: mode)
+        var layer = [UInt8](repeating: 0, count: veil.alpha.count * 4)
+        for (cell, alpha) in veil.alpha.enumerated() { layer[cell * 4 + 3] = alpha }
+        guard let provider = CGDataProvider(data: Data(layer) as CFData),
+              let cgImage = CGImage(width: veil.columns, height: veil.rows, bitsPerComponent: 8, bitsPerPixel: 32,
+                                    bytesPerRow: veil.columns * 4, space: space,
+                                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+/// A backdrop picture cropped to fill its box, under the page colour only where it needs to be. Until the picture is
+/// measured, or when it cannot be, the whole picture is under the layer that suits any picture, so text never sits on
+/// an unprotected photo.
+struct JarvisBackdropPictureView: View {
+    let picture: JarvisBackdropPicture
+    let mode: JarvisThemeMode
+    /// The layer that suits any picture (`JarvisBackdropRules.scrimOpacity`), shown until the picture is measured.
+    let scrim: Double
+
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let mask = picture.masks[mode]
+        Color.clear
+            .overlay {
+                ZStack {
+                    Image(uiImage: picture.image).resizable()
+                    if let mask {
+                        // The mask is stretched over the picture's own box, so each of its cells stays over the part measured.
+                        Rectangle().fill(design.palette.page)
+                            .mask { Image(uiImage: mask).resizable().interpolation(.high) }
+                    } else {
+                        design.palette.page.opacity(scrim)
+                    }
+                }
+                .aspectRatio(picture.image.size, contentMode: .fill)
+            }
+            .clipped()
+            .jarvisMotion(.fast, value: mask != nil)
+            .task(id: mode) { await picture.prepare(mode: mode) }
+    }
+}
+
+private struct JarvisBackdropKey: EnvironmentKey {
+    static let defaultValue = JarvisBackdropState()
+}
+
+extension EnvironmentValues {
+    var jarvisBackdrop: JarvisBackdropState {
+        get { self[JarvisBackdropKey.self] }
+        set { self[JarvisBackdropKey.self] = newValue }
+    }
+}
+
 extension JarvisPalette {
     /// The old cyan second accent (#52DCFA) is not part of the design: a stored built-in theme keeps its canonical
     /// pair (Orange is #FFB45C with blue #5F9FF9). A custom pair is the user's choice and stays as it is.
@@ -393,8 +513,10 @@ struct JarvisDotGrid: View {
     }
 }
 
-/// The app's one background: the flat page colour with the dot grid of Background motion. The names are the old
-/// neural background's, so every screen keeps compiling; `activity`, `orb` and `intensity` no longer draw anything.
+/// The app's one background: the flat page colour with the dot grid of Background motion, or the personal backdrop the
+/// owner chose in Appearance (one colour, or a private picture under a layer of the page colour so text stays
+/// readable), shared with the Windows app. The names are the old neural background's, so every screen keeps
+/// compiling; `activity`, `orb` and `intensity` no longer draw anything.
 struct JarvisNeuralBackground: View {
     var activity: JarvisOrbActivity = .calm
     var effects: JarvisNeuralEffects = .calm
@@ -403,11 +525,26 @@ struct JarvisNeuralBackground: View {
     var intensity = 1.0
 
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisBackdrop) private var backdrop
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let mode: JarvisThemeMode = colorScheme == .dark ? .dark : .light
         ZStack {
             design.palette.page
-            JarvisDotGrid(isMoving: effects != .still && !isPaused)
+            switch backdrop.choice.look(mode: mode) {
+            case .dots:
+                JarvisDotGrid(isMoving: effects != .still && !isPaused)
+            case .color(let hex):
+                if let color = JarvisRGBA(hex: hex)?.color { color } else { JarvisDotGrid(isMoving: false) }
+            case .image(_, let scrim):
+                if let picture = backdrop.picture {
+                    JarvisBackdropPictureView(picture: picture, mode: mode, scrim: scrim)
+                } else {
+                    // The picture is not on this phone yet or cannot be read: the dotted page, the saved choice stays.
+                    JarvisDotGrid(isMoving: effects != .still && !isPaused)
+                }
+            }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -564,6 +701,7 @@ extension JarvisList where Head == EmptyView {
 private struct JarvisSheetChrome: ViewModifier {
     let detents: Set<PresentationDetent>?
     let dragIndicator: Visibility?
+    var selection: Binding<PresentationDetent>?
 
     func body(content: Content) -> some View {
         sized(content)
@@ -571,7 +709,11 @@ private struct JarvisSheetChrome: ViewModifier {
     }
 
     @ViewBuilder private func sized(_ content: Content) -> some View {
-        if let detents, let dragIndicator {
+        if let detents, let selection {
+            content
+                .presentationDetents(detents, selection: selection)
+                .presentationDragIndicator(dragIndicator ?? .automatic)
+        } else if let detents, let dragIndicator {
             content
                 .presentationDetents(detents)
                 .presentationDragIndicator(dragIndicator)
@@ -592,6 +734,15 @@ extension View {
     /// Apply the app-owned sheet surface and native sizing controls at the sheet root.
     func jarvisSheetChrome(detents: Set<PresentationDetent>, dragIndicator: Visibility? = nil) -> some View {
         modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator))
+    }
+
+    /// The same, for a sheet that lays itself out by its current height.
+    func jarvisSheetChrome(
+        detents: Set<PresentationDetent>,
+        selection: Binding<PresentationDetent>,
+        dragIndicator: Visibility? = nil
+    ) -> some View {
+        modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator, selection: selection))
     }
 }
 

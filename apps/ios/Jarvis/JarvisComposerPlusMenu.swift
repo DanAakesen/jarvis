@@ -10,7 +10,8 @@ enum JarvisComposerPlusAction: Equatable {
     case camera
 }
 
-private enum JarvisPlusMenuMetrics {
+/// The plus menu's measures, shared with the quick actions on Home (#2523).
+enum JarvisPlusMenuMetrics {
     static let width: CGFloat = 228
     static let rowHeight: CGFloat = 44
     static let leadingIcon: CGFloat = 20
@@ -130,6 +131,7 @@ struct JarvisPlusMenuRow: View {
     let identifier: String
     let showsChevron: Bool
     let isDisabled: Bool
+    var hint = ""
     let action: () -> Void
 
     var body: some View {
@@ -160,6 +162,7 @@ struct JarvisPlusMenuRow: View {
         .buttonStyle(.plain)
         .opacity(isDisabled ? JarvisPlusMenuMetrics.disabledOpacity : 1)
         .disabled(isDisabled)
+        .accessibilityHint(hint)
         .accessibilityIdentifier(identifier)
     }
 }

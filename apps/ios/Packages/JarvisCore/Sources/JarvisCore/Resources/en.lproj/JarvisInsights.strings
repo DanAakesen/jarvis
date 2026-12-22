@@ -17,6 +17,7 @@
 "insights.hoursAgo" = "%d h ago";
 "insights.daysAgo" = "%d d ago";
 "insights.currencyUnit" = "DKK";
+"insights.usageRangeToday" = "Today";
 "insights.usageRange7" = "7 d";
 "insights.usageRangeCurrentMonth" = "Current month";
 "insights.usageRangeLastMonth" = "Last month";
@@ -30,7 +31,6 @@
 "insights.usageNoCosts" = "No costs reported";
 "insights.usageTruncated" = "Latest %1$d of %2$@";
 "insights.usageRefreshReport" = "Refresh usage";
-"insights.usageSandbox" = "Sandbox";
 "insights.usageTokens" = "Tokens";
 "insights.usageTurns" = "Factory turns";
 "insights.usagePremium" = "Premium";
@@ -218,6 +218,7 @@
 "insights.proactiveBackgroundLocationPermissionStatus" = "Location access is unavailable. Choose While Using or Always in iPhone Settings.";
 "insights.proactiveBackgroundLocationSourceOffStatus" = "The Proactive Location source is off. Turn it on and save to enable background location updates.";
 "insights.proactiveOpenLocationSettings" = "Open iPhone Location Settings";
+"insights.proactiveLocationNote" = "Used by Proactive checks. Requires the Location source to be on.";
 "insights.proactiveReasonTodoMissing" = "Todo file not found";
 "insights.proactiveReasonTodoAmbiguous" = "More than one todo file";
 "insights.proactiveReasonNoProvider" = "No provider connected";
@@ -249,6 +250,11 @@
 "insights.proactiveMarkSeen" = "Seen";
 "insights.proactiveSnoozedUntil" = "Snoozed until %@";
 "insights.proactiveActionFailed" = "The action failed";
+"insights.proactiveLinkedFeedbackPending" = "Saved on the finding, but the message it came from is not updated yet. Tap the same thumb again to finish.";
+"insights.proactiveLinkedFeedbackAlreadySynced" = "Already up to date. The message it came from has this rating.";
+"insights.proactiveLinkedFeedbackSuperseded" = "Not sent. The finding or its message was changed on another device, so the newer rating was kept.";
+"insights.proactiveLinkedFeedbackMissing" = "Not sent. The finding or the message it came from is no longer there.";
+"insights.proactiveLinkedFeedbackUnverified" = "Not sent. The message this finding came from could not be checked. Try again.";
 "insights.proactiveEmpty" = "No open suggestions";
 "insights.proactiveEmptyEarlier" = "No earlier suggestions";
 "insights.proactiveUnavailable" = "Proactive is not available";
@@ -256,6 +262,7 @@
 "insights.proactiveQuietBanner" = "Quiet hours";
 "insights.proactiveCheckStarted" = "Check started";
 "insights.proactiveCheckFailed" = "The check could not start";
+"insights.proactiveCheckLimited" = "Check limit reached. Try again later.";
 "insights.editorTitle" = "Proactive settings";
 "insights.editorSources" = "Sources";
 "insights.editorCategories" = "Categories";
@@ -268,8 +275,13 @@
 "insights.editorFeedsPlaceholder" = "One https link per line";
 "insights.editorAddFeed" = "Add feed";
 "insights.editorRemoveFeed" = "Remove feed";
+"insights.editorFeedPriority" = "Priority";
+"insights.editorFeedPriorityHelp" = "Priority guides how much attention Jarvis gives a source. It does not change how updates are delivered.";
 "insights.editorBrainInstructions" = "Advanced: review routine";
 "insights.editorIssueBrainInstructions" = "Enter instructions of up to 16,000 characters.";
+"insights.editorIssueDailyLimit" = "Daily limits must be 0–24";
+"insights.editorIssueScheduleTime" = "Use times like 07:30. Digest times: 1–6, in order.";
+"insights.editorIssueBriefingOrder" = "The morning briefing must be earlier than the evening briefing.";
 "insights.editorGuidance" = "My preferences";
 "insights.editorPreferencesHint" = "What should Jarvis follow? Keep current priorities in your vault’s p0.md.";
 "insights.editorRoutineHint" = "How Jarvis should review a change and decide whether to tell you.";
@@ -354,7 +366,8 @@
 "insights.usagePeriodNinetyDays" = "90 days";
 "insights.usagePeriodAllTime" = "All time";
 "insights.usageNoUsageDetail" = "Nothing recorded for %@.";
-"insights.usageShowingLatestTruncated" = "Showing the latest %1$d of %2$@ records.";
+"insights.usageShowingLatestTruncated" = "Showing the latest %1$d of %2$@ records, so totals counted from them are incomplete.";
+"insights.usagePartialTotalsTitle" = "Partial totals";
 "insights.usageUsdTotalsUnavailable" = "USD totals are not available for this period.";
 "insights.usageInputTokens" = "Input";
 "insights.usageOutputTokens" = "Output";
@@ -377,7 +390,7 @@
 "insights.usageProactiveDailyTurns" = "Daily turns";
 "insights.usageProactiveTurnsCount" = "%1$d of %2$d";
 "insights.usageProactiveEditLimits" = "Edit limits";
-"insights.usageProactiveEditLimitsNote" = "Budget, daily turns and sources in Settings";
+"insights.usageProactiveEditLimitsNote" = "Budget, daily turns and sources in Proactive";
 "insights.usageProactiveStatusStale" = "Showing saved Proactive limits.";
 "insights.usageSourceOther" = "Other";
 "insights.usageCallsTodayNote" = "Calls today";
@@ -402,8 +415,8 @@
 "insights.proactiveTodayCount" = "%d today";
 "insights.proactiveTodayCountOne" = "1 today";
 "insights.proactiveConfigure" = "Configure";
-"insights.proactiveConfigureNote" = "Sources, budget, quiet hours and routine";
-"insights.proactiveXWatch" = "X watch";
+"insights.proactiveConfigureNote" = "Sources, budget and routine";
+"insights.proactiveXWatch" = "People and topics on X";
 "insights.proactiveXWatchNote" = "Accounts and topics Jarvis follows on X";
 "insights.proactiveEmptyAllTitle" = "Nothing from Proactive yet";
 "insights.proactiveEmptyAllMessage" = "Jarvis checks your connected sources on schedule and posts findings here.";
@@ -467,7 +480,17 @@
 "insights.usagePeriodShortMonth" = "Month";
 "insights.usagePeriodShortLastMonth" = "Last mo.";
 "insights.usageNoUsageBody" = "Usage appears here once Jarvis runs models, tools or sandbox tasks in this period.";
-"insights.usageIncludesEstimatedCosts" = "Includes estimated model costs.";
+"insights.usageEstimatedCaption" = "Estimated · %@";
+"insights.usageEstimateNote" = "Estimates at list prices, counted by Jarvis. The Azure tab holds the bill.";
+"insights.usageCostsWithheldTitle" = "Cost is not shown";
+"insights.usageCostsWithheldCachedInput" = "Older estimates may count cached input at full price. See Azure for billed usage.";
+"insights.usageCostsWithheldUnverified" = "These costs cannot be verified here. See Azure for billed usage.";
+"insights.usageCostsWithheldNoActivity" = "No activity details came with this report.";
+"insights.usageSurfaceWithheld" = "Not shown · see Azure";
+"insights.usageShareOfTokens" = "Shares are of the tokens reported in this view. A row with no tokens reported has no share; that does not mean it was unused.";
+"insights.usageShareOfCost" = "Shares are of the cost total in this view.";
+"insights.usageNoTokensReported" = "No tokens reported";
+"insights.usageTokensValue" = "%@ tokens";
 "insights.usageBreakdownSwitchDkk" = "Switch to DKK to view breakdown shares for this period.";
 "insights.usageCodexWebResearch" = "Codex web research";
 "insights.usageSandboxTime" = "Sandbox time";
