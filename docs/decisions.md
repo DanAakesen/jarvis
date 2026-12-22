@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Use one Windows Voice button ([#2711](https://github.com/DanAakesen/jarvis/pull/2711))
+
+Read the saved device model from the server at each start. If Live cannot start, explain why and leave the call stopped. Switching silently to Realtime would change the voice, cost and privacy expectations. Offline checks confirmed a refused Live start opened neither a call nor the microphone.
+
 ### 2026-12-22 · Share delivery evidence across Factory, Chat and Voice ([#2708](https://github.com/DanAakesen/jarvis/pull/2708))
 
 Reserve red for open issues labelled needs-decision. Show technical waits in grey with the reason and active recovery in yellow. A missing deployment run alone cannot prove delivery. Require a default-branch merge and evidence of deployment or a complete file list and workflow filters showing no deployment was needed. When the model gives no answer, use the same status in English or Danish without repeating the action.
