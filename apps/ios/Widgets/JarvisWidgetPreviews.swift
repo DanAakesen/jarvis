@@ -74,6 +74,26 @@ private enum PreviewStates {
         ]
     }
 
+    /// Delivery: counts and items, an overview the backend could not recheck (stale), nothing open, loading, empty,
+    /// error and offline.
+    static var delivery: [JarvisWidgetEntry] {
+        let quiet = JarvisDeliveryWidgetData(
+            generatedAt: JarvisWidgetSamples.now, needsDan: 0, working: 0, queued: 0, done: 5, items: []
+        )
+        var stale = JarvisWidgetSamples.delivery
+        stale.isStale = true
+        stale.generatedAt = JarvisWidgetSamples.now.addingTimeInterval(-50 * 60)
+        return [
+            JarvisWidgetSamples.entry(),
+            JarvisWidgetSamples.entry(delivery: .content(quiet, isStale: false)),
+            JarvisWidgetSamples.entry(delivery: .content(stale, isStale: true)),
+            JarvisWidgetSamples.entry(delivery: .loading),
+            JarvisWidgetSamples.entry(delivery: .empty),
+            JarvisWidgetSamples.entry(delivery: .error),
+            JarvisWidgetSamples.entry(delivery: .offline),
+        ]
+    }
+
     /// Home briefing: a current message, one with a long headline, stale, nothing right now, loading, error and offline.
     static var briefing: [JarvisWidgetEntry] {
         let long = JarvisHomeBriefingWidgetData(
@@ -213,6 +233,26 @@ private enum PreviewStates {
     PreviewStates.factory[4]
     PreviewStates.factory[5]
     PreviewStates.factory[6]
+}
+
+#Preview("Delivery small", as: .systemSmall) { JarvisDeliverySmallWidget() } timeline: {
+    PreviewStates.delivery[0]
+    PreviewStates.delivery[1]
+    PreviewStates.delivery[2]
+    PreviewStates.delivery[3]
+    PreviewStates.delivery[4]
+    PreviewStates.delivery[5]
+    PreviewStates.delivery[6]
+}
+
+#Preview("Delivery medium", as: .systemMedium) { JarvisDeliveryMediumWidget() } timeline: {
+    PreviewStates.delivery[0]
+    PreviewStates.delivery[1]
+    PreviewStates.delivery[2]
+    PreviewStates.delivery[3]
+    PreviewStates.delivery[4]
+    PreviewStates.delivery[5]
+    PreviewStates.delivery[6]
 }
 
 #Preview("Notes small", as: .systemSmall) { JarvisNotesSmallWidget() } timeline: {

@@ -57,6 +57,18 @@ struct JarvisAgendaSmallWidget: Widget {
     }
 }
 
+struct JarvisDeliverySmallWidget: Widget {
+    var body: some WidgetConfiguration {
+        homeWidget(.deliverySmall, name: .delivery, family: .systemSmall) { JarvisDeliverySmallWidgetView(entry: $0) }
+    }
+}
+
+struct JarvisDeliveryMediumWidget: Widget {
+    var body: some WidgetConfiguration {
+        homeWidget(.deliveryMedium, name: .delivery, family: .systemMedium) { JarvisDeliveryMediumWidgetView(entry: $0) }
+    }
+}
+
 struct JarvisLockUpNextWidget: Widget {
     var body: some WidgetConfiguration {
         lockWidget(.lockUpNext, name: .displayNameHomeBriefing, families: [.accessoryRectangular, .accessoryInline]) {

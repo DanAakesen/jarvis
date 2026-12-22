@@ -51,6 +51,12 @@ enum JarvisFactoryTime {
         date.formatted(.dateTime.hour().minute().locale(language.locale))
     }
 
+    /// The time of day, with the date when it was not today.
+    static func checked(_ date: Date, language: JarvisAppLanguage) -> String {
+        if Calendar.current.isDateInToday(date) { return clock(date, language: language) }
+        return date.formatted(.dateTime.month(.abbreviated).day().hour().minute().locale(language.locale))
+    }
+
     static func stamp(_ value: String, language: JarvisAppLanguage) -> String {
         guard let date = date(value) else { return value }
         return date.formatted(.dateTime.month(.abbreviated).day().hour().minute().locale(language.locale))

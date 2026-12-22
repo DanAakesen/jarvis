@@ -110,6 +110,15 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Look again"].exists, "The card cannot ask for a new briefing")
     }
 
+    func testHomeDeliveryCardOpensTheFactory() {
+        launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-delivery"])
+        let card = element("home.delivery")
+        XCTAssertTrue(card.waitForExistence(timeout: 10), "Home shows the delivery card")
+        for _ in 0..<3 where !card.isHittable { element("today.list").swipeUp() }
+        card.tap()
+        XCTAssertTrue(screen(.softwareFactory).waitForExistence(timeout: 10), "The card opens the Factory")
+    }
+
     /// Every catalogued view's body type stays well below the size that overflowed the iPhone main thread's 1 MB stack
     /// (#2454: Notes, Proactive, Usage and an opened calendar event on iOS 27.3; the Simulator's 8 MB main thread never
     /// shows it). The app's probe resolves each body type on a thread of its own, measures the stack it touched and

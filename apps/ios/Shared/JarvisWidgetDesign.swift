@@ -43,6 +43,7 @@ enum JarvisWidgetTone {
     static var fillControl: Color { palette.fillControl }
     static var positive: Color { palette.positive }
     static var critical: Color { palette.critical }
+    static var caution: Color { palette.caution }
     static var data1: Color { palette.data1 }
     static var data2: Color { palette.data2 }
 

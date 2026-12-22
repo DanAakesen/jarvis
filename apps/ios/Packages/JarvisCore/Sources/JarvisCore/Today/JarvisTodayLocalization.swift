@@ -157,6 +157,7 @@ public enum JarvisTodayLocalizationKey: String, CaseIterable, Sendable {
     case arrangeHome = "today.arrange.title"
     case sectionActivity = "today.section.activity"
     case sectionBriefing = "today.section.briefing"
+    case sectionDelivery = "today.section.delivery"
 }
 
 public enum JarvisTodayLocalization {
