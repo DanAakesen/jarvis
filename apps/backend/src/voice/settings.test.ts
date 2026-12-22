@@ -290,7 +290,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     expect(badScope.statusCode).toBe(400);
   });
 
-  it('persists Windows-scoped overrides without touching iPhone, inherits shared preferences unless overridden, never hides active marin, and enforces 409/400', async () => {
+  it('shares Windows preferences with iPhone, keeps noise reduction per device, never hides active marin, and enforces 409/400', async () => {
     const { auth, ownerSessions } = createAuthFixtures();
     const { store, map } = createMemorySettingsStore();
     const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
@@ -355,7 +355,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     });
     expect(map.has(VOICE_SETTINGS_STORAGE_KEY)).toBe(true);
 
-    // iPhone and shared stay completely unaffected by Windows overrides
+    // iPhone reads the same preferences; the microphone's noise reduction stays on Windows
     const iosAfterWin = (await app.inject({
       method: 'GET',
       url: '/settings/voice?scope=iphone',
@@ -363,10 +363,10 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     })).json();
     expect(iosAfterWin).toMatchObject({
       scope: 'iphone',
-      voice: 'marin',
-      speed: 1,
+      voice: 'ash',
+      speed: 1.15,
       noiseReduction: 'near_field',
-      interruptResponse: true,
+      interruptResponse: false,
     });
 
     // Stale expectedRevision returns 409 with current settings echoing scope: 'windows'
@@ -406,7 +406,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       turnDetectionEagerness: 'low',
     });
 
-    // Windows keeps its explicit voice ('ash') while inheriting unoverridden shared turnDetectionEagerness ('low')
+    // The Windows choice is shared, so a later shared edit reaches Windows as well
     const winAfterShared = (await app.inject({
       method: 'GET',
       url: '/settings/voice?scope=windows',
@@ -414,11 +414,11 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     })).json();
     expect(winAfterShared).toMatchObject({
       scope: 'windows',
-      voice: 'ash',
+      voice: 'verse',
       turnDetectionEagerness: 'low',
     });
 
-    // Clearing Windows voice override with null inherits explicit shared voice ('verse')
+    // null removes the choice everywhere: Windows falls back to cedar while iPhone and shared return marin
     const clearWinVoice = await app.inject({
       method: 'PATCH',
       url: '/settings/voice?scope=windows',
@@ -429,20 +429,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       },
     });
     expect(clearWinVoice.statusCode).toBe(200);
-    expect(clearWinVoice.json()).toMatchObject({ scope: 'windows', voice: 'verse' });
-
-    // Once shared voice is also cleared, Windows falls back to cedar while iPhone/shared return marin
-    const clearSharedVoice = await app.inject({
-      method: 'PATCH',
-      url: '/settings/voice',
-      headers: { authorization: 'Bearer owner.entra.token' },
-      payload: {
-        expectedRevision: clearWinVoice.json().revision,
-        voice: null,
-      },
-    });
-    expect(clearSharedVoice.statusCode).toBe(200);
-    expect(clearSharedVoice.json()).toMatchObject({ scope: 'shared', voice: 'marin' });
+    expect(clearWinVoice.json()).toMatchObject({ scope: 'windows', voice: 'cedar' });
 
     const winUnsetAgain = (await app.inject({
       method: 'GET',
@@ -705,13 +692,77 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
     expect(sharedEdit.statusCode).toBe(200);
     const fieldEdit = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, speed: 0.9 });
     expect(fieldEdit.statusCode).toBe(200);
-    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live', speed: 1.1, voice: 'ash' });
-    expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'live', speed: 0.9, englishStyle: 'natural' });
+    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live', speed: 0.9, voice: 'ash' });
+    expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'live', speed: 0.9, voice: 'ash', englishStyle: 'natural' });
 
     // null returns both devices to the default.
     const reset = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: null });
     expect(reset.json()).toMatchObject({ voiceModel: 'realtime', voiceModelShared: true });
-    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'realtime', speed: 1.1 });
+    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'realtime', speed: 0.9 });
+  });
+
+  it.each([['windows', 'iphone'], ['iphone', 'windows']] as const)(
+    'shares every conversation preference saved on %s with %s, keeping Realtime and Live apart',
+    async (from, to) => {
+      const { store } = createMemorySettingsStore();
+      const first = buildSettingsApp(store, true, backendCatalogue);
+      const staleRevision = (await read(first, v4(to))).revision;
+      const realtime = {
+        voice: 'ash', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: true, interruptResponse: false,
+      };
+      const saved = await patch(first, v4(from), {
+        expectedRevision: (await read(first, v4(from))).revision,
+        ...realtime, noiseReduction: 'far_field', live: { voice: 'marin', reasoningEffort: 'high', verbosity: 'low' },
+      });
+      expect(saved.statusCode).toBe(200);
+
+      // The other device still holds the revision from before that save, so it cannot overwrite it unseen.
+      const stale = await patch(first, v4(to), { expectedRevision: staleRevision, voice: 'echo', live: { verbosity: 'high' } });
+      expect(stale.statusCode).toBe(409);
+
+      const reopened = buildSettingsApp(store, true, backendCatalogue);
+      const other = await read(reopened, v4(to));
+      expect(isVoiceSettingsResponseV4(other)).toBe(true);
+      expect(other).toMatchObject({ ...realtime, noiseReduction: 'near_field' });
+      expect(other.live).toEqual({ ...liveDefaults, reasoningEffort: 'high', verbosity: 'low' });
+      expect((await read(reopened, v4(from))).noiseReduction).toBe('far_field');
+
+      // Back the other way, one Live setting at a time: the rest of both profiles is untouched.
+      const back = await patch(reopened, v4(to), { expectedRevision: other.revision, live: { verbosity: 'high' } });
+      expect(back.statusCode).toBe(200);
+      const again = await read(reopened, v4(from));
+      expect(again).toMatchObject({ ...realtime, noiseReduction: 'far_field' });
+      expect(again.live).toEqual({ ...liveDefaults, reasoningEffort: 'high', verbosity: 'high' });
+    });
+
+  it('keeps differing earlier preferences until that one setting is changed, and leaves the rest alone', async () => {
+    const earlier = {
+      shared: { speed: 1.1 },
+      windows: { voice: 'echo', noiseReduction: 'far_field', englishStyle: 'natural', live: { verbosity: 'low' } },
+      iphone: { voice: 'ash', interruptResponse: false, live: { verbosity: 'high', reasoningEffort: 'low' } },
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const { store } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify(earlier) });
+    const app = buildSettingsApp(store, true, backendCatalogue);
+    const windows = () => read(app, v4('windows'));
+    const iphone = () => read(app, v4('iphone'));
+
+    // An unrelated save shares only what it names.
+    await patch(app, v4('windows'), { expectedRevision: (await windows()).revision, turnDetectionEagerness: 'high' });
+    expect(await windows()).toMatchObject({
+      voice: 'echo', speed: 1.1, turnDetectionEagerness: 'high', interruptResponse: true,
+      noiseReduction: 'far_field', englishStyle: 'natural', live: { ...liveDefaults, verbosity: 'low' },
+    });
+    expect(await iphone()).toMatchObject({
+      voice: 'ash', speed: 1.1, turnDetectionEagerness: 'high', interruptResponse: false,
+      noiseReduction: 'near_field', live: { ...liveDefaults, verbosity: 'high', reasoningEffort: 'low' },
+    });
+
+    await patch(app, v4('iphone'), { expectedRevision: (await iphone()).revision, voice: 'ash', live: { verbosity: 'medium' } });
+    expect(await windows()).toMatchObject({ voice: 'ash', interruptResponse: true, live: { ...liveDefaults, verbosity: 'medium' } });
+    expect(await iphone()).toMatchObject({
+      voice: 'ash', interruptResponse: false, live: { ...liveDefaults, verbosity: 'medium', reasoningEffort: 'low' },
+    });
   });
 
   it('keeps differing earlier per-device choices until one device chooses, even when it re-selects what it has', async () => {
@@ -751,8 +802,8 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
     deployments: [{ ...(await backendCatalogue.read()).deployments[0]!, model: model(), reasoningEfforts }],
   }) });
 
-  it('keeps each device its own v4 Live preferences across a restart, apart from Realtime and unseen by older versions', async () => {
-    const { store, map } = createMemorySettingsStore();
+  it('shares one v4 Live profile across devices and restarts, apart from Realtime and unseen by older versions', async () => {
+    const { store } = createMemorySettingsStore();
     const first = buildSettingsApp(store, true, backendCatalogue);
     const windows0 = await read(first, v4('windows'));
     expect(isVoiceSettingsResponseV4(windows0)).toBe(true);
@@ -773,12 +824,12 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
     const iphone = await patch(first, v4('iphone'), {
       expectedRevision: (await read(first, v4('iphone'))).revision, live: { verbosity: 'high' },
     });
-    expect(iphone.json().live).toEqual({ ...liveDefaults, verbosity: 'high' });
+    const changed = { ...chosen, verbosity: 'high' };
+    expect(iphone.json().live).toEqual(changed);
 
     const second = buildSettingsApp(store, true, backendCatalogue);
-    expect((await read(second, v4('windows'))).live).toEqual(chosen);
-    expect((await read(second, v4('iphone'))).live).toEqual({ ...liveDefaults, verbosity: 'high' });
-    expect((JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!) as { shared: Record<string, unknown> }).shared).not.toHaveProperty('live');
+    expect((await read(second, v4('windows'))).live).toEqual(changed);
+    expect((await read(second, v4('iphone'))).live).toEqual(changed);
 
     // A v3 client sees no Live fields and its edits keep them, even while it switches back to Realtime.
     const older = await patch(second, v3('windows'), {
@@ -787,12 +838,12 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
     expect(older.statusCode).toBe(200);
     expect(older.json()).not.toHaveProperty('live');
     expect(older.json().options).not.toHaveProperty('live');
-    expect(await read(second, v4('windows'))).toMatchObject({ voice: 'ash', voiceModel: 'realtime', live: chosen });
-    // The model follows across devices; each device keeps its own Live preferences.
-    expect(await read(second, v4('iphone'))).toMatchObject({ voiceModel: 'realtime', live: { ...liveDefaults, verbosity: 'high' } });
+    expect(await read(second, v4('windows'))).toMatchObject({ voice: 'ash', voiceModel: 'realtime', live: changed });
+    expect(await read(second, v4('iphone'))).toMatchObject({ voice: 'ash', voiceModel: 'realtime', live: changed });
 
     const partial = await patch(second, v4('windows'), { expectedRevision: (await read(second, v4('windows'))).revision, live: { verbosity: null } });
     expect(partial.json().live).toEqual({ ...chosen, verbosity: null });
+    expect((await read(second, v4('iphone'))).live).toEqual({ ...chosen, verbosity: null });
   });
 
   it('saves nothing when a v4 Live setting cannot be applied, is unknown or is stale', async () => {
@@ -1482,7 +1533,7 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
     expectWindowsVoiceSettingsContract(freshGet.json(), 'windows');
     expect(freshGet.json()).toEqual(receipt);
 
-    // Next bare /voice session receives the saved Windows overrides while iPhone stays isolated on marin.
+    // The next bare /voice session on either device receives the saved preferences; noise reduction stays on Windows.
     const readyUpdatedWin = await openBareVoiceSocket(winToken);
     expect(readyUpdatedWin.voiceScope).toBe('windows');
     expect(readyUpdatedWin.voiceSettings).toMatchObject({
@@ -1510,7 +1561,9 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
 
     const readyIos = await openBareVoiceSocket(iosToken);
     expect(readyIos.voiceScope).toBe('iphone');
-    expect((readyIos.voiceSettings as { voice: string }).voice).toBe('marin');
+    expect(readyIos.voiceSettings).toMatchObject({
+      voice: 'echo', speed: 1.15, turnDetectionEagerness: 'low', interruptResponse: false, noiseReduction: 'near_field',
+    });
 
     // Installed Windows 910118cc8 sends x-jarvis-voice-scope: windows with User-Agent: node on bare /voice connect AND reconnect,
     // even when the owner session has a neutral deviceLabel with no Windows hint.

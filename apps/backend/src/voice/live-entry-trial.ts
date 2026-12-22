@@ -12,7 +12,13 @@ import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live
 import { lookupEnd, type LiveBounds, type LiveCallGrant, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
-import { parseStoredVoiceSettings, VOICE_SETTINGS_STORAGE_KEY, type VoiceLiveOverrides, type VoiceLiveServerOptions } from './settings.js';
+import {
+  liveOverridesFor,
+  parseStoredVoiceSettings,
+  VOICE_SETTINGS_STORAGE_KEY,
+  type VoiceLiveOverrides,
+  type VoiceLiveServerOptions,
+} from './settings.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
@@ -132,10 +138,11 @@ interface SpokenRequest {
   readonly messageId: string;
 }
 
-/** This device's saved Live preferences. An unreadable store gives the service defaults for this call and is logged. */
+/** The saved Live preferences this device uses. An unreadable store gives the service defaults and is logged. */
 async function readLivePreferences(app: LiveTrialApp, origin: LiveCallGrant['origin']): Promise<VoiceLiveOverrides> {
   try {
-    return parseStoredVoiceSettings(await app.settingsStore?.readInternal?.(VOICE_SETTINGS_STORAGE_KEY))[origin].live ?? {};
+    const stored = parseStoredVoiceSettings(await app.settingsStore?.readInternal?.(VOICE_SETTINGS_STORAGE_KEY));
+    return liveOverridesFor(stored, origin);
   } catch {
     app.log.warn({ failure: 'live_settings_unreadable' }, 'voice.live_entry.failed');
     return {};

@@ -5446,7 +5446,17 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const chosen = { voiceModel: 'live', live: { voice: 'marin', reasoningEffort: 'high', verbosity: 'low' } };
     const responsesOf = (session: Record<string, unknown>) => (session.delegation as { responses: Record<string, unknown> }).responses;
 
-    it('sends the calling device its own choices, and another device the unchanged default body', async () => {
+    it('sends the shared choices with a call from either device', async () => {
+      const { store } = preferences({ shared: chosen });
+      for (const scope of ['windows', 'iphone'] as const) {
+        const { service } = await startTrialCall({ scope, settingsStore: store, modelCatalogue });
+        const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
+        expect(session.audio).toEqual({ output: { voice: 'marin' } });
+        expect(responsesOf(session)).toMatchObject({ reasoning: { effort: 'high' }, text: { verbosity: 'low' } });
+      }
+    });
+
+    it('keeps an earlier device-only choice on that device, and leaves the other on the unchanged default body', async () => {
       const { store } = preferences({ windows: chosen, iphone: { voiceModel: 'live' } });
 
       const windows = await startTrialCall({ scope: 'windows', settingsStore: store, modelCatalogue });

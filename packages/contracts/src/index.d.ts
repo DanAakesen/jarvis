@@ -970,7 +970,7 @@ export interface VoiceLiveVoiceOption {
   readonly detail: string | null;
 }
 
-/** One device's GPT-Live preferences, independent of the Realtime fields. `null` leaves the service default. */
+/** The GPT-Live preferences in effect for a device, independent of the Realtime fields. `null` leaves the service default. */
 export interface VoiceLivePreferences {
   readonly voice: string;
   readonly startupGreetingEnabled: boolean;

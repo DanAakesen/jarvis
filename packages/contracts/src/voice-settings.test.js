@@ -239,7 +239,7 @@ describe('voice settings contracts', () => {
     assert.equal(isVoiceSettingsPatch({ expectedRevision: VALID_REVISION, voiceModel: 'live' }), false);
   });
 
-  it('adds per-device GPT-Live preferences to the opt-in v4 contract only', () => {
+  it('adds GPT-Live preferences to the opt-in v4 contract only', () => {
     const v3 = {
       revision: VALID_REVISION,
       scope: 'iphone',

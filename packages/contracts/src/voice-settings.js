@@ -50,17 +50,17 @@ export const voiceDefaultWindowsEnglishStyle = 'british_masculine';
 const voiceEnglishStyleSet = new Set(voiceEnglishStyleOptions);
 
 /**
- * Which model starts the next Voice session, chosen per device on `?scope=windows|iphone&version=3`.
+ * Which model starts the next Voice session, read and set on `?scope=windows|iphone&version=3`.
  * `realtime` is GPT-Realtime 2.1 on `/voice` and stays the default; `live` is GPT-Live 1.2 on `/voice/live`, offered only
- * while the backend reports it available. The choice is stored per scope and never inherited from `shared`.
+ * while the backend reports it available. iPhone and Windows share one choice.
  */
 export const voiceModelOptions = Object.freeze(['realtime', 'live']);
 export const voiceDefaultModel = 'realtime';
 const voiceModelSet = new Set(voiceModelOptions);
 
 /**
- * GPT-Live 1.2 (`/voice/live`) per-device preferences on `?scope=windows|iphone&version=4`, separate from the Realtime fields above and
- * applied when the next Live call starts. Azure's GPT-Live documentation names only the voice `marin`, and a voice the service refuses
+ * GPT-Live 1.2 (`/voice/live`) preferences on `?scope=windows|iphone&version=4`, shared by iPhone and Windows, separate from the
+ * Realtime fields above and applied when the next Live call starts. Azure's GPT-Live documentation names only the voice `marin`, and a voice the service refuses
  * fails the whole call, so add another name only once a real Azure Live session has accepted it.
  */
 export const voiceLiveVoiceOptions = Object.freeze([Object.freeze({ id: 'marin', label: 'Marin', detail: null })]);

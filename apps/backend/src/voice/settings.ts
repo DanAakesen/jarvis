@@ -68,7 +68,7 @@ export interface VoiceScopeOverrides {
   englishStyle?: VoiceEnglishStyle;
   /** An earlier per-device choice (`windows`, `iphone`), read only until `StoredVoiceSettings.voiceModel` replaces it. */
   voiceModel?: VoiceModel;
-  /** GPT-Live preferences, stored per device and independent of the Realtime fields above. */
+  /** GPT-Live preferences, independent of the Realtime fields above. */
   live?: VoiceLiveOverrides;
 }
 
@@ -80,6 +80,7 @@ export interface VoiceLiveOverrides {
 }
 
 export interface StoredVoiceSettings {
+  /** Read by both devices. A `windows` or `iphone` value still wins until that setting is next changed. */
   shared: VoiceScopeOverrides;
   windows: VoiceScopeOverrides;
   iphone: VoiceScopeOverrides;
@@ -106,7 +107,7 @@ export interface ResolvedVoiceSettings {
   readonly voiceModel: VoiceModel;
   /** False only while Windows and iPhone still hold different earlier choices. */
   readonly voiceModelShared: boolean;
-  /** The device's effective GPT-Live preferences; the defaults for shared. */
+  /** The scope's effective GPT-Live preferences. */
   readonly live: VoiceLivePreferences;
   /** Strict six-field Voice v1 response. */
   readonly response: VoiceSettingsResponse;
@@ -148,7 +149,7 @@ function sanitizeOverrides(value: unknown, scope: VoiceSettingsScope): VoiceScop
   if (typeof obj.interruptResponse === 'boolean') out.interruptResponse = obj.interruptResponse;
   if (scope === 'windows' && isVoiceEnglishStyle(obj.englishStyle)) out.englishStyle = obj.englishStyle;
   if (scope !== 'shared' && isVoiceModel(obj.voiceModel)) out.voiceModel = obj.voiceModel;
-  const live = scope !== 'shared' ? sanitizeLive(obj.live) : undefined;
+  const live = sanitizeLive(obj.live);
   if (live) out.live = live;
   return out;
 }
@@ -227,6 +228,10 @@ function resolveField<K extends keyof VoiceScopeOverrides, V>(
   return options?.scopeDefault !== undefined ? options.scopeDefault : defaultValue;
 }
 
+export function liveOverridesFor(stored: StoredVoiceSettings, scope: VoiceSettingsScope): VoiceLiveOverrides {
+  return { ...stored.shared.live, ...(scope === 'shared' ? {} : stored[scope].live) };
+}
+
 export function resolveVoiceSettings(
   stored: StoredVoiceSettings,
   scope: VoiceSettingsScope,
@@ -262,13 +267,13 @@ export function resolveVoiceSettings(
     stored.voiceModel ?? stored[device].voiceModel ?? voiceDefaultModel;
   const voiceModel: VoiceModel = scope === 'shared' ? voiceDefaultModel : deviceModel(scope);
   const voiceModelShared = deviceModel('windows') === deviceModel('iphone');
-  // Live preferences are per device and never inherited from shared or from the Realtime fields.
-  const liveOverrides = scope === 'shared' ? undefined : stored[scope].live;
+  // The Live profile never inherits from the Realtime fields.
+  const liveOverrides = liveOverridesFor(stored, scope);
   const live: VoiceLivePreferences = {
-    voice: liveOverrides?.voice ?? voiceLiveDefaultVoice,
-    startupGreetingEnabled: liveOverrides?.startupGreetingEnabled ?? false,
-    reasoningEffort: liveOverrides?.reasoningEffort ?? null,
-    verbosity: liveOverrides?.verbosity ?? null,
+    voice: liveOverrides.voice ?? voiceLiveDefaultVoice,
+    startupGreetingEnabled: liveOverrides.startupGreetingEnabled ?? false,
+    reasoningEffort: liveOverrides.reasoningEffort ?? null,
+    verbosity: liveOverrides.verbosity ?? null,
   };
   const effective: EffectiveVoiceSettings = {
     voice,
@@ -484,6 +489,45 @@ function applyScopePatch(current: VoiceScopeOverrides, patch: VoiceSettingsPatch
   return next;
 }
 
+/** Preferences Windows and iPhone share. Microphone noise reduction and the Windows delivery style stay per device. */
+const SHARED_KEYS = ['voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse'] as const;
+
+function withoutPatched(current: VoiceScopeOverrides, patch: VoiceSettingsPatchV4): VoiceScopeOverrides {
+  const next: VoiceScopeOverrides = { ...current };
+  for (const key of SHARED_KEYS) if (Object.hasOwn(patch, key)) delete next[key];
+  if (patch.live !== undefined && next.live !== undefined) {
+    const patched = Object.keys(patch.live);
+    const live = sanitizeLive(Object.fromEntries(Object.entries(next.live).filter(([key]) => !patched.includes(key))));
+    if (live) next.live = live;
+    else delete next.live;
+  }
+  return next;
+}
+
+/**
+ * A device's change to a shared preference moves it to the shared profile and drops both devices' own values, so there
+ * is one value to read; `null` removes it everywhere. Settings the patch does not name stay exactly where they were.
+ */
+function applyDevicePatch(
+  stored: StoredVoiceSettings,
+  device: 'windows' | 'iphone',
+  patch: VoiceSettingsPatchV4,
+): StoredVoiceSettings {
+  const { noiseReduction, englishStyle, ...sharedPatch } = patch;
+  const next: StoredVoiceSettings = {
+    ...stored,
+    shared: applyScopePatch(stored.shared, sharedPatch),
+    windows: withoutPatched(stored.windows, patch),
+    iphone: withoutPatched(stored.iphone, patch),
+  };
+  next[device] = applyScopePatch(next[device], {
+    expectedRevision: patch.expectedRevision,
+    ...(noiseReduction !== undefined ? { noiseReduction } : {}),
+    ...(englishStyle !== undefined ? { englishStyle } : {}),
+  });
+  return next;
+}
+
 function isOwner(request: FastifyRequest, app: FastifyInstance): boolean {
   const caller = request.principal?.objectId;
   return typeof caller === 'string' && caller.toLowerCase() === app.ownerObjectId.toLowerCase();
@@ -656,10 +700,9 @@ export function registerVoiceSettingsRoutes(
         outcome = { status: 422, current: present(version, currentResolved, server), setting: unavailableSetting };
       } else {
         const scoped: StoredVoiceSettings = {
-          ...currentStored,
-          shared: scope === 'shared' ? applyScopePatch(currentStored.shared, body) : { ...currentStored.shared },
-          windows: scope === 'windows' ? applyScopePatch(currentStored.windows, body) : { ...currentStored.windows },
-          iphone: scope === 'iphone' ? applyScopePatch(currentStored.iphone, body) : { ...currentStored.iphone },
+          ...(scope === 'shared'
+            ? { ...currentStored, shared: applyScopePatch(currentStored.shared, body) }
+            : applyDevicePatch(currentStored, scope, body)),
           updatedAt: now().toISOString(),
         };
         const nextStored = body.voiceModel === undefined ? scoped : selectVoiceModel(scoped, body.voiceModel);
