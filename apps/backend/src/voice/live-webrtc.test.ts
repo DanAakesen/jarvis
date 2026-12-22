@@ -103,7 +103,8 @@ interface FakeLink extends LiveSidebandLink {
 
 type Mode = 'ok' | 'fail' | 'hold';
 
-function fakeFoundry(answerVideo: boolean) {
+// `true` answers the offer as a real answerer would (a send-only section received, receive-only), `false` rejects video.
+function fakeFoundry(answerVideo: boolean | ((offer: string) => string)) {
   const creates: Array<{ session: Record<string, unknown>; sdpOffer: string; signal: AbortSignal }> = [];
   const links: FakeLink[] = [];
   const createHeld: Array<{ release: () => void }> = [];
@@ -118,7 +119,9 @@ function fakeFoundry(answerVideo: boolean) {
       sequence += 1;
       const answer = {
         sessionId: `fs-${sequence}`,
-        sdpAnswer: request.sdpOffer.replace(/^m=video \d+/mu, answerVideo ? 'm=video 9' : 'm=video 0'),
+        sdpAnswer: typeof answerVideo === 'function'
+          ? answerVideo(request.sdpOffer)
+          : request.sdpOffer.replace(/^m=video \d+/mu, answerVideo ? 'm=video 9' : 'm=video 0').replace(/^a=sendonly(?=\r?$)/gmu, 'a=recvonly'),
       };
       if (mode === 'fail') return Promise.reject(new Error('create failed'));
       if (mode === 'hold') return new Promise(resolve => createHeld.push({ release: () => resolve(answer) }));
@@ -168,7 +171,7 @@ interface RigOptions {
   readonly video?: readonly LiveShareSource[];
   readonly dependents?: Partial<Record<LiveShareSource, readonly string[]>>;
   readonly bounds?: Partial<LiveBounds>;
-  readonly answerVideo?: boolean;
+  readonly answerVideo?: boolean | ((offer: string) => string);
   readonly retainOn?: ReadonlySet<LiveEndReason>;
   readonly continuation?: 'session' | 'delegation';
   readonly grantId?: string;
@@ -423,6 +426,33 @@ describe('Foundry Live WebRTC transport broker (offline)', () => {
     expect(await rejected.ready(AUDIO_VIDEO)).toMatchObject({ video: false });
     expect(rejected.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_negotiated' });
     expect(rejected.deviceOf('jarvis.live.share.revoke')).toMatchObject([{ source: 'camera', reason: 'video_not_negotiated' }]);
+  });
+
+  it('counts video only when the answer receives it: a nonzero port can still be sendonly or inactive', async () => {
+    const offered = 'm=video 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=sendonly';
+    const answering = (video: string, session = '') => (offer: string) =>
+      offer.replace('t=0 0', `t=0 0${session}`).replace(offered, video);
+    const port9 = 'm=video 9 UDP/TLS/RTP/SAVPF 111';
+    const cases = [
+      ['recvonly', answering(`${port9}\r\na=recvonly`), true],
+      ['sendrecv', answering(port9), true],
+      ['recvonly', answering(`${port9}\r\na=recvonly`, '\r\na=inactive'), true],
+      ['inactive', answering(port9, '\r\na=inactive'), false],
+      ['inactive', answering(`${port9}\r\na=inactive`), false],
+      ['sendonly', answering(`${port9}\r\na=sendonly`), false],
+      ['rejected', answering('m=video 0 UDP/TLS/RTP/SAVPF 111\r\na=recvonly'), false],
+      ['missing', () => AUDIO, false],
+    ] as const;
+    for (const [videoDirection, answerVideo, video] of cases) {
+      const r = rig({ answerVideo });
+      const result = await r.transport.connect({ sdp: AUDIO_IDLE_VIDEO, share: 'camera' });
+      expect(result, videoDirection).toMatchObject({ status: 'ready', video, videoDirection });
+      expect(r.transport.snapshot(), videoDirection).toMatchObject({ phase: 'live', sharing: video ? ['camera'] : [] });
+      expect(r.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' }), videoDirection)
+        .toMatchObject(video ? { status: 'applied' } : { status: 'rejected', reason: 'video_not_negotiated' });
+    }
+    // An audio offer has no video verdict to report.
+    expect(await rig().transport.connect({ sdp: AUDIO })).not.toHaveProperty('videoDirection');
   });
 
   it('takes what Dan declares on an offer as his consent for that offer only: shared from ready, resumable, and gone with a stop, a revoke, a new offer or the end', async () => {
