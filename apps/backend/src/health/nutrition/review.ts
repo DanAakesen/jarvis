@@ -32,7 +32,7 @@ const food = z.object({
 const changes = z.object(fields).partial().strict().refine(value => Object.keys(value).length > 0);
 export const mealDatesSchema = z.array(z.iso.date()).min(1).max(7).refine(dates => new Set(dates).size === dates.length);
 export const foodReviewSchema = z.object({ change: z.discriminatedUnion('operation', [
-  z.object({ operation: z.literal('log_estimate'), food }).strict(),
+  z.object({ operation: z.literal('log_estimate'), food, mealDates: mealDatesSchema.optional() }).strict(),
   z.object({ operation: z.literal('confirm_estimate'), mealDates: mealDatesSchema.optional() }).strict(),
   z.object({ operation: z.literal('lookup_components'), components: foodLookupComponents }).strict(),
   z.object({ operation: z.literal('correct'), ...target, changes }).strict(),
