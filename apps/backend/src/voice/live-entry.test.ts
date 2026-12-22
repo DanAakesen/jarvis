@@ -5516,11 +5516,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     hear('What is this?', 27_000);
     say('That is a mug.', 28_000);
     await settle();
-    expect(lines().slice(8)).toEqual(['jarvis/gpt-live-1.2: That is a mug.']);
+    expect(lines().slice(8)).toEqual(['dan/-: What is this?', 'jarvis/gpt-live-1.2: That is a mug.']);
     expect(provider.runs).toHaveLength(2);
   });
 
-  it('keeps a short reply to Dan\'s new question even where it matches a PI answer just given, and stores nothing of those words', async () => {
+  it('keeps a short reply to Dan\'s new question after it, even where it matches a PI answer just given', async () => {
     const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
     const say = (delta: string, at: number) =>
       service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
@@ -5554,12 +5554,29 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       'dan/-: Is the dentist booked?',
       'jarvis/pi: Yes, it is on your calendar.',
       'jarvis/gpt-live-1.2: The dentist is all set.',
+      'dan/-: Is the door closed?',
       'jarvis/gpt-live-1.2: Yes.',
       'dan/-: And the light bill?',
       'jarvis/pi: Your light bill reminder is on for Friday.',
+      'dan/-: Is the lamp on or off?',
       'jarvis/gpt-live-1.2: On.',
     ]);
     expect(provider.runs).toHaveLength(2);
+  });
+
+  it('stores the sentence Dan is saying at End as one message, with the words that arrive after it', async () => {
+    const { service, store, device, sessionId } = await startTrialCall();
+    const hear = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    hear('Remind me to ', 1_000);
+    await quiet(200);
+    device.end();
+    await quiet(200);
+    hear('call Mum.', 1_800);
+    service.closeSession(sessionId, 'close_requested');
+    await until(() => store.messages.length > 0, 'his words stored');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual(['dan: Remind me to call Mum.']);
   });
 
   it('keeps what Jarvis was saying when the call ends, and takes nothing that arrives after', async () => {
@@ -5576,6 +5593,72 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(store.messages.map(message => message.text)).toEqual(['The screen shows a build error']);
     // The conversation may already be closed by then; the real store refuses the write without this.
     expect(inputs[0]).toMatchObject({ role: 'jarvis', allowEndedSession: true });
+  });
+
+  it('keeps two short exchanges with no tool in History: each side once, in order, and repeated words as said', async () => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const emit = (side: 'input' | 'output', delta: string, at: number) =>
+      service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta, start_ms: at, end_ms: at + 800 });
+    emit('input', 'Good ', 1_000);
+    emit('input', 'morning.', 1_800);
+    emit('output', 'Morning, Dan.', 3_000);
+    emit('input', 'Thank you, ', 5_000);
+    emit('input', 'thank you.', 5_800);
+    emit('input', 'thank you.', 5_800); // the same fragment delivered twice
+    emit('output', 'Any time.', 7_000);
+    await quiet(200);
+    device.end();
+    await until(() => store.ended.length === 1, 'the conversation to end');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
+      'dan/-: Good morning.',
+      'jarvis/gpt-live-1.2: Morning, Dan.',
+      'dan/-: Thank you, thank you.',
+      'jarvis/gpt-live-1.2: Any time.',
+    ]);
+    expect(provider.runs).toEqual([]);
+  });
+
+  it('stores a delegated request once, among ordinary talk and ahead of what Dan types after it', async () => {
+    const { service, store, provider, device, sessionId, commentary } = await startTrialCall();
+    const emit = (side: 'input' | 'output', delta: string, at: number) =>
+      service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta, start_ms: at, end_ms: at + 800 });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    emit('input', 'Hello there.', 500);
+    emit('output', 'Hi.', 2_000);
+    emit('input', 'What is on ', 4_000);
+    emit('input', 'my calendar?', 4_800);
+    service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 6_000, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+    emit('output', 'Let me check.', 6_100);
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Nothing today.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    emit('input', 'Great, thanks.', 9_000);
+    await quiet(200);
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the typed turn');
+    provider.runs[1]!.finish('Also nothing.');
+    await until(() => commentary().length === 1, 'the typed answer written to Foundry');
+    device.end();
+    await until(() => store.ended.length === 1, 'the conversation to end');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
+      'dan/-: Hello there.',
+      'jarvis/gpt-live-1.2: Hi.',
+      'dan/-: What is on my calendar?',
+      'jarvis/gpt-live-1.2: Let me check.',
+      'jarvis/pi: Nothing today.',
+      'dan/-: Great, thanks.',
+      'dan/-: And tomorrow?',
+      'jarvis/-: Also nothing.',
+    ]);
+    // PI's turn and its stored answer are tied to the one stored copy of the request, with the words it was given.
+    const request = store.messages.find(message => message.text === 'What is on my calendar?')!;
+    expect(provider.runs[0]).toMatchObject({ messageId: request.id, text: request.text });
+    expect(store.messages.find(message => message.model === 'pi')).toMatchObject({ replyToTurnId: request.id });
+    expect(provider.runs).toHaveLength(2);
   });
 
   it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {
@@ -5605,7 +5688,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'degraded');
     }
     // Stored at the loss itself: the manual clock has not moved, so no quiet timer fired and the host has not given up yet.
-    await until(() => store.messages.length === 4, 'the open reply stored at the loss');
+    await until(() => store.messages.length === 5, 'the open reply stored at the loss');
     expect(device.of('jarvis.live.ended')).toEqual([]);
     if (loss === 'sideband_lost') {
       for (let i = 0; i < 3; i += 1) service.failNextAttach(503);
@@ -5627,6 +5710,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       'dan/-: Is the dentist booked?',
       'jarvis/-: Yes, it is on your calendar.',
       'jarvis/gpt-live-1.2: The dentist is all set.',
+      'dan/-: Is the door closed?',
       'jarvis/gpt-live-1.2: Yes.',
     ]);
     const replies = inputs.filter(input => input.sourceItemId?.startsWith('live-speech:'));
@@ -5979,7 +6063,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes one as a PI answer only where it repeats it', async () => {
     const clock = manualClock();
     const said: Array<{ text: string; voicesAnswer: boolean }> = [];
-    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push({ text: speech.text, voicesAnswer: speech.voices !== undefined }) });
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push({ text: speech.text, voicesAnswer: speech.voices !== undefined }), heard: async () => 'his' });
     const jarvis = (delta: string, start_ms: number) => replies.observe({ type: 'session.output_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
     const dan = (delta: string, start_ms: number) => replies.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
     const answer = () => replies.answered('Rain after noon. Take the blue umbrella.', async () => true);
@@ -5995,6 +6079,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     dan('What about Friday?', 4_700);
     jarvis(' sure.', 5_100);
     replies.observe({ type: 'session.delegation.created', offset_ms: 5_800 }); // his request came over it
+    // It is cut, and follows the message he started before it.
+    await expect(replies.claim(4_000, 5_800, 'Stop.What about Friday?')).resolves.toBe('his');
     expect(said.map(entry => entry.text)).toEqual(['First thought.', 'After a pause.', 'Okay, sure.']);
 
     answer();
@@ -6026,7 +6112,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   it('takes speech after new words from Dan as a reply to him: after one word only three still repeat PI, after more none do', async () => {
     const clock = manualClock();
     const said: Array<[string, boolean]> = [];
-    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push([speech.text, speech.voices !== undefined]) });
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push([speech.text, speech.voices !== undefined]), heard: async () => 'his' });
     const fragment = (side: 'input' | 'output', delta: string, start_ms: number) =>
       replies.observe({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms: start_ms + 500 });
     const jarvis = (delta: string, start_ms: number) => fragment('output', delta, start_ms);

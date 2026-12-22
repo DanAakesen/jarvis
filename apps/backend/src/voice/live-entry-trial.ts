@@ -65,18 +65,19 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *
  * A SPOKEN `ask_jarvis`. In Live the audio goes from the device straight to Foundry and the backend never hears it, so Dan's words are
  * the provider's own input transcript read from the call's sideband (`live-spoken-words.ts`, rule G1) and nothing else; the model's
- * paraphrase of the request is never used. The words are stored once as Dan's message (the shared `addMessage`, as Realtime does),
- * pinned to the stop in view, and reach the same executor with that message id. With no transcript on the session the model is
- * told speech recognition is unavailable; with no words attributable to the delegation, to repeat. PI's confirmed answer to that
- * request is stored once, after it, as a Jarvis message with `model: 'pi'` and `replyToTurnId` set to Dan's message (what Chat stores
- * for PI's reply), only while the job is still current: a lookup Dan stopped, a turn that was superseded, a failure and a call that
- * ended leave no answer. It is PI's result, not a transcript. Typed Send is unchanged (its answer is stored by the host).
+ * paraphrase of the request is never used. The words are in History once as Dan's message (the message already stored for exactly them,
+ * below, or else one written for the request), pinned to the stop in view, and reach the same executor with that message id. With no
+ * transcript on the session the model is told speech recognition is unavailable; with no words attributable to the delegation, to
+ * repeat. PI's confirmed answer to that request is stored once, after it, as a Jarvis message with `model: 'pi'` and `replyToTurnId`
+ * set to Dan's message (what Chat stores for PI's reply), only while the job is still current: a lookup Dan stopped, a turn that was
+ * superseded, a failure and a call that ended leave no answer. It is PI's result, not a transcript. Typed Send stores its own message
+ * and answer (the host); what was said before it is written first.
  *
- * What Jarvis SAID (`live-spoken-replies.ts`): the provider's transcript of the model's own speech is stored as Jarvis messages with
- * the Live deployment as `model`, as Realtime stores its spoken replies, so a description of the camera or screen reaches Chat.
- * It is what the provider generated, never proof Dan heard it, so it is never marked heard or interrupted, starts no PI turn and
- * sends no push. Speech that repeats a PI answer word for word is not stored a second time; anything else is kept. No audio, video
- * or picture is stored, and no instruction changes.
+ * What was SAID (`live-spoken-replies.ts`): the provider's transcripts of both sides are stored as messages, in the order they started:
+ * Dan's as his messages whether or not they ask for anything, the model's as Jarvis messages with the Live deployment as `model`, as
+ * Realtime stores its spoken turns. Jarvis's is what the provider generated, never proof Dan heard it, so it is never marked heard or
+ * interrupted. Speech that repeats a PI answer word for word is not stored a second time; anything else is kept. Storing speech starts
+ * no PI turn and no action and sends no push. No audio, video or picture is stored, and no instruction changes.
  * Joins stay off and Realtime stays separate. The Foundry credential scope is the one Microsoft Learn names for GPT-Live
  * (`https://cognitiveservices.azure.com/.default`), not Realtime's; it, the endpoint shape (T1, T2), the account host derived from
  * the project endpoint and the transcript rule are unverified against a live service.
@@ -236,8 +237,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
   };
   const transcript = createLiveSpokenWords();
-  // Jarvis's messages, PI's answers and the model's speech, are written one after another and never on the audio path: the model gets
-  // a result as soon as the executor settles. Dan's next spoken message waits for them, so History keeps the order of the call.
+  // Messages, Dan's and Jarvis's, are written one after another and never on the audio path: the model gets a result as soon as the
+  // executor settles. A delegated request the call has not stored yet waits for them, so History keeps the order of the call.
   let writes: Promise<unknown> = Promise.resolve();
   const failureName = (error: unknown) => (error instanceof Error ? error.name.replace(/[^A-Za-z0-9_]/gu, '').slice(0, 60) || 'Error' : 'unknown');
   // PI's confirmed answer to a spoken request, stored once per delegation. A delegation is tried once, so an uncertain failure can
@@ -308,14 +309,55 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       }
     });
   };
-  const replies = createLiveSpokenReplies({ clock: speech.clock, emit: storeSpeech });
+  // Dan's own speech, as the provider transcribed it, whether or not it asks for anything. It is stored as his words and nothing
+  // else: no PI turn, action or push follows from it. Resolves with the message id, or nothing when it could not be stored.
+  let heardMessages = 0;
+  const storeHeard = (text: string): Promise<string | undefined> => {
+    heardMessages += 1;
+    const sequence = heardMessages;
+    if (sequence > MAX_LIVE_SPEECH_MESSAGES) {
+      if (sequence === MAX_LIVE_SPEECH_MESSAGES + 1) app.log.warn({ outcome: 'limit', stage: 'heard' }, 'voice.live_entry.speech_stored');
+      return Promise.resolve(undefined);
+    }
+    const write = writes.then(async () => {
+      try {
+        const message = await context.store.addMessage({
+          sessionId: context.grant.jarvisSessionId,
+          role: 'dan',
+          text,
+          model: null,
+          sourceItemId: `live-spoken:${createHash('sha256').update(`${context.grant.grantId}:heard:${sequence}`).digest('hex')}`,
+          allowEndedSession: true,
+        });
+        if (!message) throw new Error('live_trial_heard_not_stored');
+        app.log.info({ outcome: 'stored', stage: 'heard' }, 'voice.live_entry.speech_stored');
+        app.nowEventHub.publish({ type: 'refresh' });
+        return message.id;
+      } catch (error) {
+        app.log.warn({ outcome: 'failed', stage: 'heard', failure: failureName(error) }, 'voice.live_entry.speech_stored');
+        return undefined;
+      }
+    });
+    writes = write;
+    return write;
+  };
+  const replies = createLiveSpokenReplies({ clock: speech.clock, emit: storeSpeech, heard: storeHeard });
   context.signal.addEventListener('abort', () => { replies.end(); }, { once: true });
   if (context.signal.aborted) replies.end();
   // One stored message per delegation: a second call of the same utterance, or a concurrent one, shares the first write.
   const spoken = new Map<string, Promise<SpokenRequest>>();
   const storeSpoken = (delegationId: string, text: string): Promise<SpokenRequest> => {
     const view = context.acceptRequest();
+    // When History already takes exactly these words as a message of Dan's, that message is the request: never a second copy.
+    const span = transcript.window(delegationId);
+    const claimed = span && replies.claim(span.from, span.at, text);
     const pending = (async (): Promise<SpokenRequest> => {
+      const held = await claimed;
+      if (held !== undefined) {
+        context.signal.throwIfAborted();
+        context.anchorRequest(held, view);
+        return { text, messageId: held };
+      }
       await writes;
       const message = await context.store.addMessage({
         sessionId: context.grant.jarvisSessionId,
@@ -354,6 +396,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       if (tool === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(identity.delegationId ?? identity.callId);
     },
     observeProvider: event => { transcript.observe(event); replies.observe(event); diagnostics.provider(event); },
+    // A typed message follows what was said before it.
+    beforeTypedSave: () => { replies.flush(); return writes; },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;
       const stored = spoken.get(delegationId);

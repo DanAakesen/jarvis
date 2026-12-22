@@ -255,6 +255,8 @@ LiveTransportOptions,
    * further, and it cannot change what the transport or the client sees.
    */
   readonly onLifecycle?: (event: LiveLifecycleEvent) => void;
+  /** Awaited before a typed message of this call is saved, so what was said before it is in History first. */
+  readonly beforeTypedSave?: () => Promise<unknown>;
 };
 
 export interface LiveEntryBindContext {
@@ -268,8 +270,9 @@ export interface LiveEntryBindContext {
    * The hooks for a spoken owner message. Call `acceptRequest()` when the request is accepted, before any await of its own storage,
    * and keep the opaque view for that request only. Where the join owner's storage CREATES Dan's message (never for one it found
    * already stored or one that failed), call `anchorRequest(messageId, view)` right after that write and before the words reach a
-   * tool. The shared `WorkContext` binds the view to the message and keeps the first pin; with no view nothing is pinned and the
-   * message stays unknown. The entry itself takes no view for speech, because the broker has no utterance-start hook.
+   * tool; a message this grant stored from its own transcript and that the request then takes is anchored the same way. The shared
+   * `WorkContext` binds the view to the message and keeps the first pin; with no view nothing is pinned and the message stays
+   * unknown. The entry itself takes no view for speech, because the broker has no utterance-start hook.
    */
   readonly acceptRequest: () => RequestView | undefined;
   readonly anchorRequest: (messageId: string, view: RequestView | undefined) => RequestPin | 'no_view';
@@ -643,6 +646,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // The view taken when a typed frame arrived, for the one `persist` the broker calls synchronously inside that `receive`. It is
     // spent there, before any await, so it belongs to that request only and a later write can never reuse it.
     let accepting: { readonly id: string; readonly view: RequestView } | undefined;
+    let beforeTypedSave: LiveEntryBindings['beforeTypedSave'];
 
     const acceptRequest = (): RequestView | undefined => connection.workContext?.acceptRequest(ownerKey);
     const anchorRequest = (messageId: string, view: RequestView | undefined): RequestPin | 'no_view' => {
@@ -706,6 +710,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ outcome: 'context' }, 'voice.live_entry.typed_refused');
         return { refused: 'conflict' };
       }
+      if (beforeTypedSave) await beforeTypedSave();
       const result = await saveVoicePress(store, {
         owner: ownerKey,
         id: turn.clientMessageId,
@@ -1174,7 +1179,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, ...transportBindings } = bindings;
+        beforeTypedSave = saidFirst;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
         // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
         const sideband: LiveSidebandPort = {
