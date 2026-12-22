@@ -16,8 +16,9 @@ public struct VoiceVideoPreviewPosition: Equatable, Sendable {
 }
 
 /// The preview's size and the bounds it is dragged within: between the top of the stage and the control row (or the
-/// typed composer above the keyboard), inside the side margins. It is 3:4 and large, and shrinks only when the room
-/// does, down to what its buttons need.
+/// typed composer above the keyboard), inside the side margins. It is large, and shrinks only when the room does, down
+/// to what its buttons need. It is 3:4 unless the picture it draws whole has a shape of its own, which it then takes
+/// inside that box, so there is never an empty strip beside the picture.
 public struct VoiceVideoPreviewLayout: Equatable, Sendable {
     public static let preferredWidth = 198.0
     /// Three 44 pt buttons lie side by side along the bottom.
@@ -27,21 +28,35 @@ public struct VoiceVideoPreviewLayout: Equatable, Sendable {
     public static let sideMargin = 12.0
     public static let topMargin = 6.0
 
+    /// What is dragged and holds the buttons. It is wider or taller than the picture only when the picture is smaller
+    /// than the buttons need.
     public let width: Double
     public let height: Double
+    public let pictureWidth: Double
+    public let pictureHeight: Double
     private let areaWidth: Double
     private let areaHeight: Double
     private let bottomClearance: Double
 
-    public init(areaWidth: Double, areaHeight: Double, bottomClearance: Double) {
+    /// `pictureAspect` is width over height.
+    public init(areaWidth: Double, areaHeight: Double, bottomClearance: Double, pictureAspect: Double? = nil) {
         self.areaWidth = areaWidth
         self.areaHeight = areaHeight
         self.bottomClearance = bottomClearance
         let roomWidth = max(0, areaWidth - 2 * Self.sideMargin)
         let roomHeight = max(0, areaHeight - bottomClearance - Self.topMargin)
         let fitted = min(Self.preferredWidth, roomWidth, roomHeight * 3 / 4)
-        width = max(fitted, min(Self.minimumWidth, roomWidth))
-        height = min(width * 4 / 3, max(roomHeight, Self.minimumHeight))
+        let boxWidth = max(fitted, min(Self.minimumWidth, roomWidth))
+        let boxHeight = min(boxWidth * 4 / 3, max(roomHeight, Self.minimumHeight))
+        if let pictureAspect, pictureAspect > 0 {
+            pictureWidth = min(boxWidth, boxHeight * pictureAspect)
+            pictureHeight = pictureWidth / pictureAspect
+        } else {
+            pictureWidth = boxWidth
+            pictureHeight = boxHeight
+        }
+        width = max(pictureWidth, min(Self.minimumWidth, roomWidth))
+        height = max(pictureHeight, min(Self.minimumHeight, boxHeight))
     }
 
     private var minX: Double { Self.sideMargin + width / 2 }

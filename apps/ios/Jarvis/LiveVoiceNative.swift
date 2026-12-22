@@ -12,7 +12,7 @@ import UIKit
 @MainActor
 protocol LiveCameraFeed: AnyObject {
     var canFlipCamera: Bool { get }
-    func makeCameraPreview() -> UIView
+    func makeCameraPreview(onPictureSize: @escaping @MainActor (CGSize) -> Void) -> UIView
     func releaseCameraPreview(_ view: UIView)
     func flipCamera()
 }
@@ -22,10 +22,13 @@ extension LiveNativeMedia: LiveCameraFeed {}
 /// The picture that is being sent in this call. Give it `.id(ObjectIdentifier(feed))`: a new call has a new feed.
 struct LiveCameraPreview: UIViewRepresentable {
     let feed: any LiveCameraFeed
+    var onPictureSize: @MainActor (CGSize) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(feed: feed) }
 
-    func makeUIView(context: Context) -> UIView { context.coordinator.feed.makeCameraPreview() }
+    func makeUIView(context: Context) -> UIView {
+        context.coordinator.feed.makeCameraPreview(onPictureSize: onPictureSize)
+    }
 
     func updateUIView(_ uiView: UIView, context: Context) {}
 

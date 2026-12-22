@@ -21,9 +21,10 @@ import WebRTC
 //
 // What this adapter decides, and what it leaves to the host:
 // - Audio. It puts the library in manual audio mode (`useManualAudio`) with the audio unit off until the broker's
-//   answer is applied, so connecting, a refused call and an early End never start the microphone. It never touches
-//   AVAudioSession itself; `LiveAudioHandoff` is where the host stops Voice's capture engine before the audio unit
-//   starts and takes the session back after it stopped.
+//   answer is applied, so connecting, a refused call and an early End never start the microphone. The one thing it
+//   does to AVAudioSession itself is move a bare iPhone from the earpiece to the loudspeaker; `LiveAudioHandoff` is
+//   where the host stops Voice's capture engine before the audio unit starts and takes the session back after it
+//   stopped.
 // - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
 //   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
 // - It does not decode data-channel messages, name provider events or decide what a speech segment is.
@@ -148,6 +149,8 @@ public final class LiveNativeMedia: LiveMedia {
     private var cameraCapturer: RTCCameraVideoCapturer?
     private var cameraPosition: AVCaptureDevice.Position
     private var previews: [RTCMTLVideoView] = []
+    // The views hold their delegate weakly.
+    private var previewSizes: [ObjectIdentifier: LivePreviewSize] = [:]
     private var screenSource: RTCVideoSource?
     private var screenTrack: RTCVideoTrack?
 
@@ -342,6 +345,7 @@ public final class LiveNativeMedia: LiveMedia {
         dataChannel = nil
         previews.forEach { cameraTrack?.remove($0) }
         previews.removeAll()
+        previewSizes.removeAll()
         cameraTrack = nil
         cameraSource = nil
         screenTrack = nil
@@ -432,11 +436,14 @@ public final class LiveNativeMedia: LiveMedia {
         run(capturer, choice)
     }
 
-    /// A view of the track being sent, drawn unmirrored so it shows what leaves the phone. Release it with
-    /// `releaseCameraPreview`.
-    public func makeCameraPreview() -> UIView {
+    /// A view of the track being sent, drawn unmirrored so it shows what leaves the phone. `onPictureSize` gets the size
+    /// of the picture it draws, turned upright. Release it with `releaseCameraPreview`.
+    public func makeCameraPreview(onPictureSize: @escaping @MainActor (CGSize) -> Void) -> UIView {
         let view = RTCMTLVideoView(frame: .zero)
         view.videoContentMode = .scaleAspectFit
+        let size = LivePreviewSize(report: onPictureSize)
+        view.delegate = size
+        previewSizes[ObjectIdentifier(view)] = size
         previews.append(view)
         cameraTrack?.add(view)
         return view
@@ -446,6 +453,7 @@ public final class LiveNativeMedia: LiveMedia {
         guard let view = view as? RTCMTLVideoView else { return }
         cameraTrack?.remove(view)
         previews.removeAll { $0 === view }
+        previewSizes[ObjectIdentifier(view)] = nil
     }
 
     private func startScreen(_ factory: RTCPeerConnectionFactory, _ sender: RTCRtpSender) {
@@ -567,6 +575,21 @@ private func statsRecord(_ statistics: RTCStatistics) -> LiveStatsRecord {
     return LiveStatsRecord(type: statistics.type, kind: kind, numbers: numbers)
 }
 
+/// Passes on the picture size a preview draws.
+private final class LivePreviewSize: NSObject, RTCVideoViewDelegate {
+    private let report: @MainActor (CGSize) -> Void
+
+    init(report: @escaping @MainActor (CGSize) -> Void) {
+        self.report = report
+    }
+
+    /// The library calls this on the main queue.
+    func videoView(_ videoView: any RTCVideoRenderer, didChangeVideoSize size: CGSize) {
+        let report = report
+        MainActor.assumeIsolated { report(size) }
+    }
+}
+
 /// Receives the library's delegate callbacks on its own threads and forwards them. It holds no call state of its own
 /// beyond whether the audio unit is running.
 final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate, RTCAudioSessionDelegate,
@@ -623,17 +646,35 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     }
 
     func audioSessionDidEndInterruption(_ session: RTCAudioSession, shouldResumeSession: Bool) {
+        if session.isAudioEnabled { preferLoudspeaker() }
         send(.audioInterruptionEnded(shouldResume: shouldResumeSession))
     }
 
     func audioSessionDidChangeRoute(
         _ session: RTCAudioSession, reason: AVAudioSession.RouteChangeReason, previousRoute: AVAudioSessionRouteDescription
     ) {
+        // The loudspeaker override ends with any route change, so unplugging headphones lands on the earpiece again.
+        if session.isAudioEnabled { preferLoudspeaker() }
         send(.audioRouteChanged(reason))
     }
 
     func audioSessionMediaServerTerminated(_ session: RTCAudioSession) { send(.audioMediaServicesLost) }
     func audioSessionMediaServerReset(_ session: RTCAudioSession) { send(.audioMediaServicesReset) }
+
+    /// WebRTC has just activated its voice-chat session and has not started the audio unit yet.
+    @objc(audioSession:didSetActive:)
+    func audioSession(_ session: RTCAudioSession, didSetActive active: Bool) {
+        if active { preferLoudspeaker() }
+    }
+
+    /// Voice chat puts a bare iPhone on the earpiece. Live has no speaker button, so it plays on the loudspeaker there,
+    /// as Realtime does. Only the earpiece is moved: headphones, AirPods and every other output keep the route.
+    private func preferLoudspeaker() {
+        let audio = AVAudioSession.sharedInstance()
+        guard audio.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) else { return }
+        try? audio.overrideOutputAudioPort(.speaker)
+    }
+
     func audioSessionDidStartPlayOrRecord(_ session: RTCAudioSession) { lock.withLock { audioRunning = true } }
     func audioSessionDidStopPlayOrRecord(_ session: RTCAudioSession) { lock.withLock { audioRunning = false } }
 }

@@ -49,6 +49,7 @@ struct VoiceScreenView: View {
     @State private var showsCameraScreen = false
     @State private var videoExpanded = false
     @State private var previewPosition = VoiceVideoPreviewPosition.topRight
+    @State private var previewAspect: Double?
     @State private var screenSharePickerToken = 0
     @State private var screenShareProblem: String?
     @State private var expandedWindow = false
@@ -122,6 +123,7 @@ struct VoiceScreenView: View {
                         area: size,
                         bottomClearance: controlsTopClearance(insets: insets, size: size),
                         position: $previewPosition,
+                        pictureAspect: $previewAspect,
                         // The expanded video's slot is hidden while the keyboard is up.
                         onExpand: {
                             typedFocused = false

@@ -60,6 +60,7 @@ private struct VoiceVideoPicture: View {
     let session: AVCaptureSession?
     let feed: (any LiveCameraFeed)?
     let isPaused: Bool
+    var onPictureSize: @MainActor (CGSize) -> Void = { _ in }
 
     @Environment(\.jarvisDesign) private var design
 
@@ -67,7 +68,7 @@ private struct VoiceVideoPicture: View {
         ZStack {
             design.palette.surfaceSunken
             if let feed {
-                LiveCameraPreview(feed: feed)
+                LiveCameraPreview(feed: feed, onPictureSize: onPictureSize)
                     .id(ObjectIdentifier(feed))
                     .allowsHitTesting(false)
             } else if let session {
@@ -97,6 +98,9 @@ struct VoiceVideoTile: View {
     let bottomClearance: CGFloat
     /// Owned by the screen, so the place is kept while the preview is expanded or hidden.
     @Binding var position: VoiceVideoPreviewPosition
+    /// Width over height of the picture a Live call sends. Owned by the screen, so the shape is known when the preview
+    /// comes back.
+    @Binding var pictureAspect: Double?
     let onExpand: () -> Void
     let onStop: () -> Void
     let onSwitch: () -> Void
@@ -108,8 +112,15 @@ struct VoiceVideoTile: View {
 
     private var layout: VoiceVideoPreviewLayout {
         VoiceVideoPreviewLayout(
-            areaWidth: Double(area.width), areaHeight: Double(area.height), bottomClearance: Double(bottomClearance)
+            areaWidth: Double(area.width), areaHeight: Double(area.height), bottomClearance: Double(bottomClearance),
+            // A Live picture is drawn whole, so the tile takes its shape. A Realtime preview fills the 3:4 tile.
+            pictureAspect: feed == nil ? nil : pictureAspect
         )
+    }
+
+    private func takePictureSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        pictureAspect = Double(size.width / size.height)
     }
 
     private func dragged(by translation: CGSize) -> VoiceVideoPreviewPosition {
@@ -134,16 +145,20 @@ struct VoiceVideoTile: View {
 
     private var picture: some View {
         let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
-        return VoiceVideoPicture(session: session, feed: feed, isPaused: isPaused)
-            .frame(width: CGFloat(layout.width), height: CGFloat(layout.height))
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(design.palette.lineStrong, lineWidth: VoiceVideoMetrics.tileRing))
-            .shadow(
-                color: Color.black.opacity(VoiceVideoMetrics.tileShadowOpacity),
-                radius: VoiceVideoMetrics.tileShadowRadius, y: VoiceVideoMetrics.tileShadowY
-            )
-            .contentShape(shape)
-            .onTapGesture(perform: onExpand)
+        return VoiceVideoPicture(
+            session: session, feed: feed, isPaused: isPaused,
+            onPictureSize: { size in takePictureSize(size) }
+        )
+        .frame(width: CGFloat(layout.pictureWidth), height: CGFloat(layout.pictureHeight))
+        .clipShape(shape)
+        .shadow(
+            color: Color.black.opacity(VoiceVideoMetrics.tileShadowOpacity),
+            radius: VoiceVideoMetrics.tileShadowRadius, y: VoiceVideoMetrics.tileShadowY
+        )
+        .contentShape(shape)
+        .onTapGesture(perform: onExpand)
+        // The buttons keep their room when a small picture is narrower or shorter than they are.
+        .frame(width: CGFloat(layout.width), height: CGFloat(layout.height))
     }
 
     private var expandButton: some View {
