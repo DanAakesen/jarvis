@@ -10,6 +10,8 @@
 | **P1** | Proactive intelligence: Jarvis reaches out when a signal needs attention, with the context that makes it relevant. See [#2182](https://github.com/DanAakesen/jarvis/issues/2182). |
 | **P2** | Polish and everything else. |
 
+**Meal logging** ([#2716](https://github.com/DanAakesen/jarvis/issues/2716)). [Deploy 1252](https://github.com/DanAakesen/jarvis/actions/runs/51114610353) delivered #2740 on 22 December. Azure revision 1067 was healthy with all traffic and the expected image. Verify on the next new meal that a direct request saves the displayed estimate once on each requested day without another approval.
+
 **X and News** ([#2628](https://github.com/DanAakesen/jarvis/issues/2628), [#2633](https://github.com/DanAakesen/jarvis/issues/2633)). Shared PI ranking, immediate Critical reset delivery and 48-hour News recovery merged on 19 December. Verify separate feed rows and per-watch importance in Windows. Check a newly discovered article after a polling gap. Keep the reset delivery issue open until a real qualifying reset reaches the phone.
 
 **Azure Usage** ([#2617](https://github.com/DanAakesen/jarvis/issues/2617)). The backend restart fix merged on 19 December. Verify that iPhone Usage keeps authorized readings and their original timestamps through a throttled refresh after a backend replacement. A first read without a compatible saved figure can still be unavailable.

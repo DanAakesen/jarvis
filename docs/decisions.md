@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Log a displayed meal on the first direct instruction ([#2740](https://github.com/DanAakesen/jarvis/pull/2740))
+
+A request to log an estimate already shown authorizes one entry per requested day. Use the dates read from the reply when the tool omits them. Conflicting dates require clarification. A changed retry cannot add a second meal, and unseen values remain proposals.
+
 ### 2026-12-22 · Report overdue open tasks separately ([#2727](https://github.com/DanAakesen/jarvis/pull/2727))
 
 When Chat or Voice asks for tasks due within a date range starting today, keep the list within that range and report the count of earlier open tasks separately in Danish and English. An empty date range no longer suggests that all tasks are complete. The task API and tool instructions stay unchanged.
