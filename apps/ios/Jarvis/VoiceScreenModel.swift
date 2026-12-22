@@ -1246,6 +1246,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     func startCamera() async {
+        // A Live call captures and sends its own video; a second camera here would compete with it and reach nobody.
+        if callModel == .live {
+            startLiveShare(.camera)
+            return
+        }
         guard canUseControls, !visualInputUnavailable, !isCameraEnabled, !isCameraStarting else { return }
         let generation = sessionGeneration
         isCameraStarting = true
@@ -1665,7 +1670,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// The source is preparing, starting, on or without a picture, so Dan can stop it.
     func liveShareIsBusy(_ source: LiveShareSource) -> Bool { callModel == .live && live.status(source).isBusy }
 
-    /// The live call has no video section, so the "+" sheet says a new call is needed. A call whose host did not offer the
+    /// The live call has no video section, so the "+" popup says a new call is needed. A call whose host did not offer the
     /// reservation, or answered the offer's video with audio only, never gets one.
     var liveLacksVideo: Bool { callModel == .live && live.lacksVideo }
 
@@ -1681,6 +1686,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     func stopLiveShare(_ source: LiveShareSource) {
         guard callModel == .live else { return }
         live.stopShare(source)
+    }
+
+    func restartLiveShare(_ source: LiveShareSource) {
+        guard callModel == .live, canUseControls else { return }
+        live.restartShare(source)
     }
 
     /// A Live call that opened has ended and its usage has not been opened yet: the Voice message offers the check too.

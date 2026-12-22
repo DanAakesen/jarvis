@@ -411,7 +411,7 @@ public struct ChatHistoryPage: Codable, Equatable, Sendable {
     }
 }
 
-public struct ChatAttachmentUpload: Sendable {
+public struct ChatAttachmentUpload: Sendable, Equatable {
     public let fileName: String
     public let contentType: String
     public let data: Data

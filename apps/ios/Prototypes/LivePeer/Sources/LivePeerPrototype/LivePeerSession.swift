@@ -304,7 +304,7 @@ public final class LivePeerSession {
     /// either source later; without one, this is the only source it can ever share.
     public private(set) var declaredShare: LiveShareSource?
     /// The call's offer reserved the one video section with nothing shared and the host answered it with video. Dan may then
-    /// start the camera or the screen from the "+" sheet, one at a time, and stop it again, without a new call. False for
+    /// start the camera or the screen from the "+" menu, one at a time, and stop it again, without a new call. False for
     /// an audio-only call, a call whose host does not take the reservation, and a call whose offer had no video section:
     /// that call never gains one, and a new call is the only way to share on it.
     public private(set) var reservedVideo = false

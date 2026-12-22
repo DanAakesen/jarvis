@@ -701,6 +701,7 @@ extension JarvisList where Head == EmptyView {
 private struct JarvisSheetChrome: ViewModifier {
     let detents: Set<PresentationDetent>?
     let dragIndicator: Visibility?
+    var selection: Binding<PresentationDetent>?
 
     func body(content: Content) -> some View {
         sized(content)
@@ -708,7 +709,11 @@ private struct JarvisSheetChrome: ViewModifier {
     }
 
     @ViewBuilder private func sized(_ content: Content) -> some View {
-        if let detents, let dragIndicator {
+        if let detents, let selection {
+            content
+                .presentationDetents(detents, selection: selection)
+                .presentationDragIndicator(dragIndicator ?? .automatic)
+        } else if let detents, let dragIndicator {
             content
                 .presentationDetents(detents)
                 .presentationDragIndicator(dragIndicator)
@@ -729,6 +734,15 @@ extension View {
     /// Apply the app-owned sheet surface and native sizing controls at the sheet root.
     func jarvisSheetChrome(detents: Set<PresentationDetent>, dragIndicator: Visibility? = nil) -> some View {
         modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator))
+    }
+
+    /// The same, for a sheet that lays itself out by its current height.
+    func jarvisSheetChrome(
+        detents: Set<PresentationDetent>,
+        selection: Binding<PresentationDetent>,
+        dragIndicator: Visibility? = nil
+    ) -> some View {
+        modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator, selection: selection))
     }
 }
 

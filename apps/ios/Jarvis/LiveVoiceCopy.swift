@@ -11,6 +11,10 @@ enum LiveVoiceCopy {
     static let screenSheet = "Start the broadcast in the sheet iOS shows."
     /// A call whose offer had no video section never gains one: the host decides it when it answers the offer.
     static let noVideo = "This call has no video. Start a new call to share the camera or screen."
+    static let cameraStarting = "Starting the camera. Live cannot see it yet."
+    static let restartCamera = "Restart camera"
+    static let stopVideo = "Stop video"
+    static let tryAgain = "Try again"
 
     static func name(_ source: LiveShareSource) -> String { source == .camera ? "Camera" : "Screen" }
 
@@ -51,7 +55,7 @@ enum LiveVoiceCopy {
     static func problem(_ problem: LiveVideoProblem, _ source: LiveShareSource) -> String {
         switch problem {
         case .notAllowed: "Live does not allow the \(name(source).lowercased()) on this call."
-        case .noVideo: "This call has no video."
+        case .noVideo: noVideo
         case .refused: "Live did not accept the \(name(source).lowercased())."
         case .captureFailed: source == .camera ? "The camera is unavailable." : "The screen could not be captured."
         case .endedByHost: "Live stopped the \(name(source).lowercased()). The call goes on."

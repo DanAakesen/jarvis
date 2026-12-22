@@ -58,7 +58,7 @@ public final class LiveEntryCall {
 
     /// Dan starts a call. This is the only thing that opens a socket. `declaring` is the one source he shares on the offer;
     /// the host starts it at `ready` and a host that does not advertise it gets an audio-only offer. `reserving` keeps a
-    /// video section with nothing shared, so he can start either source from the "+" sheet during the call; a host that does
+    /// video section with nothing shared, so he can start either source from the "+" menu during the call; a host that does
     /// not advertise it gets the offer without it (with a declared source) or an audio-only offer. `homeBriefing` is the
     /// Home message Dan opened this call to discuss: it goes on this first offer only, to a host that advertised it, and a
     /// host that cannot take it ends the start (`.briefingUnavailable`, `.staleBriefing`) instead of starting a plain call.

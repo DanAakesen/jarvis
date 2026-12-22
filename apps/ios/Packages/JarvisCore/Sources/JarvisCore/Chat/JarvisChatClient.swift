@@ -343,23 +343,39 @@ public final class JarvisChatClient: Sendable {
         return value.url
     }
 
-    public func uploadAttachment(_ upload: ChatAttachmentUpload) async throws -> ChatAttachmentDescriptor {
-        let filename = upload.fileName.replacingOccurrences(of: "\\", with: "/")
-        let basename = filename.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
-        let fileExtension = basename.split(separator: ".", omittingEmptySubsequences: false).last?.lowercased() ?? ""
-        let expectedType = Self.imageContentTypes[fileExtension] ?? Self.documentContentTypes[fileExtension]
-        let typeMatches = upload.contentType == expectedType ||
+    /// The content type the upload route expects for this file name, or nil when it does not take the type.
+    public static func uploadContentType(forFileName fileName: String) -> String? {
+        let fileExtension = fileExtension(of: basename(of: fileName))
+        return imageContentTypes[fileExtension] ?? documentContentTypes[fileExtension]
+    }
+
+    /// Whether the upload route takes this file: its types, name rules and size limits.
+    public static func acceptsUpload(_ upload: ChatAttachmentUpload) -> Bool {
+        let basename = basename(of: upload.fileName)
+        let fileExtension = fileExtension(of: basename)
+        let typeMatches = upload.contentType == uploadContentType(forFileName: basename) ||
             fileExtension == "md" && upload.contentType == "text/plain" ||
             fileExtension == "csv" && upload.contentType == "application/csv"
-        let maximumBytes = Self.imageContentTypes[fileExtension] == nil
+        let maximumBytes = imageContentTypes[fileExtension] == nil
             ? ChatAttachmentLimits.maximumFileBytes
             : ChatAttachmentLimits.maximumImageBytes
-        guard !upload.data.isEmpty, upload.data.count <= maximumBytes,
-              !basename.isEmpty, basename.unicodeScalars.count <= 255,
-              !upload.fileName.contains("\r"), !upload.fileName.contains("\n"),
-              typeMatches else {
-            throw JarvisChatClientError.invalidUpload
-        }
+        return !upload.data.isEmpty && upload.data.count <= maximumBytes &&
+            !basename.isEmpty && basename.unicodeScalars.count <= 255 &&
+            !upload.fileName.contains("\r") && !upload.fileName.contains("\n") &&
+            typeMatches
+    }
+
+    private static func basename(of fileName: String) -> String {
+        let normalized = fileName.replacingOccurrences(of: "\\", with: "/")
+        return normalized.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+    }
+
+    private static func fileExtension(of basename: String) -> String {
+        basename.split(separator: ".", omittingEmptySubsequences: false).last?.lowercased() ?? ""
+    }
+
+    public func uploadAttachment(_ upload: ChatAttachmentUpload) async throws -> ChatAttachmentDescriptor {
+        guard Self.acceptsUpload(upload) else { throw JarvisChatClientError.invalidUpload }
 
         let boundary = "JarvisBoundary-\(UUID().uuidString)"
         var body = Data()

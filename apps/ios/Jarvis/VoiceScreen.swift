@@ -112,7 +112,7 @@ struct VoiceScreenView: View {
                         $0.frame(in: .named(VoiceScreenMetrics.stageSpace)).minY
                     } action: { footerTop = $0 }
                 }
-                if showsPlus {
+                if showsPlus && model.callModel != .live {
                     plusLayer
                         .transition(plusTransition)
                 }
@@ -498,7 +498,7 @@ struct VoiceScreenView: View {
 
     private func column(layout: VoiceStageLayout, size: CGSize) -> some View {
         let orbCenterY = VoiceDesign.columnTopInset + CGFloat(layout.orbTopMargin) + CGFloat(layout.orbDiameter) / 2
-        let dimmed = showsPlus
+        let dimmed = showsPlus && model.callModel != .live
         return VStack(spacing: VoiceDesign.columnGap) {
             VoiceOrbView(model: model, diameter: CGFloat(layout.orbDiameter), isPaused: orbIsPaused)
                 .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : layout.orbOpacity)
@@ -590,8 +590,7 @@ struct VoiceScreenView: View {
         } else if let errorMessage = model.errorMessage {
             VoiceMessageBox(tone: .critical, text: errorMessage)
         } else if let notice = model.liveSourceNotice {
-            VoiceMessageBox(tone: notice.isProblem ? .critical : .caution, text: notice.text)
-                .accessibilityIdentifier("voice.live.source")
+            liveSourceMessage(notice)
         } else if model.showsConnectionRecovery {
             VoiceMessageBox(
                 tone: .caution,
@@ -602,6 +601,46 @@ struct VoiceScreenView: View {
                 action: { Task { await model.retryNow() } }
             )
         }
+    }
+
+    /// The camera or screen note with its one way out, or two for a camera with no picture. Each runs only on Dan's tap.
+    private func liveSourceMessage(_ notice: LiveVoiceSourceNotice) -> some View {
+        var title: String?
+        var name = ""
+        var action: (() -> Void)?
+        var stop: (() -> Void)?
+        switch notice.recovery {
+        case let .restart(source):
+            title = LiveVoiceCopy.restartCamera
+            name = "restart"
+            action = { model.restartLiveShare(source) }
+            stop = { model.stopLiveShare(source) }
+        case let .stop(source):
+            title = LiveVoiceCopy.stopVideo
+            name = "stop"
+            action = { model.stopLiveShare(source) }
+        case let .retry(source):
+            title = LiveVoiceCopy.tryAgain
+            name = "retry"
+            action = { model.startLiveShare(source) }
+        case .openSettings:
+            title = voice(.openSettings)
+            name = "settings"
+            action = { model.openSettings() }
+        case nil:
+            break
+        }
+        return VoiceMessageBox(
+            tone: notice.isProblem ? .critical : .caution,
+            text: notice.text,
+            actionTitle: title,
+            actionIdentifier: "voice.live.source.\(name)",
+            action: action,
+            secondActionTitle: stop == nil ? nil : LiveVoiceCopy.stopVideo,
+            secondActionIdentifier: "voice.live.source.stop",
+            secondAction: stop
+        )
+        .accessibilityIdentifier("voice.live.source")
     }
 
     private var errorActionTitle: String? {
@@ -700,7 +739,6 @@ struct VoiceScreenView: View {
     }
 
     private var plusRows: [VoicePlusRow] {
-        if model.callModel == .live { return livePlusRows }
         var rows: [VoicePlusRow] = []
         rows.append(VoicePlusRow(
             id: "photo", title: voice(.camera), systemImage: "camera", isDisabled: model.visualInputUnavailable
@@ -746,39 +784,6 @@ struct VoiceScreenView: View {
             model.toggleSpeaker()
         })
         return rows
-    }
-
-    /// A Live call reserves a video section with its offer, so the camera and the screen are both here, each started only
-    /// when Dan chooses it. Starting one while the other is sending is a switch: the one sending stops first. Each row
-    /// stops its own source, and the call, its audio and anything it is looking up go on. A call whose host did not take
-    /// video says so in one disabled row: a new call is the only way to share, and nothing starts one. Photo, switching
-    /// camera and the speaker belong to the Realtime call's own audio and camera, so they are not here.
-    private var livePlusRows: [VoicePlusRow] {
-        if model.liveLacksVideo {
-            return [VoicePlusRow(
-                id: "source", title: LiveVoiceCopy.noVideo, systemImage: "video.slash", isDisabled: true
-            ) {}]
-        }
-        let cameraOn = model.liveShareIsBusy(.camera)
-        let screenOn = model.liveShareIsBusy(.screen)
-        return [
-            VoicePlusRow(
-                id: "video",
-                title: voice(cameraOn ? .disableVideo : .enableVideo),
-                systemImage: cameraOn ? "video.slash" : "video",
-                isDisabled: !cameraOn && !model.liveCanStartShare(.camera)
-            ) {
-                if cameraOn { model.stopLiveShare(.camera) } else { model.startLiveShare(.camera) }
-            },
-            VoicePlusRow(
-                id: "share",
-                title: voice(screenOn ? .stopSharing : .shareScreen),
-                systemImage: screenOn ? "stop.circle" : "rectangle.on.rectangle",
-                isDisabled: !screenOn && !model.liveCanStartShare(.screen)
-            ) {
-                if screenOn { model.stopLiveShare(.screen) } else { model.startLiveShare(.screen) }
-            },
-        ]
     }
 
     private var minimizeGesture: some Gesture {

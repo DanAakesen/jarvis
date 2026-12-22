@@ -17,9 +17,20 @@ enum LiveVoiceFailure: Equatable {
 
 /// What Voice says about the camera or screen Dan asked for last, when something needs saying.
 struct LiveVoiceSourceNotice: Equatable {
+    /// What Dan can press about it. No capture is started or stopped without that press.
+    enum Recovery: Equatable {
+        /// A source with no picture: stop it and ask for it again, or only stop it.
+        case restart(LiveShareSource)
+        case stop(LiveShareSource)
+        /// A source that is not on: ask for it again.
+        case retry(LiveShareSource)
+        case openSettings
+    }
+
     let text: String
     /// A source that is not on and will not start by itself, as against a picture that is not arriving yet.
     let isProblem: Bool
+    var recovery: Recovery?
 }
 
 /// The Home message a running Live call was opened for is lost, and where Dan's first ask stood when it was: `notSent` is
@@ -87,7 +98,7 @@ final class LiveVoiceCall {
     @ObservationIgnored private var videoState = LiveVideoState()
     // What the camera's statistics last said (counts and the track's state), shown beside its status.
     @ObservationIgnored private var cameraReading: LiveVideoFlowSample?
-    // The source Dan asked for last: Chat's Video at the start of the call, then whichever he started from the "+" sheet.
+    // The source Dan asked for last: Chat's Video at the start of the call, then whichever he started from the "+" popup.
     // Voice's notice and the camera's counts are about this one. Nothing starts a source for him: a source starts only
     // from his choice, and every call asks again; it is never carried over.
     @ObservationIgnored private var callShare: LiveShareSource?
@@ -202,28 +213,39 @@ final class LiveVoiceCall {
         return cameraReading
     }
 
-    /// What Voice says about the call's source: the sheet to answer, the camera's counts while its picture is awaited,
-    /// a camera that sends no picture (with the counts that show where it stops) or a source that is not on, and why. Nil
-    /// while the source is off or on, so a working call says nothing.
+    /// What Voice says about the call's source: the sheet to answer, a camera whose picture is awaited or missing (with
+    /// the counts that show where it stops) or a source that is not on, and why, with what Dan can do about it. Nil while
+    /// the source is off or on, so a working call says nothing.
     var sourceNotice: LiveVoiceSourceNotice? {
         guard let source = callSource else { return nil }
+        let facts = source == .camera ? cameraFacts.map(LiveVoiceCopy.cameraFacts) : nil
+        func lines(_ first: String) -> String { [first, facts].compactMap { $0 }.joined(separator: "\n") }
         switch shareStatus {
         case .noPicture(let fault):
-            let facts = source == .camera ? cameraFacts.map(LiveVoiceCopy.cameraFacts) : nil
+            // A host that did not take the video gets nothing from another start.
             return LiveVoiceSourceNotice(
-                text: [LiveVoiceCopy.noPicture(fault), facts].compactMap { $0 }.joined(separator: "\n"), isProblem: false
+                text: lines(LiveVoiceCopy.noPicture(fault)), isProblem: false,
+                recovery: fault != .notAccepted && canRestartShare(source) ? .restart(source) : .stop(source)
             )
         case .problem(let problem):
             let text = problem == .endedByHost && shareWithdrawn
                 ? LiveVoiceCopy.withdrawn(source) : LiveVoiceCopy.problem(problem, source)
-            return LiveVoiceSourceNotice(text: text, isProblem: true)
+            return LiveVoiceSourceNotice(text: text, isProblem: true, recovery: recovery(from: problem, source))
         case .preparing where source == .screen:
             return LiveVoiceSourceNotice(text: LiveVoiceCopy.screenSheet, isProblem: false)
         case .starting where source == .camera:
-            // While the picture is awaited, the counts show where it stops if it does not arrive.
-            return cameraFacts.map { LiveVoiceSourceNotice(text: LiveVoiceCopy.cameraFacts($0), isProblem: false) }
+            return LiveVoiceSourceNotice(text: lines(LiveVoiceCopy.cameraStarting), isProblem: false)
         case .off, .preparing, .starting, .on:
             return nil
+        }
+    }
+
+    private func recovery(from problem: LiveVideoProblem, _ source: LiveShareSource) -> LiveVoiceSourceNotice.Recovery? {
+        switch problem {
+        case .permissionDenied: .openSettings
+        case .captureFailed, .refused, .endedByHost, .broadcastEnded, .broadcastBusy:
+            canStartShare(source) ? .retry(source) : nil
+        case .notAllowed, .noVideo, .unavailable: nil
         }
     }
 
@@ -237,11 +259,19 @@ final class LiveVoiceCall {
 
     // MARK: Dan's actions
 
-    /// Starts the source in this call, only because Dan asked for it from the "+" sheet, and never another source in its
-    /// place. A source already running keeps running while the new one is made ready, and is stopped just before the new
-    /// one starts, so a switch that cannot start (permission off, a recording already running, Dan cancelling) loses nothing.
+    /// Starts the source in this call, only because Dan asked for it, and never another source in its place. A source
+    /// already running keeps running while the new one is made ready, and is stopped just before the new one starts, so
+    /// a switch that cannot start (permission off, a recording already running, Dan cancelling) loses nothing.
     func startShare(_ source: LiveShareSource) {
-        guard canStartShare(source) else { return }
+        guard canStartShare(source) else {
+            // Chat's Video can ask on a call without video; say so instead of doing nothing.
+            if lacksVideo {
+                callShare = source
+                changeVideo { $0.requested(source) }
+                changeVideo { $0.blocked(source, .noVideo) }
+            }
+            return
+        }
         // A source still waiting for permission or the system's sheet has not reached the host: the newer choice replaces it.
         for waiting in LiveShareSource.allCases where waiting != source && videoState.status(waiting) == .preparing {
             stopSource(waiting)
@@ -264,6 +294,18 @@ final class LiveVoiceCall {
         }
         stopSource(source)
         refresh(force: true)
+    }
+
+    /// Dan's tap on a source that shows no picture: it is stopped and asked for again in the same call. Nothing is
+    /// stopped unless the call can start it again.
+    func restartShare(_ source: LiveShareSource) {
+        guard canRestartShare(source) else { return }
+        stopShare(source)
+        startShare(source)
+    }
+
+    private func canRestartShare(_ source: LiveShareSource) -> Bool {
+        hasVideo && call?.session.canStartShare(source) == true
     }
 
     func openSettings() {
@@ -399,7 +441,7 @@ final class LiveVoiceCall {
             // The source Dan chose is made ready before the offer: the host takes it with the offer, and it starts the
             // moment the call is ready. One that cannot be made ready is not declared, so the call goes on with audio only
             // and says why, and so is one Dan cancels while it is made ready. Another source is never put in its place;
-            // either can still be started from the "+" sheet once the call is live.
+            // either can still be started from the "+" popup once the call is live.
             var declared: LiveShareSource?
             changeVideo { $0.callEnded() }
             if let source = callShare {
@@ -441,7 +483,7 @@ final class LiveVoiceCall {
     /// A call that ended or fell back keeps its own session (and the presses it could not settle) for the next start while
     /// the signed-in session is the same one; anything else starts a new call. `share` is the one source the offer names,
     /// or nil when Dan chose none. Every offer also reserves the video section, so either source can be started from the
-    /// "+" sheet during the call; a host that does not offer the reservation gets an audio-only call, said in the sheet.
+    /// "+" popup during the call; a host that does not offer the reservation gets an audio-only call, said in the popup.
     private func begin(baseURL: URL, epoch: Int, declaring share: LiveShareSource?) {
         // A Home message rides a first offer only: the earlier call's socket still holds a call, so an offer on it would
         // be a reconnect and the host ends a reconnect that adds a message. A start with one is a new call on a new socket.
