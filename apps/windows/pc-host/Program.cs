@@ -5,11 +5,12 @@ using Jarvis.PcHost.Core;
 
 namespace Jarvis.PcHost;
 
-// The part of the Jarvis desktop app that acts on the PC. The executors beside this file are the PC bridge's,
-// moved here unchanged; this file replaces only the bridge's own connection to the backend. The Electron main
+// The part of the Jarvis desktop app that acts on the PC. The executors beside this file started as the PC
+// bridge's; this file replaces the bridge's own connection to the backend. The Electron main
 // process starts this program and talks to it in JSON lines on stdin and stdout:
-//   in   {"type":"command","id","command","arguments"}   one of the 18 PC commands; they run one at a time
-//        {"type":"cancel","id"}                          drops a command that has not started
+//   in   {"type":"command","id","command","arguments"}   one of the 18 PC commands; they run one at a time.
+//                                                        "windowIdentity": true asks for window ids in results
+//        {"type":"cancel","id"}                          drops a command that has not started, or stops a window switch
 //        {"type":"settings","controlPaused","chrome","wakeWord","wakeWordModelPath"}
 //        {"type":"voice_state","active"}                 the wake word listener releases the microphone
 //   out  {"id","type":"result","result"} or {"id","type":"error","error"}
@@ -50,6 +51,7 @@ sealed class HostContext : ApplicationContext
     private readonly System.Threading.Channels.Channel<BridgeCommand> _queue =
         System.Threading.Channels.Channel.CreateBounded<BridgeCommand>(16);
     private readonly HashSet<string> _cancelled = [];
+    private (string Id, CancellationTokenSource Limit)? _switching;
     private readonly NativeMessagingBrowserPort _extension = new();
     private readonly BrowserExecutor _browser;
     private readonly WindowsCommandExecutor _commands;
@@ -118,7 +120,12 @@ sealed class HostContext : ApplicationContext
                 break;
             case "cancel":
                 var id = root.GetProperty("id").GetString();
-                if (id is not null) lock (_cancelled) { if (_cancelled.Count < 64) _cancelled.Add(id); }
+                if (id is not null) lock (_cancelled)
+                {
+                    // Off this thread, so the switch's continuation does not run while the lock is held.
+                    if (_switching is { } running && running.Id == id) running.Limit.CancelAfter(TimeSpan.Zero);
+                    else if (_cancelled.Count < 64) _cancelled.Add(id);
+                }
                 break;
             case "settings":
                 _paused = root.GetProperty("controlPaused").GetBoolean();
@@ -159,28 +166,38 @@ sealed class HostContext : ApplicationContext
                     throw new CommandRefusedException("paused");
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
                 limit.CancelAfter(TimeSpan.FromSeconds(14));
-                object value;
-                if (command.Command == "open_url")
-                {
-                    value = await _browser.OpenUrlAsync(command.Arguments.GetProperty("url").GetString()!,
-                        _commands.OpenUrlInDefaultBrowser, limit.Token).ConfigureAwait(false);
-                    // Chrome cannot take the foreground from the background; bring it forward.
-                    _ = Task.Run(async () =>
+                if (command.Command is "open_url" or "open_app" or "open_folder" or "open_file" or "focus_window")
+                    lock (_cancelled)
                     {
-                        await Task.Delay(300).ConfigureAwait(false);
-                        WindowsCommandExecutor.BringChromeToFront();
-                    });
-                }
-                else if (command.Command.StartsWith("browser_", StringComparison.Ordinal))
+                        if (_cancelled.Remove(command.Id)) return;
+                        _switching = (command.Id, limit);
+                    }
+                object value;
+                try
                 {
-                    if (!_chrome) throw new CommandRefusedException("browser_off");
-                    // Chrome is reached through the extension only; the bridge's debugging-port route is not kept.
-                    if (!_extension.IsConnected) throw new CommandRefusedException("not_found");
-                    value = await _browser.ExecuteAsync(command, limit.Token).ConfigureAwait(false);
+                    if (command.Command == "open_url")
+                    {
+                        // Chrome cannot take the foreground from the background; bring it forward.
+                        value = await _commands.OpenInBrowserAsync(
+                            () => _browser.OpenUrlAsync(command.Arguments.GetProperty("url").GetString()!,
+                                _commands.OpenUrlInDefaultBrowser, limit.Token),
+                            limit.Token).ConfigureAwait(false);
+                    }
+                    else if (command.Command.StartsWith("browser_", StringComparison.Ordinal))
+                    {
+                        if (!_chrome) throw new CommandRefusedException("browser_off");
+                        // Chrome is reached through the extension only; the bridge's debugging-port route is not kept.
+                        if (!_extension.IsConnected) throw new CommandRefusedException("not_found");
+                        value = await _browser.ExecuteAsync(command, limit.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        value = await _commands.ExecuteAsync(command, limit.Token).ConfigureAwait(false);
+                    }
                 }
-                else
+                finally
                 {
-                    value = await _commands.ExecuteAsync(command, limit.Token).ConfigureAwait(false);
+                    lock (_cancelled) _switching = null;
                 }
                 response = new BridgeResponse(command.Id, "result", value);
             }

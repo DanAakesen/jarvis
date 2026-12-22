@@ -41,7 +41,8 @@ public static class CommandPolicy
             "focus_window" => HasOnly(arguments, "title") &&
                 arguments.TryGetProperty("title", out var title) &&
                 title.ValueKind == JsonValueKind.String &&
-                IsWindowTitle(title.GetString()),
+                IsWindowTitle(title.GetString()) ||
+                IsWindowReference(arguments),
             "browser_tabs" => !arguments.EnumerateObject().Any() ||
                 (HasOnly(arguments, "offset") &&
                  arguments.TryGetProperty("offset", out var offset) &&
@@ -50,9 +51,9 @@ public static class CommandPolicy
                 arguments.TryGetProperty("tabId", out var tabId) &&
                 IsTabId(tabId),
             "browser_act" => IsBrowserAction(arguments),
-            "uia_snapshot" => !arguments.EnumerateObject().Any(),
+            "uia_snapshot" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "uia_act" => IsUiAutomationAction(arguments),
-            "window_capture" => !arguments.EnumerateObject().Any(),
+            "window_capture" => !arguments.EnumerateObject().Any() || IsWindowReference(arguments),
             "click_point" => IsPointAction(arguments, "click"),
             "scroll_point" => IsPointAction(arguments, "scroll"),
             "clipboard_read" => !arguments.EnumerateObject().Any(),
@@ -72,6 +73,12 @@ public static class CommandPolicy
         value is not null &&
         !value.Contains('\0') &&
         Encoding.UTF8.GetByteCount(value) <= MaxClipboardTextBytes;
+
+    private static bool IsWindowReference(JsonElement arguments) =>
+        HasOnly(arguments, "windowId") &&
+        arguments.TryGetProperty("windowId", out var windowId) &&
+        windowId.ValueKind == JsonValueKind.String &&
+        Guid.TryParseExact(windowId.GetString(), "D", out _);
 
     private static bool IsPointAction(JsonElement arguments, string action)
     {

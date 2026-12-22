@@ -8,7 +8,9 @@ public sealed record BridgeCommand(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("type")] string Type,
     [property: JsonPropertyName("command")] string Command,
-    [property: JsonPropertyName("arguments")] JsonElement Arguments);
+    [property: JsonPropertyName("arguments")] JsonElement Arguments,
+    // Set by a backend that accepts window ids and `foreground: false`; older backends get the old result shapes.
+    [property: JsonPropertyName("windowIdentity")] bool WindowIdentity = false);
 
 public sealed record BridgeResponse(
     [property: JsonPropertyName("id")] string Id,
