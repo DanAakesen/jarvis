@@ -21,7 +21,7 @@ export interface LiveCallObservation {
   readonly jarvisSessionId: string;
   /** The broker's epoch for this provider session; unknown for an orphan the broker never made ready. */
   readonly epoch?: number;
-  /** When Jarvis saw this, from the host's clock. */
+  /** When Jarvis saw this: wall-clock time, never the host's monotonic clock. */
   readonly at: Date;
   readonly ended?: boolean;
   /** Seconds the host measured from ready to end. An estimate for comparison; never billed. */
@@ -184,8 +184,10 @@ export interface LiveUsageRecorderOptions {
   /** Absent when the backend has no usage store: the recorder then does nothing. */
   readonly sink: LiveUsageSink | undefined;
   readonly jarvisSessionId: string;
-  /** The host's clock in milliseconds. */
+  /** The host's clock in milliseconds. Durations only: in production it is monotonic (`performance.now()`), not a time of day. */
   readonly now: () => number;
+  /** Epoch milliseconds, which date a row and so decide the report period it falls in. */
+  readonly wallNow?: () => number;
   /** Called with a failed write or a lifecycle event that cannot be keyed; the call itself is never affected. */
   readonly onError?: (error: unknown) => void;
 }
@@ -204,7 +206,7 @@ export function createLiveUsageRecorder(options: LiveUsageRecorderOptions) {
     if (!record) return;
     tail = tail.then(() => record(observation)).catch(error => options.onError?.(error));
   };
-  const at = () => new Date(options.now());
+  const at = () => new Date((options.wallNow ?? Date.now)());
   const keyed = (providerSessionId: unknown): providerSessionId is string => {
     if (validProviderSessionId(providerSessionId)) return true;
     options.onError?.(new Error('Live usage cannot be recorded: the provider session id is missing or unusable'));

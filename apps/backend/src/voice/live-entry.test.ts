@@ -5248,9 +5248,14 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
     const rows = new Map<string, LiveCallRow>();
     const usageStore: UsageStore = {
-      list: async () => ({ entries: [], totalEntries: '0', ...(rows.size > 0 ? { liveUsage: summarizeLiveUsage([...rows.values()]) } : {}) }),
+      // The period filter of the SQL read: the host clock here starts at 0, as `performance.now()` does, and a row dated by it is outside every period.
+      list: async (from, to) => {
+        const liveUsage = summarizeLiveUsage([...rows.values()].filter(row => row.startedAt < to && (from === null || row.startedAt >= from)));
+        return { entries: [], totalEntries: '0', ...(liveUsage ? { liveUsage } : {}) };
+      },
       recordLiveCall: async observation => { rows.set(observation.providerSessionId, applyLiveObservation(rows.get(observation.providerSessionId), observation)); },
     };
+    const before = Date.now();
     const { app, service, device, sessionId } = await startTrialCall({ usageStore });
     const report = async () => (await app.inject({ method: 'GET', url: '/usage?period=7d', headers: { authorization: `Bearer ${iphoneToken}` } })).json() as {
       liveUsage?: { calls: number; providerSeconds: number | null; unreportedCalls: number; unconfirmedCalls: number; mayStillBeCharging: boolean; cost: unknown; recent: Array<Record<string, unknown>> };
@@ -5263,6 +5268,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const open = await report();
     expect(open.liveUsage).toMatchObject({ calls: 1, providerSeconds: 21, unreportedCalls: 0, unconfirmedCalls: 1, mayStillBeCharging: true, cost: { status: 'unverified', usd: null, dkk: null } });
     expect(open.liveUsage!.recent).toHaveLength(1);
+    expect(Date.parse(String(open.liveUsage!.recent[0]!.startedAt))).toBeGreaterThanOrEqual(before);
 
     service.closeSession(sessionId, 'close_requested', { seconds: 23 });
     await until(() => rows.get(sessionId)?.closure === 'confirmed', 'the receipt in the ledger');

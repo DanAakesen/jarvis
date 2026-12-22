@@ -71,10 +71,13 @@ const fixture = JSON.parse(readFileSync(new URL('../../../../packages/contracts/
 const [callA, callB] = fixture.cases.endedUnconfirmed.liveUsage!.recent.map(item => item.jarvisSessionId).reverse() as [string, string];
 const orphanCall = fixture.cases.orphanUnconfirmed.liveUsage!.recent[0]!.jarvisSessionId;
 
-/** The host's clock for the recorder: a test moves it to the second it wants an event to happen at. */
+/**
+ * The host's clocks for the recorder: a test moves them to the second it wants an event to happen at. As in production, `now` is
+ * monotonic from process start (durations only) and `wallNow` is the time of day a row is dated with.
+ */
 function hostClock() {
-  let now = base;
-  return { now: () => now, at: (seconds: number) => { now = base + seconds * 1000; } };
+  let now = 0;
+  return { now: () => now, wallNow: () => base + now, at: (seconds: number) => { now = seconds * 1000; } };
 }
 
 describe('GPT-Live usage ledger', () => {
@@ -82,7 +85,7 @@ describe('GPT-Live usage ledger', () => {
     const database = fakeDatabase();
     const store = createLiveUsageStore(database.pool);
     const clock = hostClock();
-    const recorderFor = (jarvisSessionId: string) => createLiveUsageRecorder({ sink: store, jarvisSessionId, now: clock.now });
+    const recorderFor = (jarvisSessionId: string) => createLiveUsageRecorder({ sink: store, jarvisSessionId, ...clock });
     // Each call: ready, the provider's cumulative snapshots, then the host's own end. Foundry never sends session.closed.
     const call = async (jarvisSessionId: string, providerSessionId: string, start: number, snapshots: number[], elapsed: number) => {
       const recorder = recorderFor(jarvisSessionId);
@@ -133,7 +136,7 @@ describe('GPT-Live usage ledger', () => {
       const database = fakeDatabase();
       const store = createLiveUsageStore(database.pool);
       const clock = hostClock();
-      const recorder = createLiveUsageRecorder({ sink: store, jarvisSessionId: callA, now: clock.now });
+      const recorder = createLiveUsageRecorder({ sink: store, jarvisSessionId: callA, ...clock });
       try {
         recorder.lifecycle({ kind: 'ready', epoch: 1, providerSessionId: 'sess_a' });
         clock.at(120);
@@ -164,7 +167,7 @@ describe('GPT-Live usage ledger', () => {
     const database = fakeDatabase();
     const store = createLiveUsageStore(database.pool);
     const clock = hostClock();
-    const recorder = createLiveUsageRecorder({ sink: store, jarvisSessionId: orphanCall, now: clock.now });
+    const recorder = createLiveUsageRecorder({ sink: store, jarvisSessionId: orphanCall, ...clock });
     try {
       clock.at(900);
       recorder.orphanReported('sess_orphan');
@@ -296,7 +299,7 @@ describe('GPT-Live usage ledger', () => {
       },
     };
     const clock = hostClock();
-    const recorder = createLiveUsageRecorder({ sink, jarvisSessionId: 'call-g', now: clock.now, onError: error => errors.push(error) });
+    const recorder = createLiveUsageRecorder({ sink, jarvisSessionId: 'call-g', ...clock, onError: error => errors.push(error) });
     recorder.lifecycle({ kind: 'usage', epoch: 1, usage: { seconds: 5 } });
     recorder.lifecycle({ kind: 'ready', epoch: 1 });
     recorder.orphanReported('');
@@ -307,7 +310,7 @@ describe('GPT-Live usage ledger', () => {
     await recorder.idle();
     expect(errors).toHaveLength(4);
     expect(written).toEqual(['sess_h']);
-    const silent = createLiveUsageRecorder({ sink: undefined, jarvisSessionId: 'call-g', now: clock.now, onError: error => errors.push(error) });
+    const silent = createLiveUsageRecorder({ sink: undefined, jarvisSessionId: 'call-g', ...clock, onError: error => errors.push(error) });
     silent.lifecycle({ kind: 'ready', epoch: 1 });
     silent.orphanReported('sess_i');
     await silent.idle();
