@@ -112,15 +112,16 @@ final class WatchPagedLoader<Item: Identifiable>: ObservableObject {
     }
 }
 
-/// Drafts kept on disk so a save survives a restart (a task being written, a lift being logged). They belong to the
-/// account that wrote them: sign-out removes them.
+/// Drafts kept on disk so a save survives a restart (a task being written, a lift or session being logged). They
+/// belong to the account that wrote them: sign-out removes them.
 enum WatchLocalDrafts {
     static func discardAll() {
         let manager = FileManager.default
         guard let directory = try? manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: false),
               let names = try? manager.contentsOfDirectory(atPath: directory.path) else { return }
-        for name in names where name == "lift-capture.json" || (name.hasPrefix("watch-task-") && name.hasSuffix(".json")) {
+        for name in names where name == "lift-capture.json" || name == "session-log.json"
+            || (name.hasPrefix("watch-task-") && name.hasSuffix(".json")) {
             try? manager.removeItem(at: directory.appendingPathComponent(name))
         }
     }

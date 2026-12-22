@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import Foundation
 import JarvisCore
+import LivePeerPrototype
 import Observation
 import UIKit
 
@@ -13,6 +14,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     // StateObject owns the lifetime; views observe individual fields, not objectWillChange.
     private(set) var voiceState: VoiceSessionState = .idle {
         didSet {
+            // Connecting again, reconnecting, a failure or the end: the server starts its tool count again at zero.
+            switch voiceState {
+            case .listening, .thinking, .speaking: break
+            case .idle, .connecting, .reconnecting, .failed, .ended: clearToolActivity()
+            }
             // A minimised call that ends or fails by itself gives the composer back at once, and says so.
             guard isMinimized, !isSessionActive else { return }
             isMinimized = false
@@ -22,8 +28,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// The call ended or failed while minimised, not by the owner's End: Home and Chat show a notice above the
     /// composer until the owner opens voice or starts a new call.
     private(set) var stoppedWhileMinimized = false
+    /// A Live call that opened has ended, by Dan's End, by leaving the app or by the host, and its usage has not been
+    /// opened yet: Chat, Home and Voice offer "Check Live usage" without starting Voice again. It lasts until the
+    /// usage page is opened, a new call starts, or the signed-in account changes.
+    private(set) var liveUsageCheckOffered = false
     private(set) var connectionPresentationState: VoiceConnectionPresentationState = .connected
     private(set) var microphoneDenied = false
+    /// The system says the microphone is off for Jarvis (`refreshMicrophonePermissionState`).
+    private(set) var microphoneAccessOff = false
     private(set) var signInRequired = false
     private(set) var isAudioReady = false
     private(set) var isMuted = false
@@ -52,9 +64,25 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var camera: VoiceCameraCapture?
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
-    /// True while Jarvis runs a tool for the current turn, so the orb can act. The voice socket reports no tool
-    /// events yet, so only the simulator fixture sets it.
+    /// True while Jarvis runs a tool for the current turn, so the orb acts (#2323) and the state line says Working
+    /// (#2498): from the relay's `jarvis.voice.tool.started` and `.finished` through `VoiceToolActivity`, which also
+    /// lets a lost finish lapse and keeps a quick tool on screen for a moment.
     private(set) var isRunningTool = false
+    /// True only while a tool is actually running (without `VoiceToolActivity.minimumShown`'s 1 s visual floor), so
+    /// follow-up "Previous result" tracking starts and ends with real tool work and catches back-to-back runs.
+    private(set) var isActivelyRunningTool = false {
+        didSet {
+            guard isActivelyRunningTool != oldValue else { return }
+            onActiveToolWorkChange?(isActivelyRunningTool)
+        }
+    }
+    @ObservationIgnored var onActiveToolWorkChange: ((Bool) -> Void)?
+    private var toolActivity = VoiceToolActivity()
+    private var toolLapseTask: Task<Void, Never>?
+#if DEBUG && targetEnvironment(simulator)
+    @ObservationIgnored private var fixtureCaptionStreamTask: Task<Void, Never>?
+    @ObservationIgnored private var startedFixtureCaptionStream = false
+#endif
     /// Simulator screenshots only: opens the plus sheet on launch.
     private(set) var screenshotOpensPlus = false
     /// Simulator screenshots only: the live video is shown expanded on launch.
@@ -74,6 +102,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private let screenShareBridge = VoiceScreenShareBridge()
     @ObservationIgnored private var audioRouteObserver: AnyCancellable?
     @ObservationIgnored private var cameraBackgroundObserver: AnyCancellable?
+    /// Bound to one Live call: created when it starts and dropped by every path that ends it. Leaving the app ends the
+    /// call with any camera or screen share it has, so nothing keeps capturing behind another app or the lock screen.
+    @ObservationIgnored private var liveBackgroundObserver: AnyCancellable?
     /// Chat's "Enable video" opens Voice with the camera on: the screen starts it once the session is up.
     var startsWithCamera = false
     private var captureTask: Task<Void, Never>?
@@ -92,6 +123,27 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var photoIsSent = false
     private var sessionGeneration = 0
     private var isStarting = false
+    /// One Voice start at a time reads this device's setting. It is the gate between the tap and the microphone, so a
+    /// second tap, End, or an answer that arrives late opens nothing.
+    @ObservationIgnored private let startResolver = VoiceStartResolver()
+    /// True after a start was refused (Live 1.2 chosen but not available, or the setting could not be read). Coming back
+    /// to the app never retries it: a start is only ever Dan's tap, with a fresh read.
+    private var startRefused = false
+    /// True when that refused start had a Home message staged and dropped it. The screen's Start voice again then says it
+    /// starts without the message (`retryStartsWithoutHomeMessage`) instead of implying the message is still waiting.
+    private var refusedStartDroppedHomeMessage = false
+    /// True from Dan's End until the next start of his own. A recovery that was decided before End arrived, or a
+    /// screen that comes back to the front afterwards, starts nothing (`VoiceRecovery`).
+    private var endedByDan = false
+    /// The screen's one automatic start, owed to Dan's opening of Voice. It is kept here, not in the screen, because the
+    /// screen is built again for every new session: signing in again is not an opening, so after a session change the
+    /// screen rests and offers Start voice (`awaitsStart`) until Dan taps it (`VoiceAutomaticStart`).
+    private var automaticStart = VoiceAutomaticStart()
+    /// A call stopped for lost access was never confirmed closed. It outlives the next sign-in's reset; Dan's own
+    /// start or End dismisses it.
+    @ObservationIgnored private var closeUnconfirmed = false
+    /// Moves on at Dan's start and End, so a late answer about an older call writes nothing over them.
+    @ObservationIgnored private var ownerActions = 0
     private var connectionPresentationMachine = VoiceConnectionPresentationStateMachine()
     private var interruptionMachine = VoiceAudioInterruptionStateMachine()
     private var isAudioInterrupted = false
@@ -100,6 +152,59 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var screenshotState: VoiceSessionState?
     private var sessionReportsSpeech = false
     private var relayThinking = false
+    /// What the owner has typed into the call. It lives here so it survives minimising and a dropped connection;
+    /// it clears only when the relay confirms the message is saved and the text has not changed since. In a Live call
+    /// the call's own draft is the one that counts: this one follows it, and what is typed here goes to it.
+    var typedDraft = ComposerDraft() {
+        didSet {
+            guard liveTracking, !liveSuppress, typedDraft.text != oldValue.text else { return }
+            live.setDraft(typedDraft.text)
+        }
+    }
+    private(set) var typedInput = VoiceTypedInput()
+    private(set) var typedOffered = false
+    /// The voice this screen's call uses, chosen once when the call starts from the server's Voice model and kept
+    /// until the call is over, so changing the setting never moves a call that is running.
+    private(set) var callModel: VoiceModelChoice = .realtime
+    private let live = LiveVoiceCall.shared
+    // What follows the Live call: `liveTracking` is true from its start to Dan's End, `liveSuppress` holds the draft
+    // mirror still while it is written, and `isSyncingLive` stops a change made by the mirror from starting another.
+    @ObservationIgnored private var liveTracking = false
+    @ObservationIgnored private var liveSuppress = false
+    @ObservationIgnored private var isSyncingLive = false
+    @ObservationIgnored private var liveActivityStarted = false
+    /// The lookups this call's relay lists as running and each stop Dan asked for. It is the actor's snapshot of this
+    /// connection only (nothing is kept across a drop, a new call or another account), is separate from typed input,
+    /// audio and Live, and is empty unless the relay advertised that it can stop a lookup.
+    private(set) var work = VoiceWorkControl()
+    var workRows: [VoiceWorkControl.Row] { work.rows }
+    private var typedReceiptTask: Task<Void, Never>?
+    /// The read of the owner's History that settles a typed press a dropped connection left unknown.
+    private var typedHistoryTask: Task<Void, Never>?
+    /// The draft as the latest Send left it. A stored press clears the draft only while this still holds.
+    private var typedPressClaim: VoicePressClaim?
+    /// Names the latest Send, so a timer or a failure from an earlier one cannot cancel or settle a newer one.
+    private var typedSendSerial = 0
+    /// The words and the uncertainty a call that ended or failed leaves for Chat. Held in memory only, taken once by
+    /// a Chat of the same signed-in session (content epoch), and dropped synchronously when that session is replaced.
+    private var typedHandoffInbox = VoiceTypedHandoffInbox()
+    /// The epoch the running call belongs to. A call that outlives its session finds the inbox refusing it.
+    private var sessionHandoffEpoch: Int?
+    /// The Chat a call was opened from, staged by that Chat just before Voice opens and taken once when the call
+    /// starts. Home, CarPlay, the Watch and Intents stage nothing, so such a call has no originating Chat and no Chat
+    /// is ever inferred for it later.
+    private var stagedLaunchOrigin: VoiceHeldPress.LaunchOrigin?
+    /// The Home message Dan opened Voice from, staged by Home just before it opens Voice and taken once by a Live call's
+    /// start: its id and revision, never its text, and only the message Home was showing as selected and current. A
+    /// Realtime call, the Watch and CarPlay never take it. A start that was refused before any call spends it too, as does
+    /// a Live start that took it: Start voice again is a plain call and says so, because the message may be another by
+    /// then. Leaving Voice or the session, or Dan's End, drops it, so it is never offered later or to another call.
+    private var stagedHomeBriefing: JarvisHomeBriefingRef?
+    /// The originating Chat of the running call, copied onto every press made in it.
+    private var callLaunchOrigin: VoiceHeldPress.LaunchOrigin?
+    var typedHandoffRevision: Int { typedHandoffInbox.revision }
+    /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
+    private static let typedReceiptWait: Duration = .seconds(12)
 
     init(screenshotConnectionLost: Bool = false) {
         self.screenshotConnectionLost = screenshotConnectionLost
@@ -120,6 +225,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             case "acting":
                 voiceState = .thinking
                 isRunningTool = true
+                isActivelyRunningTool = true
             case "muted":
                 voiceState = .listening
                 isMuted = true
@@ -146,19 +252,43 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             let showsPanel = arguments.contains("--screenshot-voice-panel")
             if showsPanel || arguments.contains("--screenshot-voice-captions") {
                 isCaptionsEnabled = !arguments.contains("--screenshot-voice-captions-off")
-                captions.receive(.transcriptionCompleted(
-                    transcript: "Can you show me the rainfall chart and then bring up Wednesday's outlook?",
-                    itemID: "fixture"
-                ))
-                let responseID = "fixture-assistant"
-                captions.receive(.responseCreated(responseID: responseID, delegationID: nil))
-                captions.receive(.assistantTranscriptDelta(
-                    delta: "This is a synthetic conversation for the simulator. The rainfall chart is still in the carousel. "
-                    + "Swipe back to compare it with the outlook. The controls stay below the captions in the compact layout. "
-                    + "The newest line stays readable while earlier lines fade at the top.",
-                    responseID: responseID,
-                    eventID: nil
-                ))
+                if arguments.contains("--screenshot-voice-long-captions")
+                    || arguments.contains("--screenshot-voice-stream-captions") {
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "What does the temperature curve look like for today?",
+                        itemID: "fixture-1"
+                    ))
+                    captions.receive(.responseCreated(responseID: "fixture-assistant-1", delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "It starts just below freezing overnight and warms to six degrees around midday.",
+                        responseID: "fixture-assistant-1",
+                        eventID: nil
+                    ))
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "Now check whether the wind picks up this evening.",
+                        itemID: "fixture-2"
+                    ))
+                    captions.receive(.responseCreated(responseID: "fixture-assistant-2", delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "Checking the evening wind outlook now.",
+                        responseID: "fixture-assistant-2",
+                        eventID: nil
+                    ))
+                } else {
+                    captions.receive(.transcriptionCompleted(
+                        transcript: "Can you show me the rainfall chart and then bring up Wednesday's outlook?",
+                        itemID: "fixture"
+                    ))
+                    let responseID = "fixture-assistant"
+                    captions.receive(.responseCreated(responseID: responseID, delegationID: nil))
+                    captions.receive(.assistantTranscriptDelta(
+                        delta: "This is a synthetic conversation for the simulator. The rainfall chart is still in the carousel. "
+                        + "Swipe back to compare it with the outlook. The controls stay below the captions in the compact layout. "
+                        + "The newest line stays readable while earlier lines fade at the top.",
+                        responseID: responseID,
+                        eventID: nil
+                    ))
+                }
                 errorMessage = voiceState == .failed ? errorMessage : nil
                 visualInputUnavailable = false
             } else if arguments.contains("--screenshot-voice-captions-off") {
@@ -226,13 +356,78 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         screenshotConnectionLost
     }
 
+    /// Dan opened Voice from another page (the Voice button, a Voice link, Home): the screen makes its one start.
+    func voiceOpened() {
+        automaticStart.opened()
+    }
+
+    /// The screen's one automatic start, taken at most once per opening and never while the cover is up.
+    func claimAutomaticStart(isCovered: Bool) -> Bool {
+        automaticStart.claim(isCovered: isCovered)
+    }
+
+    /// A session change (expiry, sign-out, sign-in) left the screen open with no call: it says so and offers Start
+    /// voice. Only Dan's tap on it starts a call, and that start reads the server's setting like any other.
+    var awaitsStart: Bool {
+        automaticStart.isHeld && (voiceState == .idle || voiceState == .ended)
+    }
+
     var showsConnectionRecovery: Bool {
         connectionPresentationState == .lost || connectionPresentationState == .retrying
     }
 
+    /// A tool runs: the state line and the minimised bar say Working, also while Jarvis already speaks.
+    var showsWorking: Bool {
+        VoiceOrbPresentation.showsWorking(voiceState, isRunningTool: isRunningTool, isAudioReady: isAudioReady,
+                                          isMuted: isMuted)
+    }
+
+    /// True while real tool work is in flight for an active, unblocked voice state (without Working's minimum-visible
+    /// floor), used to show "Previous result" only on windows that pre-dated this work turn.
+    var hasActiveToolWork: Bool {
+        guard !microphoneDenied, !signInRequired else { return false }
+        return VoiceOrbPresentation.showsWorking(voiceState, isRunningTool: isActivelyRunningTool,
+                                                 isAudioReady: isAudioReady, isMuted: isMuted)
+    }
+
+#if DEBUG && targetEnvironment(simulator)
+    /// Simulator UI test only: streams additional deltas onto the same active caption entry so compact live-tail
+    /// following is verified through genuine single-entry multiline growth.
+    func startFixtureCaptionStreamIfNeeded() {
+        guard !startedFixtureCaptionStream,
+              ProcessInfo.processInfo.arguments.contains("--screenshot-voice-stream-captions") else { return }
+        startedFixtureCaptionStream = true
+        let chunks = [
+            " Gusts stay light around six metres per second through late afternoon.",
+            " Around seven o'clock the breeze turns westerly along the harbour.",
+            " Between eight and ten o'clock gusts rise briefly toward eleven metres per second.",
+            " Skies stay mostly dry with broken cloud cover and crisp visibility.",
+            " Along the coast the breeze feels sharper near exposed piers and bridges.",
+            " Inland streets stay noticeably calmer behind the residential blocks.",
+            " Humidity remains moderate so frost holds off until the early morning hours.",
+            " Cycling back after nine should still be dry with a steady crosswind from the west.",
+            " After midnight the wind eases back down as temperatures dip near freezing.",
+            " Early tomorrow starts bright and calm before light clouds return around noon.",
+            " Latest streamed line stays visible at the bottom.",
+        ]
+        fixtureCaptionStreamTask = Task { @MainActor [weak self] in
+            for (index, chunk) in chunks.enumerated() {
+                try? await Task.sleep(for: .milliseconds(90))
+                guard !Task.isCancelled, let self else { return }
+                self.captions.receive(.assistantTranscriptDelta(
+                    delta: chunk,
+                    responseID: "fixture-assistant-2",
+                    eventID: "fixture-stream-\(index + 1)"
+                ))
+            }
+        }
+    }
+#endif
+
     var statusText: String {
         if case .reconnecting = voiceState { return JarvisVoiceLocalization.string(.reconnecting) }
         if voiceState == .failed || microphoneDenied { return JarvisVoiceLocalization.string(.offline) }
+        if showsWorking { return JarvisVoiceLocalization.string(.acting) }
         switch voiceState {
         case .idle, .connecting:
             return JarvisVoiceLocalization.string(.connecting)
@@ -265,13 +460,25 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isSessionActive && !microphoneDenied && !isEnding && screenshotState == nil
     }
 
-    var isPreview: Bool { screenshotState != nil }
-
-    func start(fromCarPlay: Bool = false) async {
-        await Task { @MainActor in await self.performStart(fromCarPlay: fromCarPlay) }.value
+    /// The model the call that is starting or running actually resolved to, for the state line. Nil when no call is in
+    /// progress, so a refused or failed start never names a model that did not connect.
+    var callModelTitle: String? {
+        isSessionActive && screenshotState == nil ? callModel.title : nil
     }
 
-    func performStart(fromCarPlay: Bool = false) async {
+    var isPreview: Bool { screenshotState != nil }
+
+    func start(fromCarPlay: Bool = false, resolvingModel: Bool = true, recovering: Bool = false) async {
+        await Task { @MainActor in
+            await self.performStart(fromCarPlay: fromCarPlay, resolvingModel: resolvingModel, recovering: recovering)
+        }.value
+    }
+
+    /// `resolvingModel` is false only for a Realtime call that is being brought back (a dropped connection, or a failed
+    /// Realtime start): it is the same call, so a setting changed since is not applied to it and no read is needed while
+    /// the connection is down. A start that follows the microphone being turned on is a new call and reads the setting.
+    /// `recovering` marks CarPlay's Retry, decided before this runs: an End that arrives in between beats it.
+    func performStart(fromCarPlay: Bool = false, resolvingModel: Bool = true, recovering: Bool = false) async {
 #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") {
             guard sessionClient == nil else { return }
@@ -297,8 +504,49 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             isAudioReady = true
             return
         }
-        guard !isStarting, !isEnding, !returnToChatRequested, sessionClient == nil else { return }
+        guard canBeginStart else { return }
+        automaticStart.started()
+        if recovering {
+            guard !endedByDan else { return }
+        } else {
+            endedByDan = false
+        }
+        ownerActions += 1
+        closeUnconfirmed = false
+        // A Voice start reads this device's setting from the server once, here, at the moment of the call: Realtime 2.1
+        // by default, Live 1.2 only when it is chosen and available. The Watch and CarPlay have no Live path, so they
+        // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal or a
+        // failed read starts no call at all: nothing falls back to the other voice.
+        startRefused = false
+        refusedStartDroppedHomeMessage = false
+        if !fromCarPlay && resolvingModel {
+            let route = await startResolver.resolve(read: { try await Self.readVoiceSettings() })
+            // nil: another tap is already waiting for the answer, or End came first. The answer belongs to no start.
+            guard let route, canBeginStart else { return }
+            switch route {
+            case .refused(let reason):
+                refuseStart(reason)
+                return
+            case .live:
+                // The app was left while the setting was being read: a Live call never opens behind another app.
+                guard UIApplication.shared.applicationState != .background else { return }
+                startLive()
+                return
+            case .realtime:
+                break
+            }
+        }
+        callModel = .realtime
+        liveTracking = false
+        liveBackgroundObserver = nil
+        liveUsageCheckOffered = false
         startedFromCarPlay = fromCarPlay
+        sessionHandoffEpoch = typedHandoffInbox.currentEpoch
+        // Only a Chat of this same signed-in session may have named the call's originating Chat.
+        callLaunchOrigin = fromCarPlay
+            ? nil : stagedLaunchOrigin.flatMap { $0.epoch == typedHandoffInbox.currentEpoch ? $0 : nil }
+        stagedLaunchOrigin = nil
+        stagedHomeBriefing = nil
         JarvisWatchBridge.shared.stopDictation()
         sessionGeneration += 1
         let generation = sessionGeneration
@@ -330,6 +578,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             try Task.checkCancellation()
             guard microphoneAllowed else {
                 microphoneDenied = true
+                refreshMicrophonePermissionState()
                 voiceState = .failed
                 liveActivitySessionID = nil
                 markRetryFailedIfNeeded()
@@ -356,6 +605,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.sessionGeneration == generation else { return }
                         self.receiveSessionState(state)
+                    }
+                },
+                onWorkChange: { [weak self] control in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.sessionGeneration == generation else { return }
+                        self.work = control
                     }
                 }
             )
@@ -390,6 +645,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             markRetryFailedIfNeeded()
             let failedClient = sessionClient
             sessionClient = nil
+            resetTypedInput()
             liveActivitySessionID = nil
             self.httpClient = nil
             stopAudio()
@@ -398,10 +654,249 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
     }
 
-    func retryIfNeeded() async {
-        guard connectionPresentationState != .lost,
-              microphoneDenied || voiceState == .failed else { return }
-        await start(fromCarPlay: startedFromCarPlay)
+    /// Nothing is in the way of a new call: none is starting, ending, running or waiting for Chat to take over. The tap's
+    /// own wait for the setting is not counted here (`startResolver` stops a second tap), so the check can be repeated
+    /// after that wait: a CarPlay call may have started meanwhile.
+    private var canBeginStart: Bool {
+        !isStarting && !isEnding && !returnToChatRequested && sessionClient == nil && !live.isPreparing && !live.isRunning
+    }
+
+    /// This device's voice setting, read fresh from the server for the call that is about to start. A read that does not
+    /// answer is a refusal to start, never a guess; the server is the only authority (see `VoiceStartResolver`).
+    private static func readVoiceSettings() async throws -> JarvisVoiceSettings {
+        let http = try JarvisComposition.makeClient(accessTokenProvider: MissingVoiceAccessTokenProvider())
+        return try await JarvisOwnerControlsClient(client: http).voiceSettings(fresh: true)
+    }
+
+    /// No call starts: the screen says why, offers Start voice again (which reads the setting again), and no provider is
+    /// opened and no microphone is taken. Dan chooses the other voice in Settings or tries again. The Chat that opened
+    /// Voice stays staged for that retry; a camera chosen for the call does not, because sharing is only ever chosen for
+    /// the call that starts, and neither does a Home message: the retry reads the setting afresh, can come much later, and
+    /// is a plain call that says so (`retryStartsWithoutHomeMessage`).
+    private func refuseStart(_ reason: VoiceStartRefusal) {
+        callModel = .realtime
+        liveTracking = false
+        startRefused = true
+        refusedStartDroppedHomeMessage = stagedHomeBriefing != nil
+        stagedHomeBriefing = nil
+        startsWithCamera = false
+        errorMessage = switch reason {
+        case .liveUnavailable: VoiceModelCopy.startLiveUnavailable
+        case .settingsUnreadable: VoiceModelCopy.startSettingsUnreadable
+        }
+        microphoneDenied = false
+        signInRequired = false
+        isAudioReady = false
+        liveActivitySessionID = nil
+        voiceState = .failed
+    }
+
+    /// Starts Dan's call on Live 1.2. It runs under this same Voice screen, state, controls and End as a Realtime call:
+    /// the Live call connects and this model mirrors what the screen shows (`syncLive`). Camera is the one source Chat's
+    /// Video asks for before the call; the host takes it with the offer, so it cannot be added once the call runs.
+    private func startLive() {
+        callModel = .live
+        startedFromCarPlay = false
+        sessionHandoffEpoch = typedHandoffInbox.currentEpoch
+        callLaunchOrigin = stagedLaunchOrigin.flatMap { $0.epoch == typedHandoffInbox.currentEpoch ? $0 : nil }
+        stagedLaunchOrigin = nil
+        // The Home message is Dan's for this one start: a failed start does not keep it for the next one.
+        let homeBriefing = stagedHomeBriefing
+        stagedHomeBriefing = nil
+        JarvisWatchBridge.shared.stopDictation()
+        sessionGeneration += 1
+        liveActivitySessionID = UUID()
+        liveActivityStarted = false
+        VoiceLiveActivityActions.session = self
+        sessionStartedAt = Date()
+        errorMessage = nil
+        stoppedWhileMinimized = false
+        visualInputUnavailable = false
+        microphoneDenied = false
+        signInRequired = false
+        isAudioReady = false
+        isMuted = false
+        connectionPresentationState = connectionPresentationMachine.apply(.connected)
+        voiceState = .connecting
+        let source: LiveShareSource? = startsWithCamera ? .camera : nil
+        startsWithCamera = false
+        live.onChange = { [weak self] in self?.syncLive() }
+        liveTracking = true
+        liveUsageCheckOffered = false
+        liveBackgroundObserver = NotificationCenter.default
+            .publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in await self?.endLiveForLeavingApp() }
+            }
+        live.start(origin: callLaunchOrigin, sharing: source, homeBriefing: homeBriefing)
+    }
+
+    /// Leaving the app (another app, the Home Screen, the lock screen) ends the Live call that is starting or running,
+    /// and with it the camera, the screen share and the Live Activity: nothing keeps capturing in the background. It is
+    /// Dan's End, so what he typed goes to Chat and the usage check is offered. A call that already failed has nothing
+    /// to end, and a Realtime call is not touched.
+    private func endLiveForLeavingApp() async {
+        guard callModel == .live, liveTracking, live.isPreparing || live.isRunning else { return }
+        var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "End Live call") {
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+            }
+        }
+        defer {
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+            }
+        }
+        await end(returnToChat: true)
+    }
+
+    /// What the Voice screen shows for the Live call, written only where it moved. A call that ended or fell back is
+    /// a failure here, whatever the reason: Live never moves to Realtime by itself, so the screen says what happened
+    /// and Dan starts again or chooses the other voice in Settings. Dan's own End stops this mirror first (`endLive`).
+    private func syncLive() {
+        guard liveTracking, !isSyncingLive else { return }
+        isSyncingLive = true
+        defer { isSyncingLive = false }
+        if captions != live.captions { captions = live.captions }
+        let next: VoiceSessionState
+        if live.hasEnded {
+            next = .failed
+        } else if live.isPreparing {
+            next = .connecting
+        } else {
+            switch live.phase {
+            case .connecting: next = .connecting
+            case .live: next = .listening
+            case .degraded: next = .reconnecting(attempt: 0)
+            // A start that failed before the call opened has a failure and no call; an old ended call the next start
+            // still holds has neither, and is not the new one.
+            case .idle, .ended, .fellBack:
+                guard live.failure != nil else { return }
+                next = .failed
+            }
+        }
+        if next == .failed {
+            failLive()
+            return
+        }
+        let changed = voiceState != next || isMuted != live.isMuted
+        if voiceState != next { voiceState = next }
+        if isAudioReady != live.isLive { isAudioReady = live.isLive }
+        if isMuted != live.isMuted { isMuted = live.isMuted }
+        if live.isTypingAvailable, !typedOffered { typedOffered = true }
+        // The call's own draft is the one that is sent and handed to Chat; Voice follows it while the call is up.
+        if live.isLive, typedDraft.text != live.draft {
+            liveSuppress = true
+            typedDraft.replace(with: live.draft)
+            liveSuppress = false
+        }
+        guard live.isLive, let sessionID = liveActivitySessionID else { return }
+        if !liveActivityStarted {
+            liveActivityStarted = true
+            try? liveActivity.start(sessionID: sessionID)
+            liveActivity.update(state: voiceState, isMuted: isMuted)
+        } else if changed {
+            liveActivity.update(state: voiceState, isMuted: isMuted)
+        }
+    }
+
+    private func failLive() {
+        let failure = live.failure
+        liveBackgroundObserver = nil
+        if live.hasEnded, !live.refusedHomeBriefing { liveUsageCheckOffered = true }
+        var message = LiveVoiceCopy.message(failure ?? .ended)
+        if live.movedToChat { message += " " + LiveVoiceCopy.inChat }
+        if voiceState != .failed { voiceState = .failed }
+        if isAudioReady { isAudioReady = false }
+        if isMuted { isMuted = false }
+        let microphoneOff = failure == .microphoneOff
+        let shown: String? = microphoneOff ? nil : message
+        if errorMessage != shown { errorMessage = shown }
+        if microphoneDenied != microphoneOff { microphoneDenied = microphoneOff }
+        if microphoneOff { refreshMicrophonePermissionState() }
+        let signedOut = failure == .signInRequired
+        if signInRequired != signedOut { signInRequired = signedOut }
+        // What was typed went to Chat with the call (or was refused with the signed-in session): it never stays here.
+        if typedOffered || !typedDraft.text.isEmpty {
+            liveSuppress = true
+            typedDraft = ComposerDraft()
+            liveSuppress = false
+            typedOffered = false
+            callLaunchOrigin = nil
+        }
+        guard liveActivitySessionID != nil else { return }
+        liveActivityStarted = false
+        liveActivitySessionID = nil
+        let activity = liveActivity
+        Task { await activity.end() }
+    }
+
+    /// Dan's End on a Live call. The call hears it first and then reports itself ended; that report is not a failure, so
+    /// the mirror stops following before it is made. What he had typed and not sent goes to Chat with the call.
+    private func endLive(returnToChat: Bool) async {
+        isEnding = true
+        defer { isEnding = false }
+        sessionGeneration += 1
+        isMinimized = false
+        liveTracking = false
+        liveBackgroundObserver = nil
+        // A call that opened leaves a usage record Dan can check, so End offers it. Ending while the call was only
+        // being prepared opened nothing, and a sign-out or a new session epoch offers nothing to the next account.
+        let hadCall = live.isRunning
+        live.end()
+        if !returnToChat {
+            liveUsageCheckOffered = false
+        } else if hadCall {
+            liveUsageCheckOffered = true
+        }
+        liveSuppress = true
+        typedDraft = ComposerDraft()
+        liveSuppress = false
+        typedOffered = false
+        callLaunchOrigin = nil
+        stoppedWhileMinimized = false
+        sessionStartedAt = nil
+        returnToChatRequested = returnToChat
+        liveActivityStarted = false
+        liveActivitySessionID = nil
+        isAudioReady = false
+        isMuted = false
+        errorMessage = nil
+        microphoneDenied = false
+        signInRequired = false
+        captions = VoiceCaptions()
+        connectionPresentationState = connectionPresentationMachine.apply(.ended)
+        voiceState = returnToChat ? .ended : .idle
+        await liveActivity.end()
+    }
+
+    /// CarPlay's Retry, which is Dan's own tap. Only a request of his starts anything: coming back to the app, unlocking
+    /// and leaving Control Center never call this with `requestedByDan: true`, so a failed or denied start waits for
+    /// his Start voice again (the screen's own action, which reads the saved setting). Here, a start that needed the
+    /// microphone reads the saved setting like a new start, so a Live call stays Live and a changed choice applies; a
+    /// failed Realtime start is brought back as the same Realtime call. A failed Live call, a refused start, a start
+    /// that is still being read, and a call that was ended are not started (`VoiceRecovery`); the tap clears the End.
+    func retryIfNeeded(requestedByDan: Bool) async {
+        if requestedByDan { endedByDan = false }
+        let recovery = VoiceRecovery.decide(VoiceRecovery.Situation(
+            showsFailure: voiceState == .failed,
+            microphoneDenied: microphoneDenied,
+            callIsLive: callModel == .live,
+            startRefused: startRefused,
+            connectionLost: connectionPresentationState == .lost,
+            startedFromCarPlay: startedFromCarPlay,
+            wasEnded: endedByDan,
+            isResolving: startResolver.isResolving,
+            isBusy: isStarting || isEnding || returnToChatRequested,
+            requestedByDan: requestedByDan
+        ))
+        switch recovery {
+        case .none: return
+        case .startSavedModel: await start(fromCarPlay: false, resolvingModel: true, recovering: true)
+        case .restartRealtime: await start(fromCarPlay: startedFromCarPlay, resolvingModel: false, recovering: true)
+        }
     }
 
     func retryNow() async {
@@ -416,13 +911,15 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let interruptedClient = sessionClient
         sessionClient = nil
         liveActivitySessionID = nil
+        work = VoiceWorkControl()
+        typedConnectionLost()
         stopAudio()
         await liveActivity.end()
         if let interruptedClient { try? await interruptedClient.end() }
         guard sessionGeneration == retryGeneration,
               connectionPresentationState == .retrying else { return }
         isStarting = false
-        await start(fromCarPlay: startedFromCarPlay)
+        await start(fromCarPlay: startedFromCarPlay, resolvingModel: false)
     }
 
     func openSettings() {
@@ -434,6 +931,26 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if cameraPermissionDenied && VoiceCameraCapture.isAuthorized {
             cameraPermissionDenied = false
         }
+    }
+
+    /// Reads, never asks: the first system prompt belongs to a start Dan made. A failure that came from the microphone
+    /// offers Open Settings while this is true and Start voice again once it is not.
+    func refreshMicrophonePermissionState() {
+        let off = AVAudioApplication.shared.recordPermission == .denied
+        if microphoneAccessOff != off { microphoneAccessOff = off }
+    }
+
+    /// What the Voice screen offers under a failure (`VoiceFailureAction`).
+    var failureAction: VoiceFailureAction {
+        VoiceFailureAction.decide(
+            microphoneFailed: microphoneDenied, microphoneAccessOff: microphoneAccessOff, signInRequired: signInRequired)
+    }
+
+    /// The failure's Start voice again opens a plain call, without the Home message Dan opened Voice for: the host refused
+    /// that message, or the start was refused with it staged and dropped it. The screen says so on the button, so no other
+    /// start (a Realtime call, CarPlay, a fresh tap, any other failure) implies it carries a message.
+    var retryStartsWithoutHomeMessage: Bool {
+        voiceState == .failed && ((callModel == .live && live.refusedHomeBriefing) || refusedStartDroppedHomeMessage)
     }
 
     func toggleSpeaker() {
@@ -462,6 +979,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private func setMuted(_ nextValue: Bool) async throws {
+        if callModel == .live {
+            guard canUseControls, live.isLive, nextValue != live.isMuted else { return }
+            live.toggleMute()
+            return
+        }
         guard let sessionClient, canUseControls else { return }
         guard nextValue != isMuted else { return }
         let generation = sessionGeneration
@@ -547,8 +1069,40 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         return true
     }
 
+    /// A new session (sign-in, sign-out, an expired session): any call is over, and so is what the last session left on
+    /// the screen: a failed end, a refused start, "sign in required", a microphone notice. The screen rests at idle with
+    /// nothing wrong and offers Start voice (`awaitsStart`); only Dan's tap starts the next call, with a fresh read of
+    /// the server's setting. Nothing here starts a call.
+    func resetForNewSession() async {
+        await closeCall(returnToChat: false)
+        guard !isEnding, !isStarting, sessionClient == nil, !live.isPreparing, !live.isRunning else { return }
+        errorMessage = closeUnconfirmed ? JarvisVoiceLocalization.string(.accessEndedUnconfirmed) : nil
+        microphoneDenied = false
+        signInRequired = false
+        startRefused = false
+        refusedStartDroppedHomeMessage = false
+        voiceState = .idle
+        refreshMicrophonePermissionState()
+    }
+
     func end(returnToChat: Bool = true) async {
+        ownerActions += 1
+        closeUnconfirmed = false
+        await closeCall(returnToChat: returnToChat)
+    }
+
+    /// `end` without dismissing the unconfirmed-close notice, for a new session's reset.
+    private func closeCall(returnToChat: Bool) async {
         guard !isEnding else { return }
+        endedByDan = true
+        // A start still waiting for the setting is over: its answer, when it comes, belongs to no call.
+        startResolver.cancel()
+        // Dan's End (or cancel) leaves with nothing staged: a start that was waiting takes no Home message.
+        stagedHomeBriefing = nil
+        if callModel == .live {
+            await endLive(returnToChat: returnToChat)
+            return
+        }
         isEnding = true
         defer { isEnding = false }
         var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -563,13 +1117,43 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 UIApplication.shared.endBackgroundTask(backgroundTask)
             }
         }
-        let cancelledStart = isStarting
         sessionGeneration += 1
         isStarting = false
         let endingClient = sessionClient
         isMinimized = false
+        resetTypedInput()
         stoppedWhileMinimized = false
         sessionStartedAt = nil
+        releaseCapture()
+        do {
+            try await VoiceCallEnd.end(endingClient)
+        } catch {
+            await tearDownFailedEnd(error)
+            return
+        }
+        // Dan is leaving: nothing of a refused or failed start, or of an End that failed before, stays on the screen.
+        errorMessage = nil
+        microphoneDenied = false
+        signInRequired = false
+        startRefused = false
+        refusedStartDroppedHomeMessage = false
+        returnToChatRequested = returnToChat
+        liveActivitySessionID = nil
+        connectionPresentationState = connectionPresentationMachine.apply(.ended)
+        sessionClient = nil
+        voiceState = returnToChat ? .ended : .idle
+        httpClient = nil
+        captions = VoiceCaptions()
+        await liveActivity.end()
+        sessionClient = nil
+        voiceSessionID = nil
+        activeResponseID = nil
+        voiceState = returnToChat ? .ended : .idle
+        isMuted = false
+    }
+
+    /// Stops everything that listens, watches or plays for a Realtime call. The caller owns the connection.
+    private func releaseCapture() {
         screenShareBridge.requestStop()
         stopScreenShareMonitoring()
         stopAudio()
@@ -586,30 +1170,61 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         updateLiveStream()
         closePhoto()
         sentMedia = []
-        if let endingClient {
-            do {
-                try await endingClient.end()
-            } catch {
-                await tearDownFailedEnd(error)
-                return
-            }
-        } else if voiceState != .ended && !cancelledStart {
-            await tearDownFailedEnd(VoiceProtocolError.endFailed)
-            return
-        }
-        returnToChatRequested = returnToChat
-        liveActivitySessionID = nil
-        connectionPresentationState = connectionPresentationMachine.apply(.ended)
+    }
+
+    /// Account access ended (expired, revoked, signed out, or a request was refused), so the call stops now and not at
+    /// the next sign-in. Capture stops before anything is awaited, a pending start is dropped and the server is asked
+    /// once to close. Nothing is started, and running it again does nothing.
+    func stopForLostAccess() {
+        automaticStart.sessionChanged()
+        let startPending = startResolver.cancel() || isStarting
+        let endingClient = sessionClient
+        let liveOpened = live.isRunning
+        // Live's closing receipt is not observable here, and a Retry has already let go of the call it is replacing.
+        let closeUnobservable = liveOpened || connectionPresentationState == .retrying
+        // Stops following Live first, so its own end is not shown as a failed call.
+        liveTracking = false
+        liveBackgroundObserver = nil
+        // Leaving Live forgets a refused Home message; a retry still on screen is a plain call and keeps saying so.
+        if retryStartsWithoutHomeMessage { refusedStartDroppedHomeMessage = true }
+        // A dropped start takes its Home message with it.
+        stagedHomeBriefing = nil
+        live.leave()
+        guard startPending || endingClient != nil || liveOpened || isSessionActive || isMinimized else { return }
+        sessionGeneration += 1
+        isStarting = false
+        // Live hands its own draft to Chat, so the mirror of it is not handed over a second time.
+        if callModel == .live { typedDraft = ComposerDraft() }
+        resetTypedInput()
+        releaseCapture()
         sessionClient = nil
-        voiceState = returnToChat ? .ended : .idle
         httpClient = nil
-        captions = VoiceCaptions()
-        await liveActivity.end()
-        sessionClient = nil
         voiceSessionID = nil
         activeResponseID = nil
-        voiceState = returnToChat ? .ended : .idle
+        liveActivityStarted = false
+        liveActivitySessionID = nil
+        sessionStartedAt = nil
+        captions = VoiceCaptions()
         isMuted = false
+        errorMessage = nil
+        connectionPresentationState = connectionPresentationMachine.apply(.ended)
+        voiceState = .idle
+
+        let activity = liveActivity
+        Task { await activity.end() }
+        let lease = JarvisBackgroundTaskLease()
+        lease.install(UIApplication.shared.beginBackgroundTask(withName: "End voice session") { [lease] in
+            _ = lease.end(synchronous: true)
+        })
+        let actions = ownerActions
+        Task {
+            defer { _ = lease.end(synchronous: true) }
+            var confirmed = !closeUnobservable
+            do { try await VoiceCallEnd.end(endingClient) } catch { confirmed = false }
+            guard !confirmed, ownerActions == actions else { return }
+            closeUnconfirmed = true
+            errorMessage = JarvisVoiceLocalization.string(.accessEndedUnconfirmed)
+        }
     }
 
     private func tearDownFailedEnd(_ error: any Error) async {
@@ -626,10 +1241,16 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         voiceState = .failed
         httpClient = nil
         isMuted = false
+        resetTypedInput()
         await liveActivity.end()
     }
 
     func startCamera() async {
+        // A Live call captures and sends its own video; a second camera here would compete with it and reach nobody.
+        if callModel == .live {
+            startLiveShare(.camera)
+            return
+        }
         guard canUseControls, !visualInputUnavailable, !isCameraEnabled, !isCameraStarting else { return }
         let generation = sessionGeneration
         isCameraStarting = true
@@ -852,8 +1473,358 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         screenShareBridge.requestStop()
     }
 
+    /// Typing is offered once the relay announced it on this call. It stays through a dropped connection so the
+    /// draft and the notice are not lost, and never appears in CarPlay, while minimised or in a preview.
+    var offersTyping: Bool {
+        typedOffered && canUseControls && !startedFromCarPlay && !carPlayConnected && !isMinimized
+    }
+
+    var canSendTyped: Bool {
+        if callModel == .live { return offersTyping && live.canSend }
+        return offersTyping && typedInput.isAvailable && !typedInput.isSending
+            && !typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Whether the last Send is still waiting for the call to confirm it. Live keeps this in its own call.
+    var typedIsSending: Bool { callModel == .live ? live.isSending : typedInput.isSending }
+
+    /// The core's notice for the last Send, from whichever call is running.
+    var typedNotice: VoiceTypedInput.Notice? { callModel == .live ? live.typedNotice : typedInput.notice }
+
+    /// Sends the draft into the live call once. It leaves the draft, the microphone, mute and screen context alone;
+    /// the draft clears only when the relay confirms the message is saved. Nothing is ever sent a second time here.
+    func sendTypedMessage() {
+        if callModel == .live {
+            guard offersTyping else { return }
+            live.setDraft(typedDraft.text)
+            live.send()
+            return
+        }
+        // The press is bound to the conversation the relay confirmed and the signed-in session it is made in, so
+        // the owner's History can later settle it for exactly that conversation. Without either it can only wait.
+        let scope = VoiceHeldPress.Scope(epoch: sessionHandoffEpoch, sessionID: voiceSessionID)
+        // Send again from a composer exactly as the last press left it retries that press under its own id. Any other
+        // composer, including one edited away and back to the same words, is a new message under a new id.
+        let origin = VoiceTypedInput.DraftOrigin(composer: typedDraft, claim: typedPressClaim)
+        guard offersTyping, let client = sessionClient,
+              let submission = typedInput.submit(
+                  draft: typedDraft.text, scope: scope, launchOrigin: callLaunchOrigin, origin: origin
+              ) else { return }
+        let generation = sessionGeneration
+        let id = submission.clientMessageID
+        typedPressClaim = VoicePressClaim(clientMessageID: id, composer: typedDraft)
+        typedSendSerial += 1
+        let serial = typedSendSerial
+        let captureSuspended = VoiceCaptureGate.isCaptureSuspended(
+            isInterrupted: isAudioInterrupted, appleMapsIsSpeaking: mapSpeech.suppressMicrophone
+        )
+        typedReceiptTask?.cancel()
+        typedReceiptTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.typedReceiptWait)
+            guard !Task.isCancelled, let self, self.sessionGeneration == generation,
+                  self.typedSendSerial == serial else { return }
+            self.typedInput.outcomeUnknown(id)
+        }
+        Task { [weak self] in
+            do {
+                try await client.sendInputText(
+                    clientMessageID: id, text: submission.text, captureSuspended: captureSuspended
+                )
+            } catch {
+                guard let self, self.sessionGeneration == generation, self.typedSendSerial == serial else { return }
+                self.typedReceiptTask?.cancel()
+                if let failure = error as? VoiceProtocolError, failure == .invalidState {
+                    self.typedInput.sendRefused(id)
+                } else {
+                    self.typedInput.outcomeUnknown(id)
+                }
+            }
+        }
+    }
+
+    func dismissTypedNotice() {
+        if callModel == .live {
+            live.dismissTypedNotice()
+        } else {
+            typedInput.dismissNotice()
+        }
+    }
+
+    /// The relay saved the message sent under `id`. The draft clears only while it is exactly as that press left it,
+    /// by the press's own id and composer and never by its words: a later edit, or the same words typed again for
+    /// another message, stays.
+    private func typedMessageAccepted(id: String) {
+        clearTypedDraftIfLeftBy(id)
+        // Earlier speech falls silent only when interruption is on, and only the replies that existed when Send
+        // was pressed. The receipt can come after the new reply started or finished, so playback removes exactly
+        // those responses and never the answer to what the owner typed.
+        guard typedInput.interruptsResponse else { return }
+        if let activeResponseID, typedInput.isSilenced(responseID: activeResponseID) {
+            self.activeResponseID = nil
+        }
+        audio.retirePlayback(responseIDs: typedInput.silencedResponses)
+    }
+
+    private func clearTypedDraftIfLeftBy(_ id: String) {
+        guard let claim = typedPressClaim, claim.holds(clientMessageID: id, composer: typedDraft) else { return }
+        _ = typedDraft.consume()
+        typedPressClaim = nil
+    }
+
+    private func typedConnectionLost() {
+        typedReceiptTask?.cancel()
+        typedInput.connectionLost()
+    }
+
+    /// Asks the relay to stop one lookup it listed, by the exact pair it listed it with, once per tap. The call keeps
+    /// going: nothing here cuts audio, mutes, stops a scroll or corrects a message, and a stop that is not answered shows
+    /// as unconfirmed instead of being sent again.
+    func stopLookup(_ row: VoiceWorkControl.Row) {
+        guard row.canStop, let client = sessionClient else { return }
+        let ref = row.ref
+        Task { try? await client.stopWork(ref) }
+    }
+
+    func dismissLookup(_ row: VoiceWorkControl.Row) {
+        guard let client = sessionClient else { return }
+        let ref = row.ref
+        Task { await client.dismissWork(ref) }
+    }
+
+    /// After a reconnect the relay has forgotten the dropped presses, so the server's own records answer instead. The
+    /// exact owner-scoped lookup (`GET /conversation/submissions/{id}`, for the Voice session the press was made in)
+    /// settles a press however far back it is; where it cannot answer, a bounded read of the owner's History still may.
+    /// This only reads. Nothing is sent again; a press the server does not confirm, or one it marks as never handed to
+    /// the model, stays unconfirmed with its draft and goes to Chat with the call. Reading nothing never means nothing was
+    /// stored. An account or call that changed meanwhile is ignored.
+    private func confirmTypedPressesFromHistory() {
+        guard let httpClient, let epoch = sessionHandoffEpoch, epoch == typedHandoffInbox.currentEpoch else { return }
+        let presses = typedInput.historyPresses(epoch: epoch)
+        guard !presses.isEmpty else { return }
+        typedHistoryTask?.cancel()
+        let generation = sessionGeneration
+        typedHistoryTask = Task { [weak self] in
+            let chat = JarvisChatClient(client: httpClient)
+            let outcomes = await VoicePressCheck.outcomes(
+                for: presses,
+                epoch: epoch,
+                lookup: { try await chat.submission($0) },
+                readPage: { sessionID, before in
+                    try? await chat.history(limit: VoicePressHistorySearch.pageSize, before: before, sessionId: sessionID)
+                },
+                readMessage: { sessionID, id in
+                    try? await chat.storedMessage(id: id, sessionId: sessionID)
+                }
+            )
+            guard !Task.isCancelled, let self, self.sessionGeneration == generation,
+                  self.sessionHandoffEpoch == epoch, epoch == self.typedHandoffInbox.currentEpoch else { return }
+            for press in presses {
+                guard case .stored(let receipt, _)? = outcomes[press.clientMessageID],
+                      let stored = self.typedInput.settle(receipt, epoch: epoch) else { continue }
+                self.typedPressStored(stored)
+            }
+        }
+    }
+
+    /// The owner's History holds a press the call lost track of. The draft clears only while it is still exactly as that
+    /// press left it (never by its words), so a later edit, or the same words typed again, stays. This proves storage
+    /// only: no reply is silenced and no answer is implied.
+    private func typedPressStored(_ stored: VoiceTypedInput.StoredPress) {
+        clearTypedDraftIfLeftBy(stored.clientMessageID)
+    }
+
+    /// True while typing was offered on this call but the connection is gone, so Send is off and the screen says why.
+    var typedReconnecting: Bool {
+        offersTyping && !(callModel == .live ? live.isTypingAvailable : typedInput.isAvailable)
+    }
+
+    // MARK: A Live call's source and replies
+
+    /// Replies to typed messages that a Live call could not stand behind, one per message, until Dan dismisses them.
+    var liveReplyNotices: [LiveReplyNotice] { callModel == .live ? live.replyNotices : [] }
+
+    /// What Voice says about the camera or screen Dan asked for last in a Live call, when something needs saying.
+    var liveSourceNotice: LiveVoiceSourceNotice? { callModel == .live ? live.sourceNotice : nil }
+
+    /// The Home message this Live call was opened for changed or went, and the host said so for Dan's first ask: it was
+    /// withheld before it was sent, or it was sent and got no answer. Shown while the call is open, until he dismisses it;
+    /// nothing asks again, replays the message or swaps another in.
+    var liveBriefingNotice: String? {
+        guard callModel == .live, live.isRunning, let notice = live.briefingNotice else { return nil }
+        return LiveVoiceCopy.briefingNotice(notice)
+    }
+
+    func dismissLiveBriefingNotice() {
+        guard callModel == .live else { return }
+        live.dismissBriefingNotice()
+    }
+
+    /// Moves each time a Live call asks for the system's broadcast sheet; the hidden picker on the Voice screen presents it.
+    var liveBroadcastPickerToken: Int { live.broadcastPickerToken }
+
+    /// Video and screen are shown as on only once the call's own evidence says so: while a picture is awaited or missing,
+    /// the source notice carries the counts instead.
+    var liveShowsCamera: Bool { callModel == .live && live.status(.camera) == .on }
+    var liveShowsScreen: Bool { callModel == .live && live.status(.screen) == .on }
+
+    /// The source is preparing, starting, on or without a picture, so Dan can stop it.
+    func liveShareIsBusy(_ source: LiveShareSource) -> Bool { callModel == .live && live.status(source).isBusy }
+
+    /// The live call has no video section, so the "+" popup says a new call is needed. A call whose host did not offer the
+    /// reservation, or answered the offer's video with audio only, never gets one.
+    var liveLacksVideo: Bool { callModel == .live && live.lacksVideo }
+
+    /// The source can be started now in this call: the video section is there, the host has not withdrawn the source, and
+    /// it is not already running. Another source that is running is switched away from, never added to.
+    func liveCanStartShare(_ source: LiveShareSource) -> Bool { callModel == .live && live.canStartShare(source) }
+
+    func startLiveShare(_ source: LiveShareSource) {
+        guard callModel == .live, canUseControls else { return }
+        live.startShare(source)
+    }
+
+    func stopLiveShare(_ source: LiveShareSource) {
+        guard callModel == .live else { return }
+        live.stopShare(source)
+    }
+
+    func restartLiveShare(_ source: LiveShareSource) {
+        guard callModel == .live, canUseControls else { return }
+        live.restartShare(source)
+    }
+
+    /// A Live call that opened has ended and its usage has not been opened yet: the Voice message offers the check too.
+    var liveOffersUsageCheck: Bool { callModel == .live && liveUsageCheckOffered && voiceState == .failed }
+
+    /// The usage page is open or Dan closed the offer: Chat, Home and Voice stop offering it for this call.
+    func dismissLiveUsageCheck() {
+        liveUsageCheckOffered = false
+    }
+
+    /// The host ended this Live call because a newer one took its place. Voice shows it as a notice, not a fault, and it
+    /// starts nothing: the next call is Dan's own Start voice again.
+    var liveWasReplaced: Bool { callModel == .live && voiceState == .failed && live.failure == .replaced }
+
+    func dismissLiveReplyNotice(messageID: String) {
+        guard callModel == .live else { return }
+        live.dismissReplyNotice(messageID: messageID)
+    }
+
+    /// Ends the call's typed input. The draft and any unresolved uncertainty move to the handoff inbox for Chat when
+    /// the call ends or fails, stamped with the epoch the call started in; a replaced session refuses it.
+    private func resetTypedInput() {
+        work = VoiceWorkControl()
+        typedReceiptTask?.cancel()
+        typedReceiptTask = nil
+        typedHistoryTask?.cancel()
+        typedHistoryTask = nil
+        typedSendSerial += 1
+        // A press whose outcome is unknown goes to Chat as its own request, never as the draft that syncs as unsent
+        // text. The draft is that press's own copy only while the claim says it is exactly as that Send left it; any
+        // later edit is the owner's newer words and goes on as an ordinary draft.
+        let uncertain = typedInput.uncertainPresses
+        let draftIsAPress = typedPressClaim.map { claim in
+            uncertain.contains { claim.holds(clientMessageID: $0.clientMessageID, composer: typedDraft) }
+        } ?? false
+        typedPressClaim = nil
+        if let epoch = sessionHandoffEpoch,
+           let handoff = VoiceTypedHandoff(
+               draft: draftIsAPress ? "" : typedDraft.text, presses: uncertain.map { VoiceTypedHandoff.Press($0) },
+               notice: typedInput.uncertaintyNotice
+           ) {
+            typedHandoffInbox.deposit(handoff, epoch: epoch)
+        }
+        typedInput.reset()
+        typedDraft = ComposerDraft()
+        typedOffered = false
+        callLaunchOrigin = nil
+    }
+
+    /// Chat adopts the handoff once. A Chat of another session epoch takes nothing.
+    func takeTypedHandoff(epoch: Int) -> VoiceTypedHandoff? {
+        typedHandoffInbox.take(epoch: epoch)
+    }
+
+    /// The signed-in session a handoff would be accepted for. Nil while that session is invalidated.
+    var typedHandoffEpoch: Int? { typedHandoffInbox.currentEpoch }
+
+    /// A Live call that ended leaves its unsent words and uncertain presses in the same inbox a Voice call uses, so the
+    /// same Chat takes them once and the same rules keep them apart. False when the signed-in session moved on.
+    @discardableResult
+    func depositLiveHandoff(_ handoff: VoiceTypedHandoff, epoch: Int) -> Bool {
+        typedHandoffInbox.deposit(handoff, epoch: epoch)
+    }
+
+    /// True while a Realtime call is starting, running, ending or minimised, so a Live call is never opened beside it:
+    /// both would need the microphone. A Live call is not counted, and neither is one that has failed.
+    var isRealtimeBusy: Bool {
+        sessionClient != nil
+            || (callModel == .realtime && (isSessionActive || isStarting || isEnding || isMinimized))
+    }
+
+    /// Sign-out, revocation or an expired session: nothing waiting or still running may reach the next account.
+    /// Called synchronously, before the shell is replaced, so no end or failure path can slip a handoff in later.
+    func invalidateTypedHandoff() {
+        // Stopping first: what a running call hands over is dropped with the rest.
+        stopForLostAccess()
+        typedHandoffInbox.invalidate()
+        sessionHandoffEpoch = nil
+        stagedLaunchOrigin = nil
+        stagedHomeBriefing = nil
+        callLaunchOrigin = nil
+        liveUsageCheckOffered = false
+    }
+
+    /// Chat names itself as the originating Chat just before it opens Voice. Only a call that has not started takes it;
+    /// a call already running keeps the origin it began with, and an unusable origin stages nothing.
+    func stageLaunchOrigin(_ origin: VoiceHeldPress.LaunchOrigin?) {
+        stagedLaunchOrigin = (sessionClient == nil && !isStarting && !startResolver.isResolving
+            && !live.isPreparing && !live.isRunning) ? origin : nil
+    }
+
+    func clearLaunchOrigin() {
+        stagedLaunchOrigin = nil
+    }
+
+    /// Home names the message Dan has selected just before it opens Voice. Only a call that has not started takes it, so
+    /// a call already running is never given one; nothing stages a message that is not there.
+    func stageHomeBriefing(_ ref: JarvisHomeBriefingRef?) {
+        stagedHomeBriefing = (sessionClient == nil && !isStarting && !startResolver.isResolving
+            && !live.isPreparing && !live.isRunning) ? ref : nil
+    }
+
+    func clearHomeBriefing() {
+        stagedHomeBriefing = nil
+    }
+
+    /// The shell moved to a new session epoch (sign-in or sign-out finished). Calls started earlier stay refused. The
+    /// Voice screen is built again for the new epoch, and that is not an opening of Dan's: it starts nothing itself.
+    func activateTypedHandoff(epoch: Int) {
+        typedHandoffInbox.activate(epoch: epoch)
+        automaticStart.sessionChanged()
+    }
+
     private func receive(_ message: VoiceServerMessage) {
+        // The accepted receipt names the press it settles by its id; the saved words say nothing about which one it was.
+        let outcome = typedInput.receive(message)
+        if case .accepted = outcome, case .inputTextReceipt(let id, _) = message { typedMessageAccepted(id: id) }
+        // The timeout ends only when the message it waits for was answered. A late receipt for an earlier
+        // message leaves the pending one, and its timeout, alone.
+        if !typedInput.isSending { typedReceiptTask?.cancel() }
+        if typedInput.isAvailable { typedOffered = true }
         switch message {
+        case .inputTextReady:
+            // The relay forgot any press the dropped connection left unknown; the owner's History can still name it.
+            confirmTypedPressesFromHistory()
+        case .inputTextReceipt, .replyUnavailable:
+            // The typed-input state already took these; they carry no audio, caption or session change.
+            break
+        case .workStopReady, .workActive, .workStopResult:
+            // The client keeps the work state per connection and publishes it; nothing here reads or answers it.
+            break
+        case .homeBriefing:
+            // Only a Live call sends it, and Live reports it through `LiveVoiceCall`, not this Realtime path.
+            break
         case .transcriptionDelta, .assistantTranscriptDelta:
             captions.receive(message)
         case .responseCreated(let responseID, _):
@@ -864,7 +1835,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             // Keep the pending state until playback starts or the relay explicitly returns to listening.
             if activity != .speaking { relayThinking = activity == .thinking }
             updateSpeechPresentation()
+        case .toolStarted(let id, let running):
+            toolActivity.started(id, running: running, at: Date())
+            refreshToolActivity()
+        case .toolFinished(let id, let running):
+            toolActivity.finished(id, running: running, at: Date())
+            refreshToolActivity()
         case .sessionReady(let sessionID):
+            clearToolActivity()
             voiceSessionID = String(sessionID)
             updateLiveStream()
             beginAudioIfNeeded()
@@ -885,6 +1863,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if isCameraEnabled { inspectCameraTurn(transcript, itemID: itemID) }
             else if isScreenSharing { inspectScreenTurn() }
         case .audioDelta(_, let base64, let responseID, _):
+            // A reply an accepted message interrupted stays silent; one that starts after the send plays.
+            guard !typedInput.isSilenced(responseID: responseID) else { break }
             mapSpeech.stop()
             do {
                 try audio.enqueuePlayback(base64, responseID: responseID)
@@ -901,10 +1881,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if activeResponseID == responseID { activeResponseID = nil }
         case .responseCancelled(let responseID):
             captions.receive(message)
-            if activeResponseID == responseID {
-                audio.stopPlayback()
-                activeResponseID = nil
-            }
+            // response.done usually arrives while the answer is still queued, so no active response matches here.
+            let cancellation = VoiceCancelledPlayback.plan(cancelled: responseID, active: activeResponseID)
+            audio.retirePlayback(responseIDs: cancellation.retiredResponseIDs)
+            if cancellation.clearsActiveResponse { activeResponseID = nil }
         case .visualContext:
             // The caption path is a working fallback, not a failure.
             break
@@ -916,6 +1896,29 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             }
         case .unknown:
             break
+        }
+    }
+
+    private func clearToolActivity() {
+        guard screenshotState == nil else { return }
+        toolActivity.reset()
+        refreshToolActivity()
+    }
+
+    /// Shows acting while a tool runs and looks again when a lost finish would lapse or a quick tool's moment ends, so
+    /// acting never sticks.
+    private func refreshToolActivity() {
+        guard screenshotState == nil else { return }
+        let now = Date()
+        isActivelyRunningTool = toolActivity.isRunning(at: now)
+        isRunningTool = toolActivity.isShown(at: now)
+        toolLapseTask?.cancel()
+        toolLapseTask = nil
+        guard isRunningTool, let lapse = toolActivity.shownChangesAt(now) else { return }
+        toolLapseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, lapse.timeIntervalSinceNow) + 0.5))
+            guard !Task.isCancelled else { return }
+            self?.refreshToolActivity()
         }
     }
 
@@ -971,7 +1974,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                     if self.voiceState != .speaking {
                         self.liveActivity.update(state: self.voiceState, isMuted: self.isMuted, pcm16: pcm16)
                     }
-                    guard !self.isMuted, !self.mapSpeech.suppressMicrophone, self.canSendAudio else { continue }
+                    guard VoiceCaptureGate.allowsRelayFrame(
+                        self.voiceState, isMuted: self.isMuted, isInterrupted: self.isAudioInterrupted,
+                        appleMapsIsSpeaking: self.mapSpeech.suppressMicrophone
+                    ) else { continue }
                     guard let client = self.sessionClient else { continue }
                     do {
                         try await client.sendAudio(pcm16, carPlay: self.startedFromCarPlay)
@@ -1073,13 +2079,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private var canSendAudio: Bool {
-        guard !isAudioInterrupted else { return false }
-        switch voiceState {
-        case .thinking, .listening, .speaking:
-            return true
-        case .idle, .connecting, .reconnecting, .ended, .failed:
-            return false
-        }
+        VoiceCaptureGate.callAcceptsAudio(voiceState, isInterrupted: isAudioInterrupted)
     }
 
     private func stopAudio() {
@@ -1109,6 +2109,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func receiveSessionState(_ state: VoiceSessionState) {
         sessionReportsSpeech = state == .speaking
+        if case .reconnecting = state { typedConnectionLost() }
         if isAudioInterrupted {
             if state == .failed || state == .ended {
                 interruptionTimeoutTask?.cancel()
@@ -1193,6 +2194,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         voiceSessionID = nil
         activeResponseID = nil
         isMuted = false
+        resetTypedInput()
         closePhoto()
         if errorMessage == nil { errorMessage = JarvisVoiceLocalization.string(.unavailable) }
         stopAudio()
@@ -1321,7 +2323,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 }
 
-private struct MissingVoiceAccessTokenProvider: AccessTokenProvider {
+struct MissingVoiceAccessTokenProvider: AccessTokenProvider {
     func currentToken(for request: HTTPRequest) async throws -> String {
         throw JarvisClientError.signInRequired
     }

@@ -3,6 +3,7 @@ import JarvisCore
 
 extension Notification.Name {
     static let jarvisMemoryChanged = Notification.Name("jarvis.memory-changed")
+    static let jarvisSettingsChanged = Notification.Name("jarvis.settings-changed")
 }
 
 /// The app-wide on-device cache. Structured data lives as files under the Caches directory; tokens stay in the
@@ -85,5 +86,11 @@ enum JarvisAppCache {
     static func invalidateAll(_ kind: JarvisRepositoryKind) async {
         await bindIfNeeded()
         await shared.invalidateAll(kind: kind)
+    }
+
+    /// Invalidates cached `/settings` and `/models` entries after a verified model deployment change.
+    static func invalidateModelSettings() async {
+        await invalidate(.settings)
+        await invalidate(.settings, scope: "deployments")
     }
 }

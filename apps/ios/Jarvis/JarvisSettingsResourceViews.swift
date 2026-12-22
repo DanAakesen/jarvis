@@ -35,7 +35,7 @@ struct JarvisProactiveSettingsRow: View {
                 Text(copy(.proactiveSuggestions))
             }
             if loading {
-                JarvisLoadingView(title: copy(.loading))
+                JarvisLoadingPlaceholder(shape: .rows(3), label: copy(.loading))
             } else if saving {
                 JarvisLoadingView(title: copy(.saving))
             } else if loadFailed || status?.available == false {
@@ -135,7 +135,7 @@ struct JarvisMemorySettingsView: View {
                 Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if loading && !showsCurrentResults {
-                JarvisLoadingView(title: copy(.loading))
+                JarvisLoadingPlaceholder(shape: .rows(3), label: copy(.loading))
             } else if showsCurrentResults && memories.isEmpty {
                 Text(copy(.noMemories)).foregroundStyle(JarvisTextTone.secondary.style)
             }
@@ -346,7 +346,7 @@ private struct JarvisMemoryEditorView: View {
                     .accessibilityHint(!loaded ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
             }
             if loading && !loaded {
-                JarvisLoadingView(title: copy(.loading))
+                JarvisLoadingPlaceholder(shape: .rows(3), label: copy(.loading))
             }
             if error != nil {
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading || saving || deleting) { Task { await load(force: true) } }
@@ -545,7 +545,7 @@ struct JarvisTargetsSettingsView: View {
                                 .font(JarvisFont.font(.bodySmall))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                     } else if loading {
-                        JarvisLoadingView(title: copy(.loading))
+                        JarvisLoadingPlaceholder(shape: .text(1), label: copy(.loading))
                     }
                 }
             }
@@ -693,7 +693,7 @@ struct JarvisHealthCredentialView: View {
                 if let credential {
                     Text(statusTitle(credential.state))
                 } else if loading {
-                    JarvisLoadingView(title: copy(.loading))
+                    JarvisLoadingPlaceholder(shape: .text(1), label: copy(.loading))
                 } else {
                     Text(copy(.statusUnknown)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
@@ -704,7 +704,7 @@ struct JarvisHealthCredentialView: View {
                 } else if credential != nil {
                     Text(copy(.none)).foregroundStyle(JarvisTextTone.secondary.style)
                 } else if loading {
-                    JarvisLoadingView(title: copy(.loading))
+                    JarvisLoadingPlaceholder(shape: .text(1), label: copy(.loading))
                 } else {
                     Text(copy(.statusUnknown)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
@@ -792,7 +792,7 @@ struct JarvisOwnerSettingsView: View {
                 if let name {
                     Text(name)
                 } else if loading {
-                    JarvisLoadingView(title: copy(.loading))
+                    JarvisLoadingPlaceholder(shape: .text(1), label: copy(.loading))
                 } else {
                     Text(copy(.statusUnknown)).foregroundStyle(JarvisTextTone.secondary.style)
                 }

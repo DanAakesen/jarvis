@@ -147,6 +147,8 @@ struct WatchGlanceMessage: View {
 private enum WatchGlanceCopy {
     static let language = JarvisAppLanguage.default
     static let openJarvis = "Open Jarvis on iPhone"
+    static let orbName = "Jarvis"
+    static let orbHint = "Opens your glance"
     static let steps = JarvisWidgetCopy.steps.text(language: language)
     static let tasksCaption = JarvisWidgetCopy.tasksCaption.text(language: language)
 
@@ -248,6 +250,44 @@ struct WatchTalkGlance: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(JarvisWidgetCopy.talk.text(language: WatchGlanceCopy.language))
+    }
+}
+
+/// The orb: the still Jarvis orb on the face. A tap opens the glance at the top and starts nothing, so it can sit
+/// where a wrist brushes it. A complication cannot animate, so the orb is the same still picture the CarPlay mark
+/// uses; it carries no personal value and is dimmed in the always-on display.
+struct WatchOrbGlance: View {
+    @Environment(\.isLuminanceReduced) private var isDimmed
+    @Environment(\.displayScale) private var displayScale
+
+    private static let side: CGFloat = 38
+
+    var body: some View {
+        orb
+            .frame(width: Self.side, height: Self.side)
+            .opacity(isDimmed ? WatchDesignMetrics.glanceOrbDimmedOpacity : WatchDesignMetrics.glanceOrbOpacity)
+            .widgetAccentable()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(WatchGlanceCopy.orbName)
+            .accessibilityHint(WatchGlanceCopy.orbHint)
+    }
+
+    @ViewBuilder private var orb: some View {
+        let frame = JarvisFilamentOrbAnimator.still(JarvisFilamentOrbInput(state: .idle, motionScale: 0, reduceMotion: true))
+        let colors = JarvisFilamentOrbColors(tokens: WatchGlanceTone.palette.dark)
+        let size = CGSize(width: Self.side, height: Self.side)
+        if let image = JarvisFilamentOrbImageRenderer.renderCGImage(primary: frame, colors: colors, size: size, scale: displayScale) {
+            Image(decorative: image, scale: displayScale)
+                .resizable()
+                .widgetAccentedRenderingMode(.accentedDesaturated)
+                .scaledToFit()
+        } else {
+            Image("JarvisMark")
+                .resizable()
+                .widgetAccentedRenderingMode(.accentedDesaturated)
+                .scaledToFit()
+        }
     }
 }
 

@@ -19,6 +19,8 @@ struct WatchFactoryTaskEditor: View {
     private var draft: WatchFactoryDraft {
         .init(projectID: project.id, title: title, request: request, agent: agent)
     }
+    /// An entry, a changed agent or a start on its way. The text fields report themselves; the agent choice needs this.
+    private var holdsWork: Bool { busy || draft.hasEntry(defaultAgent: project.defaultAgent) }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
@@ -47,6 +49,7 @@ struct WatchFactoryTaskEditor: View {
         .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(busy)
         .watchDismissOnSignOut()
+        .watchKeepsOpen(.editing, when: holdsWork)
         .onChange(of: connection.signOutGeneration) { _, _ in
             title = ""; request = ""; failure = nil; submissions = WatchFactorySubmissions()
         }

@@ -35,6 +35,8 @@ struct WatchTextInput: View {
         .sheet(isPresented: $editing) {
             NavigationStack { WatchTextEditor(title: title, text: $text, multiline: multiline) }
         }
+        // Typed text, or the editor open, is work the idle return must not cut off.
+        .watchKeepsOpen(.editing, when: editing || !text.isEmpty)
     }
 }
 
@@ -77,6 +79,7 @@ private struct WatchDictateButton: View {
 
     var body: some View {
         WatchRingButton(icon: .micFill, label: "Dictate " + title, isEnabled: !presenting) { beginDictation() }
+            .watchKeepsOpen(.capturing, when: presenting)
     }
 
     private func beginDictation() {

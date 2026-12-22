@@ -69,6 +69,16 @@ import SwiftUI
                                 carbsGoalGrams: 250, fatGoalGrams: 70, proteinGoalGrams: 130)
         value.brief = .init(text: "Your design review starts soon. Bring your notes.",
                            highlights: ["design review"], generatedAt: now)
+        value.homeBriefing = WatchHomeBriefing(
+            section: .init(status: .ok, value: JarvisHomeBriefingWidgetData(
+                generatedAt: now, state: .ready, serverGeneratedAt: now,
+                entries: [JarvisHomeBriefingWidgetData.Entry(
+                    id: "fixture-home", revision: "1", headline: "Design review is next.",
+                    highlights: ["Design review"], expiresAt: now.addingTimeInterval(3600))])),
+            bodies: [.init(
+                id: "fixture-home", revision: "1",
+                text: "Your design review starts at 09:00 in the studio. Bring the notes from last week and the open questions on the Watch layout.")],
+            sentAt: now)
         value.sourceUpdatedAt["notes"] = now
         return value
     }
@@ -170,6 +180,9 @@ import SwiftUI
         case .captureLift:
             guard let capture = request.liftCapture else { throw WatchFailure.invalidRequest }
             return try encoded(WatchLiftCaptureFixture.result(for: capture))
+        case .logWorkout:
+            guard request.sessionInput != nil else { throw WatchFailure.invalidRequest }
+            return WatchReply(id: request.id)
         case .createFactoryTask:
             if let previous = created[request.id] { return previous }
             guard let value = request.factorySubmission else { throw WatchFailure.invalidRequest }

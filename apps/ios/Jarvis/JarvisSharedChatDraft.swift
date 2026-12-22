@@ -12,8 +12,10 @@ import Observation
     @ObservationIgnored private var ready = false
     @ObservationIgnored private var applying = false
     @ObservationIgnored private var submissions = Set<UUID>()
+    @ObservationIgnored private var sentDrafts: [UUID: ChatSentDraftEvidence] = [:]
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var debounce: Task<Void, Never>?
+    @ObservationIgnored private var adoption = SharedChatDraftAdoption()
 
     var conflict: SharedChatDraftSnapshot? { state.conflict }
     struct Submission { let id: UUID; let mayClear: Bool }
@@ -38,7 +40,7 @@ import Observation
         display()
         editor.onEdit = { [weak self] text in
             guard let self, !self.applying, self.generation == Self.accountGeneration else { return }
-            self.state.edit(text)
+            self.state.edit(text, typedDuringSend: !self.submissions.isEmpty && self.editor.value.lastEditByOwner)
             self.persist()
             self.scheduleSave()
         }
@@ -100,9 +102,27 @@ import Observation
             } catch {
                 // Keep the protected local draft through network loss. Foreground refresh retries it.
             }
+            adoption.restoreSettled()
+            adoptWaiting()
         }
         syncTask = task
         await task.value
+    }
+
+    /// Words from a Voice call join the saved draft only after the first restore has settled, so they are added
+    /// to the saved or remote text and never replace it. They wait here while the restore is suspended.
+    func adopt(_ words: String) {
+        start()
+        adoption.enqueue(words)
+        adoptWaiting()
+    }
+
+    private func adoptWaiting() {
+        guard generation == Self.accountGeneration,
+              adoption.drain(into: &state, isSubmitting: !submissions.isEmpty) else { return }
+        persist()
+        display()
+        scheduleSave()
     }
 
     func choose(useLocal: Bool) {
@@ -110,6 +130,19 @@ import Observation
         persist()
         display()
         scheduleSave()
+    }
+
+    /// What joining both drafts would make, for the owner to read before confirming.
+    var mergePreview: SharedChatDraftMerge? { state.mergePreview }
+
+    /// Joins both drafts only if the preview the owner read is still exactly what would be joined. Never sends.
+    @discardableResult
+    func merge(_ previewed: SharedChatDraftMerge) -> Bool {
+        guard state.merge(previewed) else { return false }
+        persist()
+        display()
+        scheduleSave()
+        return true
     }
 
     func beginSubmission() -> Submission {
@@ -130,17 +163,34 @@ import Observation
                   remote.text.isEmpty else { return nil }
             state.observe(remote)
         }
+        sentDrafts[submission.id] = state.sentDraftEvidence
         return state.base.revision
     }
 
-    func finish(_ submission: Submission?, acceptedRevision: Int?) {
+    /// What this device knew about the draft revision this send carried, read again when the server refuses it.
+    func evidence(for submission: Submission?) -> ChatSentDraftEvidence? {
+        submission.flatMap { sentDrafts[$0.id] }
+    }
+
+    func finish(_ submission: Submission?, acceptedRevision: Int?, supersededBy currentRevision: Int? = nil) {
         guard let submission, submissions.remove(submission.id) != nil, generation == Self.accountGeneration else { return }
-        if let acceptedRevision { state.acceptedSubmission(revision: acceptedRevision) }
+        sentDrafts[submission.id] = nil
+        if let acceptedRevision {
+            if let currentRevision {
+                state.supersededSubmission(revision: acceptedRevision, currentRevision: currentRevision)
+            } else {
+                state.acceptedSubmission(revision: acceptedRevision)
+            }
+        }
         if submissions.isEmpty {
-            // A new edit made during submission takes priority over the sent editor.
-            if !editor.value.text.isEmpty { state.edit(editor.value.text) }
+            // A new edit made during submission takes priority over the sent editor. Only words the owner typed after
+            // pressing Send count as one: a text put back by the app is never staged as a draft of its own.
+            if !editor.value.text.isEmpty {
+                state.edit(editor.value.text, typedDuringSend: editor.value.lastEditByOwner)
+            }
             persist()
             scheduleSave()
+            adoptWaiting()
         }
     }
 }

@@ -22,6 +22,8 @@ struct JarvisWidgets: WidgetBundle {
         JarvisFactoryDoneWidget()
         JarvisFactoryMediumWidget()
         JarvisFactoryLargeWidget()
+        JarvisDeliverySmallWidget()
+        JarvisDeliveryMediumWidget()
         JarvisLockUpNextWidget()
         JarvisLockTasksWidget()
         JarvisLockFactoryWidget()

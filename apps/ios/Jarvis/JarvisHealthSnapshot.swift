@@ -27,6 +27,8 @@ struct JarvisHealthSnapshot {
     var mealReceipt: Double?
     /// The open Scan meal, owned by the Health area so a tab switch keeps it; nil where scanning is not offered.
     var mealScan: JarvisMealScan?
+    /// Scan meal was asked for from Home (#2523): the Nutrition tab opens its photo choice once scanning is ready.
+    var scanRequested = false
     var syncState: JarvisHealthSyncState?
     var scaleRefreshFailed = false
     var liftWriteFailed = false
@@ -65,6 +67,8 @@ struct JarvisHealthActions {
     var loadMoreLifts: () -> Void = {}
     var retryLifts: () -> Void = {}
     var loadAllBody: () async -> Void = {}
+    /// The Nutrition tab has opened the photo choice that Home asked for.
+    var scanRequestHandled: () -> Void = {}
     var photo: ((Data) -> Void)?
     /// A meal was saved outside the Log meal sheet (Scan meal): show its receipt and read today again.
     var mealSaved: (JarvisManualMeal) async -> Void = { _ in }
@@ -131,13 +135,21 @@ enum JarvisHealthSeries {
     static func workoutName(_ row: [String: JSONValue], language: JarvisAppLanguage) -> String {
         let raw = row["workout_type"]?.stringValue
         let session = row["session"]?.stringValue
+        let kind = JarvisHealthLogic.workoutKind(row: row)
         if let type = JarvisGymSessionType(rawValue: session?.lowercased() ?? ""), type != .other {
-            if type != .cardio || JarvisHealthLogic.workoutKind(raw) != .run {
+            if type != .cardio || kind != .run {
                 return type.title(language: language)
             }
         }
         let localized = JarvisHealthLocalization.workoutName(raw, language: language)
         if localized != JarvisHealthLocalization.string(.workout, language: language) { return localized }
+        if kind.isCountedWorkout, let identifier = row["activity_identifier"]?.stringValue {
+            let fromIdentifier = JarvisHealthLocalization.workoutName(identifier, language: language)
+            if fromIdentifier != JarvisHealthLocalization.string(.workout, language: language) { return fromIdentifier }
+        }
+        if let title = row["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
         if let session, !session.isEmpty, session.lowercased() != "other" { return session }
         if let raw, raw.rangeOfCharacter(from: .letters) != nil, !raw.lowercased().hasPrefix("healthkit"),
            raw.lowercased() != "other" { return raw.capitalized }
@@ -168,10 +180,11 @@ enum JarvisHealthSeries {
             } else {
                 groups = []
             }
+            let kind = JarvisHealthLogic.workoutKind(row: row)
             return JarvisHealthSession(
                 id: id, row: row, day: day, start: start,
                 name: workoutName(row, language: language),
-                kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue),
+                kind: kind,
                 minutes: row["duration_seconds"]?.numberValue.map { $0 / 60 },
                 averageHeartRate: row["avg_heart_rate"]?.numberValue, kcal: workoutKcal(row),
                 muscleGroups: groups, manualID: row["manual_workout_id"]?.stringValue,

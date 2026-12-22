@@ -75,14 +75,34 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
     public let manualDurationMinutes: Int?
     public let healthKitID: String?
     public let healthActivity: String?
+    public let healthActivityIdentifier: String?
+    public let title: String?
+    /// The distance Apple Health recorded; nil when unknown.
+    public let distance: Double?
+    public let distanceUnit: String?
 
     public var workoutType: String {
         if let healthActivity { return healthActivity }
-        switch session {
-        case .chest, .back, .arms, .legs, .strength: return "gym"
-        case .cardio, .other: return "other"
+        switch workoutKind {
+        case .gym: return "gym"
+        case .run: return "running"
+        case .other: return "other"
         }
     }
+
+    public var workoutKind: JarvisHealthLogic.WorkoutKind {
+        JarvisHealthLogic.workoutKind(
+            type: healthActivity,
+            activityIdentifier: healthActivityIdentifier,
+            session: session.rawValue,
+            muscleGroups: muscleGroups,
+            title: title,
+            isManual: manualWorkoutID != nil
+        )
+    }
+
+    /// Only gym (strength / manual gym splits) and running sessions count as workouts.
+    public var isCountedWorkout: Bool { workoutKind.isCountedWorkout }
 
     public init(
         performedAt: Date,
@@ -93,8 +113,14 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
         manualWorkoutID: String? = nil,
         manualDurationMinutes: Int? = nil,
         healthKitID: String? = nil,
-        healthActivity: String? = nil
+        healthActivity: String? = nil,
+        healthActivityIdentifier: String? = nil,
+        title: String? = nil,
+        distance: Double? = nil,
+        distanceUnit: String? = nil
     ) {
+        self.distance = distance
+        self.distanceUnit = distanceUnit
         self.performedAt = performedAt
         self.session = session
         self.muscleGroups = muscleGroups
@@ -104,6 +130,8 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
         self.manualDurationMinutes = manualDurationMinutes
         self.healthKitID = healthKitID
         self.healthActivity = healthActivity
+        self.healthActivityIdentifier = healthActivityIdentifier
+        self.title = title
     }
 }
 
@@ -136,11 +164,20 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
         self.others = others
     }
 
-    /// A Health workout matches a saved log of the same session. A Health strength workout has no muscle group, so it
-    /// matches any saved log that is not cardio.
-    static func sameWorkout(_ saved: JarvisGymSessionType, _ health: JarvisGymSessionType) -> Bool {
-        if saved == health { return true }
-        return health == .strength && saved != .cardio && saved != .other
+    /// How the iPhone and the Watch read training, so one session counts once on both: the Jarvis logs, then this
+    /// device's Apple Health, then the uploaded Apple Health rows.
+    public static func training(
+        saved: any JarvisGymLogStore, device: any JarvisGymLogStore, synced: any JarvisGymLogStore
+    ) -> Self {
+        Self(primary: Self(primary: saved, others: [device]), others: [synced])
+    }
+
+    /// Time-based merging requires both entries to belong to the same counted category (`.gym` or `.run`), so generic
+    /// cardio or non-counted activities (walks, yoga, HIIT, bare treadmill) never merge with a run or gym session.
+    static func sameWorkout(_ saved: JarvisGymLogEntry, _ health: JarvisGymLogEntry) -> Bool {
+        let savedKind = saved.workoutKind
+        guard savedKind.isCountedWorkout else { return false }
+        return savedKind == health.workoutKind
     }
 
     public func entries(since: Date) async throws -> [JarvisGymLogEntry] {
@@ -160,18 +197,27 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                 succeeded = true
                 var matched = Set<Int>()
                 for candidate in extra {
-                    // One source row can enrich only one primary row. Pick the nearest log,
-                    // so several nearby workouts cannot each receive the same workout's totals.
-                    let index = primaryEntries.indices.filter {
-                        guard !matched.contains($0) else { return false }
-                        if let existingID = primaryEntries[$0].healthKitID, let candidateID = candidate.healthKitID {
-                            return existingID.lowercased() == candidateID.lowercased()
+                    // One source row can enrich only one primary row. Exact HealthKit identity wins first; otherwise
+                    // pick the nearest counted workout of the same kind within two hours.
+                    let index: Int?
+                    if let candidateID = candidate.healthKitID,
+                       let exact = primaryEntries.indices.first(where: {
+                           !matched.contains($0)
+                               && primaryEntries[$0].healthKitID?.lowercased() == candidateID.lowercased()
+                       }) {
+                        index = exact
+                    } else {
+                        index = primaryEntries.indices.filter {
+                            guard !matched.contains($0) else { return false }
+                            if primaryEntries[$0].healthKitID != nil, candidate.healthKitID != nil {
+                                return false
+                            }
+                            return Self.sameWorkout(primaryEntries[$0], candidate)
+                                && abs(primaryEntries[$0].performedAt.timeIntervalSince(candidate.performedAt)) < 7200
+                        }.min {
+                            abs(primaryEntries[$0].performedAt.timeIntervalSince(candidate.performedAt))
+                                < abs(primaryEntries[$1].performedAt.timeIntervalSince(candidate.performedAt))
                         }
-                        return Self.sameWorkout(primaryEntries[$0].session, candidate.session)
-                            && abs(primaryEntries[$0].performedAt.timeIntervalSince(candidate.performedAt)) < 7200
-                    }.min {
-                        abs(primaryEntries[$0].performedAt.timeIntervalSince(candidate.performedAt))
-                            < abs(primaryEntries[$1].performedAt.timeIntervalSince(candidate.performedAt))
                     }
                     guard let index else {
                         merged.append(candidate)
@@ -180,7 +226,8 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                     matched.insert(index)
                     let existing = merged[index]
                     merged[index] = JarvisGymLogEntry(
-                        performedAt: existing.performedAt, session: existing.session,
+                        performedAt: existing.performedAt,
+                        session: existing.session == .other ? candidate.session : existing.session,
                         muscleGroups: existing.muscleGroups.isEmpty ? candidate.muscleGroups : existing.muscleGroups,
                         durationMinutes: existing.durationMinutes > 0 ? existing.durationMinutes : candidate.durationMinutes,
                         activeKilocalories: existing.activeKilocalories > 0
@@ -188,7 +235,11 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                         manualWorkoutID: existing.manualWorkoutID ?? candidate.manualWorkoutID,
                         manualDurationMinutes: existing.manualDurationMinutes ?? candidate.manualDurationMinutes,
                         healthKitID: existing.healthKitID ?? candidate.healthKitID,
-                        healthActivity: existing.healthActivity ?? candidate.healthActivity
+                        healthActivity: existing.healthActivity ?? candidate.healthActivity,
+                        healthActivityIdentifier: existing.healthActivityIdentifier ?? candidate.healthActivityIdentifier,
+                        title: existing.title ?? candidate.title,
+                        distance: existing.distance ?? candidate.distance,
+                        distanceUnit: existing.distance != nil ? existing.distanceUnit : candidate.distanceUnit
                     )
                 }
             } catch {

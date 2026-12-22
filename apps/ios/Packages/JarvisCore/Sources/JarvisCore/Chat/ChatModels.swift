@@ -44,9 +44,16 @@ public struct ChatMessage: Codable, Equatable, Sendable {
     public let at: String
     /// Structured content saved with an assistant reply.
     public let blocks: [ChatBlock]
+    /// Optional server-attached native navigation/context links bound to confirmed blocks on this reply.
+    public let nativeResults: [ChatNativeResult]
+    /// The press id the server stored this message under, when it echoes one. An older backend sends none, and a
+    /// malformed echo is read as none: a stored message is never dropped for it.
+    public let submissionId: ChatSubmissionID?
+    /// The running turn's first message, on the message a Steer stored.
+    public let sourceTurnId: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, sessionId, role, text, model, at, blocks
+        case id, sessionId, role, text, model, at, blocks, nativeResults, submissionId, sourceTurnId
     }
 
     public init(from decoder: Decoder) throws {
@@ -57,7 +64,12 @@ public struct ChatMessage: Codable, Equatable, Sendable {
         text = try container.decode(String.self, forKey: .text)
         model = try container.decodeIfPresent(String.self, forKey: .model)
         at = try container.decode(String.self, forKey: .at)
+        submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
+        sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
         blocks = ChatBlock.decodeLossy(from: container, forKey: .blocks)
+        nativeResults = ChatNativeResult.decodeLossy(
+            from: container, forKey: .nativeResults, role: role, blocks: blocks
+        )
     }
 }
 
@@ -100,26 +112,56 @@ public enum ChatConnectionState: Equatable, Sendable {
     case connected
 }
 
-public struct ActiveChatTurn: Codable, Equatable, Sendable {
+public struct ActiveChatTurn: Codable, Equatable, Hashable, Sendable {
     public let sessionId: String
     public let messageId: String
+    /// The press that opened this turn, when the server names it (owner only, lowercase). It is never proof of a later
+    /// Steer, and a missing or unreadable value only means the server does not say.
+    public let submissionId: ChatSubmissionID?
 
-    public init(sessionId: String, messageId: String) {
+    private enum CodingKeys: String, CodingKey { case sessionId, messageId, submissionId }
+
+    public init(sessionId: String, messageId: String, submissionId: ChatSubmissionID? = nil) {
         self.sessionId = sessionId
         self.messageId = messageId
+        self.submissionId = submissionId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try container.decode(String.self, forKey: .sessionId)
+        messageId = try container.decode(String.self, forKey: .messageId)
+        submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
+    }
+
+    /// A turn is the same turn however it was named, so the submission id is evidence about it and not part of it.
+    public static func == (lhs: ActiveChatTurn, rhs: ActiveChatTurn) -> Bool {
+        lhs.sessionId == rhs.sessionId && lhs.messageId == rhs.messageId
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sessionId)
+        hasher.combine(messageId)
     }
 }
 
 public enum ActiveChatTurnSelection {
     public static func select(
         turns: [ActiveChatTurn],
-        forSessionID sessionID: String?
+        forSessionID sessionID: String?,
+        excluding excludedTurns: Set<ActiveChatTurn> = [],
+        allowDifferentSessionFallback: Bool = false
     ) -> ActiveChatTurn? {
-        guard let sessionID,
-              let matchingTurn = turns.first(where: { $0.sessionId == sessionID }) else {
-            return turns.first
+        let candidates = excludedTurns.isEmpty
+            ? turns
+            : turns.filter { !excludedTurns.contains($0) }
+        guard let sessionID else {
+            return candidates.first
         }
-        return matchingTurn
+        if let matchingTurn = candidates.first(where: { $0.sessionId == sessionID }) {
+            return matchingTurn
+        }
+        return allowDifferentSessionFallback ? candidates.first : nil
     }
 }
 
@@ -165,6 +207,60 @@ public struct ChatHistoryAttachment: Codable, Equatable, Sendable {
     }
 }
 
+/// The kind of press the server stored a message for. Chat's two routes and a typed Voice press are told apart here and
+/// owned by their own receipts (`ChatSubmissionReceipt`, `VoicePressReceipt`); a kind a newer server adds decodes as
+/// `.other`, so it can never hide a message or its page.
+public enum ChatStoredSubmissionKind: Equatable, Sendable, Codable {
+    case turn
+    case steer
+    case voice
+    case other(String)
+
+    public init(wire: String) {
+        switch wire {
+        case "turn": self = .turn
+        case "steer": self = .steer
+        case "voice": self = .voice
+        default: self = .other(wire)
+        }
+    }
+
+    public var wire: String {
+        switch self {
+        case .turn: "turn"
+        case .steer: "steer"
+        case .voice: "voice"
+        case .other(let wire): wire
+        }
+    }
+
+    /// The Chat press kind, or nil for anything Chat does not own.
+    public var chatKind: ChatSubmissionReceipt.Kind? {
+        switch self {
+        case .turn: .turn
+        case .steer: .steer
+        case .voice, .other: nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(wire: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(wire)
+    }
+}
+
+/// What the server records about a typed Voice press whose words were stored but never handed to the model. Only the
+/// server's own positive record counts, and only for the one press that carries it: an absent field means the server does
+/// not say (an older service, or a press it has no record for), never that the words reached the model, and any value
+/// this build does not know decodes as absent.
+public enum ChatStoredSubmissionDispatch: String, Equatable, Sendable, Codable {
+    case undispatched
+}
+
 public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let id: String
     public let sessionId: String
@@ -180,9 +276,17 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let toolCalls: [ChatHistoryToolCall]
     public let attachments: [ChatHistoryAttachment]
     public let blocks: [ChatBlock]
+    public let nativeResults: [ChatNativeResult]
+    /// What the server stored about the press that wrote this message (owner only). Each field is read on its own and
+    /// an unreadable one is simply absent, so a newer value can never hide the message or its page.
+    public let submissionId: ChatSubmissionID?
+    public let submissionKind: ChatStoredSubmissionKind?
+    public let sourceTurnId: String?
+    public let submissionDispatch: ChatStoredSubmissionDispatch?
 
     private enum CodingKeys: String, CodingKey {
-        case id, sessionId, channel, language, role, text, model, replyToTurnId, interrupted, voiceMinutes, at, toolCalls, attachments, blocks
+        case id, sessionId, channel, language, role, text, model, replyToTurnId, interrupted, voiceMinutes, at, toolCalls, attachments, blocks, nativeResults
+        case submissionId, submissionKind, sourceTurnId, submissionDispatch
     }
 
     public init(from decoder: Decoder) throws {
@@ -201,6 +305,15 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
         toolCalls = try container.decode([ChatHistoryToolCall].self, forKey: .toolCalls)
         attachments = try container.decode([ChatHistoryAttachment].self, forKey: .attachments)
         blocks = ChatBlock.decodeLossy(from: container, forKey: .blocks)
+        nativeResults = ChatNativeResult.decodeLossy(
+            from: container, forKey: .nativeResults, role: role, blocks: blocks
+        )
+        submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
+        submissionKind = (try? container.decodeIfPresent(String.self, forKey: .submissionKind))
+            .map(ChatStoredSubmissionKind.init(wire:))
+        sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
+        submissionDispatch = (try? container.decodeIfPresent(String.self, forKey: .submissionDispatch))
+            .flatMap(ChatStoredSubmissionDispatch.init(rawValue:))
     }
 }
 
@@ -219,13 +332,73 @@ public enum ChatHistoryOrdering {
 }
 
 public struct ChatHistoryPage: Codable, Equatable, Sendable {
+    public enum DispatchedSubmissionStatus: Equatable, Sendable {
+        case confirmedComplete(userMessageID: String)
+        case acceptedWithoutReply(userMessageID: String)
+        case unknown
+        case absent
+    }
+
     public let messages: [ChatHistoryMessage]
     public let nextCursor: String?
 
-    public func confirmsReply(toTurn messageID: String) -> Bool {
+    public init(messages: [ChatHistoryMessage], nextCursor: String? = nil) {
+        self.messages = messages
+        self.nextCursor = nextCursor
+    }
+
+    public func confirmsReply(toTurn messageID: String, inSession sessionID: String? = nil) -> Bool {
         messages.contains {
-            $0.channel == .chat && $0.role == .jarvis && !$0.interrupted && $0.replyToTurnId == messageID
+            $0.channel == .chat &&
+                (sessionID == nil || $0.sessionId == sessionID) &&
+                $0.role == .jarvis &&
+                !$0.interrupted &&
+                $0.replyToTurnId == messageID
         }
+    }
+
+    /// Reconciles whether an unacknowledged `POST /turns` actually landed on the server in `sessionID`.
+    /// Requires a known non-empty Chat `sessionID` and positive content correlation: exact trimmed text and exact
+    /// server attachment ID set equality (including zero attachments `[]`). Ignores Voice, proactive/other channels,
+    /// other sessions, and pre-existing `priorMessageIDs`. Returns `.unknown` whenever absence cannot be proved
+    /// (missing session, no positive correlation key, or a truncated page that did not reach `priorMessageIDs`).
+    public func dispatchedSubmissionStatus(
+        sessionID: String?,
+        submittedText: String,
+        submittedAttachmentIDs: [String] = [],
+        priorMessageIDs: Set<String>
+    ) -> DispatchedSubmissionStatus {
+        guard let sessionID, !sessionID.isEmpty else {
+            return .unknown
+        }
+        let normalizedTarget = submittedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedAttachmentIDs = Set(submittedAttachmentIDs)
+        guard !normalizedTarget.isEmpty || !submittedAttachmentIDs.isEmpty else {
+            return .unknown
+        }
+        let ordered = ChatHistoryOrdering.ordered(messages.filter { message in
+            message.channel == .chat && message.sessionId == sessionID
+        })
+        let matchedRequest = ordered.last { message in
+            guard message.role == .dan, !priorMessageIDs.contains(message.id) else {
+                return false
+            }
+            let textMatches = message.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedTarget
+            guard textMatches else { return false }
+            guard message.attachments.count == submittedAttachmentIDs.count else {
+                return false
+            }
+            return Set(message.attachments.map(\.id)) == expectedAttachmentIDs
+        }
+        guard let matchedRequest else {
+            let reachedPriorWatermark = nextCursor == nil ||
+                (!priorMessageIDs.isEmpty && ordered.contains { priorMessageIDs.contains($0.id) })
+            return reachedPriorWatermark ? .absent : .unknown
+        }
+        if confirmsReply(toTurn: matchedRequest.id, inSession: sessionID) {
+            return .confirmedComplete(userMessageID: matchedRequest.id)
+        }
+        return .acceptedWithoutReply(userMessageID: matchedRequest.id)
     }
 
     /// In an isolated test, the next Dan message bounds what could be this request's reply.
@@ -238,7 +411,7 @@ public struct ChatHistoryPage: Codable, Equatable, Sendable {
     }
 }
 
-public struct ChatAttachmentUpload: Sendable {
+public struct ChatAttachmentUpload: Sendable, Equatable {
     public let fileName: String
     public let contentType: String
     public let data: Data
@@ -250,7 +423,49 @@ public struct ChatAttachmentUpload: Sendable {
     }
 }
 
+/// The server's refusal of a draft revision it has already sent (HTTP 409, code `draft_already_sent`). Nothing was
+/// stored for the refused request. `messageId` is present only when the refused revision is the one that was sent, so it
+/// names the stored message; a revision older than `sentRevision` has no message of its own. `turnId` is present only
+/// when that message started a turn that can still be followed (a steer has none).
+///
+/// `currentRevision` is present only on a refused composite (`reason: superseded_composite`): a draft revision made by
+/// adding a passage to the draft before it, refused because that earlier draft was sent first. Its `sentRevision` is the
+/// earlier draft, strictly below `draftRevision`, and `currentRevision` is the draft the server holds now, newer than
+/// the refused one. It carries no `messageId` or `turnId` because nothing was stored for it. The message the server
+/// names for an older revision (`sentMessageId`) is the newest one sent, not this revision's words, so it is not read.
+public struct DraftAlreadySent: Equatable, Sendable {
+    public let draftRevision: Int
+    public let sentRevision: Int
+    public let messageId: String?
+    public let sessionId: String?
+    public let turnId: String?
+    public let currentRevision: Int?
+
+    public var isSupersededComposite: Bool { currentRevision != nil }
+
+    public init(
+        draftRevision: Int, sentRevision: Int, messageId: String? = nil, sessionId: String? = nil, turnId: String? = nil,
+        currentRevision: Int? = nil
+    ) {
+        self.draftRevision = draftRevision
+        self.sentRevision = sentRevision
+        self.messageId = messageId
+        self.sessionId = sessionId
+        self.turnId = turnId
+        self.currentRevision = currentRevision
+    }
+}
+
 public enum JarvisChatClientError: Error, Equatable, Sendable {
+    case draftAlreadySent(DraftAlreadySent)
+    /// A Steer the server refused because the reply is still unwinding an acknowledged stop (HTTP 409, code
+    /// `turn_stopping`). Nothing was stored and the draft revision was not used, so the text is still the owner's.
+    case turnStopping
+    /// The server had already stored this exact press (HTTP 409, code `submission_received`). It proves storage only.
+    case submissionReceived(ChatSubmissionReceipt)
+    /// The server holds this press's id for different words or files (HTTP 409, code `submission_conflict`). It says
+    /// nothing about what was stored, so the request stays with its owner.
+    case submissionConflict(ChatSubmissionID)
     case invalidTextLength
     case tooManyAttachments
     case invalidAttachmentIDs
@@ -266,6 +481,21 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
     public var serverFailure: ChatTurnFailure? {
         guard case let .serverEvent(code, message) = self else { return nil }
         return ChatTurnFailure(code: code, message: message?.isEmpty == false ? message : nil)
+    }
+
+    public var draftRefusal: DraftAlreadySent? {
+        guard case let .draftAlreadySent(refusal) = self else { return nil }
+        return refusal
+    }
+
+    public var submissionReceipt: ChatSubmissionReceipt? {
+        guard case let .submissionReceived(receipt) = self else { return nil }
+        return receipt
+    }
+
+    public var isSubmissionConflict: Bool {
+        if case .submissionConflict = self { return true }
+        return false
     }
 }
 
