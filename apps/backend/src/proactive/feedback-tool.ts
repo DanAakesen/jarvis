@@ -239,7 +239,7 @@ export function createItemFeedbackCapability(
           const priorRecallForItem = priorRecalls.slice().reverse().find((entry) =>
             entry.items.some(({ id }) => id === input.itemId));
           if (!explicitIdReference) {
-            const opened = await request.server?.proactiveConversationContext?.openedFinding?.(owner);
+            const opened = await request.server?.proactiveConversationContext?.openedFinding?.(owner, message.id);
             signal.throwIfAborted();
             const openedAt = opened ? opened.selectedAt.getTime() : -Infinity;
             const recallAt = latestPriorRecall ? latestPriorRecall.at : -Infinity;

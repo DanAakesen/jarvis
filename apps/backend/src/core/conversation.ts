@@ -57,6 +57,8 @@ import { readRuntimeTests, runtimeTestUnavailableMessage } from './runtime-test-
 import { PiGatewayError } from '../pi/errors.js';
 import { failureWords } from '../pi/tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
+import { inboxSubjectSchema, type InboxSubjectRef } from '../proactive/inbox-view.js';
+import type { AttachedSubject } from '../proactive/conversation-context.js';
 import { failureCopy } from '@jarvis/contracts';
 import { createUnconfiguredPiAgent } from '../pi/gateway.js';
 import { registerManagedRuntimeRoutes } from './managed-runtime-routes.js';
@@ -662,6 +664,8 @@ return {
         windowsOrigin?: WindowsOriginInput;
         mailSelection?: MailSelection;
         homeBriefingRef?: HomeBriefingRef;
+        /** The Inbox item shown as attached to this message; null when the client shows none. */
+        inboxSubject?: InboxSubjectRef | null;
         draftRevision?: number;
         submissionId?: string;
         attachmentIds?: string[];
@@ -676,6 +680,13 @@ return {
         if (body && typeof body === 'object' && 'homeBriefingRef' in body &&
           (!homeBriefingRefSchema.safeParse(body.homeBriefingRef).success || 'mailSelection' in body || !('windowsOrigin' in body))) {
           return reply.code(400).send({ error: 'invalid_briefing_request' });
+        }
+        if (body && typeof body === 'object' && Object.hasOwn(body, 'inboxSubject')) {
+          const { inboxSubject } = body as Record<string, unknown>;
+          if (!inboxSubjectSchema.nullable().safeParse(inboxSubject).success ||
+              (inboxSubject !== null && ('homeBriefingRef' in body || 'mailSelection' in body))) {
+            return reply.code(400).send({ error: 'invalid_request' });
+          }
         }
         if (typeof body !== 'object' || body === null || !Object.hasOwn(body, 'visualContext')) return;
         if (!normalizeVisualContext((body as Record<string, unknown>).visualContext)) {
@@ -692,6 +703,8 @@ return {
             windowsOrigin: windowsOriginSchema,
             homeBriefingRef: { type: 'object', properties: { id: { type: 'string' }, revision: { type: 'string' } },
               required: ['id', 'revision'], additionalProperties: false },
+            // Validated strictly in preValidation; a typed schema here would coerce it.
+            inboxSubject: {},
             mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
               properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
             draftRevision: draftRevisionSchema,
@@ -791,6 +804,18 @@ return {
       const selection = request.body.mailSelection;
       if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
         return reply.code(409).send({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
+      }
+      // Resolved before anything is stored: a changed item refuses the message rather than being swapped for another.
+      let attachedSubject: AttachedSubject | null | undefined = request.body.inboxSubject === null ? null : undefined;
+      if (request.body.inboxSubject) {
+        if (!owner || !piRequested) return reply.code(400).send({ error: 'invalid_request' });
+        const resolved = app.proactiveConversationContext
+          ? await app.proactiveInboxView?.resolveSubject(request.body.inboxSubject, AbortSignal.timeout(5_000))
+            .catch(() => undefined)
+          : undefined;
+        if (resolved === 'stale') return reply.code(409).send({ error: 'stale_subject' });
+        if (!resolved) return reply.code(503).send({ error: 'subject_unavailable' });
+        attachedSubject = resolved;
       }
       const agent = piRequested ? (app.piAgent ?? createUnconfiguredPiAgent()) : app.conversationAgent;
       if (!agent) return reply.code(503).send({ error: 'Chat is unavailable until the Jarvis agent is configured' });
@@ -948,6 +973,7 @@ return {
         const windowsMessages = new Set<string>();
         const uiNavigationMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
+        const subjectReleases: Array<() => void> = [];
         const readHeader = (name: string): string => {
           const raw = request.headers[name];
           return typeof raw === 'string' ? raw.trim() : '';
@@ -987,6 +1013,10 @@ return {
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
             nativeResultMessages.add(turnMessageId);
+            if (attachedSubject !== undefined && piRequested) {
+              const release = app.proactiveConversationContext?.bindTurn?.(turnMessageId, attachedSubject);
+              if (release) subjectReleases.push(release);
+            }
             let partial = '';
             let partialBytes = 0;
             let lastCodeUnit = NaN;
@@ -1037,7 +1067,9 @@ return {
               } else {
                 let proactiveContext: string | undefined;
                 if (!session.runtimeTest && app.proactiveConversationContext) {
-                  const readPromise = app.proactiveConversationContext.read(request.principal!.objectId);
+                  const readPromise = attachedSubject === undefined
+                    ? app.proactiveConversationContext.read(request.principal!.objectId)
+                    : app.proactiveConversationContext.read(request.principal!.objectId, { subject: attachedSubject });
                   try {
                     if (signal.aborted) {
                       void readPromise.catch(() => {});
@@ -1482,6 +1514,7 @@ return {
           for (const id of nativeResultMessages) app.nativeResults?.discardTurn(app.ownerObjectId, id);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
+          for (const release of subjectReleases) release();
           if (request.principal) {
             for (const id of uiNavigationMessages) app.uiNavigation.unbindChatTurn(request.principal.objectId, id);
           }

@@ -84,6 +84,8 @@ export interface FindingInput {
   dedupeKey: string;
   /** Reuse a pre-upgrade Inbox card whose key ended in its Copenhagen review date. */
   adoptDatedInboxKey?: true;
+  /** For replays of an automatic result: when the key exists, return the stored finding unchanged. */
+  keepExisting?: true;
   title: string;
   body: string;
   category: NonNullable<Item['category']>;
@@ -119,6 +121,8 @@ export interface ProactiveItemsStore {
   snoozedIds(now: Date): Promise<string[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
   upsertFinding(input: FindingInput, guard?: FindingWriteGuard): Promise<Item>;
+  /** Findings whose dedupe key starts with `prefix` (a literal chosen by code), newest first. */
+  listByKey(prefix: string, limit: number): Promise<{ key: string; item: Item }[]>;
   markTodoAdded(itemIds: readonly string[]): Promise<void>;
   renameEvidenceTaskPaths?(moves: readonly { readonly from: string; readonly to: string }[]): Promise<number>;
 }
@@ -372,6 +376,7 @@ export function createMemoryProactiveStore(
         }
         const existingId = findings.get(existingKey);
         const existing = existingId ? items.get(existingId) : undefined;
+        if (input.keepExisting && existing) return copyItem(existing);
         const material = JSON.stringify([input.dueAt, input.eventStartAt ?? null, input.eventEndAt ?? null]);
         const changed = existing !== undefined && (materials.get(existing.id) !== material ||
           (input.urgency === 'time_critical' && existing.urgency !== 'time_critical'));
@@ -416,6 +421,16 @@ export function createMemoryProactiveStore(
         findings.set(input.dedupeKey, item.id);
         materials.set(item.id, material);
         return copyItem(item);
+      },
+      async listByKey(prefix, limit) {
+        return [...findings]
+          .filter(([key]) => key.startsWith(prefix))
+          .flatMap(([key, id]) => {
+            const item = items.get(id);
+            return item && itemAllowed(settings, item) ? [{ key, item: copyItem(item) }] : [];
+          })
+          .sort((a, b) => b.item.createdAt.localeCompare(a.item.createdAt))
+          .slice(0, limit);
       },
       async markTodoAdded(itemIds) {
         for (const id of itemIds) {

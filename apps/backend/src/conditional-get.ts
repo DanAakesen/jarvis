@@ -19,6 +19,7 @@ export const cacheableGetRoutes: ReadonlySet<string> = new Set([
   '/daily/nutrition-targets',
   '/proactive/status',
   '/proactive/items',
+  '/proactive/inbox',
   '/proactive/runs',
 ]);
 

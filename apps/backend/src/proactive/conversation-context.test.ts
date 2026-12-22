@@ -187,6 +187,37 @@ describe('proactive conversation context', () => {
     expect(text).toContain('never recite credentials, tokens, passwords, or OTP/verification codes aloud');
   });
 
+  it('answers "why this" from the attached item after a newer one arrived, and nothing when the chip was removed', async () => {
+    const itemA = makeFinding(findingA, 'Renew passport');
+    const itemB = makeFinding(findingB, 'Flight check-in');
+    const context = createProactiveConversationContext(
+      owner,
+      { async get(id) { return id === findingA ? itemA : itemB; } },
+      { async read() { return { itemId: findingB, selectedAt: now }; }, async select() { return true; } },
+      undefined,
+      () => now,
+    );
+    const attached = { data: { kind: 'finding', title: itemA.title }, finding: { itemId: findingA, material: findingMaterial(itemA) } };
+
+    const text = await context.read(owner, { subject: attached });
+    expect(text).toContain('Renew passport');
+    expect(text).not.toContain('Flight check-in');
+    expect(await context.read(owner, { subject: null })).toBeUndefined();
+    expect(await context.read('22222222-2222-4222-8222-222222222222', { subject: attached })).toBeUndefined();
+    // A client that predates subjects keeps the persisted selection.
+    expect(await context.read(owner)).toContain('Flight check-in');
+
+    const release = context.bindTurn!('42', attached);
+    expect(await context.openedFinding!(owner, '42')).toMatchObject({ itemId: findingA, material: findingMaterial(itemA) });
+    expect(await context.openedFinding!(owner, '43')).toMatchObject({ itemId: findingB });
+    release();
+    expect(await context.openedFinding!(owner, '42')).toMatchObject({ itemId: findingB });
+    context.bindTurn!('44', null);
+    expect(await context.openedFinding!(owner, '44')).toBeUndefined();
+    context.bindTurn!('45', { data: {}, captureId: 'abcdef0123456789' });
+    expect((await context.openedFinding!(owner, '45'))?.itemId).toBe('capture:abcdef0123456789');
+  });
+
   it('preserves a usable fresh opened selection when latestProactiveMessage fails, without stale fallback', async () => {
     const selectionTime = new Date(now.getTime() - 10 * 60_000);
     const context = createProactiveConversationContext(

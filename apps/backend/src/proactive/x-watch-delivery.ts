@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { XWatchlist } from '@jarvis/contracts';
 import type { InboxStore } from '../inbox/store.js';
-import type { InboxIndex } from '../inbox/item-index.js';
 import { withoutIdComment } from '../inbox/note.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS } from '../pi/brain/comms.js';
 import { isResetWatch, strongestPriority, watchPriority } from './source-priority.js';
@@ -9,8 +8,23 @@ import { watchAlertText, currentMatches, type WatchNotice } from './x-watch-rule
 import type { ProactiveEventSink } from './events/types.js';
 import { groupKey } from './events/priority/signals.js';
 import type { PiProactiveEvidence } from '../pi/store.js';
+import type { FindingInput, ProactiveItemsStore } from './store.js';
 
-export function createXFindingDelivery(inbox: Pick<InboxStore, 'create'>, index?: Pick<InboxIndex, 'complete'>,
+/** Automatic X results are findings. Notes saved for them by earlier releases still settle their own replays. */
+type SavedXNotes = Pick<InboxStore, 'find'> | undefined;
+const maxFindingBodyLength = 4_000;
+const maxFindingTitleLength = 200;
+
+function xFinding(dedupeKey: string, title: string, body: string, urgency: FindingInput['urgency'], observedAt: string): FindingInput {
+  return {
+    dedupeKey, keepExisting: true, ownerRequested: true, body, urgency,
+    title: title.length <= maxFindingTitleLength ? title : title.slice(0, maxFindingTitleLength - 1) + '…',
+    category: 'news', dueAt: null, runId: null,
+    evidence: [{ source: 'x', label: 'People and topics on X', observedAt: new Date(observedAt).toISOString() }],
+  };
+}
+
+export function createXFindingDelivery(items: Pick<ProactiveItemsStore, 'upsertFinding'>, notes?: SavedXNotes,
   readWatchlist?: () => Promise<XWatchlist>, textUnavailable?: (postId: string) => boolean) {
   return async (evidence: readonly PiProactiveEvidence[], title: string, text: string, signal: AbortSignal) => {
     const ids = [...new Set(evidence.map(entry => entry.xPostId))].sort();
@@ -34,18 +48,25 @@ export function createXFindingDelivery(inbox: Pick<InboxStore, 'create'>, index?
     if (!inboxOnly && Array.from(message).length > MAX_BRAIN_MESSAGE_CHARACTERS) {
       throw new BrainCommsRefusal('Shorten the finding so the message and its source links fit in the notification.');
     }
-    const { item } = await inbox.create({ id, title, note: message, fileTitle: 'Watch finding ' + id,
-      source: 'Jarvis', at: new Date(evidence[0]!.observedAt!) }, signal);
-    if (!item.closed) await index?.complete(id, item.path, item.sha, signal);
-    // A replay after an Inbox write must deliver the same saved finding, even if PI rephrased it.
-    const savedBody = withoutIdComment(item.content).replace(/^# [^\n]*\n+/u, '').split('\n## Trail\n')[0]!.trim();
-    return { id, path: item.path, title: item.title, text: savedBody, inboxOnly: item.closed || inboxOnly };
+    // A replay after a saved result must deliver the same saved finding, even if PI rephrased it.
+    const note = await notes?.find(id, signal);
+    if (note) {
+      const savedBody = withoutIdComment(note.content).replace(/^# [^\n]*\n+/u, '').split('\n## Trail\n')[0]!.trim();
+      return { id, path: note.path, title: note.title, text: savedBody, inboxOnly: note.closed || inboxOnly };
+    }
+    if (message.length > maxFindingBodyLength) {
+      throw new BrainCommsRefusal('Shorten the finding so it and its source links fit in the Inbox.');
+    }
+    signal.throwIfAborted();
+    const item = await items.upsertFinding(xFinding('x-finding:' + id, title, message, 'normal', evidence[0]!.observedAt!));
+    return { id, itemId: item.id, title: item.title, text: item.body,
+      inboxOnly: item.state === 'dismissed' || item.state === 'snoozed' || inboxOnly };
   };
 }
 
 export function createXWatchDelivery(
-  inbox: Pick<InboxStore, 'create'> & Partial<Pick<InboxStore, 'find'>>,
-  index: Pick<InboxIndex, 'complete'> | undefined,
+  items: Pick<ProactiveItemsStore, 'upsertFinding' | 'listByKey'>,
+  notes: SavedXNotes,
   pushMessage: (id: string, text: string, signal: AbortSignal, title?: string) => Promise<void>,
   review?: ProactiveEventSink,
   readActive?: () => Promise<XWatchlist>,
@@ -73,24 +94,28 @@ export function createXWatchDelivery(
     // A prior attempt may have committed Inbox or Chat before the event enqueue failed.
     // Reconcile those receipts before letting a downgrade change the post's delivery path.
     const id = createHash('sha256').update('x-watch-post:' + notice.id).digest('hex').slice(0, 32);
+    const key = 'x-watch:' + id;
     const changed = received.reset && (!notice.reset || received.push !== notice.push);
     const saved = changed && await chatSaved?.(notice.id);
-    const prior = changed && !saved && await inbox.find?.(id, signal);
+    const note = !saved && (changed || notice.reset) ? await notes?.find(id, signal) : undefined;
+    const prior = changed && !saved && (note ?? (await items.listByKey(key, 1))[0]);
     if (saved || prior) {
-      itemDetail = { inboxId: id, ...(prior ? { path: prior.path } : {}) };
+      itemDetail = { inboxId: id, ...(note ? { path: note.path } : {}) };
       delivery = saved ? 'already_notified' : 'inbox_only';
     } else if (notice.reset) {
       // The owner's immediate reset alert contains the derived Copenhagen time and source link.
       const text = watchAlertText(notice);
-      const { item } = await inbox.create({ id, title: notice.title, fileTitle: 'X post ' + notice.id,
-        note: text, source: 'People and topics on X', at: new Date(notice.createdAt) }, signal);
-      if (!item.closed) await index?.complete(id, item.path, item.sha, signal);
-      if (item.closed) return;
+      if (note?.closed) return;
+      if (!note) {
+        signal.throwIfAborted();
+        const item = await items.upsertFinding(xFinding(key, notice.title, text, 'time_critical', notice.createdAt));
+        if (item.state === 'dismissed') return;
+      }
       const latest = await current(notice);
       if (!latest) return;
       const push = latest.reset && latest.push;
       if (push) await pushMessage(notice.id, text, signal, notice.title);
-      itemDetail = { inboxId: id, path: item.path };
+      itemDetail = { inboxId: id, ...(note ? { path: note.path } : {}) };
       delivery = push ? 'already_notified' : 'inbox_only';
     }
     // PI may share the wake across posts. Each post still receives its own review outcome.

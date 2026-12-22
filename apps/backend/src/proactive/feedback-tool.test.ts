@@ -2,7 +2,9 @@ import Fastify, { type FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { registerPushRoutes } from '../push/routes.js';
-import { createProactiveConversationContext, type ConversationSelection, type ProactiveConversationContext } from './conversation-context.js';
+import {
+  createProactiveConversationContext, findingMaterial, type ConversationSelection, type ProactiveConversationContext,
+} from './conversation-context.js';
 import { createItemFeedbackCapability } from './feedback-tool.js';
 import { createMemoryOutreachStore, type OutreachStore } from './events/outreach-store.js';
 import type { FeedbackAction, ProactiveStore } from './store.js';
@@ -573,6 +575,31 @@ describe('proactive_item_feedback interactive owner PI', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('acts on the subject attached to the message, never on the hidden selection', async () => {
+    const context = createProactiveConversationContext(
+      owner,
+      { async get(id) { return makeFinding(id === findingB ? { id, title: 'Flight check-in' } : {}); } },
+      { async read() { return { itemId: findingB, selectedAt: new Date() }; }, async select() { return true; } },
+    );
+    const { capability, applyFeedback, addTurn } = createHarness(undefined, context);
+    const dismiss = (itemId: string, request: FastifyRequest) =>
+      capability.tool.execute({ itemId, action: 'dismiss' }, request, signal);
+
+    const removed = addTurn('dismiss this', { jarvisPi: 'turn' });
+    context.bindTurn!(removed.id, null);
+    await expect(dismiss(findingB, removed.request)).rejects.toThrow(ToolRefusal);
+
+    const noteOnly = addTurn('dismiss this', { jarvisPi: 'turn' });
+    context.bindTurn!(noteOnly.id, { data: {}, captureId: 'abcdef0123456789' });
+    await expect(dismiss(findingB, noteOnly.request)).rejects.toThrow(ToolRefusal);
+    expect(applyFeedback).not.toHaveBeenCalled();
+
+    const attached = addTurn('dismiss this', { jarvisPi: 'turn' });
+    context.bindTurn!(attached.id, { data: {}, finding: { itemId: findingA, material: findingMaterial(makeFinding()) } });
+    await expect(dismiss(findingB, attached.request)).rejects.toThrow(/Which finding do you mean/u);
+    expect(await dismiss(findingA, attached.request)).toMatchObject({ itemId: findingA, saved: true });
   });
 
   it('never reaches behind newer recall or opened context for generic replies, refreshes intentional re-opens, and fails closed across restarts', async () => {

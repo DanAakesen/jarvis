@@ -77,7 +77,7 @@ function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, un
   const app = buildApp(config, undefined, {
     modules: [coreModule, {
       id: 'pi',
-      tools: createBrainTools({ registry, comms, proactive, situation, deliverXFinding: createXFindingDelivery(createInboxStore({ vault }), undefined, undefined, liveXContext?.textUnavailable), area: createPiArea({ vault }), now: () => NOW }),
+      tools: createBrainTools({ registry, comms, proactive, situation, deliverXFinding: createXFindingDelivery(proactive.items, createInboxStore({ vault }), undefined, liveXContext?.textUnavailable), area: createPiArea({ vault }), now: () => NOW }),
       registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges: [] }),
     }],
     auth: async () => { throw new Error('rejected'); },
@@ -253,7 +253,8 @@ describe('a wake about each new signal can tell Dan through the real message_dan
       detail: { postId: '103', url: 'https://x.com/i/web/status/103', watchIds: ['dot'], delivery, semanticReviewCandidate: true },
       occurredAt: NOW });
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
-    expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toHaveLength(1);
+    expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toEqual([]);
+    expect(await t.proactive.items.list('all', 10, NOW)).toMatchObject([{ kind: 'finding', title: 'The app keeps the call connected' }]);
     expect(t.pushes).toHaveLength(delivery === 'push' ? 1 : 0);
   });
 
@@ -289,10 +290,11 @@ describe('a wake about each new signal can tell Dan through the real message_dan
       detail: { postId: '100', delivery }, occurredAt: NOW };
     await t.offer(post);
     expect(await t.tick()).toMatchObject({ outcome: 'done' });
-    const cards = [...t.vault.files].filter(([path]) => path.startsWith('Inbox/'));
+    expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toEqual([]);
+    const cards = await t.proactive.items.list('all', 10, NOW);
     expect(cards).toHaveLength(1);
-    expect(cards[0]![1]).toContain('Your desktop handoff test can proceed.');
-    expect(cards[0]![1]).toContain('https://x.com/i/web/status/100');
+    expect(cards[0]!.body).toContain('Your desktop handoff test can proceed.');
+    expect(cards[0]!.body).toContain('https://x.com/i/web/status/100');
     await t.offer(post);
     await t.tick();
     expect(t.gateway.wakes).toHaveLength(1);

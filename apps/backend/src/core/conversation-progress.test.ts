@@ -167,4 +167,85 @@ describe('chat progress events', () => {
     expect(read).toHaveBeenCalledTimes(3);
     expect(seenContexts.slice(-2)).toEqual(['ctx-2', 'ctx-3']);
   });
+
+  it('binds exactly the attached Inbox item, refuses a changed one before storing, and releases it on cancel', async () => {
+    const messages: ConversationMessage[] = [];
+    const store = {
+      getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      getMessageSessionId: async () => '7',
+      addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => {
+        const message = { id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
+        messages.push(message);
+        return message;
+      },
+      getDanMessagesAfter: async () => [],
+      getDanMessageIdBySourceItemId: async () => null,
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+
+    const ref = (revision: string) => ({ kind: 'finding' as const, id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', revision: revision.repeat(64) });
+    const attached = { data: { kind: 'finding', title: 'Renew passport' } };
+    const resolveSubject = vi.fn(async (input: { revision: string }) => {
+      if (input.revision.startsWith('e')) throw new Error('vault down');
+      return input.revision.startsWith('a') ? attached : 'stale' as const;
+    });
+    const read = vi.fn(async () => 'ctx');
+    const release = vi.fn();
+    const bindTurn = vi.fn(() => release);
+    let cancel = false;
+    const appRef: { current?: ReturnType<typeof buildApp> } = {};
+    const post = (url: string, payload?: object) => appRef.current!.inject({
+      method: 'POST', url, ...(payload ? { payload } : {}),
+      headers: { authorization: 'Bearer a.b.c', ...(payload ? { 'content-type': 'application/json' } : {}) },
+    });
+    const agent: ConversationAgent = {
+      stream: async function* () {
+        if (cancel) await post(`/conversation/sessions/7/turns/${messages.at(-1)!.id}/cancel`);
+        yield 'ok';
+      },
+    };
+    const app = buildApp(config, undefined, {
+      modules: [createConversationModule()],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: store, piAgent: agent,
+      proactiveConversationContext: { read, bindTurn },
+      proactiveInboxView: { resolveSubject } as never,
+    });
+    appRef.current = app;
+    apps.push(app);
+    const send = (extra: object) => post('/conversation/sessions/7/turns', { text: 'Why this?', ...extra });
+    const owner = config.auth.ownerObjectId;
+
+    // An older client sends no field and keeps the earlier behaviour.
+    expect((await send({})).statusCode).toBe(200);
+    expect(read).toHaveBeenLastCalledWith(owner);
+    expect(bindTurn).not.toHaveBeenCalled();
+
+    expect((await send({ inboxSubject: { ...ref('a'), title: 'x' } })).statusCode).toBe(400);
+    const stored = messages.length;
+    const stale = await send({ inboxSubject: ref('b') });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json()).toEqual({ error: 'stale_subject' });
+    const unavailable = await send({ inboxSubject: ref('e') });
+    expect(unavailable.statusCode).toBe(503);
+    expect(unavailable.json()).toEqual({ error: 'subject_unavailable' });
+    expect(messages).toHaveLength(stored);
+    expect(bindTurn).not.toHaveBeenCalled();
+
+    // Retry with the current revision.
+    expect((await send({ inboxSubject: ref('a') })).statusCode).toBe(200);
+    expect(read).toHaveBeenLastCalledWith(owner, { subject: attached });
+    expect(bindTurn).toHaveBeenLastCalledWith(String(stored + 1), attached);
+    expect(release).toHaveBeenCalledTimes(1);
+
+    expect((await send({ inboxSubject: null })).statusCode).toBe(200);
+    expect(read).toHaveBeenLastCalledWith(owner, { subject: null });
+    expect(bindTurn).toHaveBeenLastCalledWith(expect.any(String), null);
+    expect(release).toHaveBeenCalledTimes(2);
+
+    cancel = true;
+    const cancelled = await send({ inboxSubject: ref('a') });
+    expect(cancelled.body).toContain('"code":"stopped"');
+    expect(release).toHaveBeenCalledTimes(3);
+  });
 });
