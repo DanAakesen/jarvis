@@ -12,6 +12,8 @@ The team owns build quality, safety and delivery. Keep one owner responsible for
 
 ## Start with the whole journey
 
+**Name the capability precisely.** PI means Proactive Intelligence, the loop that gathers context, identifies what matters and decides when to reach out. Name the backend, model or tool that actually processes an input. When Dan specifies which model must see an image, passing it a description changes the requested behaviour.
+
 1. **Understand the outcome.** Consider what Dan was doing before the request, what he expects to happen and what he will naturally do next. Check the existing experience before adding a new flow. Keep small changes small.
 2. **Preserve continuity.** Chat, Voice and proactive work share the same assistant identity and understanding. Switching input, layout or device should preserve relevant context, history and work in progress where authorized. Make limits visible. Never silently start an unrelated conversation.
 3. **Respect the current context.** Use the exact authorized object, account and revision Dan meant. If the selection changes or becomes ambiguous, resolve that before acting. Continuity never grants new access, starts a microphone or authorizes another action.
