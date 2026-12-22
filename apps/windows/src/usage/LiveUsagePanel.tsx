@@ -4,7 +4,9 @@ import { Empty } from "../design/Widget";
 import { callState, chargeAmount, durationParts, durationText, providerFigure, type LiveCall, type LiveUsage, type LiveUsageView } from "./live-usage";
 
 const fixed = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const moment = (at: string) => new Date(at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+// The server once dated Live rows from its monotonic clock, so a 1970 time is not when the call happened and the real one is not known.
+const moment = (at: string) => new Date(at).getUTCFullYear() === 1970 ? <span className="jv-faint">Date not recorded</span>
+  : new Date(at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const callsText = (n: number) => n + (n === 1 ? " call" : " calls");
 const Duration = ({ seconds }: { seconds: number }) => <>{durationParts(seconds).map(([value, unit], i) => <span key={i}><span className="num-lg">{value}</span><span className="jv-unit">{unit}</span></span>)}</>;
 const NoFigure = () => <span className="jv-faint">No figure</span>;
@@ -49,7 +51,7 @@ function row(call: LiveCall, index: number) {
 export function LiveUsagePanel({ view, period, currency, wholePeriod, showAzure }: { view: LiveUsageView; period: string; currency: "dkk" | "usd"; wholePeriod: boolean; showAzure: () => void }) {
   const head = (sub: string) => <header className="jv-panel__head"><h3>Live voice</h3><span className="jv-sub">{sub}</span></header>;
   if (view.state === "absent") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
-    <Empty icon={<Waveform aria-hidden="true" />} title="No Live voice reported">No Live call started in this period, or this server does not report Live voice yet. This is not a zero figure.</Empty></section>;
+    <Empty icon={<Waveform aria-hidden="true" />} title="The server reported no Live calls for this period.">Actual usage is unknown.</Empty></section>;
   if (view.state === "unavailable") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
     <Empty icon={<WarningCircle aria-hidden="true" />} title="Live usage unavailable">The server could not read its Live voice figures just now, so they are unknown. This is not zero and not "no calls". The rest of Usage is unaffected.</Empty></section>;
   if (view.state === "unreadable") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}

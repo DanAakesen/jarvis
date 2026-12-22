@@ -460,6 +460,33 @@ test("Live usage that is absent or not understood is never a zero figure and nev
  for(const report of [plain,{...plain,liveUsage:{garbage:true}}])
    assert.deepEqual(figures(report),figures(withoutLive),"Live voice is never added to the model totals");
 });
+test("the Live panel says a missing report leaves usage unknown, keeps a reported zero and a failed read apart, and never shows a 1970 date",async()=>{
+ const {createServer}=await import("vite"),{createElement}=await import("react"),{renderToStaticMarkup}=await import("react-dom/server"),{fileURLToPath}=await import("node:url");
+ const {tmpdir}=await import("node:os"),{join}=await import("node:path");
+ // Columns reads a per-PC table layout through browser-only hooks, and the icon package takes about a minute to load; the text is what is under test.
+ const stubs={"../design/Columns":"export const Columns=({children})=>children;",
+   "@phosphor-icons/react":"const Icon=()=>null;export{Icon as ArrowRight,Icon as CheckCircle,Icon as Waveform,Icon as WarningCircle};"};
+ const vite=await createServer({configFile:false,envDir:false,logLevel:"silent",root:fileURLToPath(new URL("..",import.meta.url)),cacheDir:join(tmpdir(),"jarvis-usage-panel-test"),
+   server:{middlewareMode:true,watch:null,hmr:false,ws:false},optimizeDeps:{noDiscovery:true,include:[]},ssr:{noExternal:["@phosphor-icons/react"]},
+   plugins:[{name:"panel-stubs",enforce:"pre",resolveId:id=>id in stubs?"\0"+id:null,load:id=>id.startsWith("\0")?stubs[id.slice(1)]:null}]});
+ try{
+   const {LiveUsagePanel}=await vite.ssrLoadModule("/src/usage/LiveUsagePanel.tsx");
+   const shown=view=>renderToStaticMarkup(createElement(LiveUsagePanel,{view,period:"All time",currency:"dkk",wholePeriod:false,showAzure(){}})).replace(/<[^>]*>/g," ").replace(/\s+/g," ");
+   const good=liveFixture.endedUnconfirmed.liveUsage;
+   const missing=shown(parseLiveUsage(undefined));
+   assert.match(missing,/The server reported no Live calls for this period\. Actual usage is unknown\./);
+   const zero=shown(parseLiveUsage({...good,calls:0,unconfirmedCalls:0,mayStillBeCharging:false,providerSeconds:null,elapsedSeconds:null,recent:[]}));
+   assert.match(zero,/No Live calls in this period/);
+   const failed=shown(parseLiveUsage(undefined,true));
+   assert.match(failed,/Live usage unavailable/);
+   for(const text of [zero,failed])assert.doesNotMatch(text,/Actual usage is unknown/);
+   const misdated=["1970-01-01T00:02:00.000Z","1970-01-01T00:03:01.000Z"];
+   const panel=shown(parseLiveUsage({...good,recent:[{...good.recent[0],startedAt:misdated[0],endedAt:misdated[1]},{...good.recent[1],startedAt:misdated[0]}]}));
+   assert.equal(panel.split("Date not recorded").length-1,3,"each 1970 time is replaced on its own, a real end keeps its date");
+   assert.doesNotMatch(panel,/1970/);
+   for(const kept of [/1 min 1 s/,/3 min 50 s/,/46 s not final/,/Actual charge Not known/,/possibility, not a charge/])assert.match(panel,kept);
+ }finally{await vite.close();}
+});
 test("Live provider time is no figure, a lower bound or exact, and says whether it is final, never billed",()=>{
  const never=providerFigure(liveOf("neverReported"));
  assert.deepEqual([never.kind,never.seconds,never.final],["none",null,"unknown"]);
