@@ -670,13 +670,13 @@ describe('proactive_item_feedback interactive owner PI', () => {
   it('keeps "snooze it" on the attached item across a restart, newer messages and a recall, until it is removed', async () => {
     const messages = new Map<string, HarnessMessage>();
     const snoozeUntil = new Date(Date.now() + 2 * 3_600_000).toISOString();
-    // A new process: empty memory, the same saved messages, and B still the older hidden selection.
+    // A new process: empty memory, the same saved messages, and B opened after A was attached.
     const start = () => {
       const context = createProactiveConversationContext(
         owner,
         { async get(id) { return makeFinding(id === findingB ? { id, title: 'Flight check-in' } : {}); } },
         {
-          async read() { return { itemId: findingB, selectedAt: new Date(Date.now() - 60 * 60_000) }; },
+          async read() { return { itemId: findingB, selectedAt: new Date() }; },
           async select() { return true; }, async clear() { return false; }, async markAsked() {},
           ...savedBindings(() => messages.values()),
         },
