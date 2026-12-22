@@ -91,6 +91,7 @@ import type {
 } from './push/reply-notifications.js';
 import type { BrowserConfirmation } from './core/owner-interactions.js';
 import { installWatchTranscriptionDeadline, registerWatchTranscriptionRoute } from './voice/watch-routes.js';
+import type { VoiceLiveServerOptions } from './voice/settings.js';
 import type { WatchTranscriber } from './voice/watch-transcription.js';
 import type { WatchCredentials } from './auth/watch-credential.js';
 import { installInboxCaptureLimits } from './auth/inbox-rate-limit.js';
@@ -208,8 +209,11 @@ declare module 'fastify' {
   interface FastifyInstance {
     ownerObjectId: string;
     voiceStartupGreetingDefault: boolean;
-    /** Shared by reference with every module context: set by the Live trial module once its call route is mounted. */
-    liveVoiceAvailability: { enabled: boolean };
+    /**
+     * Shared by reference with every module context: set by the Live trial module once its call route is mounted.
+     * `options` reports what that route can currently apply to a call.
+     */
+    liveVoiceAvailability: { enabled: boolean; options?: () => Promise<VoiceLiveServerOptions> };
     backendLogsConfigured: boolean;
     backendLogAuthorizationProbe: BackendLogAuthorizationProbe | null;
     ownerSessionConnections: OwnerSessionConnectionRegistry | null;

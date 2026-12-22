@@ -90,6 +90,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * An epoch that ends reconnectably (a lost sideband or peer, an expiry) leaves the call open for a new offer. If none comes within
  * `bounds.reofferMs`, the host ends the call (`jarvis.live.ended` `session_lost`), so a client that does not reconnect is not left
  * holding a dead call. Work the broker kept running is waited for first. This does not wait for, or claim, the provider's closure.
+ * `sessionConfig` is read once, for the first offer: a new offer on the same call reuses it, so a saved change never reaches a
+ * running call. A new call (a new socket, including a return to a lost conversation) reads it again.
  *
  * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
  * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
@@ -320,7 +322,7 @@ export interface LiveWindowsOriginPort {
 export interface LiveEntryHostOptions {
   /** Provider ports. Loopback only unless the host that built them opted out; this module never builds them. */
   readonly ports: LiveFoundryTrialPorts;
-  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. */
+  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. Read once per call. */
   readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
   /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
@@ -1189,6 +1191,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             },
           }, signal),
         };
+        // Read once per call: a reconnect keeps what the call started with, and a saved change reaches the next call.
+        let callSession: ReturnType<LiveEntryHostOptions['sessionConfig']> | undefined;
         const created: LiveTransport = createLiveTransport({
           ...transportBindings,
           ...(bindings.stopRunningWork ? { stopRunningWork: guardTypedStop(bindings.stopRunningWork) } : {}),
@@ -1202,7 +1206,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           sideband,
           clock,
           bounds,
-          sessionConfig: options.sessionConfig,
+          sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant),
           client: frame => { hold(() => { send(frame); }); },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
           onLifecycle: event => {

@@ -28,6 +28,7 @@ import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } fr
 import { createVoiceStatusAnnouncer } from './status-updates.js';
 import { createVoiceStartupGreeting, type VoiceStartupGreetingController } from './startup-greeting.js';
 import {
+  parseCallVoiceSettings,
   readEffectiveVoiceSettings,
   resolveVoiceScopeFromRequest,
   resolveVoiceSettings,
@@ -468,7 +469,7 @@ function registerVoiceRoute(
     }
     const query = (request.query ?? {}) as Record<string, unknown>;
     const queryKeys = Object.keys(query);
-    if (queryKeys.some((key) => key !== 'scope')) {
+    if (queryKeys.some((key) => key !== 'scope' && key !== 'callSettings')) {
       diagnostics.summary('relay', 1008);
       closeSocket(browser, 1008, 'Unsupported voice query parameter');
       return;
@@ -492,10 +493,18 @@ function registerVoiceRoute(
       deviceLabel: request.ownerSession?.deviceLabel,
       userAgent: firstHeaderValue(request.headers['user-agent']),
     });
+    const callSettings = query.callSettings === undefined
+      ? undefined
+      : parseCallVoiceSettings(query.callSettings, voiceScope);
+    if (callSettings === null) {
+      diagnostics.summary('relay', 1008);
+      closeSocket(browser, 1008, 'Invalid voice call settings');
+      return;
+    }
     const optedIn = request.headers['x-jarvis-home-briefing'] === '1' && voiceScope === 'windows';
     let requireBriefingTurn = optedIn;
     let pendingBriefing: InputGroup['briefing'];
-    let resolvedVoiceSettings: ResolvedVoiceSettings = resolveVoiceSettings(
+    let resolvedVoiceSettings: Pick<ResolvedVoiceSettings, 'scope' | 'effective'> = resolveVoiceSettings(
       { shared: {}, windows: {}, iphone: {}, updatedAt: null },
       voiceScope,
       startupGreetingEnabled,
@@ -3150,7 +3159,7 @@ function registerVoiceRoute(
           sendClient({
             type: 'jarvis.session.ready',
             windowsVision: true,
-            ...(optedIn ? { homeBriefingVersion: 1 } : { windowsVoiceContextUpdates: true }),
+            ...(optedIn ? { homeBriefingVersion: 1 } : { windowsVoiceContextUpdates: true, callSettingsReconnect: true }),
             ...(windowsControlTimingEnabled ? { timingVersion: WINDOWS_VOICE_CONTROL_TIMING_VERSION } : {}),
             sessionId,
             audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 },
@@ -4049,7 +4058,9 @@ function registerVoiceRoute(
         const [, token, loadedVoiceSettings] = await Promise.all([
           sessionReady,
           diagnostics.bound('credential', TOKEN_TIMEOUT_MS, () => credential(getToken, controller.signal)),
-          readEffectiveVoiceSettings(app.settingsStore, voiceScope, startupGreetingEnabled),
+          callSettings
+            ? { scope: voiceScope, effective: callSettings }
+            : readEffectiveVoiceSettings(app.settingsStore, voiceScope, startupGreetingEnabled),
         ]);
         if (controller.signal.aborted || browser.readyState !== WebSocket.OPEN) return;
         resolvedVoiceSettings = loadedVoiceSettings;

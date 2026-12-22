@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { voiceLiveReasoningEffortOptions, voiceLiveVerbosityOptions } from '@jarvis/contracts';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
@@ -12,6 +13,12 @@ import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live
 import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
+import {
+  parseStoredVoiceSettings,
+  VOICE_SETTINGS_STORAGE_KEY,
+  type VoiceLiveOverrides,
+  type VoiceLiveServerOptions,
+} from './settings.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
@@ -21,7 +28,11 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * TRIAL ONLY: the application entry for ONE Live 1.2 call, and the only place that puts the Live host (`live-entry.ts`) on the
  * running backend. `index.ts` mounts it only when `JARVIS_LIVE_TRIAL_DEPLOYMENT` and `JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT` are both
  * set (config.ts) next to the Foundry project endpoint and credential; without them the backend has no `/voice/live` route. The
- * ordinary Realtime `/voice` route, its deployment and its settings are neither read nor changed.
+ * ordinary Realtime `/voice` route, its deployment and its settings are neither changed nor applied to a Live call. A call reads
+ * the Live preferences both devices share (voice, reasoning effort, verbosity) once, on its first offer, so a change applies to
+ * the next call. An unset preference is left out of the session body, so the service default applies. There is no opening greeting:
+ * Learn documents nothing that makes Live speak first, and a session-level commentary was not audible on the first real call
+ * (`live-typed-input.ts`, T12).
  *
  * It adds no executor, store, auth, registry or translation layer. Per grant it builds the SAME work the Realtime relay builds:
  * `createPiVoiceTurns` over the app's own PI agent and `createVoiceToolExecutor` over the app's own tool surface, on the
@@ -53,7 +64,7 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *
  * What Dan shares (`live-shared-view.ts`): the two side tools run on the Live host, not in the Voice executor. `report_observation`
  * works with no earlier registration; `watch_for_change` records Dan's own verified words once. Both end with the call and with each
- * share change, and the Instructions text (`voice.sharedViewInstruction`) is read per offer. It goes to BOTH places the contract has for
+ * share change, and the Instructions text (`voice.sharedViewInstruction`) is read once per call. It goes to BOTH places the contract has for
  * text, `session.instructions` (the Live voice model) and `delegation.responses.instructions` (the backend model); the tools go only
  * to `delegation.responses.tools`, so only a delegation can call them. `live-share-diagnostics.ts` logs, as counts and fixed words,
  * whether the share began, whether the model delegated with nothing from Dan, which tool it called, what the tool answered and
@@ -132,6 +143,42 @@ type LiveTrialApp = Parameters<BackendModule['registerRoutes']>[0];
 interface SpokenRequest {
   readonly text: string;
   readonly messageId: string;
+}
+
+/** The saved Live preferences. Unreadable settings are logged and fail the call: no defaults are used instead. */
+async function readLivePreferences(app: LiveTrialApp): Promise<VoiceLiveOverrides> {
+  try {
+    const stored = parseStoredVoiceSettings(await app.settingsStore?.readInternal?.(VOICE_SETTINGS_STORAGE_KEY));
+    return stored.shared.live ?? {};
+  } catch (error) {
+    app.log.warn({ failure: 'live_settings_unreadable' }, 'voice.live_entry.failed');
+    throw error;
+  }
+}
+
+/**
+ * What Azure documents for the backend model on the Responses API ("Azure OpenAI reasoning models", read 2026-12-22):
+ * `reasoning.effort` and `text.verbosity` for the GPT-6 models, `none` on only the three named here, and no `minimal`.
+ * A refused value fails the whole call, so any other model, or an unreadable catalogue, offers nothing.
+ */
+const DOCUMENTED_BACKEND_MODEL = /^gpt-6(?:\.\d+)?-(?:astra|sol|luna|terra)$/u;
+const BACKEND_MODELS_WITH_NONE: ReadonlySet<string> = new Set(['gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-terra']);
+const NO_BACKEND_OPTIONS: VoiceLiveServerOptions = { reasoningEfforts: [], verbosities: [] };
+
+async function offeredBackendOptions(app: LiveTrialApp, deployment: string): Promise<VoiceLiveServerOptions> {
+  try {
+    const entry = (await app.modelCatalogue.read()).deployments.find(candidate => candidate.name === deployment);
+    const model = entry?.model.toLowerCase() ?? '';
+    if (!entry || !DOCUMENTED_BACKEND_MODEL.test(model)) return NO_BACKEND_OPTIONS;
+    const listed: readonly string[] = entry.reasoningEfforts;
+    return {
+      reasoningEfforts: voiceLiveReasoningEffortOptions.filter(effort =>
+        listed.includes(effort) && (effort !== 'none' || BACKEND_MODELS_WITH_NONE.has(model))),
+      verbosities: voiceLiveVerbosityOptions,
+    };
+  } catch {
+    return NO_BACKEND_OPTIONS;
+  }
 }
 
 /** One grant's work: the app's own PI turns and tool executor for the authenticated request that opened the call. */
@@ -391,14 +438,21 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
       }
       const instructions = buildRealtimeInstructions({ language: 'en' });
       const tools = [...(buildRealtimeTools({}) as unknown as readonly LiveTrialFunctionTool[]), ...LIVE_SHARED_VIEW_TOOLS];
-      const configFor = (text: string) => createLiveTrialSessionConfig({
+      const configFor = (text: string, live: VoiceLiveOverrides = {}) => createLiveTrialSessionConfig({
         liveDeployment: options.trial.deployment,
         instructions: text,
-        backend: { deployment: options.trial.backendDeployment, instructions: text, tools },
+        ...(live.voice === undefined ? {} : { voice: live.voice }),
+        backend: {
+          deployment: options.trial.backendDeployment,
+          instructions: text,
+          tools,
+          ...(live.reasoningEffort === undefined ? {} : { reasoningEffort: live.reasoningEffort }),
+          ...(live.verbosity === undefined ? {} : { verbosity: live.verbosity }),
+        },
       });
       // Built once here as well, so a wrong deployment name or tool still fails at start-up, as it did before the body was read per call.
       configFor(instructions);
-      // One session body per call, read when Dan's offer arrives, so an edit to his shared-view Instructions applies to the next call. A blank
+      // One session body per call, read when Dan's first offer arrives, so an edit to his shared-view Instructions applies to the next call. A blank
       // one (he removed it) drops only the text: the two tools stay, because a share can still be reported on and a watch still registered.
       const sessionBody = async () => {
         let shared: string = defaultSettings.voice.sharedViewInstruction;
@@ -407,7 +461,8 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
             app.log.warn({ failure: 'shared_view_instruction_unreadable' }, 'voice.live_entry.failed');
           }
         }
-        return configFor(shared.trim().length > 0 ? `${instructions}\n\n${shared.trim()}` : instructions)();
+        const live = await readLivePreferences(app);
+        return configFor(shared.trim().length > 0 ? `${instructions}\n\n${shared.trim()}` : instructions, live)();
       };
       const entry = createLiveEntryModule({
         enabled: true,
@@ -421,6 +476,7 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
       });
       await entry.registerRoutes(app, pluginOptions);
       // Settings report Live as selectable only once its call route exists; a missing PI agent returned above.
+      app.liveVoiceAvailability.options = () => offeredBackendOptions(app, options.trial.backendDeployment);
       app.liveVoiceAvailability.enabled = true;
     },
   };
