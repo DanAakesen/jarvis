@@ -2,6 +2,7 @@
 // source; a block that was edited is written again from its content, and checked by reading it back.
 import { schema, sigOf } from "./schema.mjs";
 import { readInline } from "./parse.mjs";
+import { keepTabIndent } from "./indent.mjs";
 
 const T = schema.nodes;
 const reusable = node => node.attrs.src != null && node.attrs.sig != null && node.attrs.sig === sigOf(node);
@@ -266,17 +267,24 @@ function tableText(table, ctx) {
   return [rowText(rows[0], ctx), divider, ...rows.slice(1).map(row => rowText(row, ctx))].join(ctx.eol);
 }
 
+// The spaces a block starts after on its own line. A list item is padded from where it is written, not where it was read,
+// and its source is only reused at the indent it was read at, so an item moved to another level keeps its children.
+const indentOf = before => / *$/.exec(before)[0].length;
+
 function joinBlocks(parent, ctx, fallbackGap) {
   let out = "";
-  parent.forEach((child, _, i) => { out += (i ? child.attrs.gap ?? fallbackGap : "") + block(child, ctx); });
+  parent.forEach((child, _, i) => {
+    const gap = i ? child.attrs.gap ?? fallbackGap : "";
+    out += gap + block(child, ctx, indentOf(gap));
+  });
   return out;
 }
 
-function itemText(item, expected, between, ctx) {
+function itemText(item, expected, between, ctx, lead) {
   const a = item.attrs;
   const ordered = expected != null;
   const fits = a.marker != null && /^\d/.test(a.marker) === ordered;
-  if (!ctx.force && fits && reusable(item)) {
+  if (!ctx.force && fits && a.k === lead && reusable(item)) {
     if (!ordered || a.n === expected) return a.src;
     const digits = String(a.n).length;
     if (String(expected).length === digits) return String(expected) + a.src.slice(digits);
@@ -286,22 +294,31 @@ function itemText(item, expected, between, ctx) {
   const body = joinBlocks(item, ctx, between);
   if (!body && !task) return marker.trimEnd();
   if (!/[ \t]$/.test(marker)) marker += " ";
-  const pad = " ".repeat(a.k + marker.length);
+  const pad = " ".repeat(lead + marker.length);
   return (marker + task + body).split(/\r?\n/).map((line, i) => i && line ? pad + line : line).join(ctx.eol);
 }
 
-function listText(list, ctx) {
+function listText(list, ctx, lead) {
   const ordered = list.type === T.ordered_list;
   const { loose, start, same } = list.attrs;
   const between = loose ? ctx.eol + ctx.eol : ctx.eol;
-  let out = "";
+  let out = "", content = 0;
   list.forEach((item, _, i) => {
-    out += (i ? item.attrs.gap ?? between : "") + itemText(item, ordered ? same ? start : start + i : null, between, ctx);
+    let gap = i ? item.attrs.gap ?? between : "";
+    let at = i ? indentOf(gap) : lead;
+    // An item moved from another level still has that level's indent in its gap, which would move it back.
+    if (i && (at < lead || at >= content)) {
+      gap = gap.slice(0, gap.length - at) + " ".repeat(lead);
+      at = lead;
+    }
+    const text = itemText(item, ordered ? same ? start : start + i : null, between, ctx, at);
+    if (!i) content = lead + (/^\S*[ \t]*/.exec(text)[0].length || 1);
+    out += gap + text;
   });
   return out;
 }
 
-function block(node, ctx) {
+function block(node, ctx, lead = 0) {
   if (!ctx.force && reusable(node)) return node.attrs.src;
   const { eol } = ctx;
   switch (node.type.name) {
@@ -313,14 +330,16 @@ function block(node, ctx) {
       return "#".repeat(level) + (text ? " " + text : "");
     }
     case "blockquote": return joinBlocks(node, ctx, eol + eol).split(/\r?\n/).map(line => line ? "> " + line : ">").join(eol);
-    case "bullet_list": case "ordered_list": return listText(node, ctx);
+    case "bullet_list": case "ordered_list": return listText(node, ctx, lead);
     case "code_block": {
       const text = node.textContent;
       if (node.attrs.indented) return text.split("\n").map(line => line ? "    " + line : line).join(eol);
       let fence = node.attrs.fence || "```";
       const char = fence[0];
       for (const match of text.matchAll(char === "`" ? /^ {0,3}(`{3,})/gm : /^ {0,3}(~{3,})/gm)) if (match[1].length >= fence.length) fence = char.repeat(match[1].length + 1);
-      return fence + node.attrs.info + eol + (text ? text.replace(/\n/g, eol) + eol : "") + fence;
+      // Readers strip the opening fence's indent from every line, so the code and the closing fence carry it too.
+      const pad = " ".repeat(lead);
+      return fence + node.attrs.info + eol + (text ? text.split("\n").map(line => line ? pad + line : line).join(eol) + eol : "") + pad + fence;
     }
     case "horizontal_rule": return node.attrs.raw || "---";
     case "raw_block": return node.textContent.replace(/\n/g, eol);
@@ -331,6 +350,14 @@ function block(node, ctx) {
 
 const emptyParagraph = node => node.type === T.paragraph && !node.content.size;
 
+const tabKept = new WeakMap();
+function topBlock(node, ctx, lead) {
+  if (ctx.force || reusable(node) || node.attrs.src == null || ![T.bullet_list, T.ordered_list, T.blockquote].includes(node.type)) return block(node, ctx, lead);
+  let text = tabKept.get(node);
+  if (text === undefined) tabKept.set(node, text = keepTabIndent(node.attrs.src, block(node, ctx, lead), ctx.eol, lead));
+  return text;
+}
+
 /** The Markdown of the document and where each top-level block sits in it (document positions and text offsets). */
 export function layoutNote(doc, force = false) {
   const ctx = { eol: doc.attrs.eol, force };
@@ -338,8 +365,9 @@ export function layoutNote(doc, force = false) {
   const spans = [];
   doc.forEach((child, from) => {
     if (emptyParagraph(child)) return;
-    const body = block(child, ctx);
-    if (!first) text += child.attrs.gap ?? ctx.eol + ctx.eol;
+    const gap = first ? doc.attrs.lead : child.attrs.gap ?? ctx.eol + ctx.eol;
+    const body = topBlock(child, ctx, indentOf(gap));
+    if (!first) text += gap;
     spans.push({ from, to: from + child.nodeSize, start: text.length, end: text.length + body.length });
     text += body;
     first = false;

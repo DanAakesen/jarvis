@@ -19,21 +19,27 @@ export const parseMarkdown = text => { const tree = processor.parse(text); tight
 const N = schema.nodes, M = schema.marks;
 const blank = line => /^[ \t]*$/.test(line);
 // Strips remove a container's own marks (> or an item's indent) from the lines after the first, so a nested block's
-// source reads the same wherever the container writes it.
-const quoteStrip = line => { const m = /^ {0,3}>[ ]?/.exec(line); return m ? line.slice(m[0].length) : null; };
-const spaceStrip = width => line => {
-  if (blank(line)) return line.slice(Math.min(width, line.length));
-  return /^ */.exec(line)[0].length >= width ? line.slice(width) : null;
+// source reads the same wherever the container writes it. Each takes the column its line starts at, because Markdown counts
+// a tab as reaching the next multiple of four; tabs past the container's indent are left as they are.
+const advance = (column, char) => column + (char === "\t" ? 4 - column % 4 : 1);
+const quoteStrip = (line, from) => { const m = /^ {0,3}>[ ]?/.exec(line); return m ? [line.slice(m[0].length), from + m[0].length] : null; };
+const spaceStrip = width => (line, from) => {
+  let at = from, i = 0;
+  while (at - from < width && (line[i] === " " || line[i] === "\t")) at = advance(at, line[i++]);
+  if (at - from < width && !blank(line)) return null;
+  return [" ".repeat(Math.max(0, at - from - width)) + line.slice(i), from + width];
 };
 const never = () => null;
+/** A line without its containers' marks and the column the rest starts at, or null when it is not indented that far. */
+const cutLine = (line, strips) => strips.reduce((cut, strip) => cut && strip(...cut), [line, 0]);
 
 function applyStrips(text, strips) {
   if (!strips.length) return text;
   const parts = text.split(/(\r?\n)/);
   for (let i = 2; i < parts.length; i += 2) {
-    let line = parts[i];
-    for (const strip of strips) { line = strip(line); if (line == null) return null; }
-    parts[i] = line;
+    const cut = cutLine(parts[i], strips);
+    if (!cut) return null;
+    parts[i] = cut[0];
   }
   return parts.join("");
 }
@@ -212,9 +218,9 @@ function listItem(item, strips, S, gap) {
   const marker = found ? found[0] : "- ";
   const task = item.checked == null ? null : /^\[([ xX])\][ \t]+/.exec(first.slice(marker.length))?.[1] ?? null;
   // How far the item's continuation lines are indented: the list's own indent plus the marker.
-  let line = S.source.slice(S.source.lastIndexOf("\n", a - 1) + 1, a) + "X";
-  for (const strip of strips) { line = line == null ? null : strip(line); }
-  const indent = line != null && /^ *X$/.test(line) ? line.length - 1 : null;
+  const cut = cutLine(S.source.slice(S.source.lastIndexOf("\n", a - 1) + 1, a) + "X", strips);
+  const lead = cut && /^[ \t]*(?=X$)/.exec(cut[0]);
+  const indent = lead ? [...lead[0]].reduce(advance, cut[1]) - cut[1] : null;
   const width = indent == null ? null : indent + marker.length + (/[ \t]$/.test(marker) ? 0 : 1);
   const kids = blocks(item.children, [...strips, width == null ? never : spaceStrip(width)], S);
   return make(N.list_item, { src, gap, marker, k: indent ?? 0, task, n: /^\d/.test(marker) ? parseInt(marker, 10) : null }, kids.length ? kids : [emptyParagraph()]);

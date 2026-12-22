@@ -341,14 +341,19 @@ export const insertTable = (state, dispatch) => {
 
 const tablePosOf = state => selectedRect(state).tableStart - 1;
 
-/** Tab and Shift+Tab: the next or previous cell (a new row after the last one), or a deeper or shallower list item. */
+/**
+ * Tab and Shift+Tab: the next or previous cell (a new row after the last one), or a deeper or shallower list item. Shift+Tab on
+ * an item of an outermost list is left to the browser, which moves the focus; lifting it would take it out of the list.
+ */
 export const tab = direction => (state, dispatch) => {
   if (isInTable(state)) {
     if (goToNextCell(direction)(state, dispatch)) return true;
     return direction > 0 && insertRowAt(tablePosOf(state), selectedRect(state).map.height)(state, dispatch);
   }
-  if (itemDepth(state.selection.$from)) return direction > 0 ? indent(state, dispatch) : outdent(state, dispatch);
-  return false;
+  if (!itemDepth(state.selection.$from)) return false;
+  if (direction > 0) return indent(state, dispatch);
+  const range = listRange(state);
+  return !!range && state.selection.$from.node(range.depth - 1).type === T.list_item && outdent(state, dispatch);
 };
 
 /** Enter in a cell moves to the cell below, and out of the table after the last row. Shift+Enter in a cell does nothing. */

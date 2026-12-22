@@ -1,8 +1,10 @@
 // Ticking a task in a note that has unsaved edits, on the real Notes page and the real widget note, against a fake vault that
 // completes tasks the way the backend does (a monthly task adds its next date, a reopen removes only the done date). New notes,
-// queued creates and conflict copies are covered too: a repeating task must stay open until the vault knows its line.
+// queued creates and conflict copies are covered too: a repeating task must stay open until the vault knows its line. Real keys
+// and clicks then drive a tab-indented list: Shift+Tab, typing, ticking, saving and reopening.
 // Needs the dev server: `npm run dev`, then `electron scripts/check-note-tick.cjs`. Nothing leaves this machine.
 const {app,BrowserWindow}=require('electron');
+const assert=require('node:assert/strict');
 const {mkdtempSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {join}=require('node:path');
@@ -15,7 +17,7 @@ void app.whenReady().then(async()=>{
  wc.setFrameRate(30);
  wc.on('console-message',(_event,_level,message)=>{if(message.startsWith('note-tick:'))console.log(message)});
  await win.loadURL("http://127.0.0.1:5178/scripts/check-hooks.html");
- const result=await wc.executeJavaScript(String.raw`(async()=>{
+ await wc.executeJavaScript(String.raw`(async()=>{
    const {React,createRoot}=window.testRenderer;
    const h=React.createElement;
    const {useLibrary}=await import("/src/library/useLibrary.ts");
@@ -40,8 +42,8 @@ void app.whenReady().then(async()=>{
    const box=(line,to)=>line.replace(/^(\s*[-*]\s+\[)[ xX](\])/,"$1"+to+"$2");
 
    // The vault: one note and the tasks read from its lines. A note outside its task folders (tracked false) lists no tasks.
-   function makeVault(tracked=true){
-     const v={file:original,rev:1,completes:[],saves:[],creates:[],taskReads:0,tracked};
+   function makeVault(tracked=true,file=original){
+     const v={file,rev:1,completes:[],saves:[],creates:[],taskReads:0,tracked};
      const title=text=>text.replace(/ (🔁|📅|✅|<!--).*$/u,"");
      const record=async(line,text)=>{
        const m=/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/.exec(text);
@@ -98,9 +100,9 @@ void app.whenReady().then(async()=>{
    }
 
    // The real components, mounted with the real hook.
-   const mount=async(kind,tracked=true)=>{
+   const mount=async(kind,tracked=true,file=original,taskCount=2)=>{
      PATH=tracked?TRACKED:UNTRACKED;
-     const v=makeVault(tracked);install(v);
+     const v=makeVault(tracked,file);install(v);
      const host=document.createElement("div");
      host.style.cssText="width:1000px;height:800px;position:relative";
      document.body.append(host);
@@ -112,7 +114,7 @@ void app.whenReady().then(async()=>{
      }
      const root=createRoot(host);
      root.render(h(Page));
-     await wait(()=>l&&!l.loading&&l.notes.items.length===1&&v.taskReads>0&&l.tasks.items.length===(tracked?2:0),"library loaded");
+     await wait(()=>l&&!l.loading&&l.notes.items.length===1&&v.taskReads>0&&l.tasks.items.length===(tracked?taskCount:0),"library loaded");
      await l.notes.open(PATH);
      await wait(()=>l.notes.draft&&host.querySelector(".jv-note-editor"),"note drawn");
      return {v,host,get l(){return l;},unmount:()=>{root.unmount();host.remove();}};
@@ -422,8 +424,82 @@ void app.whenReady().then(async()=>{
      check(ctx.v.creates[0].content.includes("Hamburg-Altona"),"the copy has the table edit");
      ctx.unmount();
    }
+   // What the real keys and clicks below drive: a list as Obsidian writes it, indented with tabs.
+   const nested=["---","tags: [travel]","---","# Trips","","- [ ] Book trip","\t- [ ] Book flights 📅 2026-02-01","\t\t- Window seat","- [ ] Call bank","",
+     "Home","","- House","\t- [ ] Water plants","","1. First","2. Second",""].join("\n");
+   const ownText=(ctx,word)=>[...pm(ctx).querySelectorAll("li p")].find(p=>p.textContent.includes(word));
+   window.noteKeys={
+     file:nested,
+     async open(kind){this.ctx=await mount(kind,true,nested,4);},
+     place(word){
+       const node=[...ownText(this.ctx,word).childNodes].find(n=>n.nodeType===3&&n.textContent.includes(word));
+       pm(this.ctx).focus();
+       const at=node.textContent.indexOf(word);
+       getSelection().setBaseAndExtent(node,at,node,at);
+       document.dispatchEvent(new Event("selectionchange"));
+     },
+     box(word){
+       const box=ownText(this.ctx,word).closest("li").querySelector(".jv-note-task__box");
+       box.scrollIntoView({block:"center"});
+       const r=box.getBoundingClientRect();
+       return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)};
+     },
+     state(){
+       const {v,l}=this.ctx, el=document.activeElement;
+       return {draft:draft(this.ctx),body:l.notes.anchor.body,pending:l.notes.edits.has(PATH),error:l.error||"",saving:!!(l.saving||l.loading),
+         file:v.file,completes:v.completes,saves:v.saves,inEditor:pm(this.ctx).contains(el),focus:el.tagName+" "+(el.getAttribute("aria-label")||el.textContent||"").slice(0,30)};
+     },
+     save(){this.ctx.l.saveNote();},
+     async reopen(){const c=this.ctx;c.l.notes.close();await c.l.notes.open(PATH);await wait(()=>c.l.notes.draft&&pm(c)&&ownText(c,"Water plants"),"the note reopens");},
+     close(){this.ctx.unmount();}
+   };
    return "done";
  })()`);
- console.log('Note tick check passed:',result);
+
+ const call=(name,...args)=>wc.executeJavaScript(`window.noteKeys.${name}(...${JSON.stringify(args)})`);
+ const pause=ms=>new Promise(r=>setTimeout(r,ms));
+ const state=async()=>{for(let i=0;i<200;i++){const s=await call('state');if(!s.saving)return s;await pause(20);}throw Error('The write did not end');};
+ const press=async(keyCode,modifiers=[])=>{for(const type of ['keyDown','keyUp'])wc.sendInputEvent({type,keyCode,modifiers});await pause(100);};
+ const click=async point=>{for(const type of ['mouseDown','mouseUp'])wc.sendInputEvent({type,...point,button:'left',clickCount:1});await pause(150);};
+ wc.focus();
+ for(const kind of ["page","widget"]){
+   console.log("note-tick: --- "+kind+": real keys on a tab-indented list ---");
+   const check=(value,message)=>{assert(value,message);console.log("note-tick: ok - "+message);};
+   await call('open',kind);
+   const file=await wc.executeJavaScript('window.noteKeys.file');
+   const body=(await state()).body;
+   for(const word of ["Call bank","House","Second"]){
+     await call('place',word);await press('Tab',['shift']);
+     const s=await state();
+     check(!s.inEditor&&s.draft===body,"Shift+Tab on the top-level item "+word+" moves the focus ("+s.focus+") and changes nothing");
+   }
+   await call('place',"Water plants");await press('Tab',['shift']);
+   let s=await state();
+   check(s.inEditor&&s.draft===body.replace("\t- [ ] Water plants","- [ ] Water plants"),"Shift+Tab outdents a nested task and stays in the note");
+   await press('Tab');
+   check((await state()).draft===body,"Tab nests it again, tab indent and all");
+   await call('place',"Window seat");await wc.insertText("Aisle or ");await pause(100);
+   check((await state()).draft===body.replace("Window seat","Aisle or Window seat"),"typing in a grandchild changes its line only");
+   let vault=file;
+   for(const [i,[word,line]] of [["Book trip","- [ ] Book trip"],["Book flights","\t- [ ] Book flights"],["Water plants","\t- [ ] Water plants"]].entries()){
+     await click(await call('box',word));
+     for(let n=0;n<100&&(await call('state')).completes.length<i+1;n++)await pause(20);
+     await pause(100);s=await state();
+     vault=vault.replace(line,line.replace("[ ]","[x]"));
+     check(s.completes.length===i+1&&s.completes[i].text===word&&!s.error,"a click ticks "+word+" through the vault ("+s.error+")");
+     check(s.file===vault&&s.saves.length===0,"only the box of "+word+" changes in the vault");
+     check(s.draft===s.body.replace("Window seat","Aisle or Window seat"),"the unsaved edit stays after ticking "+word);
+   }
+   await call('place',"Book trip");await wc.insertText("Big ");await pause(100);
+   await call('save');
+   for(let n=0;n<100&&(await call('state')).saves.length<1;n++)await pause(20);
+   await pause(200);s=await state();
+   const expected=vault.replace("Window seat","Aisle or Window seat").replace("Book trip","Big Book trip");
+   check(s.saves.length===1&&s.saves[0]===expected,"Save writes the two edited lines and leaves every other line as it was");
+   await call('reopen');s=await state();
+   check(!s.pending&&s.draft===s.body&&expected.endsWith(s.draft)&&s.file===expected,"the reopened note is the saved one and opening changes nothing");
+   await call('close');
+ }
+ console.log('Note tick check passed.');
  clearTimeout(deadline);app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

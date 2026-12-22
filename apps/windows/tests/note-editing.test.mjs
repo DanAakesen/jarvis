@@ -210,6 +210,56 @@ test("Tab nests a list item and Shift+Tab brings it back", () => {
   assert.equal(serializeNote(state.doc), source);
 });
 
+test("Shift+Tab on a top-level item is left to move focus and changes nothing", () => {
+  for (const source of ["- one\n- two\n- three\n", "1. one\n2. two\n3. three\n", "- [ ] one\n- [ ] two\n- [ ] three\n", "> - one\n> - two\n", "- one\n\t- under one\n- two\n"]) {
+    const state = place(stateOf(source), "two");
+    assert.equal(edit.tab(-1)(state, () => assert.fail(`${source} was changed`)), false, source);
+    assert.equal(edit.tab(-1)(state), false, source);
+  }
+});
+
+test("outdenting a nested item keeps its children and the items after it where they belong", () => {
+  const cases = [
+    ["- a\n\t- b\n\t\t- c\n", "b", "- a\n- b\n\t- c\n"],
+    ["- a\n    - b\n        - c\n", "b", "- a\n- b\n    - c\n"],
+    ["- a\n\t- b\n\t- c\n\t\t- d\n- e\n", "c", "- a\n\t- b\n- c\n\t- d\n- e\n"],
+    ["- [ ] a\n    - [ ] b\n        - [ ] c\n    - [ ] f\n", "f", "- [ ] a\n    - [ ] b\n        - [ ] c\n- [ ] f\n"],
+    ["  - a\n\t- b\n\t\t- c\n  - e\n", "b", "  - a\n  - b\n\t- c\n  - e\n"],
+  ];
+  for (const [source, text, expected] of cases) {
+    const state = run(place(stateOf(source), text), edit.tab(-1));
+    const written = serializeNote(state.doc);
+    assert.equal(written, expected, source);
+    assert.equal(parseNote(written).toString(), state.doc.toString(), `${source} reads back as shown`);
+  }
+});
+
+test("an edit in a tab-indented list changes only its own line, and reads the same when reopened", () => {
+  const list = "- [ ] Parent\n\t- [ ] Child\n\t\t- Grandchild\n\t```\n\t\tx = 1\n\t```\n\t| h |\n\t| - |\n\t| cell |\n- [ ] Sibling\n";
+  for (const source of [list, list.replace(/\n/g, "\r\n")]) {
+    for (const text of ["Parent", "Child", "Grandchild", "x = 1", "cell", "Sibling"]) {
+      const before = place(stateOf(source), text);
+      const state = before.apply(before.tr.insertText("New "));
+      const written = serializeNote(state.doc);
+      assert.equal(written, source.replace(text, "New " + text), text);
+      assert.equal(parseNote(written).toString(), state.doc.toString(), text);
+    }
+  }
+  let state = run(place(stateOf("1. Alpha\n2. Delta\n\t- Echo\n3. Foxtrot\n"), "Alpha", 5), edit.enterInList);
+  state = state.apply(state.tr.insertText("Zulu"));
+  assert.equal(serializeNote(state.doc), "1. Alpha\n2. Zulu\n3. Delta\n\t- Echo\n4. Foxtrot\n", "renumbered items keep their tabs");
+});
+
+test("code indentation survives an edit under an indented fence", () => {
+  for (const source of ["- a\n\t```py\n\tif x:\n\t    y()\n\t```\n- b\n", "- a\n\n     ```py\n     if x:\n         y()\n     ```\n- b\n", "  ```py\n  if x:\n      y()\n  ```\n"]) {
+    const before = place(stateOf(source), "y()");
+    const state = before.apply(before.tr.insertText("z = "));
+    const written = serializeNote(state.doc);
+    assert.equal(written, source.replace("y()", "z = y()"), source);
+    assert.equal(stateOf(written).doc.toString(), state.doc.toString(), source);
+  }
+});
+
 test("the toolbar can turn a line into a list, a task list, a heading and back", () => {
   let state = stateOf("Buy milk\n\nBuy bread\n");
   state = run(place(state, "Buy milk"), edit.toggleList(schema.nodes.bullet_list));

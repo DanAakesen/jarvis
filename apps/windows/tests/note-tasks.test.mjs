@@ -223,6 +223,26 @@ test("the line of a tick is read from the text for plain, nested, starred, numbe
   assert.equal(edit.tickTarget(state, 0), null, "a position that is not a task gives no tick");
 });
 
+test("parents with tab-indented children and sibling tasks under a bullet tick on their own line, and pins still match", async () => {
+  const saved = noteOf(["# Trips", "", "- [ ] Book trip", "\t- [ ] Book flights", "\t\t- Window seat", "\t- [ ] Book hotel", "- [ ] Call bank", "",
+    "Home", "", "- House", "\t- [ ] Water plants", "\t- [ ] Pay rent", ""].join("\n"));
+  const file = fileOf(saved).split("\n");
+  for (const text of ["Book trip", "Book flights", "Book hotel", "Call bank", "Water plants", "Pay rent"]) {
+    const open = stateOf(saved.body);
+    const at = find(open, "Window seat");
+    const state = open.apply(open.tr.insertText("Aisle", at, at + "Window".length));
+    const draft = { ...saved, body: serializeNote(state.doc) };
+    const { target, fileLine, fresh, rebased } = tickInOpenNote({ saved, draft, state, text });
+    assert.ok(await sameTaskLine(saved, fileLine, await lineVersion(file[fileLine - 1])), `${text} keeps its pin`);
+    assert.equal(target.text, file[fileLine - 1], text);
+    const ticked = file.map((line, i) => i === fileLine - 1 ? line.replace("[ ]", "[x]") : line).join("\n");
+    assert.equal(fileOf(fresh), ticked, `${text}: only its box changes`);
+    assert.equal(rebased.draft.body, fresh.body.replace("Window seat", "Aisle seat"), `${text}: the unsaved edit stays`);
+    assert.equal(serializeNote(state.apply(syncTransaction(state, rebased.draft.body)).doc), rebased.draft.body, `${text}: the editor follows`);
+    assert.equal(serializeNote(parseNote(noteOf(ticked).body)), noteOf(ticked).body, `${text}: reopening rewrites nothing`);
+  }
+});
+
 test("the in-place update falls back to nothing rather than a wrong document", () => {
   const state = stateOf("A\n\n- [ ] one\n");
   assert.equal(serializeNote(state.apply(syncTransaction(state, "A\n\n- [x] one\n")).doc), "A\n\n- [x] one\n");
