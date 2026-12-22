@@ -4,7 +4,6 @@ import { SentAttachment } from "./SentAttachment";
 import { ReplyHeading, ReplyContent } from "./ReplyContent";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatReading, ChatResultSlot, type Reading } from "./ChatResultSlot";
-import {VoiceSharing} from "./useVisualFeed";
 import { openedUnverified, placeTools, type ActivityMessage } from "./ToolActivity";
 import { lazy, Suspense, type UIEvent, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -208,10 +207,8 @@ export function ChatView({
     const row=rows[low];
     if(row){reading.id=row.dataset.message;reading.offset=row.getBoundingClientRect().top-top;}
   }
-  // Captions (CC) stay as chosen on this PC. The share buttons of a live session are drawn by VoiceSharing into the row of voice controls.
+  // Captions (CC) stay as chosen on this PC.
   const captions = useVoiceCaptions();
-  const [previewSlot,setPreviewSlot]=useState<HTMLDivElement|null>(null);
-  const [shareSlot,setShareSlot]=useState<HTMLElement|null>(null);
   function toggleCaptions(){setVoiceCaptions(!captions);}
   const anchor=useRef<{row:Element;top:number}|null>(null);
   // Only mount the recent tail on open. Keep its first ID stable while
@@ -484,7 +481,6 @@ export function ChatView({
     <IconButton className="jv-ic-voice__btn" label={state.muted?(state.micWait?"Microphone waiting for Jarvis to take your message":"Unmute microphone"):"Mute microphone"} disabled={state.micWait&&state.muted} aria-pressed={state.muted} onClick={()=>dispatch({type:"mute"})}>
       {state.muted?<MicrophoneSlash size={18}/>:<Microphone size={18}/>}
     </IconButton>
-    <span ref={setShareSlot} style={{display:"contents"}}/>
     <LiveStopButtons chat={chat} className="jv-ic-voice__btn" size={18}/>
     {!chat.live&&!busy&&<IconButton className="jv-ic-voice__btn" disabled={state.muted||state.input==="voice"} label={state.input==="voice"?"Listening…":"Play a sample voice turn"} onClick={()=>dispatch({type:"capture",input:"voice"})}><Waveform size={18}/></IconButton>}
     <IconButton className="jv-ic-voice__end" label="End voice and return to typing" onClick={()=>dispatch({type:"voice",active:false})}><PhoneDisconnect size={18}/></IconButton>
@@ -559,7 +555,7 @@ export function ChatView({
         <IconButton label="Close Chat beside page" onClick={beside.close}><X size={15}/></IconButton>
       </>}
     </header>}
-    {full&&state.voice&&<div className="voice-context" ref={setPreviewSlot}>{chat.sharedTab&&<div className="voice-sharing"><span>Sharing · {chat.sharedTab.title}</span><Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button></div>}<VoiceLookups chat={chat}/></div>}
+    {full&&state.voice&&<div className="voice-context">{chat.sharedTab&&<div className="voice-sharing"><span>Sharing · {chat.sharedTab.title}</span><Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button></div>}<VoiceLookups chat={chat}/></div>}
     {voiceDocked&&dock.mode==="hidden"&&<VoiceDock.Header chat={chat} restore={dock.restore}/> }
     {beside&&!state.voice&&<div className="jv-context-choice">
       <span className="jv-trunc" title={contextLine}>{contextLine.slice(1,-1)}</span>
@@ -716,7 +712,6 @@ export function ChatView({
         }
       }}
     >
-      {chat.live&&state.voice&&<VoiceSharing slot={shareSlot} preview={previewSlot} live={state.liveCall?state.liveShare?.state??"off":null} choices={state.liveCall?state.liveVideo:null}/>}
       {!interactive&&<VoiceDock dock={dock} chat={chat} full={full}>
       {state.voice&&<ChatOrbStage activity={chat.orbState} still={reduced || !backgroundMotion} levels={chat.levels}/>}
       <AnimatePresence initial={false}>
@@ -782,7 +777,6 @@ export function ChatView({
                   <Microphone size={20} />
                 )}
               </IconButton>
-              <span ref={setShareSlot} style={{display:"contents"}}/>
               <LiveStopButtons chat={chat} />
               {chat.live ? null : busy ? (
                 <Button onClick={() => dispatch({ type: "stop" })}>

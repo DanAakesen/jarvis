@@ -60,6 +60,7 @@ import "./design/polish.css";
 import "./design/widget.css";
 import { visibleReplyRows } from "../shared/chat.mjs";
 import { OrbReply } from "./chat/OrbReply";
+import { VisualShareProvider } from "./chat/useVisualFeed";
 import { usePreviewChat } from "./chat/usePreviewChat";
 import "./chat/chat.css";
 import {
@@ -723,6 +724,7 @@ export function App() {
     <ControlScope.Provider value={workspace.control}>
     <EventDraft owner={account}>
     <MapDrafts owner={appearance.account?.name??null}>
+    <VisualShareProvider chat={chat}>
     <div className={native ? "app native" : "app preview"}>
       {!native && (
         <header className="preview-header">
@@ -1158,6 +1160,7 @@ export function App() {
         </footer>
       )}
     </div>
+    </VisualShareProvider>
     </MapDrafts>
     </EventDraft>
     </ControlScope.Provider>
