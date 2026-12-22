@@ -54,6 +54,8 @@ struct VoiceScreenView: View {
     @State private var windowPresent = false
     @State private var showsPlus = false
     @State private var hasEntered = false
+    /// Spent by the screen's first start, so coming back to the app never starts another (`startOnce`).
+    @State private var automaticStart = VoiceAutomaticStart()
     /// The control row's measured block (its gap above, the row and its margin to the bottom safe area), so the
     /// stage, captions included, ends above it at any text size (#2436).
     @State private var controlsBlock: CGFloat?
@@ -161,23 +163,16 @@ struct VoiceScreenView: View {
             model.startsWithCamera = false
             model.clearLaunchOrigin()
         }
-        .task {
-            if !fixtureMode, model.voiceState.canStartSession, !model.skipsAutomaticStart {
-                #if targetEnvironment(simulator)
-                if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") { return }
-                #endif
-                // The panel shows what Jarvis presents during this session, never what was open before it.
-                await startVoice()
-            }
-            if !fixtureMode, model.startsWithCamera {
-                model.startsWithCamera = false
-                await model.startCamera()
-            }
+        .task { await startOnce(isCovered: isCovered) }
+        .onChange(of: isCovered) { _, covered in
+            if !covered { Task { await startOnce(isCovered: covered) } }
         }
         .onChange(of: scenePhase) { _, phase in
+            // Coming back (Settings, an unlock, Control Center) only refreshes what is shown. A call starts from
+            // Dan's own tap on Start voice again, or from the first open of this screen (`startOnce`).
             if !fixtureMode, phase == .active {
                 model.refreshCameraPermissionState()
-                Task { await model.retryIfNeeded() }
+                model.refreshMicrophonePermissionState()
             }
         }
         .onChange(of: model.isCameraEnabled) { _, enabled in
@@ -444,6 +439,24 @@ struct VoiceScreenView: View {
         await model.start()
     }
 
+    /// The screen's one automatic start, for the open that Dan asked for (the Voice button, a Voice link). It waits
+    /// while the gate or the privacy cover is up, so no call, and no system microphone prompt, begins behind the Face ID
+    /// prompt, and it is spent by the first start: Control Center, Settings or another app never start a second one.
+    private func startOnce(isCovered covered: Bool) async {
+        guard !fixtureMode, automaticStart.claim(isCovered: covered) else { return }
+        if model.voiceState.canStartSession, !model.skipsAutomaticStart {
+            #if targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") { return }
+            #endif
+            // The panel shows what Jarvis presents during this session, never what was open before it.
+            await startVoice()
+        }
+        if model.startsWithCamera {
+            model.startsWithCamera = false
+            await model.startCamera()
+        }
+    }
+
     private func endVoice() {
         Task {
             await model.end()
@@ -572,15 +585,21 @@ struct VoiceScreenView: View {
     }
 
     private var errorActionTitle: String? {
-        if model.microphoneDenied { return voice(.openSettings) }
-        if model.signInRequired { return nil }
-        return voice(.startVoiceAgain)
+        switch model.failureAction {
+        case .openSettings: return voice(.openSettings)
+        case .startAgain: return voice(.startVoiceAgain)
+        case .none: return nil
+        }
     }
 
     private var errorAction: (() -> Void)? {
-        if model.signInRequired { return nil }
-        if model.microphoneDenied { return { model.openSettings() } }
-        return { Task { await startVoice() } }
+        switch model.failureAction {
+        case .openSettings: return { model.openSettings() }
+        // Start voice again is Dan's tap and reads the saved model fresh; nothing under the cover can be tapped, and
+        // this is the second guard.
+        case .startAgain: return { guard !isCovered else { return }; Task { await startVoice() } }
+        case .none: return nil
+        }
     }
 
     @ViewBuilder

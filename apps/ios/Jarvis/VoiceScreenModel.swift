@@ -34,6 +34,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var liveUsageCheckOffered = false
     private(set) var connectionPresentationState: VoiceConnectionPresentationState = .connected
     private(set) var microphoneDenied = false
+    /// The system says the microphone is off for Jarvis (`refreshMicrophonePermissionState`).
+    private(set) var microphoneAccessOff = false
     private(set) var signInRequired = false
     private(set) var isAudioReady = false
     private(set) var isMuted = false
@@ -441,7 +443,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// `resolvingModel` is false only for a Realtime call that is being brought back (a dropped connection, or a failed
     /// Realtime start): it is the same call, so a setting changed since is not applied to it and no read is needed while
     /// the connection is down. A start that follows the microphone being turned on is a new call and reads the setting.
-    /// `recovering` marks a start that Dan did not ask for (coming back to the app): End beats it.
+    /// `recovering` marks CarPlay's Retry, decided before this runs: an End that arrives in between beats it.
     func performStart(fromCarPlay: Bool = false, resolvingModel: Bool = true, recovering: Bool = false) async {
 #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") {
@@ -538,6 +540,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             try Task.checkCancellation()
             guard microphoneAllowed else {
                 microphoneDenied = true
+                refreshMicrophonePermissionState()
                 voiceState = .failed
                 liveActivitySessionID = nil
                 markRetryFailedIfNeeded()
@@ -768,6 +771,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let shown: String? = microphoneOff ? nil : message
         if errorMessage != shown { errorMessage = shown }
         if microphoneDenied != microphoneOff { microphoneDenied = microphoneOff }
+        if microphoneOff { refreshMicrophonePermissionState() }
         let signedOut = failure == .signInRequired
         if signInRequired != signedOut { signInRequired = signedOut }
         // What was typed went to Chat with the call (or was refused with the signed-in session): it never stays here.
@@ -823,12 +827,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         await liveActivity.end()
     }
 
-    /// Coming back to the app (and CarPlay's Retry). Turning the microphone on in Settings starts the call again the
-    /// way Start voice does, reading the saved setting, so a Live call stays Live and a changed choice applies. A failed
-    /// Realtime start is brought back as the same Realtime call. A failed Live call, a refused start, a start that is
-    /// still being read, and a call that was ended are never started by coming back (`VoiceRecovery`); CarPlay's Retry
-    /// is Dan's own tap, so it starts again after End as well.
-    func retryIfNeeded(requestedByDan: Bool = false) async {
+    /// CarPlay's Retry, which is Dan's own tap. Only a request of his starts anything: coming back to the app, unlocking
+    /// and leaving Control Center never call this with `requestedByDan: true`, so a failed or denied start waits for
+    /// his Start voice again (the screen's own action, which reads the saved setting). Here, a start that needed the
+    /// microphone reads the saved setting like a new start, so a Live call stays Live and a changed choice applies; a
+    /// failed Realtime start is brought back as the same Realtime call. A failed Live call, a refused start, a start
+    /// that is still being read, and a call that was ended are not started (`VoiceRecovery`); the tap clears the End.
+    func retryIfNeeded(requestedByDan: Bool) async {
         if requestedByDan { endedByDan = false }
         let recovery = VoiceRecovery.decide(VoiceRecovery.Situation(
             showsFailure: voiceState == .failed,
@@ -839,7 +844,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             startedFromCarPlay: startedFromCarPlay,
             wasEnded: endedByDan,
             isResolving: startResolver.isResolving,
-            isBusy: isStarting || isEnding || returnToChatRequested
+            isBusy: isStarting || isEnding || returnToChatRequested,
+            requestedByDan: requestedByDan
         ))
         switch recovery {
         case .none: return
@@ -880,6 +886,19 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if cameraPermissionDenied && VoiceCameraCapture.isAuthorized {
             cameraPermissionDenied = false
         }
+    }
+
+    /// Reads, never asks: the first system prompt belongs to a start Dan made. A failure that came from the microphone
+    /// offers Open Settings while this is true and Start voice again once it is not.
+    func refreshMicrophonePermissionState() {
+        let off = AVAudioApplication.shared.recordPermission == .denied
+        if microphoneAccessOff != off { microphoneAccessOff = off }
+    }
+
+    /// What the Voice screen offers under a failure (`VoiceFailureAction`).
+    var failureAction: VoiceFailureAction {
+        VoiceFailureAction.decide(
+            microphoneFailed: microphoneDenied, microphoneAccessOff: microphoneAccessOff, signInRequired: signInRequired)
     }
 
     func toggleSpeaker() {

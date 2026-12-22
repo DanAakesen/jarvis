@@ -73,11 +73,13 @@ final class VoiceModelChoiceTests: XCTestCase {
     }
 
     @MainActor
-    func testTheMicrophoneComingOnStartsTheSavedModelAndOnlyARealtimeCallComesBackAsRealtime() async throws {
+    func testARetryAfterTheMicrophoneWasOffStartsTheSavedModelAndOnlyARealtimeCallComesBackAsRealtime() async throws {
         let resolver = VoiceStartResolver()
         var held = try settings(model: "live")
         var reads = 0
-        func come(back situation: VoiceRecovery.Situation) async -> VoiceStartRoute? {
+        func tap(retry situation: VoiceRecovery.Situation) async -> VoiceStartRoute? {
+            var situation = situation
+            situation.requestedByDan = true
             switch VoiceRecovery.decide(situation) {
             case .none: return nil
             case .restartRealtime: return .realtime
@@ -85,44 +87,88 @@ final class VoiceModelChoiceTests: XCTestCase {
             }
         }
         let liveNeedsMicrophone = VoiceRecovery.Situation(showsFailure: true, microphoneDenied: true, callIsLive: true)
-        let live = await come(back: liveNeedsMicrophone)
-        XCTAssertEqual(live, .live, "the microphone came on: the saved Live model starts, never a Realtime call")
+        let live = await tap(retry: liveNeedsMicrophone)
+        XCTAssertEqual(live, .live, "the microphone is on and Dan retries: the saved Live model starts, never a Realtime call")
         held = try settings(model: "realtime")
-        let changed = await come(back: liveNeedsMicrophone)
+        let changed = await tap(retry: liveNeedsMicrophone)
         XCTAssertEqual(changed, .realtime, "a model changed while Settings was open applies to this new call")
-        XCTAssertEqual(reads, 2, "each recovery reads the setting")
+        XCTAssertEqual(reads, 2, "each retry reads the setting")
 
         held = try settings(model: "live", liveAvailable: false)
-        let unavailable = await come(back: liveNeedsMicrophone)
+        let unavailable = await tap(retry: liveNeedsMicrophone)
         XCTAssertEqual(unavailable, .refused(.liveUnavailable), "Live that cannot start says so, with no Realtime in its place")
 
+        func retry(_ situation: VoiceRecovery.Situation) -> VoiceRecovery {
+            var situation = situation
+            situation.requestedByDan = true
+            return VoiceRecovery.decide(situation)
+        }
         XCTAssertEqual(
-            VoiceRecovery.decide(.init(showsFailure: true, microphoneDenied: true)), .startSavedModel,
+            retry(.init(showsFailure: true, microphoneDenied: true)), .startSavedModel,
             "a Realtime start that needed the microphone is a new call too")
         XCTAssertEqual(
-            VoiceRecovery.decide(.init(showsFailure: true, microphoneDenied: true, startedFromCarPlay: true)), .restartRealtime,
+            retry(.init(showsFailure: true, microphoneDenied: true, startedFromCarPlay: true)), .restartRealtime,
             "CarPlay has no Live call: it starts Realtime without a read")
         XCTAssertEqual(
-            VoiceRecovery.decide(.init(showsFailure: true)), .restartRealtime,
+            retry(.init(showsFailure: true)), .restartRealtime,
             "a failed Realtime start is brought back as the same Realtime call, with no read")
         XCTAssertEqual(
-            VoiceRecovery.decide(.init(showsFailure: true, callIsLive: true)), .none,
-            "a Live call that failed for any other reason is only ever started again by Dan")
-        XCTAssertEqual(VoiceRecovery.decide(.init(showsFailure: true, startRefused: true)), .none)
+            retry(.init(showsFailure: true, callIsLive: true)), .none,
+            "a Live call that failed for any other reason is only ever started again by Dan's own Start voice again")
+        XCTAssertEqual(retry(.init(showsFailure: true, startRefused: true)), .none)
         XCTAssertEqual(
-            VoiceRecovery.decide(.init(showsFailure: true, microphoneDenied: true, connectionLost: true)), .none,
+            retry(.init(showsFailure: true, microphoneDenied: true, connectionLost: true)), .none,
             "a lost connection is brought back by Retry now, not by a start")
         XCTAssertEqual(reads, 3)
     }
 
+    func testComingBackToTheAppNeverStartsACallWhateverFailedOrWhoStartedIt() {
+        // Settings, an unlock, Control Center or another app: nothing is requested, so nothing starts, in every state.
+        for bits in 0..<32 {
+            let situation = VoiceRecovery.Situation(
+                showsFailure: bits & 1 != 0, microphoneDenied: bits & 2 != 0, callIsLive: bits & 4 != 0,
+                startRefused: bits & 8 != 0, startedFromCarPlay: bits & 16 != 0)
+            XCTAssertFalse(situation.requestedByDan)
+            XCTAssertEqual(VoiceRecovery.decide(situation), .none, "no request starts nothing (case \(bits))")
+        }
+    }
+
+    func testAFailureOffersOpenSettingsWhileTheMicrophoneIsOffAndStartAgainOnceItIsOn() {
+        let off = VoiceFailureAction.decide(microphoneFailed: true, microphoneAccessOff: true, signInRequired: false)
+        XCTAssertEqual(off, .openSettings, "Settings still says off: the way forward is Settings")
+        let on = VoiceFailureAction.decide(microphoneFailed: true, microphoneAccessOff: false, signInRequired: false)
+        XCTAssertEqual(on, .startAgain, "coming back with the microphone on offers a tap, it starts nothing")
+        XCTAssertEqual(
+            VoiceFailureAction.decide(microphoneFailed: false, microphoneAccessOff: true, signInRequired: false), .startAgain,
+            "a failure that is not about the microphone is Start voice again whatever Settings says")
+        XCTAssertEqual(
+            VoiceFailureAction.decide(microphoneFailed: false, microphoneAccessOff: false, signInRequired: true), .none,
+            "a signed-out failure is not fixed by starting again")
+    }
+
+    func testTheScreensOwnStartWaitsForTheCoverAndHappensOnce() {
+        var start = VoiceAutomaticStart()
+        XCTAssertFalse(start.claim(isCovered: true), "nothing starts behind the Face ID prompt or the lock")
+        XCTAssertFalse(start.claim(isCovered: true))
+        XCTAssertTrue(start.claim(isCovered: false), "the first open that is uncovered starts the call")
+        XCTAssertFalse(start.claim(isCovered: false), "Control Center, Settings and an unlock never start a second")
+        XCTAssertFalse(start.claim(isCovered: true))
+        XCTAssertFalse(start.claim(isCovered: false))
+
+        var opened = VoiceAutomaticStart()
+        XCTAssertTrue(opened.claim(isCovered: false), "an open that is uncovered from the start is not delayed")
+    }
+
     @MainActor
-    func testComingBackAfterEndOrWhileTheSettingIsReadStartsNothing() async throws {
+    func testARetryAfterEndOrWhileTheSettingIsReadStartsNothing() async throws {
         let live = try settings(model: "live")
-        let micOn = VoiceRecovery.Situation(showsFailure: true, microphoneDenied: true, callIsLive: true)
+        let micOn = VoiceRecovery.Situation(showsFailure: true, microphoneDenied: true, callIsLive: true, requestedByDan: true)
         var ended = micOn
         ended.wasEnded = true
-        XCTAssertEqual(VoiceRecovery.decide(ended), .none, "Dan's End beats a return to the app")
-        XCTAssertEqual(VoiceRecovery.decide(.init(showsFailure: false, microphoneDenied: true)), .none, "an ended or idle screen has nothing to recover")
+        XCTAssertEqual(VoiceRecovery.decide(ended), .none, "Dan's End beats a retry that was decided before it")
+        XCTAssertEqual(
+            VoiceRecovery.decide(.init(showsFailure: false, microphoneDenied: true, requestedByDan: true)), .none,
+            "an ended or idle screen has nothing to recover")
 
         let resolver = VoiceStartResolver()
         let gate = ReadGate()
@@ -132,7 +178,7 @@ final class VoiceModelChoiceTests: XCTestCase {
         XCTAssertTrue(resolver.isResolving)
         var whileReading = micOn
         whileReading.isResolving = resolver.isResolving
-        XCTAssertEqual(VoiceRecovery.decide(whileReading), .none, "a second activation while the setting is read starts nothing")
+        XCTAssertEqual(VoiceRecovery.decide(whileReading), .none, "a second tap while the setting is read starts nothing")
         let second = await resolver.resolve(read: { try await gate.read() })
         XCTAssertNil(second, "even if it got through, the resolver opens one start")
         XCTAssertEqual(gate.reads, 1)
