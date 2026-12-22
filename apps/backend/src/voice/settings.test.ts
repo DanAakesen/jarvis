@@ -735,6 +735,35 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
       expect(again.live).toEqual({ ...liveDefaults, reasoningEffort: 'high', verbosity: 'high' });
     });
 
+  it.each([
+    ['v1', 'iphone', 'windows', '/settings/voice?scope=iphone', {}],
+    ['v1', 'windows', 'iphone', '/settings/voice?scope=windows', {}],
+    ['v2', 'windows', 'iphone', '/settings/voice?scope=windows&version=2', {}],
+    // The released iPhone request shape names its scope in the body as well as the query.
+    ['v3', 'iphone', 'windows', '/api/settings/voice?scope=iphone&version=3', { scope: 'iphone' }],
+    ['v3', 'windows', 'iphone', '/settings/voice?scope=windows&version=3', {}],
+  ] as const)(
+    'refuses a stale %s save from %s after %s changed shared preferences, then keeps them',
+    async (_version, from, other, url, extra) => {
+      const { store } = createMemorySettingsStore();
+      const app = buildSettingsApp(store, true, backendCatalogue);
+      const heldRevision = (await read(app, url)).revision;
+      const saved = await patch(app, v4(other), {
+        expectedRevision: (await read(app, v4(other))).revision, voice: 'ash', live: { verbosity: 'high' },
+      });
+      expect(saved.statusCode).toBe(200);
+
+      const stale = await patch(app, url, { ...extra, expectedRevision: heldRevision, speed: 1.3 });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().current).toMatchObject({ voice: 'ash', speed: 1 });
+
+      const retried = await patch(app, url, { ...extra, expectedRevision: stale.json().current.revision, speed: 1.3 });
+      expect(retried.statusCode).toBe(200);
+      for (const device of [from, other]) {
+        expect(await read(app, v4(device))).toMatchObject({ voice: 'ash', speed: 1.3, live: { verbosity: 'high' } });
+      }
+    });
+
   it('keeps differing earlier preferences until that one setting is changed, and leaves the rest alone', async () => {
     const earlier = {
       shared: { speed: 1.1 },
