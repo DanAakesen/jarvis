@@ -112,8 +112,9 @@ retain the `daily` namespace.
   One instruction is enough for an estimate Dan has just seen. When the current Chat
   or Voice turn calls `log_estimate` with an energy total Jarvis already showed, the
   reply interpreter reads Dan's words. If he approves that estimate (same energy and
-  macros) for one day, it is saved at once. Otherwise it stays a proposal: no
-  approval, different numbers, several days, or an unavailable interpreter.
+  macros) for one day, it is saved at once. For several days nothing is staged and
+  the result sends PI to `confirm_estimate` with `mealDates`. Otherwise it stays a
+  proposal: no approval, different numbers, or an unavailable interpreter.
   A pending draft is also accepted when the interpreter points to the reply Dan was
   answering or to the question that showed the draft, instead of the draft itself.
   One approval can cover several days: PI passes `mealDates` (1–7 dates) to

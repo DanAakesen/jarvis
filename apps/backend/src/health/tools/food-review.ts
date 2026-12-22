@@ -141,7 +141,10 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           const { history, answer } = reading;
           if (answer.status !== 'approved' || !sameEstimate(meal, answer.food)) return null;
           const days = answer.requestedDates.length ? answer.requestedDates : [dayKey(new Date(answer.food.occurredAt))];
-          if (days.length > 1 || (piChoseDay && days[0] !== meal.mealDate)) return null;
+          // log_estimate names one day, so send PI to the call that names them all rather than asking Dan again.
+          if (days.length > 1) return { status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged yet.',
+            next: 'If Dan asks to save on several days, call confirm_estimate once with mealDates listing exactly those days.' };
+          if (piChoseDay && days[0] !== meal.mealDate) return null;
           return await saveApproved(store, channel, draft, history,
             { ...answer, food: { ...answer.food, mealType: answer.food.mealType ?? meal.mealType ?? null } });
         } catch (error) {

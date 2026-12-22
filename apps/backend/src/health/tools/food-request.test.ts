@@ -3969,6 +3969,20 @@ describe('saving one approved estimate on several days', () => {
     expect(await saved(nutrition)).toEqual([]);
   });
 
+  it('sends PI to the several-day call instead of proposing again when log_estimate names only one day', async () => {
+    const offerModel = vi.fn<ApprovalModelPort>().mockResolvedValue(JSON.stringify({ status: 'approved', offerMessageId: '2',
+      mealType: 'breakfast', mealDate: null, mealDates: ['2026-12-02', '2026-12-01'], localTime: null, food: sandwichEvidence }));
+    const { next, review, nutrition } = piTurn('chat', 'Hvad er der i en kyllingesandwich?', { offerModel });
+    next(sandwichEstimate, 'jarvis');
+    const reply = next('Log den til morgenmad i dag og i går');
+    expect(await review.execute({ change: { operation: 'log_estimate', food: sandwich } }, reply, signal))
+      .toMatchObject({ status: 'needs_clarification', intakeLogged: false, next: expect.stringContaining('mealDates') });
+    expect(await saved(nutrition)).toEqual([]);
+    expect(await review.execute({ change: { operation: 'confirm_estimate', mealDates: ['2026-12-02', '2026-12-01'] } }, reply, signal))
+      .toMatchObject({ status: 'committed' });
+    expect((await saved(nutrition)).map(meal => meal.date)).toEqual(['2026-12-01', '2026-12-02']);
+  });
+
   it('keeps the reply’s own complete estimate instead of appending a partial reference subtotal', () => {
     const subtotal = 'Estimated nutrition (Frida; not measured):\n- Protein: 7 g\n- Calories: 90 kcal\n- Fat: 1 g';
     expect(presentNutritionList(estimate, subtotal)).toBe(estimate);
