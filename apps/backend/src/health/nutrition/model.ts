@@ -118,10 +118,13 @@ export function mealOnDate(input: MealInput, mealDate: string): MealInput {
   return mealDate === input.mealDate ? input : { ...input, mealDate,
     occurredAt: resolveCopenhagenLocalInstant(mealDate, localTimeLabel(new Date(input.occurredAt))).toISOString() };
 }
+const mealCopyId = (idempotencyKey: string, mealDate: string) =>
+  createHash('sha256').update(`${idempotencyKey}:${mealDate}`).digest('hex');
+export const mealCopyKey = (idempotencyKey: string, mealDate: string) => `jarvis-message:${mealCopyId(idempotencyKey, mealDate)}`;
 /** A further day of one approved estimate. Its key is stable per day, so a retry never logs that day twice. */
 export function mealCopy(input: MealInput, mealDate: string): MealInput {
-  const id = createHash('sha256').update(`${input.idempotencyKey}:${mealDate}`).digest('hex');
-  return { ...mealOnDate(input, mealDate), id, idempotencyKey: `jarvis-message:${id}` };
+  return { ...mealOnDate(input, mealDate), id: mealCopyId(input.idempotencyKey, mealDate),
+    idempotencyKey: mealCopyKey(input.idempotencyKey, mealDate) };
 }
 export interface FavoriteInput {
   id: string; name: string; aliases: readonly string[];

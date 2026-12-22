@@ -481,6 +481,8 @@ export interface LiveTraceMark {
 export type LiveLifecycleEvent =
   | { readonly kind: 'ready'; readonly epoch: number; readonly video: boolean; readonly providerSessionId: string }
   | { readonly kind: 'degraded'; readonly epoch: number; readonly closeCode?: number }
+  /** A sent `session.close` got no `session.closed`: the deadline passed, or the link was lost first. The host's close follows. */
+  | { readonly kind: 'close_unconfirmed'; readonly epoch: number; readonly why: 'no_confirmation' | 'link_lost'; readonly closeCode?: number }
   | { readonly kind: 'recovered'; readonly epoch: number }
   | ({ readonly kind: 'reattach_failed'; readonly epoch: number; readonly attempt: number } & LiveAttachFailure)
   /** Dan's share of one source began (`ready` or his own `started`), ended on his word (`stopped`), or was withdrawn by the server (`revoked`). The end of the session says `ended`. */
@@ -761,7 +763,8 @@ interface Epoch {
   /** How many share records this epoch wrote to the model (`shareContext`); the count makes each event id its own. */
   shareNotes: number;
   stopReason: 'stopped' | 'share_ended' | undefined;
-  closeTimer: (() => void) | undefined;
+  /** Ends the wait for `session.closed` after a sent `session.close`; no argument means it arrived. */
+  closeWait: ((why?: 'no_confirmation' | 'link_lost', closeCode?: number) => void) | undefined;
 }
 
 /** Work that outlived its session, owned by the transport until it finishes or is stopped. */
@@ -1080,8 +1083,30 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   const handlersFor = (epoch: Epoch, gen: number): LiveSidebandHandlers => ({
     // A late or replaced link is ignored by generation, whatever it still says.
     event: event => { if (epoch.linkGen === gen) onFoundryEvent(epoch, event); },
-    dropped: (_reason, closeCode) => { if (epoch.linkGen === gen) degrade(epoch, closeCode); },
+    dropped: (_reason, closeCode) => {
+      if (epoch.linkGen !== gen) return;
+      // A lost link can no longer deliver `session.closed`, so the host's close starts now instead of at the deadline.
+      if (epoch.closeWait) epoch.closeWait('link_lost', closeCode);
+      else degrade(epoch, closeCode);
+    },
   });
+
+  // A sent `session.close` closes nothing until `session.closed`: a missed one is reported and handed to the host's close. `settled()`
+  // does not cover this wait, whose bound is as long as the whole shutdown deadline.
+  const awaitClosed = (epoch: Epoch, link: LiveSidebandLink) => {
+    const sessionId = epoch.sessionId;
+    const settleWait = (why?: 'no_confirmation' | 'link_lost', closeCode?: number) => {
+      if (epoch.closeWait !== settleWait) return;
+      epoch.closeWait = undefined;
+      cancel();
+      if (!why) return;
+      closeQuietly(link);
+      options.onLifecycle?.({ kind: 'close_unconfirmed', epoch: epoch.n, why, ...(closeCode === undefined ? {} : { closeCode }) });
+      if (sessionId) orphan(sessionId);
+    };
+    const cancel = clock.after(bounds.closeMs, () => settleWait('no_confirmation'));
+    epoch.closeWait = settleWait;
+  };
 
   const onFoundryEvent = (epoch: Epoch, event: Record<string, unknown>) => {
     if (event.type === 'session.usage.updated') {
@@ -1095,8 +1120,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       if (epoch.phase !== 'ended') end(epoch, (reason && FOUNDRY_CLOSE[reason]) || 'foundry_closed');
       // Reported even when Foundry sent no `usage` or no `reason`: `session.closed` is the only per-session confirmation that the provider closed the session.
       options.onLifecycle?.({ kind: 'usage', epoch: epoch.n, closeReason: reason ?? 'unknown', usage: final ?? {} });
-      epoch.closeTimer?.();
-      epoch.closeTimer = undefined;
+      epoch.closeWait?.();
       if (epoch.link) closeQuietly(epoch.link);
       return;
     }
@@ -1188,13 +1212,9 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         try {
           link.send({ type: 'session.close' });
           closeSent = true;
-          // The link stays up for the final `session.closed` (its usage), then is closed on arrival or at this deadline. A deadline
-          // that passes without it leaves the session unconfirmed, so it is reported like any other that may still be open.
-          const sessionId = epoch.sessionId;
-          epoch.closeTimer = clock.after(bounds.closeMs, () => {
-            closeQuietly(link);
-            if (sessionId) orphan(sessionId);
-          });
+          // The link stays up for the final `session.closed` (its usage), then is closed on arrival, at the deadline or when it is
+          // lost. Without that event the session is unconfirmed, so it is reported like any other that may still be open.
+          awaitClosed(epoch, link);
         } catch (error) {
           options.onError?.(error, 'sideband');
           closeQuietly(link);
@@ -1281,7 +1301,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       sharing: new Set(),
       shareNotes: 0,
       stopReason: undefined,
-      closeTimer: undefined,
+      closeWait: undefined,
     };
     return epoch;
   };

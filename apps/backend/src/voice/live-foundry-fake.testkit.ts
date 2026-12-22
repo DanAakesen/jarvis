@@ -100,7 +100,10 @@ export function strictSessionProblem(session: Record<string, unknown>): string |
   if (delegation.type !== 'responses' || onlyKeys(delegation, ['type', 'responses'])) return 'delegation_invalid';
   const responses = delegation.responses;
   if (!isRecord(responses) || typeof responses.model !== 'string' || responses.model.length === 0) return 'responses_model_required';
-  if (onlyKeys(responses, ['model', 'instructions', 'tools', 'tool_choice', 'parallel_tool_calls', 'service_tier'])) return 'responses_field_unknown';
+  if (onlyKeys(responses, ['model', 'instructions', 'tools', 'tool_choice', 'parallel_tool_calls', 'service_tier', 'reasoning', 'text'])) return 'responses_field_unknown';
+  const { reasoning, text } = responses;
+  if (reasoning !== undefined && (!isRecord(reasoning) || onlyKeys(reasoning, ['effort', 'summary']))) return 'responses_reasoning_invalid';
+  if (text !== undefined && (!isRecord(text) || onlyKeys(text, ['verbosity']))) return 'responses_text_invalid';
   if (responses.tools === undefined) return undefined;
   if (!Array.isArray(responses.tools)) return 'responses_tools_invalid';
   for (const tool of responses.tools as unknown[]) {

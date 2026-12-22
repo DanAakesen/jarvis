@@ -25,7 +25,7 @@ export function activeFoodSession(request: FastifyRequest, source: ConversationM
 }
 
 type DirectNutrition = (request: FastifyRequest) => Pick<NutritionStore, 'intake' | 'lookupSaved' | 'log' | 'stageEstimate'>;
-export type InternalNutrition = (request: FastifyRequest) => Pick<NutritionStore, 'intake' | 'lookupSaved' | 'log' | 'correct' | 'remove' | 'stageEstimate' | 'pendingEstimate' | 'resolveEstimate'>;
+export type InternalNutrition = (request: FastifyRequest) => Pick<NutritionStore, 'intake' | 'history' | 'lookupSaved' | 'log' | 'correct' | 'remove' | 'stageEstimate' | 'pendingEstimate' | 'resolveEstimate'>;
 type FoodSourceMessage = ConversationMessage & { readonly attachments?: readonly ConversationAttachmentReference[] };
 
 export async function foodSourceMessage(request: FastifyRequest, signal: AbortSignal): Promise<FoodSourceMessage> {
@@ -95,6 +95,8 @@ export function foodMessageIdentity(owner: string, source: ConversationMessage) 
       ...(fingerprint.length ? { attachments: fingerprint } : {}) })).digest('hex'), hasPhoto };
 }
 
+export const oneIntakePerMessage = 'This message already logged a different intake, and one message logs one intake, so nothing new was logged. To change that intake, read it and correct it with health_food_review. A different meal needs a new message from Dan.';
+
 export function foodReceipt(row: Record<string, unknown>, key: string, sourceFingerprint: string, operation: string, proposalFingerprint?: string) {
   if (!row || typeof row.id !== 'string' || row.idempotency_key !== key || !/^[1-9]\d*$/u.test(String(row.revision ?? ''))) {
     throw new ToolFailure('The intake may have committed, but its receipt is unavailable. Retry this same message; do not create a new intake.', { outcomeUnknown: true });
@@ -106,7 +108,7 @@ export function foodReceipt(row: Record<string, unknown>, key: string, sourceFin
   if (!origin || typeof origin !== 'object' || Array.isArray(origin) ||
       (origin as Record<string, unknown>).sourceFingerprint !== sourceFingerprint ||
       (origin as Record<string, unknown>).operation !== operation ||
-      proposalFingerprint !== undefined && (origin as Record<string, unknown>).proposalFingerprint !== proposalFingerprint) throw new ToolRefusal('This message already logged a different intake, and one message logs one intake, so nothing new was logged. To change that intake, read it and correct it with health_food_review. A different meal needs a new message from Dan.');
+      proposalFingerprint !== undefined && (origin as Record<string, unknown>).proposalFingerprint !== proposalFingerprint) throw new ToolRefusal(oneIntakePerMessage);
   const quantity = (key: string): number | null => typeof row[key] === 'number' && Number.isFinite(row[key]) ? row[key] : null;
   const record = projectNutritionRecord(row, 'history');
   return { status: 'committed', record,
