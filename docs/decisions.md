@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Share Voice preferences on deliberate edits ([#2738](https://github.com/DanAakesen/jarvis/pull/2738))
+
+Each model keeps its own preferences. Editing a shared setting on either device applies it to both for the next call. Existing differences remain until that setting changes. No manual sync or silent model substitution. Hardware settings stay local. Reconnect-capable clients preserve the active call’s settings across a reconnect.
+
 ### 2026-12-22 · Log a displayed meal on the first direct instruction ([#2740](https://github.com/DanAakesen/jarvis/pull/2740))
 
 A request to log an estimate already shown authorizes one entry per requested day. Use the dates read from the reply when the tool omits them. Conflicting dates require clarification. A changed retry cannot add a second meal, and unseen values remain proposals.
