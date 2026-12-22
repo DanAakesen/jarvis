@@ -414,6 +414,25 @@ describe('owner shared greeting and continuity', () => {
     expect(afterArbitrary.notes.join('\n')).not.toContain('already greeted Dan');
   });
 
+  it('leaves out just-spoken words only when the spoken turns note quotes that whole turn', () => {
+    const continuity = createOwnerGreetingContinuity({ timeZone: 'Europe/Copenhagen', now: () => NOW });
+    continuity.recordDirectVoiceSpeech('voice-1', 'Done.');
+    const notesWith = (quoted: string) => continuity.buildPiTurnNotes({
+      channel: 'voice',
+      sessionId: 'voice-1',
+      messageId: 'm-next',
+      situation: null,
+      localState: {
+        nowFeed: null,
+        history: [makeHistoryMessage({ id: 'm-asked', role: 'jarvis', text: 'Move it?', at: new Date(NOW.getTime() - 60_000) })],
+      },
+      spokenTurns: { text: quoted, messageIds: [] },
+    }).notes.join('\n');
+
+    expect(notesWith('Dan: Yes.\nJarvis: Done.')).not.toContain('just spoken');
+    expect(notesWith('Dan: Move it.\nJarvis: Done. I moved it.')).toContain('just spoken): "Done."');
+  });
+
   it('bounds prepareVoiceStartupGreeting even when non-abortable nowFeed.read and getHistory never resolve', async () => {
     const never = <T>() => new Promise<T>(() => {});
     const continuity = createOwnerGreetingContinuity({

@@ -44,6 +44,8 @@ export interface VoiceToolHost {
   emitToolState(state: 'started' | 'finished', toolCallId: string): void;
   refreshProactiveContext(): Promise<string | undefined>;
   formatVoiceConversationContext(turnId: string): string | undefined;
+  /** The History messages that context quotes, so PI is not given them a second time. A host that does not know them leaves it out. */
+  voiceConversationMessageIds?(turnId: string): readonly string[];
 }
 
 /**
@@ -300,6 +302,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);
       const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
       const voiceConversationContext = host.formatVoiceConversationContext(request.turnId);
+      const voiceConversationMessageIds = host.voiceConversationMessageIds?.(request.turnId);
       const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
       run.dispatched();
       piRunStarted = true;
@@ -320,6 +323,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         ...(voiceConversationContext ? { voiceConversationContext } : {}),
+        ...(voiceConversationMessageIds?.length ? { voiceConversationMessageIds } : {}),
         startedAt,
       });
       let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;

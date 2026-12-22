@@ -1296,6 +1296,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expect(spoken).toContain(`- Dan (chat): ${JSON.stringify(journey.asked)}`);
       expect(spoken).toContain(`- Jarvis (chat): ${JSON.stringify(journey.agenda)}`);
       expect(typed).toContain(`Dan: ${journey.followUp}\nJarvis: ${journey.second}`);
+      for (const said of [journey.followUp, journey.second]) expect(typed!.split(said)).toHaveLength(2);
       for (const [text, own] of [[spoken!, journey.followUp], [typed!, journey.typed]] as const) {
         expect(text.endsWith(own)).toBe(true);
         expect(text.split(own)).toHaveLength(2);
@@ -1308,6 +1309,45 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         ['dan', 'voice', journey.followUp], ['jarvis', 'voice', journey.second],
         ['dan', 'voice', journey.typed], ['jarvis', 'voice', journey.end],
       ]);
+    }, 120_000);
+
+    it('S28 a call that switches language hands the next typed turn each spoken turn once, a repeated phrase included', async () => {
+      const world = await createParityWorld({ continuity: true, google: agendaGoogle });
+      const again = 'Hvad med den anden?';
+      const english = 'And when does it end?';
+      const spoken: ReadonlyArray<readonly [string, string]> = [
+        [again, 'Den anden er frokost med Maja kl. 12.00.'],
+        [english, 'It ends at 13:00.'],
+        [again, 'Stadig frokosten med Maja.'],
+      ];
+      const [typed, typedAnswer] = ['Where is it?', 'There is no place on it.'];
+      world.foundry.enqueue(
+        { steps: [{ say: spoken[0]![1] }] },
+        { steps: [{ say: spoken[1]![1] }] },
+        { steps: [find('calendar list events'), call('calendar_list_events', { start: '2026-11-21', end: '2026-11-21' }), { say: spoken[2]![1] }] },
+        { steps: [{ say: typedAnswer }] },
+      );
+      const voice = await world.openVoice({ scope: 'iphone' });
+      const answered = (text: string) => until(
+        () => world.store.messages.some(message => message.role === 'jarvis' && message.text === text),
+        `${text} to be stored`, 60_000,
+      );
+      for (const [said, reply] of spoken) {
+        voice.say(said);
+        await answered(reply);
+      }
+      voice.type(typed);
+      await answered(typedAnswer);
+      await voice.end();
+
+      const input = world.foundry.requests.filter(request => request.kind === 'turn').at(-1)!.text ?? '';
+      const times = (words: string) => input.split(words).length - 1;
+      expect(times(again)).toBe(2);
+      for (const words of [english, typed, ...spoken.map(([, reply]) => reply)]) expect(times(words)).toBe(1);
+      expect(input.endsWith(typed)).toBe(true);
+      // The tools behind a turn the continuity note leaves out are still named.
+      expect(input).toContain('- Dan (voice), quoted in the spoken turns note [tools already run: calendar_list_events:ok]');
+      expect(world.store.messages.map(message => message.text)).toEqual([...spoken.flat(), typed, typedAnswer]);
     }, 120_000);
   });
 });

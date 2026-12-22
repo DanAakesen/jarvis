@@ -17,17 +17,35 @@ interface VoiceHistoryEntry {
   /** The owner utterance this reply answers, so a late owner transcript is ordered before it. */
   readonly answersId?: string;
   text: string;
+  messageId?: string;
 }
 
 export interface VoiceHistory {
   /** Records one turn. The same id and role again replaces its text; empty text records nothing. */
   record(role: 'dan' | 'jarvis', id: string, text: string, answersId?: string): void;
+  /** Ties a recorded turn to the History message it was stored as. */
+  stored(role: 'dan' | 'jarvis', id: string, messageId: string): void;
   /** The newest turns that fit the bound, oldest first, without the turn `excludeOwnerId` names (the one being answered). */
   format(excludeOwnerId?: string): string | undefined;
+  /** The History messages of exactly the turns `format` quotes, so another note does not quote them again. */
+  storedMessageIds(excludeOwnerId?: string): readonly string[];
 }
 
 export function createVoiceHistory(): VoiceHistory {
   const history: VoiceHistoryEntry[] = [];
+  const quoted = (excludeOwnerId?: string) => {
+    const turns: { entry: VoiceHistoryEntry; line: string }[] = [];
+    let total = 0;
+    for (let index = history.length - 1; index >= 0; index -= 1) {
+      const entry = history[index]!;
+      if (entry.id === excludeOwnerId) continue;
+      const line = `${entry.role === 'dan' ? 'Dan' : 'Jarvis'}: ${entry.text}`;
+      if (total + line.length + 1 > MAX_VOICE_HISTORY_CHARS && turns.length > 0) break;
+      turns.unshift({ entry, line: line.slice(0, MAX_VOICE_HISTORY_CHARS) });
+      total += line.length + 1;
+    }
+    return turns;
+  };
   return {
     record(role, id, text, answersId) {
       const trimmed = text.trim();
@@ -43,20 +61,16 @@ export function createVoiceHistory(): VoiceHistory {
       else history.push(entry);
       while (history.length > MAX_VOICE_HISTORY_ENTRIES) history.shift();
     },
+    stored(role, id, messageId) {
+      const entry = history.find(other => other.id === id && other.role === role);
+      if (entry) entry.messageId = messageId;
+    },
     format(excludeOwnerId) {
-      const eligible = history.filter(entry => entry.id !== excludeOwnerId);
-      if (eligible.length === 0) return undefined;
-      const lines: string[] = [];
-      let total = 0;
-      for (let index = eligible.length - 1; index >= 0; index -= 1) {
-        const entry = eligible[index]!;
-        const speaker = entry.role === 'dan' ? 'Dan' : 'Jarvis';
-        const line = `${speaker}: ${entry.text}`;
-        if (total + line.length + 1 > MAX_VOICE_HISTORY_CHARS && lines.length > 0) break;
-        lines.unshift(line.slice(0, MAX_VOICE_HISTORY_CHARS));
-        total += line.length + 1;
-      }
-      return lines.length > 0 ? lines.join('\n') : undefined;
+      const turns = quoted(excludeOwnerId);
+      return turns.length > 0 ? turns.map(turn => turn.line).join('\n') : undefined;
+    },
+    storedMessageIds(excludeOwnerId) {
+      return quoted(excludeOwnerId).flatMap(turn => turn.entry.messageId ?? []);
     },
   };
 }
