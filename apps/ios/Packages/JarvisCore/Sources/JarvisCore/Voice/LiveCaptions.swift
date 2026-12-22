@@ -116,18 +116,12 @@ public struct LiveCaptions: Equatable, Sendable {
         return true
     }
 
-    /// Whether words starting at `startMs` open a new turn after the same speaker's words that ended at `endMs`.
-    /// Without both times, only the other having had the floor splits.
-    public static func startsNewTurn(startMs: Double?, afterMs endMs: Double?, otherSpoke: Bool) -> Bool {
-        guard let startMs, let endMs else { return otherSpoke }
-        let pause = startMs - endMs
-        return pause > turnPauseMs || (otherSpoke && pause > handoverPauseMs)
-    }
-
     private func startsNewTurn(_ fragment: LiveTranscriptFragment, after turn: Turn) -> Bool {
         let other: ConversationRole = fragment.speaker == .dan ? .jarvis : .dan
         let otherSpoke = (lastSpoke[other] ?? 0) > (lastSpoke[fragment.speaker] ?? 0)
-        return Self.startsNewTurn(startMs: fragment.startMs, afterMs: turn.endMs, otherSpoke: otherSpoke)
+        guard let start = fragment.startMs, let end = turn.endMs else { return otherSpoke }
+        let pause = start - end
+        return pause > Self.turnPauseMs || (otherSpoke && pause > Self.handoverPauseMs)
     }
 
     private mutating func markEvent(_ eventID: String) -> Bool {

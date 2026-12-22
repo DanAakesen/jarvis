@@ -558,17 +558,6 @@ struct VoiceScreenView: View {
         .opacity(expandedWindow ? 0 : 1)
         .allowsHitTesting(!expandedWindow)
         .accessibilityHidden(expandedWindow)
-        .alert(
-            LiveVoiceCopy.audioCheckTitle,
-            isPresented: Binding(
-                get: { model.liveAudioCheck != nil },
-                set: { if !$0 { model.dismissLiveAudioCheck() } }
-            )
-        ) {
-            Button(JarvisVoiceLocalization.string(.close), role: .cancel) {}
-        } message: {
-            Text(model.liveAudioCheck ?? "")
-        }
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: expandedWindow)
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsCaptionsArea)
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: layout.showsCaptions)

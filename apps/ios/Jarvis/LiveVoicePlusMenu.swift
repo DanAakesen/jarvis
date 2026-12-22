@@ -5,7 +5,7 @@ import SwiftUI
 /// The "+" menu of a Live call, anchored to the button with Chat's popup rows. Each source is started only when Dan
 /// chooses it and stops only itself; the call, its audio and anything it is looking up go on. A call whose host did not
 /// take video says so: only a new call can share, and nothing starts one. Photo, switching camera and the speaker belong
-/// to the Realtime call's own audio and camera, so they are not here. Audio check is there with or without video.
+/// to the Realtime call's own audio and camera, so they are not here.
 struct LiveVoicePlusMenu: View {
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
@@ -62,10 +62,6 @@ struct LiveVoicePlusMenu: View {
             ) {
                 choose { if cameraOn { model.stopLiveShare(.camera) } else { model.startLiveShare(.camera) } }
             }
-        }
-        // Temporary diagnostic for a silent first reply; remove before main (#2634). It only reads the call's own counts.
-        row(LiveVoiceCopy.audioCheckTitle, systemImage: "waveform", identifier: "voice.plus.audioCheck") {
-            choose { model.showLiveAudioCheck() }
         }
     }
 
