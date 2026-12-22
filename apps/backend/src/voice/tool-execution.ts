@@ -313,9 +313,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         text: request.text,
         messageId: request.messageId,
         sessionId: request.sessionId,
-        // Commentary is addressed to the outer delegation when the provider supplied one (GPT-Live), never to the call inside it;
-        // a Realtime call has no outer delegation, so it stays addressed by its call id.
+        // The turn is keyed by the outer delegation when the provider supplied one (GPT-Live), never by the call inside it;
+        // a Realtime call has no outer delegation, so it stays keyed by its call id.
         delegationId: request.delegationId ?? request.callId,
+        ...(run.progress ? { onAcknowledgment: (note: string) => run.progress?.(note) } : {}),
         ...turnOrigin,
         ...(dispatchOrigin ? { windowsOwnerRequest: ownerRequest } : {}),
         ...(homeBriefing ? { homeBriefing } : {}),

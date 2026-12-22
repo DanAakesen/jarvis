@@ -100,10 +100,14 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     UNVERIFIED: whether a session-level commentary with no delegation open is voiced at once, after the model's current turn, or
  *     not at all, and in what words. Nothing reports that it was heard: WebRTC audio is a media track with no output-audio-done
  *     event, and `session.commentary.appended` means "accepted for injection". So `acknowledged` is the strongest word either
- *     append can earn here.
+ *     append can earn here. PI's note before a lookup's first tool is sent the same way while that lookup runs, spoken or
+ *     typed (event ids `progress_*`). It is never queued: without a live sideband in the session it was asked in, after a later
+ *     "stop speaking", or when the send fails, it is dropped. UNVERIFIED: whether it is voiced, with the delegation open or, for
+ *     a typed Send, with none.
  *  W14 `askJarvis` runs one host-originated `ask_jarvis` turn (a typed Send) on this grant's one lane, behind running work and never
- *     in place of it (G9). It starts no Foundry event and no ledger entry, and sends no provider frame: the model never made the call,
- *     so there is no `delegation_id` and nothing for Foundry to cancel. While a live or degraded session exists the lookup is listed
+ *     in place of it (G9). It starts no Foundry event and no ledger entry, and its only provider frame is PI's progress note (W13): the
+ *     model never made the call, so there is no `delegation_id` and nothing for Foundry to cancel. While a live or degraded session
+ *     exists the lookup is listed
  *     by its own host id (`typed_<messageId>`, a namespace the provider's call ids never use) in `snapshot().lookups`, announced with
  *     `jarvis.live.work.started` and `.finished` (no `delegationId`), and listed in `session.resumed` while it runs. Dan stops it with
  *     the existing `retained_work {epoch, callId}` stop: the broker ends the host's wait, aborts the executor's signal and, only if
@@ -678,6 +682,8 @@ export interface LiveTransport {
 
 const MAX_SDP_CHARS = 65_536;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
+/** `event_id` prefix of a running lookup's progress note, so the host can log what Foundry answered. */
+export const LIVE_PROGRESS_EVENT_PREFIX = 'progress_';
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const FOUNDRY_CLOSE: Readonly<Record<string, LiveEndReason>> = {
   close_requested: 'foundry_closed',
@@ -1031,7 +1037,8 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   };
 
   // Frames owed to Foundry: sent when the sideband is up, kept (bounded) while it is not, dropped once the epoch has ended.
-  const outbound = (epoch: Epoch, frame: LiveFrame) => {
+  // A frame that is only worth sending now (`keep` false) is dropped when its send fails, never sent after a recovery.
+  const outbound = (epoch: Epoch, frame: LiveFrame, keep = true) => {
     settleLedger(epoch, frame);
     if (epoch.phase === 'ended') return;
     if (epoch.phase === 'live' && epoch.link) {
@@ -1040,12 +1047,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         return;
       } catch (error) {
         options.onError?.(error, 'sideband');
-        queue(epoch, frame);
+        if (keep) queue(epoch, frame);
         degrade(epoch);
         return;
       }
     }
-    queue(epoch, frame);
+    if (keep) queue(epoch, frame);
   };
 
   const flush = (epoch: Epoch) => {
@@ -1078,7 +1085,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   };
 
   const APPEND_TYPE: Readonly<Record<LiveContextChannel, string>> = { quiet: 'session.thinking.append', spoken: 'session.commentary.append' };
-  const append = (channel: LiveContextChannel, content: string, eventId: string): LiveContextOutcome => {
+  const append = (channel: LiveContextChannel, content: string, eventId: string, keep = true): LiveContextOutcome => {
     if (content.trim().length === 0 || !ID_PATTERN.test(eventId)) return 'invalid';
     const epoch = current;
     if (revoked || !epoch || (epoch.phase !== 'live' && epoch.phase !== 'degraded')) return 'unavailable';
@@ -1092,8 +1099,20 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     }
     epoch.contextPending.set(eventId, channel);
     const wasLive = epoch.phase === 'live';
-    outbound(epoch, { type: APPEND_TYPE[channel], event_id: eventId, delegation_id: null, content });
+    outbound(epoch, { type: APPEND_TYPE[channel], event_id: eventId, delegation_id: null, content }, keep);
     return wasLive && epoch.phase === 'live' ? 'sent' : 'queued';
+  };
+
+  // A running lookup's progress note (W13): said in the session it was asked in, while that session is up, or not at all. `asOf`
+  // is the count of Dan's "stop speaking" taps when the lookup was listed: one since then keeps its note unsaid.
+  let progressNotes = 0;
+  let speechStops = 0;
+  // A model call is listed before the host has stored the owner's words, so its count cannot be read when it is run.
+  const speechStopsAtListing = new WeakMap<LiveLedgerEntry, number>();
+  const sayProgress = (epoch: number, asOf: number, note: string) => {
+    if (current?.n !== epoch || current.phase !== 'live' || asOf !== speechStops) return;
+    progressNotes += 1;
+    append('spoken', note, `${LIVE_PROGRESS_EVENT_PREFIX}${epoch}_${progressNotes}`, false);
   };
 
   const handlersFor = (epoch: Epoch, gen: number): LiveSidebandHandlers => ({
@@ -1252,8 +1271,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     const tracked: VoiceToolExecutor = {
       async execute(run) {
         const entry = ledger.get(ledgerKey(n, run.request.callId));
+        const asOf = (entry && speechStopsAtListing.get(entry)) ?? speechStops;
         const settlement = await lane.execute({
           ...run,
+          progress: note => {
+            if (entry?.outcome === 'running' && run.isCurrent()) sayProgress(n, asOf, note);
+          },
           dispatched: () => {
             if (entry && !entry.dispatched) {
               entry.dispatched = true;
@@ -1285,6 +1308,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
           dispatched: false,
         };
         ledger.set(ledgerKey(n, entry.callId), entry);
+        speechStopsAtListing.set(entry, speechStops);
         toClient(n, { type: 'jarvis.live.work.started', delegationId: entry.delegationId, callId: entry.callId, tool: entry.tool });
         const owner = options.resolveOwnerWords({ ...call, grantId: grant.grantId, epoch: n }, signal);
         const noted = (words: LiveOwnerWordsResult) => {
@@ -1425,6 +1449,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     const target = record(frame.target);
     if (target?.kind === 'speech') {
       // The device silences its own playback; nothing is sent to Foundry and no work is touched (W5, W8).
+      speechStops += 1;
       mark('stop.received', epoch);
       mark('stop.applied', epoch);
       return { status: 'applied', stoppedCallIds: [], receipt: { scope: 'playback', workTouched: false, calls: [] } };
@@ -1762,10 +1787,14 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       const forward = () => own.abort();
       if (run.signal.aborted) own.abort();
       else run.signal.addEventListener('abort', forward, { once: true });
+      const asOf = speechStops;
       const asked: VoiceToolRun = {
         ...run,
         signal: own.signal,
         isCurrent: () => run.isCurrent() && !own.signal.aborted,
+        progress: note => {
+          if (lookup.outcome === 'running' && asked.isCurrent()) sayProgress(epoch.n, asOf, note);
+        },
         dispatched: () => {
           if (!lookup.dispatched) {
             lookup.dispatched = true;

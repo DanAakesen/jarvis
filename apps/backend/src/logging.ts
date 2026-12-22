@@ -132,6 +132,7 @@ const ownerSessionEvents = new Set([
 // stages of what Dan shares (shared, delegated, called, answered, spoken) as counts and fixed words.
 const liveEntryEvents = new Set([
   'voice.live_entry.opened', 'voice.live_entry.offer', 'voice.live_entry.ended', 'voice.live_entry.failed',
+  'voice.live_entry.progress',
   'voice.live_entry.orphan_reported', 'voice.live_entry.orphan_attempt', 'voice.live_entry.orphan_closed',
   'voice.live_entry.orphan_unconfirmed', 'voice.live_entry.close_unconfirmed', 'voice.live_entry.sideband', 'voice.live_entry.epoch_ended',
   'voice.live_entry.session_usage', 'voice.live_entry.session_closed',
