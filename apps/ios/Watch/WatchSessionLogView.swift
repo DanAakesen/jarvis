@@ -38,7 +38,8 @@ final class WatchSessionLogModel: ObservableObject {
         do {
             _ = try await connection.request(.init(action: .logWorkout, data: WatchCodec.encode(input)))
             finish { $0.receiveSaved() }
-            // The week's counts and complications include the session without waiting for the next refresh.
+            // Asks for new counts at once. They, and the complications, include the session only when the iPhone reads
+            // every training source; until then the last complete counts stay.
             Task { await connection.refreshHealth() }
         } catch {
             let failure = error as? WatchFailure

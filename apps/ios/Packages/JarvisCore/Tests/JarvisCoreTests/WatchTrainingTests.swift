@@ -132,6 +132,39 @@ final class WatchTrainingTests: XCTestCase {
         XCTAssertEqual(WatchTraining.rows(unlocked.entries), kept)
     }
 
+    func testAFailedUploadedRowReadListsANewLogAtOnceAndCountsItOnceAfterACompleteRead() async throws {
+        let run = apple("hk-run", "running", hoursAgo: 20, distance: 5.2)
+        let uploadedOnly = apple("hk-uploaded", "running", hoursAgo: 40)
+        let strength = apple("hk-gym", "traditional_strength_training", hoursAgo: 2)
+        let before = try await reading(saved: [], device: Store(items: [run]),
+                                       synced: Store(items: [run, uploadedOnly]))
+
+        let failed = try await reading(saved: [log("m1", hoursAgo: 1)], device: Store(items: [run, strength]),
+                                       synced: JarvisUnavailableGymLogStore())
+        XCTAssertFalse(failed.complete)
+        let shown = WatchTraining.keeping(WatchTraining.rows(before.entries),
+                                          adding: WatchTraining.rows(failed.entries), since: ago(168))
+        XCTAssertEqual(shown.map { $0["id"] }, [.string("m1"), .string("hk-run"), .string("hk-uploaded")])
+
+        var good = WatchHealthSnapshot(now: now)
+        (good.gym, good.runs) = (counts(before.entries)[0], counts(before.entries)[1])
+        var waiting = WatchHealthSnapshot(now: now.addingTimeInterval(60))
+        waiting.trainingIncomplete = true
+        let held = waiting.retaining(good)
+        XCTAssertEqual([held.gym, held.runs], [0, 2])
+
+        let complete = try await reading(saved: [log("m1", hoursAgo: 1)], device: Store(items: [run, strength]),
+                                         synced: Store(items: [run, uploadedOnly, strength]))
+        XCTAssertTrue(complete.complete)
+        XCTAssertEqual(counts(complete.entries), [1, 2])
+        XCTAssertEqual(WatchTraining.rows(complete.entries).map { $0["id"] }, shown.map { $0["id"] })
+        var fresh = WatchHealthSnapshot(now: now.addingTimeInterval(120))
+        (fresh.gym, fresh.runs) = (counts(complete.entries)[0], counts(complete.entries)[1])
+        let recovered = fresh.retaining(held)
+        XCTAssertEqual([recovered.gym, recovered.runs], [1, 2])
+        XCTAssertNil(recovered.trainingIncomplete)
+    }
+
     func testALogMadeWhileLockedJoinsTheKeptAppleHealthWorkoutByTheSameRule() async throws {
         let strength = apple("hk-gym", "traditional_strength_training", hoursAgo: 4)
         let kept = WatchTraining.rows([strength])

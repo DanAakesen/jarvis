@@ -94,8 +94,8 @@ struct WatchNote: View {
         kind == .critical ? WatchColor.critical : WatchColor.inkMuted
     }
 
-    /// Beside this week's counts when the iPhone could not read Apple Health.
-    static var trainingNotUpdated: WatchNote { WatchNote(text: "Not updated. Unlock iPhone.", kind: .caution) }
+    /// Beside this week's counts when the iPhone could not read Apple Health or its uploaded rows.
+    static var trainingNotUpdated: WatchNote { WatchNote(text: "Not updated. Unlock iPhone if locked.", kind: .caution) }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: WatchDesignMetrics.gap) {

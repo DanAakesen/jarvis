@@ -221,7 +221,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             if reachable && (first || dashboardError != nil || dashboard?.isCurrent(at: Date()) != true || snapshot?.isCurrent(at: Date()) != true) {
                 await refresh()
             } else if reachable && snapshot?.trainingIncomplete == true {
-                // Ask again until the iPhone is unlocked and can read Apple Health.
+                // Ask again until the iPhone can read Apple Health and its uploaded rows.
                 await refreshHealth()
             }
             first = false

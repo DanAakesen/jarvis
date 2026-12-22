@@ -27,13 +27,13 @@ struct WatchHealthList: View {
             empty: lifts
                 ? .empty("No lifts recorded", message: "Log a lift and it appears here.", icon: .dumbbell)
                 : incomplete
-                ? .empty("Workouts not read", message: "Unlock your iPhone so Apple Health can be read.", icon: .figureRun)
+                ? .empty("Workouts not read", message: "Unlock iPhone if locked. Jarvis tries again.", icon: .figureRun)
                 : .empty("No workouts this week", message: "Workouts from the last 7 days appear here.", icon: .figureRun),
             reload: { await load() },
             clear: { loader.clear(); showAdd = false }
         ) {
             if incomplete {
-                WatchNote(text: "Apple Health could not be read; workouts may be missing. Unlock iPhone.", kind: .caution)
+                WatchNote(text: "Some workouts may be missing. Unlock iPhone if locked.", kind: .caution)
             }
             ForEach(keyedRows, id: \.key) { keyed in
                 let row = keyed.row
@@ -69,7 +69,7 @@ struct WatchHealthList: View {
             NavigationStack { WatchLiftEditor { Task { await load() } } }
         }
         .task(id: incomplete) {
-            // Ask again until the iPhone is unlocked and can read Apple Health.
+            // Ask again until the iPhone can read Apple Health and its uploaded rows.
             while incomplete && !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 if connection.reachable && !connection.isSignedOut { await load() }
