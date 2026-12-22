@@ -296,8 +296,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         if (resolved === 'abandon') return abandoned;
         homeBriefing = resolved;
       }
-      const attachments = run.resolveAttachments ? await run.resolveAttachments(captureSignal) : undefined;
-      // The look at a photo takes seconds, in which the request can be stopped or replaced.
+      const attachments = run.resolveAttachments ? await run.resolveAttachments() : undefined;
+      // The request can be stopped or replaced while they are read.
       if (run.resolveAttachments && !run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);

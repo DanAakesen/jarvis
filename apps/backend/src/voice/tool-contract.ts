@@ -115,7 +115,7 @@ export interface VoiceToolRun {
    */
   resolveBriefing?(signal: AbortSignal): Promise<BriefingTurn | 'abandon'>;
   /** What Dan sent into the session that this PI turn reads as a Chat message's files. Run just before the turn is handed over. */
-  resolveAttachments?(signal: AbortSignal): Promise<readonly ConversationAttachmentContext[] | undefined>;
+  resolveAttachments?(): Promise<readonly ConversationAttachmentContext[] | undefined>;
 }
 
 export type VoiceToolOutput = Readonly<Record<string, unknown>>;

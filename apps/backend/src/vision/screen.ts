@@ -32,8 +32,6 @@ export interface ScreenFrameVisionResult extends ScreenVisionResult {
 export interface ScreenCaptionInput {
   readonly sessionId: string;
   readonly image: Buffer;
-  /** JPEG when absent, which every captured frame is. */
-  readonly contentType?: 'image/jpeg' | 'image/png' | 'image/webp';
   readonly model: string;
   readonly reasoningEffort?: string;
   readonly signal: AbortSignal;
@@ -173,7 +171,6 @@ export class ScreenVisionService {
         'The per-day vision budget has been exhausted.', 'budget_exhausted');
       if (input.signal.aborted) throw new Error('Cancelled');
       const result = await this.model.describe({ image: input.image, model: input.model, signal: input.signal,
-        ...(input.contentType === undefined ? {} : { contentType: input.contentType }),
         ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
         ...(question === undefined ? {} : { question }) });
       if (typeof result.description !== 'string' || !result.description.trim() ||

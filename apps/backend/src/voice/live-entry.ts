@@ -34,7 +34,6 @@ import {
   LIVE_PHOTO_VERSION,
   type LiveCallPhoto,
   type LiveConversationPhoto,
-  type LivePhotoLook,
   type LivePhotoStore,
 } from './live-photo.js';
 import {
@@ -215,7 +214,7 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * `jarvis.voice.home_briefing {status: "bound" | "stale" | "unavailable"}` frame, so Dan's client shows the notice, because the model
  * says nothing about a withheld ask. This host chooses no wording and gives the model no instruction about the briefing.
  *
- * One still photo. Where the server can keep and look at one, the entry frame says `photoVersion: 1` and a ready call takes
+ * One still photo. Where the server can keep and describe one, the entry frame says `photoVersion: 1` and a ready call takes
  * `jarvis.live.photo` (see `live-photo.ts`). The photo belongs to the conversation, so a return keeps it and a new call has none.
  *
  * What Dan shares. An offer that carries video (a camera or a shared tab) is refused `video_not_permitted` unless it declares
@@ -349,11 +348,6 @@ export interface LiveEntryHostOptions {
    */
   readonly homeBriefing?: () => LiveHomeBriefingPort | undefined;
   /**
-   * Looks at the one still photo Dan sends into a call (`jarvis.live.photo`, see `live-photo.ts`). Without it, or on a server that
-   * keeps no attachments, the entry frame says nothing about photos and a photo is refused `unavailable`.
-   */
-  readonly photoLook?: LivePhotoLook;
-  /**
    * The Windows stop link. `createLiveEntryModule` supplies one per grant on `app.workspaceCommands.windowsBrowser` unless it is given
    * another (`(binding, report) => linkWindowsStopsToLive(channel, binding, report)`); a host built directly has none unless it passes
    * one. Built once per grant and closed once when it ends.
@@ -384,7 +378,7 @@ export interface LiveEntryConnection {
   readonly workContext?: Pick<WorkContext, 'acceptRequest' | 'noteRequest'>;
   /** The authenticated request of this socket, handed to the join as it is. The entry itself reads nothing from it. */
   readonly request?: FastifyRequest;
-  /** The server's attachment store, where Dan's photo already is. Absent: it keeps none. */
+  /** The server's attachment store, where Dan's photo already is. Absent: it cannot keep and describe one, so no photo is taken. */
   readonly photos?: LivePhotoStore;
   /** Tells Dan's other clients that History changed. */
   readonly refresh?: () => void;
@@ -819,11 +813,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const photos = createLivePhotos({
       store,
       files: connection.photos,
-      look: options.photoLook,
       ownerObjectId,
       conversation: () => (!finished && readySent ? own?.id : undefined),
       state: () => photoState,
-      now: () => clock.now(),
       send,
       saved: () => { connection.refresh?.(); },
       model: () => {
@@ -1194,7 +1186,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           windowsOrigin: windowsOriginNow,
           sharing: source => transport?.snapshot().sharing.includes(source) ?? false,
           ...(named ? { homeBriefing: { ref: named.briefing.ref, port: named.port, report: reportBriefing } } : {}),
-          photo: photos,
+          ...(connection.photos ? { photo: photos } : {}),
         });
         if (verified) {
           log.info({ scope, outcome: 'bound', why: verified.origin.grant ? 'shared_tab' : 'origin_only' }, 'voice.live_entry.windows_context');
@@ -1561,7 +1553,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
       ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
       ...(options.homeBriefing?.() ? { homeBriefingVersion: 1 } : {}),
-      ...(connection.photos && options.photoLook ? { photoVersion: LIVE_PHOTO_VERSION } : {}),
+      ...(connection.photos ? { photoVersion: LIVE_PHOTO_VERSION } : {}),
       shares: ['camera', 'screen'],
       reserveVideo: true,
     });
@@ -1640,7 +1632,8 @@ function registerLiveEntryRoute(app: LiveEntryApp, host: LiveEntryHost): void {
       store,
       workContext: app.workContext,
       request,
-      ...(app.conversationAttachments ? { photos: app.conversationAttachments } : {}),
+      // Without vision an upload gets no description, so there would be nothing to ground a photo with.
+      ...(app.conversationAttachments && app.attachmentVision ? { photos: app.conversationAttachments } : {}),
       refresh: () => { app.nowEventHub.publish({ type: 'refresh' }); },
       log,
       send: frame => {

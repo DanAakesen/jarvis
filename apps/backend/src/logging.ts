@@ -141,7 +141,7 @@ const liveEntryEvents = new Set([
   'voice.live_entry.typed_undispatched', 'voice.live_entry.typed_undispatched_failed', 'voice.live_entry.typed_stop',
   'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech', 'voice.live_entry.proactive_context_unavailable',
   'voice.live_entry.windows_context', 'voice.live_entry.home_briefing', 'voice.live_entry.answer_stored', 'voice.live_entry.speech_stored',
-  'voice.live_entry.shared_view', 'voice.live_entry.photo', 'voice.live_entry.photo_notice', 'voice.live_entry.photo_look',
+  'voice.live_entry.shared_view', 'voice.live_entry.photo', 'voice.live_entry.photo_notice',
 ]);
 
 const events = new Set([
