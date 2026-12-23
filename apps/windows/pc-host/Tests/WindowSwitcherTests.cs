@@ -149,12 +149,13 @@ public sealed class WindowSwitcherTests
     {
         long started = 10;
         var reads = 0;
-        var cache = new ProcessCache(_ => started, _ => (++reads == 1 ? "codex" : "mycodex", string.Empty));
+        var cache = new ProcessCache(_ => started,
+            _ => (++reads == 1 ? "codex" : "mycodex", string.Empty, string.Empty));
 
-        Assert.Equal((10, "codex", ""), cache.Get(42));
-        Assert.Equal((10, "codex", ""), cache.Get(42));
+        Assert.Equal((10, "codex", "", ""), cache.Get(42));
+        Assert.Equal((10, "codex", "", ""), cache.Get(42));
         started = 20;
-        Assert.Equal((20, "mycodex", ""), cache.Get(42));
+        Assert.Equal((20, "mycodex", "", ""), cache.Get(42));
     }
 
     [Fact]
@@ -784,6 +785,142 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
+    public async Task AppsThatShareAnExecutableName_AreToldApartByItsPath()
+    {
+        InstalledApp beta = new("Studio (Beta)", "Beta.lnk", ExecutablePath: @"C:\Apps\Beta\Studio.exe");
+        InstalledApp preview = new("Studio (Preview)", "Preview.lnk", ExecutablePath: @"C:\Apps\Preview\Studio.exe");
+        InstalledApp[] installed = [beta, preview];
+        var other = _desktop.Add(2, "Studio", "studio", path: preview.ExecutablePath!);
+        // A path that cannot be read proves nothing while two apps share the name.
+        _desktop.Add(3, "Studio", "studio");
+
+        Assert.Equal(default, await OpenApp(beta, () => { }, installed));
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+            () => Close(beta.Name, installed: installed))).Code);
+        Assert.Empty(_desktop.Activations);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var wanted = _desktop.Add(4, "Studio", "studio", path: @"c:\apps\beta\studio.exe");
+        var opened = await OpenApp(beta, () => { }, installed);
+        Assert.Equal([wanted], _desktop.Activations);
+        Assert.Equal(wanted, _switcher.FindById(opened.WindowId!)?.Handle);
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close(beta.Name, installed: installed));
+        Assert.Equal([wanted], _desktop.CloseRequests);
+        _desktop.CloseRequests.Clear();
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close(preview.Name, installed: installed));
+        Assert.Equal([other], _desktop.CloseRequests);
+    }
+
+    [Fact]
+    public async Task AnAppWithoutANamesake_IsStillFoundWhereverItRunsFrom()
+    {
+        InstalledApp app = new("Studio", "Studio.lnk", ExecutablePath: @"C:\Apps\Studio\Studio.exe");
+        var window = _desktop.Add(2, "Studio", "studio", path: @"C:\Apps\Studio\app-1.2\Studio.exe");
+
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Studio", installed: [app]));
+        Assert.Equal([window], _desktop.CloseRequests);
+    }
+
+    [Fact]
+    public async Task AWindowWhoseProcessStartCannotBeRead_IsNeverNamedOrSentInput()
+    {
+        var editor = _desktop.Add(2, "Untitled - Notepad", "notepad", started: 0);
+        var identity = _desktop.Describe(editor)!.Identity;
+
+        var opened = await Open(() => { });
+        Assert.Equal(default, opened);
+        Assert.Null(Remember(editor));
+
+        // The handle and process id can be reused without anything to tell the two apart.
+        _desktop.Foreground = editor;
+        var effects = 0;
+        Assert.Equal("stale", Assert.Throws<UiAutomationRefusedException>(() => InputGuard.Run(
+            identity, () => editor, _ => identity, () => effects++, CancellationToken.None)).Code);
+        var keyboard = new WindowsKeyboardProvider(
+            () => editor, _ => identity, () => false, inputs => { effects++; return (uint)inputs.Length; });
+        Assert.Equal("stale", Assert.Throws<UiAutomationRefusedException>(
+            () => keyboard.TypeFocused("hi", identity, CancellationToken.None)).Code);
+        var frame = new WindowCaptureFrame("notepad", "2", 100, 200, 800, 600, 400, 300, [], identity);
+        Assert.Equal("stale", Assert.Throws<WindowCaptureRefusedException>(() => WindowCaptureExecutor.ScreenPoint(
+            frame, 1, 1, () => false, () => editor, _ => identity, _ => (100, 200, 800, 600))).Code);
+        Assert.Equal(0, effects);
+    }
+
+    [Fact]
+    public async Task OpenUrl_NeverRaisesAWebAppOrAnotherChromeChannel()
+    {
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        Task<object> OpenUrl() => executor.OpenInBrowserAsync(
+            () => Task.FromResult<object>(new { opened = true }), CancellationToken.None);
+        _desktop.Add(2, "Now playing", "chrome", appId: "Chrome._crx_music");
+        _desktop.Add(3, "New tab - Google Chrome Beta", "chrome", appId: "ChromeBeta");
+
+        await OpenUrl();
+        Assert.Empty(_desktop.Activations);
+
+        var browser = _desktop.Add(4, "Example - Google Chrome", "chrome", appId: "Chrome");
+        await OpenUrl();
+        Assert.Equal([browser], _desktop.Activations);
+    }
+
+    [Theory]
+    [InlineData("Google Chrome Work", "Google Chrome")]
+    [InlineData("Chrome Work profile", "Google Chrome")]
+    [InlineData("Slack Beta", "Slack")]
+    [InlineData("Visual Studio Code Insiders", "Visual Studio Code")]
+    [InlineData("Google Chrome Home", "Google Chrome (Work)")]
+    public void Matcher_NeverDropsAWordThatNamesAProfileOrChannel(string wanted, string installed) =>
+        Assert.Empty(InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(installed, installed)]));
+
+    [Theory]
+    [InlineData("Slack app", "Slack")]
+    [InlineData("the Slack desktop application", "Slack")]
+    [InlineData("Microsoft Word", "Word")]
+    [InlineData("Google Chrome", "Chrome")]
+    [InlineData("Google Chrome Work", "Google Chrome (Work)")]
+    [InlineData("Brave browser", "Brave")]
+    public void Matcher_StillTakesAPlainNameWithFillerWords(string wanted, string installed) =>
+        Assert.Single(InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(installed, installed)]));
+
+    [Fact]
+    public async Task OpenInEditor_TheNamedWindowStopsCountingOnceItShowsAnotherDocument()
+    {
+        const string path = @"C:\Repo\jarvis\README.md";
+        const string title = path + " - jarvis - Visual Studio Code";
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        var editor = _desktop.Add(2, title, "code");
+        _desktop.Foreground = editor;
+
+        var (result, _) = await OpenInEditor(path, () => { }, switcher: executor.Switcher);
+        var windowId = JsonDocument.Parse(result).RootElement.GetProperty("windowId").GetString()!;
+        var arguments = JsonSerializer.SerializeToElement(new { windowId });
+        var window = executor.Switcher.Remember(_desktop.Describe(editor)!.Identity)!;
+        // Focusing by the document's id does not trade it for an id of the whole window.
+        var focused = JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
+            new BridgeCommand("1", "command", "focus_window", arguments, true), CancellationToken.None));
+        Assert.Equal(windowId, focused.GetProperty("windowId").GetString());
+
+        _desktop.Rename(editor, "● " + title);
+        Assert.Equal("seen", executor.ObserveNamed(arguments, () => "seen"));
+
+        // Another tab in the same window.
+        _desktop.Rename(editor, @"C:\Repo\jarvis\secrets.md - jarvis - Visual Studio Code");
+        Assert.Equal("stale", (await Assert.ThrowsAsync<CommandRefusedException>(() => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", "uia_act", JsonSerializer.SerializeToElement(
+                new { snapshotId = Guid.NewGuid(), elementIndex = 0, action = "click", confirmed = false })),
+            CancellationToken.None))).Code);
+        Assert.Equal("not_found", Assert.Throws<CommandRefusedException>(
+            () => executor.ObserveNamed(arguments, () => "seen")).Code);
+        Assert.Null(executor.Switcher.FindById(windowId));
+        Assert.Equal(editor, executor.Switcher.FindById(window)?.Handle);
+        // The window itself can still be found by the title it had.
+        Assert.Equal(editor, executor.Switcher.FindByTitle(title)?.Handle);
+
+        _desktop.Rename(editor, title);
+        Assert.Equal(editor, executor.Switcher.FindById(windowId)?.Handle);
+    }
+
+    [Fact]
     public void FollowOnInput_AcceptsNotepadPlusPlusByItsExactProcessName()
     {
         Assert.True(UiAutomationPolicy.IsAllowedApplication("notepad++"));
@@ -1152,10 +1289,10 @@ public sealed class WindowSwitcherTests
     private string? Remember(IntPtr handle) => _switcher.Remember(_desktop.Describe(handle)!.Identity);
 
     private async Task<(string Result, long Milliseconds)> OpenInEditor(
-        string path, Action launch, bool windowIdentity = true)
+        string path, Action launch, bool windowIdentity = true, WindowSwitcher? switcher = null)
     {
         var started = _desktop.Now;
-        var result = await WindowsCommandExecutor.OpenInEditorAsync(_switcher, path, windowIdentity, () =>
+        var result = await WindowsCommandExecutor.OpenInEditorAsync(switcher ?? _switcher, path, windowIdentity, () =>
         {
             launch();
             return Task.CompletedTask;
@@ -1166,8 +1303,8 @@ public sealed class WindowSwitcherTests
     private Task<SwitchResult> OpenApp(string name, string target, Action launch) =>
         OpenApp(new InstalledApp(name, target), launch);
 
-    private Task<SwitchResult> OpenApp(InstalledApp app, Action launch) =>
-        _switcher.OpenAppAsync(WindowsCommandExecutor.WindowsOf(app), () =>
+    private Task<SwitchResult> OpenApp(InstalledApp app, Action launch, InstalledApp[]? installed = null) =>
+        _switcher.OpenAppAsync(WindowsCommandExecutor.WindowsOf(app, installed), () =>
         {
             launch();
             return Task.CompletedTask;
@@ -1198,10 +1335,11 @@ public sealed class WindowSwitcherTests
         public List<IntPtr> CloseRequests { get; } = [];
 
         public IntPtr Add(int number, string title, string process, uint? processId = null, string appId = "",
-            long started = 1)
+            long started = 1, string path = "")
         {
             var handle = (IntPtr)number;
-            _windows[handle] = new(new WindowIdentity(handle, processId ?? (uint)number, started), title, process, appId);
+            _windows[handle] = new(
+                new WindowIdentity(handle, processId ?? (uint)number, started), title, process, appId, path);
             if (!_order.Contains(handle)) _order.Add(handle);
             return handle;
         }

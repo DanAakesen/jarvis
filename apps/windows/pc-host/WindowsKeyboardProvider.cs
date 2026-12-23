@@ -91,7 +91,7 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
         if (IsSensitiveFieldFocused(cancellationToken)) throw new UiAutomationRefusedException("blocked");
         if (stillTargeted?.Invoke() == false) throw new UiAutomationRefusedException("blocked");
         // The checks above are slow, so the window is checked after them, right before the input.
-        if (_foreground() != target.Handle || _identify(target.Handle) != target)
+        if (!target.IsVerifiable || _foreground() != target.Handle || _identify(target.Handle) != target)
             throw new UiAutomationRefusedException("stale");
         cancellationToken.ThrowIfCancellationRequested();
 

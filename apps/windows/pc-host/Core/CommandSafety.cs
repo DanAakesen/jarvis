@@ -48,7 +48,8 @@ public static class InputGuard
         Action effect,
         CancellationToken cancellationToken)
     {
-        if (target.Handle == IntPtr.Zero || foreground() != target.Handle || identify(target.Handle) != target)
+        if (target.Handle == IntPtr.Zero || !target.IsVerifiable || foreground() != target.Handle ||
+            identify(target.Handle) != target)
             throw new UiAutomationRefusedException("stale");
         cancellationToken.ThrowIfCancellationRequested();
         effect();

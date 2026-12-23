@@ -98,10 +98,13 @@ public static class InstalledAppMatcher
         if (DiffersBySymbol(query, name)) return 0;
         // One name counts inside another only as whole words: "Codex" is not "Code", "MyCodex" or "CodexBar".
         if (query.Length >= 3 && name.Contains(query, StringComparison.Ordinal))
-            return HasWords(appName, query) ? 80 + Math.Min(query.Length, 20) / 2 : 0;
+            return Spans(appName, query).Any() ? 80 + Math.Min(query.Length, 20) / 2 : 0;
         if (name.Length >= 3 && query.Contains(name, StringComparison.Ordinal))
-            return HasWords(requestedName, name) ? 75 + Math.Min(name.Length, 20) / 2 : 0;
+            return NamesNothingElse(requestedName, name) ? 75 + Math.Min(name.Length, 20) / 2 : 0;
 
+        // A profile or channel in the app's name is never matched by likeness: "Home" is not "(Work)".
+        if (Regex.Matches(appName, @"\(([^()]*)\)").Select(match => Normalize(match.Groups[1].Value))
+            .Any(qualifier => !Architecture.IsMatch(qualifier) && !query.Contains(qualifier))) return 0;
         // Likeness is judged without the symbols, so spelling them out does not make "C#" pass for "F#".
         query = Regex.Replace(query, SymbolWords, "");
         name = Regex.Replace(name, SymbolWords, "");
@@ -116,13 +119,29 @@ public static class InstalledAppMatcher
 
     private static string[] Words(string text) => Regex.Split(text, @"[^\p{L}\p{N}+#]+");
 
-    private static bool HasWords(string text, string part)
+    private static readonly Regex Architecture = new("^(x64|x86|arm64|(64|32)bit)$");
+
+    // Words that say nothing about which app is meant, and makers' names that may stand before it.
+    private static readonly string[] Filler =
+        ["app", "application", "desktop", "program", "browser", "window", "the", "my"];
+    private static readonly string[] Makers =
+        ["microsoft", "google", "adobe", "mozilla", "openai", "apple", "jetbrains"];
+
+    // The runs of whole words in the text that read as this name.
+    private static IEnumerable<(string[] Words, int First, int End)> Spans(string text, string part)
     {
-        var words = Words(text);
-        return Enumerable.Range(0, words.Length).Any(first =>
-            Enumerable.Range(first + 1, words.Length - first).Any(end =>
-                Expand(Normalize(string.Concat(words[first..end]))) == part));
+        var words = Words(text).Where(word => word.Length > 0).ToArray();
+        return from first in Enumerable.Range(0, words.Length)
+               from end in Enumerable.Range(first + 1, words.Length - first)
+               where Expand(Normalize(string.Concat(words[first..end]))) == part
+               select (words, first, end);
     }
+
+    // Any further word can name a profile, channel or other product ("Chrome Work", "Codex Beta").
+    private static bool NamesNothingElse(string requested, string name) => Spans(requested, name).Any(span =>
+        span.Words.Select((word, at) => (Word: Normalize(word), At: at)).All(item =>
+            item.At >= span.First && item.At < span.End || Filler.Contains(item.Word) ||
+            item.At < span.First && Makers.Contains(item.Word)));
 
     // "Notepad" is not "Notepad++" and "Visual C" is not "Visual C#", however alike the names look.
     private static bool DiffersBySymbol(string query, string name)

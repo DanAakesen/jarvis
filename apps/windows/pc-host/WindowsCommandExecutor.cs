@@ -31,7 +31,10 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private readonly IWindowSystem _windows;
     private readonly WindowSwitcher _switcher;
     private readonly Func<IReadOnlyList<InstalledApp>> _installedApps;
-    private readonly ProcessCache _processes = new(ReadStarted, id => (ReadName(id), ReadAppId(id)));
+    private readonly ProcessCache _processes =
+        new(ReadStarted, id => (ReadName(id), ReadAppId(id), ReadImagePath(id)));
+    // The window each kind of observation named, so input based on it is held to the same target.
+    private string? _observedWindow, _capturedWindow;
 
     public WindowsCommandExecutor(KeyboardExecutor? keyboard = null, Control? clipboardDispatcher = null)
         : this(keyboard, clipboardDispatcher, null)
@@ -48,6 +51,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         _windows = windows ?? this;
         _switcher = new WindowSwitcher(_windows);
     }
+
+    internal WindowSwitcher Switcher => _switcher;
 
     public async Task<object> ExecuteAsync(BridgeCommand command, CancellationToken cancellationToken)
     {
@@ -72,7 +77,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 .ConfigureAwait(false),
             "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken)),
             "uia_act" => ActOnUiAutomation(command.Arguments, cancellationToken),
-            "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken)),
+            "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken),
+                capture: true),
             "click_point" => ActOnPoint(command.Command, command.Arguments, cancellationToken),
             "scroll_point" => ActOnPoint(command.Command, command.Arguments, cancellationToken),
             "clipboard_read" => ReadClipboard(cancellationToken),
@@ -89,7 +95,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         object? result = null;
         try
         {
-            _ = await _switcher.OpenAsync(window => window.ProcessName == "chrome",
+            // A web app or another channel is not the Chrome that got the address.
+            _ = await _switcher.OpenAsync(
+                window => window.ProcessName == "chrome" && !IsAnotherBrowserApp("chrome", window.AppId),
                 windows => windows.FirstOrDefault(),
                 async () => result = await open().ConfigureAwait(false),
                 TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(300), cancellationToken).ConfigureAwait(false);
@@ -102,15 +110,27 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     // A follow-up that names its window must not read another one.
-    internal object ObserveNamed(JsonElement arguments, Func<object> observe)
+    internal object ObserveNamed(JsonElement arguments, Func<object> observe, bool capture = false)
     {
-        if (!arguments.TryGetProperty("windowId", out var id)) return observe();
-        var windowId = id.GetString()!;
-        if (!_switcher.IsInFront(windowId)) throw new CommandRefusedException("not_found");
+        var windowId = arguments.TryGetProperty("windowId", out var id) ? id.GetString()! : null;
+        if (windowId is not null && !_switcher.IsInFront(windowId)) throw new CommandRefusedException("not_found");
         var result = observe();
-        if (_switcher.IsInFront(windowId)) return result;
+        if (windowId is not null && !_switcher.IsInFront(windowId))
+        {
+            InvalidateSnapshots();
+            throw new CommandRefusedException("not_found");
+        }
+        if (capture) _capturedWindow = windowId;
+        else _observedWindow = windowId;
+        return result;
+    }
+
+    // The same window can show something else by now, such as another file in an editor.
+    private void RequireStillNamed(string? windowId)
+    {
+        if (windowId is null || _switcher.FindById(windowId) is not null) return;
         InvalidateSnapshots();
-        throw new CommandRefusedException("not_found");
+        throw new CommandRefusedException("stale");
     }
 
     private void InvalidateSnapshots()
@@ -253,6 +273,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             },
             _ => throw new WindowCaptureRefusedException("not_allowed"),
         };
+        RequireStillNamed(_capturedWindow);
         _windowCapture.ActAt(
             arguments.GetProperty("snapshotId").GetString()!,
             arguments.GetProperty("x").GetInt32(),
@@ -272,6 +293,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // Dan uses Chrome only: never hand a website to the Windows default browser (Edge).
     private object ActOnUiAutomation(JsonElement arguments, CancellationToken cancellationToken)
     {
+        RequireStillNamed(_observedWindow);
         var actionName = arguments.GetProperty("action").GetString()!;
         if (actionName is "keys" or "type_focused")
         {
@@ -389,6 +411,17 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         if (appId is not null && Browsers.Contains(appId)) appId = null;
         // A package's app is listed by its id, "family!app", and owns only the windows that carry it.
         var packaged = app.IsPackaged && app.Target.Contains('!');
+        // Apps can share an executable name, such as a Beta and a Preview "Codex.exe". Then only the full path tells
+        // whose window it is, and a window whose path cannot be read is nobody's.
+        var path = app.IsPackaged ? null : app.ExecutablePath ?? app.Target;
+        var shared = (installed ?? [])
+            .Where(other => !other.IsPackaged &&
+                InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(other.Name)) != wanted)
+            .Select(other => other.ExecutablePath ?? other.Target)
+            .Where(other => other.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                !other.Equals(path, StringComparison.OrdinalIgnoreCase))
+            .Select(other => InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(other)))
+            .ToHashSet(StringComparer.Ordinal);
         // A window carrying another installed app's id is that app's, whatever its process is called. A browser's
         // ids do not count: a profile is still that browser, and its web apps are left out below.
         var others = (installed ?? [])
@@ -405,7 +438,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             var process = InstalledAppMatcher.Normalize(window.ProcessName);
             // Another package's process is not this app just because its name says so.
             return process.Length > 0 && !others.Contains(window.AppId) &&
-                !IsAnotherBrowserApp(process, window.AppId) && (process == executable ||
+                !IsAnotherBrowserApp(process, window.AppId) &&
+                (!shared.Contains(process) || window.ImagePath.Equals(path, StringComparison.OrdinalIgnoreCase)) &&
+                (process == executable ||
                     !window.AppId.Contains('!') && InstalledAppMatcher.IsProcessOf(process, wanted));
         }
 
@@ -532,7 +567,24 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         // A browser's web app windows share one process and differ only in the id each window declares.
         var windowAppId = Browsers.Contains(process.Name) ? WindowsAppIdentity.OfWindow(handle) : string.Empty;
         return new DesktopWindow(new WindowIdentity(handle, processId, process.Started), title, process.Name,
-            windowAppId.Length > 0 ? windowAppId : process.AppId);
+            windowAppId.Length > 0 ? windowAppId : process.AppId, process.Path);
+    }
+
+    // The full path of a process's executable; empty when it cannot be read.
+    private static string ReadImagePath(uint processId)
+    {
+        var process = OpenProcess(0x1000, false, processId);
+        if (process == IntPtr.Zero) return string.Empty;
+        try
+        {
+            var length = 1024u;
+            var path = new StringBuilder((int)length);
+            return QueryFullProcessImageName(process, 0, path, ref length) ? path.ToString() : string.Empty;
+        }
+        finally
+        {
+            _ = CloseHandle(process);
+        }
     }
 
     // The id of a packaged app's process; empty for every other process.
@@ -829,7 +881,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             .ConfigureAwait(false);
         var front = result.InFront ? switcher.FindById(result.WindowId!) : null;
         if (switcher.Find(proves).Any(window => window.Identity == front))
-            return windowIdentity ? new { opened = true, windowId = result.WindowId } : new { opened = true };
+        {
+            if (!windowIdentity) return new { opened = true };
+            // The id stands for this document in this window, not for whatever the window shows next.
+            if (switcher.RememberDocument(front!.Value, path, proves) is { } windowId)
+                return new { opened = true, windowId };
+        }
         // An older backend rejects the unverified receipt, so to it an unconfirmed window is a failure.
         if (!windowIdentity) throw new CommandRefusedException("failed");
         return new { launched = true, verified = false };
@@ -855,14 +912,16 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private async Task<object> FocusWindowAsync(
         JsonElement arguments, bool windowIdentity, CancellationToken cancellationToken)
     {
-        var window = (arguments.TryGetProperty("windowId", out var id)
-            ? _switcher.FindById(id.GetString()!)
+        var requested = arguments.TryGetProperty("windowId", out var id) ? id.GetString()! : null;
+        var window = (requested is not null
+            ? _switcher.FindById(requested)
             : _switcher.FindByTitle(arguments.GetProperty("title").GetString()!)) ??
             throw new CommandRefusedException("not_found");
         InvalidateSnapshots();
         var windowId = await _switcher.FocusAsync(window, cancellationToken).ConfigureAwait(false) ??
             throw new CommandRefusedException("failed");
-        return windowIdentity ? new { activated = true, windowId } : new { activated = true };
+        // An id keeps its meaning: one for a document is not traded for one for the whole window.
+        return windowIdentity ? new { activated = true, windowId = requested ?? windowId } : new { activated = true };
     }
 
     private static string ReadTitle(IntPtr handle)
@@ -968,6 +1027,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     [DllImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path,
+        ref uint length);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder id);

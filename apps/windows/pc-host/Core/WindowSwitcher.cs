@@ -1,9 +1,14 @@
 namespace Jarvis.PcHost.Core;
 
 // Tells two windows apart even after Windows reuses a handle. None of this leaves the PC.
-public readonly record struct WindowIdentity(IntPtr Handle, uint ProcessId, long ProcessStartTicks);
+public readonly record struct WindowIdentity(IntPtr Handle, uint ProcessId, long ProcessStartTicks)
+{
+    // Without the start time, a later process that reused the handle and process id looks the same.
+    public bool IsVerifiable => ProcessStartTicks != 0;
+}
 
-public sealed record DesktopWindow(WindowIdentity Identity, string Title, string ProcessName, string AppId = "");
+public sealed record DesktopWindow(
+    WindowIdentity Identity, string Title, string ProcessName, string AppId = "", string ImagePath = "");
 
 public interface IWindowSystem
 {
@@ -32,20 +37,37 @@ public sealed class WindowSwitcher(IWindowSystem system)
     private readonly List<Remembered> _remembered = [];
 
     /// <summary>
-    /// The id that finds this window again while it is open. Null when its handle now names another window.
+    /// The id that finds this window again while it is open. Null when its handle now names another window, or
+    /// when nothing could tell if it did.
     /// </summary>
     public string? Remember(WindowIdentity identity)
     {
-        if (identity.Handle == IntPtr.Zero || system.Describe(identity.Handle) is not { } window ||
-            window.Identity != identity) return null;
-        var entry = _remembered.Find(item => item.Identity == identity) ?? new Remembered(identity);
-        _remembered.Remove(entry);
-        _remembered.Add(entry);
-        if (_remembered.Count > MaxRemembered) _remembered.RemoveAt(0);
+        if (Open(identity) is not { } window) return null;
+        var entry = Keep(identity, null, null);
         entry.Titles.Remove(window.Title);
         entry.Titles.Add(window.Title);
         if (entry.Titles.Count > MaxTitles) entry.Titles.RemoveAt(0);
         return entry.Id;
+    }
+
+    /// <summary>
+    /// An id that finds the window only while it still shows what was asked for, such as one file in an editor.
+    /// </summary>
+    public string? RememberDocument(WindowIdentity identity, string document, Func<DesktopWindow, bool> stillShows) =>
+        Open(identity) is { } window && stillShows(window) ? Keep(identity, document, stillShows).Id : null;
+
+    private DesktopWindow? Open(WindowIdentity identity) =>
+        identity.Handle != IntPtr.Zero && identity.IsVerifiable &&
+        system.Describe(identity.Handle) is { } window && window.Identity == identity ? window : null;
+
+    private Remembered Keep(WindowIdentity identity, string? document, Func<DesktopWindow, bool>? stillShows)
+    {
+        var entry = _remembered.Find(item => item.Identity == identity && item.Document == document) ??
+            new Remembered(identity, document, stillShows);
+        _remembered.Remove(entry);
+        _remembered.Add(entry);
+        if (_remembered.Count > MaxRemembered) _remembered.RemoveAt(0);
+        return entry;
     }
 
     public WindowIdentity? FindById(string windowId)
@@ -157,7 +179,12 @@ public sealed class WindowSwitcher(IWindowSystem system)
             {
                 if (IsInFront(window.Handle))
                 {
-                    if (++stable >= StablePolls && Remember(window) is { } windowId) return new(windowId, true);
+                    if (++stable >= StablePolls)
+                    {
+                        if (Remember(window) is { } windowId) return new(windowId, true);
+                        // It can never be named again, so waiting would not help.
+                        if (!window.IsVerifiable) break;
+                    }
                 }
                 else
                 {
@@ -200,12 +227,15 @@ public sealed class WindowSwitcher(IWindowSystem system)
 
     private bool IsSameWindow(WindowIdentity identity) => system.Describe(identity.Handle)?.Identity == identity;
 
-    private bool IsStillOpen(Remembered entry) => IsSameWindow(entry.Identity);
+    private bool IsStillOpen(Remembered entry) => system.Describe(entry.Identity.Handle) is { } window &&
+        window.Identity == entry.Identity && entry.StillShows?.Invoke(window) != false;
 
-    private sealed class Remembered(WindowIdentity identity)
+    private sealed class Remembered(WindowIdentity identity, string? document, Func<DesktopWindow, bool>? stillShows)
     {
         public string Id { get; } = Guid.NewGuid().ToString("D");
         public WindowIdentity Identity { get; } = identity;
+        public string? Document { get; } = document;
+        public Func<DesktopWindow, bool>? StillShows { get; } = stillShows;
         public List<string> Titles { get; } = [];
     }
 }

@@ -176,7 +176,7 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         if (!long.TryParse(frame.WindowId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var windowId))
             throw new WindowCaptureRefusedException("stale");
         var handle = new IntPtr(windowId);
-        if (foreground() != handle || identify(handle) != frame.Identity ||
+        if (!frame.Identity.IsVerifiable || foreground() != handle || identify(handle) != frame.Identity ||
             bounds(handle) != (frame.Left, frame.Top, frame.WindowWidth, frame.WindowHeight))
             throw new WindowCaptureRefusedException("stale");
         return handle;
