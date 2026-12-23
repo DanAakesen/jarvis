@@ -790,9 +790,11 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
   });
 
   it.each([
-    ['an issue with no task', false],
-    ['a task linked to the older merge', true],
-  ] as const)('withdraws a verified delivery while Chat cannot read a newer pull request, then recovers alone, for %s', async (_, tasked) => {
+    ['an issue with no task', 'Factory', false],
+    ['an issue with no task', 'Chat', false],
+    ['a task linked to the older merge', 'Factory', true],
+    ['a task linked to the older merge', 'Chat', true],
+  ] as const)('withdraws a verified delivery of %s until a newer pull request is read, first by %s', async (_, first, tasked) => {
     const { github, world, reader, chat, factory } = sharedWorld('completed', 'success');
     world.issue = { state: 'closed' };
     if (tasked) world.tasks = [task({ state: 'Done', activity: 'Done', pullRequest: { number: 77, url: pullUrl, state: 'merged' } })];
@@ -823,8 +825,44 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     expect(await factory()).toMatchObject({ ...unconfirmed, stale: true });
 
     readable = true;
+    const deploying = { headline: 'Merged — deploying to production', rollout: { status: 'pending' } };
+    if (first === 'Factory') {
+      clock += minutes(2);
+      expect(await factory()).toMatchObject({ ...deploying, stale: false });
+      expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+    } else {
+      expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+      expect(await factory()).toMatchObject(deploying);
+    }
+    // A later rebuild, after Chat read cleanly, must not return to the older merge.
     clock += minutes(2);
-    expect(await factory()).toMatchObject({ headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: false });
+    expect(await factory()).toMatchObject({ ...deploying, stale: false });
+  });
+
+  it.each([
+    ['on a cold start, without Chat', [78, 77]],
+    ['that only Chat reaches, beyond the five the Factory reads', [90, 89, 88, 87, 86, 78, 77]],
+  ] as const)('keeps the newer merge of a closed issue with an older task merge %s', async (_, linked) => {
+    const { world, reader, chat, factory } = sharedWorld('completed', 'success');
+    world.issue = { state: 'closed' };
+    world.tasks = [task({ state: 'Done', activity: 'Done', pullRequest: { number: 77, url: pullUrl, state: 'merged' } })];
+    const readPull = reader.readPullRequest!;
+    reader.issuePullRequests = async () => [...linked];
+    reader.readPullRequest = async (repository, token, number) => {
+      const first = await readPull(repository, token, 77);
+      if (number === 77) return first;
+      return number === 78 ? { ...first, number, mergeSha: later, mergedAt: at(-minutes(5)) }
+        : { ...first, number, state: 'open', mergeSha: null };
+    };
+    const deploying = { headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: false };
+    if (linked.length > 5) {
+      expect(await factory()).toMatchObject({ headline: 'Merged and live — PR #77' });
+      await chat();
+    }
+    expect(await factory()).toMatchObject(deploying);
+
+    clock += minutes(2);
+    expect(await factory()).toMatchObject(deploying);
   });
 
   it('restores a delivery in a kept snapshot once Chat reads the newer pull request and finds it unmerged', async () => {

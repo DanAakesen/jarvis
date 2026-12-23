@@ -182,37 +182,27 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const notBefore = (pull: Pull, other: Pull) => Date.parse(pull.mergedAt ?? '') >= Date.parse(other.mergedAt ?? '');
     const delivery = (): IssueEvidence | null => onDefault
       ? delivered(elsewhere && !notBefore(onDefault, elsewhere) ? elsewhere : onDefault) : null;
-    // A closed issue stops at its first delivery; an open one can be delivered again, so its newest merge wins. So can a closed
-    // one of which Chat/Voice's latest reading missed a pull request: that may be a newer merge than the one found first.
-    const stopsAtFirst = card.issue.state === 'closed' && confirmed.completeSince(project.repo, issue, 0) !== false;
-    const consider = (pull: Pull): IssueEvidence | null => {
-      if (pull.state !== 'merged') return null;
+    // Any issue can be delivered again, closed ones included, so every candidate is weighed and the newest merge wins.
+    const consider = (pull: Pull) => {
+      if (pull.state !== 'merged') return;
       weighed.add(pull.number);
       if (pull.baseBranch !== project.default_branch) {
         if (!elsewhere || notBefore(pull, elsewhere)) elsewhere = pull;
-        return null;
-      }
-      if (!onDefault || notBefore(pull, onDefault)) onDefault = pull;
-      return stopsAtFirst ? delivery() : null;
+      } else if (!onDefault || notBefore(pull, onDefault)) onDefault = pull;
     };
     const hint = token === null ? undefined : task?.pullRequest?.number;
     if (hint) {
       const pull = await attempt(readPull(hint));
-      const found = pull && consider(pull);
-      if (found) return { ...found, failed };
+      if (pull) consider(pull);
     }
     const linked = token === null ? [] : await attempt(reader.issuePullRequests(project.repo, token, issue)) ?? [];
     const candidates = linked.filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
     for (const number of candidates) {
       const pull = await attempt(readPull(number));
-      if (!pull?.linkedIssues.includes(issue)) continue;
-      const found = consider(pull);
-      if (found) return { ...found, failed };
+      if (pull?.linkedIssues.includes(issue)) consider(pull);
     }
-    // Merged pull requests never change, so one confirmed by an earlier read still counts when this read is partial.
-    if (failed) {
-      for (const pull of confirmedMerges(project, issue, task)) consider(pull);
-    }
+    // Merged pull requests never change, so one that any earlier read confirmed counts even if this read did not reach it.
+    for (const pull of confirmedMerges(project, issue, task)) consider(pull);
     const best = delivery() ?? (elsewhere ? delivered(elsewhere) : { pull: null, readAt: now, failed: false });
     return { ...best, failed };
   }
@@ -245,9 +235,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     }).sort((left, right) => readAt(left) - readAt(right));
     const batch = missing.slice(0, maxEvidenceReads);
     await mapLimited(batch, evidenceConcurrency, async (card) => {
-      const task = taskOf(card);
-      const weighed = new Set(confirmedMerges(project, card.issue.number, task).map((pull) => pull.number));
-      const entry = await readEvidence(project, token, card, task, deps.now(), weighed);
+      const weighed = new Set<number>();
+      const entry = await readEvidence(project, token, card, taskOf(card), deps.now(), weighed);
       // Only a closed issue's default-branch merge is final; everything else can still change.
       const expiresAt = entry.failed ? now + failedReadTtlMs
         : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
