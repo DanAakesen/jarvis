@@ -25,14 +25,12 @@ export function useEnergy() {
   const { today } = useHealth();
   const active = useMetric("active_energy_burned"), basal = useMetric("basal_energy_burned"), days = useRows("daily.nutrition.days", {}, false), targets = useNutritionTargets();
   const year = yearOf(today);
-  const measured = valuesOf(basal.data?.items, "metric_date", year), target = targets.data?.targets.restingKcal ?? null;
-  // Resting energy is the synced figure where the phone sends one; otherwise the resting target from Settings stands in and is named as such.
-  const fromTarget = !known(measured).length && target !== null;
-  const resting = fromTarget ? year.map(() => target) : measured, burnt = valuesOf(active.data?.items, "metric_date", year);
+  // Only measured energy counts as burned; the resting target belongs to the food budget.
+  const resting = valuesOf(basal.data?.items, "metric_date", year), burnt = valuesOf(active.data?.items, "metric_date", year);
   const nutrient = (field: string) => valuesOf(days.data?.items, "meal_date", year, row => row[field]);
   const eaten = nutrient("energy_kcal");
   const burned = year.map((_, i) => resting[i] === null || burnt[i] === null ? null : resting[i]! + burnt[i]!);
-  return { year, resting, restingTarget: target, active: burnt, eaten, burned, fromTarget, nutrient, deficit: year.map((_, i) => burned[i] === null || eaten[i] === null ? null : burned[i]! - eaten[i]!),
+  return { year, resting, active: burnt, eaten, burned, nutrient, deficit: year.map((_, i) => burned[i] === null || eaten[i] === null ? null : burned[i]! - eaten[i]!),
     deficitTarget: targets.data?.targets.deficitKcal ?? null, proteinTarget: targets.data?.targets.proteinGrams ?? null, reads: [active, basal, days, targets] };
 }
 
@@ -113,7 +111,8 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
   const both = periodBurned.flatMap((v, i) => v === null || periodEaten[i] === null ? [] : [{ burned: v, eaten: periodEaten[i]! }]);
   const single = span === "day", shownBurned = single ? burned : burnedDays.length ? sum(burnedDays) : null;
   const compared = single ? burned !== null && eaten !== null ? { burned, eaten, days: 1 } : null : both.length ? { burned: sum(both.map(d => d.burned)), eaten: sum(both.map(d => d.eaten)), days: both.length } : null;
-  const card = (energy.fromTarget ? "Calories burned, resting target + active" : "Calories burned") + (single ? "" : " · " + view.heading);
+  const card = "Calories burned" + (single ? "" : " · " + view.heading);
+  const missing = !single || burned !== null ? null : energy.resting[at] == null ? "Resting not synced" : "Active not synced";
   const barTone = single ? eatenTone : null;
   return <Panel title="Day" w={3} flush reads={[steps, sleep, ...training.reads]}
     controls={<Stepper what="day" label={dayText(day, true)} previous={at > 0 && day > first ? () => onSelect(year[at - 1]) : undefined} next={at >= 0 && at < year.length - 1 && day < last ? () => onSelect(year[at + 1]) : undefined} />}>{() => <div className="jv-hl-day">
@@ -122,7 +121,7 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
         {compared && compared.burned > 0 && <div className={"jv-kpi__bar" + (barTone ? " is-" + barTone : "")} role="img" aria-label={"Eaten " + whole(compared.eaten) + " of " + whole(compared.burned) + " kcal burned" + (barTone ? ", " + standingWord(barTone, true) + (energy.deficitTarget ? " with your deficit target" : "") : "")} style={{ "--v": Math.min(100, compared.eaten / compared.burned * 100) } as unknown as CSSProperties}><i /></div>}
         {!single && <div className="jv-kpi__foot"><span>{burnedDays.length ? burnedDays.length + " of " + periodBurned.length + " days known · avg " + whole(average(burnedDays)!) + " kcal a day" : "No calories burned synced " + view.inPeriod}</span></div>}
         <div className="jv-kpi__foot"><span>{compared ? whole(Math.abs(compared.burned - compared.eaten)) + " kcal " + (compared.eaten <= compared.burned ? "under" : "over") + " what you burned" + (single ? "" : " on " + compared.days + (compared.days === 1 ? " logged day" : " logged days"))
-          : single ? eaten === null ? "No meals logged this day" : whole(eaten) + " kcal eaten" : "No day with both meals and calories burned"}</span></div></div>
+          : single ? (missing ? missing + " · " : "") + (eaten === null ? "No meals logged this day" : whole(eaten) + " kcal eaten") : "No day with both meals and calories burned"}</span></div></div>
       <div className="jv-hl-day__grid">
         <DayTile icon={<Footprints aria-hidden="true" />} label="Steps" value={stepCount === null ? null : whole(stepCount)} foot={goal && stepCount !== null ? Math.round(stepCount / goal * 100) + "% of " + whole(goal) : usual(stepsAll, whole)}
           bar={goal && stepCount !== null ? { share: stepCount / goal, label: whole(stepCount) + " of " + whole(goal) + " steps", tone: standing(stepCount, goal, { pace: open ? dayPace() : 1 }) } : undefined} />
@@ -196,7 +195,7 @@ export function Strength({ w = 6, title = "Strength" }: { w?: number; title?: st
 export function Energy({ w = 6 }: { w?: number }) {
   const energy = useEnergy(), view = useWindow();
   const cut = view.cut, days = cut(energy.eaten), logged = known(days).length, deficit = average(cut(energy.deficit));
-  const anyResting = known(cut(energy.resting)).length > 0, restName = energy.fromTarget ? "Resting target" : "Resting";
+  const anyResting = known(cut(energy.resting)).length > 0;
   return <Panel title="Energy" w={w} reads={energy.reads}>{() => !known(cut(energy.active)).length
     ? <Empty icon={<BowlFood aria-hidden="true" />} title={"No active calories synced " + view.inPeriod} />
     : <>
@@ -206,9 +205,9 @@ export function Energy({ w = 6 }: { w?: number }) {
         <Stat label="Nutrition logged" value={logged} unit={"of " + days.length + " days"} />
         <Stat label="Deficit on logged days" value={deficit === null ? null : whole(deficit)} unit="kcal" />
       </Stats>
-      <Legend items={[...(anyResting ? [{ name: restName, colour: tone(6) }] : []), { name: "Active", colour: tone(1) }, { name: "Eaten, days you logged", colour: "var(--ink)", kind: "line" as const }, { name: "Not logged", kind: "ring" as const }]} />
+      <Legend items={[...(anyResting ? [{ name: "Resting", colour: tone(6) }] : []), { name: "Active", colour: tone(1) }, { name: "Eaten, days you logged", colour: "var(--ink)", kind: "line" as const }, { name: "Not logged", kind: "ring" as const }]} />
       <Chart label={"Calories burned and eaten per " + view.per} unit="kcal" labels={view.labels} axis={view.axis}
-        layers={[{ kind: "bars", series: [{ name: restName, colour: tone(6), values: view.fold(energy.resting) }, { name: "Active", colour: tone(1), values: view.fold(energy.active) }] },
+        layers={[{ kind: "bars", series: [{ name: "Resting", colour: tone(6), values: view.fold(energy.resting) }, { name: "Active", colour: tone(1), values: view.fold(energy.active) }] },
           { kind: "tick", name: "Eaten", colour: "var(--ink)", values: view.fold(energy.eaten), none: "not logged" }]}
         marks={{ name: "Nutrition", on: view.fold(energy.eaten).map(v => v !== null), yes: "logged", no: "not logged" }} />
     </>}</Panel>;

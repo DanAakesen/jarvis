@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { ArrowUpRight, Barbell, Footprints, Moon } from "@phosphor-icons/react";
+import { BurnFigures } from "../design/BurnFigures";
 import { Dial } from "../design/charts";
 import { dayPace, standing, standingWord, type Tone } from "../design/standing.mjs";
 import { sessionName, type Budget, type HealthRoute, type Workout } from "../chat/health-data";
@@ -31,7 +32,6 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNot
 }) {
   const nutrition = () => openHealth({ metric: "nutrition", period: "Day" });
   const remaining = kcal?.remainingKcal ?? null, allowance = kcal?.allowanceKcal ?? null, eaten = kcal?.eatenKcal ?? null;
-  const burned = restingBurned === null || activeBurned === null ? null : restingBurned + activeBurned;
   const over = remaining !== null && remaining < 0;
   const row = (name: string, figure: string, className?: string) => <div className={className}><dt>{name}</dt><dd>{figure}</dd></div>;
 
@@ -41,13 +41,7 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNot
   const short = sleep.value === null ? null : Math.round((sleep.target - sleep.value) * 60);
 
   return <div className="jv-day">
-    {show("active") && <div className="jv-burn">
-      <div className="jv-burn__top"><span>Burned so far</span><b className="num-md">{or(burned)}{burned !== null && <small> kcal</small>}</b></div>
-      <div className="jv-burn__bar" role="img" aria-label={"Burned: " + or(restingBurned) + " resting, " + or(activeBurned) + " active calories"}>
-        {!!restingBurned && <i style={{ flexGrow: restingBurned }} />}{!!activeBurned && <i className="is-active" style={{ flexGrow: activeBurned }} />}
-      </div>
-      <div className="jv-burn__key"><span>{restingBurned === null ? "Resting not synced" : whole(restingBurned) + " resting"}</span><span>{activeBurned === null ? "Active not synced" : whole(activeBurned) + " active"}</span></div>
-    </div>}
+    {show("active") && <BurnFigures label="Burned so far" resting={restingBurned} active={activeBurned} />}
     <div className="jv-day__hero">
       {show("budget") && <div className="jv-day__budget">
         <Dial share={allowance === null || allowance <= 0 || eaten === null ? null : eaten / allowance} over={over} label={remaining === null ? "Calories left unknown" : whole(Math.abs(remaining)) + (over ? " calories over budget" : " calories left")}>

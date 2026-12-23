@@ -1,8 +1,9 @@
 import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { Barbell, CaretDown, CaretRight } from "@phosphor-icons/react";
 import type { HealthProgress, HealthProgressDay, HealthProgressMetric, HealthProgressRange, HealthProgressSession } from "@jarvis/contracts";
+import { BurnFigures } from "../design/BurnFigures";
 import { Chart, Spark } from "../design/charts";
-import { Empty } from "../design/Widget";
+import { clock, Empty } from "../design/Widget";
 import { number } from "../chat/health-data";
 import { fixed, tone, whole } from "./health-charts";
 import { Panel, dayText, known, signed, useWindow } from "./HealthParts";
@@ -29,6 +30,16 @@ function Briefing() {
       </section>)}</div>
     </details>;
   }}</Panel>;
+}
+
+/** Today's energy burned, whatever period the rest of the page shows. */
+function BurnedToday() {
+  const read = useHealthProgress({ period: "day" }), { today } = useHealth();
+  const burn = read.data?.today === today ? read.data.todayBurn : null;
+  // The older of the two readings, so neither figure is claimed to be newer than it is.
+  const asOf = [burn?.restingAsOf, burn?.activeAsOf].filter((at): at is string => !!at).sort()[0];
+  return <Panel title="Burned so far" w={12} loading="tiles" reads={[read]} fresh={asOf && <span className="jv-sub">as of {clock(asOf)}</span>}>
+    {() => <BurnFigures resting={burn?.restingKcal ?? null} active={burn?.activeKcal ?? null} />}</Panel>;
 }
 
 type BodyField = "fatMassKg" | "muscleMassKg" | "leanBodyMassKg" | "weightKg" | "bodyFatPercent";
@@ -249,6 +260,7 @@ export function ProgressPanels({ onDay, training }: { onDay: (day: string) => vo
   const query = useMemo(() => progressQuery(span, today, day), [span, today, day]);
   return <>
     <Briefing />
+    <BurnedToday />
     {query ? <>
       <BodyProgress query={query} />
       <DailyHabits query={query} onDay={onDay} />

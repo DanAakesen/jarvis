@@ -1,0 +1,6 @@
+.jv-burn { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-2) var(--jv-pad); }
+.jv-burn__top, .jv-burn__key { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
+.jv-burn__top > span { color: var(--ink-muted); font-size: 12px; font-weight: 500; } .jv-burn__top small { color: var(--ink-faint); font-size: 12px; font-weight: 400; }
+.jv-burn__bar { display: flex; gap: 2px; height: 6px; overflow: hidden; border-radius: 3px; background: var(--track); }
+.jv-burn__bar i { flex-basis: 0; background: var(--ink-faint); } .jv-burn__bar i.is-active { background: var(--accent); }
+.jv-burn__key { color: var(--ink-faint); font-size: 12px; }

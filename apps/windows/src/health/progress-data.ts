@@ -5,7 +5,7 @@ import { sampleProgress, sampleWeekly } from "./progress-sample";
 /** The server's request, as the workspace operation takes it. */
 export type ProgressQuery = { period: HealthProgress["period"]; date?: string };
 
-export const progressReport = (value: HealthProgress) => !!value && Array.isArray(value.days) && !!value.summaries && !!value.training?.current && !!value.todayBudget?.kcal;
+export const progressReport = (value: HealthProgress) => !!value && Array.isArray(value.days) && !!value.summaries && !!value.training?.current && !!value.todayBudget?.kcal && !!value.todayBurn;
 const weeklyReport = (value: HealthWeeklyAssessment) => !!value && Array.isArray(value.facts) && Array.isArray(value.missing) && !!value.current && !!value.previous;
 
 /** The server's progress for one period. Only today's periods keep a local copy, so stepping through days stores nothing. */

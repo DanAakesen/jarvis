@@ -5,6 +5,9 @@ import { Barbell, BowlFood, Fire, Footprints, Heartbeat, Moon, PersonSimpleRun, 
 import { Chart, HeatDays, Spark, swap, tone, type ChartType, type Mark } from "../design/charts";
 import { clock, Failed, Fresh, Widget, WidgetContext } from "../design/Widget";
 import { budgetReport, listReport, sampleBudget, type Budget, type HealthRoute, type Period, type QueryPage, type Row, type Workout } from "../chat/health-data";
+import type { HealthProgress } from "@jarvis/contracts";
+import { progressReport } from "../health/progress-data";
+import { sampleProgress } from "../health/progress-sample";
 import { ActivityDay } from "./ActivityDay";
 import { useSleepGoal } from "../ui/ChartGoals";
 import { changeWay, standing, standingWord, weekStanding, type Tone } from "../design/standing.mjs";
@@ -106,6 +109,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const logged = useHomeRead<Log>(account, "workoutLog", { days: 7 }, sampleLog, logReport);
   const training = useHomeRead<Targets>(account, "trainingTargets", {}, sampleTargets, targetsReport);
   const budget = useHomeRead<Budget & { kcal: { state?: string; reasons?: string[] } }>(account, "nutritionBudget", {}, sampleBudget, budgetReport);
+  const health = useHomeRead<HealthProgress>(account, "healthProgress", { period: "day" }, useCallback(() => sampleProgress({ period: "day" }, today), [today]), progressReport);
   const sleepTarget = useSleepGoal(account);
 
   // The tiles fill the widget: its size decides the columns, and a tile with room draws its trend large.
@@ -175,7 +179,9 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const restingValues = series(resting, "metric_date", row => row.value, window);
   const restingNow = mean(restingValues);
   const variabilityNow = latest(series(variability, "metric_date", row => row.value, week));
-  const kcal = budget.data?.kcal;
+  // Burned and budget come from one read, the same one Health uses, so their active energy cannot differ.
+  const todayRead = health.data?.today === today ? health.data : null;
+  const kcal = todayRead?.todayBudget.kcal ?? budget.data?.kcal;
   // Active calories of the period; today is the live figure.
   const activeList = window;
   const activeNow = typeof kcal?.activeKcal === "number" ? kcal.activeKcal : null;
@@ -184,10 +190,10 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const activeKnown = activeValues.filter((value): value is number => value !== null);
   const activeTotal = activeKnown.length ? activeKnown.reduce((sum, value) => sum + value, 0) : null;
   // Eaten per day, and the deficit each full day ended on: resting plus active energy, less what was eaten. A day without a
-  // meal log has no figure. Resting energy is the synced one, and the target from Settings where the phone sends none.
+  // meal log or a synced resting figure has no deficit; the resting target only belongs to the food budget.
   const eatenValues = series(meals, "meal_date", row => row.energy_kcal, activeList).map((value, i) => activeList[i] === today && typeof kcal?.eatenKcal === "number" ? kcal.eatenKcal : value);
   const restingDay = series(basal, "metric_date", row => row.value ?? row.avg_value, activeList), burnedDay = series(burned, "metric_date", row => row.value ?? row.avg_value, activeList);
-  const deficitValues = activeList.map((day, i) => { const rest = restingDay[i] ?? kcal?.restingKcal ?? null;
+  const deficitValues = activeList.map((day, i) => { const rest = restingDay[i] ?? null;
     return day === today || eatenValues[i] == null || burnedDay[i] == null || rest === null ? null : Math.round(rest + burnedDay[i]! - eatenValues[i]!); });
   const eatenAverage = mean(eatenValues.filter((_, i) => activeList[i] !== today)), deficitAverage = mean(deficitValues);
   const deficitTarget = typeof kcal?.deficitKcal === "number" ? kcal.deficitKcal : null;
@@ -195,7 +201,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const budgetNote = kcal?.state === "unknown" ? budgetReasons[kcal.reasons?.[0] ?? ""] ?? "Not enough data today" : null;
   const synced = steps.data?.freshness?.sourceProcessedCommittedAt;
   const failed = [steps, sleep, workouts, budget].every(read => read.error && !read.data);
-  const stale = [steps, sleep, workouts, resting, budget].some(read => read.error);
+  const stale = [steps, sleep, workouts, resting, budget].some(read => read.error) || !!(health.data && health.error);
   const gym = session("gym"), run = session("run");
   const size = 14;
   const one = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 1 }), known = (values: (number | null)[]) => values.filter(v => v !== null).length;
@@ -205,6 +211,8 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
 
   const dayView = period === "Day";
   const todayOf = (read: { data?: Page }, field: string, value: (row: Row) => unknown) => series(read, field, value, [today])[0] ?? null;
+  // The raw rows stand in only until the server figures are read.
+  const burnNow = todayRead?.todayBurn ?? null;
   const logMap = new Map((logged.data?.items ?? []).map(entry => [String(entry.id), entry]));
   const todaySessions = workouts.data && logged.data ? sessionsOf(workouts.data.items, logged.data.items, true).filter(s => s.day === today) : null;
 
@@ -212,9 +220,9 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
     fresh={failed ? <Fresh state="failed">Not loaded</Fresh> : synced ? <Fresh state={stale ? "partial" : undefined}>{(stale ? "Partly loaded · " : "") + "Health " + clock(synced)}</Fresh> : stale ? <Fresh state="partial">Partly loaded</Fresh> : undefined}
     controls={<div className="jv-seg" role="group" aria-label="Activity period" data-control="choice">{(["Day", "Week", "Month"] as const).map(p =>
       <button type="button" key={p} aria-pressed={p === period} onClick={() => setPeriod(p)}>{p}</button>)}</div>}>
-    {failed ? <Failed what="activity" error={steps.error!} retry={() => [steps, sleep, workouts, logged, training, budget, burned, basal, meals, resting, variability].forEach(read => read.refresh())} />
-    : dayView ? <ActivityDay show={show} kcal={kcal} restingBurned={todayOf(basal, "metric_date", stepOf)} activeBurned={activeNow ?? todayOf(burned, "metric_date", stepOf)}
-        budgetNote={budgetNote ?? (typeof kcal?.remainingKcal === "number" ? null : text(budget, "Not enough data today"))} protein={budget.data?.protein}
+    {failed ? <Failed what="activity" error={steps.error!} retry={() => [steps, sleep, workouts, logged, training, budget, health, burned, basal, meals, resting, variability].forEach(read => read.refresh())} />
+    : dayView ? <ActivityDay show={show} kcal={kcal} restingBurned={burnNow ? burnNow.restingKcal : todayOf(basal, "metric_date", stepOf)} activeBurned={burnNow ? burnNow.activeKcal : activeNow ?? todayOf(burned, "metric_date", stepOf)}
+        budgetNote={budgetNote ?? (typeof kcal?.remainingKcal === "number" ? null : text(budget, "Not enough data today"))} protein={todayRead?.todayBudget.protein ?? budget.data?.protein}
         steps={{ value: todayOf(steps, "metric_date", stepOf), target: stepTarget, note: text(steps, "No steps synced today") }}
         sleep={{ value: todayOf(sleep, "sleep_date", sleepValue), target: sleepTarget, note: text(sleep, "No sleep synced for last night") }}
         workouts={todaySessions} log={logMap} openHealth={openHealth} openTargets={openTargets} />

@@ -34,11 +34,11 @@ export function normalize(value) {
 const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 const named = list => Object.fromEntries(list.map(({ id, ...box }) => [id, box]));
 
-/** Places panels without overlap, as Home does: a panel stays where it was put; one in the way of the lead (the panel
- *  being moved or resized) or of a panel higher up moves down. A panel without a place takes the first gap that fits. */
-export function settle(list, lead) {
+/** Places panels without overlap, as Home does: a panel stays where it was put; one in the way of a lead (the panel
+ *  being moved or resized, settled in the order given) or of a panel higher up moves down. A panel without a place takes the first gap that fits. */
+export function settle(list, ...leads) {
   const settled = [], free = box => !settled.some(other => hit(box, other));
-  const isPlaced = item => item.x >= 1 && item.y >= 1, rank = item => item.id === lead ? 0 : item.y;
+  const isPlaced = item => item.x >= 1 && item.y >= 1, rank = item => leads.includes(item.id) ? leads.indexOf(item.id) - leads.length : item.y;
   const placed = list.filter(isPlaced).map(item => ({ ...item, x: Math.min(item.x, columns - item.w + 1) }));
   for (const item of placed.sort((a, b) => rank(a) - rank(b) || a.x - b.x)) {
     let y = item.y;
@@ -55,10 +55,12 @@ export function settle(list, lead) {
 
 /** The place of every shown panel: the stored one, or the first gap for a panel the arrangement does not know.
  *  `panels` are the panels on the tab as the page lists them, with the width the page gives them.
- *  The Health Briefing is the exception: an arrangement saved before it existed gets it at the top. */
+ *  The Health Briefing and today's energy are the exceptions: an arrangement saved before they existed gets them at the top. */
 export function place(tab, panels) {
-  const first = tab.items["Health Briefing"] ? undefined : "Health Briefing";
-  return named(settle(panels.filter(panel => !tab.hidden.includes(panel.title)).map(panel => ({ x: 0, y: 0, w: panel.w, h: 8, ...(panel.title === first ? { x: 1, y: 1 } : {}), ...tab.items[panel.title], id: panel.title })), first));
+  const briefing = tab.items["Health Briefing"];
+  const pins = { "Health Briefing": { x: 1, y: 1 }, "Burned so far": { x: 1, y: briefing ? briefing.y + briefing.h : 1 } };
+  const leads = Object.keys(pins).filter(title => !tab.items[title]);
+  return named(settle(panels.filter(panel => !tab.hidden.includes(panel.title)).map(panel => ({ x: 0, y: 0, w: panel.w, h: 8, ...(leads.includes(panel.title) ? pins[panel.title] : {}), ...tab.items[panel.title], id: panel.title })), ...leads));
 }
 
 /** The same places with one panel changed; it keeps its place and the others make room. */
