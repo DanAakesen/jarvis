@@ -19,6 +19,7 @@ import {
   type VoiceToolOutputSettlement,
   type VoiceToolRun,
 } from './tool-contract.js';
+import { whenAborted } from './tool-policy.js';
 import type { createWindowsVoiceControlTiming } from './windows-control-timing.js';
 
 type VoiceApp = Parameters<BackendModule['registerRoutes']>[0];
@@ -289,7 +290,14 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const windowsCapture = !run.resolveVisual && dispatchOrigin && dispatchOrigin.held?.() !== false
         ? await host.captureWindowsScreen(captureSignal, request.text)
         : undefined;
-      const typedVisual = run.resolveVisual ? await run.resolveVisual(captureSignal) : undefined;
+      let typedVisual: VisualContext | undefined;
+      if (run.resolveVisual) {
+        // A stopped lookup gives up its place at once; the caption belongs to Dan's message and finishes on its own.
+        const aborting = whenAborted(captureSignal);
+        const seen = await Promise.race([run.resolveVisual(captureSignal), aborting.aborted]).finally(aborting.stop);
+        if (seen === true) return abandoned;
+        typedVisual = seen;
+      }
       const turnProactiveContext = await proactivePromise;
       if (!run.isCurrent()) return abandoned;
       let homeBriefing: BriefingTurn | undefined;

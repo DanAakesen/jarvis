@@ -5843,6 +5843,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly logs?: string[];
     /** The iPhone offers a video section and starts sharing its camera on the offer. */
     readonly shareCamera?: boolean;
+    /** Frame upload and captioning as the app wires them; the offer starts sharing the screen. */
+    readonly screen?: { readonly module: ReturnType<typeof createScreenVisionModule>; readonly vision: VoiceFrameCaptioner };
     /** Home as the app has it, and the card the iPhone's offer names. */
     readonly briefing?: { readonly port: LiveHomeBriefingPort; readonly ref: unknown };
     /** The device the call is from; the iPhone unless set. */
@@ -5857,6 +5859,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
+    if (options.screen) store.store.getSession = async id => ({ id, endedAt: null }) as ConversationSession;
     const provider = simulatedProvider();
     const { auth, ownerSessions } = createAuth();
     const { logs } = options;
@@ -5890,7 +5893,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
           trial: { deployment: 'gpt-live-1.2', backendDeployment: options.backendDeployment ?? 'fake-backend-deployment' },
           ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
           clock,
+          ...(options.screen ? { vision: options.screen.vision } : {}),
         }),
+        ...(options.screen ? [options.screen.module] : []),
         ...(options.settingsStore ? [{ id: 'voice-settings', tools: [], registerRoutes: registerVoiceSettingsRoutes }] : []),
         // The real Usage route, so a recorded call is read back the way a client reads it.
         ...(options.usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
@@ -5910,8 +5915,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       });
       cleanups.push(async () => { device.close(); });
       await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-      const offerContext = { ...(options.shareCamera ? { share: 'camera' } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}), ...windows?.context };
-      device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
+      const share = options.screen ? 'screen' : options.shareCamera ? 'camera' : undefined;
+      const offerContext = { ...(share ? { share } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}), ...windows?.context };
+      device.offer(share ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
       await device.waitFor(() => answered(device), 'the answer to the offer');
       return device;
     };
@@ -5956,6 +5962,81 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const confirmed = await report();
     expect(confirmed.liveUsage).toMatchObject({ calls: 1, providerSeconds: 23, unconfirmedCalls: 0, mayStillBeCharging: false });
     expect(JSON.stringify(confirmed)).not.toContain(sessionId);
+  });
+
+  it.each([
+    ['keeps the picture it was sent with', 'kept'],
+    ['loses the picture when its tab share is revoked while Jarvis waits for it', 'revoked while waiting'],
+    ['loses the picture when its tab share is revoked while it is still queued', 'revoked while queued'],
+    ['never reaches Jarvis after Stop, and frees the lane before its caption ends', 'stopped'],
+  ] as const)('a typed Windows command %s', async (_name, when) => {
+    const frameStore = new FrameStore();
+    cleanups.push(async () => { frameStore.close(); });
+    let describing = false;
+    let finishCaption: () => void = () => undefined;
+    const captionHeld = new Promise<void>(resolve => { finishCaption = resolve; });
+    const screenVision = new ScreenVisionService(
+      { describe: async () => { describing = true; await captionHeld; return { description: 'A red mug.', inputTokens: 1, outputTokens: 1 }; } },
+      { reserveFrame: async () => 'reserved', recordTokens: async () => undefined, reserveImage: async () => 'reserved', recordImageTokens: async () => undefined } as unknown as ScreenFrameUsageStore,
+    );
+    const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+    const { app, provider, device } = await startTrialCall({
+      scope: 'windows',
+      windowsApp: { commands: [], shared },
+      settingsStore: { read: async () => ({}), write: async () => undefined } as unknown as SettingsStore,
+      screen: {
+        module: createScreenVisionModule(screenVision, frameStore),
+        vision: createVoiceFrameCaptioner({ frameStore, screenVision, readVisionSettings: async () => ({ model: 'gpt-6-luna', limitUsd: 2 }) }),
+      },
+    });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    await device.waitFor(() => device.of('jarvis.live.share.bound').length === 1, 'the screen share');
+    const screenNotes = vi.spyOn(app.workspaceCommands, 'windowsScreen');
+    const image = (await sharp({ create: { width: 8, height: 8, channels: 3, background: '#123456' } }).jpeg().toBuffer()).toString('base64');
+    const uploaded = await app.inject({
+      method: 'POST', url: '/screen/frames', headers: { authorization: `Bearer ${windowsToken}` },
+      payload: { sessionId: device.binding()!.jarvisSessionId, frame: image, turnId: typedId(2), mode: 'handle', liveShareId: device.of('jarvis.live.share.bound')[0]!.shareId },
+    });
+    expect(uploaded.statusCode).toBe(200);
+    const { frameId, capturedAt } = uploaded.json() as { frameId: string; capturedAt: string };
+    const send = async (n: number, text: string, visual?: Record<string, unknown>) => {
+      const receipts = () => device.of(`${TYPED}.receipt`).filter(frame => frame.clientMessageId === typedId(n));
+      device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(n), text, ...(visual ? { visual } : {}) }));
+      await device.waitFor(() => receipts().length === 1, `the receipt of message ${n}`);
+    };
+    if (when === 'revoked while queued') {
+      await send(1, 'What is next today?');
+      await until(() => provider.runs.length === 1, 'the turn ahead');
+    }
+
+    await send(2, 'Scroll to what you see here.', { source: 'screen', turnId: typedId(2), frameId, capturedAt });
+    await until(() => describing, 'the caption');
+    await quiet();
+    if (when === 'stopped') {
+      const stop = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await device.waitFor(() => device.results.has(stop), 'the stop result');
+      await send(3, 'What is next today?');
+      await until(() => provider.runs.length === 1, 'the next turn while the caption is still pending');
+      finishCaption();
+      await quiet();
+      expect(provider.runs.map(run => [run.text, run.visualContext])).toEqual([['What is next today?', undefined]]);
+      provider.runs[0]!.finish('Nothing.');
+      return;
+    }
+    if (when !== 'kept') app.workspaceCommands.windowsBrowser.revokeGrant(shared.grant);
+    finishCaption();
+    if (when === 'revoked while queued') provider.runs[0]!.finish('Nothing.');
+    const runs = when === 'revoked while queued' ? 2 : 1;
+    await until(() => provider.runs.length === runs, 'the Jarvis turn');
+    expect(provider.runs.at(-1)!.visualContext).toMatchObject({
+      source: 'screen', turnId: typedId(2), description: when === 'kept' ? 'A red mug.' : UNAVAILABLE_DESCRIPTION,
+    });
+    // The tab Dan shared at Send is still the one the turn is about.
+    if (when === 'kept') expect(screenNotes.mock.calls.at(-1)?.[0]).toMatchObject({ surface: 'browser', tabId: shared.tabId, grant: shared.grant });
+    provider.runs.at(-1)!.finish('Done.');
+    await quiet();
+    expect(provider.runs).toHaveLength(runs);
+    expect(shared.frames).toEqual([]);
   });
 
   it('a typed Send on a slow agenda lookup says PI’s note first, then stores and voices the one answer; the voiced note is its own History message', async () => {

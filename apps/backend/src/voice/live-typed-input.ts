@@ -335,8 +335,8 @@ export interface LiveTypedAnswerRequest {
   readonly grantId: string;
   /** Present when the message named a picture (T21): the description, or that it is unavailable. */
   readonly resolveVisual?: () => Promise<VisualContext>;
-  /** Asked at the handoff to the Jarvis turn: a description whose share ended since is unavailable. */
-  readonly confirmVisual?: (context: VisualContext) => VisualContext;
+  /** Asked at the handoff to the Jarvis turn: a description whose share ended since, or that is withheld, is unavailable. */
+  readonly confirmVisual?: (context: VisualContext, withheld?: boolean) => VisualContext;
 }
 
 /**
@@ -444,7 +444,7 @@ export interface LiveTypedInputOptions {
     /** Reads the picture a message named (T21). Never rejects. Only with it does `ready` carry `acceptsVisualFrame` and `visual` pass. */
     readonly visual?: (turn: LiveTypedVisualTurn) => Promise<VisualContext>;
     /** The last look at what `visual` resolved, at the handoff to the Jarvis turn. */
-    readonly confirmVisual?: (context: VisualContext) => VisualContext;
+    readonly confirmVisual?: (context: VisualContext, withheld?: boolean) => VisualContext;
   };
   /** Each transition of a stored answer's spoken append and the provider-transcript evidence for it (T12). Never awaited; a throw goes to `onError`. */
   readonly onOutcome?: (outcome: LiveTypedOutcome) => void;
@@ -1166,10 +1166,15 @@ export function createLiveTypedWorkspace(options: {
     const bound = (): VoiceToolRun | null => {
       if (send.cancelled) return null;
       const { origin, expectedMotion, call } = send;
-      if (!origin || !inCall(send) || shareEnded(send)) return run;
+      if (!origin) return run;
+      const held = () => inCall(send) && !shareEnded(send);
+      // The message's picture goes with that Windows access: lost before the handoff, it is withheld.
+      const { confirmVisual } = run;
+      const seen = confirmVisual ? { ...run, confirmVisual: (context: VisualContext) => confirmVisual(context, !held()) } : run;
+      if (!held()) return seen;
       // The call or its tab share can end after this check, while Jarvis is still preparing or running the turn.
-      const windowsOrigin = { ...(call ? options.named?.(origin, call) ?? origin : origin), held: () => inCall(send) && !shareEnded(send) };
-      return { ...run, request: { ...run.request, windowsOrigin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) } };
+      const windowsOrigin = { ...(call ? options.named?.(origin, call) ?? origin : origin), held };
+      return { ...seen, request: { ...seen.request, windowsOrigin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) } };
     };
     if (!send.decision) return bound();
     const aborting = whenAborted(run.signal);

@@ -39,8 +39,8 @@ export interface LiveTypedVisuals {
   lifecycle(event: LiveLifecycleEvent): void;
   /** Captions the frame once for the saved message. Never rejects: an unusable frame or share is an explicit unavailable context. */
   resolve(turn: LiveTypedVisualTurn): Promise<VisualContext>;
-  /** The last look, at the handoff: a description from `resolve` whose share ended since becomes unavailable. */
-  confirm(context: VisualContext): VisualContext;
+  /** The last look, at the handoff: a description from `resolve` whose share ended since, or that is withheld, becomes unavailable. */
+  confirm(context: VisualContext, withheld?: boolean): VisualContext;
 }
 
 export function createLiveTypedVisuals(options: {
@@ -61,7 +61,7 @@ export function createLiveTypedVisuals(options: {
 }): LiveTypedVisuals {
   const now = options.now ?? Date.now;
   const shares = new Map<LiveShareSource, FrameShare>();
-  const confirmations = new WeakMap<VisualContext, () => VisualContext>();
+  const confirmations = new WeakMap<VisualContext, (withheld?: boolean) => VisualContext>();
   const end = (source: LiveShareSource) => {
     shares.get(source)?.end();
     shares.delete(source);
@@ -87,8 +87,8 @@ export function createLiveTypedVisuals(options: {
         epoch: event.epoch, source: event.source, shareId: share.shareId });
     },
 
-    confirm(context) {
-      return confirmations.get(context)?.() ?? context;
+    confirm(context, withheld) {
+      return confirmations.get(context)?.(withheld) ?? context;
     },
 
     async resolve({ visual, messageId, text, epoch, grantId }) {
@@ -153,8 +153,8 @@ export function createLiveTypedVisuals(options: {
       options.log?.('image_accepted', caption.captionMs);
       await record(accepted, 'image_accepted');
       if (!running()) return unavailable('frame_unavailable');
-      confirmations.set(accepted, () => {
-        if (running()) return accepted;
+      confirmations.set(accepted, withheld => {
+        if (!withheld && running()) return accepted;
         const context = unavailableContext();
         options.log?.('frame_unavailable');
         void record(context, 'frame_unavailable');

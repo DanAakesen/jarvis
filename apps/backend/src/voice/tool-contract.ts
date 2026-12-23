@@ -122,8 +122,11 @@ export interface VoiceToolRun {
    * resolves to an explicit unavailable context, never to a different frame.
    */
   resolveVisual?(signal: AbortSignal): Promise<VisualContext>;
-  /** Asked as that picture is handed to the Jarvis turn: what may still be handed, which is unavailable once its share has ended. */
-  confirmVisual?(context: VisualContext): VisualContext;
+  /**
+   * Asked as that picture is handed to the Jarvis turn: what may still be handed, which is unavailable once its share has ended
+   * or when the caller withholds it.
+   */
+  confirmVisual?(context: VisualContext, withheld?: boolean): VisualContext;
 }
 
 export type VoiceToolOutput = Readonly<Record<string, unknown>>;
