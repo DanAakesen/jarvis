@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { calorieBudget, catchUp, liftsByExercise, parseSleepGoal, sessionsOf, sleepGoalConflict, sleepPercent, sleepShare, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
+import { calorieBudget, catchUp, dayEnergy, dayTotals, liftsByExercise, parseSleepGoal, periodBurn, sessionsOf, sleepGoalConflict, sleepPercent, sleepShare, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
 
 test("the calorie budget follows the Nutrition targets and is unknown when one is unset", () => {
   assert.equal(calorieBudget(2100, 400, 500), 2000);
@@ -40,6 +40,30 @@ test("a slow day raises what the rest of the week needs", () => {
   assert.equal(week.ahead, -9000);
   assert.equal(week.needed, 11250);
   assert.equal(catchUp([9000, 9000, 9000, 9000, 9000, 9000, 9000], 7, 9000).needed, null);
+});
+
+test("burned calories need both measured parts, and the server's day wins over raw rows", () => {
+  const year = ["d1", "d2", "d3", "d4"];
+  const energy = dayEnergy(year, [1700, 0, 1600, 1500], [300, 0, null, 200], [{ date: "d4", restingKcal: null, activeKcal: 250 }]);
+  assert.deepEqual(energy.burned, [2000, 0, null, null], "a measured zero counts; a missing part, or one the server does not count, stays unknown");
+  assert.deepEqual(energy.resting, [1700, 0, 1600, null]);
+  assert.deepEqual(energy.active, [300, 0, null, 250], "the known part is kept");
+  assert.deepEqual(dayTotals([
+    { unit: "kcal", value: 1, ingestion_id: "ios-batch" },
+    { unit: "kcal", value: 2, ingestion_id: "ios-batch", fields: { mergedDailyTotal: true } },
+    { unit: "kcal", value: 3, ingestion_id: "export-1" },
+    { unit: "kJ", value: 4, fields: { mergedDailyTotal: true } },
+  ]).map(row => row.value), [2, 3], "a partial iPhone batch or another unit is no day total");
+});
+
+test("a period's burned total is compared with food on the same days only", () => {
+  const dates = ["d1", "d2", "d3"];
+  const measured = periodBurn(dates, [2000, null, 2200], [null, 1800, 1900], null);
+  assert.deepEqual(measured, { total: 4200, days: 2, compared: { burned: 2200, eaten: 1900, days: 1 } });
+  const served = periodBurn(dates, [2000, null, 2200], [0, 1800, null], { days: 1, dates: ["d1"], totalKcal: 2000 });
+  assert.deepEqual(served, { total: 2000, days: 1, compared: { burned: 2000, eaten: 0, days: 1 } });
+  assert.deepEqual(periodBurn(dates, [null, null, null], [1, 2, 3], null), { total: null, days: 0, compared: null });
+  assert.equal(periodBurn(dates, [0, null, null], [null, null, null], null).total, 0);
 });
 
 test("a day without a nutrition log is left out of the deficit week, never counted as zero", () => {

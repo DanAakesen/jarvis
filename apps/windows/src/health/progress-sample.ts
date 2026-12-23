@@ -71,6 +71,12 @@ function loggedBudget(days: readonly HealthProgressDay[]) {
   return { days: logged.length, dates: logged.map(day => day.date), budgetKcal, eatenKcal, leftKcal: budgetKcal === null || eatenKcal === null ? null : budgetKcal - eatenKcal };
 }
 
+function burnedTotals(days: readonly HealthProgressDay[]) {
+  const known = days.filter(day => day.burnedKcal !== null);
+  const sum = (key: "restingKcal" | "activeKcal" | "burnedKcal") => known.length ? known.reduce((a, day) => a + day[key]!, 0) : null;
+  return { days: known.length, dates: known.map(day => day.date), restingKcal: sum("restingKcal"), activeKcal: sum("activeKcal"), totalKcal: sum("burnedKcal") };
+}
+
 const splits: [string, WorkoutMuscleGroup[], [string, number, number, number][]][] = [
   ["Push", ["Chest", "Shoulders", "Triceps"], [["Bench Press", 80, 5, 3], ["Overhead Press", 50, 6, 3]]],
   ["Pull", ["Back", "Biceps"], [["Barbell Row", 70, 8, 3]]],
@@ -110,7 +116,7 @@ export function sampleProgress(query: ProgressQuery, today: string): HealthProgr
     period: query.period, periodKind: query.period === "day" ? "day" : query.period === "week" || query.period === "month" ? "calendar" : "rolling",
     date, today, timeZone: "Europe/Copenhagen", asOf: new Date().toISOString(), targetsBasis: "current", current, previous, days, previousDays,
     summaries: summarize(days, previousDays), loggedDayBudget: { current: loggedBudget(days), previous: loggedBudget(previousDays) },
-    energyBurned: { current: { days: 0, dates: [], restingKcal: null, activeKcal: null, totalKcal: null }, previous: { days: 0, dates: [], restingKcal: null, activeKcal: null, totalKcal: null } },
+    energyBurned: { current: burnedTotals(days), previous: burnedTotals(previousDays) },
     todayBudget: {
       kcal: { state: "ready", reasons: [], restingKcal: targets.restingKcal, deficitKcal: targets.deficitKcal, activeKcal: now.activeKcal, allowanceKcal: budget, eatenKcal: now.eatenKcal, remainingKcal: budget === null ? null : budget - (now.eatenKcal ?? 0) },
       protein: { state: "ready", reasons: [], targetGrams: targets.proteinGrams, eatenKnownGrams: now.proteinGrams, unknownProteinMeals: 0, remainingGrams: targets.proteinGrams - (now.proteinGrams ?? 0) },

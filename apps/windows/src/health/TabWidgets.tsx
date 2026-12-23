@@ -339,7 +339,7 @@ export function BudgetToday() {
   const kcal = (value: number | null) => value === null || value === undefined ? "–" : whole(value) + " kcal";
   return <Panel title="Energy budget" sub={data ? dayText(data.localDate, true) : undefined} w={3} loading="tiles" reads={[report]}>{() => data && <>
     <Stat lower tone={standing(data.kcal.eatenKcal, data.kcal.allowanceKcal, { lower: true, near: .9 })} label={data.kcal.remainingKcal !== null && data.kcal.remainingKcal < 0 ? "Over the allowance" : "Remaining"} value={data.kcal.remainingKcal === null ? null : whole(Math.abs(data.kcal.remainingKcal))} unit="kcal" />
-    <dl className="jv-hl-pairs">{([["Resting", "restingKcal"], ["Active", "activeKcal"], ["Deficit target", "deficitKcal"], ["Allowance", "allowanceKcal"], ["Logged", "eatenKcal"]] as const).map(([label, key]) => <div key={key}><dt>{label}</dt><dd>{kcal(data.kcal[key])}</dd></div>)}
+    <dl className="jv-hl-pairs">{([["Resting target", "restingKcal"], ["Active", "activeKcal"], ["Deficit target", "deficitKcal"], ["Allowance", "allowanceKcal"], ["Logged", "eatenKcal"]] as const).map(([label, key]) => <div key={key}><dt>{label}</dt><dd>{kcal(data.kcal[key])}</dd></div>)}
       {data.protein && <div><dt>Protein remaining</dt><dd>{data.protein.remainingGrams === null ? "–" : (data.protein.state === "partial" ? "up to " : "") + whole(data.protein.remainingGrams) + " g"}</dd></div>}</dl>
     {data.protein && data.protein.unknownProteinMeals > 0 && <p className="jv-sub jv-hl-wrap">Some logged meals have no protein measurement.</p>}
   </>}</Panel>;

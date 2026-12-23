@@ -82,6 +82,40 @@ export function calorieBudget(resting, active, deficit) {
   return resting === null || active === null || deficit === null ? null : resting + active - deficit;
 }
 
+/** The day totals the server would count: an iPhone row that is not a merged Apple Health day total may hold only part of
+ *  the day, and another unit is not energy in kcal.
+ * @param {readonly any[]|undefined} rows */
+export const dayTotals = rows => (rows ?? []).filter(row => row.unit === "kcal"
+  && (row.fields?.mergedDailyTotal === true || !String(row.ingestion_id ?? "").startsWith("ios-")));
+
+/** Resting, active and burned calories for each day of `year`. A day the server has read is the server's, unknown
+ *  included; other days are the measured day totals. Burned needs both parts.
+ * @param {string[]} year @param {(number|null)[]} resting @param {(number|null)[]} active
+ * @param {readonly {date:string,restingKcal:number|null,activeKcal:number|null}[]} served */
+export function dayEnergy(year, resting, active, served) {
+  const byDay = new Map(served.map(day => [day.date, day]));
+  const parts = year.map((date, i) => byDay.get(date) ?? { restingKcal: resting[i] ?? null, activeKcal: active[i] ?? null });
+  return {
+    resting: parts.map(day => day.restingKcal), active: parts.map(day => day.activeKcal),
+    burned: parts.map(day => day.restingKcal === null || day.activeKcal === null ? null : day.restingKcal + day.activeKcal),
+  };
+}
+
+/** Calories burned over a period, and against the food on the same days only. `served` is the server's total for the
+ *  period; without it (90 days, a year) the days with both resting and active energy are summed.
+ * @param {string[]} dates @param {(number|null)[]} burned @param {(number|null)[]} eaten one value per date
+ * @param {{days:number,dates:readonly string[],totalKcal:number|null}|null} served */
+export function periodBurn(dates, burned, eaten, served) {
+  const at = new Map(dates.map((date, i) => [date, i]));
+  const known = served ? served.dates : dates.filter((_, i) => burned[i] != null);
+  const total = served ? served.totalKcal : known.length ? known.reduce((all, date) => all + burned[at.get(date)], 0) : null;
+  const both = known.filter(date => burned[at.get(date)] != null && eaten[at.get(date)] != null);
+  return {
+    total, days: known.length,
+    compared: both.length ? { burned: both.reduce((all, date) => all + burned[at.get(date)], 0), eaten: both.reduce((all, date) => all + eaten[at.get(date)], 0), days: both.length } : null,
+  };
+}
+
 /** A sleep goal in hours typed or stored as text. Zero is a goal; empty or unusable text is none. @param {string|null|undefined} text */
 export function parseSleepGoal(text) {
   const typed = (text ?? "").trim().replace(",", "."), hours = Number(typed);

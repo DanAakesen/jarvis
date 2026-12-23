@@ -24,9 +24,9 @@ function Goal({ id, icon, label, value, share, tone: stands, foot, open }: {
 }
 
 /** Today on Home: the calories left to eat after the deficit goal, the daily goals and today's workouts. A figure that was not measured is a dash. */
-export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNote, protein, steps, sleep, workouts, log, openHealth, openTargets }: {
+export function ActivityDay({ show, kcal, restingBurned, activeBurned, burnedUnread, budgetNote, protein, steps, sleep, workouts, log, openHealth, openTargets }: {
   show: (part: string) => boolean;
-  kcal: Budget["kcal"] | undefined; restingBurned: number | null; activeBurned: number | null; budgetNote: ReactNode;
+  kcal: Budget["kcal"] | undefined; restingBurned: number | null; activeBurned: number | null; burnedUnread?: ReactNode; budgetNote: ReactNode;
   protein: Budget["protein"] | undefined; steps: DayGoal; sleep: DayGoal;
   /** null while the workouts have not been read. */ workouts: ReturnType<typeof sessionsOf> | null; log: Map<string, Workout>;
   openHealth: (route: HealthRoute) => void; openTargets: () => void;
@@ -42,7 +42,7 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNot
   const short = sleep.value === null || sleep.target === null ? null : Math.round((sleep.target - sleep.value) * 60);
 
   return <div className="jv-day">
-    {show("active") && <BurnFigures label="Burned so far" resting={restingBurned} active={activeBurned} />}
+    {show("active") && <BurnFigures label="Burned so far" resting={restingBurned} active={activeBurned} note={burnedUnread} />}
     <div className="jv-day__hero">
       {show("budget") && <div className="jv-day__budget">
         <Dial share={allowance === null || allowance <= 0 || eaten === null ? null : eaten / allowance} over={over} label={remaining === null ? "Calories left unknown" : whole(Math.abs(remaining)) + (over ? " calories over budget" : " calories left")}>
