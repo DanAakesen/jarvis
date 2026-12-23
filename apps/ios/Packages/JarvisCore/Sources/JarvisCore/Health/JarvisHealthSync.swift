@@ -291,8 +291,12 @@ public enum JarvisHealthSyncWindow {
         calendar.startOfDay(for: end.addingTimeInterval(6 * 3_600))
     }
 
-    /// Where to read sleep from so the night ending on `dayStart` is whole: 18:00 the evening before.
-    public static func sleepStart(dayStart: Date) -> Date { dayStart.addingTimeInterval(-6 * 3_600) }
+    /// Where to read sleep from, with or without an anchor: 18:00 the evening before the first refreshed day,
+    /// so that day's night is whole.
+    public static func sleepQueryStart(anchor: Date?, now: Date, calendar: Calendar = Self.calendar) -> Date {
+        min(start(anchor: anchor, now: now, calendar: calendar), recentStart(now: now, calendar: calendar))
+            .addingTimeInterval(-6 * 3_600)
+    }
 
     public static func start(anchor: Date?, now: Date, calendar: Calendar = Self.calendar) -> Date {
         guard let anchor else {

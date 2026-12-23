@@ -325,8 +325,11 @@ final class HealthOverviewTests: XCTestCase {
             let extended = night + [segment("extension", "core", try at(6), try at(6, 30))]
             // The night ends on the oldest day of the 30-day window, read again by a later sync.
             let now = try at(12, daysLater: 29)
-            let readFrom = JarvisHealthSyncWindow.sleepStart(dayStart: JarvisHealthSyncWindow.recentStart(now: now))
-            XCTAssertEqual(calendar.component(.hour, from: readFrom), 18)
+            let readFrom = JarvisHealthSyncWindow.sleepQueryStart(anchor: now, now: now)
+            XCTAssertEqual(readFrom, try at(18, daysLater: -1), "an anchor of today still reads the first day's evening")
+            XCTAssertEqual(JarvisHealthSyncWindow.sleepQueryStart(anchor: nil, now: now), readFrom)
+            XCTAssertEqual(JarvisHealthSyncWindow.sleepQueryStart(anchor: try at(7, daysLater: -10), now: now),
+                           try at(18, daysLater: -11), "an older anchor reads further back")
             for read in [night, extended] {
                 let batch = JarvisHealthSyncBatch(
                     samples: [], sleep: ([nap] + read).filter { $0.end > readFrom && $0.start < now }, workouts: [],

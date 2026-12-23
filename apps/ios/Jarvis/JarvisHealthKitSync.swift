@@ -80,7 +80,7 @@ struct JarvisHealthKitReader {
             do {
                 // A night is replaced as a whole on the server, so every re-read must include the evening it began.
                 let nights = HKQuery.predicateForSamples(
-                    withStart: JarvisHealthSyncWindow.sleepStart(dayStart: min(start, recentStart)), end: now, options: [])
+                    withStart: JarvisHealthSyncWindow.sleepQueryStart(anchor: anchor, now: now), end: now, options: [])
                 let results = try await readSamples(store: store, predicate: .categorySample(type: type, predicate: nights))
                 sleep = results.map {
                     JarvisHealthSleepSegment(
