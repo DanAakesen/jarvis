@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-23 · Share delivery evidence across Factory, Chat and Voice ([#2732](https://github.com/DanAakesen/jarvis/pull/2732))
+
+Use the same in-memory record of GitHub results for the board and spoken or written status. A partial read can hide a newer change. Keep the last confirmed merge and any running or failed deployment visible without treating an older success as proof that the newer change shipped. Refresh the evidence when GitHub recovers.
+
+### 2026-12-23 · Separate Live sessions across reconnects ([#2756](https://github.com/DanAakesen/jarvis/pull/2756))
+
+Use the broker’s session epoch to identify requests, transcripts, stored messages and Stop targets because a replacement session can reuse provider IDs and starts its own timeline. Match a spoken answer within the session that requested it. Keep late speech from an earlier session separate in History.
+
 ### 2026-12-22 · Keep Live progress within the current lookup ([#2748](https://github.com/DanAakesen/jarvis/pull/2748))
 
 Send the first progress note only while its spoken or typed lookup is active. Capture the speech stop counter before saving spoken words so Stop during that save also suppresses the note. Discard unsent notes on disconnect to prevent replay. [Deploy 1255](https://github.com/DanAakesen/jarvis/actions/runs/51189902889) passed readiness on revision 1070. Provider acknowledgement alone cannot establish that the caller heard the note.
