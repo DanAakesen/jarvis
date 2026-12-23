@@ -1507,6 +1507,85 @@ public sealed class WindowSwitcherTests
         Assert.Equal([other, unnamed, own], _desktop.CloseRequests);
     }
 
+    [Fact]
+    public async Task TwoInstallationsUnderOneName_OnlyTheOneOpeningTakesIsOpenedOrClosed()
+    {
+        const string first = @"C:\Studio 1\studio.exe", second = @"C:\Studio 2\studio.exe";
+        InstalledApp[] installed =
+        [
+            new("Studio", "Studio 1.lnk", ExecutablePath: first),
+            new("Studio", "Studio 2.lnk", ExecutablePath: second),
+            // The Start menu's app list repeats it, and that entry goes by the process name alone.
+            new("Studio", @"{Programs}\Studio\studio.exe", true),
+        ];
+        _desktop.Add(2, "Studio", "studio", path: second);
+
+        Assert.Equal(default, await OpenApp(installed[0], () => { }, installed));
+        Assert.Empty(_desktop.Activations);
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+            () => Close("Studio", installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var own = _desktop.Add(3, "Studio", "studio", path: first);
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Studio", installed: installed));
+        Assert.Equal([own], _desktop.CloseRequests);
+    }
+
+    [Fact]
+    public async Task AWebApp_NeverTakesALikeNamedProgram()
+    {
+        var program = _desktop.Add(2, "Music", "music", path: @"C:\Music\Music.exe");
+        _desktop.Add(3, "Music", "applicationframehost");
+        InstalledApp listed = new("Music", "Chrome._crx_music", true);
+        InstalledApp unnamed = new("Music", "Music.lnk", ExecutablePath: @"C:\Chrome\chrome_proxy.exe");
+
+        foreach (var app in new[] { Music, listed, unnamed })
+        {
+            Assert.Equal(default, await OpenApp(app, () => { }, [app]));
+            Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+                () => Close("Music", installed: [app]))).Code);
+        }
+        Assert.Empty(_desktop.Activations);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var own = _desktop.Add(4, "Now playing", "chrome", appId: "Chrome._crx_music");
+        foreach (var installed in new InstalledApp[][] { [Music, listed], [listed] })
+        {
+            _desktop.CloseRequests.Clear();
+            Assert.Equal("""{"closing":true,"windows":1}""", await Close("Music", installed: installed));
+            Assert.Equal([own], _desktop.CloseRequests);
+        }
+        Assert.NotEqual(program, own);
+    }
+
+    [Fact]
+    public async Task CloseApp_ChecksAgainThatTheWindowIsStillTheAppsRightBeforeAsking()
+    {
+        const string path = @"C:\Studio\studio.exe";
+        InstalledApp[] installed =
+        [
+            new("Studio", "Studio.lnk", ExecutablePath: path), new("Viewer", "Viewer.lnk", ExecutablePath: path),
+        ];
+        _desktop.Add(2, "Studio", "studio", path: path);
+        // The same window turns into the other app's after it was picked.
+        _desktop.Described = window =>
+        {
+            if (window.ProcessName != "studio") return;
+            _desktop.Described = null;
+            _desktop.Rename(window.Identity.Handle, "Viewer");
+        };
+
+        Assert.Equal("failed", (await Assert.ThrowsAsync<CommandRefusedException>(
+            () => Close("Studio", installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+
+        // Without a start time a new process with the same handle and id would pass as this one.
+        _desktop.Add(2, "Studio", "studio", started: 0, path: path);
+        Assert.Equal("failed", (await Assert.ThrowsAsync<CommandRefusedException>(
+            () => Close("Studio", installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+    }
+
     private static DesktopWindow? TopMost(IReadOnlyList<DesktopWindow> windows) => windows.FirstOrDefault();
 
     private string? Remember(IntPtr handle) => _switcher.Remember(_desktop.Describe(handle)!.Identity);

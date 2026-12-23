@@ -419,8 +419,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             : InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(app.ExecutablePath ?? app.Target));
         if (executable == "update") executable = string.Empty;
         // Web app and profile shortcuts share the browser's executable, so it identifies only the browser itself.
+        var webApp = (app.IsPackaged ? app.Target : app.AppUserModelId)?
+            .Contains("_crx_", StringComparison.OrdinalIgnoreCase) == true;
         if (Browsers.Contains(Engine(executable)) && !InstalledAppMatcher.IsProcessOf(Engine(executable), wanted))
+        {
             executable = string.Empty;
+            webApp = true;
+        }
         // The id a browser puts on all its ordinary windows ("Chrome") names no web app.
         var appId = app.IsPackaged ? app.Target : app.AppUserModelId;
         if (appId is not null && Browsers.Contains(appId)) appId = null;
@@ -430,12 +435,16 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         // whose window it is, and a window whose path cannot be read is nobody's.
         var path = app.IsPackaged ? null : app.ExecutablePath ?? app.Target;
         var shared = (installed ?? [])
-            .Where(other => !other.IsPackaged &&
+            .Where(other => !other.IsPackaged)
+            .Select(other => (other.Name, Path: other.ExecutablePath ?? other.Target))
+            .Where(other => other.Path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                !other.Path.Equals(path, StringComparison.OrdinalIgnoreCase))
+            .Select(other => (other.Name,
+                Process: InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(other.Path))))
+            // Under the same name, only another copy of the same program is a second installation.
+            .Where(other => other.Process == executable ||
                 InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(other.Name)) != wanted)
-            .Select(other => other.ExecutablePath ?? other.Target)
-            .Where(other => other.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                !other.Equals(path, StringComparison.OrdinalIgnoreCase))
-            .Select(other => InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(other)))
+            .Select(other => other.Process)
             .ToHashSet(StringComparer.Ordinal);
         // Shortcuts can also start the very same program with other arguments, such as "Command Prompt" and
         // "Developer Command Prompt for VS 2022". Then only a title naming the app shows that a window is its.
@@ -457,7 +466,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         {
             if (!string.IsNullOrEmpty(appId) && window.AppId.Equals(appId, StringComparison.OrdinalIgnoreCase))
                 return true;
-            if (packaged) return false;
+            if (packaged || webApp) return false;
             var process = InstalledAppMatcher.Normalize(window.ProcessName);
             // Another package's process is not this app just because its name says so.
             return process.Length > 0 && !others.Contains(window.AppId) &&
@@ -469,7 +478,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         }
 
         // Codex draws its own windows, so one the frame host titles "Codex" is another app's.
-        bool Hosted(DesktopWindow window) => app.IsPackaged && !InstalledAppMatcher.IsCodexPackage(app.Target) &&
+        bool Hosted(DesktopWindow window) => app.IsPackaged && !webApp &&
+            !InstalledAppMatcher.IsCodexPackage(app.Target) &&
             window.ProcessName == "applicationframehost" &&
             (window.Title.Equals(name, StringComparison.OrdinalIgnoreCase) ||
                 new[] { " - ", " – ", " — ", " | " }.Any(separator =>
@@ -709,19 +719,25 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         }
         if (named.DistinctBy(candidate => Key(candidate.Name)).Count() > 1)
             throw new CommandRefusedException("not_allowed");
+        // Opening takes the first of several entries with one name, so closing does too.
+        named = [.. named.DistinctBy(candidate => InstalledAppMatcher.Normalize(candidate.Name))];
         var owners = named.Select(candidate => WindowsOf(candidate, installed)).ToArray();
-        var targets = open.Where(window =>
+        bool Wanted(DesktopWindow window)
         {
             if (owners.Length > 0) return owners.Any(owns => owns(window));
             var process = InstalledAppMatcher.Normalize(window.ProcessName);
             return !IsAnotherBrowserApp(process, window.AppId) && InstalledAppMatcher.IsProcessOf(process, wanted);
-        }).ToArray();
+        }
+        var targets = open.Where(Wanted).ToArray();
         if (targets.Length == 0) throw new CommandRefusedException("not_found");
 
         var closed = 0;
         foreach (var window in targets.Take(10))
         {
-            if (_windows.Describe(window.Identity.Handle)?.Identity != window.Identity) continue;
+            // Finding the installed apps takes a while, so the handle may name another window or app by now.
+            if (!window.Identity.IsVerifiable ||
+                _windows.Describe(window.Identity.Handle) is not { } now ||
+                now.Identity != window.Identity || !Wanted(now)) continue;
             // Checked after the second look, so a Stop during it still keeps the window open.
             cancellationToken.ThrowIfCancellationRequested();
             if (_windows.RequestClose(window.Identity.Handle)) closed++;
