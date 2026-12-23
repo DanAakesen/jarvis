@@ -334,7 +334,9 @@ let captured,wire,connected=false,micActive=false;
       if(e.code===1008){finish("failed",optIn?briefingVoiceRefusals.unavailable:"Voice authorization failed. Check your account.");return;}
       // A call about one Home message never reconnects: its reference was used or never sent, and it is never replayed.
       if(optIn){finish("failed",briefingVoiceRefusals.interrupted);return;}
-      // No server holds the tab now; the next connection's binding decides what shows.
+      // No server holds the tab now, and it has ended this connection's grants: the next binding, Voice's or Chat's, needs
+      // a new one, and decides what shows.
+      revokeHeld();
       notify("windows-share",{tab:null});
       reconnect(id);
     });

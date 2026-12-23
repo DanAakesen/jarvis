@@ -282,6 +282,12 @@ test("the first audio carries only a live grant, an older server shows no share,
     await c.reconnectWorkspace(() => t.mock.timers.tick(1000));
     await c.focus(c.A);
     assert.deepEqual(socket.sent.at(-1), { type: "jarvis.voice.windows.context", revision: 2, windowsOrigin: c.origin(c.A), windowsTabGrant: c.panel.sharedContext(c.A).windowsTab.grant });
+
+    // The server ends every grant of a connection that drops, so the app must not offer or send that one again.
+    const dropped = c.panel.sharedContext(c.A).windowsTab.grant;
+    socket.close();
+    assert.equal(c.panel.sharedContext(c.A, dropped), undefined);
+    assert.ok(c.panel.sharedContext(c.A));
   } finally { await c.close(); }
 });
 
