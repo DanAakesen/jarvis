@@ -131,8 +131,20 @@ import UIKit
 private struct JarvisBackdropRoot: ViewModifier {
     @State private var window = CGSize.zero
 
+    /// Simulator tests pick a colour backdrop with `--appearance-backdrop=#RRGGBB` without writing the owner's settings.
+    private static var launchBackdrop: JarvisBackdropChoice? {
+        #if DEBUG && targetEnvironment(simulator)
+        guard let value = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--appearance-backdrop=") })?
+            .split(separator: "=", maxSplits: 1).last.map(String.init),
+            JarvisBackdropRules.isColor(value) else { return nil }
+        return .color(value.uppercased())
+        #else
+        return nil
+        #endif
+    }
+
     func body(content: Content) -> some View {
-        let choice = JarvisNativeAppearance.shared.backdrop
+        let choice = Self.launchBackdrop ?? JarvisNativeAppearance.shared.backdrop
         let picture = choice.revision.flatMap { JarvisBackdropPictures.shared.picture(for: $0) }
         content
             .environment(\.jarvisBackdrop, JarvisBackdropState(choice: choice, picture: picture, window: window))

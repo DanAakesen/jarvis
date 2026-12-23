@@ -967,6 +967,44 @@ final class JarvisNavigationUITests: XCTestCase {
         _ = waitUntil(timeout: 3) { !self.moreSheet.exists }
     }
 
+    /// A personal backdrop colour reaches the floating bars of Calendar and Notes as it reaches a card: the ground
+    /// inside each bar matches the Home card's. A lighter floating mix looked like an unchanged dotted-page card. Black
+    /// is exact; on blue a translucent card also shows its own shadow through, a few levels darker than the bar.
+    func testFloatingBarsWearThePersonalBackdrop() {
+        for (backdrop, tolerance) in [("#000000", 3.0), ("#1E3A5F", 7.0)] {
+            app.terminate()
+            launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture",
+                    "--screenshot-notes-fixture", "--design-theme=orange", "--appearance-material=thinnest",
+                    "--appearance-backdrop=\(backdrop)", "-jarvis.appTheme", "dark"])
+            let panel = element("today.panel")
+            guard panel.waitForExistence(timeout: 15) else { return XCTFail("Home has no card to compare with") }
+            _ = waitUntil(timeout: 2) { false }
+            let card = medianColour(at: panel.frame.insetBy(dx: 6, dy: 6), in: XCUIScreen.main.screenshot())
+            picture("floating-backdrop-\(backdrop.dropFirst())-home")
+            guard card.count == 3 else { return XCTFail("The Home card is off screen") }
+            if backdrop == "#1E3A5F" {
+                XCTAssertGreaterThan(card[2], card[0] + 8, "The backdrop is not behind the Home card: \(card)")
+            }
+
+            for (page, ground) in [("navigation.notes", "notes.search"), ("navigation.calendar", "calendar.today")] {
+                openFromWheel(page, picture: nil)
+                guard element(ground).waitForExistence(timeout: 15) else {
+                    attachTree("missing-\(ground)")
+                    return XCTFail("\(page) has no floating bar")
+                }
+                _ = waitUntil(timeout: 2) { false }
+                let bar = medianColour(at: element(ground).frame.insetBy(dx: 4, dy: 4),
+                                       in: XCUIScreen.main.screenshot())
+                picture("floating-backdrop-\(backdrop.dropFirst())-\(page.dropFirst("navigation.".count))")
+                XCTAssertEqual(bar.count, 3, "No pixels to compare on \(page)")
+                for (cardChannel, barChannel) in zip(card, bar) {
+                    XCTAssertEqual(barChannel, cardChannel, accuracy: tolerance,
+                                   "The \(page) bar over \(backdrop) is \(bar), a card is \(card)")
+                }
+            }
+        }
+    }
+
     /// Real-tap regression for Proactive Settings consolidation (#2498): navigates via the normal screens without
     /// `--screenshot-x-watches`, opens People and topics on X even with X source off in fixture, opens Add person
     /// or topic, returns via Back to Proactive > Settings, and checks Usage > Edit limits and Settings search.
@@ -2482,6 +2520,25 @@ final class JarvisNavigationUITests: XCTestCase {
 
     /// The brightness of every pixel of a region of a screenshot, 0 to 1.
     private func lumas(at frame: CGRect, in shot: XCUIScreenshot) -> [Double] {
+        let pixels = pixels(at: frame, in: shot)
+        return stride(from: 0, to: pixels.count, by: 4).map { index in
+            (0.2126 * Double(pixels[index]) + 0.7152 * Double(pixels[index + 1])
+                + 0.0722 * Double(pixels[index + 2])) / 255
+        }
+    }
+
+    /// The median red, green and blue (0 to 255) of a region: its ground, since glyphs cover less than half of it.
+    private func medianColour(at frame: CGRect, in shot: XCUIScreenshot) -> [Double] {
+        let pixels = pixels(at: frame, in: shot)
+        guard !pixels.isEmpty else { return [] }
+        return (0..<3).map { channel in
+            let values = stride(from: channel, to: pixels.count, by: 4).map { pixels[$0] }.sorted()
+            return Double(values[values.count / 2])
+        }
+    }
+
+    /// The RGBA bytes of a region of a screenshot.
+    private func pixels(at frame: CGRect, in shot: XCUIScreenshot) -> [UInt8] {
         guard !frame.isEmpty, let image = shot.image.cgImage else { return [] }
         let scale = CGFloat(image.width) / shot.image.size.width
         let rect = CGRect(x: frame.minX * scale, y: frame.minY * scale,
@@ -2493,13 +2550,7 @@ final class JarvisNavigationUITests: XCTestCase {
                                       bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
         context.draw(crop, in: CGRect(x: 0, y: 0, width: width, height: height))
-        var luma = [Double]()
-        luma.reserveCapacity(width * height)
-        for index in stride(from: 0, to: pixels.count, by: 4) {
-            luma.append((0.2126 * Double(pixels[index]) + 0.7152 * Double(pixels[index + 1])
-                + 0.0722 * Double(pixels[index + 2])) / 255)
-        }
-        return luma
+        return pixels
     }
 
     // MARK: Elements
