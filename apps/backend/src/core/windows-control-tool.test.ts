@@ -6,7 +6,7 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import type { PcActPlanner } from '../pc/pc-act.js';
+import { createJevPcActPlanner, type PcActPlanner } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer } from '../pc/pc-tools.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { createPiVoiceTurns, type PiVoiceTurnLog } from '../voice/pi-voice.js';
@@ -18,7 +18,7 @@ import { coreModule } from './index.js';
 import { createJevReflexClassifier, pcAppTerminal, startWindowsVoiceFastPath, type ReflexClassifier } from './reflex.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
 import type { RegisteredTool } from './tool-registry.js';
-import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { toolCancel, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { controlWindowsTool } from './windows-control-tool.js';
 
 const baseConfig = loadConfig({
@@ -81,9 +81,14 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         readonly callTool: (
           name: string,
           payload: Record<string, unknown>,
-          overrides?: { readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean },
+          overrides?: {
+            readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean;
+            readonly signal?: AbortSignal;
+          },
         ) => Promise<{ statusCode: number; body: Record<string, unknown> }>;
         readonly getHistory: () => readonly ConversationMessage[];
+        /** The turn's own signal. Real PI tool calls carry it (pi/activation.ts grant, pi/mcp.ts inject). */
+        readonly turnSignal: AbortSignal;
       },
     ) => AsyncGenerator<string>;
     readonly extraTools?: readonly RegisteredTool[];
@@ -146,12 +151,15 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     const appBox: { current?: ReturnType<typeof buildApp> } = {};
     const piAgent: ConversationAgent = {
-      async *stream(input) {
+      async *stream(input, _authorization, turnSignal) {
         piInputs.push(input);
         const callTool = async (
           name: string,
           payload: Record<string, unknown>,
-          overrides?: { readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean },
+          overrides?: {
+            readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean;
+            readonly signal?: AbortSignal;
+          },
         ) => {
           const headers: Record<string, string> = {
             authorization: overrides?.useOwnerToken ? 'Bearer a.b.c' : `Bearer ${piAuth.dispatch.token}`,
@@ -162,15 +170,18 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           }
           const msgId = overrides?.messageId ?? input.messageId;
           if (msgId) headers['x-jarvis-message-id'] = msgId;
-          const res = await appBox.current!.inject({
+          // As the PI door does: inject alone cannot deliver a cancel once the route has read the body.
+          // `async`, because inject only dispatches when awaited.
+          const res = await toolCancel.run(overrides?.signal, async () => appBox.current!.inject({
             method: 'POST',
             url: `/tools/${name}`,
             headers,
             payload,
-          });
+            ...(overrides?.signal ? { signal: overrides.signal } : {}),
+          }));
           return { statusCode: res.statusCode, body: res.json() as Record<string, unknown> };
         };
-        yield* options.piStream(input, { callTool, getHistory: () => [...messages] });
+        yield* options.piStream(input, { callTool, getHistory: () => [...messages], turnSignal });
       },
     };
 
@@ -1397,6 +1408,87 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect((await pending).terminalStatus).not.toBe('completed');
       expect(h.pc.cancelled).toHaveLength(1);
     });
+
+    /** The real pc_act planner against a scripted Decision endpoint: one entry per step it is asked to choose. */
+    function scriptedPcAct(script: Array<Record<string, string>>): PcActPlanner {
+      return createJevPcActPlanner(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        (async () => {
+          const answers = Object.fromEntries(
+            Object.entries(script.shift() ?? {}).map(([key, value]) => [key, choice(value, 0.99)]));
+          return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as typeof fetch,
+      );
+    }
+
+    it.each(['voice', 'chat'] as const)(
+      'carries one PC journey from %s: switch app, click, type, scroll, stop and return', async (input) => {
+        const steps = [
+          { operation: 'click', target: 'element_0' }, { operation: 'done' },
+          { operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' },
+          { operation: 'scroll_down', target: 'element_0' }, { operation: 'done' },
+          { operation: 'scroll_down', target: 'element_0' },
+        ];
+        const routes = [
+          pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act'), pcDecision('pc_app_act'),
+          pcDecision('pc_app_act'), pcDecision('pc_app_act'), pcDecision('pc_app_open', 'Visual Studio Code'),
+        ];
+        const classifier = voiceClassifier((body) => routes.shift()!(body));
+        const h = pcHarness({
+          pcActPlanner: scriptedPcAct(steps),
+          ...(input === 'voice' ? { reflexClassifier: classifier } : { onDecision: (body) => routes.shift()!(body) }),
+          async *piStream(turn, { callTool, turnSignal }) {
+            if (input === 'chat') await callTool('control_windows', { request: turn.text }, { signal: turnSignal });
+            yield 'Checked.';
+          },
+        });
+        const channel = h.app.workspaceCommands.desktopPc;
+        const receipt = channel.receipt.bind(channel);
+        let hold = false;
+        vi.spyOn(channel, 'receipt').mockImplementation((...args) =>
+          !(hold && h.pc.commands.at(-1)?.command === 'uia_act') && receipt(...args));
+        const run = (text: string, signal = new AbortController().signal) => input === 'voice'
+          ? startWindowsVoiceFastPath(voiceRequest(h), classifier, text, randomUUID(),
+              { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, signal)
+          : h.sendChat(text);
+
+        for (const text of [
+          'Open Notepad', 'Click the text editor', 'Type "buy milk tomorrow" into the text editor', 'Scroll down',
+        ]) await run(text);
+
+        hold = true;
+        const stop = new AbortController();
+        const pending = run('Scroll down', stop.signal);
+        await vi.waitFor(() => expect(steps).toHaveLength(0));
+        await vi.waitFor(() => expect(h.pc.commands.at(-1)?.command).toBe('uia_act'));
+        const sent = h.pc.commands.length;
+        if (input === 'voice') stop.abort();
+        else {
+          const message = [...h.messages].reverse().find((entry) => entry.role === 'dan')!;
+          const cancelled = await h.app.inject({
+            method: 'POST', url: `/conversation/sessions/101/turns/${message.id}/cancel`,
+            headers: { authorization: 'Bearer a.b.c' },
+          });
+          expect(cancelled.json()).toEqual({ cancelled: true });
+        }
+        // Well inside the PC command timeout, which also cancels and would otherwise look like a working Stop.
+        await vi.waitFor(() => expect(h.pc.cancelled).toHaveLength(1), { timeout: 5_000 });
+        const stopped = await pending;
+        if (input === 'voice') expect(stopped).toMatchObject({ terminalStatus: 'unverified' });
+        expect(h.pc.commands).toHaveLength(sent);
+
+        hold = false;
+        await run('Go back to Visual Studio Code');
+
+        expect(h.pc.commands
+          .filter(({ command }) => command === 'open_app' || command === 'uia_act')
+          .map(({ command, arguments: args }) => [command, args.action ?? args.app]))
+          .toEqual([
+            ['open_app', 'Notepad'], ['uia_act', 'click'], ['uia_act', 'type'], ['uia_act', 'scroll_down'],
+            ['uia_act', 'scroll_down'], ['open_app', 'Visual Studio Code'],
+          ]);
+        expect(h.pc.typed).toEqual(['buy milk tomorrow']);
+      });
 
     it('does not tell Dan an app opened when Windows left it behind', () => {
       expect(pcAppTerminal('pc_open', 'ok', { launched: true, inFront: false, app: 'Notepad' }))
