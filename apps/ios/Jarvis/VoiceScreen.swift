@@ -104,7 +104,8 @@ struct VoiceScreenView: View {
                         isTypedFocused: $typedFocused,
                         showsPlus: $showsPlus,
                         expandedWindow: $expandedWindow,
-                        onEnd: endVoice
+                        onEnd: endVoice,
+                        isOnPicture: showsFullScreenVideo
                     )
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
                     // Whatever of the footer the keyboard covers, so Send and the field are never under it.
@@ -124,7 +125,6 @@ struct VoiceScreenView: View {
                         bottomClearance: controlsTopClearance(insets: insets, size: size),
                         position: $previewPosition,
                         pictureAspect: $previewAspect,
-                        // The expanded video's slot is hidden while the keyboard is up.
                         onExpand: {
                             typedFocused = false
                             videoExpanded = true
@@ -134,6 +134,14 @@ struct VoiceScreenView: View {
                         onHidePreview: hideVideoPreview
                     )
                     .transition(videoTransition)
+                }
+                if showsFullScreenVideo {
+                    fullScreenVideoControls
+                        .frame(
+                            height: max(0, size.height - controlsTopClearance(insets: insets, size: size)),
+                            alignment: .bottom
+                        )
+                        .transition(.opacity)
                 }
                 // Above the preview, which can be dragged over the sheet's place.
                 if showsPlus && model.callModel != .live {
@@ -147,6 +155,22 @@ struct VoiceScreenView: View {
             .jarvisAnimation(VoiceDesign.fadeAnimation, value: packed)
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.sharedPhoto != nil)
+        }
+        // Resolve the stage separately from the call lifecycle and presentation modifiers on the phone stack.
+        .jarvisTypeBoundary()
+        // Behind the stage and footer, and out to the screen's edges. The camera belongs to the call, not to this view.
+        .background {
+            Group {
+                if showsFullScreenVideo {
+                    VoiceFullScreenVideo(
+                        session: model.camera?.session,
+                        feed: model.liveCameraPreviewFeed,
+                        isPaused: model.isCameraInterrupted
+                    )
+                    .transition(.opacity)
+                }
+            }
+            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
         }
         .toolbar(.hidden, for: .navigationBar)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
@@ -312,11 +336,12 @@ struct VoiceScreenView: View {
     ) -> some View {
         ZStack(alignment: .top) {
             column(layout: layout, size: size)
+                .modifier(VoiceStageHidden(isHidden: showsFullScreenVideo))
             keyboardDismissLayer
             windowLayer(layout: fitted, size: size, insets: insets)
-                .modifier(VoiceStageHidden(isHidden: hidesWindows))
+                .modifier(VoiceStageHidden(isHidden: hidesWindows || showsFullScreenVideo))
             videoWindowLayer(layout: fitted)
-                .modifier(VoiceStageHidden(isHidden: hidesWindows))
+                .modifier(VoiceStageHidden(isHidden: hidesWindows || showsFullScreenVideo))
         }
     }
 
@@ -346,16 +371,80 @@ struct VoiceScreenView: View {
 
     private var videoMode: VoiceVideoMode {
         if model.showsConnectionRecovery { return .none }
+        // A call that ended or failed keeps its message and Start voice again in view, with the preview small.
+        let running: VoiceVideoMode = videoExpanded && !isError ? .expanded : .small
         // A Live call shows the video it is sending, unless Dan put it away. Its camera notes are the source notice.
         if model.callModel == .live {
             guard model.liveCameraPreviewFeed != nil, !model.isLivePreviewHidden else { return .none }
-            return videoExpanded ? .expanded : .small
+            return running
         }
         if model.isCameraStarting { return .starting }
         if model.cameraPermissionDenied { return .refused }
         if model.cameraUnavailable { return .unavailable }
-        if model.isCameraEnabled { return videoExpanded ? .expanded : .small }
+        if model.isCameraEnabled { return running }
         return .none
+    }
+
+    private var showsFullScreenVideo: Bool { videoMode == .expanded }
+
+    private var fullScreenVideoControls: VoiceFullScreenVideoControls {
+        VoiceFullScreenVideoControls(
+            status: AnyView(fullScreenVideoStatus),
+            notices: AnyView(fullScreenVideoNotices),
+            canSwitch: canSwitchVideo,
+            hasTorch: model.hasTorch,
+            isTorchOn: model.isTorchOn,
+            isTyping: typedFocused,
+            onDismissKeyboard: { typedFocused = false },
+            onSwitch: switchVideo,
+            onTorch: { model.toggleTorch() },
+            onMinimize: { videoExpanded = false },
+            onStop: stopVideo,
+            onHidePreview: hideVideoPreview
+        )
+    }
+
+    private var fullScreenVideoStatus: some View {
+        stateLine(cameraNote: model.isCameraInterrupted ? voice(.videoPaused) : nil, isOnPicture: true)
+            .jarvisTypeBoundary()
+    }
+
+    /// The captions, when CC is on, and whatever the call has to say. The stage under the video draws neither.
+    private var fullScreenVideoNotices: some View {
+        VStack(spacing: theme.spacing.small) {
+            if model.isCaptionsEnabled && model.captionEntries.contains(where: {
+                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) {
+                VoiceCaptionsView(
+                    model: model,
+                    isCompactForWindow: true,
+                    compactMinHeight: CGFloat(compactCaptionsMinimumHeight)
+                )
+                .frame(height: CGFloat(compactCaptionsMinimumHeight))
+                .padding(.horizontal, VoiceDesign.messagePaddingX)
+                .padding(.top, VoiceDesign.columnGap)
+                .modifier(VoiceTextGround(isOn: true))
+            }
+            message
+        }
+        .jarvisTypeBoundary()
+    }
+
+    private func stateLine(cameraNote: String?, isOnPicture: Bool = false) -> VoiceStateLine {
+        VoiceStateLine(
+            text: stateText,
+            model: isError ? nil : model.callModelTitle,
+            detail: stateDetail,
+            sharing: model.isScreenSharing || model.liveShowsScreen ? voice(.sharingScreen) : nil,
+            cameraNote: cameraNote,
+            tone: stateTone,
+            isWaiting: !fixtureMode && (model.voiceState == .thinking || model.showsWorking),
+            live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                           isMuted: model.isMuted),
+            isWorking: !isError && model.showsWorking,
+            isAnimated: !fixtureMode,
+            isOnPicture: isOnPicture
+        )
     }
 
     private var canSwitchVideo: Bool {
@@ -384,11 +473,11 @@ struct VoiceScreenView: View {
         return { model.hideLivePreview() }
     }
 
-    /// The expanded video and the starting, refused and unavailable messages stand in the window slot.
+    /// The starting, refused and unavailable camera messages stand in the window slot.
     private var showsVideoWindow: Bool {
         switch videoMode {
-        case .expanded, .starting, .refused, .unavailable: true
-        case .none, .small: false
+        case .starting, .refused, .unavailable: true
+        case .none, .small, .expanded: false
         }
     }
 
@@ -406,20 +495,6 @@ struct VoiceScreenView: View {
         if showsVideoWindow || photoWindowData != nil {
             Group {
                 switch videoMode {
-                case .expanded:
-                    VoiceVideoFrame(
-                        session: model.camera?.session,
-                        feed: model.liveCameraPreviewFeed,
-                        isPaused: model.isCameraInterrupted,
-                        canSwitch: canSwitchVideo,
-                        hasTorch: model.hasTorch,
-                        isTorchOn: model.isTorchOn,
-                        onSwitch: switchVideo,
-                        onTorch: { model.toggleTorch() },
-                        onSmaller: { videoExpanded = false },
-                        onStop: stopVideo,
-                        onHidePreview: hideVideoPreview
-                    )
                 case .starting, .refused, .unavailable:
                     VoiceVideoMessageFrame(
                         mode: videoMode,
@@ -430,7 +505,7 @@ struct VoiceScreenView: View {
                             Task { await model.startCamera() }
                         }
                     )
-                case .none, .small:
+                case .none, .small, .expanded:
                     if let photo = photoWindowData {
                         VoicePhotoWindow(photo: photo, isSent: model.photoIsSent, onClose: { model.closePhoto() })
                     }
@@ -447,7 +522,7 @@ struct VoiceScreenView: View {
     /// The orb holds still while something covers it: an expanded window or the camera screen. A window that
     /// dims it leaves it moving.
     private var orbIsPaused: Bool {
-        isCovered || expandedWindow || showsCameraScreen
+        isCovered || expandedWindow || showsCameraScreen || showsFullScreenVideo
     }
 
     private func voice(_ key: JarvisVoiceLocalizationKey) -> String {
@@ -561,19 +636,9 @@ struct VoiceScreenView: View {
             // The state line, captions and any message keep the standard gap, so a large caption never touches the
             // state line (#2449).
             VStack(spacing: theme.spacing.medium) {
-                VoiceStateLine(
-                    text: stateText,
-                    model: isError ? nil : model.callModelTitle,
-                    detail: stateDetail,
-                    sharing: model.isScreenSharing || model.liveShowsScreen ? voice(.sharingScreen) : nil,
+                stateLine(
                     cameraNote: model.isCameraEnabled || model.isCameraStarting || model.liveShowsCamera
-                        ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
-                    tone: stateTone,
-                    isWaiting: !fixtureMode && (model.voiceState == .thinking || model.showsWorking),
-                    live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
-                                                                   isMuted: model.isMuted),
-                    isWorking: !isError && model.showsWorking,
-                    isAnimated: !fixtureMode
+                        ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil
                 )
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stateLineHeight = $0 }
                 .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
@@ -584,7 +649,8 @@ struct VoiceScreenView: View {
                     action: minimizeVoice
                 ))
 
-                if showsCaptionsArea && layout.showsCaptions {
+                // Over the full screen video the captions and messages are drawn there, never twice.
+                if showsCaptionsArea && layout.showsCaptions && !showsFullScreenVideo {
                     VoiceCaptionsView(
                         model: model,
                         isCompactForWindow: windowPresent || keyboardTop != nil,
@@ -594,7 +660,7 @@ struct VoiceScreenView: View {
                         .transition(.opacity)
                 }
 
-                message
+                if !showsFullScreenVideo { message }
             }
         }
         .padding(.top, VoiceDesign.columnTopInset)
@@ -871,9 +937,14 @@ private struct VoiceLiveAdditions: ViewModifier {
     @Binding var videoExpanded: Bool
 
     func body(content: Content) -> some View {
-        content.onChange(of: model.liveCameraPreviewFeed != nil) { _, shown in
-            if !shown { videoExpanded = false }
-        }
+        content
+            .onChange(of: model.liveCameraPreviewFeed != nil) { _, shown in
+                if !shown { videoExpanded = false }
+            }
+            // Show preview brings the small tile back, not the full screen.
+            .onChange(of: model.isLivePreviewHidden) { _, hidden in
+                if hidden { videoExpanded = false }
+            }
     }
 }
 
