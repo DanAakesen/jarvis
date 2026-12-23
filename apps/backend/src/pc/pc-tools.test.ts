@@ -698,6 +698,8 @@ describe('a pc_act run keeps to the window it started in', () => {
       title: 'Notes', url: 'https://example.com/', unreadable: false, bindsReads: false, holdsFocus: false, refusesFocus: false,
       // The tab an open receipt names; unset, the PC app is one that names none.
       tab: undefined as string | undefined,
+      // Chrome had shown no window when the page was opened; or an app open left it in the background.
+      noWindow: false, background: false,
     };
     const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void; focus?: () => void } = {};
     const lateReceipts: (() => void)[] = [];
@@ -726,9 +728,11 @@ describe('a pc_act run keeps to the window it started in', () => {
       }
       if (command === 'open_app') {
         const app = front.application === 'chrome' ? 'Google Chrome' : 'Codex';
-        return { opened: true, app, windowId: front.windowId, ...named };
+        return { opened: true, app, windowId: front.windowId, ...named, ...(front.background ? { foreground: false } : {}) };
       }
-      if (command === 'open_url') return { opened: true, ...(front.tab ? { ...named, windowId: front.windowId } : {}) };
+      if (command === 'open_url') {
+        return { opened: true, ...(front.tab ? { ...named, ...(front.noWindow ? {} : { windowId: front.windowId }) } : {}) };
+      }
       if (command === 'window_capture') return { ...capture(), application: front.application };
       if (command === 'uia_snapshot') {
         const snapshot = {
@@ -773,7 +777,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       };
     };
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never });
-    const call = (name: string, input: unknown = {}, signal = live()) => withConfirmationTurn('301', () =>
+    const call = (name: string, input: unknown = {}, signal = live(), turnId = '301') => withConfirmationTurn(turnId, () =>
       tools.find((entry) => entry.name === name)!.execute(input, request, signal) as Promise<unknown>);
     const run = () => call('pc_act', { goal: 'Click the note' });
     const named = async () => {
@@ -1013,6 +1017,84 @@ describe('a pc_act run keeps to the window it started in', () => {
 
     const followUp: PcTurn = { target: { ...turn.used!, windowId, carried: true } };
     await rejection(pcTurn.run(followUp, () => pc.call('pc_act', { goal: 'Type "hello"' })));
+    expect(pc.inputs()).toBe(0);
+  });
+
+  // No window yet: the PC app has shown none this session either.
+  it('types only into the opened tab when Chrome showed no window in time, through a redirect', async () => {
+    const pc = scripted('type', 'done');
+    Object.assign(pc.front, { application: 'chrome', tab: 'tab-1', noWindow: true });
+    const turn: PcTurn = {};
+    const used: PcWindowUse = { windowId: randomUUID() };
+    await pcTurn.run(turn, async () => {
+      await pcUsedWindow.run(used, () => pc.call('pc_open', { target: 'url', value: 'https://example.com/' }));
+      expect(used).toEqual({ document: { tabId: 'tab-1' } });
+      const windowId = randomUUID();
+      // Dan's own window comes to the front before Chrome's does.
+      Object.assign(pc.front, { application: 'Notepad', windowId });
+      await rejection(pc.call('pc_act', { goal: 'Type "hello"' }));
+      Object.assign(pc.front, { application: 'chrome', windowId: randomUUID(), tabs: ['tab-2'] });
+      expect((await rejection(pc.call('pc_act', { goal: 'Type "hello"' }))).message).toContain('another tab or document');
+      expect(pc.inputs()).toBe(0);
+      expect(turn.used).toEqual({ document: { tabId: 'tab-1' } });
+
+      Object.assign(pc.front, { tabs: ['tab-1'], url: 'https://example.com/signed-in' });
+      await pc.call('pc_active_window');
+      expect(turn.used).toEqual({ document: { tabId: 'tab-1' } });
+      expect(await pc.call('pc_act', { goal: 'Type "hello"' })).toMatchObject({ status: 'completed' });
+    });
+    expect(pc.inputs()).toBe(1);
+    expect(turn.used).toEqual(
+      { windowId: pc.front.windowId, document: { tabId: 'tab-1', url: 'https://example.com/signed-in' } });
+  });
+
+  // An extension Chrome has not reloaded opens the page once and names no tab.
+  it.each([false, true])(
+    'types nothing after an unnamed page until Dan has it switched to (no window yet: %s)', async (noWindow) => {
+      // The first 'type' is the follow-up's: planned, then refused.
+      const pc = scripted('type', 'type', 'done', 'type', 'done');
+      Object.assign(pc.front, { application: 'chrome', windowId: randomUUID(), tab: 'unknown', noWindow });
+      await pc.named();
+      const turn: PcTurn = {};
+      await pcTurn.run(turn, async () => {
+        await pc.call('pc_open', { target: 'url', value: 'https://example.com/' });
+        pc.front.tabs = ['tab-2'];
+        await rejection(pc.call('pc_act', { goal: 'Type "hello"' }));
+      });
+      expect(turn.used).toEqual(
+        { ...(noWindow ? {} : { windowId: pc.front.windowId }), document: { unverified: true } });
+
+      const followUp: PcTurn = { target: { document: turn.used!.document!, carried: true } };
+      await rejection(pcTurn.run(followUp, () => pc.call('pc_act', { goal: 'Type "hello"' })));
+      expect(pc.inputs()).toBe(0);
+
+      // A new command types wherever Dan is, and naming the window again lifts the hold.
+      await pc.call('pc_act', { goal: 'Type "hello"' }, live(), '302');
+      expect(pc.inputs()).toBe(1);
+      pc.front.tab = 'tab-2';
+      await pcTurn.run(turn, async () => {
+        await pc.call('pc_open', { target: 'window', value: 'Notes' });
+        expect(await pc.call('pc_act', { goal: 'Type "hello"' })).toMatchObject({ status: 'completed' });
+      });
+      expect(pc.inputs()).toBe(2);
+    });
+
+  it('types nothing into a Chrome left in the background, in the same request or a follow-up', async () => {
+    const pc = scripted('type', 'type');
+    const windowId = randomUUID();
+    Object.assign(pc.front, { application: 'chrome', windowId, tab: 'unknown', background: true });
+    await pc.named();
+    const turn: PcTurn = {};
+    await pcTurn.run(turn, async () => {
+      const opened = await pc.call('pc_open', { target: 'app', value: 'Google Chrome' });
+      expect(opened).toEqual({ launched: true, inFront: false, app: 'Google Chrome', windowId });
+      expect((await rejection(pc.call('pc_act', { goal: 'Type "hello"' }))).message).toContain('not confirmed in front');
+    });
+    expect(turn.used).toEqual({ windowId, document: { unverified: true } });
+
+    const followUp: PcTurn = { target: { ...turn.used!, windowId, carried: true } };
+    expect((await rejection(pcTurn.run(followUp, () => pc.call('pc_act', { goal: 'Type "hello"' })))).message)
+      .toContain('another tab or document');
     expect(pc.inputs()).toBe(0);
   });
 

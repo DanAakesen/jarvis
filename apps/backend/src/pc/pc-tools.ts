@@ -64,7 +64,9 @@ const maxTurnTargets = 100;
 // the receipt named no tab; it holds follow-ups only, and the opening turn goes on with the window.
 type TurnTarget =
   | { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument }
-  // `held`: what the turn was on before an open that was refused, which it stays on.
+  // A tab an open receipt named before Chrome showed a window for it.
+  | { windowId?: undefined; document: PcDocument; carried?: true; shown?: undefined }
+  // `held`: what the turn was on before an open that was refused, or an opened page whose tab could not be proven.
   | { unconfirmed: true; held?: PcWindowUse }
   | { unnamed: true };
 /**
@@ -95,7 +97,7 @@ function heldWindow(target: TurnTarget | undefined): PcWindowUse {
   if (!target || 'unnamed' in target) return {};
   if ('unconfirmed' in target) return { ...target.held };
   const document = target.document ?? target.shown;
-  return { windowId: target.windowId, ...(document ? { document } : {}) };
+  return { ...(target.windowId ? { windowId: target.windowId } : {}), ...(document ? { document } : {}) };
 }
 
 function markActed(): void {
@@ -526,17 +528,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       recordUse(use, kept);
       markActed();
       const used = pcUsedWindow.getStore();
-      if (used && kept.windowId) {
-        used.windowId = kept.windowId;
-        // A new target: whatever tab or document was used before it no longer applies.
-        delete used.document;
-        if (kept.document) used.document = kept.document;
-      }
+      // A new target: whatever window, tab or document was used before it no longer applies.
+      if (kept.windowId || kept.document) recordUse(used, kept);
       // Only an app open or a window switch can land in a Chrome window that was already showing tabs. A receipt
       // without a tab is from an older PC app, so the tab is looked up now.
       const mayBeChrome = result.activated === true ||
         (typeof result.app === 'string' && /chrom(?:e|ium)/iu.test(result.app));
-      if (tab === undefined && 'windowId' in opened && mayBeChrome && result.inFront !== false && pc.namesWindows()) {
+      if (tab === undefined && 'windowId' in opened && opened.windowId && mayBeChrome && result.inFront !== false &&
+          pc.namesWindows()) {
         const shown = await readShownTab(pc, opened.windowId, signal, logger);
         if (shown && targets.get() === opened) {
           opened.shown = shown;
@@ -610,8 +609,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const after = await read();
           if (after.application !== before.application || typeof result.title !== 'string')
             throw new ToolRefusal('The foreground Windows application cannot be verified.');
-          if (use && isWindowId(result.windowId) &&
-              (!held.windowId || (held.windowId === result.windowId && !held.document))) {
+          if (use && isWindowId(result.windowId) && !held.document &&
+              (!held.windowId || held.windowId === result.windowId)) {
             const [first, last] = tabs;
             if (after.application !== 'chrome') {
               Object.assign(use, { windowId: result.windowId, document: { title: documentTitle(result.title) } });
@@ -781,7 +780,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
-          const held = target && 'windowId' in target ? target : undefined;
+          const held = target && ('windowId' in target || 'document' in target) ? target : undefined;
           // A tab without a url is the one an open receipt named; no run has started there.
           const started = held?.document !== undefined &&
             !('tabId' in held.document && held.document.url === undefined);
@@ -804,7 +803,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const recordKept = (): void => {
             const kept = heldWindow(targets.get());
             recordUse(use, kept);
-            if (kept.windowId) recordUse(pcUsedWindow.getStore(), kept);
+            if (kept.windowId || kept.document) recordUse(pcUsedWindow.getStore(), kept);
           };
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
@@ -1072,7 +1071,7 @@ async function readWindowsObservation(
 function guardedPcActBridge(
   pc: PcDispatcher,
   logger: PcTimingLogger,
-  target?: { windowId: string; document?: PcDocument },
+  target?: { windowId?: string | undefined; document?: PcDocument },
   moved = openedWindowMoved,
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
@@ -1433,17 +1432,21 @@ function createTurnTargets() {
 }
 
 function openedTarget(result: Record<string, unknown>, tab: string | undefined, page: boolean): TurnTarget {
-  // Only a window id proves where follow-on input would land: the PC reads that window only while it is in front.
-  if (isWindowId(result.windowId)) {
-    const { windowId } = result;
-    // 'none': not a Chrome window. Undefined: an older PC app, which cannot name a tab.
-    if (tab === undefined || tab === 'none') return { windowId };
-    if (tab !== 'unknown') return { windowId, document: { tabId: tab } };
-    // Nothing shows which tab it is. A page is then not confirmed; a window is still the one this request named.
+  // A window id or a tab id proves where follow-on input would land; either is checked again before input.
+  const windowId = isWindowId(result.windowId) ? result.windowId : undefined;
+  // Nothing shows which tab it is. A window in front is still the one this request named; a page, or a window left
+  // in the background, is not confirmed, and a follow-up is held to it without typing.
+  if (tab === 'unknown') {
     const unverified: PcDocument = { unverified: true };
-    return page ? { unconfirmed: true, held: { windowId, document: unverified } } : { windowId, shown: unverified };
+    return windowId && !page && result.inFront !== false
+      ? { windowId, shown: unverified }
+      : { unconfirmed: true, held: { ...(windowId ? { windowId } : {}), document: unverified } };
   }
-  // Known not to be in front; otherwise the open just names no window, as a page open or an older PC app does.
+  // 'none': not a Chrome window. Undefined: an older PC app, which cannot name a tab.
+  const document: PcDocument | undefined = tab && tab !== 'none' ? { tabId: tab } : undefined;
+  if (windowId) return { windowId, ...(document ? { document } : {}) };
+  if (document) return { document };
+  // Known not to be in front; otherwise the open just names no window, as an older PC app does.
   return result.inFront === false ? { unconfirmed: true } : { unnamed: true };
 }
 
@@ -1540,8 +1543,8 @@ function handleAppOpen(result: Record<string, unknown>): Record<string, unknown>
   }
   if (result.foreground === false) {
     // The app started or was found, but Windows did not put it in front: that is not "opened".
-    const { app, windowId } = result;
-    return { launched: true, inFront: false, app, ...(windowId ? { windowId } : {}) };
+    const { app, windowId, tab } = result;
+    return { launched: true, inFront: false, app, ...(windowId ? { windowId } : {}), ...(tab ? { tab } : {}) };
   }
   // An older PC app answers as soon as it has asked Windows to start the app, and names no window.
   if (result.opened === true && !isWindowId(result.windowId)) return { launched: true, verified: false, app: result.app };
