@@ -15,6 +15,8 @@ import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './br
 import {
   homeHealthFromProgress, homeHealthSource, type HomeHealth, type HomeHealthProgress, type HomeHealthWeek,
 } from './health.js';
+import { composeHomeHealth } from './health-composition.js';
+import { nutritionTargetKey } from '../health/nutrition/targets.js';
 import type { ProactiveSettings } from '../proactive/types.js';
 import { homeBriefingInstructionLimit } from './instructions.js';
 
@@ -523,11 +525,11 @@ describe('observed source text', () => {
     await f.situation.observe('health', health('{"recordedWorkouts":1}', 'training:workouts:2026-07-14'), signal);
     const offered = candidates(await f.create(f.situation, async () => today).plan(signal));
     expect(offeredHealth(offered)).toEqual({
-      calories: 'About 650 calories left today after the planned deficit, from 2 logged meals.',
-      protein: 'About 60 g protein still missing today, from 2 logged meals.',
-      steps: 'At least 4,000 steps so far today, target 8,000.',
+      calories: '662 calories left today after the planned deficit, from 2 logged meals.',
+      protein: '58 g protein still missing today, from 2 logged meals.',
+      steps: '4,730 steps recorded so far today, target 8,000.',
       sleep: 'Slept 6 h 10 min last night.',
-      workouts: '1 workout today: Push (chest; about 320 active calories).',
+      workouts: '1 workout today: Push (chest; 318 active calories).',
     });
     expect(offered.map((c: { source: string }) => c.source)).toContain('mail');
     expect(offered.filter((c: { label: string }) => c.label === 'training · progress')).toEqual([]);
@@ -559,17 +561,49 @@ describe('observed source text', () => {
     const plan = await service.plan(signal);
     expect(plan.kind).toBe('run');
     if (plan.kind !== 'run') return;
-    const item = { headline: 'Room for a solid dinner', body: 'About 650 calories and 60 g protein are left after Push.',
+    const item = { headline: 'Room for a solid dinner', body: '662 calories and 58 g protein are left after Push.',
       highlights: ['protein'], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
       refIds: [healthRef('calories'), healthRef('protein')] };
     expect(plan.assessment.stage({ items: [{ ...item, highlights: ['60 g'] }] })).toBe(false);
     expect(plan.assessment.stage({ items: [{ ...item, refIds: [healthRef('unknown')] }] })).toBe(false);
     expect(plan.assessment.stage({ items: [item] })).toBe(true);
     expect(await plan.assessment.publish(signal)).toBe('published');
+    // A small move keeps the item, which says when its figures were right.
     figures = { ...today, caloriesLeft: 640, steps: { count: 9_000 } };
-    expect((await service.read(signal)).items).toHaveLength(1);
+    expect((await service.read(signal)).items.map(i => i.body))
+      .toEqual(['662 calories and 58 g protein are left after Push. As of 07:30.']);
     figures = { ...today, mealsLogged: 3, caloriesLeft: 150, proteinLeftGrams: 10 };
     expect((await service.read(signal)).items.map(i => i.headline)).toEqual(["Today's calorie budget"]);
+  });
+
+  it('dates numbered model copy without letting the mark undo a removal or outlive a figure it cannot date', async () => {
+    const f = await quietDay('');
+    let figures = today;
+    const service = f.create(f.situation, async () => figures);
+    const draft = (body: string) => ({ headline: 'Room for a solid dinner', body, highlights: ['dinner'],
+      expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal', refIds: [healthRef('calories')] });
+    const assess = async (body: string) => {
+      await service.refresh(signal);
+      const plan = await service.plan(signal);
+      if (plan.kind !== 'run') throw new Error(`expected a run, got ${plan.kind}`);
+      const accepted = plan.assessment.stage({ items: [draft(body)] });
+      if (accepted) await plan.assessment.publish(signal);
+      return accepted;
+    };
+    const long = `662 calories are left. ${'a'.repeat(370)}`;
+    expect(await assess(long)).toBe(true);
+    expect((await service.read(signal)).items[0]!.body).toBe(long);
+    figures = { ...today, caloriesLeft: 661 };
+    expect((await service.read(signal)).items[0]!.body).toContain('661 calories left today');
+
+    figures = today;
+    f.set('2026-07-14T06:00:00Z');
+    expect(await assess('662 calories are left.')).toBe(true);
+    const [item] = (await service.read(signal)).items;
+    expect(item!.body).toBe('662 calories are left. As of 08:00.');
+    await service.feedback(item!.id, { expectedRevision: item!.revision, action: 'dismiss' }, signal);
+    f.set('2026-07-14T06:30:00Z');
+    expect(await assess('662 calories are left.')).toBe(false);
   });
 
   const quietFeed = async (read: () => Promise<HomeHealth | null>) => {
@@ -587,9 +621,9 @@ describe('observed source text', () => {
     const feed = await service.read(signal);
     expect(feed.state).toBe('ready');
     expect(feed.items).toMatchObject([{ headline: "Today's calorie budget", highlights: ['calorie budget'], feedback: null,
-      body: 'About 650 calories left today after the planned deficit, from 2 logged meals. ' +
-        'About 60 g protein still missing today. 1 workout today: Push (chest; about 320 active calories). ' +
-        'Slept 6 h 10 min last night. At least 4,000 steps so far today, target 8,000.',
+      body: '662 calories left today after the planned deficit, from 2 logged meals. ' +
+        '58 g protein still missing today. 1 workout today: Push (chest; 318 active calories). ' +
+        'Slept 6 h 10 min last night. 4,730 steps recorded so far today, target 8,000.',
       expiresAt: '2026-07-14T22:00:00.000Z' }]);
     expect(await service.resolve({ id: feed.items[0]!.id, revision: feed.items[0]!.revision }, signal))
       .toMatchObject({ headline: "Today's calorie budget" });
@@ -647,7 +681,8 @@ describe('observed source text', () => {
       today: '2026-07-14',
       days: [{ date: '2026-07-14', mealsLogged: 2, steps: null, sleepHours: 6.5 }],
       todayBudget: { kcal: { remainingKcal: null }, protein: { state: 'partial', remainingGrams: 40 } },
-      todayBurn: { restingKcal: null, activeKcal: 410, totalKcal: null },
+      todayBurn: { restingKcal: null, activeKcal: 410, totalKcal: null,
+        restingAsOf: '2026-07-14T04:00:00Z', activeAsOf: '2026-07-14T09:00:00Z' },
       targets: { steps: 8_000, sleepHours: 7.25 },
       training: { current: { sessions: [
         { date: '2026-07-14', name: 'chest, triceps', muscleGroups: ['chest', 'triceps'], activeKcal: null },
@@ -657,7 +692,7 @@ describe('observed source text', () => {
     expect(homeHealthFromProgress(progress)).toEqual({
       date: '2026-07-14', mealsLogged: 2, caloriesLeft: null, proteinLeftGrams: 40, proteinPartial: true, steps: null,
       sleep: { date: '2026-07-14', minutes: 390, targetMinutes: 435 },
-      burn: { restingKcal: null, activeKcal: 410, totalKcal: null },
+      burn: { restingKcal: null, activeKcal: 410, totalKcal: null, asOf: '2026-07-14T09:00:00.000Z' },
       workouts: [{ name: 'chest, triceps', muscles: [], caloriesBurned: null }],
     });
   });
@@ -667,8 +702,8 @@ describe('observed source text', () => {
       const { service } = await quietFeed(async () => ({ date: '2026-07-14', burn: { restingKcal, activeKcal, totalKcal } }));
       return (await service.read(signal)).items[0]?.body;
     };
-    expect(await burned(1_420, 465, 1_885)).toBe('At least 1,800 calories burned so far today, workouts included.');
-    expect(await burned(null, 465, null)).toBe('At least 400 active calories burned so far today; the total is not known.');
+    expect(await burned(1_420, 465, 1_885)).toBe('1,885 calories burned so far today, workouts included.');
+    expect(await burned(null, 465, null)).toBe('465 active calories burned so far today; the total is not known.');
     expect(await burned(1_420, null, null)).toBeUndefined();
     expect(await burned(null, null, null)).toBeUndefined();
   });
@@ -677,7 +712,7 @@ describe('observed source text', () => {
     const progress: HomeHealthProgress = {
       today: '2026-07-14', days: [],
       todayBudget: { kcal: { remainingKcal: null }, protein: { state: 'unknown', remainingGrams: null } },
-      todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null },
+      todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null, restingAsOf: null, activeAsOf: null },
       targets: { steps: null, sleepHours: null }, training: { current: { sessions: [] } },
     };
     const fact = (key: string, comparison: HomeHealthWeek['facts'][number]['comparison'], current: number | null,
@@ -716,22 +751,82 @@ describe('observed source text', () => {
       read: async () => ({
         today: '2026-07-14', days: [{ date: '2026-07-14', mealsLogged: 2, steps: 6_300, sleepHours: 6 }],
         todayBudget: { kcal: { remainingKcal: goals.kcal }, protein: { state: 'known', remainingGrams: goals.protein } },
-        todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null },
+        todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null, restingAsOf: null, activeAsOf: null },
         targets: { steps: goals.steps, sleepHours: goals.sleep }, training: { current: { sessions: [] } },
       }),
       weeklyAssessment: async () => ({ facts: [] }),
     });
     const { service } = await quietFeed(() => source(signal));
     const body = async () => (await service.read(signal)).items[0]!.body;
-    expect(await body()).toBe('About 400 calories left today after the planned deficit, from 2 logged meals. ' +
-      'About 85 g protein still missing today. Slept 6 h 0 min last night, target 8 h 30 min. ' +
-      'At least 6,000 steps so far today, target 11,500.');
+    expect(await body()).toBe('400 calories left today after the planned deficit, from 2 logged meals. ' +
+      '85 g protein still missing today. Slept 6 h 0 min last night, target 8 h 30 min. ' +
+      '6,300 steps recorded so far today, target 11,500.');
     goals = { steps: 13_000, sleep: 7.25, kcal: -150, protein: -5 };
-    expect(await body()).toBe("About 150 calories over today's budget after the planned deficit, from 2 logged meals. " +
+    expect(await body()).toBe("150 calories over today's budget after the planned deficit, from 2 logged meals. " +
       'Protein target reached today. Slept 6 h 0 min last night, target 7 h 15 min. ' +
-      'At least 6,000 steps so far today, target 13,000.');
+      '6,300 steps recorded so far today, target 13,000.');
     goals = { steps: null, sleep: null, kcal: null, protein: null };
     expect(await body()).toBe('Slept 6 h 0 min last night.');
+  });
+
+  // Production's wiring over fake SQL: the real Health service reads stored rows and Home builds its card from them.
+  const sqlDay = (rows: { metrics?: [string, number][]; meal?: boolean; fail?: boolean }) => {
+    const query = vi.fn(async (command: string) => {
+      if (rows.fail) throw new Error('fixture');
+      if (command.includes('dbo.settings')) return { recordset: ([['deficitKcal', 500], ['restingKcal', 2_100],
+        ['proteinGrams', 160]] as const).map(([field, value]) =>
+        ({ key: nutritionTargetKey(owner, field), value: String(value), updated_at: null })) };
+      if (command.includes('daily.training_targets')) return { recordset: [] };
+      const metrics = (rows.metrics ?? []).map(([metric_name, value]) => ({ metric_name, metric_date: '2026-07-14',
+        unit: 'kcal', value, sample_count: 1, start_at: '2026-07-13T22:00:00Z', end_at: '2026-07-14T05:00:00Z',
+        ingestion_id: 'ios-fixture', updated_at: '2026-07-14T05:10:00Z', merged: 'true' }));
+      const meals = rows.meal
+        ? [{ day: '2026-07-14', energy_kcal: 900, protein_grams: 60, deleted_at: null }] : [];
+      return { recordsets: [metrics, [], meals, [], [], [], []] };
+    });
+    const pool = { request: () => {
+      const request = { input: () => request, cancel: () => {}, query };
+      return request;
+    } } as unknown as Parameters<typeof composeHomeHealth>[1];
+    const port = (healthEnabled?: boolean) => composeHomeHealth(
+      { healthEnabled, auth: { ownerObjectId: owner } }, pool, () => '2026-07-14T05:30:00Z').health;
+    return { query, port };
+  };
+  const both: [string, number][] = [['resting_energy', 1_043.4], ['active_energy', 465.2]];
+  const cardBody = async (port: (() => Promise<HomeHealth | null>) | undefined) => {
+    const f = await quietDay('');
+    const service = f.create(f.situation, port);
+    const plan = await service.plan(signal);
+    if (plan.kind === 'run' || plan.kind === 'empty') {
+      plan.assessment.stage({ items: [] });
+      await plan.assessment.publish(signal);
+    }
+    return (await service.read(signal)).items[0]?.body;
+  };
+
+  it('reads the Health service into Home only when Health is enabled, with the service figures to the whole kcal', async () => {
+    const sql = sqlDay({ metrics: both, meal: true });
+    for (const disabled of [undefined, false]) expect(await cardBody(sql.port(disabled))).toBeUndefined();
+    expect(sql.query).not.toHaveBeenCalled();
+    // 2,100 resting target + 465.2 active - 500 deficit - 900 eaten = 1,165; 1,043.4 + 465.2 burned = 1,509.
+    expect(await cardBody(sql.port(true))).toBe(
+      '1,165 calories left today after the planned deficit, from 1 logged meal. 100 g protein still missing today. ' +
+      '1,509 calories burned so far today (as of 07:00), workouts included.');
+    expect(sql.query).toHaveBeenCalled();
+  });
+
+  it('leaves out what stored data lacks and keeps the rest of Home when the Health read fails', async () => {
+    expect(await cardBody(sqlDay({}).port(true))).toBeUndefined();
+    expect(await cardBody(sqlDay({ metrics: [['active_energy', 465.2]] }).port(true)))
+      .toBe('465 active calories burned so far today (as of 07:00); the total is not known.');
+    const failing = sqlDay({ fail: true });
+    const f = await fixture();
+    const service = f.create(f.situation, failing.port(true));
+    const assessment = (await service.prepare(await f.situation.read(signal), false, signal))!;
+    expect(assessment.stage({ items: [f.item] })).toBe(true);
+    await assessment.publish(signal);
+    expect((await service.read(signal)).items.map(i => i.headline)).toEqual([f.item.headline]);
+    expect(failing.query).toHaveBeenCalled();
   });
 
   it('keeps mail label-only and offers the newest text after a source reports again', async () => {

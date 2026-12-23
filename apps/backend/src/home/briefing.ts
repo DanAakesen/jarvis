@@ -76,7 +76,14 @@ const minute = 60_000;
 const maxAge = 24 * 60 * minute;
 export const unavailableBriefing: HomeBriefing = { state: 'unavailable', generatedAt: null, items: [] };
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
-const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + item.body));
+// A stored item keeps its figures while they move a little, so it says when they were right. The mark is display only.
+const asOfMark = / As of \d{2}:\d{2}\.$/u;
+const unmarked = (body: string) => body.replace(asOfMark, '');
+const dated = (body: string, at: Date) => {
+  const next = `${unmarked(body)} As of ${localTimeLabel(at)}.`;
+  return /\d/u.test(body) && next.length <= 400 ? next : body;
+};
+const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + unmarked(item.body)));
 // One card per day: a removal or a vote holds while its figures move.
 const healthCardId = (day: string) => `${homeHealthRefPrefix}${day}`;
 const healthRemoved = (day: string) => {
@@ -90,7 +97,7 @@ const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:fr
 const evidenceKey = (stamps: string[]) => digest([...stamps].sort());
 const identity = (entry: Entry) => digest([copyKey(entry.item), evidenceKey(entry.stamps), entry.scope, entry.category]);
 const dismissalFor = (entry: Entry) => ({
-  copy: copyKey(entry.item), evidence: digest([evidenceKey(entry.stamps), normalizeEvidence(entry.item.body)]),
+  copy: copyKey(entry.item), evidence: digest([evidenceKey(entry.stamps), normalizeEvidence(unmarked(entry.item.body))]),
 });
 const suppressed = (state: Document, entry: Entry) => {
   const key = dismissalFor(entry);
@@ -238,7 +245,9 @@ function stampsFor(
     const figure = health.get(id);
     if (figure) {
       if (glance.some(value => /\d/u.test(value))) return;
-      stamps.push(digest([id, figure.text]));
+      // Numbers without room for their "as of" mark must not outlive the exact figure.
+      const undated = /\d/u.test(item.body) && !asOfMark.test(item.body);
+      stamps.push(digest([id, undated ? figure.text : figure.material]));
       continue;
     }
     const ref = state.refs.find(r => r.id === id);
@@ -417,7 +426,9 @@ export function createHomeBriefing(options: Options) {
           if (!item.success) return false;
           // Catch pasted correspondence in the supplied wake without reading or retaining another copy of a mailbox.
           if (evidence.matches(copy.headline, copy.body)) return false;
-          const data = { item: item.data, refIds, category, scope };
+          const shown = refIds.some(id => snap.health.has(id))
+            ? { ...item.data, body: dated(item.data.body, at) } : item.data;
+          const data = { item: shown, refIds, category, scope };
           const stamps = stampsFor(view, settings, data, at.getTime(), snap.health);
           if (!stamps || suppressed(state, { ...data, stamps }) ||
               entries.some(e => evidenceKey(e.stamps) === evidenceKey(stamps) || copyKey(e.item) === copyKey(data.item))) return false;

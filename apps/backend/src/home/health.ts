@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { findingAllowed, proactiveEvidenceSourcesAllowed } from '../proactive/policy.js';
+import { localTimeLabel } from '../proactive/time.js';
 import type { ProactiveSettings } from '../proactive/types.js';
 
 /**
@@ -19,7 +20,7 @@ export type HomeHealth = {
   /** Some logged meals have no protein value, so the remainder is an upper bound. */
   proteinPartial?: boolean;
   /** Energy Apple Health recorded as burned so far that day. The total is null unless both parts are known. */
-  burn?: BurnedKcal | null;
+  burn?: (BurnedKcal & { asOf?: string | null }) | null;
   steps?: { count: number; target?: number | null } | null;
   /** The last night, dated by the Europe/Copenhagen day it ended. The target is only ever the one Dan set. */
   sleep?: { date: string; minutes: number; targetMinutes?: number | null } | null;
@@ -36,6 +37,8 @@ export type HomeHealthFact = {
   source: 'health' | 'nutrition';
   label: string;
   text: string;
+  /** What has to differ before a stored item about this figure is retired. Coarser than the exact `text`. */
+  material: string;
   /** Identities of source refs that report exactly the same thing for the same day. */
   covers: readonly string[];
   /** Offered to the model, but not worth a line of its own without one. */
@@ -52,7 +55,7 @@ export type HomeHealthProgress = {
     kcal: { remainingKcal: number | null };
     protein: { state: string; remainingGrams: number | null };
   };
-  todayBurn: BurnedKcal;
+  todayBurn: BurnedKcal & { restingAsOf: string | null; activeAsOf: string | null };
   targets: { steps: number | null; sleepHours: number | null };
   training: { current: { sessions: readonly {
     date: string; name: string; muscleGroups: readonly string[]; activeKcal: number | null;
@@ -63,13 +66,21 @@ export function homeHealthFromProgress(
   { today, days, todayBudget, todayBurn, targets, training }: HomeHealthProgress,
 ): HomeHealth {
   const day = days.find(item => item.date === today);
+  // A burned figure is only as current as its oldest known part.
+  const readings = [
+    todayBurn.restingKcal === null ? null : todayBurn.restingAsOf,
+    todayBurn.activeKcal === null ? null : todayBurn.activeAsOf,
+  ].flatMap(at => at ? [Date.parse(at)] : []).filter(Number.isFinite);
   return {
     date: today,
     mealsLogged: day?.mealsLogged ?? null,
     caloriesLeft: todayBudget.kcal.remainingKcal,
     proteinLeftGrams: todayBudget.protein.remainingGrams,
     proteinPartial: todayBudget.protein.state === 'partial',
-    burn: { restingKcal: todayBurn.restingKcal, activeKcal: todayBurn.activeKcal, totalKcal: todayBurn.totalKcal },
+    burn: {
+      restingKcal: todayBurn.restingKcal, activeKcal: todayBurn.activeKcal, totalKcal: todayBurn.totalKcal,
+      asOf: readings.length ? new Date(Math.min(...readings)).toISOString() : null,
+    },
     steps: day?.steps != null ? { count: day.steps, target: targets.steps } : null,
     sleep: day?.sleepHours ? {
       date: today, minutes: day.sleepHours * 60,
@@ -188,7 +199,10 @@ const input = z.object({
   caloriesLeft: amount,
   proteinLeftGrams: amount,
   proteinPartial: z.boolean().optional().catch(true),
-  burn: z.object({ restingKcal: amount, activeKcal: amount, totalKcal: amount }).nullish().catch(null),
+  burn: z.object({
+    restingKcal: amount, activeKcal: amount, totalKcal: amount,
+    asOf: z.iso.datetime({ offset: true }).nullish().catch(null),
+  }).nullish().catch(null),
   steps: z.object({ count: z.number().finite().min(0).max(200_000), target: amount }).nullish().catch(null),
   sleep: z.object({ date: z.iso.date(), minutes: z.number().finite().min(1).max(1_440), targetMinutes: amount })
     .nullish().catch(null),
@@ -196,7 +210,7 @@ const input = z.object({
   changes: z.array(change).max(12).nullish().catch(null),
 });
 
-// Figures are rounded so a slow drift through the day does not retire the item that mentions them.
+// Display is exact. Only the `material` of a figure is rounded, so a slow drift does not retire the item about it.
 const nearest = (value: number, step: number) => Math.round(value / step) * step + 0;
 const count = (value: number) => value.toLocaleString('en-GB');
 
@@ -209,46 +223,52 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
   const data = parsed.data;
   const facts: HomeHealthFact[] = [];
   const add = (key: string, source: HomeHealthFact['source'], needs: HomeHealthFact['source'][], covers: string[], text: string,
-    modelOnly = false) => {
+    material = text, modelOnly = false) => {
     if (hasCredentialMarker(text) || !proactiveEvidenceSourcesAllowed(settings, needs)) return;
-    facts.push({ key, refId: `${homeHealthRefPrefix}${today}:${key}`, source, label: `today · ${key.replace('-', ' ')}`, text, covers,
-      ...(modelOnly ? { modelOnly } : {}) });
+    facts.push({ key, refId: `${homeHealthRefPrefix}${today}:${key}`, source, label: `today · ${key.replace('-', ' ')}`, text,
+      material, covers, ...(modelOnly ? { modelOnly } : {}) });
   };
   const meals = data.mealsLogged ?? 0;
   const logged = `${count(meals)} logged ${meals === 1 ? 'meal' : 'meals'}`;
   const mealRefs = ['nutrition:today', `nutrition:day:${today}`];
   if (meals > 0 && data.caloriesLeft != null) {
-    const left = nearest(data.caloriesLeft, 50);
+    const left = Math.round(data.caloriesLeft);
     add('calories', 'nutrition', ['nutrition', 'health'], mealRefs, left > 0
-      ? `About ${count(left)} calories left today after the planned deficit, from ${logged}.`
-      : left < 0 ? `About ${count(-left)} calories over today's budget after the planned deficit, from ${logged}.`
-        : `Today's calorie budget after the planned deficit is used up, from ${logged}.`);
+      ? `${count(left)} calories left today after the planned deficit, from ${logged}.`
+      : left < 0 ? `${count(-left)} calories over today's budget after the planned deficit, from ${logged}.`
+        : `Today's calorie budget after the planned deficit is used up, from ${logged}.`,
+    `${nearest(data.caloriesLeft, 50)}|${meals}`);
   }
   if (meals > 0 && data.proteinLeftGrams != null) {
-    const left = nearest(data.proteinLeftGrams, 5);
+    const left = count(Math.max(1, Math.round(data.proteinLeftGrams)));
     add('protein', 'nutrition', ['nutrition'], mealRefs, data.proteinLeftGrams <= 0 ? 'Protein target reached today.'
-      : data.proteinPartial ? `At most about ${count(left)} g protein still missing today; some logged meals have no protein value.`
-        : `About ${count(Math.max(5, left))} g protein still missing today, from ${logged}.`);
+      : data.proteinPartial ? `At most ${left} g protein still missing today; some logged meals have no protein value.`
+        : `${left} g protein still missing today, from ${logged}.`,
+    data.proteinLeftGrams <= 0 ? 'reached' : `${nearest(data.proteinLeftGrams, 5)}|${meals}|${data.proteinPartial === true}`);
   }
-  // Burned energy and steps climb all day, so they are floored: only a large step forward retires an item.
-  const floor = (value: number | null | undefined, step: number) => Math.max(0, Math.floor((value ?? 0) / step) * step);
-  const total = floor(data.burn?.totalKcal, 100);
-  const active = floor(data.burn?.activeKcal, 100);
-  const resting = floor(data.burn?.restingKcal, 100);
+  // Burned energy and steps climb all day, so their material is floored: only a large step forward retires an item.
+  const floor = (value: number, step: number) => Math.floor(value / step) * step;
+  const whole = (value: number | null | undefined) => Math.max(0, Math.round(value ?? 0));
+  const total = whole(data.burn?.totalKcal);
+  const active = whole(data.burn?.activeKcal);
+  const resting = whole(data.burn?.restingKcal);
+  const asOf = data.burn?.asOf ? ` (as of ${localTimeLabel(new Date(data.burn.asOf))})` : '';
   if (total > 0) {
-    add('burn', 'health', ['health'], [], `At least ${count(total)} calories burned so far today, workouts included.`);
+    add('burn', 'health', ['health'], [], `${count(total)} calories burned so far today${asOf}, workouts included.`,
+      String(floor(total, 100)));
   } else if (data.burn?.totalKcal == null && (active > 0 || resting > 0)) {
     // One part is unknown, so no total is named. Resting energy alone is not worth a line of its own.
-    add('burn', 'health', ['health'], [], `At least ${[
+    add('burn', 'health', ['health'], [], `${[
       active > 0 ? `${count(active)} active calories` : '', resting > 0 ? `${count(resting)} resting calories` : '',
-    ].filter(Boolean).join(' and ')} burned so far today; the total is not known.`, active === 0);
+    ].filter(Boolean).join(' and ')} burned so far today${asOf}; the total is not known.`,
+    `${floor(active, 100)}|${floor(resting, 100)}`, active === 0);
   }
-  const steps = floor(data.steps?.count, 2_000);
-  if (steps > 0) {
+  const steps = whole(data.steps?.count);
+  if (steps >= 2_000) {
     const target = data.steps!.target;
     add('steps', 'health', ['health'], [],
-      `At least ${count(steps)} steps so far today${target != null && target > 0 ? `, target ${count(target)}` : ''}.`,
-      !(target != null && target > 0));
+      `${count(steps)} steps recorded so far today${target != null && target > 0 ? `, target ${count(target)}` : ''}.`,
+      `${floor(steps, 2_000)}|${target}`, !(target != null && target > 0));
   }
   if (data.sleep && data.sleep.date === today) {
     const hours = (minutes: number) => `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
@@ -257,15 +277,18 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
       `Slept ${hours(Math.round(data.sleep.minutes))} last night${target > 0 ? `, target ${hours(target)}` : ''}.`);
   }
   if (data.workouts?.length) {
-    const sessions = data.workouts.slice(0, 5).map(({ name, muscles, caloriesBurned }) => {
-      const detail = [muscles?.join(', '),
-        caloriesBurned != null && caloriesBurned > 0 ? `about ${count(nearest(caloriesBurned, 10))} active calories` : '']
-        .filter(Boolean).join('; ');
-      return detail ? `${name} (${detail})` : name;
-    });
     const workoutCount = data.workouts.length;
-    add('workouts', 'health', ['health'], [`training:workouts:${today}`],
-      `${workoutCount} ${workoutCount === 1 ? 'workout' : 'workouts'} today: ${sessions.join('; ')}.`);
+    const sessions = (kcal: (value: number) => number) => {
+      const list = data.workouts!.slice(0, 5).map(({ name, muscles, caloriesBurned }) => {
+        const detail = [muscles?.join(', '),
+          caloriesBurned != null && caloriesBurned > 0 ? `${count(kcal(caloriesBurned))} active calories` : '']
+          .filter(Boolean).join('; ');
+        return detail ? `${name} (${detail})` : name;
+      });
+      return `${workoutCount} ${workoutCount === 1 ? 'workout' : 'workouts'} today: ${list.join('; ')}.`;
+    };
+    add('workouts', 'health', ['health'], [`training:workouts:${today}`], sessions(Math.round),
+      sessions(value => nearest(value, 10)));
   }
   const seen = new Set<string>();
   for (const item of data.changes ?? []) {
