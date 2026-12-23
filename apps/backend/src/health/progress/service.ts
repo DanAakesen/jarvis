@@ -17,32 +17,70 @@ export interface HealthProgressQuery {
 export interface HealthProgressReader {
   read(query: HealthProgressQuery, signal: AbortSignal): Promise<HealthProgress>;
   /**
-   * `read` for Home: a goal whose store cannot be read is null, so the records and other goals still come through.
-   * Not for clients, which could not tell it from a goal that is unset.
+   * `read` for Home: a goal whose store fails or is too slow to answer is null, so the records and other goals
+   * still come through. Not for clients, which could not tell it from a goal that is unset.
    */
   readWithReadableGoals(query: HealthProgressQuery, signal: AbortSignal): Promise<HealthProgress>;
   /** The last 7 completed days against the 7 before, for Home and the Health briefing. */
   weeklyAssessment(signal: AbortSignal): Promise<HealthWeeklyAssessment>;
 }
 
+/** A goal Home had to leave out. It names no value or owner, so it is safe to log. */
+export interface UnavailableGoal {
+  readonly goal: 'nutrition' | 'training' | 'sleep';
+  readonly reason: 'timeout' | 'failed';
+}
+
+// Home gives the whole Health read 3 seconds, so one stalled goal must give up well before that.
+const readableGoalMs = 1_500;
+
+/** Null when the read fails or outlasts its limit, which also cancels it. Only the caller's abort rejects. */
+async function readableGoal<T>(goal: UnavailableGoal['goal'], read: (signal: AbortSignal) => Promise<T>,
+  signal: AbortSignal, onUnavailable: (unavailable: UnavailableGoal) => void): Promise<T | null> {
+  signal.throwIfAborted();
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(), readableGoalMs);
+  const bounded = AbortSignal.any([signal, limit.signal]);
+  let stop!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => reject(bounded.reason);
+    bounded.addEventListener('abort', stop, { once: true });
+  });
+  try {
+    // The race also settles a read that ignores cancellation.
+    return await Promise.race([read(bounded), aborted]);
+  } catch {
+    signal.throwIfAborted();
+    onUnavailable({ goal, reason: limit.signal.aborted ? 'timeout' : 'failed' });
+    return null;
+  } finally {
+    clearTimeout(timer);
+    bounded.removeEventListener('abort', stop);
+  }
+}
+
 /** Owner-bound server reader over stored records. It needs no request and calls no model or outside service. */
 export function createHealthProgress(pool: sql.ConnectionPool, ownerObjectId: string,
-  now: () => string = () => new Date().toISOString()): HealthProgressReader {
+  now: () => string = () => new Date().toISOString(),
+  onUnavailableGoal: (unavailable: UnavailableGoal) => void = () => {}): HealthProgressReader {
   const nutritionTargets = NutritionTargetsStore.forOwner(pool, ownerObjectId);
   const trainingTargets = TrainingTargetsStore.forOwner(pool, ownerObjectId);
   const sleepTarget = SleepTargetStore.forOwner(pool, ownerObjectId);
   const owner = ownerObjectId.toLowerCase();
 
   const assemble = async (period: HealthProgressPeriod, date: string, today: string, at: string,
-    goals: 'required' | 'readable', signal: AbortSignal) => {
+    goals: 'required' | 'readable' | 'none', signal: AbortSignal) => {
     const { current, previous } = progressRanges(period, date, today);
-    const goal = <T>(read: Promise<T>) => goals === 'required' ? read : read.catch(() => null);
+    const goal = async <T>(name: UnavailableGoal['goal'], read: (signal: AbortSignal) => Promise<T>) => {
+      if (goals === 'none') return null;
+      return goals === 'required' ? read(signal) : readableGoal(name, read, signal, onUnavailableGoal);
+    };
     try {
       const [rows, nutrition, training, sleep] = await Promise.all([
         readProgressRows(pool, owner, { from: previous.from, to: current.to, today }, signal),
-        goal(nutritionTargets.read(signal)),
-        goal(trainingTargets.read(signal)),
-        goal(sleepTarget.read(signal)),
+        goal('nutrition', bounded => nutritionTargets.read(bounded)),
+        goal('training', bounded => trainingTargets.read(bounded)),
+        goal('sleep', bounded => sleepTarget.read(bounded)),
       ]);
       signal.throwIfAborted();
       return buildProgress({
@@ -77,8 +115,8 @@ export function createHealthProgress(pool: sql.ConnectionPool, ownerObjectId: st
     async weeklyAssessment(signal) {
       const at = now();
       const today = copenhagenDate(at);
-      // No weekly fact uses a goal, so an unreadable one never hides the week.
-      return weeklyFacts(await assemble('7d', addDays(today, -1), today, at, 'readable', signal));
+      // No weekly fact uses a goal, so none is read.
+      return weeklyFacts(await assemble('7d', addDays(today, -1), today, at, 'none', signal));
     },
   };
 }

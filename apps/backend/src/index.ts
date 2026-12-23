@@ -1532,7 +1532,7 @@ try {
       // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
       budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',
       onRequested: () => homeGenerator?.wake(),
-      ...composeHomeHealth(config, database.pool),
+      ...composeHomeHealth(config, database.pool, logger),
     }) : undefined;
   if (briefing && database && homeModel) {
     homeGenerator = createHomeGenerator({

@@ -17,6 +17,7 @@ import {
 } from './health.js';
 import { composeHomeHealth } from './health-composition.js';
 import { nutritionTargetKey } from '../health/nutrition/targets.js';
+import { createHealthProgress } from '../health/progress/service.js';
 import { NutritionTargetsStore } from '../health/nutrition/targets-store.js';
 import type { HealthData } from '../health/query.js';
 import { SleepTargetStore } from '../health/sleep-target.js';
@@ -779,29 +780,33 @@ describe('observed source text', () => {
   // Production's wiring over fake SQL: the real Health service reads stored rows and Home builds its card from them.
   type GoalStore = 'sleep' | 'training' | 'nutrition';
   const sqlDay = (rows: { metrics?: [string, number][]; meal?: boolean; sleepHours?: number; fail?: boolean;
-    unreadable?: GoalStore[]; zeroGoals?: boolean }) => {
+    unreadable?: GoalStore[]; stalled?: GoalStore[]; zeroGoals?: boolean }) => {
     // What Settings has saved. There is no coach profile.
     let sleepGoal: string | null = rows.zeroGoals ? '0' : null;
     let training: Record<string, unknown> | null = rows.zeroGoals
       ? { gym_sessions_per_week: 0, run_sessions_per_week: 0, daily_steps: 0, updated_at: null } : null;
-    const readable = (store: GoalStore) => {
-      if (rows.unreadable?.includes(store)) throw new Error('fixture');
-    };
+    const goalStore = (command: string): GoalStore | undefined => command.includes('AS coach_hours') ? 'sleep'
+      : command.includes('dbo.settings') ? 'nutrition'
+        : command.includes('daily.training_targets') ? 'training' : undefined;
+    const cancelled: (GoalStore | undefined)[] = [];
+    const stalled: ((error: Error) => void)[] = [];
+    const warn = vi.fn();
     const query = vi.fn(async (command: string, inputs: Record<string, unknown>) => {
       if (rows.fail) throw new Error('fixture');
-      if (command.includes('AS coach_hours')) {
-        readable('sleep');
+      const store = goalStore(command);
+      if (store && rows.unreadable?.includes(store)) throw new Error('fixture');
+      // A read that ignores cancellation, until the test fails it.
+      if (store && rows.stalled?.includes(store)) return new Promise<never>((_, reject) => { stalled.push(reject); });
+      if (store === 'sleep') {
         if (command.startsWith('MERGE')) sleepGoal = String(inputs.value);
         return { recordset: [{ saved_hours: sleepGoal, saved_at: null, coach_hours: null, coach_at: null }] };
       }
-      if (command.includes('dbo.settings')) {
-        readable('nutrition');
+      if (store === 'nutrition') {
         return { recordset: ([['deficitKcal', rows.zeroGoals ? 0 : 500], ['restingKcal', 2_100],
           ['proteinGrams', 160]] as const).map(([field, value]) =>
           ({ key: nutritionTargetKey(owner, field), value: String(value), updated_at: null })) };
       }
-      if (command.includes('daily.training_targets')) {
-        readable('training');
+      if (store === 'training') {
         if (/^(?:INSERT|UPDATE)/u.test(command)) training = {
           gym_sessions_per_week: inputs.gym, run_sessions_per_week: inputs.run, daily_steps: inputs.steps, updated_at: null,
         };
@@ -817,15 +822,17 @@ describe('observed source text', () => {
     });
     const pool = { request: () => {
       const inputs: Record<string, unknown> = {};
+      let last = '';
       const request = {
         input: (name: string, _type: unknown, value: unknown) => { inputs[name] = value; return request; },
-        cancel: () => {}, query: (command: string) => query(command, inputs),
+        cancel: () => { cancelled.push(goalStore(last)); },
+        query: (command: string) => { last = command; return query(command, inputs); },
       };
       return request;
     } } as unknown as Parameters<typeof composeHomeHealth>[1];
     const port = (healthEnabled?: boolean) => composeHomeHealth(
-      { healthEnabled, auth: { ownerObjectId: owner } }, pool, () => '2026-07-14T05:30:00Z').health;
-    return { query, port, pool };
+      { healthEnabled, auth: { ownerObjectId: owner } }, pool, { warn }, () => '2026-07-14T05:30:00Z').health;
+    return { query, port, pool, cancelled, stalled, warn };
   };
   const both: [string, number][] = [['resting_energy', 1_043.4], ['active_energy', 465.2]];
   const cardBody = async (port: (() => Promise<HomeHealth | null>) | undefined) => {
@@ -916,6 +923,51 @@ describe('observed source text', () => {
     expect(await cardBody(sqlDay({ ...stored, unreadable: ['sleep', 'training', 'nutrition'] }).port(true))).toBe(
       '1,509 calories burned so far today (as of 07:00), workouts included. Slept 7 h 30 min last night.');
     await expect(sqlDay({ fail: true }).port(true)!(signal)).rejects.toThrow('Health progress is unavailable.');
+  });
+
+  it('gives up on a goal that never answers and cancels it, leaving normal progress to wait', async () => {
+    vi.useFakeTimers();
+    try {
+      const stored = { metrics: [...both, ['step_count', 4_730] as [string, number]], meal: true, sleepHours: 7.5 };
+      const health = sqlDay({ ...stored, stalled: ['sleep'], zeroGoals: true });
+      const settled = vi.fn();
+      const read = health.port(true)!(signal);
+      void read.then(settled, settled);
+      await vi.advanceTimersByTimeAsync(1_499);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(read).resolves.toMatchObject({
+        caloriesLeft: 1_665.2, proteinLeftGrams: 100,
+        steps: { count: 4_730, target: 0 }, sleep: { minutes: 450, targetMinutes: null },
+      });
+      expect(health.cancelled).toEqual(['sleep']);
+      expect(health.warn.mock.calls).toEqual([[{ goal: 'sleep', reason: 'timeout' }, 'health.home_goal_unavailable']]);
+      expect(vi.getTimerCount()).toBe(0);
+      // A late failure of the abandoned read must not surface as an unhandled rejection.
+      health.stalled.forEach(fail => fail(new Error('fixture')));
+
+      const strict = createHealthProgress(health.pool, owner, () => '2026-07-14T05:30:00Z');
+      const answered = vi.fn();
+      void strict.read({ period: 'day' }, signal).then(answered, answered);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(answered).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('stops at once when the caller cancels while a goal is stalled', async () => {
+    vi.useFakeTimers();
+    try {
+      const health = sqlDay({ metrics: both, stalled: ['training'] });
+      const caller = new AbortController();
+      const reason = new Error('caller left');
+      const stopped = expect(health.port(true)!(caller.signal)).rejects.toBe(reason);
+      await vi.advanceTimersByTimeAsync(10);
+      caller.abort(reason);
+      await stopped;
+      expect(health.cancelled).toEqual(['training']);
+      expect(health.warn).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 
   it('computes with a goal of zero but never words it as a target to reach', async () => {

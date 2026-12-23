@@ -20,6 +20,7 @@ describe('health progress routes', () => {
   };
   const defaults = { ...saved };
   const reads: Record<string, unknown>[] = [];
+  const goalReads: string[] = [];
   const pool = {
     request: () => {
       const inputs: Record<string, unknown> = {};
@@ -27,6 +28,7 @@ describe('health progress routes', () => {
         input: (name: string, _type: unknown, value: unknown) => { inputs[name] = value; return request; },
         cancel: () => {},
         query: async (command: string) => {
+          if (/coach_hours|dbo\.settings|daily\.training_targets/u.test(command)) goalReads.push(command);
           if (fail || failGoals && command.includes('daily.training_targets')) throw new Error('database detail');
           if (command.includes('AS coach_hours')) {
             if (command.startsWith('MERGE')) saved.sleepHours = JSON.parse(String(inputs.value)) as number;
@@ -151,12 +153,14 @@ describe('health progress routes', () => {
     });
   });
 
-  it('never shows an unreadable goal as unset, while the week, which uses none, still reads', async () => {
+  it('never shows an unreadable goal as unset, while the week reads no goals at all', async () => {
     failGoals = true;
     const day = await get('/health/progress?period=day');
     expect(day.statusCode).toBe(503);
     expect(day.json()).toEqual({ error: 'Health progress is unavailable.' });
+    goalReads.length = 0;
     expect((await get('/health/progress/weekly')).statusCode).toBe(200);
+    expect(goalReads).toEqual([]);
     failGoals = false;
   });
 
