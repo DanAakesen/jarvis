@@ -1199,7 +1199,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, ...transportBindings } = bindings;
         beforeTypedSave = saidFirst;
         typedAnswerStored = answerNamed;
-        // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
+        // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's reply-aloud append
         // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
         const sideband: LiveSidebandPort = {
           attach: (sessionId, handlers, signal) => options.ports.sideband.attach(sessionId, {
@@ -1304,7 +1304,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           close: (code, reason) => { finish('typed', { code, reason }); },
           bindContext: options.bindContext ?? refuseWindowsContext,
           ...(typedMode === 'answered' ? { answered } : {}),
-          // What happened to a stored answer's spoken append, and what the provider's transcript showed after it: fixed words and the
+          // What happened to a stored answer's reply-aloud append, and what the provider's transcript showed after it: fixed words and the
           // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
           onOutcome: outcome => {
             if (outcome.kind === 'handoff') {
