@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bodyHeadline, briefingView, previousBounds, progressQuery } from "../src/health/health-progress.mjs";
+import { briefingView, previousBounds, progressQuery } from "../src/health/health-progress.mjs";
 import { windowBounds } from "../src/health/guided-health.mjs";
 import { workspaceRequest } from "../electron/workspace-request.mjs";
 
@@ -27,18 +27,6 @@ test("the server is asked for the selected period; 90 days and a year are not co
   assert.deepEqual(progressQuery(7, today), { period: "7d" });
   assert.deepEqual(progressQuery("last_month", today), { period: "month", date: "2026-02-28" });
   assert.equal(progressQuery(365, today), null);
-});
-
-const summary = (current, previous) => ({ current: { average: current }, previous: { average: previous }, averageChange: current === null || previous === null ? null : current - previous });
-
-test("body headline: muscle and lean mass are never mixed up, and unknown is never a direction", () => {
-  const none = summary(null, null);
-  const say = (fatMassKg, leanBodyMassKg, muscleMassKg, period = "month") => bodyHeadline({ fatMassKg, leanBodyMassKg, muscleMassKg }, period);
-  assert.equal(say(summary(15, 16), summary(65, 64), none), "Fat mass down · Lean mass up");
-  assert.equal(say(summary(15, 16), summary(65, 64), summary(36, 36)), "Fat mass down · Muscle mass steady");
-  assert.equal(say(summary(16, null), none, none), "Fat mass not compared");
-  assert.equal(say(none, summary(64, null), none), "Fat mass not measured · Lean mass not compared");
-  assert.equal(say(none, none, none, "day"), "Daily weigh-in");
 });
 
 test("weekly briefing: the server's lines, every partial figure named, and no muscle gap", () => {

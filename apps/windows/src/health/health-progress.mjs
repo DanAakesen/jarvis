@@ -40,21 +40,6 @@ export function progressQuery(span, today, selected) {
 
 export const direction = delta => delta === null || delta === undefined ? null : Math.abs(delta) < .05 ? "steady" : delta > 0 ? "up" : "down";
 
-/** How one body figure moved, in words. */
-function moved(name, summary) {
-  if (summary.current.average === null) return name + " not measured";
-  if (summary.averageChange !== null) return name + " " + direction(summary.averageChange);
-  return name + (summary.previous.average === null ? " not compared" : " too different to compare");
-}
-
-/** What the body block says first: whether fat went down and muscle up. Lean mass is named as lean mass, never as muscle. */
-export function bodyHeadline(summaries, span) {
-  if (span === "day") return "Daily weigh-in";
-  const has = summary => summary.current.average !== null || summary.previous.average !== null;
-  const second = has(summaries.muscleMassKg) ? ["Muscle mass", summaries.muscleMassKg] : has(summaries.leanBodyMassKg) ? ["Lean mass", summaries.leanBodyMassKg] : null;
-  return [moved("Fat mass", summaries.fatMassKg), ...(second ? [moved(second[0], second[1])] : [])].join(" · ");
-}
-
 const sections = [
   ["Body", ["fatMass", "leanBodyMass", "muscleMass", "weight"]],
   ["Nutrition", ["protein"]],

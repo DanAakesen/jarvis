@@ -16,6 +16,11 @@ test("panel placement, half steps and corner resizing use the same grid at every
   assert.deepEqual(resize(places, "Session", "nw", { w: 13, h: 7 }).Session, { x: 12, y: 12, w: 13, h: 7 });
   const shown = place({ items: { Year: places.Year }, hidden: ["Day"] }, [{ title: "Year", w: 24 }, { title: "Day", w: 6 }, { title: "New", w: 12 }]);
   assert.deepEqual(shown, { Year: places.Year, New: { x: 1, y: 9, w: 12, h: 8 } });
+  // An arrangement saved before the Health Briefing existed gets it at the top; a saved place for it is kept.
+  const panels = [{ title: "Year", w: 24 }, { title: "Health Briefing", w: 24 }];
+  assert.deepEqual(place({ items: { Year: places.Year }, hidden: [] }, panels), { "Health Briefing": { x: 1, y: 1, w: 24, h: 8 }, Year: { ...places.Year, y: 9 } });
+  const below = { x: 1, y: 9, w: 24, h: 4 };
+  assert.deepEqual(place({ items: { Year: places.Year, "Health Briefing": below }, hidden: [] }, panels), { Year: places.Year, "Health Briefing": below });
 });
 
 test("old Health tabs and named presets scale once, retaining hidden panels and fine positions", () => {

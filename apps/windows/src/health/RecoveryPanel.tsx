@@ -44,7 +44,7 @@ export function Recovery() {
       moved: recent !== null && prior !== null ? verdict(recent, prior, metric.lower) : null, against: view.weekly ? "your year" : view.previous?.name.toLowerCase() ?? "earlier" };
   }).filter(row => row !== null);
   const standard = !!group && rows.some(row => row.scale && !row.scale.own);
-  return <Panel title="Recovery" sub={view.text} w={3} flush reads={reads} controls={<CompareWith button={opener} group={group} />}
+  return <Panel title="Recovery" w={3} flush reads={reads} controls={<CompareWith button={opener} group={group} />}
     foot={standard ? <span>Levels for {group!.sex === "male" ? "men" : "women"} aged {Number(today.slice(0, 4)) - group!.born}: a common fitness table for resting heart rate, The Cooper Institute for VO₂ max. Heart rate variability has no standard, so it is set against your own last 90 days.</span>
       : <span>Set against your own history. <button type="button" className="jv-link" onClick={() => opener.current?.click()}>Set age and sex</button> to see the standard fitness levels.</span>}>{() => !rows.length
     ? <Empty icon={<Heartbeat aria-hidden="true" />} title="No recovery figures synced in the last year" />

@@ -54,9 +54,11 @@ export function settle(list, lead) {
 }
 
 /** The place of every shown panel: the stored one, or the first gap for a panel the arrangement does not know.
- *  `panels` are the panels on the tab as the page lists them, with the width the page gives them. */
+ *  `panels` are the panels on the tab as the page lists them, with the width the page gives them.
+ *  The Health Briefing is the exception: an arrangement saved before it existed gets it at the top. */
 export function place(tab, panels) {
-  return named(settle(panels.filter(panel => !tab.hidden.includes(panel.title)).map(panel => ({ x: 0, y: 0, w: panel.w, h: 8, ...tab.items[panel.title], id: panel.title }))));
+  const first = tab.items["Health Briefing"] ? undefined : "Health Briefing";
+  return named(settle(panels.filter(panel => !tab.hidden.includes(panel.title)).map(panel => ({ x: 0, y: 0, w: panel.w, h: 8, ...(panel.title === first ? { x: 1, y: 1 } : {}), ...tab.items[panel.title], id: panel.title })), first));
 }
 
 /** The same places with one panel changed; it keeps its place and the others make room. */

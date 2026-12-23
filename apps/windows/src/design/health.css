@@ -112,10 +112,10 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
 .health-capture__error { padding: 0 var(--jv-pad) var(--space-2); color: var(--critical); } .health-capture > .jv-panel__foot { min-height: 48px; }
 .health-receipt { align-self: flex-start; flex: none; padding-right: var(--space-3); } .health-receipt > svg { color: var(--positive); }
 
-/* The Progress view: whether fat goes down and muscle up, and the habits behind it. */
+/* Health progress on Overview: whether fat goes down and muscle up, and the habits behind it. */
 .jv-hp-brief > summary { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) var(--jv-pad); cursor: pointer; list-style: none; }
 .jv-hp-brief > summary::-webkit-details-marker { display: none; }
-.jv-hp-brief > summary > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--space-3); flex: 1; min-width: 0; } .jv-hp-brief > summary b { font-weight: 600; } .jv-hp-brief > summary small { font-size: 12px; color: var(--ink-faint); }
+.jv-hp-brief > summary > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--space-3); flex: 1; min-width: 0; } .jv-hp-brief > summary small { font-size: 12px; color: var(--ink-faint); }
 .jv-hp-brief > summary > svg { flex: none; color: var(--ink-faint); transition: transform var(--jv-fast); } .jv-hp-brief[open] > summary > svg { transform: rotate(180deg); }
 .jv-hp-brief > p { margin: 0; padding: 0 var(--jv-pad) var(--space-2); font-size: 12px; }
 .jv-hp-brief__grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-4); padding: var(--space-2) var(--jv-pad) var(--jv-pad); border-top: 1px solid var(--line); }
@@ -139,14 +139,12 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
 .jv-hp-detail { padding: var(--space-2) var(--jv-pad) var(--space-3); border-bottom: 1px solid var(--line); }
 .jv-hp-more { align-self: flex-start; margin: var(--space-2) var(--jv-pad); }
 .jv-hp-sets { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: var(--space-2) var(--jv-pad) var(--space-3); list-style: none; font-size: 12px; border-bottom: 1px solid var(--line); } .jv-hp-sets li { display: flex; justify-content: space-between; gap: var(--space-3); font-variant-numeric: tabular-nums; } .jv-hp-sets span { color: var(--ink-muted); white-space: nowrap; }
-.jv-hp-limit { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); } .jv-hp-limit p { margin: 0; }
 .jv-hp-map { display: flex; justify-content: center; gap: var(--space-5); } .jv-hp-map figure { display: flex; flex-direction: column; align-items: center; gap: 4px; margin: 0; }
 .jv-hp-map svg { width: 118px; height: auto; } .jv-hp-map figcaption { font-size: 11px; color: var(--ink-faint); }
 .jv-hp-skin { fill: var(--track); } .jv-hp-muscle { fill: color-mix(in oklab, var(--data-1) 10%, var(--track)); stroke: var(--surface); stroke-width: .8; transition: fill var(--jv-base); }
 .jv-hp-muscle.is-on { fill: color-mix(in oklab, var(--data-1) calc(40% + var(--v) * 60%), var(--track)); }
 .jv-hp-keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; margin: var(--space-3) 0 0; padding: 0; list-style: none; } .jv-hp-keys b { margin-right: 4px; font-weight: 600; }
 .jv-hp-lifts td b { font-weight: 600; } .jv-hp-lifts td small { margin-left: 4px; color: var(--ink-faint); }
-.jv-hl-range { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); font-size: 12px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 @container (max-width: 1000px) { .jv-hp-brief__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (max-width: 760px) {
   .jv-hp-cards, .jv-hp-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }

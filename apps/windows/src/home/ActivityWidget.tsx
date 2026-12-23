@@ -208,7 +208,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const logMap = new Map((logged.data?.items ?? []).map(entry => [String(entry.id), entry]));
   const todaySessions = workouts.data && logged.data ? sessionsOf(workouts.data.items, logged.data.items, true).filter(s => s.day === today) : null;
 
-  return <Widget sub={dayView ? new Date(today + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }) : "against your targets"} flush
+  return <Widget flush
     fresh={failed ? <Fresh state="failed">Not loaded</Fresh> : synced ? <Fresh state={stale ? "partial" : undefined}>{(stale ? "Partly loaded · " : "") + "Health " + clock(synced)}</Fresh> : stale ? <Fresh state="partial">Partly loaded</Fresh> : undefined}
     controls={<div className="jv-seg" role="group" aria-label="Activity period" data-control="choice">{(["Day", "Week", "Month"] as const).map(p =>
       <button type="button" key={p} aria-pressed={p === period} onClick={() => setPeriod(p)}>{p}</button>)}</div>}>

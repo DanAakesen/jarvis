@@ -62,8 +62,7 @@ export function TrainingYear({ selected, onSelect }: { selected: string; onSelec
   };
   // Drawn as a chart instead of the grid: minutes per day, or per week for a year.
   const per = view.weekly ? 7 : 1, buckets = Array.from({ length: Math.ceil(year.length / per) }, (_, b) => year.slice(b * per, b * per + per));
-  const targetText = gymTarget === null && runTarget === null ? "No weekly targets set" : "Target " + [gymTarget !== null && gymTarget + " gym", runTarget !== null && runTarget + " runs"].filter(Boolean).join(" + ") + " a week";
-  return <Panel title="Training year" heading={view.weekly ? "Training year" : "Training · " + view.heading} sub={(view.weekly ? "53 weeks" : view.text) + " · click a day to open it below, again to return to " + (view.bounded ? "the last day" : "today")} w={12} reads={[...training.reads, active]} fresh={<span className="jv-sub">{targetText}</span>}>{() => !inYear.length
+  return <Panel title="Training year" heading="Training" w={12} reads={[...training.reads, active]}>{() => !inYear.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title={"No training " + view.inPeriod}>Workouts synced from Apple Health and sessions you log appear here.</Empty>
     : <Pickable label="Training days" types={trainingTypes} natural="heat">{type => <>
       {type === "heat" || !type ? <DayGrid pick={false} days={year} values={model.values} today={today} selected={selected} onSelect={onSelect} describe={describe} label={"Training days " + view.inPeriod}
@@ -116,7 +115,7 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
   const compared = single ? burned !== null && eaten !== null ? { burned, eaten, days: 1 } : null : both.length ? { burned: sum(both.map(d => d.burned)), eaten: sum(both.map(d => d.eaten)), days: both.length } : null;
   const card = (energy.fromTarget ? "Calories burned, resting target + active" : "Calories burned") + (single ? "" : " · " + view.heading);
   const barTone = single ? eatenTone : null;
-  return <Panel title="Day" sub={single ? "all figures of one day" : "calories for the period, the rest for one day"} w={3} flush reads={[steps, sleep, ...training.reads]}
+  return <Panel title="Day" w={3} flush reads={[steps, sleep, ...training.reads]}
     controls={<Stepper what="day" label={dayText(day, true)} previous={at > 0 && day > first ? () => onSelect(year[at - 1]) : undefined} next={at >= 0 && at < year.length - 1 && day < last ? () => onSelect(year[at + 1]) : undefined} />}>{() => <div className="jv-hl-day">
       <div className="jv-kpi jv-hl-day__top"><div className="jv-kpi__label"><Lightning aria-hidden="true" />{card}</div>
         <div className="jv-kpi__value"><span className="num-lg">{shownBurned === null ? "–" : <Roll>{whole(shownBurned)}</Roll>}</span>{shownBurned !== null && <span className="jv-unit">kcal</span>}</div>
@@ -148,8 +147,7 @@ export function SessionPanel({ id, onSelect, other = false, w = 9, from = "", to
   const records = (lifts.data?.items ?? []).filter(lift => !other && session && addDaysKey(lift.performedAt) === session.day);
   const move = (by: number) => measured[at + by] ? () => onSelect(measured[at + by].id) : undefined;
   return <Panel title={other ? "Activity" : "Session"} w={w} reads={training.reads}
-    sub={session ? dayText(session.day, true) + " · " + new Date(session.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) + " · heart rate from Apple Health" : undefined}
-    controls={session && <Stepper what="session" label={at === measured.length - 1 ? "Latest" : (session.kind === "gym" ? "Gym" : session.kind === "run" ? "Run" : "Activity")} previous={move(-1)} next={move(1)} />}
+    controls={session && <Stepper what="session" label={(session.kind === "gym" ? "Gym" : session.kind === "run" ? "Run" : "Activity") + " · " + dayText(session.day, true)} previous={move(-1)} next={move(1)} />}
     foot={session && peak > 0 ? <span>Zones are five equal steps from 50 to 100% of {whole(peak)} bpm, the highest heart rate a synced workout reached in the last year. Calculated.</span> : undefined}>{() => !session
     ? <Empty icon={<Heartbeat aria-hidden="true" />} title={from ? "No synced workout in this period" : "No synced workout yet"}>A workout recorded on the watch appears here with its heart rate.</Empty>
     : <>
@@ -162,6 +160,7 @@ export function SessionPanel({ id, onSelect, other = false, w = 9, from = "", to
           {peak > 0 && <Split label="Minutes in each heart-rate zone" parts={zones.map((minutes, z) => ({ name: "Z" + (z + 1), colour: shade(1, .28 + z * .18), value: minutes, text: minutes + " min" }))} />}
           {rate.data?.partial && <p className="jv-sub">Showing part of this session.</p>}</>}
       <Stats>
+        <Stat label="Started" value={new Date(session.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })} />
         <Stat label="Duration" value={session.minutes === null ? null : whole(session.minutes)} unit="min" />
         <Stat label="Average" value={session.avg === null ? null : whole(session.avg)} unit="bpm" />
         <Stat label="Max" value={session.max === null ? null : whole(session.max)} unit="bpm" />
@@ -180,7 +179,7 @@ export function useStrength() {
 }
 export function Strength({ w = 6, title = "Strength" }: { w?: number; title?: string }) {
   const { lifts, groups, weight } = useStrength();
-  return <Panel title={title} sub="from your logged max lifts" w={w} flush reads={[lifts]} fresh={weight !== null && <span className="jv-sub">at {one(weight)} kg body weight</span>}
+  return <Panel title={title} w={w} flush reads={[lifts]} fresh={weight !== null && <span className="jv-sub">at {one(weight)} kg body weight</span>}
     foot={<span>Estimated 1RM = weight × (1 + reps ÷ 30), best logged set.{weight !== null && " Ticks at 1, 1.5 and 2 × body weight."} Calculated.</span>}>{() => !groups.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title="No lifts logged">Log a lift when you set a record and it appears here.</Empty>
     : <div className="jv-scroll"><Columns id="overviewwidgets.1"><table className="jv-table"><thead><tr><th>Lift, best set</th><th className="is-num">Est. 1RM</th>{weight !== null && <th>× body weight</th>}<th>12 months</th><th className="is-num">90 days</th><th className="is-num">Last record</th></tr></thead>
@@ -198,7 +197,7 @@ export function Energy({ w = 6 }: { w?: number }) {
   const energy = useEnergy(), view = useWindow();
   const cut = view.cut, days = cut(energy.eaten), logged = known(days).length, deficit = average(cut(energy.deficit));
   const anyResting = known(cut(energy.resting)).length > 0, restName = energy.fromTarget ? "Resting target" : "Resting";
-  return <Panel title="Energy" sub="burned every day · eaten when logged" w={w} reads={energy.reads}>{() => !known(cut(energy.active)).length
+  return <Panel title="Energy" w={w} reads={energy.reads}>{() => !known(cut(energy.active)).length
     ? <Empty icon={<BowlFood aria-hidden="true" />} title={"No active calories synced " + view.inPeriod} />
     : <>
       <Stats>
@@ -233,8 +232,7 @@ export function WeekCatchUp({ kind, w = 3, large }: { kind: "steps" | "deficit";
   const names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], days = weekDays(model.week.monday);
   // Against what the finished days should have added up to: level or ahead is good, a little behind is close.
   const due = result && result.ahead !== null ? (steps ? sum(model.week.values.slice(0, done)) : sum(model.week.values)) - result.ahead : null, pace = result && result.ahead !== null && due ? standing(due + result.ahead, due, { near: .85 }) : null;
-  return <Panel title={steps ? large ? "This week" : "Steps" : "Deficit"} w={w} reads={model.reads}
-    sub={result ? steps ? (large ? "" : "this week ") + "against " + whole(result.weekly) : "this week, target " + whole(target!) + " kcal a day" : undefined}>{() => !result
+  return <Panel title={steps ? large ? "This week" : "Steps" : "Deficit"} w={w} reads={model.reads}>{() => !result
     ? <Empty icon={steps ? <Footprints aria-hidden="true" /> : <Scales aria-hidden="true" />} title={steps ? "No daily step target set" : "No daily deficit target set"}>Set it in Settings, under {steps ? "Training targets" : "Nutrition targets"}.</Empty>
     : <>
       <Stats>
@@ -273,7 +271,7 @@ export function SleepStages({ w = 6, title = "Sleep" }: { w?: number; title?: st
   const nights = view.cut(total), slept = known(nights), mean = (values: (number | null)[]) => average(view.cut(values));
   const series = [{ name: "Deep", colour: tone(1), values: deep }, { name: "Core", colour: tone(2), values: core }, { name: "REM", colour: tone(3), values: rem }, { name: "Not staged", colour: tone(4), values: plain }, { name: "Awake", colour: tone(6), values: awake }]
     .filter(s => known(view.cut(s.values)).length);
-  return <Panel title={title} sub={(view.weekly ? "weekly average" : slept.length + " nights") + " by stage"} w={w} reads={[sleep]}>{() => !slept.length
+  return <Panel title={title} w={w} reads={[sleep]}>{() => !slept.length
     ? <Empty icon={<Moon aria-hidden="true" />} title={"No sleep synced " + view.inPeriod} />
     : <>
       <Stats>
@@ -302,7 +300,7 @@ export function WorkoutTypes({ w = 4, go }: { w?: number; /** Opens the tab that
   const ago = (day: string) => { const days = Math.round((Date.parse(today + "T12:00:00") - Date.parse(day + "T12:00:00")) / 86400000); return days <= 0 ? "today" : days === 1 ? "yesterday" : days + " days ago"; };
   const loose = trained.get("No muscle group")?.count ?? 0, sessions = sum(activity.map(row => row.count));
   const partial = !!(training.log.data?.hasMore || training.workouts.data?.partial);
-  return <Panel title="Workout types" sub={"what you trained · " + view.text} w={w} flush reads={[training.workouts, training.log]}
+  return <Panel title="Workout types" w={w} flush reads={[training.workouts, training.log]}
     fresh={partial ? <span className="jv-fresh is-partial">Partial history</span> : undefined}
     foot={<span>A workout counts once for each muscle group you tapped. Gym sessions and runs logged within two hours of a matching watch record count once. See Other in Sessions for other activities.</span>}>{() => !rows.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title={"No sessions " + view.inPeriod} />
@@ -323,12 +321,12 @@ export const bodyParts = [{ id: "weight", name: "Weight", unit: "kg", format: on
 const bodyColour = { weight: tone(1), fat: tone(3), lean: tone(2) };
 /** Weight, body fat and lean mass as three lines on one chart. Weight and lean mass share the kilo axis at the left; body
  *  fat is a share, so it has its own axis at the right, in its line's colour. The figures above the chart are its key. */
-export function BodyOverview() {
+export function BodyOverview({ w = 5 }: { w?: number }) {
   const body = useBody(), view = useWindow();
   const parts = bodyParts.map(part => { const values = view.cut(body[part.id]), list = known(values); return { ...part, values, list, line: lineOf(body[part.id], view.cut), colour: bodyColour[part.id], change: list.length > 1 ? list.at(-1)! - list[0] : null }; });
   const drawn = parts.filter(part => known(part.line).length > 1), kilos = drawn.some(part => part.unit === "kg");
   const left = [...new Set(Object.values(body.out).flat())].filter(i => i >= view.first && i < view.end).sort((a, b) => a - b);
-  return <Panel title="Body" sub={"weight, body fat, lean mass · " + view.text} w={5} reads={body.reads} foot={leftOut(left, body.year)}>{() => !parts.some(part => part.list.length)
+  return <Panel title="Body" w={w} reads={body.reads} foot={leftOut(left, body.year)}>{() => !parts.some(part => part.list.length)
     ? <Empty icon={<Scales aria-hidden="true" />} title={"No weigh-in " + view.inPeriod} />
     : <>
       <Stats>{parts.map(part => <Stat key={part.id} label={<><i className="jv-key" style={{ "--c": part.colour } as CSSProperties} />{part.name + (part.id === "lean" && body.calculated ? ", calculated" : "")}</>}
@@ -375,7 +373,8 @@ export function NutritionOverview() {
   const rows = [{ name: "Calories", values: energy.eaten, target: energyGoal as number | null, unit: "kcal", lower: true }, { name: "Protein", values: energy.nutrient("protein_grams"), target: energy.proteinTarget, unit: "g", lower: false },
     { name: "Carbs", values: energy.nutrient("carbohydrates_grams"), target: carbGoal, unit: "g", lower: true }, { name: "Fat", values: energy.nutrient("fat_grams"), target: fatGoal, unit: "g", lower: true }]
     .map(row => ({ ...row, mean: average(view.cut(row.values)) })).filter(row => row.mean !== null).map(row => ({ ...row, tone: standing(row.mean, row.target, { lower: row.lower, near: row.lower ? .9 : .8 }) }));
-  return <Panel title="Nutrition" sub="logged days only" w={4} reads={energy.reads} fresh={quiet && count > 0 ? <span className="jv-status jv-status--idle"><i className="jv-hl-ring" />Not logging now</span> : undefined}>{() => !count
+  return <Panel title="Nutrition" w={4} reads={energy.reads} fresh={quiet && count > 0 ? <span className="jv-status jv-status--idle"><i className="jv-hl-ring" />Not logging now</span> : undefined}
+    foot={rows.length > 0 ? <span>Averages are of logged days.</span> : undefined}>{() => !count
     ? <Empty icon={<BowlFood aria-hidden="true" />} title="No nutrition logged in 12 weeks">Days you log a meal appear here.</Empty>
     : <>
       <div className="jv-hl-side"><DayGrid days={grid} values={logged} today={today} label="Days with a nutrition log, 12 weeks" describe={i => dayText(grid[i], true) + (logged[i] ? " · logged, " + whole(energy.eaten.slice(-84)[i]!) + " kcal" : " · not logged")} />

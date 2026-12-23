@@ -8,34 +8,29 @@ import { mobileLog } from "../library/gym-note";
 import { clock, Fresh } from "../design/Widget";
 import { useGuidedView } from "../control/useGuidedView";
 import { resolveHealthGuide, windowBounds } from "../health/guided-health.mjs";
-import { previousBounds } from "../health/health-progress.mjs";
 import { addDays } from "../home/home-data.mjs";
 import { HealthContext, healthStore, reportKey, rowsKey, useHealth, useMetric, WORKOUT_LOG_PARAMS, type Rows, type Span, type WorkoutLogReport } from "../health/health-read";
 import { Stepper, dayText, useMusclePick, useTraining, useWindow } from "../health/HealthParts";
 import { ProgressPanels } from "../health/ProgressPanels";
 import { Recovery } from "../health/RecoveryPanel";
-import { BodyOverview, DayFigures, Energy, NutritionOverview, SessionPanel, SleepStages, Strength, TrainingYear, WeekCatchUp, WorkoutTypes, bodyParts } from "../health/OverviewWidgets";
+import { DayFigures, Energy, NutritionOverview, SessionPanel, SleepStages, Strength, TrainingYear, WeekCatchUp, WorkoutTypes, bodyParts } from "../health/OverviewWidgets";
 import { BedtimeWake, BodyChart, BudgetToday, ByWeekday, Composition, Distance, EarlierWeeksPanel, EveryDay, Goals, GymNotes, History, LoggedDays, LoggedYear, Meals, Night, OnLoggedDays, Records, Runs, SessionsTable, SleepTrend, TrainingTime, WeeksTarget, WorkoutLog } from "../health/TabWidgets";
 import { BodyTrends } from "./BodyTrends";
 import { HealthCapture } from "./HealthCapture";
 import { localDate, muscleGroups, type Capture, type HealthRoute, type Lift, type Workout } from "./health-data";
 import "../design/health.css";
 
-const tabs = [["progress", "Progress"], ["overview", "Overview"], ["training", "Training"], ["steps", "Steps"], ["sleep", "Sleep"], ["nutrition", "Nutrition"], ["body", "Body"]] as const;
+const tabs = [["overview", "Overview"], ["training", "Training"], ["steps", "Steps"], ["sleep", "Sleep"], ["nutrition", "Nutrition"], ["body", "Body"]] as const;
 type Tab = typeof tabs[number][0];
 const spans: [Span, string][] = [["day", "Day"], ["week", "Week"], ["month", "Month"], [7, "7 days"], [30, "30 days"], ["last_month", "Last month"], [90, "90 days"], [365, "Year"]];
 // A link from Home names a measure and a period; the period control here counts days back from today.
 const spanOf = { Day: "day", Week: 7, Month: 30, All: 365 } as const;
 
-/** The dates shown and what they are compared with; a single day can be stepped through. */
-function Range({ today, span, day, setDay }: { today: string; span: Span; day: string; setDay: (next: string) => void }) {
-  const { from, to } = windowBounds(today, span, day), previous = previousBounds(today, span, from);
-  const text = from === to ? dayText(from, true) : dayText(from) + " – " + dayText(to);
-  return <div className="jv-hl-range">
-    {span === "day" ? <><Stepper what="day" label={text} previous={from > addDays(today, -364) ? () => setDay(addDays(from, -1)) : undefined} next={from < today ? () => setDay(addDays(from, 1)) : undefined} />
-      {from !== today && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setDay(today)}>Today</button>}</> : <b>{text}</b>}
-    <span>{previous ? "vs " + previous.name.toLowerCase() + ", " + (previous.from === previous.to ? dayText(previous.from) : dayText(previous.from) + " – " + dayText(previous.to)) : "no earlier period loaded"}</span>
-  </div>;
+/** Steps through single days while Day is the period. */
+function DayStepper({ today, day, setDay }: { today: string; day: string; setDay: (next: string) => void }) {
+  const { from } = windowBounds(today, "day", day);
+  return <><Stepper what="day" label={dayText(from, true)} previous={from > addDays(today, -364) ? () => setDay(addDays(from, -1)) : undefined} next={from < today ? () => setDay(addDays(from, 1)) : undefined} />
+    {from !== today && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setDay(today)}>Today</button>}</>;
 }
 
 /** When Apple Health data last reached Jarvis. Always words beside the dot. */
@@ -58,8 +53,8 @@ function useSessionTopic(tab: "overview" | "training", sessions: ReturnType<type
   usePageTopic([topic(tab, span), day, session].filter(Boolean).join(" · "));
 }
 
-/** Overview: the selected day drives the Day figures and the Session. */
-function Overview({ today, training }: { today: string; training: () => void }) {
+/** Overview: the briefing and progress first; the selected day drives the Day figures and the Session. */
+function Overview({ today, training, onDay }: { today: string; training: () => void; onDay: (day: string) => void }) {
   const { sessions } = useTraining(), [day, setDay] = usePageState("day", today), [session, setSession] = usePageState<string | undefined>("overviewSession", undefined);
   useSessionTopic("overview", sessions, session, day);
   const view = useWindow(), from = view.from, to = view.to;
@@ -78,12 +73,12 @@ function Overview({ today, training }: { today: string; training: () => void }) 
     setSession(sessions.filter(s => s.synced && s.day === next).at(-1)?.id ?? session);
   }
   return <>
+    <ProgressPanels onDay={onDay} training={training} />
     <TrainingYear selected={day} onSelect={pick} />
     <DayFigures day={day} onSelect={next => next !== day && pick(next)} /><SessionPanel from={from} to={to} id={session} onSelect={id => { setSession(id); setDay(sessions.find(s => s.id === id)?.day ?? day); }} />
-    <Strength /><Energy />
-    <WorkoutTypes go={training} />
-    <WeekCatchUp kind="steps" /><WeekCatchUp kind="deficit" /><SleepStages />
-    <Recovery /><BodyOverview /><NutritionOverview />
+    <Energy />
+    <WeekCatchUp kind="steps" /><WeekCatchUp kind="deficit" />
+    <SleepStages w={5} /><Recovery /><NutritionOverview />
   </>;
 }
 function Training({ notes, open, edit, sessionFilter, onSessionFilter }: { notes: Note[]; open: (path: string, directory: string) => void; edit: (entry: Workout | Lift) => void; sessionFilter: "all" | "gym" | "run" | "other"; onSessionFilter: (next: "all" | "gym" | "run" | "other") => void }) {
@@ -125,7 +120,7 @@ function HealthGuidedViews({ root, tab, setTab, span, setSpan, sessionFilter, se
 }
 
 export function DesktopHealth({ account, notes, open, initial }: { initial?: HealthRoute; account: string | null; notes: Note[]; open: (path: string, directory: string) => void }) {
-  const [tab, setTab] = usePageState<Tab>("tab", initial?.metric ?? "progress", !!initial), [span, setSpan] = usePageState<Span>("span", initial ? spanOf[initial.period] : "month", !!initial);
+  const [tab, setTab] = usePageState<Tab>("tab", initial?.metric ?? "overview", !!initial), [span, setSpan] = usePageState<Span>("span", initial ? spanOf[initial.period] : "month", !!initial);
   const [sessionFilter, setSessionFilter] = usePageState<"all" | "gym" | "run" | "other">("workouts", "all");
   usePageTopic(tab === "overview" || tab === "training" ? null : topic(tab, span));
   const [capture, setCapture] = useState<Capture | null>(null), [editing, setEditing] = useState<Workout | Lift | null>(null), [receipt, setReceipt] = useState("");
@@ -147,20 +142,19 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
     <HealthGuidedViews root={root} tab={tab} setTab={setTab} span={span} setSpan={setSpan} sessionFilter={sessionFilter} setSessionFilter={setSessionFilter} hiddenPanels={layout.scope.hidden} busy={layout.editing || !!capture || !!editing} />
     <div ref={root} className="jv jv-page jv-health-page" onKeyDown={layout.onKeyDown}>
     <header className="jv-pagehead"><h1>Health</h1><Synced /><span className="jv-grow" />
+      {span === "day" && <DayStepper today={today} day={day} setDay={setDay} />}
       <div className="jv-seg" role="group" aria-label="Period" data-control="choice">{spans.map(([days, name]) => <button type="button" key={days} aria-pressed={span === days} onClick={() => setSpan(days)}>{name}</button>)}</div>
       {!layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh health data" title="Refresh" onClick={() => store.refresh()}><ArrowClockwise size={15} aria-hidden="true" /></button>}
       <LayoutTools layout={layout} beforeEdit={() => { setCapture(null); setEditing(null); }} />
       {!layout.editing && <div className="jv-row" role="group" aria-label="Log health entry">{log("meal")}{log("lift")}{log("workout", true)}</div>}
     </header>
     <nav className="jv-hl-tabs" aria-label="Health sections" data-control="choice">{tabs.map(([id, name]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{name}</button>)}</nav>
-    <Range today={today} span={span} day={day} setDay={setDay} />
     <div className="jv-page__body jv-hl-body">
       {capture && <HealthCapture account={account} key={capture} kind={capture} onClose={() => setCapture(null)} onSaved={message => saved(message, capture === "meal" ? "nutrition" : "training")} />}
       {editing && <HealthCapture account={account} key={editing.id} kind={"sessionType" in editing ? "workout" : "lift"} existing={editing} onClose={() => setEditing(null)} onSaved={message => saved(message)} />}
       {receipt && <div role="status" className="health-receipt jv-toast"><Check size={16} aria-hidden="true" />{receipt}</div>}
       <ChartEditing.Provider value={layout.editing}><PanelGrid layout={layout} className="jv-hl-grid" label={tabs.find(([id]) => id === tab)![1]}>
-        {tab === "progress" && <ProgressPanels onDay={next => { setDay(next); setSpan("day"); }} onSpan={setSpan} />}
-        {tab === "overview" && <Overview today={today} training={() => setTab("training")} />}
+        {tab === "overview" && <Overview today={today} training={() => setTab("training")} onDay={next => { setDay(next); setSpan("day"); }} />}
         {tab === "training" && <Training notes={notes} open={open} edit={entry => { setReceipt(""); setCapture(null); setEditing(entry); }} sessionFilter={sessionFilter} onSessionFilter={setSessionFilter} />}
         {tab === "steps" && <><WeekCatchUp kind="steps" w={4} large /><EveryDay /><EarlierWeeksPanel /><History metric="steps" w={8} /><Distance /></>}
         {tab === "sleep" && <><Night /><SleepStages w={7} title="Every night" /><BedtimeWake /><SleepTrend /><Goals metric="sleep" /><ByWeekday /><History metric="sleep" w={8} /></>}

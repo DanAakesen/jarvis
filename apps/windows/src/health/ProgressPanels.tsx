@@ -8,7 +8,8 @@ import { fixed, tone, whole } from "./health-charts";
 import { Panel, dayText, known, signed, useWindow } from "./HealthParts";
 import { useHealth, useRows } from "./health-read";
 import { useHealthProgress, useWeeklyAssessment, type ProgressQuery } from "./progress-data";
-import { bodyHeadline, briefingView, direction, progressQuery } from "./health-progress.mjs";
+import { BodyOverview, Strength, WorkoutTypes } from "./OverviewWidgets";
+import { briefingView, direction, progressQuery } from "./health-progress.mjs";
 
 const one = fixed(1);
 const hoursShort = (v: number) => { const m = Math.round(v * 60); return Math.floor(m / 60) + "h " + String(m % 60).padStart(2, "0") + "m"; };
@@ -16,10 +17,10 @@ const rangeText = (range: HealthProgressRange) => range.from === range.to ? dayT
 
 function Briefing() {
   const weekly = useWeeklyAssessment();
-  return <Panel title="Health Briefing" w={12} loading="table" reads={[weekly]} sub="last 7 days against the 7 before">{() => {
+  return <Panel title="Health Briefing" w={12} loading="table" reads={[weekly]}>{() => {
     const data = weekly.data!, report = briefingView(data);
     return <details className="jv-hp-brief">
-      <summary><span><b>{report.headline}</b>{report.gaps.length > 0 && <small>{report.gaps.length === 1 ? "1 data gap" : report.gaps.length + " data gaps"}</small>}</span><CaretDown size={14} aria-hidden="true" /></summary>
+      <summary><span>{report.headline}{report.gaps.length > 0 && <small>{report.gaps.length === 1 ? "1 data gap" : report.gaps.length + " data gaps"}</small>}</span><CaretDown size={14} aria-hidden="true" /></summary>
       <p className="jv-sub">{rangeText(data.current)} compared with {rangeText(data.previous)}. Today is left out.</p>
       <div className="jv-hp-brief__grid">{report.sections.map(section => <section key={section.title} aria-label={section.title}>
         <h4>{section.title}</h4>
@@ -44,8 +45,8 @@ const excludedName: Record<string, string> = { weightKg: "weight", bodyFatPercen
 function BodyProgress({ query }: { query: ProgressQuery }) {
   const read = useHealthProgress(query), view = useWindow(), progress = read.data;
   const single = query.period === "day";
-  return <Panel title="Body" heading={progress ? bodyHeadline(progress.summaries, query.period) : "Body"} w={12} flush loading="chart" reads={[read]}
-    sub={progress && !single ? "average readings · dashed is " + rangeText(progress.previous) : undefined}>{() => {
+  return <Panel title="Body" w={12} flush loading="chart" reads={[read]}
+    foot={progress && !single ? <span>Average readings. The dashed line is {rangeText(progress.previous)}.</span> : undefined}>{() => {
     const data = progress!;
     // Muscle and lean mass appear only when something actually supplies them.
     const cards = bodyCards.filter(card => card.field !== "muscleMassKg" && card.field !== "leanBodyMassKg" || [...data.days, ...data.previousDays].some(day => day[card.field] !== null));
@@ -216,7 +217,6 @@ function MusclesTrained({ query, picked, onClear }: { query: ProgressQuery; pick
   const read = useHealthProgress(query), view = useWindow(), progress = read.data;
   const selected = progress?.training.current.sessions.find(session => session.id === picked);
   return <Panel title="Muscles trained" w={5} loading="chart" reads={[read]}
-    sub={selected ? dayText(selected.date, true) : view.text}
     foot={<span>Sessions per muscle group from your logs.</span>}
     controls={selected && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onClear}>Show all</button>}>{() => {
     const counts = new Map<string, number>(selected ? selected.muscleGroups.map(group => [group, 1])
@@ -233,16 +233,17 @@ const set = (kg: number | null): ReactNode => kg === null ? <span className="jv-
 
 function MatchedStrength({ query }: { query: ProgressQuery }) {
   const read = useHealthProgress(query), view = useWindow(), progress = read.data;
-  return <Panel title="Strength" w={12} flush reads={[read]} sub="heaviest set at matching reps"
-    foot={progress && <span>Previous is {rangeText(progress.previous)}. A dash means nothing to compare.</span>}>{() => !progress!.strength.length
+  return <Panel title="Strength" w={12} flush reads={[read]}
+    foot={progress && <span>Heaviest set at matching reps. Previous is {rangeText(progress.previous)}. A dash means nothing to compare.</span>}>{() => !progress!.strength.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title={"No lifts " + view.inPeriod}>Log a lift when you set a record and it appears here.</Empty>
     : <div className="jv-scroll"><table className="jv-table jv-hp-lifts"><thead><tr><th>Lift</th><th className="is-num">Reps</th><th className="is-num">Previous</th><th className="is-num">Current</th><th className="is-num">Change</th></tr></thead>
       <tbody>{progress!.strength.map(row => <tr key={row.exerciseKey + row.reps}><td><b>{row.exerciseName}</b></td><td className="is-num">{row.reps}</td><td className="is-num">{set(row.previousKg)}</td><td className="is-num">{set(row.currentKg)}</td>
         <td className="is-num">{row.changeKg === null ? <span className="jv-faint">–</span> : row.changeKg === 0 ? "Same" : <span className={"jv-delta " + (row.changeKg > 0 ? "is-up is-good" : "is-down is-bad")}>{signed(row.changeKg, one)} kg</span>}</td></tr>)}</tbody></table></div>}</Panel>;
 }
 
-/** Whether fat is going down and muscle up, with the habits behind it. */
-export function ProgressPanels({ onDay, onSpan }: { onDay: (day: string) => void; onSpan: (span: "month" | 30) => void }) {
+/** Whether fat is going down and muscle up, with the habits behind it. The server compares up to a month; longer
+ *  periods keep the long-range Body, Workout types and Strength widgets. */
+export function ProgressPanels({ onDay, training }: { onDay: (day: string) => void; training: () => void }) {
   const { today, span, day } = useHealth();
   const [workout, setWorkout] = useState<string>();
   const query = useMemo(() => progressQuery(span, today, day), [span, today, day]);
@@ -254,9 +255,6 @@ export function ProgressPanels({ onDay, onSpan }: { onDay: (day: string) => void
       <Workouts query={query} picked={workout} onPick={setWorkout} />
       <MusclesTrained query={query} picked={workout} onClear={() => setWorkout(undefined)} />
       <MatchedStrength query={query} />
-    </> : <Panel title="Progress" w={12}>{() => <div className="jv-hp-limit">
-      <p>Progress compares up to a month at a time. The other tabs show {span === 365 ? "the whole year" : "90 days"}.</p>
-      <div className="jv-row"><button type="button" className="jv-btn jv-btn--sm" onClick={() => onSpan("month")}>This month</button><button type="button" className="jv-btn jv-btn--sm" onClick={() => onSpan(30)}>30 days</button></div>
-    </div>}</Panel>}
+    </> : <><BodyOverview w={12} /><WorkoutTypes w={12} go={training} /><Strength w={12} /></>}
   </>;
 }
