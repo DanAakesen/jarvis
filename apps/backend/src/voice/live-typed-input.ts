@@ -1237,7 +1237,11 @@ export function createLiveTypedWorkspace(options: {
         const bound = bind(run);
         return bound instanceof Promise ? bound.then(dispatch) : dispatch(bound);
       },
-      arrive: run => inner.arrive?.(run),
+      // A typed request gets its Windows origin only after the lane, so its place is taken with the message's own.
+      arrive: run => {
+        const origin = run.request.typed ? sends.get(run.request.turnId)?.origin : undefined;
+        inner.arrive?.(origin ? { ...run, request: { ...run.request, windowsOrigin: origin } } : run);
+      },
     }),
     stop: target => {
       for (const send of sends.values()) {

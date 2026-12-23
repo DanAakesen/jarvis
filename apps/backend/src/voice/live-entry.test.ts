@@ -7293,7 +7293,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const spokenPcCall = async (planner: PcActPlanner, classifier: NonNullable<NonNullable<CallOptions>['reflexClassifier']>) => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
-      const { app, service, store, provider, sessionId } = await startTrialCall({
+      const { app, service, store, provider, device, sessionId } = await startTrialCall({
         scope: 'windows', windowsApp: { commands: [] }, piAuth,
         beforeDial: (app, lease) => {
           pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
@@ -7316,7 +7316,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>);
       const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
-      return { pc, provider, say, outputs, receipt, tool };
+      return { pc, provider, device, say, outputs, receipt, tool };
     };
 
     it('keeps words queued behind a busy PI turn out of an app a faster command opens meanwhile', async () => {
@@ -7360,7 +7360,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     /** A call in which PI has just typed "milk" into the Chrome tab in front, for Dan's next spoken words. */
     const typedMilkInChrome = async () => {
-      const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(
+      const { pc, provider, device, say, outputs, receipt, tool } = await spokenPcCall(
         { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
           ? { operation: 'done', confidence: 1 }
           : goal.startsWith('Scroll')
@@ -7368,9 +7368,10 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
             : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
         {
           classify: async (text, targets) => {
-            const found = targets.find(({ choice }) => choice === 'pc_app_act');
+            const opening = text.startsWith('Open Spotify');
+            const found = targets.find(({ choice }) => choice === (opening ? 'pc_app_open' : 'pc_app_act'));
             return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
-              target: found ? { ...found, arguments: { ...found.arguments, goal: text } } : null };
+              target: found ? { ...found, arguments: { ...found.arguments, ...(opening ? { value: 'Spotify' } : { goal: text }) } } : null };
           },
         },
       );
@@ -7386,8 +7387,25 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         windowId: expect.any(String), document: { tabId: pc.tabs[0]!.id, url: pc.tabs[0]!.url }, carried: true,
       } };
       const switchTab = (to = 1) => { pc.tabs.forEach((tab, index) => { tab.focused = index === to; }); };
-      return { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab };
+      return { pc, provider, device, say, outputs, receipt, tool, heldToFirstTab, switchTab };
     };
+
+    it.each(['spoken', 'typed'])(
+      'keeps a %s follow-up waiting behind a busy PI turn on the Chrome tab it was about', async (how) => {
+        const { provider, device, say, outputs, heldToFirstTab } = await typedMilkInChrome();
+        say(2, 5_000, 'What is new today?');
+        await until(() => provider.runs.length === 2, 'the busy turn');
+        if (how === 'typed') device.sendTyped('Now type "eggs" there too.');
+        else say(3, 9_000, 'Now type "eggs" there too.');
+        const before = outputs().length;
+        say(4, 13_000, 'Open Spotify.', 'control_windows');
+        await until(() => outputs().length === before + 1, 'the faster command');
+        provider.runs[1]!.finish('Nothing much.');
+        await until(() => provider.runs.length === 3, 'the waiting follow-up');
+
+        expect(provider.runs[2]!.pcTurn).toEqual(heldToFirstTab);
+        provider.runs[2]!.finish('Spotify was opened meanwhile.');
+      });
 
     it.each([
       ['PI', 'the same tab', false, ['milk', 'eggs']],
