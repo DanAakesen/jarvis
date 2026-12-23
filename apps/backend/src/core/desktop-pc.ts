@@ -50,7 +50,10 @@ export interface DesktopPcStatus {
   readonly capabilities: readonly PcCapability[];
 }
 export type DesktopPcFrame =
-  | { event: 'pc-command'; data: { id: string; command: string; arguments: Record<string, unknown>; expiresAt: number; windowIdentity: true } }
+  | {
+    event: 'pc-command';
+    data: { id: string; command: string; arguments: Record<string, unknown>; expiresAt: number; windowIdentity: true; tabIdentity: true };
+  }
   | { event: 'pc-cancel'; data: { id: string } }
   | { event: 'pc-voice-state'; data: { active: boolean } };
 type Sender = (frame: DesktopPcFrame) => boolean;
@@ -169,10 +172,13 @@ export class DesktopPcChannel {
     if (signal.aborted) throw pcCancellation(signal);
     if (this.pending.size >= 16) throw new ToolFailure('The PC is busy with other commands. Try again in a moment.');
     const id = randomUUID();
-    // windowIdentity asks the app for window ids and an explicit "not in front" answer; older apps ignore it.
+    // windowIdentity asks the app for window ids and an explicit "not in front" answer, tabIdentity for the Chrome
+    // tab an open or switch landed on; older apps ignore both.
     const frame: DesktopPcFrame = {
       event: 'pc-command',
-      data: { id, command, arguments: args, expiresAt: Date.now() + this.timeoutMs, windowIdentity: true },
+      data: {
+        id, command, arguments: args, expiresAt: Date.now() + this.timeoutMs, windowIdentity: true, tabIdentity: true,
+      },
     };
     if (Buffer.byteLength(JSON.stringify(frame.data)) > maxFrameBytes) throw new ToolRefusal('The PC command is too large.');
     return new Promise((resolve, reject) => {

@@ -60,7 +60,8 @@ const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
 // `unnamed`: opened without a window id, which only an older PC app is excused for.
 // `carried`: the window an earlier request used, which a follow-up is held to.
-// `shown`: what an opened window showed. It holds follow-ups only; the opening turn goes on with the window.
+// `document`: the tab the open receipt named, or what pc_act worked in. `shown`: what an opened window showed when
+// the receipt named no tab; it holds follow-ups only, and the opening turn goes on with the window.
 type TurnTarget =
   | { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument }
   // `held`: what the turn was on before an open that was refused, which it stays on.
@@ -70,7 +71,8 @@ type TurnTarget =
  * The Chrome tab, or else the app document by its title, that pc_act worked in. One window shows many of them.
  * It belongs to its windowId: carry or replace the two together.
  */
-export type PcDocument = { tabId: string; url: string } | { title: string } | { unverified: true };
+// A tab named by an open receipt has no url until something is typed, so its redirects stay the same document.
+export type PcDocument = { tabId: string; url?: string } | { title: string } | { unverified: true };
 export type PcWindowUse = { windowId?: string; document?: PcDocument };
 // Apps mark unsaved changes in front of the title.
 const documentTitle = (title: string): string => title.replace(/^[\s*●]+/u, '');
@@ -499,9 +501,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     targets.set(pending);
     // Naming another window lets go of the held one at once: a stopped or unverified open may already have moved the PC.
     recordUse(use, {});
-    let result: Record<string, unknown>;
+    let receipt: Record<string, unknown>;
     try {
-      result = await runPcOpen(pc, input, signal, logger);
+      receipt = await runPcOpen(pc, input, signal, logger);
     } catch (error) {
       // A refusal opened nothing, so the turn stays where it was.
       if (held && error instanceof ToolRefusal && targets.get() === pending) {
@@ -510,25 +512,31 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       }
       throw error;
     }
+    // The tab identity is for holding input, not for the model.
+    const { tab: namedTab, ...result } = receipt;
+    const tab = typeof namedTab === 'string' ? namedTab : undefined;
     // A later open of this turn has replaced this one, so this receipt no longer says where follow-on input goes.
     const current = targets.get();
     if (current && current !== pending) return result;
     // Another app than the caller asked for never becomes the target of follow-on input.
     if (accepts(result)) {
-      const opened = openedTarget(result);
+      const opened = openedTarget(result, tab, isRecord(input) && input.target === 'url');
       targets.set(opened);
-      recordUse(use, heldWindow(opened));
+      const kept = heldWindow(opened);
+      recordUse(use, kept);
       markActed();
       const used = pcUsedWindow.getStore();
-      if (used && isWindowId(result.windowId)) {
-        used.windowId = result.windowId;
+      if (used && kept.windowId) {
+        used.windowId = kept.windowId;
         // A new target: whatever tab or document was used before it no longer applies.
         delete used.document;
+        if (kept.document) used.document = kept.document;
       }
-      // Only an app open or a window switch can land in a Chrome window that was already showing tabs.
+      // Only an app open or a window switch can land in a Chrome window that was already showing tabs. A receipt
+      // without a tab is from an older PC app, so the tab is looked up now.
       const mayBeChrome = result.activated === true ||
         (typeof result.app === 'string' && /chrom(?:e|ium)/iu.test(result.app));
-      if ('windowId' in opened && mayBeChrome && result.inFront !== false && pc.namesWindows()) {
+      if (tab === undefined && 'windowId' in opened && mayBeChrome && result.inFront !== false && pc.namesWindows()) {
         const shown = await readShownTab(pc, opened.windowId, signal, logger);
         if (shown && targets.get() === opened) {
           opened.shown = shown;
@@ -774,8 +782,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
           const held = target && 'windowId' in target ? target : undefined;
+          // A tab without a url is the one an open receipt named; no run has started there.
+          const started = held?.document !== undefined &&
+            !('tabId' in held.document && held.document.url === undefined);
           let guarded = guardedPcActBridge(pc, request.log, held,
-            held?.carried ? carriedWindowMoved : held?.document ? startedWindowMoved : openedWindowMoved);
+            held?.carried ? carriedWindowMoved : started ? startedWindowMoved : openedWindowMoved);
           // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
           // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
           let observed = false;
@@ -1019,9 +1030,10 @@ async function readShownTab(
     const tab = await readBrowserTarget(pc, undefined, until, logger, true);
     if (tab.alone) return { tabId: tab.id, url: tab.url };
   } catch {
-    // Without the tab, the title still shows a switch.
+    // Unnamed, as below.
   }
-  return { title: documentTitle(title) };
+  // Several tabs can carry this title, so it cannot show later that the same one is in front.
+  return { unverified: true };
 }
 
 async function readWindowsObservation(
@@ -1111,7 +1123,7 @@ function guardedPcActBridge(
     if (!expected || sent) return;
     const showing = 'tabId' in expected
       ? application === 'chrome' && shown !== undefined && shown.alone &&
-        shown.id === expected.tabId && shown.url === expected.url
+        shown.id === expected.tabId && (expected.url === undefined || shown.url === expected.url)
       : 'title' in expected && documentTitle((await activeWindow(signal)).title) === expected.title;
     if (!showing) throw new ToolRefusal(documentMoved);
   };
@@ -1420,9 +1432,17 @@ function createTurnTargets() {
   };
 }
 
-function openedTarget(result: Record<string, unknown>): TurnTarget {
+function openedTarget(result: Record<string, unknown>, tab: string | undefined, page: boolean): TurnTarget {
   // Only a window id proves where follow-on input would land: the PC reads that window only while it is in front.
-  if (isWindowId(result.windowId)) return { windowId: result.windowId };
+  if (isWindowId(result.windowId)) {
+    const { windowId } = result;
+    // 'none': not a Chrome window. Undefined: an older PC app, which cannot name a tab.
+    if (tab === undefined || tab === 'none') return { windowId };
+    if (tab !== 'unknown') return { windowId, document: { tabId: tab } };
+    // Nothing shows which tab it is. A page is then not confirmed; a window is still the one this request named.
+    const unverified: PcDocument = { unverified: true };
+    return page ? { unconfirmed: true, held: { windowId, document: unverified } } : { windowId, shown: unverified };
+  }
   // Known not to be in front; otherwise the open just names no window, as a page open or an older PC app does.
   return result.inFront === false ? { unconfirmed: true } : { unnamed: true };
 }
@@ -1605,19 +1625,24 @@ const BROWSER_FALLBACK_NOTES = new Set([
 
 function validResult(command: PcCommand['name'], value: unknown): value is Record<string, unknown> {
   if (!isRecord(value)) return false;
-  if (command === 'open_url' && Object.keys(value).length === 2) {
+  if (command === 'open_url') {
+    const { opened, note, tab, windowId, ...rest } = value;
     // Accept the older note too; the program on the PC updates separately from the backend.
-    return value.opened === true && typeof value.note === 'string' && BROWSER_FALLBACK_NOTES.has(value.note);
+    return opened === true && Object.keys(rest).length === 0 &&
+      (note === undefined || (typeof note === 'string' && BROWSER_FALLBACK_NOTES.has(note))) &&
+      (tab === undefined || isReceiptTab(tab)) &&
+      (windowId === undefined || (tab !== undefined && isWindowId(windowId)));
   }
   if (command === 'open_app' && value.opened === false) {
     return Object.keys(value).length === 2 && Array.isArray(value.candidates) &&
       value.candidates.length > 0 && value.candidates.length <= 8 && value.candidates.every(isAppName);
   }
   if (command === 'open_app' && Object.keys(value).length > 1) {
-    const { opened, app, windowId, foreground, ...rest } = value;
+    const { opened, app, windowId, foreground, tab, ...rest } = value;
     return opened === true && isAppName(app) && Object.keys(rest).length === 0 &&
       (windowId === undefined || isWindowId(windowId)) &&
-      (foreground === undefined || foreground === false);
+      (foreground === undefined || foreground === false) &&
+      (tab === undefined || (windowId !== undefined && isReceiptTab(tab)));
   }
   if (command === 'media') {
     return Object.keys(value).length === 2 && value.controlled === true &&
@@ -1632,13 +1657,17 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
   if ((command === 'open_folder' || command === 'open_file') && Object.keys(value).length === 2) {
     return (value.launched === true && value.verified === false) || (value.opened === true && isWindowId(value.windowId));
   }
-  if (['open_url', 'open_app', 'open_folder', 'open_file'].includes(command)) {
+  if (['open_app', 'open_folder', 'open_file'].includes(command)) {
     return Object.keys(value).length === 1 && value.opened === true;
   }
   if (command === 'active_window') {
     return typeof value.title === 'string' && value.title.length <= 200 && hasOptionalWindowId(value);
   }
-  if (command === 'focus_window') return value.activated === true && hasOptionalWindowId(value);
+  if (command === 'focus_window') {
+    const { tab, ...rest } = value;
+    return rest.activated === true && hasOptionalWindowId(rest) &&
+      (tab === undefined || (rest.windowId !== undefined && isReceiptTab(tab)));
+  }
   if (command === 'uia_snapshot') return validUiAutomationSnapshot(value);
   if (command === 'uia_act') return validUiAutomationAction(value);
   if (command === 'window_capture') return validWindowCapture(value);
@@ -1660,6 +1689,11 @@ function isAppName(value: unknown): value is string {
 
 function isWindowId(value: unknown): value is string {
   return typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(value);
+}
+
+/** A tab id, or 'unknown' / 'none' when the PC named no tab. */
+function isReceiptTab(value: unknown): boolean {
+  return typeof value === 'string' && isTabId(value);
 }
 
 /** A one-field result that may also carry the window's id. */
