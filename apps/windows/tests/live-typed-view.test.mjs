@@ -174,16 +174,20 @@ test("A frame that arrives after its share ended, or for a source that is not sh
   }
 });
 
-test("A share started again is read under its own generation and handle", async () => {
-  const call = await typedCall();
-  void call.transport.share("screen", "stopped");
-  void call.transport.share("screen", "started");
-  const next = call.bind("share-screen-000002");
-  assert.notEqual(next.generation, call.shared.generation);
-  void call.transport.sendText(id, "What is this?", { ...view, generation: next.generation });
-  await tick();
-  assert.equal(call.uploads[0].body.liveShareId, "share-screen-000002");
-  assert.equal(call.typed()[0].visual.frameId, frameId);
+test("After a restart, a switch or a reconnect nothing is read until the new share is bound, then under its own handle", async () => {
+  const restart = call => { void call.transport.share("screen", "stopped"); void call.transport.share("screen", "started"); };
+  const swap = call => { void call.transport.share("screen", "stopped"); void call.transport.share("camera", "started"); };
+  const reconnect = async call => { call.say(stamped("jarvis.live.session.ended", 1, { reason: "provider", reconnectable: true, retainedCallIds: [] })); await call.ready(); };
+  for (const [name, source, change] of [["restart", "screen", restart], ["switch", "camera", swap], ["reconnect", "screen", reconnect]]) {
+    const call = await typedCall();
+    await change(call);
+    await assert.rejects(call.transport.sendText(id, "What is this?", { ...call.view, source }), { message: refusals.view }, name);
+    const next = call.bind("share-after-000000002", source);
+    assert.notEqual(next.generation, call.shared.generation, name);
+    void call.transport.sendText(id, "What is this?", { ...view, source, generation: next.generation });
+    await tick();
+    assert.deepEqual([call.uploads.map(upload => upload.body.liveShareId), call.typed().map(frame => frame.visual.source)], [["share-after-000000002"], [source]], name);
+  }
 });
 
 const limited = (over = {}) => body => ({ status: 429, json: async () => ({ error: "Please wait before inspecting another screen frame.", code: "frame_rate_limited", retryAfterMs: 3000, turnId: body.turnId, ...over }) });
