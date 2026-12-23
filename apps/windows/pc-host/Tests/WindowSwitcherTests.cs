@@ -674,17 +674,24 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
-    public async Task Codex_NeverMeansAnAppThatOnlyEndsInThatName()
+    public async Task Codex_NeverMeansAnotherAppThatOnlyLooksLikeIt()
     {
         static IReadOnlyList<InstalledApp> Find(string wanted, string name) =>
             InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(name, name)]);
 
-        Assert.Empty(Find("Codex", "MyCodex"));
-        Assert.Empty(Find("Codex", "xCodex"));
-        Assert.Empty(Find("MyCodex", "Codex"));
+        foreach (var (wanted, other) in new[]
+        {
+            ("Codex", "MyCodex"), ("Codex", "xCodex"), ("MyCodex", "Codex"), ("Codex", "Code"), ("Code", "Codex"),
+            ("Codex", "Codec"), ("Codex", "CodexBar"), ("Word", "WordPad"),
+        })
+            Assert.Empty(Find(wanted, other));
         Assert.Single(Find("Codex", "OpenAI Codex"));
+        Assert.Single(Find("Codex", "Codex (Beta)"));
+        Assert.Single(Find("Codex app", "Codex"));
         Assert.Single(Find("code", "VS Code"));
         Assert.Single(Find("studio code", "Visual Studio Code"));
+        // A longer name that is only misspelt is still found.
+        Assert.Single(Find("Spotfy", "Spotify"));
 
         _desktop.Add(2, "Codex", "mycodex");
         foreach (var installed in new InstalledApp[][] { [new("MyCodex", @"C:\MyCodex\MyCodex.exe")], [] })

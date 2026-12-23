@@ -71,27 +71,30 @@ public static class InstalledAppMatcher
         var name = Expand(Normalize(appName));
         if (query == name) return 100;
         if (DiffersBySymbol(query, name)) return 0;
-        // One name counts inside another only from the start of a word: "MyCodex" is not "Codex".
+        // One name counts inside another only as whole words: "Codex" is not "Code", "MyCodex" or "CodexBar".
         if (query.Length >= 3 && name.Contains(query, StringComparison.Ordinal))
-            return StartsAWord(query, appName) ? 80 + Math.Min(query.Length, 20) / 2 : 0;
+            return HasWords(appName, query) ? 80 + Math.Min(query.Length, 20) / 2 : 0;
         if (name.Length >= 3 && query.Contains(name, StringComparison.Ordinal))
-            return StartsAWord(name, requestedName) ? 75 + Math.Min(name.Length, 20) / 2 : 0;
+            return HasWords(requestedName, name) ? 75 + Math.Min(name.Length, 20) / 2 : 0;
 
         // Likeness is judged without the symbols, so spelling them out does not make "C#" pass for "F#".
         query = Regex.Replace(query, SymbolWords, "");
         name = Regex.Replace(name, SymbolWords, "");
-        var distance = EditDistance(query, name);
-        var similarity = 1d - (double)distance / Math.Max(query.Length, name.Length);
+        // A short name one letter off is usually another app ("Codec"), so only a longer one may be misspelt.
+        var length = Math.Max(query.Length, name.Length);
+        if (length < 7) return 0;
+        var similarity = 1d - (double)EditDistance(query, name) / length;
         return similarity >= 0.6 ? (int)(similarity * 75) : 0;
     }
 
     private const string SymbolWords = "plus|sharp";
 
-    private static bool StartsAWord(string part, string text)
+    private static bool HasWords(string text, string part)
     {
         var words = Regex.Split(text, @"[^\p{L}\p{N}+#]+");
         return Enumerable.Range(0, words.Length).Any(first =>
-            Expand(Normalize(string.Concat(words[first..]))).StartsWith(part, StringComparison.Ordinal));
+            Enumerable.Range(first + 1, words.Length - first).Any(end =>
+                Expand(Normalize(string.Concat(words[first..end]))) == part));
     }
 
     // "Notepad" is not "Notepad++" and "Visual C" is not "Visual C#", however alike the names look.
