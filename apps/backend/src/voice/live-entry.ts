@@ -195,11 +195,19 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * the same context or say nothing, never change or add one. The bound origin reaches the join owner as `bindContext.windowsOrigin()`
  * (the trial puts it on Dan's spoken words, where `resolveOwnerWords` stamps the call's name on it); a grant that has been revoked since
  * is left off it, and the grant is revoked when the call ends however it ends, as a Realtime connection's close does. The iPhone origin
- * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection and later
- * tab or selection changes (they go stale in a long call and need a revisioned update frame), screenshots, UI navigation and draft
- * context. A typed press gets the same verified origin, read at Send and dropped whole if the share is revoked or the epoch is
+ * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection, screenshots,
+ * UI navigation and draft context. A typed press gets the same verified origin, read at Send and dropped whole if the share is revoked or the epoch is
  * replaced before its turn runs (`createLiveTypedWorkspace`), but no `liveWork` name: a typed lookup has no `delegationId`, so the
  * Windows app cannot confirm a stamp for it.
+ *
+ * Where Dan goes during the call. `jarvis.live.windows.context {revision, windowsOrigin}` on the entry socket moves the bound origin to
+ * the surface and tab Dan is on now (advertised by `windowsContextUpdates: true`; a host without it ends the entry as `invalid`, so a
+ * client sends it only after seeing that). It takes the same origin shape, never a grant, a selection or a shared tab: it can neither add
+ * nor move authority. `revision` is a positive safe integer; only a newer one applies. It is verified like the first offer and must name
+ * the same app runtime that started the call, or the call has NO origin until a later update verifies (a command then says the app could not
+ * be identified; it never lands where Dan no longer is). The shared tab's grant travels only when Dan is on that very tab. The host answers
+ * `jarvis.live.windows.context.result {revision, applied}`. A spoken request keeps the place Dan was at when his words first arrived, so
+ * a tab change during or after his sentence never retargets it.
  *
  * The Home briefing Dan discusses. The FIRST offer of either scope may carry `homeBriefingRef {id, revision}`, the shared ref (`homeBriefingRefSchema`)
  * of the one Home card he opened Live from. The entry frame says `homeBriefingVersion: 1` (the Realtime ready frame's word) only when the host can read Home
@@ -304,12 +312,12 @@ export interface LiveEntryBindContext {
   /** The authenticated request of the socket that opened this call, for a join whose tools act for that owner session. Absent on a host built without one. */
   readonly request?: FastifyRequest | undefined;
   /**
-   * The Windows origin the host verified for this call's first offer (a Windows scope that named a running Windows app of this owner,
-   * and optionally its shared tab), read again at each spoken request: a tab grant revoked since is dropped from it, the origin is
-   * never rebuilt from a later frame. Undefined for a call that named none, so a request is then `windowsScopeUnbound`. The join
-   * puts it on SPOKEN requests; a typed turn gets it from the host (`createLiveTypedWorkspace`), never from its frame.
+   * Where Dan is for this Windows call: the origin the host verified for its first offer, moved by each verified
+   * `jarvis.live.windows.context` update (undefined after an update that did not verify). It is read again at each use; `at` reads it as
+   * it was at an earlier moment, such as when Dan's words began. The shared tab's grant is on it only on that very tab and is dropped once
+   * revoked. Undefined for a call that named none, so a request is then `windowsScopeUnbound`. A typed turn gets it from the host at Send, never from its frame.
    */
-  readonly windowsOrigin?: () => WindowsTurnOrigin | undefined;
+  readonly windowsOrigin?: (at?: WindowsTurnOrigin) => WindowsTurnOrigin | undefined;
   /** Whether Dan is sharing this source right now (camera or screen), read from the transport's own record and never from a frame. False before the transport exists. */
   readonly sharing: (source: LiveShareSource) => boolean;
   /**
@@ -464,6 +472,7 @@ const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const TYPED = 'jarvis.voice.input_text';
 const UNSHARE = 'jarvis.live.windows.unshare';
+const CONTEXT = 'jarvis.live.windows.context';
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const hasOnlyKeys = (frame: Readonly<Record<string, unknown>>, allowed: readonly string[]) =>
   Object.keys(frame).every(key => allowed.includes(key));
@@ -669,8 +678,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const ownerKey = ownerObjectId.toLowerCase();
     let stops: LiveGrantStops | undefined;
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
-    // offer can only repeat them. Set once, when the grant is minted; no later frame rebinds it, and the client's words are never a stamp.
+    // offer can only repeat them. Set once, when the grant is minted; no later offer rebinds it, and the client's words are never a stamp.
     let windowsContext: VerifiedOfferContext | undefined;
+    // Where the latest context update says Dan is; its origin is undefined when that update did not verify.
+    let here: { readonly origin: WindowsTurnOrigin | undefined } | undefined;
+    let contextRevision = 0;
     // The shared-tab grants the host verified for this entry's offers (one, or more when an offer was refused after it checked out), kept
     // only so `unshare` can end them. Never a client's word and never sent back.
     const sharedTabs = new Set<string>();
@@ -1083,12 +1095,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       hold(() => { send({ type: 'jarvis.voice.home_briefing', status }); });
     };
 
-    // The origin a spoken request carries: the one verified at the offer, minus a shared-tab grant that has been revoked since (the
-    // Windows app ended the share, or the call that carried it ended). It is never rebuilt from a frame and never gains a grant.
-    const windowsOriginNow = (): WindowsTurnOrigin | undefined => {
+    // The origin a spoken request carries: where Dan was `at` (his words), or is now. The first offer's shared-tab grant goes only with
+    // that tab, and not once revoked (the Windows app ended the share, or the call that carried it ended). No update adds one.
+    const windowsOriginNow = (at?: WindowsTurnOrigin): WindowsTurnOrigin | undefined => {
       const bound = windowsContext?.origin;
-      if (!bound?.grant || !options.windowsOrigin?.isRevoked(bound.grant)) return bound;
-      return { clientId: bound.clientId, ownerId: bound.ownerId, surface: bound.surface, ...(bound.tabId ? { tabId: bound.tabId } : {}) };
+      const place = at ?? (here ? here.origin : bound);
+      if (!bound || !place) return undefined;
+      const grant = bound.grant !== undefined && place.surface === 'browser' && place.tabId === bound.tabId && !options.windowsOrigin?.isRevoked(bound.grant)
+        ? bound.grant : undefined;
+      return { clientId: place.clientId, ownerId: place.ownerId, surface: place.surface, ...(place.tabId ? { tabId: place.tabId } : {}), ...(grant ? { grant } : {}) };
     };
 
     // Whether `wanted` is a conversation this very owner, on this device kind and owner session, may return to: the one a lost socket
@@ -1560,6 +1575,32 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       send({ type: 'jarvis.live.windows.unshared', ...(requestId === undefined ? {} : { requestId }), status });
     };
 
+    // Dan moved to another surface or tab. The place is verified as the first offer's was, and must be in the same app runtime; one that is
+    // not leaves the call with no origin rather than the old one.
+    const moveContext = (frame: Readonly<Record<string, unknown>>) => {
+      const { revision, windowsOrigin: input } = frame;
+      if (scope !== 'windows' || !options.windowsOrigin || !hasOnlyKeys(frame, ['type', 'revision', 'windowsOrigin']) ||
+        typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1 || !isWindowsOriginInput(input)) {
+        finish('invalid');
+        return;
+      }
+      const bound = windowsContext?.origin;
+      let applied = false;
+      if (bound && revision > contextRevision) {
+        contextRevision = revision;
+        let moved: WindowsTurnOrigin | undefined;
+        try {
+          moved = options.windowsOrigin.resolve(ownerObjectId, input, undefined);
+        } catch {
+          moved = undefined;
+        }
+        applied = moved !== undefined && moved.clientId === bound.clientId && moved.ownerId.toLowerCase() === ownerKey;
+        here = { origin: applied ? moved : undefined };
+        log.info({ scope, outcome: applied ? 'moved' : 'unverified' }, 'voice.live_entry.windows_context');
+      }
+      send({ type: `${CONTEXT}.result`, revision, applied });
+    };
+
     const entry: LiveEntry & ActiveCall = {
       receive(frame) {
         if (finished) return;
@@ -1571,6 +1612,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         } else if (typeof type === 'string' && CONTROL_TYPES.has(type)) control(frame);
         else if (type === TYPED) typedInput(frame);
         else if (type === UNSHARE) unshare(frame);
+        else if (type === CONTEXT) moveContext(frame);
         else finish('invalid');
       },
       socketClosed() {
@@ -1612,7 +1654,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       experimental: true,
       scope,
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
-      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true, windowsUnshare: true } : {}),
+      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true, windowsUnshare: true, windowsContextUpdates: true } : {}),
       ...(options.homeBriefing?.() ? { homeBriefingVersion: 1 } : {}),
       shares: ['camera', 'screen'],
       reserveVideo: true,

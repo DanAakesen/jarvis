@@ -850,7 +850,7 @@ describe('Live entry: a valid entry and End, from an iPhone and from Windows', (
     const device = harness.device({ token, path: '/voice/live' });
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
     // Only a Windows entry says it can verify an origin and end a shared tab: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares and keep a video section reserved.
-    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true, windowsUnshare: true } : {}) }]);
+    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true, windowsUnshare: true, windowsContextUpdates: true } : {}) }]);
     await quiet();
     // Delivery of the entry frame minted nothing: no conversation, no grant, no paid session.
     expect(harness.store.created).toEqual([]);
@@ -4385,6 +4385,100 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"outcome":"unconfirmed"'))).toHaveLength(1);
   });
 
+  const move = (device: LiveDevice, revision: number, windowsOrigin: unknown, extra: Record<string, unknown> = {}) => {
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.windows.context', revision, windowsOrigin, ...extra }));
+  };
+  const moves = (device: LiveDevice) => device.of('jarvis.live.windows.context.result');
+  async function moveTo(device: LiveDevice, revision: number, windowsOrigin: unknown) {
+    const before = moves(device).length;
+    move(device, revision, windowsOrigin);
+    await device.waitFor(() => moves(device).length > before, 'the answer to the move');
+    return moves(device).at(-1)!;
+  }
+  async function finishAsk(harness: Harness, device: LiveDevice, n: number) {
+    harness.held.get(`call-${n}`)!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === n, `ask ${n} to finish`);
+  }
+
+  it('follows where Dan goes during the call: the next ask acts there, and the shared tab\'s grant goes only with that tab', async () => {
+    const { harness, app, show, channel } = await world();
+    show([{ viewId: tabOne, title: 'Tab one' }, { viewId: tabTwo, title: 'Tab two' }]);
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    const at = { sessionId: app.sessionId };
+
+    expect(await moveTo(device, 1, { ...at, surface: 'desktop' })).toEqual({ type: 'jarvis.live.windows.context.result', revision: 1, applied: true });
+    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'desktop', liveWork: named('call-1', call.grantId) });
+    await finishAsk(harness, device, 1);
+
+    await moveTo(device, 2, { ...at, surface: 'browser', tabId: tabTwo });
+    expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabTwo, liveWork: named('call-2', call.grantId) });
+    await finishAsk(harness, device, 2);
+
+    await moveTo(device, 4, { ...at, surface: 'browser', tabId: tabOne });
+    // An older update that arrives late changes nothing.
+    expect(await moveTo(device, 3, { ...at, surface: 'desktop' })).toMatchObject({ revision: 3, applied: false });
+    expect(await ask(harness, call, 3)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: named('call-3', call.grantId) });
+    expect(channel.isRevoked(tabGrant)).toBe(false);
+    expect(harness.logs.filter(line => line.includes('"outcome":"moved"'))).toHaveLength(3);
+    expect(harness.logs.join('\n')).not.toContain(app.sessionId);
+  });
+
+  it.each([
+    ['another running app of Dan\'s', (w: Awaited<ReturnType<typeof world>>) => {
+      const other = w.link(ownerId, bareClient);
+      w.workspace.updateSnapshot(ownerId, other.sessionId, { device: { kind: 'desktop' }, windows: [], contextPanelOpen: false } as never, bareClient);
+      return { sessionId: other.sessionId, surface: 'desktop' };
+    }],
+    ['a tab the app does not list', (w: Awaited<ReturnType<typeof world>>) => ({ sessionId: w.app.sessionId, surface: 'browser', tabId: tabTwo })],
+    ['an app session the broker does not hold', () => ({ sessionId: stranger, surface: 'desktop' })],
+  ])('a move to %s leaves the call with no origin, never the old one, until a move that verifies', async (_name, target) => {
+    const w = await world();
+    const { harness, app } = w;
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, desktop(app.sessionId));
+
+    expect(await moveTo(device, 1, target(w))).toMatchObject({ applied: false });
+    expect(await ask(harness, call, 1)).toBeUndefined();
+    await finishAsk(harness, device, 1);
+
+    expect(await moveTo(device, 2, desktop(app.sessionId).windowsOrigin)).toMatchObject({ applied: true });
+    expect(await ask(harness, call, 2)).toMatchObject({ clientId: windowsClient, surface: 'desktop' });
+  });
+
+  it('an update never gives an origin to an entry with no call, or to a call that began with none', async () => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    expect(await moveTo(device, 1, desktop(app.sessionId).windowsOrigin)).toMatchObject({ applied: false });
+    const call = await enterWith(harness, device, {});
+    expect(await moveTo(device, 2, desktop(app.sessionId).windowsOrigin)).toMatchObject({ applied: false });
+    expect(await ask(harness, call, 1)).toBeUndefined();
+  });
+
+  it.each([
+    ['a share grant', (sessionId: string) => [1, desktop(sessionId).windowsOrigin, { windowsTabGrant: otherGrant }] as const],
+    ['no usable revision', (sessionId: string) => [0, desktop(sessionId).windowsOrigin, {}] as const],
+    ['an origin that says who it belongs to', (sessionId: string) => [1, { sessionId, surface: 'desktop', ownerId }, {}] as const],
+  ])('an update with %s ends the entry as invalid', async (_name, frame) => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, shared(app.sessionId));
+    move(device, ...frame(app.sessionId));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(moves(device)).toEqual([]);
+  });
+
+  it('an update on an iPhone call ends the entry as invalid: the frame exists only on the Windows scope', async () => {
+    const harness = await startHarness();
+    const device = harness.device({ token: iphoneToken, path: '/voice/live' });
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    move(device, 1, { sessionId: windowsClient, surface: 'desktop' });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+  });
+
   it('an offer that names no origin binds none: the words reach the executor as they are, as before', async () => {
     const { harness } = await world();
     const device = harness.device(windowsPath);
@@ -6562,6 +6656,46 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         await until(() => answers().length === 2, 'the lookup answer');
         expect(provider.runs).toHaveLength(1);
       }
+    });
+
+    it('acts where Dan was when he began to speak, and on the surface he has since moved to for the next request', async () => {
+      const commands: Array<Record<string, unknown>> = [];
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const offeredSharedTab: boolean[] = [];
+      const { service, device, sessionId, windows } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands, shared },
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            offeredSharedTab.push(targets.some(({ choice }) => choice.startsWith('browser_shared_')));
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ??
+                targets.find(({ arguments: args }) => args.operation === 'navigate' && args.page === 'notes') ?? null };
+          },
+        },
+      });
+      await windows!.scroll!();
+      const say = (words: string, at: number) => { service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 }); };
+      const delegate = (n: number, at: number) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+        return until(() => service.received(sessionId).some(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === `call-${n}`), `the result of call-${n}`);
+      };
+
+      say('Stop scrolling.', 0);
+      await quiet();
+      const desktopOrigin = { sessionId: windows!.context.windowsOrigin.sessionId, surface: 'desktop' };
+      device.sendRaw(JSON.stringify({ type: 'jarvis.live.windows.context', revision: 1, windowsOrigin: desktopOrigin }));
+      await device.waitFor(() => device.of('jarvis.live.windows.context.result').length === 1, 'the move');
+      await delegate(1, 1_000);
+      expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(['continuous', 'stop']);
+      expect(commands).toEqual([]);
+
+      say('Open Notes.', 2_000);
+      await delegate(2, 3_000);
+      expect(offeredSharedTab).toEqual([true, false]);
+      expect(commands).toEqual([expect.objectContaining({ operation: 'navigate', page: 'notes' })]);
+      expect(shared.frames).toHaveLength(2);
     });
 
     it('offers both tools beside the three Voice tools and the default Instructions text in both places, with no Settings stored', async () => {

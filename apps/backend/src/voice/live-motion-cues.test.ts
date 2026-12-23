@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { StopMotion } from '../core/work-context.js';
-import { createLiveMotionCues } from './live-motion-cues.js';
+import { createLiveSpeechCues } from './live-motion-cues.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 
 const motion = (motionId: string): StopMotion => ({ workspaceSessionId: 'ws-1', tabId: 'tab-1', motionId });
@@ -8,7 +8,7 @@ const motion = (motionId: string): StopMotion => ({ workspaceSessionId: 'ws-1', 
 function rig() {
   const transcript = createLiveSpokenWords();
   let scroll: StopMotion | null | undefined = motion('m1');
-  const cues = createLiveMotionCues(transcript, () => scroll);
+  const cues = createLiveSpeechCues(transcript, () => scroll);
   const provider = (event: Record<string, unknown>) => { transcript.observe(event); cues.observe(event); };
   return {
     cues,

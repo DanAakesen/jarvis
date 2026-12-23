@@ -6,7 +6,7 @@ import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
 import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, systemLiveClock, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
-import { createLiveMotionCues } from './live-motion-cues.js';
+import { createLiveSpeechCues } from './live-motion-cues.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenReplies, type LiveSpeech } from './live-spoken-replies.js';
@@ -299,9 +299,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
   };
   const transcript = createLiveSpokenWords();
-  const motionCues = createLiveMotionCues(transcript, () => {
+  const speechCues = createLiveSpeechCues(transcript, () => {
     const origin = context.windowsOrigin?.();
-    return origin ? scrollMotionAtCue(request, origin) : undefined;
+    return { origin, motion: origin ? scrollMotionAtCue(request, origin) : undefined };
   });
   // Messages, Dan's and Jarvis's, are written one after another and never on the audio path: the model gets a result as soon as the
   // executor settles. A delegated request the call has not stored yet waits for them, so History keeps the order of the call.
@@ -463,7 +463,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
       if (tool === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(identity.delegationId ?? identity.callId);
     },
-    observeProvider: event => { transcript.observe(event); motionCues.observe(event); replies.observe(event); diagnostics.provider(event); },
+    observeProvider: event => { transcript.observe(event); speechCues.observe(event); replies.observe(event); diagnostics.provider(event); },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
@@ -478,10 +478,11 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         words = await storeSpoken(delegationId, heard.text);
       }
-      // The origin is the one the host verified at the first offer (`windowsOrigin` getter), re-read per request so a revoked tab grant
-      // is gone; none when the offer named none, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
-      const windowsOrigin = context.windowsOrigin?.();
-      const expectedMotion = windowsOrigin ? motionCues.at(delegationId) : undefined;
+      // Where Dan was as his words arrived, as the host verified it (`windowsOrigin` getter; a revoked tab grant is gone); none when it
+      // could not be verified, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
+      const cue = speechCues.at(delegationId);
+      const windowsOrigin = cue ? cue.origin && context.windowsOrigin?.(cue.origin) : context.windowsOrigin?.();
+      const expectedMotion = windowsOrigin ? cue?.motion : undefined;
       return {
         kind: 'final',
         words: {
