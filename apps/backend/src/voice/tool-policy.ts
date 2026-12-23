@@ -46,7 +46,7 @@ export function planVoiceToolBatch(calls: readonly { readonly name: string }[]):
 const abandoned: VoiceToolSettlement = { kind: 'abandoned' };
 
 /** Resolves true when the signal aborts. The returned stop must be called so no listener is left behind. */
-function whenAborted(signal: AbortSignal): { readonly aborted: Promise<true>; readonly stop: () => void } {
+export function whenAborted(signal: AbortSignal): { readonly aborted: Promise<true>; readonly stop: () => void } {
   let stop: () => void = () => undefined;
   const aborted = new Promise<true>(resolve => {
     if (signal.aborted) return resolve(true);

@@ -446,7 +446,8 @@ export interface LiveLedgerEntry {
 /**
  * A lookup Dan typed that the host asked on this grant's lane (W14), named by its own epoch and call id (`typed_<messageId>`, the host's
  * namespace, never the provider's). It has no `delegationId`: that is Foundry's, and nothing here invents one. `running` covers both
- * waiting on the lane and running; `dispatched` says which. Never a device effect: `reportEffect` does not know it.
+ * waiting on the lane and running; `dispatched` says which. A device receipt for a motion it started is recorded here and never sent
+ * to the device, which reads an effect only for a provider call.
  */
 export interface LiveHostLookup {
   readonly epoch: number;
@@ -457,8 +458,13 @@ export interface LiveHostLookup {
   lateResultWithheld: boolean;
   /** The executor dispatched it (its own signal, as the executor reads it). */
   dispatched: boolean;
-  /** Set once Dan stopped the lookup or it failed. A failure says nothing about what it did first: `unconfirmed` once dispatched or reported uncertain. */
+  /**
+   * Set once Dan stopped the lookup, it failed, or a device receipt confirmed a motion it started stopped. A failure says nothing
+   * about what it did first: `unconfirmed` once dispatched or reported uncertain.
+   */
   effect?: LiveWorkEffect;
+  /** The device's own stop id, when a receipt confirmed the motion. */
+  receiptId?: string;
 }
 
 export type LiveMarkName =
@@ -674,6 +680,11 @@ export interface LiveTransport {
    * it (`retained_work`) resolves this promise `abandoned` at once; a call id already listed (running or finished) is refused.
    */
   askJarvis(run: VoiceToolRun, hold?: LiveAnswerHold): Promise<VoiceToolSettlement>;
+  /**
+   * The host answers a running, undispatched typed lookup itself (a typed stop it carried out): it ends completed and leaves the
+   * lane. Nothing is sent for a lookup that is not listed, already dispatched or ended.
+   */
+  answerLookup(callId: string): void;
   snapshot(): LiveTransportSnapshot;
   /** Resolves once every `closeOrphan` started so far has ended (so a host that closes the transport can wait before it exits). Never rejects. */
   settled(): Promise<void>;
@@ -1719,8 +1730,11 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
 
     reportEffect(report) {
       const entry = ledger.get(ledgerKey(report.epoch, report.callId));
-      if (!entry) return 'unknown_work';
-      if (entry.effect === 'device_stopped' || entry.effect === 'device_not_stopped') return 'duplicate';
+      // A typed lookup (W14) is a call of this grant too: a motion it started is named by its own epoch and call id.
+      const hosted = entry ? undefined : lookups.get(report.callId)?.lookup;
+      const work = entry ?? (hosted?.epoch === report.epoch ? hosted : undefined);
+      if (!work) return 'unknown_work';
+      if (work.effect === 'device_stopped' || work.effect === 'device_not_stopped') return 'duplicate';
       // Authority ended: a call the revoke itself stopped is `unconfirmed` and no host unbinding is waited for, so no report is
       // recorded or sent for any call, whichever way it was stopped. A receipt already recorded stays (answered `duplicate` above).
       if (revoked) return 'not_stopped';
@@ -1728,24 +1742,36 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       // A stopped device is claimed only on a valid receipt id, whichever way the call ended. Without one nothing is recorded or sent, the
       // call stays as it was and a later valid receipt can still be the one. `device_not_stopped` needs no id.
       if (report.effect === 'device_stopped' && receiptId === undefined) return 'not_stopped';
-      if (entry.effect !== 'unconfirmed') {
+      if (work.effect !== 'unconfirmed') {
         // W15: a call this transport never stopped (it finished, or is still running) has a device effect only when the host stamped it
         // as the call that moved the device and the executor dispatched it, and only a verified stop receipt can say it stopped. A
         // refusal is never recorded here, and nothing the transport itself saw (a timeout, a cancel, `nothing_running`) is a report.
-        const eligible = report.effect === 'device_stopped' && entry.mayMoveDevice === true && entry.dispatched;
+        // A typed lookup carries no stamp flag: only a motion the host started under its id is ever reported for it.
+        const eligible = report.effect === 'device_stopped' && work.dispatched && (!entry || entry.mayMoveDevice === true);
         if (!eligible) return 'not_stopped';
       }
-      entry.effect = report.effect;
-      if (receiptId) entry.receiptId = receiptId;
-      toClient(entry.epoch, {
-        type: 'jarvis.live.work.effect',
-        delegationId: entry.delegationId,
-        callId: entry.callId,
-        effect: report.effect,
-        ...(receiptId ? { receiptId } : {}),
-      });
-      mark('effect.reported', { n: entry.epoch });
+      work.effect = report.effect;
+      if (receiptId) work.receiptId = receiptId;
+      // A device reads an effect only for a provider call, so a typed lookup's receipt is recorded and nothing is sent.
+      if (entry) {
+        toClient(entry.epoch, {
+          type: 'jarvis.live.work.effect',
+          delegationId: entry.delegationId,
+          callId: entry.callId,
+          effect: report.effect,
+          ...(receiptId ? { receiptId } : {}),
+        });
+      }
+      mark('effect.reported', { n: work.epoch });
       return 'recorded';
+    },
+
+    answerLookup(callId) {
+      const state = lookups.get(callId);
+      if (!state || state.lookup.outcome !== 'running' || state.lookup.dispatched) return;
+      closeLookup(state, 'answered');
+      state.own.abort();
+      state.release();
     },
 
     appendContext(content, eventId) {

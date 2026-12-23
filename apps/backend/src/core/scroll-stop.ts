@@ -17,6 +17,8 @@ export interface ScrollStopTurn {
   /** The scroll Dan meant (`scrollMotionAtCue` when he began to speak): a motion, or `null` when none ran. Left out, the scroll running when the stop is sent is stopped. */
   readonly expectedMotion?: StopMotion | null;
   readonly timingHooks?: WindowsVoiceControlTimingHooks;
+  /** Read right before the stop is sent, after Decision: false sends nothing. */
+  readonly stillWanted?: () => boolean;
 }
 
 export type TurnScrollStopResult = ScrollStopResult & {
@@ -60,6 +62,7 @@ export function stopSharedScrollForTurn(
   const result = resolveActiveScrollStop(request, classifier, turn.text, turn.origin, turn.signal, {
     ...(turn.timingHooks ? { timingHooks: turn.timingHooks } : {}),
     ...(turn.expectedMotion !== undefined ? { expectedMotion: turn.expectedMotion } : {}),
+    ...(turn.stillWanted ? { stillWanted: turn.stillWanted } : {}),
   });
   const entry = { at: now, result };
   turns.set(key, entry);

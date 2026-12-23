@@ -4583,7 +4583,12 @@ export async function resolveActiveScrollStop(
   text: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
-  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks; readonly expectedMotion?: StopMotion | null },
+  options?: {
+    readonly timingHooks?: WindowsVoiceControlTimingHooks;
+    readonly expectedMotion?: StopMotion | null;
+    /** The caller's own authority, read with the share and the scroll right before the stop is sent. False sends nothing. */
+    readonly stillWanted?: () => boolean;
+  },
 ): Promise<ScrollStopResult> {
   const notStopped = (reason: ScrollStopRefusal): ScrollStopResult => ({ status: 'not_stopped', reason });
   const trimmed = text.trim();
@@ -4643,6 +4648,7 @@ export async function resolveActiveScrollStop(
   // Decision took up to 2.5 s: the share, the session and the scroll are read again, and the stop is sent in this same tick.
   const due = gate();
   if (typeof due === 'string') return notStopped(due);
+  if (options?.stillWanted && !options.stillWanted()) return notStopped('revoked');
   try {
     options?.timingHooks?.onDispatchStart?.(options.timingHooks.now());
     const stopped = await stopSharedBrowserContinuousScroll(request, effectiveOrigin, signal);

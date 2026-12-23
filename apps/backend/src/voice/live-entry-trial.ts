@@ -58,7 +58,7 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *
  * What IS carried from the first offer: a Windows origin on a SPOKEN request is the one the offer named and the host verified
  * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A TYPED request gets the same
- * origin from the host (`createLiveTypedWorkspace`), but no `liveWork` name (it has no `delegationId`). A call whose offer named none gets
+ * origin from the host (`createLiveTypedWorkspace`), with the `liveWork` name `typed_<messageId>`. A call whose offer named none gets
  * none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of the ask answer as on any call; a request to act
  * on a Windows tab or screen does not). The Home card the offer named (`homeBriefingRef`, either scope) is read again by the first ask
  * that reaches dispatch and goes to PI as that turn's selection, exactly as Chat's and Realtime's does (see `bindLiveWork`). No

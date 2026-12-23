@@ -7,6 +7,7 @@ import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { StopMotion } from '../core/work-context.js';
 import { lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
+import { whenAborted } from './tool-policy.js';
 
 /*
  * Typed text beside a Foundry GPT-Live call: the host side of `jarvis.voice.input_text`, offline and unwired. It is the existing
@@ -947,7 +948,7 @@ export function createLiveTypedAnswer(options: {
     const settlement = await options.askJarvis({
       request: {
         tool: VOICE_TOOL_ASK_JARVIS,
-        callId: `typed_${request.messageId}`,
+        callId: typedCallId(request.messageId),
         turnId: request.clientMessageId,
         text: request.text,
         messageId: request.messageId,
@@ -1011,20 +1012,34 @@ export function answeredFromTransport(options: {
   };
 }
 
+/** The call id the transport lists a typed turn's lookup under. */
+export const typedCallId = (messageId: string): string => `typed_${messageId}`;
+
 interface TypedSend {
-  readonly origin: WindowsTurnOrigin;
+  /** Absent without a verified Windows origin: the turn then only has to be cancellable. */
+  readonly origin?: WindowsTurnOrigin;
   readonly expectedMotion?: StopMotion | null;
-  /** The grant and epoch the turn was accepted under, known once it is asked. */
-  call?: { readonly grantId: string; readonly epoch: number };
+  /** The grant and epoch the turn was accepted under, and its stored message, known once it is asked. */
+  call?: Pick<LiveTypedAnswerRequest, 'grantId' | 'epoch' | 'messageId'>;
+  /** Pending while Decision says whether the message is a stop. The turn's lookup waits for it before it is dispatched. */
+  decision?: Promise<string | undefined>;
+  /** The host's own reply, once a stop was all Dan asked. */
+  reply?: string;
+  /** The call was replaced or ended while Decision ran. */
+  lapsed?: true;
+  /** Dan's Stop. */
+  cancelled?: true;
 }
 
 /**
  * Binds a typed turn to the Windows workspace Dan typed it in. The origin and the running scroll are read when Send is accepted, from
  * the host's verified call and never from the frame. The turn gets them only if, when its lookup runs, the call is still in the same
  * epoch and the share has not been revoked; otherwise it gets no Windows origin at all, not a narrower one. Without an origin (an
- * iPhone call, or no verified origin) every wrapper passes through.
+ * iPhone call, or no verified origin) it is only made cancellable.
  *
- * While a scroll runs on the shared tab, a typed stop goes to the Windows app at once, past a busy lookup, bound to that scroll.
+ * While a scroll runs on the shared tab, a typed stop goes to the Windows app at once, past a busy lookup, bound to that scroll. The
+ * turn joins the ask lane before Decision, so it is listed in Send order and Dan's Stop reaches it, and it is not dispatched before
+ * Decision has answered. Dan's Stop, a reconnect or a revoke during Decision sends nothing.
  */
 export function createLiveTypedWorkspace(options: {
   /** The entry socket's authenticated request. Absent: no scroll is read and no targeted stop is sent. */
@@ -1037,16 +1052,23 @@ export function createLiveTypedWorkspace(options: {
   readonly isRevoked: (grant: string) => boolean;
   /** Whether this grant and epoch are still the live call. */
   readonly isCurrent: (grantId: string, epoch: number) => boolean;
+  /** The origin with this turn's Live name on it, as a spoken call's carries one, so Dan's Stop finds what the turn leaves moving. */
+  readonly named?: (origin: WindowsTurnOrigin, turn: Pick<LiveTypedAnswerRequest, 'grantId' | 'epoch' | 'messageId'>) => WindowsTurnOrigin;
+  /** The host carried out a typed stop that was all Dan asked, so the turn's lookup is over. */
+  readonly answeredByHost?: (messageId: string) => void;
   readonly onError?: (error: unknown) => void;
 }): {
   readonly persist: (inner: LiveTypedInputOptions['persist']) => LiveTypedInputOptions['persist'];
   readonly answered: (inner: NonNullable<LiveTypedInputOptions['answered']>) => NonNullable<LiveTypedInputOptions['answered']>;
   readonly executor: (inner: VoiceToolExecutor) => VoiceToolExecutor;
+  /** Dan's Live Stop, once the transport applied it: typed turns still saving, deciding or waiting are never dispatched. */
+  readonly stop: (target: Readonly<Record<string, unknown>>) => void;
 } {
   const sends = new Map<string, TypedSend>();
-  const usable = (send: TypedSend): boolean =>
-    !options.signal.aborted && send.call !== undefined && options.isCurrent(send.call.grantId, send.call.epoch) &&
-    !(send.origin.grant !== undefined && options.isRevoked(send.origin.grant));
+  const inCall = (send: TypedSend): boolean =>
+    !options.signal.aborted && send.call !== undefined && options.isCurrent(send.call.grantId, send.call.epoch);
+  const shareEnded = (send: TypedSend): boolean => send.origin?.grant !== undefined && options.isRevoked(send.origin.grant);
+  const mayStop = (send: TypedSend): boolean => !send.cancelled && inCall(send) && !shareEnded(send);
 
   // Resolves to the reply when the stop was all Dan asked, and to `undefined` when the message still belongs to Jarvis.
   const stopAtSend = (turn: LiveTypedAnswerRequest, send: TypedSend): Promise<string | undefined> | undefined => {
@@ -1054,13 +1076,14 @@ export function createLiveTypedWorkspace(options: {
     const classifier = request?.server.reflexClassifier;
     const { origin, expectedMotion } = send;
     // Only a scroll known to be running at Send is stopped: with none, or none known, one found later is newer.
-    if (!request || !classifier || !origin.tabId || !origin.grant || !expectedMotion || !usable(send)) return undefined;
+    if (!request || !classifier || !origin?.tabId || !origin.grant || !expectedMotion || !mayStop(send)) return undefined;
     return stopSharedScrollForTurn(request, classifier, {
       text: turn.text,
       origin,
       turnId: turn.clientMessageId,
       signal: options.signal,
       expectedMotion,
+      stillWanted: () => mayStop(send),
     }).then(
       result => {
         if (result.status === 'not_stopped') return undefined;
@@ -1074,53 +1097,74 @@ export function createLiveTypedWorkspace(options: {
     );
   };
 
+  // What the turn is dispatched with, decided when its lookup runs; `null` when it is not dispatched at all.
+  const bind = (run: VoiceToolRun): VoiceToolRun | null | Promise<VoiceToolRun | null> => {
+    const send = run.request.typed ? sends.get(run.request.turnId) : undefined;
+    if (!send) return run;
+    const bound = (): VoiceToolRun | null => {
+      if (send.cancelled) return null;
+      const { origin, expectedMotion, call } = send;
+      if (!origin || !inCall(send) || shareEnded(send)) return run;
+      const windowsOrigin = call ? options.named?.(origin, call) ?? origin : origin;
+      return { ...run, request: { ...run.request, windowsOrigin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) } };
+    };
+    if (!send.decision) return bound();
+    const aborting = whenAborted(run.signal);
+    return Promise.race([send.decision, aborting.aborted]).finally(aborting.stop)
+      .then(() => (run.signal.aborted || send.reply !== undefined || send.lapsed ? null : bound()));
+  };
+
   return {
     persist: inner => turn => {
       const origin = options.origin();
-      if (origin) {
-        const expectedMotion = options.request ? scrollMotionAtCue(options.request, origin) : undefined;
-        sends.set(turn.clientMessageId, { origin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) });
-      }
+      const expectedMotion = origin && options.request ? scrollMotionAtCue(options.request, origin) : undefined;
+      sends.set(turn.clientMessageId, { ...(origin ? { origin } : {}), ...(expectedMotion !== undefined ? { expectedMotion } : {}) });
       return inner(turn);
     },
-    answered: inner => {
-      // Set while an earlier turn is still deciding on a stop, so later turns reach the ask lane in Send order.
-      let joining: Promise<unknown> | undefined;
-      return {
-        ...inner,
-        run: (turn, onDispatched, hold) => {
-          const send = sends.get(turn.clientMessageId);
-          if (send) send.call = { grantId: turn.grantId, epoch: turn.epoch };
-          const ask = () => inner.run(turn, onDispatched, hold);
-          const forget = () => { if (sends.get(turn.clientMessageId) === send) sends.delete(turn.clientMessageId); };
-          const stopping = send && stopAtSend(turn, send);
-          const earlier = joining;
-          if (!stopping && !earlier) return send ? ask().finally(forget) : ask();
-          // `asked` is wrapped so that the next turn waits for this one to join the lane, not for its answer.
-          const decided = (async () => {
-            const reply = await stopping;
-            if (reply !== undefined) return { asked: Promise.resolve<LiveTypedAnswer>({ status: 'text', text: reply }) };
-            await earlier;
-            return { asked: ask() };
-          })();
-          const joined: Promise<unknown> = Promise.allSettled([earlier, decided]).then(() => {
-            if (joining === joined) joining = undefined;
+    answered: inner => ({
+      ...inner,
+      run: (turn, onDispatched, hold) => {
+        const send = sends.get(turn.clientMessageId);
+        if (!send) return inner.run(turn, onDispatched, hold);
+        const forget = () => { if (sends.get(turn.clientMessageId) === send) sends.delete(turn.clientMessageId); };
+        if (send.cancelled) {
+          forget();
+          return Promise.resolve({ status: 'abandoned' as const });
+        }
+        send.call = { grantId: turn.grantId, epoch: turn.epoch, messageId: turn.messageId };
+        const stopping = stopAtSend(turn, send);
+        if (stopping) {
+          send.decision = stopping.then(reply => {
+            if (reply === undefined) {
+              if (!inCall(send)) send.lapsed = true;
+              return undefined;
+            }
+            send.reply = reply;
+            options.answeredByHost?.(turn.messageId);
+            return reply;
           });
-          joining = joined;
-          return decided.then(({ asked }) => asked).finally(forget);
-        },
-      };
-    },
-    executor: inner => ({
-      execute: run => {
-        const send = run.request.typed ? sends.get(run.request.turnId) : undefined;
-        if (!send || !usable(send)) return inner.execute(run);
-        const { origin, expectedMotion } = send;
-        return inner.execute({
-          ...run,
-          request: { ...run.request, windowsOrigin: origin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) },
-        });
+        }
+        const asked = inner.run(turn, onDispatched, hold).finally(forget);
+        if (!send.decision) return asked;
+        const decided = send.decision.then(reply => (reply === undefined ? asked : { status: 'text' as const, text: reply }));
+        // Dan's Stop ends the wait at once, without Decision; the host's own reply outlives the lookup it closed.
+        const stopped = asked.then(result => (result.status === 'abandoned' && send.reply === undefined ? result : decided));
+        return Promise.race([decided, stopped]);
       },
     }),
+    executor: inner => ({
+      execute: run => {
+        const dispatch = (bound: VoiceToolRun | null): Promise<VoiceToolSettlement> =>
+          bound ? inner.execute(bound) : Promise.resolve({ kind: 'abandoned' });
+        const bound = bind(run);
+        return bound instanceof Promise ? bound.then(dispatch) : dispatch(bound);
+      },
+    }),
+    stop: target => {
+      for (const send of sends.values()) {
+        const named = target.kind === 'retained_work' && send.call !== undefined && target.callId === typedCallId(send.call.messageId);
+        if (target.kind === 'all_work' || named) send.cancelled = true;
+      }
+    },
   };
 }

@@ -31,6 +31,7 @@ import {
   answeredFromTransport,
   createLiveTypedInput,
   createLiveTypedWorkspace,
+  typedCallId,
   type LiveTypedContext,
   type LiveTypedInput,
   type LiveTypedSave,
@@ -197,8 +198,9 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * is left off it, and the grant is revoked when the call ends however it ends, as a Realtime connection's close does. The iPhone origin
  * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection, screenshots,
  * UI navigation and draft context. A typed press gets the same verified origin, read at Send and dropped whole if the share is revoked or the epoch is
- * replaced before its turn runs (`createLiveTypedWorkspace`), but no `liveWork` name: a typed lookup has no `delegationId`, so the
- * Windows app cannot confirm a stamp for it.
+ * replaced before its turn runs (`createLiveTypedWorkspace`). Its motions are named `typed_<messageId>` in the epoch it was sent
+ * on, so a device receipt joins its lookup and Dan's Live Stop reaches them; the Windows app is sent no frame to confirm, as it
+ * never had a typed lookup.
  *
  * Where Dan goes during the call. `jarvis.live.windows.context {revision, windowsOrigin}` on the entry socket moves the bound origin to
  * the surface and tab Dan is on now (advertised by `windowsContextUpdates: true`; a host without it ends the entry as `invalid`, so a
@@ -677,6 +679,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let handedOver = false;
     const ownerKey = ownerObjectId.toLowerCase();
     let stops: LiveGrantStops | undefined;
+    // Cancels the typed turns still unfinished when Dan's Live Stop applies (`createLiveTypedWorkspace`).
+    let stopTyped: ReturnType<typeof createLiveTypedWorkspace>['stop'] | undefined;
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
     // offer can only repeat them. Set once, when the grant is minted; no later offer rebinds it, and the client's words are never a stamp.
     let windowsContext: VerifiedOfferContext | undefined;
@@ -707,17 +711,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // Windows scope and an origin built for THIS owner carry it, and every call that has such an origin does: Live cannot tell which
     // tool moves a device, and an unstamped call can never be confirmed. Anything already on the origin is overwritten or, where
     // this call may not carry one, removed: a name never comes from a client, and the transport accepts only this grant, epoch and call.
+    const namedOrigin = (origin: WindowsTurnOrigin, name: ReturnType<typeof liveWorkName>): WindowsTurnOrigin => {
+      const unnamed = { ...origin };
+      delete unnamed.liveWork;
+      const trusted = scope === 'windows' && typeof origin.ownerId === 'string' && origin.ownerId.toLowerCase() === ownerKey;
+      return trusted ? { ...unnamed, liveWork: name } : unnamed;
+    };
     const stampLiveWork = (call: LiveGrantedToolCall, owner: LiveOwnerWordsResult): LiveOwnerWordsResult => {
       if (owner.kind !== 'final') return owner;
       const origin = owner.words.windowsOrigin;
       if (origin === undefined) return owner;
-      const unnamed = { ...origin };
-      delete unnamed.liveWork;
-      const trusted = scope === 'windows' && typeof origin.ownerId === 'string' && origin.ownerId.toLowerCase() === ownerKey;
-      return {
-        kind: 'final',
-        words: { ...owner.words, windowsOrigin: trusted ? { ...unnamed, liveWork: liveWorkName(call) } : unnamed },
-      };
+      return { kind: 'final', words: { ...owner.words, windowsOrigin: namedOrigin(origin, liveWorkName(call)) } };
     };
 
     // What a press means besides its words, in the one shape both transports hash (`voicePressContext`): the Windows origin and the
@@ -1271,8 +1275,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           origin: windowsOriginNow,
           isRevoked: grant => options.windowsOrigin?.isRevoked(grant) === true,
           isCurrent: (grantId, epoch) => answeredTurn.grantId() === grantId && answeredTurn.epoch() === epoch,
+          named: (origin, { grantId, epoch, messageId }) =>
+            namedOrigin(origin, liveWorkName({ grantId, epoch, identity: { callId: typedCallId(messageId) } })),
+          answeredByHost: messageId => { created.answerLookup(typedCallId(messageId)); },
           onError: error => { log.warn({ where: 'typed_stop', failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });
+        stopTyped = typedWorkspace.stop;
         // Read once per call: a reconnect keeps what the call started with, and a saved change reaches the next call.
         let callSession: ReturnType<LiveEntryHostOptions['sessionConfig']> | undefined;
         const created: LiveTransport = createLiveTransport({
@@ -1517,7 +1525,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         hangingUp = false;
       }
       // After the broker: it has just cancelled what was still running on the tab, so the stop is not refused as busy.
-      if (frame.type === 'jarvis.live.stop' && outcome && outcome.status !== 'rejected' && !outcome.duplicate) stopDeviceMotion(frame);
+      if (frame.type === 'jarvis.live.stop' && outcome && outcome.status !== 'rejected' && !outcome.duplicate) {
+        const target = frame.target !== null && typeof frame.target === 'object' ? frame.target as Readonly<Record<string, unknown>> : undefined;
+        if (target) stopTyped?.(target);
+        stopDeviceMotion(frame);
+      }
       // A hangup or content close ends the call after its control result went out, not before.
       const reason = pendingFinish;
       pendingFinish = undefined;

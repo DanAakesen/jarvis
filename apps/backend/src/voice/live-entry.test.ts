@@ -3554,6 +3554,32 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     expect(device.closedWith()).toBeUndefined();
   });
 
+  it('Dan\'s Stop also ends a scroll a finished typed Send left running, records its receipt, and sends the app no effect frame', async () => {
+    const w = await world();
+    const grant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
+    expect(w.harness.app.workspaceCommands.updateSnapshot(ownerId, w.app.sessionId,
+      { device: { kind: 'desktop' }, windows: [{ viewId: tab(1), title: 'Long page' }], contextPanelOpen: false } as never, windowsClient)).toBe(true);
+    const device = windowsDevice(w.harness);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), { windowsOrigin: { sessionId: w.app.sessionId, surface: 'browser', tabId: tab(1) }, windowsTabGrant: grant });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Keep scrolling down.');
+    await until(() => w.harness.started.length === 1, 'the typed turn');
+    const run = w.harness.started[0]!;
+    const motion = await w.scroll(run, 1);
+    w.answer(run);
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the typed turn to finish');
+
+    device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+    await until(() => w.app.frames.length === 2, 'the stop command to reach the app');
+    expect(w.app.frames[1]).toMatchObject({ kind: 'act', tabId: motion.tabId, input: { action: 'scroll', mode: 'stop' } });
+    expect(reported(w.harness, 'recorded')).toBe(0);
+    expect(await post(w.harness, w.app, String(w.app.frames[1]!.id), motion.tabId, true, stoppedReceipt)).toBe(204);
+    await until(() => reported(w.harness, 'recorded') === 1, 'the receipt joined to the typed lookup');
+    await quiet();
+    expect(effects(device)).toEqual([]);
+  });
+
   it('a call without a Live name on its origin is never confirmed by a device stop, and its run is left alone', async () => {
     const w = await world();
     const device = w.harness.device();
@@ -4261,7 +4287,10 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     device.sendTyped('Read me the first paragraph.');
     await until(() => harness.started.length === 1, 'the typed turn');
     expect(harness.started[0]!.request).toMatchObject({ typed: true, text: 'Read me the first paragraph.' });
-    expect(harness.started[0]!.request.windowsOrigin).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant });
+    expect(harness.started[0]!.request.windowsOrigin).toEqual({
+      clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant,
+      liveWork: named(expect.stringMatching(/^typed_/), device.binding()!.grantId),
+    });
 
     // The second one waits behind the first, and is bound again when its turn comes.
     await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
@@ -4311,7 +4340,10 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     device.sendTyped('Read me the first paragraph.');
     await until(() => harness.started.length === 4, 'the typed turn');
     expect(harness.started[3]!.request).toMatchObject({ typed: true });
-    expect(harness.started[3]!.request.windowsOrigin).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne });
+    expect(harness.started[3]!.request.windowsOrigin).toEqual({
+      clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne,
+      liveWork: { liveGrantId: device.binding()!.grantId, epoch: 2, callId: expect.stringMatching(/^typed_/) },
+    });
     expect(device.closedWith()).toBeUndefined();
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"outcome":"unshared"'))).toHaveLength(2);
     expect(harness.logs.join('\n')).not.toContain(tabGrant);
@@ -6696,6 +6728,70 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(offeredSharedTab).toEqual([true, false]);
       expect(commands).toEqual([expect.objectContaining({ operation: 'navigate', page: 'notes' })]);
       expect(shared.frames).toHaveLength(2);
+    });
+
+    /** A trial call sharing a scrolling tab, whose Decision over a typed message answers only once `decide` is called. */
+    async function heldDecision(stops: boolean) {
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      let decide!: () => void;
+      const decided = new Promise<void>(resolve => { decide = resolve; });
+      const asked: string[] = [];
+      const trial = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [], shared },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            asked.push(text);
+            await decided;
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: stops ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null };
+          },
+        },
+      });
+      await trial.windows!.scroll!();
+      await trial.device.waitFor(() => trial.device.typed.view().ready, 'typed ready');
+      const modes = () => shared.frames.map(frame => frame.kind === 'act' && frame.input.mode);
+      return { ...trial, asked, decide, modes };
+    }
+    type Held = Awaited<ReturnType<typeof heldDecision>>;
+
+    it.each([
+      ['the call reconnects', async ({ device, windows }: Held) => {
+        device.offer(offerSdp(2), windows!.context);
+        await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+      }],
+      ['Dan presses Stop', async ({ device }: Held) => {
+        const id = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+        await device.waitFor(() => device.results.has(id), 'the stop result');
+      }],
+    ])('sends nothing for a typed stop, and answers nothing, if %s while Decision decides it', async (_name, interrupt) => {
+      const held = await heldDecision(true);
+      held.device.sendTyped('Stop scrolling.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      await interrupt(held);
+      held.decide();
+      await quiet();
+      expect(held.modes()).toEqual(['continuous']);
+      expect(held.provider.runs).toEqual([]);
+      expect(held.store.messages.map(message => [message.role, message.text])).toEqual([['dan', 'Stop scrolling.']]);
+    });
+
+    it('lists typed actions before Decision, and Dan\'s Stop cancels the one deciding and the one waiting behind it for good', async () => {
+      const held = await heldDecision(false);
+      const { device } = held;
+      device.sendTyped('Open the first result.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
+      device.sendTyped('Then open Notes.');
+      await device.waitFor(() => device.of('jarvis.live.work.started').length === 2, 'both lookups listed');
+
+      device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await device.waitFor(() => device.of('jarvis.live.work.finished').length === 2, 'both lookups stopped');
+      expect(device.of('jarvis.live.work.finished').map(frame => frame.outcome)).toEqual(['stopped', 'stopped']);
+      held.decide();
+      await quiet();
+      expect(held.provider.runs).toEqual([]);
+      expect(held.modes()).toEqual(['continuous']);
+      expect(held.store.messages.map(message => [message.role, message.text])).toEqual([['dan', 'Open the first result.'], ['dan', 'Then open Notes.']]);
     });
 
     it('offers both tools beside the three Voice tools and the default Instructions text in both places, with no Settings stored', async () => {
