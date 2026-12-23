@@ -27,13 +27,55 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
 - Apple Health `daily.health_workouts.workout_type` is normalised on read in
   [`health/workout-type.ts`](health/workout-type.ts) without rewriting stored
   rows. That same module owns the shared narrow workout classifier (`gym` and
-  `run` only) used by monthly training history, `health_summary` 7-day
-  `workoutCount`, and proactive weekly progress / `training:workouts` facts; raw
+  `run` only) used by monthly training history, `health_summary`
+  counts, and proactive weekly progress / `training:workouts` facts; raw
   activity queries (`daily.health.workouts`) keep all retained activities.
+- Chat `health_summary` returns `thisWeek` (Monday to today) and `rolling7`
+  (last 7 days) counts from the progress reader's matched synced and
+  Jarvis-logged sessions: `allSessions` is every session (`gymSessions`, `runs`,
+  `otherSessions`), and `workoutCount` stays gym plus runs, the goal figures.
+  Both blocks list those same sessions in `sessions`. All counts and `sessions`
+  are null when that read fails. The older `today.workouts` and
+  `rolling7.workouts` stay synced Apple Health only, labelled by `workoutsScope`.
+  Calorie balance uses the food budget's daily energy rule over every metric page
+  in the range, so an unmarked iPhone active or resting row is unknown, as in
+  progress.
+- Chat metric reads (`health_summary` today, `health_history`, `health_query`
+  and `health_show`) blank the values of a row that is not a day total and set
+  `dailyTotal: unknown` with `dailyTotalReason`: a summed or energy figure from
+  an unmarked iPhone upload (`partial_iphone_upload`), or negative energy
+  (`invalid_value`). Latest and average readings, other exporters and the
+  `/health/query` and HTTP read contracts are unchanged.
 - `GET` and `PATCH /health/training-targets` are Settings routes for the signed-in
   owner. Unset weekly gym/run or daily steps targets stay null. A patch changes
   only the supplied fields; null clears a field. The `daily.health.training-targets`
   query is read-only.
+- `GET` and `PATCH /health/sleep-target` are the Settings routes for the sleep
+  goal in hours (0–24, decimals allowed). It is saved in `dbo.settings` under an
+  owner key and needs no coach profile, so it can be set on first use. An older
+  coach profile value counts until the first save, and saving never changes the
+  profile. Settings, Chat and progress read this one value; it cannot be cleared.
+- `health_coach_status` returns `settingsGoals` (resting burn, deficit, protein,
+  steps, sleep, gym, runs) instead of the coach profile's older copies. A Chat
+  change to steps, gym, runs or sleep writes the Settings value; protein and
+  deficit change through `health_nutrition_targets`. Every value is checked
+  before the first write. A goal whose store cannot be read is listed in
+  `unavailable` (null means unset). A save whose follow-up read fails is still
+  committed; a failed write reports what is confirmed and what is unknown with
+  `outcomeUnknown`.
+- `GET /health/progress` and `/health/progress/weekly` are owner-only reads of
+  [`progress/`](progress/model.ts): one SQL batch per selected period, the
+  nutrition budget rule and the workout matcher that monthly training history
+  uses. `createHealthProgress` gives Home and the Health briefing the same
+  weekly facts in process, without a request or a model call. A body reading far
+  from its neighbours is left out and named in `excludedReadings`; body averages
+  too far apart give no change. Total burned is actual resting plus active energy
+  from merged day totals; the resting target never stands in for a missing reading.
+  A goal that cannot be read fails `/health/progress`, so a client never shows it
+  as unset. Home reads with `readWithReadableGoals`, which keeps the records and
+  other goals and leaves that goal and anything computed from it out. There each
+  goal read has 1.5 seconds before it is cancelled and logged as
+  `health.home_goal_unavailable`. The weekly assessment reads no goals.
 - [Nutrition](nutrition/README.md) owns the meal ledger and its owner-facing
   tools. [Health upload](health-upload/README.md) owns ingestion and delivery
   receipts. See the [native contract](../../../../docs/ios/integration-contract.md)

@@ -193,6 +193,7 @@ const events = new Set([
   'system.smoke_check',
   'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
   'budget_alert.checked',
+  'health.home_goal_unavailable',
   'proactive.events', 'proactive.events_disabled', 'proactive.event_model_failed', 'proactive.event_producer',
   'proactive.event_source', 'proactive.repository_events_closed', 'pi.priority',
   'phone.call_callback_processed', 'phone.incoming_call_rejected', 'phone.session_started',
@@ -215,6 +216,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
     'errorClass', 'surface', 'model', 'reasoningEffort', 'configuredModel', 'configuredEffort', 'costStatus', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
   ]);
+  if (input.msg === 'health.home_goal_unavailable') categories.add('goal');
   return Object.fromEntries(Object.entries(safeFields(input, true)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
     (typeof value === 'string' && categories.has(key))));
@@ -829,6 +831,12 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) &&
         input.durationMs >= 0 && input.durationMs <= 180_000) fields.durationMs = input.durationMs;
+    return fields;
+  }
+  if (input.msg === 'health.home_goal_unavailable') {
+    const fields: Record<string, unknown> = {};
+    if (input.goal === 'nutrition' || input.goal === 'training' || input.goal === 'sleep') fields.goal = input.goal;
+    if (input.reason === 'failed' || input.reason === 'timeout') fields.reason = input.reason;
     return fields;
   }
   if (input.msg === 'daily.gym_log') {

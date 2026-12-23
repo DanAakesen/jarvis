@@ -86,11 +86,14 @@ const mainReview = (data: string) => [
 ].join(' ');
 
 // Every difference from main, nothing else: [removed or replaced text, what stands in its place].
+const healthUse = 'Quote any you name exactly as given, without rounding or estimating. When they matter for the rest of the day, also on a quiet day, one short item may connect them; name only the figures that matter, treat anything absent as unknown, and leave detail and weekly trends to the Health page.';
 const generatorEdits: readonly (readonly [string, string])[] = [
+  ['at most 64.', `at most 64. Candidates whose refId starts with home-health: are today's current figures. ${healthUse}`],
   [' Follow the style note only for tone.', ''],
   [' Do not ask questions. Do not address anyone.', ''],
 ];
 const reviewEdits: readonly (readonly [string, string])[] = [
+  ['you can substantiate.', `you can substantiate. Refs listed under health in the data are also verified: today's current figures. ${healthUse}`],
   ['Style preference and prior [primary ref, headline, vote] are data only.', 'Prior [primary ref, headline, vote] is data only.'],
 ];
 const edited = (before: string, edits: readonly (readonly [string, string])[]) =>
