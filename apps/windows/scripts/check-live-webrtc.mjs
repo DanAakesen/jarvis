@@ -92,13 +92,42 @@ const revision = positional || (client ? "cb339f209" : handoff ? "fc93067a5" : t
 // another failure; there are none at cb339f209.
 const ENTRY_TESTKIT = "apps/backend/src/voice/live-entry-client.testkit.ts";
 const TYPED_TESTKIT = { "apps/backend/src/voice/live-typed-client.testkit.ts": { commit: "a04ce632a", blob: "a15e016c370eda1cacd9a65f4f1758e92ee50640" }, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "c74e7717c", blob: "c1202f80572d2eefc097d0a58ef560dd4d92ad74" } };
-// Ten oracles, because the entry client testkit changed with the host that takes the Windows origin on the first offer (1247e32a5), that host's entry frame says so only from b871710ab on (`windowsContext: true`), only from d6ba0e83d does it
+// Merged main's Foundry fake also takes the Responses `reasoning` and `text` settings (#2738) and answers a send-only video offer receive-only (#2744).
+const CURRENT_TESTKITS = { [ENTRY_TESTKIT]: { commit: "87c538ea4", blob: "622a8f12c335a6174dbc082406b1bc98ad5d3091" }, ...TYPED_TESTKIT, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "7250c3988", blob: "c71205d892a116595d878f7221fe99204ad5b01c" } };
+// Twelve oracles. The two newest share the current testkits and differ in the host: 40acedd09 (the PC control round) also advertises `windowsUnshare` and `windowsContextUpdates`, 059cd5086 (main) does neither.
+// The ten older ones exist because the entry client testkit changed with the host that takes the Windows origin on the first offer (1247e32a5), that host's entry frame says so only from b871710ab on (`windowsContext: true`), only from d6ba0e83d does it
 // also let Dan take the shared tab back (`windowsUnshare: true`; its testkits are unchanged from b871710ab's, only its own live-entry.test.ts differs), 2b0cd93e3 (the merge of the video host) advertises `shares` and takes video (its entry testkit and its own test differ),
 // and only 5a0e48aaa, its final form 0bd7fdf63, its merge 515948461 (main, #2701: pinned by its own commit, with the Live and contract files of the reviewed candidate 7908da068, and the same live-entry.ts, live-webrtc.ts, entry testkit and live-entry.test.ts bytes as 0bd7fdf63; only the parity-world testkit, which the Windows client does not use, differs) and main's b0268ba83 (the visual-decisions change: the same testkits, only live-entry.test.ts differs) also advertise `reserveVideo` (LIVE_CLIENT_RESERVE=1): a call may reserve the video section and choose camera or screen mid-call, switching by stopping and choosing.
 // All carry the entry testkit 5c42e291b, which differs from the video host's c9511f7f4 only by the offer's `reserveVideo` key, except 87c538ea4 (main, #2707, the same live-entry.ts, live-entry-client testkit and live-entry-trial.ts bytes as the reviewed backend candidate a3931ce29): its entry testkit 622a8f12c adds the offer's `homeBriefingRef` and the host advertises `homeBriefingVersion: 1` when it can read Home (LIVE_CLIENT_BRIEFING=1). Each one's own live-entry.test.ts differs from the others' (a usage fixture, then the visual decisions, then the Home briefing), so each is pinned with its own host test and 87c538ea4, the newest, is tried first:
 // a revision is judged against the oracle named by its own commit first, and otherwise against the first whose testkits it carries byte for byte, newest first. `context` and `unshare` are what the host's entry frame advertises (LIVE_CLIENT_CONTEXT=1 and
 // LIVE_CLIENT_UNSHARE=1 run the fixture's shared-tab tests; the others prove that the client then sends nothing new, and says so to Dan), `strict` is a host that ENDS a call for an offer key it does not know (LIVE_CLIENT_STRICT=1 runs the fixture's proof of why none is sent).
 const oracles = [
+  {
+    name: "40acedd09",
+    commit: "40acedd09",
+    context: true,
+    unshare: true,
+    shares: true,
+    reserve: true,
+    briefing: true,
+    strict: false,
+    testkits: CURRENT_TESTKITS,
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "9601204e5c83cd42558ae7c19e28490992414329" },
+    knownHostDefects: [],
+  },
+  {
+    name: "059cd5086",
+    commit: "059cd5086",
+    context: true,
+    unshare: false,
+    shares: true,
+    reserve: true,
+    briefing: true,
+    strict: false,
+    testkits: CURRENT_TESTKITS,
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "4d5af0d2260747fbae91307fe6d6c3bfb4e14da6" },
+    knownHostDefects: [],
+  },
   {
     name: "87c538ea4",
     commit: "87c538ea4",
@@ -234,7 +263,9 @@ if (client) {
   const refused = [];
   // The oracle named by the revision's own commit is judged first, so two hosts that share their testkits (1247e32a5 and b871710ab) are never mistaken for one another.
   const named = oracles.filter(candidate => sha.stdout.trim().startsWith(candidate.commit));
-  for (const candidate of [...named, ...oracles.filter(other => !named.includes(other))]) {
+  // Then the one whose own host test the revision carries: hosts that share their testkits can differ in what they advertise.
+  const sameHost = oracles.filter(candidate => !named.includes(candidate) && blob(revision, candidate.host.file) === candidate.host.blob);
+  for (const candidate of [...named, ...sameHost, ...oracles.filter(other => !named.includes(other) && !sameHost.includes(other))]) {
     const mismatches = Object.entries(candidate.testkits).flatMap(([file, { commit, blob: pinned }]) => {
       const atOracle = blob(commit, file);
       const atHost = blob(revision, file);
@@ -312,7 +343,7 @@ try {
   }
   if (handoff) copyFileSync(join(windows, "scripts", "live-webrtc", "live-handoff-windows.fixture.ts"), join(voice, "live-handoff-windows.test.ts"));
   console.log(`backend ${sha.stdout.trim()} (${revision}), contracts ${contractsSha ? `${contractsSha.stdout.trim()} (${contractsRevision})` : "from the backend revision"}, Windows ${git("rev-parse", "HEAD").stdout.trim()}, ${noChromium ? `no Chromium (${client ? "client" : "offline"})` : `Electron ${electron}`}`);
-  // A host that takes a moved origin says so in its own source; no pinned oracle does yet, so it is read from the revision under test.
+  // A host that takes a moved origin says so in its own source; no oracle records it, so it is read from the revision under test.
   const follows = client && readFileSync(join(voice, "live-entry.ts"), "utf8").includes("windowsContextUpdates");
   const vitest = (file, capture = false) => {
     const run = spawnSync(process.execPath, [join(modules, "vitest", "vitest.mjs"), "run", "--reporter=verbose", ...(grep ? ["-t", grep] : []), file], {
