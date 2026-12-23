@@ -830,6 +830,9 @@ public sealed class WindowSwitcherTests
         var opened = await Open(() => { });
         Assert.Equal(default, opened);
         Assert.Null(Remember(editor));
+        Assert.Null(await _switcher.FocusAsync(identity, CancellationToken.None));
+        // Not even raised: the handle and id may already name a newer process.
+        Assert.Empty(_desktop.Activations);
 
         // The handle and process id can be reused without anything to tell the two apart.
         _desktop.Foreground = editor;
@@ -1549,6 +1552,85 @@ public sealed class WindowSwitcherTests
         var own = _desktop.Add(3, "Studio", "studio", path: first);
         Assert.Equal("""{"closing":true,"windows":1}""", await Close("Studio", installed: installed));
         Assert.Equal([own], _desktop.CloseRequests);
+    }
+
+    [Theory]
+    [InlineData(@"C:\Studio B\studio.exe")]
+    [InlineData(@"C:\Studio A\other\studio.exe")]
+    public async Task ADifferentProgramUnderTheSameName_IsNeverTakenForTheOneOpeningTakes(string other)
+    {
+        InstalledApp[] installed =
+        [
+            new("Studio", "Studio A.lnk", ExecutablePath: @"C:\Studio A\launcher.exe"),
+            new("Studio", "Studio B.lnk", ExecutablePath: other),
+        ];
+        _desktop.Add(2, "Studio", "studio", path: other);
+        _desktop.Add(3, "Studio", "studio");
+
+        Assert.Equal(default, await OpenApp(installed[0], () => { }, installed));
+        Assert.Empty(_desktop.Activations);
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+            () => Close("Studio", installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var own = _desktop.Add(4, "Studio", "studio", path: @"C:\Studio A\app\studio.exe");
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Studio", installed: installed));
+        Assert.Equal([own], _desktop.CloseRequests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AWindowRetitledToAnotherApp_IsNeitherRaisedNorReportedAsOpened(bool onceInFront)
+    {
+        const string path = @"C:\Studio\studio.exe";
+        InstalledApp[] installed =
+        [
+            new("Studio", "Studio.lnk", ExecutablePath: path), new("Viewer", "Viewer.lnk", ExecutablePath: path),
+        ];
+        var window = IntPtr.Zero;
+
+        var result = await OpenApp(installed[0], () =>
+        {
+            window = _desktop.Add(2, "Studio", "studio", path: path);
+            // It changes right after being picked: before it is raised, or on the look that would confirm it.
+            _desktop.Described = seen =>
+            {
+                if (seen.ProcessName != "studio" || onceInFront && _desktop.Now < 300) return;
+                _desktop.Described = null;
+                _desktop.Rename(seen.Identity.Handle, "Viewer");
+            };
+        }, installed);
+
+        Assert.Equal(default, result);
+        Assert.Equal(onceInFront ? [window] : [], _desktop.Activations);
+    }
+
+    [Fact]
+    public async Task AWebAppShortcutWithoutAnId_TakesTheOneListedForItAndNoLikeNamedProgram()
+    {
+        _desktop.Add(2, "Music", "music", path: @"C:\Music\Music.exe");
+        var own = _desktop.Add(3, "Now playing", "chrome", appId: "Chrome._crx_music");
+        InstalledApp shortcut = new("Music", "Music.lnk", ExecutablePath: @"C:\Chrome\chrome_proxy.exe");
+        InstalledApp[] installed = [shortcut, new("Music", "Chrome._crx_music", true)];
+
+        Assert.True((await OpenApp(shortcut, () => { }, installed)).InFront);
+        Assert.Equal([own], _desktop.Activations);
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Music", installed: installed));
+        Assert.Equal([own], _desktop.CloseRequests);
+
+        // A listed program is not the web app, and two listed web apps do not say which the shortcut starts.
+        _desktop.CloseRequests.Clear();
+        foreach (var listed in new InstalledApp[][]
+        {
+            [new("Music", @"{ProgramFiles}\Music\Music.exe", true)],
+            [new("Music", "Chrome._crx_music", true), new("Music", "ChromeBeta._crx_music", true)],
+        })
+        {
+            Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+                () => Close("Music", installed: [shortcut, .. listed]))).Code);
+        }
+        Assert.Empty(_desktop.CloseRequests);
     }
 
     [Fact]

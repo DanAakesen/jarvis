@@ -104,7 +104,8 @@ public sealed class WindowSwitcher(IWindowSystem system)
     /// </summary>
     public async Task<string?> FocusAsync(WindowIdentity window, CancellationToken cancellationToken)
     {
-        var result = await SwitchAsync(() => window, FocusTimeout, cancellationToken).ConfigureAwait(false);
+        var result = await SwitchAsync(() => window, _ => true, FocusTimeout, cancellationToken)
+            .ConfigureAwait(false);
         return result.InFront ? result.WindowId : null;
     }
 
@@ -163,14 +164,18 @@ public sealed class WindowSwitcher(IWindowSystem system)
             return system.Now < settled ? null : (running(matches) ?? current)?.Identity;
         }
 
-        return await SwitchAsync(Pick, timeout, cancellationToken).ConfigureAwait(false);
+        return await SwitchAsync(Pick, wanted, timeout, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<SwitchResult> SwitchAsync(
         Func<WindowIdentity?> pick,
+        Func<DesktopWindow, bool> wanted,
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
+        // A handle can be given to another window, and a new title can make a window another app's.
+        bool StillMeant(WindowIdentity window) => system.Describe(window.Handle) is { } now &&
+            now.Identity == window && wanted(now);
         var started = system.Now;
         WindowIdentity? last = null;
         int stable = 0, activations = 0, nextActivation = 0;
@@ -179,8 +184,7 @@ public sealed class WindowSwitcher(IWindowSystem system)
             cancellationToken.ThrowIfCancellationRequested();
             var target = pick();
             if (target != last) (last, stable, activations, nextActivation) = (target, 0, 0, poll);
-            // Never activate a handle that Windows has since given to another window.
-            if (target is { } window && IsSameWindow(window))
+            if (target is { } window && StillMeant(window))
             {
                 if (IsInFront(window.Handle))
                 {
@@ -194,6 +198,8 @@ public sealed class WindowSwitcher(IWindowSystem system)
                 else
                 {
                     stable = 0;
+                    // Never raised: its handle may name a newer process by now without anything showing it.
+                    if (!window.IsVerifiable) break;
                     if (poll >= nextActivation)
                     {
                         // Refused every time: say so now so it can be corrected, without waiting out the timeout.
@@ -209,7 +215,7 @@ public sealed class WindowSwitcher(IWindowSystem system)
             await system.DelayAsync(Poll, cancellationToken).ConfigureAwait(false);
         }
 
-        return new(last is { } missed ? Remember(missed) : null, false);
+        return new(last is { } missed && StillMeant(missed) ? Remember(missed) : null, false);
     }
 
     private IEnumerable<DesktopWindow> Matching(Func<DesktopWindow, bool> wanted) =>
@@ -229,8 +235,6 @@ public sealed class WindowSwitcher(IWindowSystem system)
         var front = system.Foreground;
         return front != IntPtr.Zero && (front == target || system.RootOwner(front) == target);
     }
-
-    private bool IsSameWindow(WindowIdentity identity) => system.Describe(identity.Handle)?.Identity == identity;
 
     private bool IsStillOpen(Remembered entry) => system.Describe(entry.Identity.Handle) is { } window &&
         window.Identity == entry.Identity && entry.StillShows?.Invoke(window) != false;

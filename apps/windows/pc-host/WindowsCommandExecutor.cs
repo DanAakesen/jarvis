@@ -419,6 +419,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             ? string.Empty
             : InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(app.ExecutablePath ?? app.Target));
         if (executable == "update") executable = string.Empty;
+        // A browser's "…_proxy.exe" only ever starts a web app.
+        var webLauncher = executable.EndsWith("proxy", StringComparison.Ordinal) &&
+            Browsers.Contains(Engine(executable)) ? Engine(executable) : null;
         // Web app and profile shortcuts share the browser's executable, so it identifies only the browser itself.
         var webApp = (app.IsPackaged ? app.Target : app.AppUserModelId)?
             .Contains("_crx_", StringComparison.OrdinalIgnoreCase) == true;
@@ -430,6 +433,18 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         // The id a browser puts on all its ordinary windows ("Chrome") names no web app.
         var appId = app.IsPackaged ? app.Target : app.AppUserModelId;
         if (appId is not null && Browsers.Contains(appId)) appId = null;
+        // A web app shortcut can lack its id, which the Start menu's app list has under the same name.
+        if (appId is null && webLauncher is not null && (installed ?? [])
+                .Where(other => other.IsPackaged &&
+                    InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(other.Name)) == wanted &&
+                    other.Target.StartsWith(webLauncher, StringComparison.OrdinalIgnoreCase) &&
+                    other.Target.Contains("_crx_", StringComparison.OrdinalIgnoreCase))
+                .Select(other => other.Target)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray() is [var listed])
+        {
+            appId = listed;
+        }
         // A package's app is listed by its id, "family!app", and owns only the windows that carry it.
         var packaged = app.IsPackaged && app.Target.Contains('!');
         // Apps can share an executable name, such as a Beta and a Preview "Codex.exe". Then only the full path tells
@@ -447,6 +462,18 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(other.Name)) != wanted)
             .Select(other => other.Process)
             .ToHashSet(StringComparer.Ordinal);
+        // One name can also list different programs, such as "launcher.exe" and "studio.exe". Then a window found
+        // by its process name must run from this app's folder and not be the other program.
+        var rivals = (installed ?? [])
+            .Where(other => path is not null && !other.IsPackaged &&
+                InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(other.Name)) == wanted)
+            .Select(other => other.ExecutablePath ?? other.Target)
+            .Where(other => other.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                !other.Equals(path, StringComparison.OrdinalIgnoreCase) &&
+                !Browsers.Contains(Engine(InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(other)))))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var home = rivals.Count == 0 ? null
+            : Path.GetDirectoryName(path)!.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         // Shortcuts can also start the very same program with other arguments, such as "Command Prompt" and
         // "Developer Command Prompt for VS 2022". Then only a title naming the app shows that a window is its.
         // Browsers and Explorer give their windows other titles and are told apart elsewhere or not at all.
@@ -473,6 +500,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             return process.Length > 0 && !others.Contains(window.AppId) &&
                 !IsAnotherBrowserApp(process, window.AppId) &&
                 (!shared.Contains(process) || window.ImagePath.Equals(path, StringComparison.OrdinalIgnoreCase)) &&
+                (home is null || !rivals.Contains(window.ImagePath) &&
+                    window.ImagePath.StartsWith(home, StringComparison.OrdinalIgnoreCase)) &&
                 (!sameProgram || process != executable || TitleNames(window.Title, wanted)) &&
                 (process == executable ||
                     !window.AppId.Contains('!') && InstalledAppMatcher.IsProcessOf(process, wanted));
