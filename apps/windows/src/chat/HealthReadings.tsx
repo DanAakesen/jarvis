@@ -7,10 +7,10 @@ const qty = (v: unknown, unit: string) => typeof v === "number" ? number(v) + (u
 /** The columns of one entry, per measure. Every stored figure of the entry has a column. */
 const columns: Record<Metric, [string, (r: Row) => string][]> = {
   training: [["Workout", r => String(r.workout_type ?? "Workout").replaceAll("_", " ")], ["Duration", r => typeof r.duration_seconds === "number" ? number(r.duration_seconds / 60) + " min" : "–"],
-    ["Active energy", r => qty(r.active_energy_value, String(r.active_energy_unit ?? ""))], ["Average heart rate", r => qty(r.avg_heart_rate, "bpm")], ["Peak heart rate", r => qty(r.max_heart_rate, "bpm")]],
+    ["Active calories", r => qty(r.active_energy_value, String(r.active_energy_unit ?? ""))], ["Average heart rate", r => qty(r.avg_heart_rate, "bpm")], ["Peak heart rate", r => qty(r.max_heart_rate, "bpm")]],
   steps: [["Steps", r => qty(r.value ?? r.avg_value, "")]],
   sleep: [["Asleep", r => qty(r.total_sleep_hours ?? r.asleep_hours, "h")], ["Deep", r => qty(r.deep_hours, "h")], ["REM", r => qty(r.rem_hours, "h")], ["Light", r => qty(r.light_hours ?? r.core_hours, "h")], ["Awake", r => qty(r.awake_hours, "h")]],
-  nutrition: [["Energy", r => qty(r.energy_kcal, "kcal")], ["Protein", r => qty(r.protein_grams, "g")], ["Carbohydrates", r => qty(r.carbohydrates_grams, "g")], ["Fat", r => qty(r.fat_grams, "g")]],
+  nutrition: [["Calories", r => qty(r.energy_kcal, "kcal")], ["Protein", r => qty(r.protein_grams, "g")], ["Carbohydrates", r => qty(r.carbohydrates_grams, "g")], ["Fat", r => qty(r.fat_grams, "g")]],
 };
 function sampleRows(metric: Metric, date: string): QueryPage<Row> {
   const values: Record<Metric, Row> = { training: { id: "example", avg_heart_rate: 123, max_heart_rate: 136, active_energy_value: 241, active_energy_unit: "kcal", workout_type: "Cardio", duration_seconds: 1800 }, steps: { value: 7140 }, sleep: { total_sleep_hours: 7.3 }, nutrition: { energy_kcal: 2020 } };

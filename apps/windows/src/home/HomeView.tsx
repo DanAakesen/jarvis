@@ -24,7 +24,7 @@ import { ActivityWidget } from "./ActivityWidget";
 import { useLayoutCommands } from "./useLayoutCommands";
 import { CalendarWidget } from "./CalendarWidget";
 import { buildHomeControls, chartPickerFromTarget, documentHomeEnv, homeChartSummary, type HomeControlState, type OpenChartPicker } from "./home-control.mjs";
-import { adoptAuto, change, chartNames, defaultLayout, hideWidget, move, normalize, reclaimRows, resize, restoreWidget, shift, shownItems, span, titleOf, widgets } from "./home-layout.mjs";
+import { adoptAuto, adoptDay, change, chartNames, defaultLayout, hideWidget, move, normalize, reclaimRows, resize, restoreWidget, shift, shownItems, span, titleOf, widgets } from "./home-layout.mjs";
 import { NotesWidget, TasksWidget } from "./ListWidgets";
 import { MailWidget } from "./MailWidget";
 import { openMailWith } from "../mail/assist";
@@ -47,13 +47,15 @@ const storage = "jarvis.windows.home.v1";
 const chartIcon = (id: string): ReactNode => id === "auto" ? <MagicWand size={16} aria-hidden="true" /> : id === "numbers" ? <Hash size={16} aria-hidden="true" /> : id === "table" ? <Table size={16} aria-hidden="true" /> : chartTypes[id as ChartType].icon;
 function stored(): Layout {
   try {
-    const layout = normalize(JSON.parse(localStorage.getItem(storage) ?? "null"));
-    // Once: a layout from before "Best for each" existed takes it.
-    if (localStorage.getItem(storage + ".auto")) return layout;
-    localStorage.setItem(storage + ".auto", "1");
-    const next = adoptAuto(layout);
-    localStorage.setItem(storage, JSON.stringify(next));
-    return next;
+    let layout = normalize(JSON.parse(localStorage.getItem(storage) ?? "null"));
+    // Each once: a layout from before "Best for each" or the Day card takes it.
+    for (const [key, adopt] of [[".auto", adoptAuto], [".day", adoptDay]] as const) {
+      if (localStorage.getItem(storage + key)) continue;
+      localStorage.setItem(storage + key, "1");
+      layout = adopt(layout);
+      localStorage.setItem(storage, JSON.stringify(layout));
+    }
+    return layout;
   } catch { return defaultLayout(); }
 }
 

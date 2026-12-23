@@ -11,6 +11,9 @@ type Box = { x: number; y: number; w: number; h: number };
 export type Places = Record<string, Box>;
 /** `auto` marks places that were only read from the page's own arrangement: saving them keeps the tab as the page lists it. */
 export type TabLayout = { columns: number; items: Places; hidden: string[]; auto?: boolean };
+// Saved layouts are keyed by title, so a reworded panel keeps its key and only shows the new name.
+const names: Record<string, string> = { Energy: "Calories", "Energy budget": "Calorie budget" };
+export const panelName = (title: string) => names[title] ?? title;
 type All = Record<string, TabLayout>;
 type Scope = { page: string; editing: boolean; places: Places | null; hidden: string[]; set: (items: Places) => void; hide: (title: string) => void; register: (title: string, w: number) => () => void };
 const Context = createContext<Scope | null>(null);
@@ -88,7 +91,7 @@ export function LayoutTools({ layout, beforeEdit }: { layout: PageLayout; before
     <button type="button" className="jv-btn jv-btn--primary" onClick={layout.save}><Check size={15} weight="bold" aria-hidden="true" />Save layout</button>
     {adding && add.current && <Menu anchor={add.current} label="Add a panel" width={240} onClose={close}>
       <div className="jv-menu-head">{layout.hidden.length ? "Removed panels" : "Every panel is visible"}</div>
-      {layout.hidden.map(title => <MenuRow key={title} icon={<Plus size={15} aria-hidden="true" />} onSelect={() => { layout.show(title); close(); }}>{title}</MenuRow>)}
+      {layout.hidden.map(title => <MenuRow key={title} icon={<Plus size={15} aria-hidden="true" />} onSelect={() => { layout.show(title); close(); }}>{panelName(title)}</MenuRow>)}
     </Menu>}
   </>;
 }
@@ -131,7 +134,7 @@ export function usePanelPlace(title: string, natural: number, available = true) 
   useLayoutEffect(() => available ? register?.(title, natural * 2) : undefined, [register, title, natural, available]);
   const places = scope?.places, box = places?.[title];
   const handles = scope?.editing && places && box && <LayoutHandles page={scope.page} actions={{
-    title, size: box.w + " × " + box.h,
+    title: panelName(title), size: box.w + " × " + box.h,
     remove: () => scope.hide(title),
     grow: (dw, dh, corner) => scope.set(resize(places, title, corner, { w: box.w + dw, h: box.h + dh }) as Places),
     move: (dx, dy, over) => {

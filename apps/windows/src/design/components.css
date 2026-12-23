@@ -242,6 +242,10 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-kpi__bar { height: 4px; margin: 5px 0 0; border-radius: 2px; background: var(--track); overflow: hidden; } .jv-kpi__bar i { display: block; width: 100%; transform: translateX(calc(var(--v) * 1% - 100%)); height: 100%; border-radius: 2px; background: var(--c, var(--data-1)); }
 /* A bar against a target says where the figure stands: green on target, amber close, red behind. Status colours, never chart colours. */
 .jv-kpi__bar.is-positive { --c: var(--positive); } .jv-kpi__bar.is-caution { --c: var(--caution); } .jv-kpi__bar.is-critical { --c: var(--critical); }
+.jv-dial { position: relative; display: grid; place-items: center; flex: none; width: var(--jv-dial, 132px); aspect-ratio: 1; text-align: center; }
+.jv-dial > div { display: flex; flex-direction: column; align-items: center; line-height: 1.2; } .jv-dial small { color: var(--ink-muted); font-size: 11px; }
+.jv-dial svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); fill: none; stroke-width: 8; }
+.jv-dial circle { stroke: var(--track); } .jv-dial .jv-dial__arc { stroke: var(--accent); stroke-linecap: round; } .jv-dial.is-critical .jv-dial__arc { stroke: var(--critical); }
 .jv-kpis { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); } .jv-kpis > * + * { border-left: 1px solid var(--line); }
 
 .jv-split { display: flex; gap: 2px; height: 10px; } .jv-split i { flex: var(--v); min-width: 2px; border-radius: 2px; background: var(--c); }

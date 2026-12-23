@@ -21,10 +21,15 @@ export type Lift = {id:string; performedAt:string; exerciseName:string; weightKg
 export const muscleGroups = ["Chest","Back","Shoulders","Biceps","Triceps","Forearms","Core","Glutes","Quads","Hamstrings","Calves","Cardio"];
 /** What a logged workout is called: its muscle groups, or the name of an older entry. */
 export const workoutName = (w:Workout) => w.muscleGroups?.length ? w.muscleGroups.join(", ") : w.title || sessions[w.sessionType] || w.sessionType;
+/** A training session's name: its logged muscle groups or title, else what kind of workout Apple Health says it was. */
+export const sessionName = (session:{kind:string;name:string;logId?:unknown}, log:Map<string,Workout>) => {
+  const entry = log.get(String(session.logId ?? ""));
+  return entry ? workoutName(entry) : session.kind === "run" ? "Run" : session.kind === "gym" ? "Gym" : session.name.replace(/^HKWorkoutActivityType/, "");
+};
 export type Exercise = {exerciseName:string; exerciseKey:string; weightKg:number; reps:number; sets:number; performedAt:string};
 export type MealPage = {items:Meal[];next?:{occurredAt:string;id:string}|null};
 export type QueryPage<T> = {items:T[];coverage:{hasMore:boolean;next?:unknown};status:string};
-export type Budget={localDate:string;protein?:{state:"ready"|"partial"|"unknown";targetGrams:number|null;remainingGrams:number|null;unknownProteinMeals:number};kcal:{restingKcal:number|null;activeKcal:number|null;deficitKcal:number|null;eatenKcal:number|null;allowanceKcal:number|null;remainingKcal:number|null}};
+export type Budget={localDate:string;protein?:{state:"ready"|"partial"|"unknown";targetGrams:number|null;eatenKnownGrams?:number|null;remainingGrams:number|null;unknownProteinMeals:number};kcal:{restingKcal:number|null;activeKcal:number|null;deficitKcal:number|null;eatenKcal:number|null;allowanceKcal:number|null;remainingKcal:number|null}};
 export const number=(v:number)=>v.toLocaleString(undefined,{maximumFractionDigits:1});
 export function localDate(d:Date) {
   return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
@@ -61,7 +66,9 @@ export function sampleHistory(metric:Metric):HealthHistory {
 }
 export function sampleBudget():Budget {
   const eaten=fixtureMeals.filter(m=>localDate(new Date(m.occurredAt))===localDate(today)).reduce((sum,m)=>sum+(m.kcal??0),0);
-  return {localDate:localDate(today),kcal:{restingKcal:1900,activeKcal:410,deficitKcal:200,eatenKcal:eaten,allowanceKcal:2110,remainingKcal:2110-eaten}};
+  return {localDate:localDate(today),
+    protein:{state:"ready",targetGrams:180,eatenKnownGrams:138,remainingGrams:42,unknownProteinMeals:0},
+    kcal:{restingKcal:1900,activeKcal:410,deficitKcal:200,eatenKcal:eaten,allowanceKcal:2110,remainingKcal:2110-eaten}};
 }
 export function sampleCapture(kind:Capture,body:Record<string,string|number|string[]>) {
   const id=String(body.idempotencyKey);

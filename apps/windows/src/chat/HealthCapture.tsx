@@ -136,7 +136,7 @@ export function HealthCapture({kind,existing,account=null,onClose,onSaved}:{kind
         <span className="jv-field"><DateInput required aria-label="Date" value={when.slice(0,10)} onChange={day=>{if(day)setWhen(day+when.slice(10));}}/></span>
         <span className="jv-field"><TimeInput required aria-label="Time" value={when.slice(11,16)} onChange={time=>{if(time)setWhen(when.slice(0,11)+time);}}/></span></span>
         <input type="hidden" name="time" value={when}/></div>}
-      {kind==="meal"&&<>{numberInput("energy","Energy (kcal)",0.01,10000,0.01)}{numberInput("protein","Protein (g, optional)",0,1000,0.01,false)}</>}
+      {kind==="meal"&&<>{numberInput("energy","Calories (kcal)",0.01,10000,0.01)}{numberInput("protein","Protein (g, optional)",0,1000,0.01,false)}</>}
       {kind==="workout"&&<><fieldset className="jv-hl-groups"><legend className="jv-label">Muscle groups trained</legend>
         <div>{muscleGroups.map(g=><button type="button" key={g} className="jv-chip" aria-pressed={groups.includes(g)} onClick={()=>{setError("");setGroups(now=>now.includes(g)?now.filter(x=>x!==g):[...now,g]);}}>{g}</button>)}</div></fieldset>
         {numberInput("duration","Duration (minutes, optional)",1,1440,1,false,workout?.durationMinutes??undefined)}

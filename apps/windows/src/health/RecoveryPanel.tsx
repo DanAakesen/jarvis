@@ -39,9 +39,9 @@ export function Recovery() {
     const smooth = metric.week ? rolling(year) : year, now = smooth[at] ?? year[at]!;
     const scale = group && metric.standard ? metric.standard(group, Number(today.slice(0, 4))) : ownScale(metric.week ? smooth.slice(-90) : year, metric.lower);
     // Whether it moved: the period against the same number of days before it; a year against its own last 30 days.
-    const recent = average(view.weekly ? year.slice(-30) : view.cut(year)), prior = average(view.weekly ? year : view.before(year)?.values ?? []);
+    const recent = average(view.weekly ? year.slice(-30) : view.cut(year)), prior = average(view.weekly ? year : view.earlier(year));
     return { ...metric, now, scale, at: scale && place(scale, now), late: at < year.length - 8 ? view.year[at] : null, trend: known(view.cut(smooth)),
-      moved: recent !== null && prior !== null ? verdict(recent, prior, metric.lower) : null, against: view.weekly ? "your year" : "the " + view.days.length + " days before" };
+      moved: recent !== null && prior !== null ? verdict(recent, prior, metric.lower) : null, against: view.weekly ? "your year" : view.previous?.name.toLowerCase() ?? "earlier" };
   }).filter(row => row !== null);
   const standard = !!group && rows.some(row => row.scale && !row.scale.own);
   return <Panel title="Recovery" sub={view.text} w={3} flush reads={reads} controls={<CompareWith button={opener} group={group} />}

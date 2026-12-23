@@ -1,12 +1,13 @@
 import { rolled } from "../design/Roll";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
-import { sizeOf, usePanelPlace } from "../design/PanelLayout";
+import { panelName, sizeOf, usePanelPlace } from "../design/PanelLayout";
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
 import { Failed, Fresh } from "../design/Widget";
 import { Loading, refreshDim, refreshLine, type LoadShape } from "../design/Loading";
 import { addDays, daysBetween, weekStart } from "../home/home-data.mjs";
 import { monthName } from "../chat/health-data";
 import { windowBounds } from "./guided-health.mjs";
+import { between, previousBounds } from "./health-progress.mjs";
 import { sessionsOf, withoutOutliers } from "./health-math.mjs";
 import { standingWord, type Tone } from "../design/standing.mjs";
 import { useHealth, useMetric, useRows, useTrainingTargets, useWorkoutLog, valuesOf, yearOf, type Read } from "./health-read";
@@ -25,12 +26,12 @@ export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, lo
   const again = !failed && !waiting && reads.some(read => read.loading);
   const place = usePanelPlace(title, w);
   if (place.hidden) return null;
-  return <section className="jv-panel jv-hl-panel" data-layout-panel={title} data-w={w} data-size={sizeOf(place.w)} style={place.style} aria-label={title}>
+  return <section className="jv-panel jv-hl-panel" data-layout-panel={title} data-w={w} data-size={sizeOf(place.w)} style={place.style} aria-label={panelName(title)}>
     {place.handles}
-    <header className={"jv-panel__head" + (again ? refreshLine : "")}><h3>{heading ?? title}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
+    <header className={"jv-panel__head" + (again ? refreshLine : "")}><h3>{heading ?? panelName(title)}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
       {stale && <Fresh state="stale">Not refreshed</Fresh>}{fresh}{controls}</header>
     <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "") + (again ? refreshDim : "")}>
-      {failed ? <Failed what={title.toLowerCase()} error={failed.error!} retry={() => reads.forEach(read => { if (read.error) read.refresh(); })} />
+      {failed ? <Failed what={panelName(title).toLowerCase()} error={failed.error!} retry={() => reads.forEach(read => { if (read.error) read.refresh(); })} />
         : waiting ? <Loading shape={loading ?? (flush ? "table" : "chart")} rows={flush ? 5 : 4} bare={!flush} /> : children()}
     </div>
     {foot && <footer className="jv-panel__foot">{foot}</footer>}
@@ -66,14 +67,18 @@ export const average = (values: (number | null)[]) => { const list = known(value
 
 /** The days the period control selects, and how they are drawn: one column per day, or per week for a year. */
 export function useWindow() {
-  const { today, span } = useHealth();
+  const { today, span, day: selected } = useHealth();
   return useMemo(() => {
-    const bounds = windowBounds(today, span), { year, days, first, last, end, from, to, bounded, month } = bounds;
+    const bounds = windowBounds(today, span, selected), { year, days, first, last, end, from, to, bounded, month } = bounds;
     const weekly = span === 365;
     const groups: number[][] = [];
     if (!weekly) days.forEach((_, i) => groups.push([first + i]));
     else year.forEach((day, i) => { if (!i || weekStart(day) === day) groups.push([]); groups.at(-1)!.push(i); });
-    const text = weekly ? "year" : month ? monthName(month) : span + " days";
+    const single = span === "day", current = single && from === today;
+    const text = weekly ? "year" : single ? current ? "today" : dayText(from) : span === "week" ? "this week" : month ? monthName(month) : span + " days";
+    const inPeriod = single ? current ? "today" : "on " + text : span === "week" ? "this week" : bounded ? "in " + text : "in the last " + text;
+    const previous = previousBounds(today, span, from);
+    const earlier = (values: (number | null)[]) => previous ? between(year, values, previous.from, previous.to) : [];
     return {
       year, days, first, last, end, from, to, bounded, weekly, per: weekly ? "week" : "day",
       labels: groups.map(group => (weekly ? "Week of " : "") + dayText(year[group[0]], !weekly)), axis: groups.map(group => dayText(year[group[0]])),
@@ -81,13 +86,17 @@ export function useWindow() {
       fold: (values: (number | null)[]) => groups.map(group => average(group.map(i => values[i]))),
       /** The period's part of a year of daily values. */
       cut: <T,>(values: T[]) => first < 0 ? [] : values.slice(first, end),
-      /** The same number of days just before the period, for a comparison; null when the year that is loaded does not reach that far back. */
-      before: (values: (number | null)[]) => !weekly && first >= days.length && days.length > 0 ? { name: "The " + days.length + " days before", values: values.slice(first - days.length, first) } : null,
+      /** The comparison period drawn column for column beside this one; null when the loaded year does not cover it. */
+      before: (values: (number | null)[]) => previous && days.length ? { name: previous.name, values: days.map((_, i) => earlier(values)[i] ?? null) } : null,
+      /** Every day of the comparison period, for totals and averages. */
+      earlier, previous,
       text,
-      inPeriod: bounded ? "in " + text : "in the last " + text,
+      /** "in 30 days", "in December", "this week", "today". */
+      within: single || span === "week" ? inPeriod : "in " + text,
+      inPeriod,
       heading: bounded ? text : "last " + text,
     };
-  }, [today, span]);
+  }, [today, span, selected]);
 }
 
 // The muscle group tapped in Workout types, which the Workout log then shows alone. It lasts while the app is open.

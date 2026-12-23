@@ -183,8 +183,8 @@ export function EarlierWeeksPanel() {
 
 export function Distance() {
   const view = useWindow(), distance = useMetric("walking_running_distance"), flights = useMetric("flights_climbed");
-  const parts = [{ name: "Walking and running", unit: "km a day", values: valuesOf(distance.data?.items.filter(row => row.unit === "m"), "metric_date", view.year).map(v => v === null ? null : v / 1000), format: one, total: " km in " + view.text },
-    { name: "Flights climbed", unit: "a day", values: valuesOf(flights.data?.items, "metric_date", view.year), format: whole, total: " flights in " + view.text }]
+  const parts = [{ name: "Walking and running", unit: "km a day", values: valuesOf(distance.data?.items.filter(row => row.unit === "m"), "metric_date", view.year).map(v => v === null ? null : v / 1000), format: one, total: " km " + view.within },
+    { name: "Flights climbed", unit: "a day", values: valuesOf(flights.data?.items, "metric_date", view.year), format: whole, total: " flights " + view.within }]
     .map(part => ({ ...part, cut: view.cut(part.values) })).filter(part => known(part.cut).length);
   if (!distance.loading && !flights.loading && !parts.length) return null;
   return <Panel title="Distance and floors" sub={view.text} w={12} flush loading="chart" reads={[distance, flights]}>{() => <div className="jv-hl-thirds">{parts.map(part => <div key={part.name}>
@@ -312,8 +312,8 @@ export function OnLoggedDays() {
   const energy = useEnergy(), view = useWindow(), body = useBody(), energyGoal = useChartGoal("Energy"), carbGoal = useChartGoal("Carbohydrates"), fatGoal = useChartGoal("Fat");
   const mean = (values: (number | null)[]) => average(view.cut(values)), eaten = mean(energy.eaten), protein = mean(energy.nutrient("protein_grams")), carbs = mean(energy.nutrient("carbohydrates_grams")), fat = mean(energy.nutrient("fat_grams"));
   const budget = energy.deficitTarget, judged = view.cut(energy.year.map((_, i) => energy.eaten[i] === null || energy.burned[i] === null || budget === null ? null : energy.eaten[i]! <= energy.burned[i]! - budget));
-  // Energy, carbohydrates and fat are limits to stay under; protein is a floor to reach.
-  const rows = [{ name: "Energy", value: eaten, target: energyGoal as number | null, unit: "kcal", lower: true }, { name: "Protein", value: protein, target: energy.proteinTarget, unit: "g", lower: false }, { name: "Carbs", value: carbs, target: carbGoal, unit: "g", lower: true }, { name: "Fat", value: fat, target: fatGoal, unit: "g", lower: true }].filter(row => row.value !== null)
+  // Calories, carbohydrates and fat are limits to stay under; protein is a floor to reach.
+  const rows = [{ name: "Calories", value: eaten, target: energyGoal as number | null, unit: "kcal", lower: true }, { name: "Protein", value: protein, target: energy.proteinTarget, unit: "g", lower: false }, { name: "Carbs", value: carbs, target: carbGoal, unit: "g", lower: true }, { name: "Fat", value: fat, target: fatGoal, unit: "g", lower: true }].filter(row => row.value !== null)
     .map(row => ({ ...row, tone: standing(row.value, row.target, { lower: row.lower, near: row.lower ? .9 : .8 }) }));
   const within = judged.filter(v => v === true).length, judgedDays = judged.filter(v => v !== null).length;
   return <Panel title="On the days you logged" sub={"averages · " + view.heading} w={5} loading="tiles" reads={[...energy.reads, ...body.reads]}>{() => eaten === null
@@ -359,7 +359,7 @@ export function Meals() {
   const meals = [...(report.data?.items ?? []), ...extra], grams = (value?: number | null) => value == null ? <span className="jv-faint">–</span> : whole(value) + " g";
   return <Panel title="Meals" sub="newest first" w={6} flush reads={[report]}>{() => !meals.length
     ? <Empty icon={<BowlFood aria-hidden="true" />} title="No meals logged" />
-    : <div className="jv-scroll jv-hl-tall"><Columns id="tabwidgets.5"><table className="jv-table"><thead><tr><th>Meal</th><th>When</th><th className="is-num">Energy</th><th className="is-num">Protein</th><th className="is-num">Carbs</th><th className="is-num">Fat</th></tr></thead>
+    : <div className="jv-scroll jv-hl-tall"><Columns id="tabwidgets.5"><table className="jv-table"><thead><tr><th>Meal</th><th>When</th><th className="is-num">Calories</th><th className="is-num">Protein</th><th className="is-num">Carbs</th><th className="is-num">Fat</th></tr></thead>
       <tbody>{meals.map(meal => <tr key={meal.id}><td className="is-main">{meal.name}</td><td className="is-dim">{localTime(meal.occurredAt)}</td><td className="is-num">{meal.kcal == null ? <span className="jv-faint">–</span> : whole(meal.kcal) + " kcal"}</td><td className="is-num">{grams(meal.protein)}</td><td className="is-num">{grams(meal.carbs)}</td><td className="is-num">{grams(meal.fat)}</td></tr>)}</tbody></table></Columns>
       {error && <p className="jv-sub jv-hl-pad" role="alert">{error}</p>}
       {cursor && <p className="jv-hl-pad"><button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => void more()}>Earlier meals</button></p>}</div>}</Panel>;

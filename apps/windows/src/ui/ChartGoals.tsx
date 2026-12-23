@@ -8,6 +8,7 @@ const spec={
   Fat:{unit:"g",initial:70,max:2000}
 };
 type Goal=keyof typeof spec;
+const label=(goal:Goal|"Protein")=>goal==="Energy"?"Calories":goal;
 const key=(goal:Goal)=>"jarvis.chart-goal."+goal;
 const valid=(goal:Goal,value:number)=>value>0&&value<=spec[goal].max;
 function read(goal:Goal){
@@ -32,8 +33,8 @@ function GoalField({goal}:{goal:Goal}){
     }catch{setError("Could not save this goal on this PC.");}
   }
   // The unit is also on the label as data, so Settings can show it outside the field.
-  return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
-    <input aria-label={goal+" goal"} inputMode="decimal" value={text}
+  return <label className="chart-goal" data-unit={spec[goal].unit}><span>{label(goal)} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
+    <input aria-label={label(goal)+" goal"} inputMode="decimal" value={text}
       aria-invalid={!!error} onChange={e=>{setText(e.target.value);setError("");}} onBlur={save}
       onKeyDown={e=>{
         if(e.key==="Enter"){e.preventDefault();save();}
@@ -44,7 +45,7 @@ function GoalField({goal}:{goal:Goal}){
 }
 export function ChartGoals({metric}:{metric?:"sleep"|"nutrition"}){
   return <section className="chart-goals">
-    <p>Daily chart goals save on this PC. Jarvis uses the shared energy allowance for today and the shared protein target when available.</p>
+    <p>Daily chart goals save on this PC. Jarvis uses the shared calorie allowance for today and the shared protein target when available.</p>
     <div>{(Object.keys(spec) as Goal[]).filter(g=>!metric||(metric==="sleep")===(g==="Sleep")).map(g=><GoalField key={g} goal={g}/>)}</div>
   </section>;
 }
@@ -62,7 +63,7 @@ export function GoalBar({goal,value,day}:{goal:Goal|"Protein";value:unknown;day?
   const unit=goal==="Protein"?"g":spec[goal].unit;
   const percent=Math.max(0,Math.min(100,100*value/target));
   return <div className="chart-goal-bar">
-    <span>{goal} goal · {number(value)} / {number(target)} {unit}</span>
+    <span>{label(goal)} goal · {number(value)} / {number(target)} {unit}</span>
     <div aria-hidden><i style={{width:percent+"%"}}/></div>
   </div>;
 }

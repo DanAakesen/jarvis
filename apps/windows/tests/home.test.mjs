@@ -68,19 +68,19 @@ test("in the Free grid a widget goes where it is put, the others make room, and 
   // A layout saved before places existed keeps the picture the flowing grid drew.
   const start = defaultLayout();
   assert.deepEqual(["activity", "calendar", "tasks", "notes", "factory", "usage"].map(id => at(start, id)),
-    [[1, 5, 24, 4], [1, 9, 10, 8], [11, 9, 8, 8], [19, 9, 6, 8], [1, 17, 14, 10], [15, 17, 10, 10]]);
+    [[1, 5, 24, 8], [1, 13, 10, 8], [11, 13, 8, 8], [19, 13, 6, 8], [1, 21, 14, 10], [15, 21, 10, 10]]);
   // One new cell is half the old step in either direction, including when another widget has to move.
-  assert.deepEqual(at(shift(start, "calendar", 1, 1), "calendar"), [2, 10, 10, 8]);
+  assert.deepEqual(at(shift(start, "calendar", 1, 1), "calendar"), [2, 14, 10, 8]);
   assert.deepEqual(at(change(start, "usage", { w: 7, x: 16, y: 28 }), "usage"), [16, 28, 7, 10]);
   const top = change(start, "tasks", { x: 1, y: 5 });
-  assert.deepEqual([at(top, "tasks"), at(top, "activity"), at(top, "calendar")], [[1, 5, 8, 8], [1, 13, 24, 4], [1, 17, 10, 8]]);
+  assert.deepEqual([at(top, "tasks"), at(top, "activity"), at(top, "calendar")], [[1, 5, 8, 8], [1, 13, 24, 8], [1, 21, 10, 8]]);
   assert.deepEqual(shownItems(top).map(item => item.id).slice(0, 3), ["briefing", "tasks", "activity"]);
-  assert.deepEqual(at(resize(start, "tasks", "sw", { w: 7, h: 8 }), "tasks"), [12, 9, 7, 8]);
-  assert.deepEqual(at(resize(start, "tasks", "nw", { w: 99, h: 8 }), "tasks").slice(0, 3), [1, 9, 18]);
-  assert.deepEqual(at(resize(start, "notes", "se", { w: 19, h: 4 }), "notes"), [19, 9, 6, 4]);
-  assert.deepEqual(at(resize(start, "calendar", "ne", { w: 9, h: 7 }), "calendar"), [1, 10, 9, 7]);
+  assert.deepEqual(at(resize(start, "tasks", "sw", { w: 7, h: 8 }), "tasks"), [12, 13, 7, 8]);
+  assert.deepEqual(at(resize(start, "tasks", "nw", { w: 99, h: 8 }), "tasks").slice(0, 3), [1, 13, 18]);
+  assert.deepEqual(at(resize(start, "notes", "se", { w: 19, h: 4 }), "notes"), [19, 13, 6, 4]);
+  assert.deepEqual(at(resize(start, "calendar", "ne", { w: 9, h: 7 }), "calendar"), [1, 14, 9, 7]);
   const down = shift(start, "calendar", 0, 1);
-  assert.deepEqual([at(down, "calendar")[1], at(down, "factory")[1]], [10, 18]);
+  assert.deepEqual([at(down, "calendar")[1], at(down, "factory")[1]], [14, 22]);
   assert.deepEqual(at(normalize({ ...top, grid: 3 }), "tasks"), [1, 5, 8, 8]);
 });
 

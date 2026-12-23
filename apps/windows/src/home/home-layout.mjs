@@ -21,8 +21,8 @@ const maxRows = 24;
 export const widgets = {
   // The message from Jarvis: full width and shallow, first on Home. It has no header, charts or parts of its own.
   briefing: { title: "Home", w: 12, h: 2, charts: [], views: [] },
-  activity: { title: "Activity", w: 12, h: 2, charts: ["auto", "bars", "line", "area", "dots", "heat", "numbers"], views: ["Day", "Week", "Month"], autoHeight: true,
-    pieces: { gym: "Gym", run: "Runs", steps: "Steps", sleep: "Sleep", active: "Active", budget: "Budget", deficit: "Deficit", resting: "Resting HR" } },
+  activity: { title: "Activity", w: 12, h: 4, charts: ["auto", "bars", "line", "area", "dots", "heat", "numbers"], views: ["Day", "Week", "Month"], autoHeight: true,
+    pieces: { gym: "Gym", run: "Runs", steps: "Steps", sleep: "Sleep", protein: "Protein", active: "Active", budget: "Budget", deficit: "Deficit", resting: "Resting HR" } },
   calendar: { title: "Calendar", w: 5, h: 4, charts: [], views: ["agenda", "week", "month"] },
   tasks: { title: "Tasks", w: 4, h: 4, charts: [], views: ["All", "Work", "Personal"], pieces: { priority: "Priority", list: "List", due: "Due" }, bare: true },
   notes: { title: "Notes", w: 3, h: 4, charts: [], views: [], pieces: { changed: "Changed", text: "Text", folder: "Folder" }, bare: true },
@@ -31,7 +31,7 @@ export const widgets = {
   mail: { title: "Mail", w: 4, h: 5, charts: [], views: ["Needs reply", "All", "Unread", "Waiting"], pieces: { sender: "Sender", subject: "Subject", preview: "Preview", time: "Time" } },
 };
 export const chartNames = { auto: "Best for each", stacked: "Stacked bars", grouped: "Grouped bars", bars: "Bars", line: "Line", area: "Area", dots: "Dots", heat: "Heatmap", numbers: "Numbers only", table: "Table" };
-const defaultView = { activity: "Week", calendar: "agenda", tasks: "All", mail: "Needs reply" };
+const defaultView = { activity: "Day", calendar: "agenda", tasks: "All", mail: "Needs reply" };
 const ids = /** @type {WidgetId[]} */ (Object.keys(widgets));
 
 /** @param {WidgetId} id @returns {Item} */
@@ -183,6 +183,14 @@ export function step(layout, id, direction) {
  * @param {Layout} layout @returns {Layout} */
 export function adoptAuto(layout) {
   return { ...layout, items: layout.items.map(item => item.id === "activity" && item.chart === "bars" ? { ...item, chart: "auto" } : item) };
+}
+
+/** @param {Layout} layout @returns {Layout} */
+export function adoptDay(layout) {
+  const item = layout.items.find(item => item.id === "activity");
+  if (!item || item.view !== "Week") return layout;
+  // Untouched widgets also take the taller default the Day card is drawn for; a resized one keeps its height.
+  return change(layout, "activity", { view: "Day", ...(item.h === 4 ? { h: 2 * widgets.activity.h } : {}) });
 }
 
 /** @param {Item} item */

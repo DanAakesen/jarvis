@@ -75,8 +75,8 @@ export function healthStore(owner: string | null) {
   return kept.store;
 }
 
-export type Span = 7 | 30 | 90 | 365 | "last_month";
-export type HealthScope = { store: HealthStore; account: string | null; today: string; span: Span };
+export type Span = "day" | "week" | "month" | 7 | 30 | 90 | 365 | "last_month";
+export type HealthScope = { store: HealthStore; account: string | null; today: string; span: Span; /** The day "day" shows; today when absent. */ day?: string };
 export const HealthContext = createContext<HealthScope | null>(null);
 export const useHealth = () => useContext(HealthContext)!;
 /** The last 365 days, oldest first. One request may span at most 366 days. */
@@ -213,10 +213,11 @@ function sampleRows(source: string, metric: string, today: string): Row[] {
     vo2_max: (_, i) => i % 6 ? null : round(44.6 + i * .006 + noise(i, 23) * .5, 1),
     body_mass: (_, i) => i % 3 ? null : round(80.4 - i * .008 + noise(i, 24) * .7, 1),
     body_fat_percentage: (_, i) => i % 3 ? null : round(20.1 - i * .007 + noise(i, 25) * .5, 1),
+    muscle_mass: (_, i) => i % 3 ? null : round(36.2 + i * .004 + noise(i, 27) * .3, 1),
     walking_running_distance: (_, i) => Math.round((4800 + noise(i, 1) * 7200) * .74),
     flights_climbed: (_, i) => Math.round(4 + noise(i, 26) * 14),
   };
-  const units: Record<string, string> = { body_mass: "kg", body_fat_percentage: "%", walking_running_distance: "m", active_energy_burned: "kcal", basal_energy_burned: "kcal" };
+  const units: Record<string, string> = { body_mass: "kg", muscle_mass: "kg", body_fat_percentage: "%", walking_running_distance: "m", active_energy_burned: "kcal", basal_energy_burned: "kcal" };
   const make = daily[metric];
   return make ? days.flatMap((day, i) => { const value = make(day, i); return value === null ? [] : [{ metric_name: metric, metric_date: day, value, unit: units[metric] ?? "count" }]; }) : [];
 }

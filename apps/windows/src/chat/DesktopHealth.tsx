@@ -7,9 +7,12 @@ import type { Note } from "../library/useLibrary";
 import { mobileLog } from "../library/gym-note";
 import { clock, Fresh } from "../design/Widget";
 import { useGuidedView } from "../control/useGuidedView";
-import { resolveHealthGuide } from "../health/guided-health.mjs";
+import { resolveHealthGuide, windowBounds } from "../health/guided-health.mjs";
+import { previousBounds } from "../health/health-progress.mjs";
+import { addDays } from "../home/home-data.mjs";
 import { HealthContext, healthStore, reportKey, rowsKey, useHealth, useMetric, WORKOUT_LOG_PARAMS, type Rows, type Span, type WorkoutLogReport } from "../health/health-read";
-import { useMusclePick, useTraining, useWindow } from "../health/HealthParts";
+import { Stepper, dayText, useMusclePick, useTraining, useWindow } from "../health/HealthParts";
+import { ProgressPanels } from "../health/ProgressPanels";
 import { Recovery } from "../health/RecoveryPanel";
 import { BodyOverview, DayFigures, Energy, NutritionOverview, SessionPanel, SleepStages, Strength, TrainingYear, WeekCatchUp, WorkoutTypes, bodyParts } from "../health/OverviewWidgets";
 import { BedtimeWake, BodyChart, BudgetToday, ByWeekday, Composition, Distance, EarlierWeeksPanel, EveryDay, Goals, GymNotes, History, LoggedDays, LoggedYear, Meals, Night, OnLoggedDays, Records, Runs, SessionsTable, SleepTrend, TrainingTime, WeeksTarget, WorkoutLog } from "../health/TabWidgets";
@@ -18,11 +21,22 @@ import { HealthCapture } from "./HealthCapture";
 import { localDate, muscleGroups, type Capture, type HealthRoute, type Lift, type Workout } from "./health-data";
 import "../design/health.css";
 
-const tabs = [["overview", "Overview"], ["training", "Training"], ["steps", "Steps"], ["sleep", "Sleep"], ["nutrition", "Nutrition"], ["body", "Body"]] as const;
+const tabs = [["progress", "Progress"], ["overview", "Overview"], ["training", "Training"], ["steps", "Steps"], ["sleep", "Sleep"], ["nutrition", "Nutrition"], ["body", "Body"]] as const;
 type Tab = typeof tabs[number][0];
-const spans: [Span, string][] = [[7, "7 days"], [30, "30 days"], ["last_month", "Last month"], [90, "90 days"], [365, "Year"]];
+const spans: [Span, string][] = [["day", "Day"], ["week", "Week"], ["month", "Month"], [7, "7 days"], [30, "30 days"], ["last_month", "Last month"], [90, "90 days"], [365, "Year"]];
 // A link from Home names a measure and a period; the period control here counts days back from today.
-const spanOf = { Day: 7, Week: 7, Month: 30, All: 365 } as const;
+const spanOf = { Day: "day", Week: 7, Month: 30, All: 365 } as const;
+
+/** The dates shown and what they are compared with; a single day can be stepped through. */
+function Range({ today, span, day, setDay }: { today: string; span: Span; day: string; setDay: (next: string) => void }) {
+  const { from, to } = windowBounds(today, span, day), previous = previousBounds(today, span, from);
+  const text = from === to ? dayText(from, true) : dayText(from) + " – " + dayText(to);
+  return <div className="jv-hl-range">
+    {span === "day" ? <><Stepper what="day" label={text} previous={from > addDays(today, -364) ? () => setDay(addDays(from, -1)) : undefined} next={from < today ? () => setDay(addDays(from, 1)) : undefined} />
+      {from !== today && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setDay(today)}>Today</button>}</> : <b>{text}</b>}
+    <span>{previous ? "vs " + previous.name.toLowerCase() + ", " + (previous.from === previous.to ? dayText(previous.from) : dayText(previous.from) + " – " + dayText(previous.to)) : "no earlier period loaded"}</span>
+  </div>;
+}
 
 /** When Apple Health data last reached Jarvis. Always words beside the dot. */
 function Synced() {
@@ -111,13 +125,14 @@ function HealthGuidedViews({ root, tab, setTab, span, setSpan, sessionFilter, se
 }
 
 export function DesktopHealth({ account, notes, open, initial }: { initial?: HealthRoute; account: string | null; notes: Note[]; open: (path: string, directory: string) => void }) {
-  const [tab, setTab] = usePageState<Tab>("tab", initial?.metric ?? "overview", !!initial), [span, setSpan] = usePageState<Span>("span", initial ? spanOf[initial.period] : 30, !!initial);
+  const [tab, setTab] = usePageState<Tab>("tab", initial?.metric ?? "progress", !!initial), [span, setSpan] = usePageState<Span>("span", initial ? spanOf[initial.period] : "month", !!initial);
   const [sessionFilter, setSessionFilter] = usePageState<"all" | "gym" | "run" | "other">("workouts", "all");
   usePageTopic(tab === "overview" || tab === "training" ? null : topic(tab, span));
   const [capture, setCapture] = useState<Capture | null>(null), [editing, setEditing] = useState<Workout | Lift | null>(null), [receipt, setReceipt] = useState("");
   const root = useRef<HTMLDivElement>(null);
   const store = useMemo(() => healthStore(account), [account]), today = useMemo(() => localDate(new Date()), []);
-  const scope = useMemo(() => ({ store, account, today, span }), [store, account, today, span]);
+  const [day, setDay] = usePageState("periodDay", today, !!initial);
+  const scope = useMemo(() => ({ store, account, today, span, day }), [store, account, today, span, day]);
   const layout = usePageLayout("Health", tab);
   // The confirmation of a save goes away by itself.
   useEffect(() => { if (!receipt) return; const timer = window.setTimeout(() => setReceipt(""), 3000); return () => window.clearTimeout(timer); }, [receipt]);
@@ -138,11 +153,13 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
       {!layout.editing && <div className="jv-row" role="group" aria-label="Log health entry">{log("meal")}{log("lift")}{log("workout", true)}</div>}
     </header>
     <nav className="jv-hl-tabs" aria-label="Health sections" data-control="choice">{tabs.map(([id, name]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{name}</button>)}</nav>
+    <Range today={today} span={span} day={day} setDay={setDay} />
     <div className="jv-page__body jv-hl-body">
       {capture && <HealthCapture account={account} key={capture} kind={capture} onClose={() => setCapture(null)} onSaved={message => saved(message, capture === "meal" ? "nutrition" : "training")} />}
       {editing && <HealthCapture account={account} key={editing.id} kind={"sessionType" in editing ? "workout" : "lift"} existing={editing} onClose={() => setEditing(null)} onSaved={message => saved(message)} />}
       {receipt && <div role="status" className="health-receipt jv-toast"><Check size={16} aria-hidden="true" />{receipt}</div>}
       <ChartEditing.Provider value={layout.editing}><PanelGrid layout={layout} className="jv-hl-grid" label={tabs.find(([id]) => id === tab)![1]}>
+        {tab === "progress" && <ProgressPanels onDay={next => { setDay(next); setSpan("day"); }} />}
         {tab === "overview" && <Overview today={today} training={() => setTab("training")} />}
         {tab === "training" && <Training notes={notes} open={open} edit={entry => { setReceipt(""); setCapture(null); setEditing(entry); }} sessionFilter={sessionFilter} onSessionFilter={setSessionFilter} />}
         {tab === "steps" && <><WeekCatchUp kind="steps" w={4} large /><EveryDay /><EarlierWeeksPanel /><History metric="steps" w={8} /><Distance /></>}

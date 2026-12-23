@@ -1,6 +1,6 @@
 // Pure guided-view state machine, calendar-month bounds, muscle matching, and coverage checks for Health.
 // No language parsing, no invented records, and no silent substitution of rolling 30 days for calendar last month.
-import { addDays, dayKey, daysBetween, loggedKind } from "../home/home-data.mjs";
+import { addDays, dayKey, daysBetween, loggedKind, weekStart } from "../home/home-data.mjs";
 import { rolling } from "./health-math.mjs";
 
 /** Canonical muscle group choices (mirrors apps/windows/src/chat/health-data.ts). */
@@ -43,11 +43,19 @@ export function calendarLastMonth(today) {
   return { from: `${ym}-01`, to: `${ym}-${pad(lastDay)}`, month: ym, days: lastDay };
 }
 
-/** Daily window inside the loaded 365-day array for either a rolling span or true calendar `last_month`.
+/** Daily window inside the loaded 365-day array for a rolling span, a selected day, this calendar week or month, or true
+ * calendar `last_month`.
  * @param {string} today YYYY-MM-DD
- * @param {7|30|90|365|"last_month"} span */
-export function windowBounds(today, span) {
+ * @param {"day"|"week"|"month"|7|30|90|365|"last_month"} span
+ * @param {string} [selected] the day shown by "day" */
+export function windowBounds(today, span, selected) {
   const year = daysBetween(addDays(today, -364), today);
+  if (span === "day" || span === "week" || span === "month") {
+    const from = span === "day" ? (selected && year.includes(selected) ? selected : today) : span === "week" ? weekStart(today) : today.slice(0, 8) + "01";
+    const to = span === "day" ? from : today;
+    const first = year.indexOf(from), last = year.indexOf(to);
+    return { year, days: year.slice(first, last + 1), first, last, end: last + 1, from, to, month: span === "month" ? today.slice(0, 7) : null, bounded: true, coveredByYear: true };
+  }
   if (span === "last_month") {
     const { from, to, month } = calendarLastMonth(today);
     const first = year.indexOf(from);
@@ -187,7 +195,7 @@ const STEPS_PERIODS = Object.freeze({ today: 7, week: 7, month: 30, last_month: 
  * @param {{
  *   today: string,
  *   tab: string,
- *   span: 7|30|90|365|"last_month",
+ *   span: "day"|"week"|"month"|7|30|90|365|"last_month",
  *   muscle: string,
  *   sessionFilter: "all"|"gym"|"run"|"other",
  *   busy: boolean,

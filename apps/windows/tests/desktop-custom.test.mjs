@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { applyDensity, densities, validDensity } from "../src/design/density.mjs";
 import { layoutLimit, validLayouts, withLayout, withoutLayout } from "../src/design/saved-layouts.mjs";
-import { adoptAuto, defaultLayout, normalize } from "../src/home/home-layout.mjs";
+import { adoptAuto, adoptDay, defaultLayout, normalize } from "../src/home/home-layout.mjs";
 
 test("saved layouts: one per name, a name saved again is replaced, and the list has a limit", () => {
   let list = withLayout([], "  Training   view ", { a: 1 });
@@ -36,9 +36,18 @@ test("Home: Activity draws each tile its own way by default, and a task or note 
   assert.equal(activity(adoptAuto(old)).chart, "auto");
   assert.deepEqual(activity(adoptAuto(old)).parts, { sleep: "line" });
   assert.equal(activity(adoptAuto(normalize({ items: [{ id: "activity", chart: "line" }] }))).chart, "line");
-  const bare = normalize({ items: [{ id: "tasks", off: ["priority", "list", "due"] }, { id: "activity", off: ["gym", "run", "steps", "sleep", "active", "budget", "deficit", "resting"] }] });
+  const bare = normalize({ items: [{ id: "tasks", off: ["priority", "list", "due"] }, { id: "activity", off: ["gym", "run", "steps", "sleep", "protein", "active", "budget", "deficit", "resting"] }] });
   assert.deepEqual(bare.items.find(item => item.id === "tasks").off, ["priority", "list", "due"]);
-  assert.equal(activity(bare).off.length, 7);
+  assert.equal(activity(bare).off.length, 8);
+});
+
+test("Home: a saved Week view opens on the Day card once, growing only an untouched Activity widget", () => {
+  const activity = layout => layout.items.find(item => item.id === "activity");
+  const saved = (h, view = "Week") => normalize({ columns: 24, grid: "free", items: [{ id: "activity", w: 24, h, x: 1, y: 5, view }] });
+  assert.deepEqual([activity(adoptDay(saved(4))).view, activity(adoptDay(saved(4))).h], ["Day", 8]);
+  assert.deepEqual([activity(adoptDay(saved(6))).view, activity(adoptDay(saved(6))).h], ["Day", 6]);
+  assert.equal(activity(adoptDay(saved(4, "Month"))).view, "Month");
+  assert.equal(activity(defaultLayout()).view, "Day");
 });
 
 test("density follows the account's step, and an old comfortable keeps this PC's finer step", async () => {

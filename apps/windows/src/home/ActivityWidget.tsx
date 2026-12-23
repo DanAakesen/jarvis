@@ -4,24 +4,26 @@ import { useCallback, useContext, useRef, useState, type ReactNode } from "react
 import { Barbell, BowlFood, Fire, Footprints, Heartbeat, Moon, PersonSimpleRun, Scales } from "@phosphor-icons/react";
 import { Chart, HeatDays, Spark, swap, tone, type ChartType, type Mark } from "../design/charts";
 import { clock, Failed, Fresh, Widget, WidgetContext } from "../design/Widget";
-import { budgetReport, listReport, sampleBudget, type Budget, type HealthRoute, type Period, type QueryPage, type Row } from "../chat/health-data";
+import { budgetReport, listReport, sampleBudget, type Budget, type HealthRoute, type Period, type QueryPage, type Row, type Workout } from "../chat/health-data";
+import { ActivityDay } from "./ActivityDay";
 import { useChartGoal } from "../ui/ChartGoals";
-import { changeWay, dayPace, standing, standingWord, weekStanding, type Tone } from "../design/standing.mjs";
-import { addDays, countSessions, daysBetween, hoursText, latest, mean, perDay, periodStart, progress, sessionsPerDay, tileGrid, weekStart } from "./home-data.mjs";
+import { changeWay, standing, standingWord, weekStanding, type Tone } from "../design/standing.mjs";
+import { addDays, countSessions, daysBetween, hoursText, latest, mean, perDay, periodStart, progress, sessionsOf, sessionsPerDay, tileGrid, weekStart } from "./home-data.mjs";
 import { useHomeRead } from "./useHomeRead";
 
 type Page = QueryPage<Row> & { freshness?: { sourceProcessedCommittedAt?: string | null } };
 type Targets = { targets: Record<string, number | null> };
-type Log = { items: { sessionType: string; startedAt: string; deletedAt?: string | null }[] };
+type Log = { items: (Workout & { deletedAt?: string | null })[] };
 const whole = (value: number) => Math.round(value).toLocaleString();
 const targetsReport = (value: Targets) => !!value?.targets && typeof value.targets === "object";
 const logReport = (value: Log) => Array.isArray(value?.items);
 const sampleTargets = (): Targets => ({ targets: { gymSessionsPerWeek: 3, runSessionsPerWeek: 2, dailySteps: 8000 } });
 const sampleLog = (): Log => ({ items: [] });
+const tileParts = ["gym", "run", "steps", "sleep", "active", "budget", "deficit", "resting"];
 const natural: Record<string, ChartType> = { gym: "bars", run: "bars", steps: "bars", sleep: "area", active: "area", budget: "bars", deficit: "bars", resting: "line" };
 const budgetReasons: Record<string, string> = {
-  resting_target_not_set: "Set a resting energy target", deficit_target_not_set: "Set a deficit target",
-  active_energy_unknown: "No active energy synced today", meals_incomplete: "A meal has no energy value", meal_energy_invalid: "A meal has no energy value",
+  resting_target_not_set: "Set a resting calorie target", deficit_target_not_set: "Set a deficit target",
+  active_energy_unknown: "No active calories synced today", meals_incomplete: "A meal has no calorie value", meal_energy_invalid: "A meal has no calorie value",
 };
 
 function sample(days: string[], field: string, value: (index: number) => number, extra: Row = {}): () => Page {
@@ -99,7 +101,8 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const sleep = useHomeRead<Page>(account, "healthQuery", { source: "daily.health.sleep", ...range },
     useCallback(sample(days, "sleep_date", i => 6.7 + (i % 4) * .3), [first, today]), listReport);
   const workouts = useHomeRead<Page>(account, "healthQuery", { source: "daily.health.workouts", startDate: monday, endDate: today, limit: 100 },
-    useCallback((): Page => ({ status: "available", coverage: { hasMore: false }, items: [{ id: "sample", workout_type: "Traditional Strength Training", workout_date: monday, start_at: monday + "T17:30:00" }] }), [monday]), listReport);
+    useCallback((): Page => ({ status: "available", coverage: { hasMore: false }, items: [{ id: "sample", workout_type: "Traditional Strength Training", workout_date: monday, start_at: monday + "T17:30:00" },
+      ...(monday === today ? [] : [{ id: "sample-today", workout_type: "Traditional Strength Training", workout_date: today, start_at: today + "T07:30:00", active_energy_value: 187, active_energy_unit: "kcal" }])] }), [monday, today]), listReport);
   const logged = useHomeRead<Log>(account, "workoutLog", { days: 7 }, sampleLog, logReport);
   const training = useHomeRead<Targets>(account, "trainingTargets", {}, sampleTargets, targetsReport);
   const budget = useHomeRead<Budget & { kcal: { state?: string; reasons?: string[] } }>(account, "nutritionBudget", {}, sampleBudget, budgetReport);
@@ -114,7 +117,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
     return () => observer.disconnect();
   }, []);
   const show = (tile: string) => !widget.off.includes(tile);
-  const tiles = tileGrid(box.width, box.height, 8 - widget.off.length), roomy = tiles.tileHeight >= 170;
+  const tiles = tileGrid(box.width, box.height, tileParts.filter(show).length), roomy = tiles.tileHeight >= 170;
   // A tile without room for all its lines drops the smaller ones, so the tiles never scroll.
   const tight = tiles.tileHeight < 60 ? " jv-kpis--tight jv-kpis--tiny" : tiles.tileHeight < 82 ? " jv-kpis--tight jv-kpis--bare" : tiles.tileHeight < 102 ? " jv-kpis--tight" : "";
   // Each tile draws its trend in its own chart type when it was given one, in the widget's otherwise.
@@ -140,16 +143,15 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const stepOf = (row: Row) => row.value ?? row.avg_value;
   // The days before a list, as many as the list has.
   const before = (list: string[]) => list.map(day => addDays(day, -list.length));
-  const prior = period === "Day" ? "yesterday" : "the " + (period === "Week" ? "week" : "period") + " before";
-  /** The change of a measure against the period before: today against yesterday for Day, the averages otherwise. */
+  const prior = "the " + (period === "Week" ? "week" : "period") + " before";
+  /** The change of a measure's average against the period before. */
   const changed = (read: { data?: Page }, field: string, value: (row: Row) => unknown, list: string[]) => {
-    const now = series(read, field, value, list), past = series(read, field, value, before(list));
-    const a = period === "Day" ? now.at(-1) ?? null : mean(now), b = period === "Day" ? now.at(-2) ?? null : mean(past);
+    const a = mean(series(read, field, value, list)), b = mean(series(read, field, value, before(list)));
     return a === null || b === null || !b ? null : { share: (a - b) / Math.abs(b), against: prior };
   };
   const stepValues = series(steps, "metric_date", row => row.value ?? row.avg_value, window), stepWeek = series(steps, "metric_date", row => row.value ?? row.avg_value, week);
   const stepTarget = targets?.dailySteps ?? null;
-  const stepNow = period === "Day" ? stepValues.at(-1) ?? null : mean(stepValues), stepAverage = mean(stepWeek);
+  const stepNow = mean(stepValues);
   const pendingPeriod = useRef<object | null>(null);
   useGuidedView("steps", request => {
     if (!show("steps")) throw Error("The Steps tile is hidden.");
@@ -164,22 +166,23 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
       return null;
     }
     if (stepNow === null) throw Error("No steps synced for that period.");
-    return document.querySelector<HTMLElement>('.jv-home-page .jv-kpi[data-chart="steps"]');
+    return document.querySelector<HTMLElement>('.jv-home-page .jv-kpi[data-chart="steps"], .jv-home-page [data-home-goal="steps"]');
   });
   const sleepValue = (row: Row) => row.total_sleep_hours ?? row.asleep_hours;
   const sleepValues = series(sleep, "sleep_date", sleepValue, window);
-  const sleepNow = period === "Day" ? latest(sleepValues) : mean(sleepValues);
+  const sleepNow = mean(sleepValues);
   const short = sleepNow === null ? null : Math.round((sleepTarget - sleepNow) * 60);
-  const restingValues = series(resting, "metric_date", row => row.value, period === "Day" ? week : window);
-  const restingNow = period === "Day" ? latest(restingValues) : mean(restingValues);
+  const restingValues = series(resting, "metric_date", row => row.value, window);
+  const restingNow = mean(restingValues);
   const variabilityNow = latest(series(variability, "metric_date", row => row.value, week));
   const kcal = budget.data?.kcal;
-  // Active energy: today is the live figure, and it is measured against the average of the full days before it.
-  const activeList = period === "Day" ? week : window;
+  // Active calories of the period; today is the live figure.
+  const activeList = window;
   const activeNow = typeof kcal?.activeKcal === "number" ? kcal.activeKcal : null;
   const activeValues = series(burned, "metric_date", row => row.value ?? row.avg_value, activeList).map((value, i) => activeList[i] === today && activeNow !== null ? activeNow : value);
   const activeAverage = mean(activeValues.filter((_, i) => activeList[i] !== today));
-  const activeGap = activeNow === null || activeAverage === null ? null : Math.round(activeNow) - Math.round(activeAverage);
+  const activeKnown = activeValues.filter((value): value is number => value !== null);
+  const activeTotal = activeKnown.length ? activeKnown.reduce((sum, value) => sum + value, 0) : null;
   // Eaten per day, and the deficit each full day ended on: resting plus active energy, less what was eaten. A day without a
   // meal log has no figure. Resting energy is the synced one, and the target from Settings where the phone sends none.
   const eatenValues = series(meals, "meal_date", row => row.energy_kcal, activeList).map((value, i) => activeList[i] === today && typeof kcal?.eatenKcal === "number" ? kcal.eatenKcal : value);
@@ -188,48 +191,58 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
     return day === today || eatenValues[i] == null || burnedDay[i] == null || rest === null ? null : Math.round(rest + burnedDay[i]! - eatenValues[i]!); });
   const eatenAverage = mean(eatenValues.filter((_, i) => activeList[i] !== today)), deficitAverage = mean(deficitValues);
   const deficitTarget = typeof kcal?.deficitKcal === "number" ? kcal.deficitKcal : null;
-  const span = period === "Day" ? "last 7 days" : period.toLowerCase();
+  const span = period.toLowerCase();
   const budgetNote = kcal?.state === "unknown" ? budgetReasons[kcal.reasons?.[0] ?? ""] ?? "Not enough data today" : null;
   const synced = steps.data?.freshness?.sourceProcessedCommittedAt;
   const failed = [steps, sleep, workouts, budget].every(read => read.error && !read.data);
   const stale = [steps, sleep, workouts, resting, budget].some(read => read.error);
   const gym = session("gym"), run = session("run");
-  const average = period === "Day" ? "" : " avg";
   const size = 14;
   const one = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 1 }), known = (values: (number | null)[]) => values.filter(v => v !== null).length;
   const big = (tile: string, name: string, data: (number | null)[], list: string[], unit: string, label: string, goal?: number | null, format = whole, past?: (number | null)[]) => roomy && !numbers
     ? <Trend type={typeOf(tile)} name={name} data={data} days={list} unit={unit} format={format} label={label} before={past} goal={typeof goal === "number" ? { value: goal, label: "Target " + format(goal) } : null} /> : undefined;
   const kcalRow = (name: string, value: number | null | undefined) => <><span>{name}</span><b>{typeof value === "number" ? whole(value) + " kcal" : "–"}</b></>;
 
-  return <Widget sub="against your targets" flush
+  const dayView = period === "Day";
+  const todayOf = (read: { data?: Page }, field: string, value: (row: Row) => unknown) => series(read, field, value, [today])[0] ?? null;
+  const logMap = new Map((logged.data?.items ?? []).map(entry => [String(entry.id), entry]));
+  const todaySessions = workouts.data && logged.data ? sessionsOf(workouts.data.items, logged.data.items, true).filter(s => s.day === today) : null;
+
+  return <Widget sub={dayView ? new Date(today + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }) : "against your targets"} flush
     fresh={failed ? <Fresh state="failed">Not loaded</Fresh> : synced ? <Fresh state={stale ? "partial" : undefined}>{(stale ? "Partly loaded · " : "") + "Health " + clock(synced)}</Fresh> : stale ? <Fresh state="partial">Partly loaded</Fresh> : undefined}
     controls={<div className="jv-seg" role="group" aria-label="Activity period" data-control="choice">{(["Day", "Week", "Month"] as const).map(p =>
       <button type="button" key={p} aria-pressed={p === period} onClick={() => setPeriod(p)}>{p}</button>)}</div>}>
     {failed ? <Failed what="activity" error={steps.error!} retry={() => [steps, sleep, workouts, logged, training, budget, burned, basal, meals, resting, variability].forEach(read => read.refresh())} />
+    : dayView ? <ActivityDay show={show} kcal={kcal} restingBurned={todayOf(basal, "metric_date", stepOf)} activeBurned={activeNow ?? todayOf(burned, "metric_date", stepOf)}
+        budgetNote={budgetNote ?? (typeof kcal?.remainingKcal === "number" ? null : text(budget, "Not enough data today"))} protein={budget.data?.protein}
+        steps={{ value: todayOf(steps, "metric_date", stepOf), target: stepTarget, note: text(steps, "No steps synced today") }}
+        sleep={{ value: todayOf(sleep, "sleep_date", sleepValue), target: sleepTarget, note: text(sleep, "No sleep synced for last night") }}
+        workouts={todaySessions} log={logMap} openHealth={openHealth} openTargets={openTargets} />
     : <div className={"jv-kpis jv-kpis--fit" + (roomy ? " jv-kpis--roomy" : "") + tight + (tiles.tileWidth < 130 ? " jv-kpis--narrow" : "")} ref={watch} style={{ "--cols": tiles.columns } as React.CSSProperties}>
+      {!tileParts.some(show) && <p className="jv-note-line">Protein is shown in the Day view.</p>}
       {show("gym") && <Tile numbers={numbers} icon={<Barbell size={size} />} id="gym" colour={widget.colours.gym} label="Gym" {...gym} open={() => openHealth({ metric: "training", period: "Week" })} />}
       {show("run") && <Tile numbers={numbers} icon={<PersonSimpleRun size={size} />} id="run" colour={widget.colours.run} label="Runs" {...run} open={() => openHealth({ metric: "training", period: "Week" })} />}
       {show("steps") && <Tile numbers={numbers} icon={<Footprints size={size} />} id="steps" colour={widget.colours.steps} label="Steps" value={stepNow === null ? null : whole(stepNow)} unit={stepTarget === null ? "steps" : "/ " + whole(stepTarget)}
-        bar={progress(stepNow, stepTarget)} tone={standing(stepNow, stepTarget, { pace: period === "Day" && stepValues.at(-1) != null ? dayPace() : 1 })} better="up" open={() => openHealth({ metric: "steps", period })} delta={changed(steps, "metric_date", row => row.value ?? row.avg_value, period === "Day" ? week : window)}
-        foot={stepNow === null ? text(steps, "No steps synced") : period === "Day" ? (stepAverage === null ? "" : "7-day avg " + whole(stepAverage)) : "Avg · today " + (latest(stepWeek.slice(-1)) === null ? "–" : whole(stepWeek.at(-1)!))}
-        spark={period !== "Day" && <Spark data={stepValues} mark={markOf("steps")} label={"Steps per day, " + period.toLowerCase()} />}
-        more={(list => big("steps", "Steps", series(steps, "metric_date", stepOf, list), list, "steps", "Steps per day, " + span, stepTarget, whole, series(steps, "metric_date", stepOf, before(list))))(period === "Day" ? week : window)} />}
+        bar={progress(stepNow, stepTarget)} tone={standing(stepNow, stepTarget)} better="up" open={() => openHealth({ metric: "steps", period })} delta={changed(steps, "metric_date", row => row.value ?? row.avg_value, window)}
+        foot={stepNow === null ? text(steps, "No steps synced") : "Avg · today " + (latest(stepWeek.slice(-1)) === null ? "–" : whole(stepWeek.at(-1)!))}
+        spark={<Spark data={stepValues} mark={markOf("steps")} label={"Steps per day, " + span} />}
+        more={big("steps", "Steps", series(steps, "metric_date", stepOf, window), window, "steps", "Steps per day, " + span, stepTarget, whole, series(steps, "metric_date", stepOf, before(window)))} />}
       {show("sleep") && <Tile numbers={numbers} icon={<Moon size={size} />} id="sleep" colour={widget.colours.sleep} label="Sleep" value={sleepNow === null ? null : hoursText(sleepNow)} unit={"/ " + hoursText(sleepTarget).replace(" 00", "")}
-        bar={progress(sleepNow, sleepTarget)} tone={standing(sleepNow, sleepTarget, { near: .85 })} better="up" open={() => openHealth({ metric: "sleep", period })} delta={changed(sleep, "sleep_date", sleepValue, period === "Day" ? week : window)}
-        foot={short === null ? text(sleep, period === "Day" ? "No sleep synced for last night" : "No sleep synced") : (period === "Day" ? "" : "Avg · ") + (short > 0 ? short + " min short" : short < 0 ? -short + " min over" : "on target")}
-        spark={period !== "Day" && <Spark data={sleepValues} mark={markOf("sleep")} label={"Sleep per night, " + period.toLowerCase()} />}
-        more={(list => big("sleep", "Asleep", series(sleep, "sleep_date", sleepValue, list), list, "h", "Sleep per night, " + span, sleepTarget, one, series(sleep, "sleep_date", sleepValue, before(list))))(period === "Day" ? week : window)} />}
-      {show("active") && <Tile numbers={numbers} icon={<Fire size={size} />} id="active" colour={widget.colours.active} label="Active" live={typeof kcal?.activeKcal === "number"} value={typeof kcal?.activeKcal === "number" ? whole(kcal.activeKcal) : null} unit="kcal burned"
-        bar={activeAverage === null ? undefined : progress(activeNow, activeAverage)} tone={standing(activeNow, activeAverage, { pace: dayPace() })} open={() => openHealth({ metric: "nutrition", period: "Day" })}
-        foot={activeNow === null ? text(budget, "No active energy synced today") : activeAverage === null ? "Today so far" : (activeGap === 0 ? "Level with" : whole(Math.abs(activeGap!)) + (activeGap! > 0 ? " above" : " below")) + " avg " + whole(activeAverage)}
-        spark={<Spark data={activeValues} mark={markOf("active")} label="Active energy per day" />}
-        more={roomy && !numbers && activeValues.length ? <Trend type={typeOf("active")} name="Active" data={activeValues} days={activeList} before={series(burned, "metric_date", stepOf, before(activeList))} unit="kcal" format={whole} label={"Active energy per day against the average, " + (period === "Day" ? "last 7 days" : period.toLowerCase())}
+        bar={progress(sleepNow, sleepTarget)} tone={standing(sleepNow, sleepTarget, { near: .85 })} better="up" open={() => openHealth({ metric: "sleep", period })} delta={changed(sleep, "sleep_date", sleepValue, window)}
+        foot={short === null ? text(sleep, "No sleep synced") : "Avg · " + (short > 0 ? short + " min short" : short < 0 ? -short + " min over" : "on target")}
+        spark={<Spark data={sleepValues} mark={markOf("sleep")} label={"Sleep per night, " + span} />}
+        more={big("sleep", "Asleep", series(sleep, "sleep_date", sleepValue, window), window, "h", "Sleep per night, " + span, sleepTarget, one, series(sleep, "sleep_date", sleepValue, before(window)))} />}
+      {show("active") && <Tile numbers={numbers} icon={<Fire size={size} />} id="active" colour={widget.colours.active} label="Active" value={activeTotal === null ? null : whole(activeTotal)} unit={"kcal in " + activeList.length + " days"}
+        tone={null} open={() => openHealth({ metric: "nutrition", period })}
+        foot={activeTotal === null ? text(budget, "No active calories synced") : "avg " + whole(activeTotal / activeKnown.length) + " a day · " + activeKnown.length + " of " + activeList.length + " days"}
+        spark={<Spark data={activeValues} mark={markOf("active")} label="Active calories per day" />}
+        more={roomy && !numbers && activeValues.length ? <Trend type={typeOf("active")} name="Active" data={activeValues} days={activeList} before={series(burned, "metric_date", stepOf, before(activeList))} unit="kcal" format={whole} label={"Active calories per day against the average, " + span}
           goal={activeAverage === null ? null : { value: activeAverage, label: "Average " + whole(activeAverage) }} /> : undefined} />}
-      {show("budget") && <Tile numbers={numbers} icon={<BowlFood size={size} />} id="budget" colour={widget.colours.budget} label="Budget" open={() => openHealth({ metric: "nutrition", period: "Day" })}
+      {show("budget") && <Tile numbers={numbers} icon={<BowlFood size={size} />} id="budget" colour={widget.colours.budget} label="Budget today" open={() => openHealth({ metric: "nutrition", period: "Day" })}
         value={typeof kcal?.remainingKcal === "number" ? whole(Math.abs(kcal.remainingKcal)) : null} unit={typeof kcal?.remainingKcal === "number" && kcal.remainingKcal < 0 ? "kcal over" : "kcal left"}
         bar={progress(kcal?.eatenKcal, kcal?.allowanceKcal)} tone={standing(kcal?.eatenKcal, kcal?.allowanceKcal, { lower: true, near: .9 })} lower
-        spark={known(eatenValues) > 1 && <Spark data={eatenValues} mark={markOf("budget")} label="Energy eaten per day" />}
-        more={roomy && !numbers && known(eatenValues) > 1 ? <Trend type={typeOf("budget")} name="Eaten" data={eatenValues} days={activeList} unit="kcal" format={whole} label={"Energy eaten per logged day against today's allowance, " + span}
+        spark={known(eatenValues) > 1 && <Spark data={eatenValues} mark={markOf("budget")} label="Calories eaten per day" />}
+        more={roomy && !numbers && known(eatenValues) > 1 ? <Trend type={typeOf("budget")} name="Eaten" data={eatenValues} days={activeList} unit="kcal" format={whole} label={"Calories eaten per logged day against today's allowance, " + span}
             goal={typeof kcal?.allowanceKcal === "number" ? { value: kcal.allowanceKcal, label: "Allowance " + whole(kcal.allowanceKcal) } : eatenAverage === null ? null : { value: eatenAverage, label: "Average " + whole(eatenAverage) }} />
           : roomy && kcal ? <div className="jv-kpi__rows">{kcalRow("Resting", kcal.restingKcal)}{kcalRow("Active", kcal.activeKcal)}{kcalRow("Deficit", kcal.deficitKcal)}</div> : undefined}
         foot={typeof kcal?.allowanceKcal === "number" && typeof kcal.eatenKcal === "number" ? whole(kcal.eatenKcal) + " of " + whole(kcal.allowanceKcal) + " eaten" : budgetNote ?? text(budget, "Not enough data today")} />}
@@ -240,9 +253,9 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
         spark={known(deficitValues) > 1 && <Spark data={deficitValues} mark={markOf("deficit")} label="Deficit reached per logged day" />}
         more={roomy && !numbers && known(deficitValues) > 1 ? <Trend type={typeOf("deficit")} name="Deficit" data={deficitValues} days={activeList} unit="kcal" format={whole} label={"Deficit reached per logged day against the target, " + span}
           goal={deficitTarget === null ? null : { value: deficitTarget, label: "Target " + whole(deficitTarget) }} /> : undefined} />}
-      {show("resting") && <Tile better="down" delta={changed(resting, "metric_date", row => row.value, period === "Day" ? week : window)} numbers={numbers} icon={<Heartbeat size={size} />} id="resting" colour={widget.colours.resting} label="Resting HR" value={restingNow === null ? null : whole(restingNow)} unit={"bpm" + average}
+      {show("resting") && <Tile better="down" delta={changed(resting, "metric_date", row => row.value, window)} numbers={numbers} icon={<Heartbeat size={size} />} id="resting" colour={widget.colours.resting} label="Resting HR" value={restingNow === null ? null : whole(restingNow)} unit="bpm avg"
         foot={restingNow === null ? text(resting, "Not synced") : variabilityNow === null ? "HRV not synced" : "HRV " + whole(variabilityNow) + " ms"}
-        spark={<Spark data={restingValues} mark={markOf("resting")} label="Resting heart rate per day" />} more={big("resting", "Resting HR", restingValues, period === "Day" ? week : window, "bpm", "Resting heart rate per day", null, whole, series(resting, "metric_date", row => row.value, before(period === "Day" ? week : window)))} />}
+        spark={<Spark data={restingValues} mark={markOf("resting")} label="Resting heart rate per day" />} more={big("resting", "Resting HR", restingValues, window, "bpm", "Resting heart rate per day", null, whole, series(resting, "metric_date", row => row.value, before(window)))} />}
     </div>}
   </Widget>;
 }
