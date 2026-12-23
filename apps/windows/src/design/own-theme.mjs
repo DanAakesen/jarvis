@@ -73,10 +73,13 @@ export const surfaces = { dark: ["#1d1b19", "#141211"], light: ["#ffffff", "#f7f
 /** The accent and the second accent of each designed theme, as drawn on dark. */
 export const designed = { orange: ["#ffb45c", "#5f9ff9"], red: ["#f66e5d", "#5f9ff9"], teal: ["#14cba5", "#f0b24f"], blue: ["#629dfd", "#ffb45c"] };
 
+/** What an accent is drawn as: moved only as far as it takes to stand out from the page. */
+export const accentFill = (/** @type {string} */ source, /** @type {"dark"|"light"} */ mode) => fitBoth(source, surfaces[mode], mode === "dark" ? 3 : 3.3);
+
 /** The tokens the design derives from one accent colour. `n` is "" for the accent and "-2" for the second accent.
  * @param {string} source @param {"dark"|"light"} mode @param {""|"-2"} n @returns {Record<string, string>} */
 function accentTokens(source, mode, n) {
-  const on = surfaces[mode], accent = fitBoth(source, on, mode === "dark" ? 3 : 3.3), ink = fitBoth(source, on, 4.6);
+  const on = surfaces[mode], accent = accentFill(source, mode), ink = fitBoth(source, on, 4.6);
   const lit = oklch(accent);
   return {
     ["--accent" + n]: accent, ["--accent" + n + "-ink"]: ink,

@@ -278,6 +278,8 @@ private struct JarvisToggleBody: View {
 /// A slider (`.jv-range`): a 4 pt track with the accent filled up to a 14 pt ink thumb with a surface ring.
 /// It only moves for a real horizontal drag, so a touch while scrolling never changes the value. `onEnded` is
 /// called once, with the final value, when such a drag is released (or after a VoiceOver adjustment). A drag that is\n/// cancelled (the system or a scroll view takes the touch) puts the old value back and calls onCancelled.
+/// The colour picker passes `trackColors` (a spectrum in place of the accent fill) and `setsOnTap` (one tap on the
+/// track sets the value and calls `onEnded`).
 struct JarvisSlider: View {
     let title: String
     @Binding var value: Double
@@ -286,6 +288,10 @@ struct JarvisSlider: View {
     var identifier = ""
     var onEnded: ((Double) -> Void)?
     var onCancelled: (() -> Void)?
+    var trackColors: [Color]?
+    var setsOnTap = false
+    var valueText: String?
+    var adjustmentStep: Double?
     @Environment(\.jarvisDesign) private var design
     @GestureState private var isDragging = false
     @State private var intent = DragIntent.undecided
@@ -301,16 +307,24 @@ struct JarvisSlider: View {
 
     var body: some View {
         let palette = design.palette
+        let thumb: CGFloat = trackColors == nil ? 14 : 20
         GeometryReader { proxy in
             let width = proxy.size.width
             ZStack(alignment: .leading) {
-                Capsule().fill(palette.track).frame(height: 4)
-                Capsule().fill(palette.accent).frame(width: max(4, width * fraction), height: 4)
+                if let trackColors {
+                    Capsule()
+                        .fill(LinearGradient(colors: trackColors, startPoint: .leading, endPoint: .trailing))
+                        .overlay { Capsule().strokeBorder(palette.lineStrong, lineWidth: 1) }
+                        .frame(height: 10)
+                } else {
+                    Capsule().fill(palette.track).frame(height: 4)
+                    Capsule().fill(palette.accent).frame(width: max(4, width * fraction), height: 4)
+                }
                 Circle()
                     .fill(palette.ink)
-                    .frame(width: 14, height: 14)
+                    .frame(width: thumb, height: thumb)
                     .overlay { Circle().strokeBorder(palette.surface, lineWidth: 3) }
-                    .offset(x: max(0, min(width - 14, width * fraction - 7)))
+                    .offset(x: max(0, min(width - thumb, width * fraction - thumb / 2)))
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
@@ -339,6 +353,11 @@ struct JarvisSlider: View {
                         onEnded?(set(position(drag.location.x, width)))
                     }
             )
+            // A scroll is a drag, never a tap, so a tap can only mean this value.
+            .onTapGesture { location in
+                guard setsOnTap, width > 0 else { return }
+                onEnded?(set(position(location.x, width)))
+            }
         }
         .frame(height: JarvisSwiftUITheme.baseline.size.touchTarget)
         // The gesture state also resets when the touch is cancelled, and then .onEnded never runs. Wait one turn so a
@@ -356,9 +375,9 @@ struct JarvisSlider: View {
         }
         .accessibilityElement()
         .accessibilityLabel(title)
-        .accessibilityValue(Text(fraction, format: .percent.precision(.fractionLength(0))))
+        .accessibilityValue(valueText.map { Text($0) } ?? Text(fraction, format: .percent.precision(.fractionLength(0))))
         .accessibilityAdjustableAction { direction in
-            let delta = step ?? (range.upperBound - range.lowerBound) / 20
+            let delta = adjustmentStep ?? step ?? (range.upperBound - range.lowerBound) / 20
             switch direction {
             case .increment: onEnded?(set(value + delta))
             case .decrement: onEnded?(set(value - delta))
