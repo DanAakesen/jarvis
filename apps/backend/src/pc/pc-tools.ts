@@ -73,10 +73,16 @@ export type PcWindowUse = { windowId?: string; document?: PcDocument };
 const documentTitle = (title: string): string => title.replace(/^[\s*●]+/u, '');
 const forgottenOpen = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
 /** A live turn's own window. Its owner holds it, so it lasts exactly as long as the turn, however many others run. */
-export type PcTurn = { target?: TurnTarget };
+// `used`: what the turn's latest PC call proves it was on. Unset without such a call, empty when it proves nothing.
+export type PcTurn = { target?: TurnTarget; used?: PcWindowUse };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
 /** Where a direct control call records the window its PC action used. */
 export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
+/** Every tool that works on the PC or in a Jarvis browser calls this first, so it cannot leave an older use standing. */
+export function startPcUse(): void {
+  const turn = pcTurn.getStore();
+  if (turn) turn.used = {};
+}
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -442,6 +448,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     ...tool,
     execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
       if (!options.desktop) pc.bind(request.server.workspaceCommands.desktopPc);
+      startPcUse();
       return pcActionScope()(() => tool.execute(input, request, signal));
     },
   });
@@ -486,7 +493,12 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           additionalProperties: false,
         },
         sensitive: true,
-        execute: (input, request, signal) => open(input, signal, request.log),
+        execute: async (input, request, signal) => {
+          const use = pcTurn.getStore()?.used;
+          const result = await open(input, signal, request.log);
+          if (use && isWindowId(result.windowId)) use.windowId = result.windowId;
+          return result;
+        },
       },
       {
         name: 'pc_close',
@@ -517,11 +529,23 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         description: 'Return the title of the active window on Dan’s PC. Use when Dan asks which window or app is in front on his PC.',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         execute: async (_input, request, signal) => {
-          const before = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
+          const use = pcTurn.getStore()?.used;
+          const tabs: { id: string; url: string; alone: boolean }[] = [];
+          const read = () => readWindowsObservation(pc, 'uia_snapshot', signal, request.log, undefined,
+            use ? (tab) => { tabs.push(tab); } : undefined);
+          const before = await read();
           const result = await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log);
-          const after = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
+          const after = await read();
           if (after.application !== before.application || typeof result.title !== 'string')
             throw new ToolRefusal('The foreground Windows application cannot be verified.');
+          if (use && isWindowId(result.windowId)) {
+            const [first, last] = tabs;
+            if (after.application !== 'chrome') {
+              Object.assign(use, { windowId: result.windowId, document: { title: documentTitle(result.title) } });
+            } else if (first?.alone && last?.alone && first.id === last.id && first.url === last.url) {
+              Object.assign(use, { windowId: result.windowId, document: { tabId: last.id, url: last.url } });
+            }
+          }
           return { title: result.title, ...(typeof result.windowId === 'string' ? { windowId: result.windowId } : {}) };
         },
       },
@@ -672,6 +696,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         reflexSafe: true,
         sensitive: true,
         execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
+          const use = pcTurn.getStore()?.used;
           const target = targets.get();
           const unnamed = target !== undefined && 'unnamed' in target;
           // An app that names windows shows it in this read, before anything is typed.
@@ -753,8 +778,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           if (usedWindow) {
             const document = await guarded.usedDocument(signal);
             keepTarget(document);
-            const used = pcUsedWindow.getStore();
-            if (used) Object.assign(used, { windowId: usedWindow, document });
+            for (const record of [pcUsedWindow.getStore(), use]) {
+              if (record) Object.assign(record, { windowId: usedWindow, document });
+            }
           }
           return acted;
         },
@@ -985,7 +1011,10 @@ function guardedPcActBridge(
       if (expected && !sent) return expected;
       if (observedApplication === 'chrome') return tabDocument();
       try {
-        const front = await activeWindow(AbortSignal.any([signal, AbortSignal.timeout(2_000)]));
+        const until = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
+        const front = await activeWindow(until);
+        // Another id may be this window's own dialog. Only a read of this window tells that from another app.
+        if (windowId && front.windowId !== windowId) await read('uia_snapshot', until);
         return { title: documentTitle(front.title) };
       } catch {
         return { unverified: true };
@@ -1268,6 +1297,7 @@ async function runCodexPrompt(
   signal: AbortSignal,
   options: PcModuleOptions,
 ): Promise<Record<string, unknown>> {
+  const use = pcTurn.getStore()?.used;
   if (!isRecord(input) || Object.keys(input).length !== 1 ||
       typeof input.prompt !== 'string' || !input.prompt.trim() ||
       input.prompt.length > 3_000 || hasControlCharacters(input.prompt)) {
@@ -1318,6 +1348,10 @@ async function runCodexPrompt(
       `Jarvis typed the prompt into ${into} but pressed nothing after it, so it was not sent. Check Codex before asking again.`,
       { outcomeUnknown: true },
     );
+  }
+  const usedWindow = bridge.usedWindow();
+  if (use && usedWindow) {
+    Object.assign(use, { windowId: usedWindow, document: await bridge.usedDocument(signal) });
   }
   return {
     ...result,

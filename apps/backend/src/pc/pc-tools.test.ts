@@ -683,17 +683,18 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   /** A PC that answers from what is in front now, for runs where the order of reads does not matter. */
-  function scripted(...operations: ('click' | 'wait' | 'done')[]) {
+  function scripted(...operations: ('click' | 'type' | 'wait' | 'done')[]) {
     const front = {
       application: 'Notepad', windowId: undefined as string | undefined, tabs: ['tab-1'],
-      title: 'Notes', url: 'https://example.com/',
+      title: 'Notes', url: 'https://example.com/', unreadable: false,
     };
     const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void } = {};
     const planned: string[] = [];
     let inputs = 0;
     const channel = new DesktopPcChannel();
     const session = randomUUID();
-    const answer = (command: string, offset = 0): Record<string, unknown> => {
+    const answer = (command: string, args: { offset?: number; action?: string }): Record<string, unknown> => {
+      const offset = args.offset ?? 0;
       if (command === 'active_window') {
         return { title: front.title, ...(front.windowId ? { windowId: front.windowId } : {}) };
       }
@@ -703,6 +704,9 @@ describe('a pc_act run keeps to the window it started in', () => {
           nextOffset: offset + 1 < front.tabs.length ? offset + 1 : null,
         };
       }
+      if (command === 'media') return { controlled: true, action: 'mute' };
+      if (command === 'focus_window') return { activated: true, windowId: front.windowId };
+      if (command === 'open_app') return { opened: true, app: 'Codex', windowId: front.windowId };
       if (command === 'window_capture') return { ...capture(), application: front.application };
       if (command === 'uia_snapshot') {
         const snapshot = {
@@ -713,33 +717,137 @@ describe('a pc_act run keeps to the window it started in', () => {
       }
       inputs += 1;
       after.input?.();
-      return { acted: true, action: 'click' };
+      return { acted: true, action: args.action ?? 'click' };
     };
     channel.connect('owner', session, (frame) => {
       if (frame.event !== 'pc-command') return true;
-      const { id, command, arguments: args } = frame.data as { id: string; command: string; arguments: { offset?: number } };
-      queueMicrotask(() => channel.receipt('owner', session, id, { type: 'result', result: answer(command, args.offset) }));
+      const { id, command, arguments: args } = frame.data as {
+        id: string; command: string; arguments: { offset?: number; action?: string };
+      };
+      queueMicrotask(() => channel.receipt('owner', session, id, front.unreadable && command === 'uia_snapshot'
+        ? { type: 'error', error: 'not_found' }
+        : { type: 'result', result: answer(command, args) }));
       return true;
     });
-    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['windows', 'chrome'] });
+    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['apps', 'media', 'windows', 'chrome'] });
     const decide = async ({ snapshot }: { snapshot: { elements: { name: string }[] } }) => {
       planned.push(snapshot.elements[0]!.name);
       const operation = operations.shift();
       if (operation === 'wait') after.wait?.();
       after.decide?.();
-      return { operation, confidence: 1, ...(operation === 'click' ? { targetIndex: 0 } : {}) };
+      return {
+        operation, confidence: 1,
+        ...(operation === 'click' || operation === 'type' ? { targetIndex: 0 } : {}),
+        ...(operation === 'type' ? { text: 'hello' } : {}),
+      };
     };
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never });
-    const run = () => withConfirmationTurn('301', () => tools.find((entry) => entry.name === 'pc_act')!
-      .execute({ goal: 'Click the note' }, request, live()) as Promise<unknown>);
+    const call = (name: string, input: unknown = {}) => withConfirmationTurn('301', () =>
+      tools.find((entry) => entry.name === name)!.execute(input, request, live()) as Promise<unknown>);
+    const run = () => call('pc_act', { goal: 'Click the note' });
     const named = async () => {
       const current = front.windowId;
       front.windowId = randomUUID();
       await channel.request('active_window', {}, live());
       front.windowId = current;
     };
-    return { front, after, planned, named, run, inputs: () => inputs };
+    return { front, after, planned, named, run, call, inputs: () => inputs };
   }
+
+  it.each<[string, Partial<ReturnType<typeof scripted>['front']>, PcWindowUse['document']]>([
+    ['an app document', { title: '*Shopping' }, { title: 'Shopping' }],
+    ['the one Chrome tab in front', { application: 'chrome' }, { tabId: 'tab-1', url: 'https://example.com/' }],
+    ['a Chrome tab it cannot tell apart', { application: 'chrome', tabs: ['tab-1', 'tab-2'] }, undefined],
+    ['a window without an id', { windowId: undefined }, undefined],
+  ])('records what an observation proves: %s', async (_case, shown, document) => {
+    const pc = scripted();
+    const windowId = randomUUID();
+    Object.assign(pc.front, { windowId }, shown);
+    const turn: PcTurn = {};
+
+    await pcTurn.run(turn, () => pc.call('pc_active_window'));
+    expect(turn.used).toEqual(document ? { windowId, document } : {});
+  });
+
+  it('keeps only what the latest PC call of the turn proves', async () => {
+    const pc = scripted('click', 'done');
+    const notes = randomUUID();
+    pc.front.windowId = notes;
+    await pc.named();
+    const turn: PcTurn = {};
+    const use = (name: string, input?: unknown) => pcTurn.run(turn, () => pc.call(name, input));
+
+    await use('pc_act', { goal: 'Click the note' });
+    expect(turn.used).toEqual({ windowId: notes, document: { title: 'Notes' } });
+
+    const calculator = randomUUID();
+    Object.assign(pc.front, { application: 'Calculator', title: 'Calculator', windowId: calculator });
+    await use('pc_active_window');
+    expect(turn.used).toEqual({ windowId: calculator, document: { title: 'Calculator' } });
+
+    await rejection(use('pc_act', { goal: 'Click the note' }));
+    expect(turn.used).toEqual({});
+
+    await use('pc_open', { target: 'window', value: 'Calculator' });
+    expect(turn.used).toEqual({ windowId: calculator });
+
+    await use('pc_media', { action: 'mute' });
+    expect(turn.used).toEqual({});
+    expect(pc.inputs()).toBe(1);
+  });
+
+  it('keeps the later call when an earlier PC call finishes after it', async () => {
+    const pc = scripted('click', 'done');
+    pc.front.windowId = randomUUID();
+    await pc.named();
+    const turn: PcTurn = {};
+
+    await pcTurn.run(turn, () => Promise.all([
+      pc.call('pc_act', { goal: 'Click the note' }), pc.call('pc_media', { action: 'mute' }),
+    ]));
+    expect(turn.used).toEqual({});
+  });
+
+  it('forgets what the turn was on when the PC is offline', async () => {
+    const media = createPcModule({ desktop: new DesktopPcChannel() }).tools.find((entry) => entry.name === 'pc_media')!;
+    const turn: PcTurn = { used: { windowId: randomUUID() } };
+
+    await rejection(pcTurn.run(turn, () => media.execute({ action: 'mute' }, request, live()) as Promise<unknown>));
+    expect(turn.used).toEqual({});
+  });
+
+  it.each([
+    ['its own dialog', false, { title: 'Save as' }],
+    ['another app', true, { unverified: true }],
+  ])('takes a title in front after a run only while the window can still be read: %s', async (_case, unreadable, document) => {
+    const pc = scripted('click', 'done');
+    const windowId = randomUUID();
+    pc.front.windowId = windowId;
+    await pc.named();
+    pc.after.decide = () => {
+      if (pc.planned.length === 2) Object.assign(pc.front, { windowId: randomUUID(), title: 'Save as', unreadable });
+    };
+    const turn: PcTurn = {};
+
+    await pcTurn.run(turn, pc.run);
+    expect(turn.used).toEqual({ windowId, document });
+  });
+
+  it.each<[string, ('type' | 'click' | 'done')[], boolean]>([
+    ['the prompt was sent', ['type', 'click', 'done'], true],
+    ['it was only typed', ['type', 'done'], false],
+  ])('records the Codex window only when %s', async (_case, operations, sent) => {
+    const pc = scripted(...operations);
+    const windowId = randomUUID();
+    Object.assign(pc.front, { application: 'Codex', title: 'Codex', windowId });
+    await pc.named();
+    const turn: PcTurn = {};
+    const prompting = pcTurn.run(turn, () => pc.call('codex_prompt', { prompt: 'hello' }));
+
+    if (sent) await prompting;
+    else await rejection(prompting);
+    expect(turn.used).toEqual(sent ? { windowId, document: { title: 'Codex' } } : {});
+  });
 
   it('reports the window it worked in, for the next follow-up', async () => {
     const pc = scripted('done');
