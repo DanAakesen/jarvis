@@ -145,7 +145,7 @@ describe('the confirmation of a failed or refused tool call', () => {
 
   it('says when a PC launch could not be confirmed', () => {
     expect(confirmToolCall('pc_open', 'ok', { launched: true, verified: false }))
-      .toBe('Asked VS Code to open it, but I could not confirm that it is showing.');
+      .toBe('Asked your PC to open it, but I could not confirm that it is showing.');
     expect(confirmToolCall('pc_open', 'ok', { launched: true, verified: false, app: 'Codex' }))
       .toBe('Asked Windows to start Codex, but I could not confirm that it opened in front.');
     expect(confirmToolCall('pc_open', 'ok', { launched: true, inFront: false, app: 'Notepad' }))

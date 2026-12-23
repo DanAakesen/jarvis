@@ -5,6 +5,7 @@ import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-ag
 import { DesktopPcChannel, pcDisconnected, pcReplaced, type DesktopPcFrame, type PcCapability } from '../core/desktop-pc.js';
 import { withConfirmationTurn } from '../core/owner-interactions.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { confirmToolCall } from '../core/tool-calls.js';
 import { windowsTurn } from '../core/windows-origin.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { createPcModule, PcDispatcher, type LegacyPcHost } from './pc-tools.js';
@@ -265,6 +266,13 @@ describe('window identity', () => {
     const opening = open({ target: 'app', value: 'Codex' });
     app.answer({ type: 'result', result: { opened: true, app: 'Codex' } });
     expect(await opening).toEqual({ launched: true, verified: false, app: 'Codex' });
+
+    const nameless = open({ target: 'app', value: 'Spotify' });
+    app.answer({ type: 'result', result: { opened: true } });
+    const receipt = await nameless;
+    expect(receipt).toMatchObject({ launched: true, verified: false });
+    expect(confirmToolCall('pc_open', 'ok', receipt))
+      .toBe('Asked your PC to open it, but I could not confirm that it is showing.');
   });
 
   it('reads window ids from the PC and rejects malformed ones', async () => {

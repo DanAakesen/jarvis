@@ -238,7 +238,8 @@ export function confirmToolCall(
         const app = safeDetail(opened.app, 128);
         return app
           ? `Asked Windows to start ${app}, but I could not confirm that it opened in front.`
-          : 'Asked VS Code to open it, but I could not confirm that it is showing.';
+          // An older PC app names no app, so this covers any app as well as a folder or file.
+          : 'Asked your PC to open it, but I could not confirm that it is showing.';
       }
       if (opened?.inFront === false) {
         return `Started ${safeDetail(opened.app, 128) ?? 'the app'}, but Windows did not bring it to the front.`;
