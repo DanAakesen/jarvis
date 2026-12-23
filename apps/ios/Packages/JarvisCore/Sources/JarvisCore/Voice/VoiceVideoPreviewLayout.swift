@@ -16,11 +16,11 @@ public struct VoiceVideoPreviewPosition: Equatable, Sendable {
 }
 
 /// The preview's size and the bounds it is dragged within: between the top of the stage and the control row (or the
-/// typed composer above the keyboard), inside the side margins. It is large, and shrinks only when the room does, down
+/// typed composer above the keyboard), inside the side margins. It is small, and shrinks only when the room does, down
 /// to what its buttons need. It is 3:4 unless the picture it draws whole has a shape of its own, which it then takes
 /// inside that box, so there is never an empty strip beside the picture.
 public struct VoiceVideoPreviewLayout: Equatable, Sendable {
-    public static let preferredWidth = 198.0
+    public static let preferredWidth = 152.0
     /// Three 44 pt buttons lie side by side along the bottom.
     public static let minimumWidth = 132.0
     /// The 44 pt button above and the 44 pt button below, with a little between.

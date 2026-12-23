@@ -18,6 +18,21 @@ enum VoiceDesign {
     static let stateGap: CGFloat = 7
     static let stateFontSize: CGFloat = 12.5
     static let stateDividerHeight: CGFloat = 12
+    static let stateCameraFontSize: CGFloat = 15
+
+    // Captions while the camera is shown (`voice-side-rail-flow`): centred lines that drop and settle one by one.
+    static let cameraCaptionSize: CGFloat = 21
+    static let cameraCaptionTracking: CGFloat = -0.35
+    static let cameraCaptionLineSpacing: CGFloat = 2
+    /// Kept free beside a measured line, so rounding never wraps it a second time.
+    static let cameraCaptionWidthSafety: CGFloat = 2
+    static let cameraCaptionDrop: CGFloat = 15
+    static let cameraCaptionStartScale: CGFloat = 0.97
+    static let cameraCaptionPreviousOpacity = 0.7
+    static let cameraCaptionSeconds = 0.44
+    /// A preview dragged below this part of its travel no longer pushes the orb down.
+    static let cameraPreviewTopBand = 0.15
+    static let cameraCaptionAnimation = Animation.timingCurve(0.2, 0.72, 0.28, 1, duration: cameraCaptionSeconds)
 
     // Captions
     static let captionsHeight: CGFloat = 132
@@ -54,6 +69,7 @@ enum VoiceDesign {
 
     // Controls
     static let controlSize: CGFloat = 52
+    static let compactControlSize: CGFloat = 46
     static let controlGap: CGFloat = 12
     static let controlBottom: CGFloat = 38
     static let controlIconSize: CGFloat = 20

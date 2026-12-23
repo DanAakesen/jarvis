@@ -35,8 +35,14 @@ struct VoiceOrbView: View {
 }
 
 /// The line under the orb: a 6 pt dot in the state's colour, the state, the model that is running, an optional faint
-/// detail ("try 2 of 8") and, while the screen is shared, what is being shared.
+/// detail ("try 2 of 8") and, while the screen is shared, what is being shared. While the camera is shown it drops the
+/// dot, icon and model; over the full screen picture it is a small pill led by a waveform.
 struct VoiceStateLine: View {
+    enum Style {
+        case detailed, plain, pill
+    }
+
+    var style: Style = .detailed
     let text: String
     /// The voice model the call resolved to ("Realtime 2.1" or "Live 1.2"), faint beside the state.
     var model: String?
@@ -67,21 +73,11 @@ struct VoiceStateLine: View {
 
     var body: some View {
         HStack(spacing: VoiceDesign.stateGap) {
-            if isWorking {
-                JarvisToolActivityIcon(kind: .generic, status: .running)
-            } else if let live {
-                JarvisLiveIcon(kind: live, size: VoiceDesign.stateLiveIcon, isAnimated: isAnimated)
-            } else {
-                Circle()
-                    .fill(dot)
-                    .frame(width: VoiceDesign.stateDot, height: VoiceDesign.stateDot)
-                    .jarvisMotion(.base, value: tone)
-                    .accessibilityHidden(true)
-            }
+            leadingMark
             Text(text)
                 .jarvisShimmer(isActive: isWaiting)
-                .foregroundStyle(design.palette.inkMuted)
-            if let model {
+                .foregroundStyle(style == .pill ? design.palette.ink : design.palette.inkMuted)
+            if style == .detailed, let model {
                 Text(model).foregroundStyle(design.palette.inkFaint)
             }
             if let detail {
@@ -107,17 +103,41 @@ struct VoiceStateLine: View {
                 .foregroundStyle(design.palette.inkMuted)
             }
         }
-        .font(JarvisFont.font(size: VoiceDesign.stateFontSize))
+        .font(JarvisFont.font(size: style == .detailed ? VoiceDesign.stateFontSize : VoiceDesign.stateCameraFontSize))
         .lineLimit(2)
         .multilineTextAlignment(.center)
         .padding(.vertical, VoiceDesign.stateVerticalPadding)
         .padding(.horizontal, VoiceDesign.stateHorizontalPadding)
-        .modifier(VoiceTextGround(isOn: isOnPicture))
+        .background {
+            if style == .pill {
+                Capsule().fill(design.palette.page.opacity(JarvisPictureMetrics.onVideoGroundOpacity))
+            }
+        }
+        .modifier(VoiceTextGround(isOn: isOnPicture && style != .pill))
         // Reserved, comfortably spaced full-width row so Working / live state never collides with visuals or captions.
         .frame(maxWidth: .infinity, minHeight: VoiceDesign.stateRowMinHeight, alignment: .center)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.updatesFrequently)
         .accessibilityIdentifier("voice.state")
+    }
+
+    @ViewBuilder
+    private var leadingMark: some View {
+        if style != .plain, isWorking {
+            JarvisToolActivityIcon(kind: .generic, status: .running)
+        } else if style == .pill {
+            JarvisIcon(systemName: "waveform")
+                .foregroundStyle(tone == .neutral ? design.palette.accent : dot)
+                .accessibilityHidden(true)
+        } else if style == .detailed, let live {
+            JarvisLiveIcon(kind: live, size: VoiceDesign.stateLiveIcon, isAnimated: isAnimated)
+        } else if style == .detailed {
+            Circle()
+                .fill(dot)
+                .frame(width: VoiceDesign.stateDot, height: VoiceDesign.stateDot)
+                .jarvisMotion(.base, value: tone)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -200,9 +220,13 @@ struct VoiceRoundButton: View {
     var tone: VoiceButtonTone = .normal
     var isEnabled = true
     var identifier = ""
+    /// The smaller buttons used while the camera is shown.
+    var isCompact = false
     let action: () -> Void
 
     @Environment(\.jarvisDesign) private var design
+
+    private var size: CGFloat { isCompact ? VoiceDesign.compactControlSize : VoiceDesign.controlSize }
 
     private var lit: Color {
         tone == .caution ? design.palette.caution : design.palette.accent
@@ -227,7 +251,7 @@ struct VoiceRoundButton: View {
                 }
             }
             .foregroundStyle(foreground)
-            .frame(width: VoiceDesign.controlSize, height: VoiceDesign.controlSize)
+            .frame(width: size, height: size)
             .voiceControlSurface(Circle(), tone: tone, lit: lit)
         }
         .buttonStyle(JarvisPressableRowButtonStyle())
@@ -241,29 +265,39 @@ struct VoiceRoundButton: View {
 }
 
 /// The End pill: a cross and the word, in the same surface as the round buttons. When the row inside the page margin
-/// has no room for the word (very large text), the pill keeps the cross alone; its label stays "End".
+/// has no room for the word (very large text), the pill keeps the cross alone; its label stays "End". While the camera
+/// is shown it is a compact round hang-up icon.
 struct VoiceEndButton: View {
     let title: String
     var isEnabled = true
+    var isCompact = false
     let action: () -> Void
 
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
         Button(action: action) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: VoiceDesign.endGap) {
+            if isCompact {
+                JarvisIcon(systemName: "phone.down.fill")
+                    .font(JarvisFont.font(size: VoiceDesign.controlIconSize, weight: .medium))
+                    .foregroundStyle(design.palette.critical)
+                    .frame(width: VoiceDesign.compactControlSize, height: VoiceDesign.compactControlSize)
+                    .voiceControlSurface(Circle(), tone: .normal, lit: design.palette.accent)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: VoiceDesign.endGap) {
+                        JarvisIcon(.xmark)
+                        Text(title).lineLimit(1)
+                    }
                     JarvisIcon(.xmark)
-                    Text(title).lineLimit(1)
                 }
-                JarvisIcon(.xmark)
+                .font(JarvisFont.font(size: VoiceDesign.endFontSize, weight: .medium))
+                .foregroundStyle(design.palette.ink)
+                .padding(.leading, VoiceDesign.endPaddingLeading)
+                .padding(.trailing, VoiceDesign.endPaddingTrailing)
+                .frame(height: VoiceDesign.controlSize)
+                .voiceControlSurface(Capsule(), tone: .normal, lit: design.palette.accent)
             }
-            .font(JarvisFont.font(size: VoiceDesign.endFontSize, weight: .medium))
-            .foregroundStyle(design.palette.ink)
-            .padding(.leading, VoiceDesign.endPaddingLeading)
-            .padding(.trailing, VoiceDesign.endPaddingTrailing)
-            .frame(height: VoiceDesign.controlSize)
-            .voiceControlSurface(Capsule(), tone: .normal, lit: design.palette.accent)
         }
         .buttonStyle(JarvisPressableRowButtonStyle())
         .disabled(!isEnabled)
