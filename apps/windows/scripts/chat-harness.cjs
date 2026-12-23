@@ -37,7 +37,7 @@ const probe=`window.__p={
   text:needle=>document.body.innerText.split(needle).length-1,
   // What still says Jarvis is working (not speaking, listening or muted): "Thinking", "Working…" in the activity line, the reply status or the Interactive voice band, and "Sending to Jarvis…".
   spin:()=>[...document.querySelectorAll(".chat-activity,.jv-thinking,.jv-reply[role=status],.jv-ic-voice__state")].map(e=>e.textContent.trim()).filter(t=>/Thinking|Working/.test(t)).concat(document.body.innerText.includes("Sending to Jarvis")?["Sending to Jarvis"]:[]),
-  alert:()=>[...document.querySelectorAll(".jv-chat .composer-sync,.jv-chat [role=alert]")].map(e=>e.textContent.trim()).filter(Boolean),
+  alert:()=>[...document.querySelectorAll(".jv-feedback [role=alert],.jv-chat [role=alert]")].map(e=>e.textContent.trim()).filter(Boolean),
   theme:value=>{document.documentElement.dataset.theme=value;return true;},
 };true`;
 

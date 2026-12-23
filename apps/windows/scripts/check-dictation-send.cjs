@@ -27,7 +27,7 @@ run({name:"dictation-send",seed,shots:process.env.CHAT_SHOTS,timeout:420000,
   const field=()=>p("field");
   const buttons=()=>ev(`[...document.querySelectorAll(".jv-dock button")].map(b=>({label:b.ariaLabel,slot:b.dataset.slot||"",off:b.disabled}))`);
   const where=()=>ev(`document.querySelector(".jv-home")?"home":document.querySelector(".jv-chat")?"chat":"other"`);
-  const alerts=()=>ev(`[...document.querySelectorAll(".jv-dock .composer-sync,.jv-dock [role=alert],.composer-sync")].map(e=>e.textContent.trim())`);
+  const alerts=()=>ev(`[...document.querySelectorAll(".jv-feedback [role=alert]")].map(e=>e.textContent.trim())`);
   const userRows=()=>h.rows.filter(r=>r.role==="dan").map(r=>r.text);
   const startDictation=async label=>{
     const before=starts.length;
