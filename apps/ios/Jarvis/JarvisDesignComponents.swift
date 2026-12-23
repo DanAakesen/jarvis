@@ -1283,7 +1283,7 @@ extension JarvisThemeSwatch {
 
 /// The theme swatches (ThemePicker card): the built-in themes, then the owner's saved themes, as 28 pt circles, and a
 /// "+" at the end that starts a new theme. The selected one has a surface ring and an ink ring. Pressing the selected
-/// swatch again calls `onEdit`. The row scrolls sideways when the saved themes do not fit.
+/// swatch again calls `onEdit`. The swatches wrap onto more lines when the saved themes do not fit.
 struct JarvisThemePicker: View {
     let swatches: [JarvisThemeSwatch]
     let selection: String?
@@ -1295,48 +1295,44 @@ struct JarvisThemePicker: View {
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: theme.spacing.xSmall) {
-                ForEach(swatches) { swatch in
-                    let isSelected = swatch.id.lowercased() == selection?.lowercased()
-                    let hint: String = isSelected && onEdit != nil ? "Edit this theme" : ""
-                    Button {
-                        if isSelected, let onEdit { onEdit(swatch.id) } else { onSelect(swatch.id) }
-                    } label: {
-                        circle(isSelected: isSelected) {
-                            if let color = swatch.hex.flatMap(JarvisRGBA.init(hex:))?.color {
-                                Circle().fill(color)
-                            } else {
-                                Circle().fill(design.palette.fillControl)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(swatch.title)
-                    .accessibilityHint(hint)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .accessibilityIdentifier("theme.\(swatch.id)")
-                }
-                if let onAdd {
-                    Button(action: onAdd) {
-                        circle(isSelected: isAdding) {
+        JarvisFlowChips(spacing: theme.spacing.xSmall) {
+            ForEach(swatches) { swatch in
+                let isSelected = swatch.id.lowercased() == selection?.lowercased()
+                let hint: String = isSelected && onEdit != nil ? "Edit this theme" : ""
+                Button {
+                    if isSelected, let onEdit { onEdit(swatch.id) } else { onSelect(swatch.id) }
+                } label: {
+                    circle(isSelected: isSelected) {
+                        if let color = swatch.hex.flatMap(JarvisRGBA.init(hex:))?.color {
+                            Circle().fill(color)
+                        } else {
                             Circle().fill(design.palette.fillControl)
-                                .overlay { Circle().strokeBorder(design.palette.lineStrong, lineWidth: 1) }
-                                .overlay {
-                                    Image(systemName: "plus").font(JarvisFont.font(size: 12, weight: .medium))
-                                        .foregroundStyle(design.palette.inkMuted)
-                                }
                         }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("New theme")
-                    .accessibilityAddTraits(isAdding ? .isSelected : [])
-                    .accessibilityIdentifier("theme.add")
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(swatch.title)
+                .accessibilityHint(hint)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier("theme.\(swatch.id)")
+            }
+            if let onAdd {
+                Button(action: onAdd) {
+                    circle(isSelected: isAdding) {
+                        Circle().fill(design.palette.fillControl)
+                            .overlay { Circle().strokeBorder(design.palette.lineStrong, lineWidth: 1) }
+                            .overlay {
+                                Image(systemName: "plus").font(JarvisFont.font(size: 12, weight: .medium))
+                                    .foregroundStyle(design.palette.inkMuted)
+                            }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New theme")
+                .accessibilityAddTraits(isAdding ? .isSelected : [])
+                .accessibilityIdentifier("theme.add")
             }
         }
-        .scrollIndicators(.hidden)
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .accessibilityElement(children: .contain)
     }
 
