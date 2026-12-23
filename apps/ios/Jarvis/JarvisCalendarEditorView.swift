@@ -45,7 +45,7 @@ struct JarvisCalendarEditorBox: View {
             }
         }
         .padding(theme.spacing.medium)
-        .background(palette.surfaceRaised, in: shape)
+        .background(JarvisSurfaceStyle(color: palette.surfaceRaised), in: shape)
         .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1))
         .environment(\.calendar, session.calendar)
         .environment(\.timeZone, session.calendar.timeZone)

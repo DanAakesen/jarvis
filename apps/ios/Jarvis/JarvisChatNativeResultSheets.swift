@@ -71,7 +71,7 @@ struct JarvisChatTaskResultSheet: View {
                 sheetStatusBody
             }
         }
-        .background(design.palette.surface)
+        .background(JarvisSurfaceStyle(color: design.palette.surface))
         .task(id: reloadToken) {
             await loadFreshTask()
         }
@@ -219,7 +219,7 @@ struct JarvisChatCalendarResultSheet: View {
         }
         .jarvisPadding(.large)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(design.palette.surface)
+        .background(JarvisSurfaceStyle(color: design.palette.surface))
         .jarvisBottomChoice { anchor in
             anchor.confirmationDialog(
                 unsavedTitle,
@@ -518,7 +518,7 @@ struct JarvisChatTrainingResultSheet: View {
         }
         .jarvisPadding(.large)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(design.palette.surface)
+        .background(JarvisSurfaceStyle(color: design.palette.surface))
         .sheet(item: $editingWorkout) { workout in
             JarvisWorkoutEditorSheet(workout: workout) { edit in
                 try await healthClient.updateWorkout(id: workout.id, edit: edit)
@@ -1110,7 +1110,7 @@ struct JarvisChatCostResultSheet: View {
         }
         .jarvisPadding(.large)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(design.palette.surface)
+        .background(JarvisSurfaceStyle(color: design.palette.surface))
         .task(id: "\(link.source.rawValue):\(selectedPeriod.rawValue):\(azureGroupBy):\(usageReloadToken):\(azureReloadToken)") {
             await loadSelectedSource()
         }

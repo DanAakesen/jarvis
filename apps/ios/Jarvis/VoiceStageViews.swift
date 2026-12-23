@@ -547,7 +547,7 @@ struct VoicePlusSheet: View {
         .padding(.horizontal, VoiceDesign.sheetSideInset)
         .padding(.top, VoiceDesign.sheetPaddingTop)
         .padding(.bottom, VoiceDesign.sheetPaddingBottom)
-        .jarvisGlassSurface(cornerRadius: VoiceDesign.sheetRadius)
+        .jarvisGlassSurface(cornerRadius: VoiceDesign.sheetRadius, isFloating: true)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, onClose)

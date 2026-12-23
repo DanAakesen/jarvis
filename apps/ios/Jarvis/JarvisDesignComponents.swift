@@ -505,12 +505,14 @@ private struct JarvisDesignButtonBody: View {
 struct JarvisPanelBackground<S: Shape>: View {
     let shape: S
     var showsGlow = true
+    /// The panel floats over scrolling content, so it stays solid over a personal backdrop too.
+    var isFloating = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        shape.fill(palette.surface)
+        shape.fill(JarvisSurfaceStyle(color: palette.surface, isSolid: isFloating))
             .overlay {
                 if showsGlow && design.gradient > 0 && design.glowStrength > 0 {
                     Canvas { context, size in
@@ -1671,7 +1673,7 @@ struct JarvisOpsOpenCard<Content: View>: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            shape.fill(palette.surface)
+            shape.fill(JarvisSurfaceStyle(color: palette.surface))
                 .overlay { shape.fill(palette.accent.opacity(0.05)) }
                 .overlay { shape.strokeBorder(palette.accent.opacity(0.38), lineWidth: 1) }
         }
@@ -2062,7 +2064,9 @@ struct JarvisNote: View {
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            shape.fill(isCritical ? palette.critical.opacity(0.12) : palette.surfaceRaised)
+            shape.fill(isCritical
+                    ? JarvisSurfaceStyle(color: palette.critical.opacity(0.12), isSolid: true)
+                    : JarvisSurfaceStyle(color: palette.surfaceRaised))
                 .overlay { shape.strokeBorder(isCritical ? palette.critical.opacity(0.45) : palette.line, lineWidth: 1) }
         }
         .accessibilityElement(children: .combine)
@@ -2128,7 +2132,8 @@ struct JarvisPermissionList: View {
             }
         }
         .background {
-            shape.fill(palette.surfaceRaised).overlay { shape.strokeBorder(palette.line, lineWidth: 1) }
+            shape.fill(JarvisSurfaceStyle(color: palette.surfaceRaised))
+                .overlay { shape.strokeBorder(palette.line, lineWidth: 1) }
         }
         .clipShape(shape)
     }
