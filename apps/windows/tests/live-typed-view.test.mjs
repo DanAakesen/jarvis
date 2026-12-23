@@ -58,10 +58,13 @@ async function typedCall({ acceptsVisualFrame = true, frames = answer } = {}) {
   const sample = { ...view, generation: shared.generation };
   const typed = () => sent.filter(frame => frame.type === "jarvis.voice.input_text");
   const lapse = () => timers.filter(timer => timer.ms === 111).at(-1).run();
+  /** The rate-limit waits asked for, and the window the latest upload has to finish in. */
+  const waits = () => timers.filter(timer => timer.ms === 3000);
+  const lapseUpload = () => timers.filter(timer => timer.ms === 15000).at(-1).run();
   const reconnect = async () => { listeners.close({ code: 1006 }); await join(); };
   const receipt = (status, extra) => say({ type: "jarvis.voice.input_text.receipt", clientMessageId: id, status, ...extra });
   const late = () => events.filter(event => event.type === "jarvis.voice.input_text.late");
-  return { transport, uploads, typed, lapse, say, ready, bind, shared, view: sample, reconnect, receipt, late };
+  return { transport, uploads, typed, lapse, waits, lapseUpload, say, ready, bind, shared, view: sample, reconnect, receipt, late };
 }
 
 test("A server that does not take a view gets the plain message and no upload", async () => {
@@ -181,6 +184,104 @@ test("A share started again is read under its own generation and handle", async 
   await tick();
   assert.equal(call.uploads[0].body.liveShareId, "share-screen-000002");
   assert.equal(call.typed()[0].visual.frameId, frameId);
+});
+
+const limited = (over = {}) => body => ({ status: 429, json: async () => ({ error: "Please wait before inspecting another screen frame.", code: "frame_rate_limited", retryAfterMs: 3000, turnId: body.turnId, ...over }) });
+
+test("A rate-limited frame is uploaded once more after the server's wait, and its message goes out once", async () => {
+  const replies = [limited(), answer];
+  const call = await typedCall({ frames: body => replies.shift()(body) });
+  void call.transport.sendText(id, "And this one?", call.view);
+  await tick();
+  assert.deepEqual([call.uploads.length, call.typed().length, call.waits().length], [1, 0, 1]);
+  await assert.rejects(call.transport.sendText("1F9C2B7A-1111-4222-8333-AABBCCDDEEFF", "Again", call.view), { message: refusals.pending });
+  call.waits()[0].run();
+  await tick();
+  assert.equal(call.uploads.length, 2);
+  assert.deepEqual(call.uploads[1].body, call.uploads[0].body);
+  assert.deepEqual(call.typed().map(frame => [frame.clientMessageId, frame.visual.frameId]), [[id, frameId]]);
+});
+
+test("No other answer is retried, and a rate limit is waited out only once", async () => {
+  const lost = () => Promise.reject(new Error("The server could not confirm the change."));
+  const elsewhere = body => ({ status: 503, json: limited()(body).json });
+  for (const [name, replies] of Object.entries({
+    twice: [limited(), limited()], daily: [limited({ code: "daily_limit" })], budget: [limited({ code: "budget_exhausted" })],
+    unnamed: [limited({ code: undefined })], noWait: [limited({ retryAfterMs: undefined })], longWait: [limited({ retryAfterMs: 60000 })],
+    elsewhere: [elsewhere], lost: [lost], lostAgain: [limited(), lost],
+  })) {
+    const expected = replies.length;
+    const call = await typedCall({ frames: body => (replies.shift() ?? answer)(body) });
+    const refused = assert.rejects(call.transport.sendText(id, "What is this?", call.view), { message: refusals.view }, name);
+    await tick();
+    call.waits().forEach(timer => timer.run());
+    await refused;
+    assert.deepEqual([call.uploads.length, call.waits().length, call.typed().length], [expected, expected - 1, 0], name);
+  }
+});
+
+test("Stop, a restart, a withdrawal, a reconnect, End and a lapsed window end the rate-limit wait at once", async () => {
+  const changes = {
+    stop: call => void call.transport.share("screen", "stopped"),
+    restart: call => { void call.transport.share("screen", "stopped"); void call.transport.share("screen", "started"); call.bind("share-screen-000002"); },
+    revoke: call => call.say(stamped("jarvis.live.share.revoke", 1, { source: "screen", reason: "settings" })),
+    reconnect: call => call.say(stamped("jarvis.live.session.ended", 1, { reason: "provider", reconnectable: true, retainedCallIds: [] })),
+    end: call => void call.transport.end(),
+    lapsed: call => call.lapseUpload(),
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const call = await typedCall({ frames: limited() });
+    const refused = assert.rejects(call.transport.sendText(id, "What is this?", call.view), { message: refusals.view }, name);
+    await tick();
+    assert.equal(call.waits().length, 1, name);
+    change(call);
+    await refused;
+    call.waits()[0].run();
+    await tick();
+    assert.deepEqual([call.uploads.length, call.typed().length], [1, 0], name);
+  }
+});
+
+test("A frame over the server's size cap is never uploaded", async () => {
+  const jpegOf = bytes => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(bytes - 3)]).toString("base64");
+  for (const [bytes, uploaded] of [[1_000_000, 1], [1_000_001, 0]]) {
+    const call = await typedCall();
+    const sending = call.transport.sendText(id, "What is this?", { ...call.view, frame: jpegOf(bytes) });
+    const refused = uploaded ? undefined : assert.rejects(sending, { message: refusals.view });
+    await tick();
+    assert.equal(call.uploads.length, uploaded, String(bytes));
+    await refused;
+  }
+});
+
+test("The signed-in frame port hands a 429 to the call instead of turning it into an error", async () => {
+  const { registerHooks } = await import("node:module");
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier !== "electron") return next(specifier, context);
+      const source = "export const ipcMain={handle(){},on(){},removeHandler(){}};export const net={isOnline:()=>true};"
+        + "export const safeStorage={isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from(s),decryptString:b=>Buffer.from(b).toString()};export const desktopCapturer={};export const dialog={};";
+      return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
+    },
+  });
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-frames-owner-"));
+  const realFetch = globalThis.fetch;
+  try {
+    writeFileSync(join(dir, "owner-session.dat"), JSON.stringify({ token: "tok-1", name: "Dan" }));
+    const { registerOwnerService } = await import("../electron/owner-service.mjs");
+    let ports;
+    registerOwnerService({ owns: () => true, userData: dir, send() {}, artifacts: { clear() {} }, liveTrial: given => { ports = given; return { end() {}, reset() {} }; } });
+    const requests = [];
+    globalThis.fetch = async (url, init) => { requests.push(new URL(url).pathname); return new Response(JSON.stringify({ code: "frame_rate_limited", retryAfterMs: 3000 }), { status: 429 }); };
+    const response = await ports.frames({ turnId: id }, new AbortController().signal);
+    assert.deepEqual([response.status, (await response.json()).code, requests], [429, "frame_rate_limited", ["/screen/frames"]]);
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 async function sharingCall({ takesViews = true, send, share = async () => ({ status: "applied" }) } = {}) {

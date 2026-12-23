@@ -14,7 +14,8 @@
 //               `{frameId, capturedAt, turnId}` with a 32-character frameId, or 409 `share_ended`. The message then carries
 //               `visual:{source, turnId, frameId, capturedAt}`, exactly those four keys. A retry repeats the same block and uploads
 //               nothing. A frame that cannot be uploaded, or whose share or call changed since it was sampled, sends nothing at all,
-//               and the typed words stay in the box.
+//               and the typed words stay in the box. `429 {code:"frame_rate_limited", retryAfterMs}` alone is waited out (up to 5 s)
+//               and the identical upload made once more; `daily_limit`, `budget_exhausted` and a lost answer never are.
 //   client      `{type:"jarvis.voice.input_text", clientMessageId:<UUID>, text, windowsOrigin?, windowsTabGrant?, mailSelection?, microphoneSuspended?:true, visual?}`
 //               Up to 4000 UTF-16 units, not blank; the server trims the outer whitespace. The origin, grant and Mail selection
 //               only on the frame that binds the call (the first frame of any kind), with the same meaning as on the first audio.
@@ -62,8 +63,11 @@ export const acceptsSuspendedMicrophone = event => event?.acceptsMicrophoneSuspe
 export const acceptsVisualFrames = event => event?.acceptsVisualFrame === true;
 
 const jpeg = /^\/9j\/[A-Za-z0-9+/]+={0,2}$/;
+// The host's cap on the decoded JPEG (MAX_SCREEN_FRAME_BYTES, apps/backend/src/vision/screen.ts).
+const maxFrameBytes = 1_000_000;
+const decodedBytes = base64 => Math.floor(base64.length * 3 / 4) - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0);
 export const validView = view => (view?.source === "camera" || view?.source === "screen")
-  && typeof view.frame === "string" && view.frame.length <= 1_400_000 && jpeg.test(view.frame);
+  && typeof view.frame === "string" && decodedBytes(view.frame) <= maxFrameBytes && jpeg.test(view.frame);
 /** The message's `visual` block from the server's answer to the frame upload, or null when that answer is not for this message. */
 export function visualRef(source, turnId, answer) {
   return answer?.turnId === turnId && typeof answer.frameId === "string" && /^[A-Za-z0-9_-]{32}$/.test(answer.frameId)

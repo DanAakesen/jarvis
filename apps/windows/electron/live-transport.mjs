@@ -26,7 +26,7 @@
 //     `acceptsVisualFrame: true`, the message carries one frame of that share (shared/voice-text-wire.mjs): it is uploaded first through the `frames` port, and only
 //     for the share that is running here (`jarvis.live.share.bound`, numbered per generation) and naming its `shareId`, so a frame read before a Stop, switch,
 //     revoke, reconnect, restart or End, or for another source, never leaves even when it arrives late. Any of those, or a failed upload, drops it with nothing
-//     sent. Dan's next Send of it, on this socket or a later call, repeats the same id, text and `visual` block as first sent: no new frame, no upload and no age
+//     sent. Only the host's `frame_rate_limited` (a second typed message within its window) is waited out and the same upload made once more. Dan's next Send of it, on this socket or a later call, repeats the same id, text and `visual` block as first sent: no new frame, no upload and no age
 //     limit. On a later connection only `accepted` answers it, because the host can refuse `busy` or `not_ready` before it looks the id up, and a stored press
 //     conflicts with the new conversation: any rejection there stays `unconfirmed`. It is settled only by the host's receipt for that id, by `settleFromHistory`
 //     (the whole storage binding of a04ce632a: the owner, the original conversation, kind `voice`, its own id and a sourceTurnId; the same words alone never settle
@@ -93,6 +93,8 @@ const afterTimer = (ms, run) => { const timer = setTimeout(run, ms); return () =
 const closeCodes = new Map([[1008, "unauthorized"], [1012, "shutdown"], [1011, "failed"]]);
 const retainedKey = (epoch, callId) => `${epoch}:${callId}`;
 const placeOf = origin => JSON.stringify([origin.sessionId, origin.surface, origin.tabId ?? null]);
+/** The longest `retryAfterMs` a rate-limited frame upload is waited out for; the host asks for 3 seconds. */
+const maxRateWait = 5000;
 const sameBinding = (a, b) => !!a && !!b && a.jarvisSessionId === b.jarvisSessionId && a.grantId === b.grantId && a.epoch === b.epoch;
 /** Whether a context key names a shared tab's grant. The host compares a reconnect's context with the first one whole, grant included, so a call that was bound with a grant can repeat nothing once Dan stopped sharing. */
 const holdsShare = key => key !== undefined && JSON.parse(key)[3] !== null;
@@ -183,19 +185,31 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   /**
    * Uploads the one frame a typed message carries and returns its `visual` block. Nothing leaves unless the share the frame was read under (`view.generation`) is still the one running
    * for that source, and it throws with nothing sent when that fails, or the share or the call changed meanwhile.
+   * The host's `429 frame_rate_limited` is waited out and the identical upload made once more, within the same `frameWait`; dropping the frame ends that wait at once.
+   * Nothing else is retried: another answer is final, and after a lost one the frame may already be there.
    */
   async function upload(current, turnId, view) {
     if (!frames || !validView(view)) throw new Error(refusals.view);
     const share = current.bound.get(view.source);
     if (!share || share.generation !== view.generation) throw new Error(refusals.view);
+    const binding = current.binding;
     const aborter = current.viewing = new AbortController();
     const cancel = after(frameWait, () => aborter.abort());
     const dropped = new Promise((_, reject) => aborter.signal.addEventListener("abort", () => reject(new Error()), { once: true }));
+    const running = () => !aborter.signal.aborted && live() === current && current.phase === "live" && current.binding === binding && current.bound.get(view.source) === share;
     try {
-      const body = { sessionId: current.binding.jarvisSessionId, frame: view.frame, turnId, mode: "handle", liveShareId: share.shareId };
-      const answer = await Promise.race([dropped, Promise.resolve(frames(body, aborter.signal)).then(response => response.json())]);
+      const body = { sessionId: binding.jarvisSessionId, frame: view.frame, turnId, mode: "handle", liveShareId: share.shareId };
+      const post = () => Promise.race([dropped, Promise.resolve(frames(body, aborter.signal)).then(async response => ({ status: response.status, answer: await response.json() }))]);
+      let { status, answer } = await post();
+      const delay = answer?.retryAfterMs;
+      if (status === 429 && answer?.code === "frame_rate_limited" && Number.isInteger(delay) && delay > 0 && delay <= maxRateWait) {
+        let stopWaiting;
+        try { await Promise.race([dropped, new Promise(resolve => { stopWaiting = after(delay, resolve); })]); } finally { stopWaiting(); }
+        if (!running()) throw new Error();
+        ({ answer } = await post());
+      }
       const visual = visualRef(view.source, turnId, answer);
-      if (!visual || aborter.signal.aborted || live() !== current || current.phase !== "live" || current.bound.get(view.source) !== share) throw new Error();
+      if (!visual || !running()) throw new Error();
       return visual;
     } catch {
       throw new Error(refusals.view);

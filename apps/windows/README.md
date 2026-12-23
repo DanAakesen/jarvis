@@ -307,7 +307,11 @@ a reconnect only an accepted receipt or History settles it, never a new id. The 
 reference lives in memory, so a restarted app sends the words as a new message. If the
 share is not ready yet, the preview cannot be read or the upload fails, nothing is sent
 and the draft stays
-under "View not included"; **Stop sharing** then lets Send go without the view. A server
+under "View not included"; **Stop sharing** then lets Send go without the view. A second
+typed message within the server's 3 s frame window is not lost: its
+`frame_rate_limited` answer is waited out and the same frame uploaded once more, unless
+Stop, a switch, a reconnect or End come first. A daily limit, an exhausted budget or an
+unanswered upload is never retried. A server
 without the capability gets the plain message. In a call that began with an origin, the
 message goes only while the host holds the surface or tab that was active at Send: main
 tells the host of a move before it sends the words and the frame. If you move while the frame

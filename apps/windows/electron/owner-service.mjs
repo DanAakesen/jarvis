@@ -203,7 +203,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     history:async()=>{const{method,path}=workspaceRequest("history",{limit:100});return(await ownerRequest(method,path)).json();},
     // One press by its own id, as the owner: a refusal comes back as a response, and the session token is only compared, never read.
     lookup:path=>ownerRequest("GET",path,undefined,undefined,[404,409,503]),
-    frames:(body,signal)=>ownerRequest("POST","/screen/frames",body,undefined,[],false,signal),
+    frames:(body,signal)=>ownerRequest("POST","/screen/frames",body,undefined,[429],false,signal),
     epoch:()=>session?.token??null,
   });
   let choices=[], selectedDisplay, displayUntil=0, selectionEpoch=0;
