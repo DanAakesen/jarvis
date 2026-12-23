@@ -51,6 +51,8 @@ struct VoiceStateLine: View {
     /// A tool runs: the moving wrench of a running tool in Chat stands in for the state's icon.
     var isWorking = false
     var isAnimated = true
+    /// The line lies on the live video: it gets a ground just around its words.
+    var isOnPicture = false
 
     @Environment(\.jarvisDesign) private var design
 
@@ -110,11 +112,27 @@ struct VoiceStateLine: View {
         .multilineTextAlignment(.center)
         .padding(.vertical, VoiceDesign.stateVerticalPadding)
         .padding(.horizontal, VoiceDesign.stateHorizontalPadding)
+        .modifier(VoiceTextGround(isOn: isOnPicture))
         // Reserved, comfortably spaced full-width row so Working / live state never collides with visuals or captions.
         .frame(maxWidth: .infinity, minHeight: VoiceDesign.stateRowMinHeight, alignment: .center)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.updatesFrequently)
         .accessibilityIdentifier("voice.state")
+    }
+}
+
+/// The ground under words that lie on the live video; nothing elsewhere.
+struct VoiceTextGround: ViewModifier {
+    let isOn: Bool
+    @Environment(\.jarvisTheme) private var theme
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isOn {
+            content.jarvisPictureGround(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
+        } else {
+            content
+        }
     }
 }
 
