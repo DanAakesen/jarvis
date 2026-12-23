@@ -17,8 +17,9 @@ import { VOICE_TOOL_ASK_JARVIS } from './tool-contract.js';
  *                  is a stale observation that was refused.
  *  - `spoke`       The model's first speech fragment after that answer. It is "model speech seen", never what was said or that Dan heard it.
  *  - `overlap`     Dan began talking while the model was talking, shared or not. `ranOnMs` is how long the model's speech went on from
- *                  there until its first break of `OVERLAP_BREAK_MS`, and `spokeMs` how much of Dan's speech fell inside it (a short
- *                  acknowledgement reads small). Both are places on the provider's transcript timeline, not what Dan's speaker played.
+ *                  there until its first break of `OVERLAP_BREAK_MS`, and `spokeMs` how much of Dan's speech fell before that break (a
+ *                  short acknowledgement reads small). Speech Dan had already begun when the model started is not counted, through his
+ *                  own first such break. Both are places on the provider's transcript timeline, not what Dan's speaker played.
  *                  Written when the session ends, because either side's fragments can arrive late.
  *
  * A `call` with no `result` never reached the tool's judgment (Dan's words were unavailable or unattributable, the arguments were
@@ -38,7 +39,19 @@ const OVERLAP_MAX_FRAGMENTS = 10_000;
 const OVERLAP_MAX_ROWS = 50;
 
 type Sharing = 'none' | LiveShareSource | 'both';
-interface Span { readonly start: number; readonly end: number }
+interface Span { readonly start: number; end: number }
+
+// Spans that overlap, or sit less than `gap` apart, become one, so a repeated or overlapping fragment counts once. A joined span keeps
+// the other fields of the earliest one.
+function joined<T extends Span>(spans: readonly T[], gap: number): T[] {
+  const result: T[] = [];
+  for (const span of [...spans].sort((a, b) => a.start - b.start)) {
+    const last = result.at(-1);
+    if (last && span.start < last.end + gap) last.end = Math.max(last.end, span.end);
+    else result.push({ ...span });
+  }
+  return result;
+}
 
 const SOURCES: readonly LiveShareSource[] = ['screen', 'camera'];
 const KNOWN_TOOLS: ReadonlySet<string> = new Set([VOICE_TOOL_ASK_JARVIS, LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]);
@@ -83,23 +96,24 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
     const now = SOURCES.filter(item => { try { return options.sharing(item); } catch { return false; } });
     return now.length === 2 ? 'both' : now[0] ?? 'none';
   };
+  // One pass over both timelines: a long call holds thousands of fragments.
   const reportOverlaps = () => {
-    const stretches: { start: number; end: number }[] = [];
-    for (const span of modelSpans.sort((a, b) => a.start - b.start)) {
-      const last = stretches.at(-1);
-      if (last && span.start - last.end < OVERLAP_BREAK_MS) last.end = Math.max(last.end, span.end);
-      else stretches.push({ start: span.start, end: span.end });
-    }
-    const said = danSpans.sort((a, b) => a.start - b.start);
+    const spoken = joined(danSpans, 0);
+    const utterances = joined(spoken, OVERLAP_BREAK_MS);
+    let utterance = 0;
+    let fragment = 0;
     let rows = 0;
-    for (const stretch of stretches) {
-      const during = said.filter(span => span.start > stretch.start && span.start < stretch.end);
-      const first = during[0];
-      if (!first) continue;
-      emit({
-        stage: 'overlap', sharing: first.sharing, ranOnMs: Math.round(stretch.end - first.start),
-        spokeMs: Math.round(during.reduce((total, span) => total + span.end - span.start, 0)),
-      });
+    for (const stretch of joined(modelSpans, OVERLAP_BREAK_MS)) {
+      // What Dan was already saying when the model began is not him interrupting it.
+      while (utterance < utterances.length && utterances[utterance]!.start <= stretch.start) utterance += 1;
+      const onset = utterances[utterance];
+      if (!onset || onset.start >= stretch.end) continue;
+      while (fragment < spoken.length && spoken[fragment]!.end <= onset.start) fragment += 1;
+      let spokeMs = 0;
+      for (let next = fragment; next < spoken.length && spoken[next]!.start < stretch.end; next += 1) {
+        spokeMs += Math.min(spoken[next]!.end, stretch.end) - spoken[next]!.start;
+      }
+      emit({ stage: 'overlap', sharing: onset.sharing, ranOnMs: Math.round(stretch.end - onset.start), spokeMs: Math.round(spokeMs) });
       if (++rows === OVERLAP_MAX_ROWS) break;
     }
     modelSpans = [];

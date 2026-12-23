@@ -6464,28 +6464,41 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
 
     // Whether the model stops when Dan talks over it, read from the provider's own transcript timeline. SIMULATED: every provider frame.
-    it('logs how long the model went on after Dan began talking over it, whatever order the fragments arrive in', async () => {
+    it('logs how long the model went on after Dan began talking over it, clipped to the overlap and whatever order fragments arrive in', async () => {
       const logs: string[] = [];
       const { service, device, sessionId } = await startTrialCall({ logs, shareCamera: true });
       const stages = () => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"')).map(line => JSON.parse(line) as Record<string, unknown>);
-      const say = (side: 'input' | 'output', start_ms: number, end_ms: number) =>
-        service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta: 'PRIVATE', start_ms, end_ms });
-      say('output', 1_000, 2_000);
-      say('output', 2_100, 4_000);
-      // His words arrive after the speech they overlapped, and the answer after a break is not part of it.
-      say('input', 1_500, 1_900);
-      say('input', 2_200, 2_400);
-      say('output', 4_800, 6_000);
-      // He talks once the model has finished: not an overlap.
-      say('input', 7_000, 7_500);
+      const say = (side: 'input' | 'output', spans: readonly (readonly [number, number])[]) => {
+        for (const [start_ms, end_ms] of spans) service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta: 'PRIVATE', start_ms, end_ms });
+      };
+      // The model's stretches, delivered out of order. A break of 800 ms splits the first from the answer after it.
+      say('output', [[40_000, 41_000], [2_100, 4_000], [20_000, 23_000], [10_000, 11_000], [1_000, 2_000], [30_000, 33_000], [4_800, 6_000]]);
+      // His words arrive after the speech they overlapped, also out of order.
+      say('input', [
+        // 100 ms over the end of the model, then three seconds on his own.
+        [10_900, 14_000],
+        // Already talking when the model began, and carrying on: not an interruption.
+        [20_400, 21_000], [19_500, 20_200],
+        // Carried over, then a new interruption after a break.
+        [31_000, 31_500], [29_800, 30_200],
+        // Two fragments that overlap each other and run past the model's end.
+        [40_700, 41_500], [40_500, 40_900],
+        // A repeated fragment and one inside another count once.
+        [2_200, 2_400], [1_500, 1_900], [2_200, 2_400], [1_700, 1_900],
+        // He talks once the model has finished.
+        [7_000, 7_500],
+      ]);
       // A share control answered after those frames shows the host has read them.
       const stop = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
       await device.waitFor(() => device.results.has(stop), 'the share stop result');
       expect(stages().filter(row => row.stage === 'overlap')).toEqual([]);
 
       device.control('jarvis.live.hangup');
-      await until(() => stages().some(row => row.stage === 'overlap'), 'the overlap record');
-      expect(stages().filter(row => row.stage === 'overlap')).toEqual([expect.objectContaining({ epoch: 1, sharing: 'camera', ranOnMs: 2_500, spokeMs: 600 })]);
+      await until(() => stages().some(row => row.stage === 'overlap'), 'the overlap records');
+      const rows = stages().filter(row => row.stage === 'overlap');
+      expect(rows.map(({ epoch, sharing, ranOnMs, spokeMs }) => ({ epoch, sharing, ranOnMs, spokeMs }))).toEqual(
+        [[2_500, 600], [100, 100], [2_000, 500], [500, 500]].map(([ranOnMs, spokeMs]) => ({ epoch: 1, sharing: 'camera', ranOnMs, spokeMs })),
+      );
       expect(logs.join('\n')).not.toContain('PRIVATE');
     });
   });
