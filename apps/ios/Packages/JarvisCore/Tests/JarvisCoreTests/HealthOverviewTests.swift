@@ -220,6 +220,46 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertEqual(Set(plain.keys), ["idempotencyKey", "occurredAt", "energyKcal"])
     }
 
+    func testMergedDayTotalsNeverUploadRawSamplesBesideThem() {
+        let day = JarvisHealthSyncWindow.calendar.startOfDay(for: Date(timeIntervalSince1970: 1_800_000_000))
+        func sample(_ id: String, _ metric: String, _ value: Double, total: Bool) -> JarvisHealthSample {
+            JarvisHealthSample(id: id, metric: metric, unit: "kcal", start: day, end: day.addingTimeInterval(3_600),
+                               value: value, aggregation: total ? .dailyTotal : nil)
+        }
+        let batch = JarvisHealthSyncBatch(
+            samples: [sample("raw-basal", "basal_energy_burned", 70, total: false),
+                      sample("basal-day", "basal_energy_burned", 0, total: true),
+                      sample("raw-active", "active_energy_burned", 30, total: false),
+                      sample("raw-heart", "heart_rate", 60, total: false)],
+            sleep: [], workouts: [], readTypes: ["basal_energy_burned"], deniedOrUnreadTypes: [],
+            windowStart: day, windowEnd: day.addingTimeInterval(3_600)
+        )
+        let sent = JarvisHealthSyncRequest.requests(for: batch, anchor: nil).flatMap(\.samples)
+        XCTAssertEqual(sent.map(\.id), ["basal-day", "raw-heart"])
+    }
+
+    func testForegroundEnergyRefreshSendsEachChangedDayTotal() {
+        let day = JarvisHealthSyncWindow.calendar.startOfDay(for: Date(timeIntervalSince1970: 1_800_000_000))
+        func total(_ metric: String, _ value: Double, at seconds: TimeInterval, start: Date? = nil) -> JarvisHealthSample {
+            JarvisHealthSample(id: "\(metric)-day", metric: metric, unit: "kcal", start: start ?? day,
+                               end: day.addingTimeInterval(seconds), value: value, aggregation: .dailyTotal)
+        }
+        var uploads = JarvisHealthDailyTotalUploads()
+        let first = [total("active_energy_burned", 0, at: 100), total("basal_energy_burned", 900, at: 100)]
+        XCTAssertEqual(uploads.pending(first, day: day), first, "zero is a total")
+        uploads.record(first)
+        XCTAssertEqual(uploads.pending(first, day: day), [], "unchanged totals are not sent again")
+        XCTAssertEqual(uploads.pending([], day: day), [], "a missing reading sends nothing, never zero")
+
+        let later = total("basal_energy_burned", 950, at: 200)
+        XCTAssertEqual(uploads.pending([first[0], later], day: day), [later], "the new total replaces the prior one")
+        uploads.record([later])
+        uploads.record([first[1]])
+        XCTAssertEqual(uploads.pending([later], day: day), [], "an older refresh cannot undo the newer total")
+        let yesterday = total("basal_energy_burned", 1_800, at: 0, start: day.addingTimeInterval(-86_400))
+        XCTAssertEqual(uploads.pending([yesterday], day: day), [])
+    }
+
     func testTodayEnergyUsesTheServerBudgetAndNeverGuessesAMissingPart() throws {
         let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(#"""
         {"localDate":"2026-12-11","kcal":{"restingKcal":1800,"activeKcal":500,"deficitKcal":300,"eatenKcal":2100,"allowanceKcal":2000}}

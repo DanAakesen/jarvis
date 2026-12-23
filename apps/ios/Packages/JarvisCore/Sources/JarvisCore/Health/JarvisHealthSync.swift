@@ -99,6 +99,40 @@ public enum JarvisHealthSyncState: Equatable, Sendable {
     case failed
 }
 
+/// Quantities Apple Health merges across iPhone and Watch. They are uploaded as one total per Copenhagen day,
+/// never as raw samples, which would count overlapping sources twice.
+public enum JarvisHealthDailyTotals {
+    public static let metrics: Set<String> = [
+        "step_count", "active_energy_burned", "basal_energy_burned", "apple_exercise_time",
+    ]
+
+    static func accepts(_ sample: JarvisHealthSample) -> Bool {
+        sample.aggregation == .dailyTotal || !metrics.contains(sample.metric)
+    }
+}
+
+/// Which day totals a foreground refresh still has to send. A metric without a reading is left alone; zero is a total.
+public struct JarvisHealthDailyTotalUploads: Sendable {
+    private var sent: [String: JarvisHealthSample] = [:]
+
+    public init() {}
+
+    public func pending(_ readings: [JarvisHealthSample], day: Date) -> [JarvisHealthSample] {
+        readings.filter { reading in
+            guard reading.aggregation == .dailyTotal, reading.start == day else { return false }
+            let previous = sent[reading.metric]
+            return previous?.id != reading.id || previous?.value != reading.value
+        }
+    }
+
+    public mutating func record(_ samples: [JarvisHealthSample]) {
+        // A slower, older refresh must not replace the newer total.
+        for sample in samples where sent[sample.metric].map({ $0.end > sample.end }) != true {
+            sent[sample.metric] = sample
+        }
+    }
+}
+
 /// The request body of `POST /health/sync`. Every sample carries its HealthKit UUID, so the backend can tell a
 /// repeat from new data. Keys are sorted and rows ordered, so identical data always encodes to identical bytes.
 public struct JarvisHealthSyncRequest: Equatable, Sendable {
@@ -123,7 +157,7 @@ public struct JarvisHealthSyncRequest: Equatable, Sendable {
     /// A long backlog can exceed the request limit overall without truncating or splitting a cumulative day.
     public static func requests(for batch: JarvisHealthSyncBatch, anchor: Date?) -> [JarvisHealthSyncRequest] {
         let calendar = JarvisHealthSyncWindow.calendar
-        let byMetric = Dictionary(grouping: batch.samples, by: \.metric)
+        let byMetric = Dictionary(grouping: batch.samples.filter(JarvisHealthDailyTotals.accepts), by: \.metric)
         var requests: [JarvisHealthSyncRequest] = []
         for metric in byMetric.keys.sorted() {
             let days = Dictionary(grouping: byMetric[metric] ?? []) { calendar.startOfDay(for: $0.start) }

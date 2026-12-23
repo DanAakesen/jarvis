@@ -17,7 +17,6 @@ struct JarvisHealthKitReader {
         (.distanceWalkingRunning, "walking_running_distance", .meterUnit(with: .kilo), "km"),
         (.distanceCycling, "cycling_distance", .meterUnit(with: .kilo), "km"),
         (.flightsClimbed, "flights_climbed", .count(), "count"),
-        (.basalEnergyBurned, "basal_energy_burned", .kilocalorie(), "kcal"),
         (.heartRate, "heart_rate", HKUnit.count().unitDivided(by: .minute()), "count/min"),
         (.restingHeartRate, "resting_heart_rate", HKUnit.count().unitDivided(by: .minute()), "count/min"),
         (.heartRateVariabilitySDNN, "heart_rate_variability", .secondUnit(with: .milli), "ms"),
@@ -53,6 +52,7 @@ struct JarvisHealthKitReader {
 
         for (identifier, name, unit, label) in [
             (HKQuantityTypeIdentifier.activeEnergyBurned, "active_energy_burned", HKUnit.kilocalorie(), "kcal"),
+            (.basalEnergyBurned, "basal_energy_burned", .kilocalorie(), "kcal"),
             (.appleExerciseTime, "apple_exercise_time", .minute(), "min"),
         ] {
             do {
@@ -257,28 +257,39 @@ final class JarvisHealthSyncModel: ObservableObject {
     private var inFlight: Task<JarvisHealthSyncState, Never>?
     private var scaleSync: Task<Bool, Error>?
     private var uploadedScaleIDs: Set<String> = []
-    private var uploadedActiveEnergy: JarvisHealthSample?
+    private var uploadedEnergy = JarvisHealthDailyTotalUploads()
 
-    /// Refresh the nutrition budget from an already permitted, merged day total.
-    /// This foreground read does not request permissions or advance the full sync anchor.
+    /// Refresh today's burned energy (active and resting) from already permitted, merged day totals, which the
+    /// calorie budget and burned figures use. This read asks for no permission and leaves the full sync anchor.
     func syncTodaysActiveEnergy(client: JarvisHealthClient, now: Date = Date()) async {
         guard HKHealthStore.isHealthDataAvailable() else { return }
         let start = JarvisHealthSyncWindow.calendar.startOfDay(for: now)
+        let logger = Logger(subsystem: "com.danaakesen.jarvis", category: "HealthSync")
+        let store = HKHealthStore()
+        var readings: [JarvisHealthSample] = []
+        for (identifier, metric) in [
+            (HKQuantityTypeIdentifier.activeEnergyBurned, "active_energy_burned"),
+            (.basalEnergyBurned, "basal_energy_burned"),
+        ] {
+            do {
+                readings += try await JarvisHealthKitActivitySource.dailySamples(store: store,
+                    identifier: identifier, metric: metric, unit: .kilocalorie(), unitName: "kcal", from: start, to: now)
+            } catch is CancellationError {
+                return
+            } catch let error as HKError where error.code == .errorAuthorizationNotDetermined || error.code == .errorAuthorizationDenied {
+            } catch {
+                logger.notice("Daily energy read failed. The next foreground visit will retry.")
+            }
+        }
+        let pending = uploadedEnergy.pending(readings, day: start)
+        guard !pending.isEmpty, !Task.isCancelled else { return }
         do {
-            let readings = try await JarvisHealthKitActivitySource.dailySamples(store: HKHealthStore(),
-                identifier: .activeEnergyBurned, metric: "active_energy_burned", unit: .kilocalorie(),
-                unitName: "kcal", from: start, to: now)
-            try Task.checkCancellation()
-            guard let sample = readings.first(where: { $0.start == start }) else { return }
-            if let previous = uploadedActiveEnergy, previous.id == sample.id, previous.value == sample.value { return }
-            try await client.send(JarvisHealthSyncRequest(anchor: nil, samples: [sample]))
-            if uploadedActiveEnergy.map({ $0.end > sample.end }) != true { uploadedActiveEnergy = sample }
+            try await client.send(JarvisHealthSyncRequest(anchor: nil, samples: pending))
+            uploadedEnergy.record(pending)
             await JarvisAppCache.invalidateAll(.health)
         } catch is CancellationError {
-        } catch let error as HKError where error.code == .errorAuthorizationNotDetermined || error.code == .errorAuthorizationDenied {
         } catch {
-            Logger(subsystem: "com.danaakesen.jarvis", category: "HealthSync")
-                .notice("Daily active energy refresh failed. The next foreground visit will retry.")
+            logger.notice("Daily energy refresh failed. The next foreground visit will retry.")
         }
     }
 
