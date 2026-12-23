@@ -10,7 +10,7 @@ import {
   type LiveSideTool,
   type LiveToolCall,
 } from './live-delegation.js';
-import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolOutput, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolOutput, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
 import { serializeAskJarvis } from './tool-policy.js';
 
 /*
@@ -206,6 +206,8 @@ export interface LiveSessionPort {
 }
 
 export interface LiveSidebandHandlers {
+  /** The broker's number for the provider session these handlers belong to; an orphan's close attaches without one. */
+  readonly epoch?: number;
   readonly event: (event: Record<string, unknown>) => void;
   /** The link ended without us closing it. `closeCode` is the WebSocket close code when there was one (1000 and 1001 are an orderly end, 1006 a lost connection). */
   readonly dropped: (reason: string, closeCode?: number) => void;
@@ -605,7 +607,9 @@ export type LiveOrphanClose =
   | { readonly sessionId: string; readonly status: 'closing' }
   | ({ readonly sessionId: string } & LiveOrphanOutcome);
 
-export interface LiveTransportOptions extends Pick<LiveDelegationAdapterOptions, 'continuation' | 'afterSupersede' | 'freeLaneOn' | 'stopRunningWork'> {
+export interface LiveTransportOptions extends Pick<LiveDelegationAdapterOptions, 'continuation' | 'afterSupersede' | 'freeLaneOn'> {
+  /** The adapter's `stopRunningWork`, with the epoch the lookup was made in: a later provider session may reuse its ids. */
+  readonly stopRunningWork?: (identity: VoiceToolIdentity, tool: string, epoch: number) => void;
   readonly grant: LiveCallGrant;
   readonly session: LiveSessionPort;
   readonly sideband: LiveSidebandPort;
@@ -1116,6 +1120,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   };
 
   const handlersFor = (epoch: Epoch, gen: number): LiveSidebandHandlers => ({
+    epoch: epoch.n,
     // A late or replaced link is ignored by generation, whatever it still says.
     event: event => { if (epoch.linkGen === gen) onFoundryEvent(epoch, event); },
     dropped: (_reason, closeCode) => {
@@ -1320,7 +1325,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       },
       ...(options.continuation ? { continuation: options.continuation } : {}),
       ...(options.afterSupersede ? { afterSupersede: options.afterSupersede } : {}),
-      ...(options.stopRunningWork ? { stopRunningWork: options.stopRunningWork } : {}),
+      ...(options.stopRunningWork ? { stopRunningWork: (identity: VoiceToolIdentity, tool: string) => options.stopRunningWork!(identity, tool, n) } : {}),
       ...(options.sideTools ? { sideTools: options.sideTools(n) } : {}),
       onError: error => options.onError?.(error, 'tool'),
     });
@@ -1413,7 +1418,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     state.release();
     if (dispatched) {
       try {
-        options.stopRunningWork?.({ callId: lookup.callId }, lookup.tool);
+        options.stopRunningWork?.({ callId: lookup.callId }, lookup.tool, lookup.epoch);
       } catch (error) {
         options.onError?.(error, 'tool');
       }

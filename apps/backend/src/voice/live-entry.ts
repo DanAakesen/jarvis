@@ -172,8 +172,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * and a lookup that share an id (across epochs, or a lookup first in one epoch) are each cancelled once, by their own identity.
  * The join's callback is the join owner's, and the entry is not an executor: it passes the exact identity (`{callId}` for a typed
  * lookup, the full provider identity for a provider call) and never a global cancel. Which turn that aborts is the join's executor
- * key, which this entry cannot see; in the consumer base (`16dc06243`) it is `delegationId ?? callId`, so a provider call and a lookup
- * that share a `callId` have different keys unless a provider `delegationId` equals a typed id, and a join that cannot tell them apart
+ * key, which this entry cannot see (it forwards the broker's epoch with the identity); the trial join keys a model's ask by epoch and
+ * delegation and a typed lookup by its call id, so a reused id is never another turn's key. A join that cannot tell two turns apart
  * must refuse rather than abort another turn. A stopped or cancelled turn is not a claim about the effect: the broker's receipt says
  * `unconfirmed` (dispatched) or `never_started`.
  * A turn that ignores its abort after the call was replaced, revoked or ended never starts its answer write (`grant_ended`): only a
@@ -247,11 +247,12 @@ LiveTransportOptions,
 | 'onOrphanSettled' | 'onError'
 > & {
   /**
-   * Every event this grant's Foundry sideband delivers, seen just before the broker reads it, for a join that must keep the provider's
-   * transcript of Dan's audio (the only record of his spoken words). Observation only: it cannot answer, stop or send, and a throw is
-   * logged and never reaches the broker. Orphan closes attach their own sideband and are not observed.
+   * Every event this grant's Foundry sideband delivers, seen just before the broker reads it, with the broker's epoch of the provider
+   * session it came from, for a join that must keep the provider's transcript of Dan's audio (the only record of his spoken words).
+   * Observation only: it cannot answer, stop or send, and a throw is logged and never reaches the broker. Orphan closes attach their
+   * own sideband and are not observed.
    */
-  readonly observeProvider?: (event: Readonly<Record<string, unknown>>) => void;
+  readonly observeProvider?: (event: Readonly<Record<string, unknown>>, epoch: number) => void;
   /**
    * Every lifecycle event of this grant's transport (share started, stopped or revoked, an epoch ended, the call ended), seen after
    * the host's own handling, for a join that keeps state tied to the shared source. Observation only: a throw is logged and goes no
@@ -1162,7 +1163,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // The call id's prefix is never enough: an id nothing of this grant backs is refused and cancels nothing. A provider call (it
         // names its delegation or response) is the delegation adapter's own: it passes through whatever the call id is, and never reads
         // or marks a typed record, so a provider call and a lookup that share a call id are each cancelled once, by their own identity.
-        function guardTypedStop(cancel: NonNullable<LiveEntryBindings['stopRunningWork']>): (identity: VoiceToolIdentity, tool: string) => void {
+        function guardTypedStop(cancel: NonNullable<LiveEntryBindings['stopRunningWork']>): NonNullable<LiveEntryBindings['stopRunningWork']> {
           const refusal = (turn: TypedTurn, identity: VoiceToolIdentity, tool: string): string | undefined => {
             if (tool !== VOICE_TOOL_ASK_JARVIS) return 'not_ask_jarvis';
             if (turn.cancelled) return 'repeated';
@@ -1174,14 +1175,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             if (!lookup || lookup.epoch !== turn.epoch || lookup.tool !== tool || !lookup.dispatched || lookup.outcome !== 'stopped') return 'lookup_mismatch';
             return undefined;
           };
-          return (identity, tool) => {
+          return (identity, tool, epoch) => {
             if (identity.delegationId !== undefined || identity.responseId !== undefined) {
-              cancel(identity, tool);
+              cancel(identity, tool, epoch);
               return;
             }
             const turn = typedTurns.get(identity.callId);
             if (!turn) {
-              if (!identity.callId.startsWith(TYPED_CALL_PREFIX)) cancel(identity, tool);
+              if (!identity.callId.startsWith(TYPED_CALL_PREFIX)) cancel(identity, tool, epoch);
               else refuseTypedStop('unknown_turn');
               return;
             }
@@ -1192,7 +1193,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             }
             turn.cancelled = true;
             log.info({ outcome: 'forwarded' }, 'voice.live_entry.typed_stop');
-            cancel(identity, tool);
+            cancel(identity, tool, epoch);
           };
         }
         const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, ...transportBindings } = bindings;
@@ -1205,7 +1206,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             ...handlers,
             event: event => {
               if (observeProvider) {
-                try { observeProvider(event); } catch (error) { log.warn({ where: 'observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+                // The broker names the epoch on every session it attaches; only an orphan's close, which is not this port, has none.
+                try { observeProvider(event, handlers.epoch!); } catch (error) { log.warn({ where: 'observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
               }
               try { typed?.providerEvent(event); } catch (error) { log.warn({ where: 'typed_observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
               handlers.event(event);
