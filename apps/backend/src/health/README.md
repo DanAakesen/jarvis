@@ -32,7 +32,9 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   activity queries (`daily.health.workouts`) keep all retained activities.
 - Chat `health_summary` returns `thisWeek` (Monday to today) and `rolling7`
   (last 7 days) counts from the progress reader's matched synced and
-  Jarvis-logged sessions; they are null when that read fails. Calorie balance
+  Jarvis-logged sessions: `allSessions` is every session (`gymSessions`, `runs`,
+  `otherSessions`), and `workoutCount` stays gym plus runs, the goal figures.
+  All are null when that read fails. Calorie balance
   uses the food budget's daily energy rule over every metric page in the range,
   so an unmarked iPhone active or resting row is unknown, as in progress.
 - `GET` and `PATCH /health/training-targets` are Settings routes for the signed-in
