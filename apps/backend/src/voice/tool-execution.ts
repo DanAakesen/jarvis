@@ -3,7 +3,7 @@ import type { BackendModule } from '../modules.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { VisualContext } from '../core/visual-context.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer, type WindowsVoiceFastPathOptions } from '../core/reflex.js';
-import { pcUsedWindow, type PcTurn, type PcWindowUse } from '../pc/pc-tools.js';
+import { pcTurn as pcTurnScope, pcUsedWindow, type PcTurn, type PcWindowUse } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { IphoneVoiceVision } from './iphone-vision.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
@@ -100,6 +100,11 @@ function piUsed({ used, target }: PcTurn): PcWindowUse | null {
 // A window and its tab or document are only ever carried or replaced together.
 const controlOf = (sessionId: string, clientId: string, at: number, used: PcWindowUse | undefined) =>
   ({ sessionId, clientId, at, ...(used?.windowId ? { window: used } : {}) });
+
+/** What a follow-up's PC input is held to, whether PI or the direct control performs it. */
+const heldTo = (previous: ReturnType<typeof controlOf> | undefined): PcTurn | undefined =>
+  previous?.window?.windowId
+    ? { target: { ...previous.window, windowId: previous.window.windowId, carried: true } } : undefined;
 
 export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor {
   const { app, request: ownerRequest, log, clock, language, ownerId, piTurns } = host;
@@ -227,7 +232,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const used: PcWindowUse = {};
       const { reflexClassifier } = app;
       const windowsOrigin = request.windowsOrigin;
-      const fastPath = await pcUsedWindow.run(used, () => startWindowsVoiceFastPath(
+      const start = () => startWindowsVoiceFastPath(
         ownerRequest,
         reflexClassifier,
         request.text,
@@ -235,7 +240,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         windowsOrigin,
         signal,
         options,
-      ));
+      );
+      const held = heldTo(previous);
+      const fastPath = await pcUsedWindow.run(used, () => held ? pcTurnScope.run(held, start) : start());
       if (!run.isCurrent()) {
         // Dan talking over the result does not undo what the PC already did.
         if (used.windowId) rememberControl(controlOf(request.sessionId, clientId, clock.now(), used));
@@ -397,8 +404,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       piRunStarted = true;
       // Whichever tool Dan's words came through, PI's screen actions stay on the window he was last using, unless PI opens another itself.
       const previous = windowsOrigin ? previousControl(request.sessionId, windowsOrigin.clientId) : undefined;
-      const pcTurn: PcTurn = previous?.window?.windowId
-        ? { target: { ...previous.window, windowId: previous.window.windowId, carried: true } } : {};
+      const pcTurn: PcTurn = heldTo(previous) ?? {};
       const pcRun = windowsOrigin ? { sessionId: request.sessionId, clientId: windowsOrigin.clientId, pcTurn } : undefined;
       // Access Dan took back also ends what he was referring to.
       if (dispatchOrigin && !windowsOrigin) rememberControl(undefined);

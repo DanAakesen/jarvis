@@ -7136,13 +7136,14 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pc.mode = 'healthy';
       call(3, 9_000, 'Click the File menu.');
       await until(() => choose !== undefined, 'the step choice');
-      expect(pc.commands.map(({ command }) => command)).toEqual(['open_app', 'open_app', 'active_window', 'uia_snapshot']);
+      // The stopped open proved no window, so the click is held to Spotify's and reads it without asking what is in front.
+      expect(pc.commands.map(({ command }) => command)).toEqual(['open_app', 'open_app', 'uia_snapshot']);
       const stopAct = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
       await device.waitFor(() => device.results.has(stopAct), 'the second stop result');
       expect(device.results.get(stopAct)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-3'] } });
       choose!({ operation: 'click', confidence: 0.99, targetIndex: 1 });
       await quiet();
-      expect(pc.commands).toHaveLength(4);
+      expect(pc.commands).toHaveLength(3);
 
       expect(commands).toEqual([]);
       expect(provider.runs).toEqual([]);
@@ -7289,9 +7290,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
 
     it.each([
-      ['the same tab', false, ['milk', 'eggs']],
-      ['another tab of that window', true, ['milk']],
-    ])('types a spoken follow-up only into the Chrome tab PI worked in, with %s in front', async (_name, switched, typed) => {
+      ['PI', 'the same tab', false, ['milk', 'eggs']],
+      ['PI', 'another tab of that window', true, ['milk']],
+      ['the quick control', 'the same tab', false, ['milk', 'eggs']],
+      ['the quick control', 'another tab of that window', true, ['milk']],
+    ])('types a spoken follow-up handled by %s only into the Chrome tab PI worked in, with %s in front', async (by, _name, switched, typed) => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
       const { app, service, store, provider, sessionId } = await startTrialCall({
@@ -7303,12 +7306,19 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         pcTools: { pcActPlanner: { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length === 0
           ? { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 }
           : { operation: 'done', confidence: 1 } } },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            const found = targets.find(({ choice }) => choice === 'pc_app_act');
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: found ? { ...found, arguments: { ...found.arguments, goal: text } } : null };
+          },
+        },
       });
       store.store.getHistory = async () => ({ messages: store.messages }) as never;
-      const say = (turn: number, offset: number, words: string) => {
+      const say = (turn: number, offset: number, words: string, name = 'ask_jarvis') => {
         service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
         service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
-        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'ask_jarvis', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name, arguments: '{"request":"model paraphrase"}' } } });
         service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
       };
       const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
@@ -7329,6 +7339,14 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       if (switched) {
         pc.tabs[0]!.focused = false;
         pc.tabs[1]!.focused = true;
+      }
+      if (by === 'the quick control') {
+        say(2, 5_000, 'Now type "eggs" there too.', 'control_windows');
+        await until(() => outputs().length === 2, 'the command receipt');
+        expect(JSON.parse((outputs()[1]!.item as { output: string }).output)).toMatchObject({ status: switched ? 'refused' : 'completed' });
+        expect(pc.typed).toEqual(typed);
+        expect(provider.runs).toHaveLength(1);
+        return;
       }
       say(2, 5_000, 'Now type "eggs" there too.');
       await until(() => provider.runs.length === 2, 'the follow-up');
