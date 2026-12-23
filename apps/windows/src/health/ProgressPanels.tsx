@@ -144,7 +144,7 @@ function DailyHabits({ query, onDay }: { query: ProgressQuery; onDay: (day: stri
           : <p className="jv-sub">No {chosen.name.toLowerCase()} recorded {view.inPeriod}.</p>}</div>
         <dl className="jv-hp-eaten">
           <div><dt>Calories eaten</dt><dd>{eaten.total === null ? "–" : whole(eaten.total) + " kcal"}<small>{eaten.recordedDays} of {data.current.days} days logged</small></dd></div>
-          <div><dt>Budget on logged days</dt><dd>{logged.budgetKcal === null ? "–" : whole(logged.budgetKcal) + " kcal"}{logged.days !== eaten.recordedDays && <small>{logged.days} logged days have a budget</small>}</dd></div>
+          <div><dt>Budget on logged days</dt><dd>{logged.budgetKcal === null ? "–" : whole(logged.budgetKcal) + " kcal"}{logged.days !== eaten.recordedDays && <small>{logged.days} logged days have a budget{logged.eatenKcal !== null && "; " + whole(logged.eatenKcal) + " kcal eaten on them"}</small>}</dd></div>
           <div><dt>Left after deficit goal</dt><dd>{logged.leftKcal === null ? "–" : signed(logged.leftKcal, whole) + " kcal"}</dd></div>
         </dl>
       </>}
