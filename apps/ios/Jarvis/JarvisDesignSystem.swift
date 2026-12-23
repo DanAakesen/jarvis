@@ -620,8 +620,9 @@ extension EnvironmentValues {
 }
 
 /// The ground of a panel floating above the page (a bar, the dock, a toast): `color` (else `surfaceRaised`), or over
-/// a personal backdrop the same crop as the page behind the panel, tinted like an in-page surface. It is opaque either
-/// way, so the caller's opacity alone decides how much of the scrolling content shows through.
+/// a personal backdrop the same crop as the page behind the panel, tinted like a card (`color`, else `surface`). The
+/// lighter `surfaceRaised` there would wash the backdrop out: over black it looks like an unchanged dotted-page card.
+/// It is opaque either way, so the caller's opacity alone decides how much of the scrolling content shows through.
 struct JarvisFloatingFill<S: Shape>: View {
     let shape: S
     var color: Color?
@@ -631,7 +632,6 @@ struct JarvisFloatingFill<S: Shape>: View {
     @Environment(\.jarvisSurfaceOpacity) private var surfaceOpacity
 
     var body: some View {
-        let base = color ?? design.palette.surfaceRaised
         if showsBackdrop, !floatsOverPicture {
             ZStack {
                 GeometryReader { proxy in
@@ -639,12 +639,12 @@ struct JarvisFloatingFill<S: Shape>: View {
                 }
                 .clipShape(shape)
                 .allowsHitTesting(false)
-                shape.fill(base.opacity(surfaceOpacity))
+                shape.fill((color ?? design.palette.surface).opacity(surfaceOpacity))
             }
             .compositingGroup()
             .accessibilityHidden(true)
         } else {
-            shape.fill(base)
+            shape.fill(color ?? design.palette.surfaceRaised)
         }
     }
 }

@@ -32,6 +32,9 @@ class DesignGuardTests(unittest.TestCase):
             ("JarvisChatScreen.swift", "private var nowBar", "JarvisFloatingFill("),
             # Over live video the ground stays plain: a wallpaper crop would cut a hole in the picture.
             ("JarvisDesignSystem.swift", "struct JarvisFloatingFill", "!floatsOverPicture"),
+            # Over a backdrop the ground mixes like a card: surfaceRaised there washes the backdrop out.
+            ("JarvisDesignSystem.swift", "struct JarvisFloatingFill",
+             "(color ?? design.palette.surface).opacity(surfaceOpacity)"),
             ("VoiceControlViews.swift", "struct VoiceFooter", r".environment(\.jarvisFloatsOverPicture, isOnPicture)"),
         ):
             with self.subTest(panel=start):
