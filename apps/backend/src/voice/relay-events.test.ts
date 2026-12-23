@@ -1783,7 +1783,10 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         { async *stream(input) {
           inputs.push(input);
           // As pc_open does with the window it put in front.
-          if (inputs.length === 1 && input.pcTurn) input.pcTurn.target = { windowId: 'w-1' };
+          if (inputs.length === 1 && input.pcTurn) {
+            input.pcTurn.used = { windowId: 'w-1' };
+            input.pcTurn.target = { windowId: 'w-1' };
+          }
           yield 'Typed hello in Notepad.';
         } },
         undefined,

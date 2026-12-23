@@ -3,7 +3,7 @@ import type { BackendModule } from '../modules.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { VisualContext } from '../core/visual-context.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer, type WindowsVoiceFastPathOptions } from '../core/reflex.js';
-import { pcUsedWindow, type PcTurn } from '../pc/pc-tools.js';
+import { pcUsedWindow, type PcTurn, type PcWindowUse } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { IphoneVoiceVision } from './iphone-vision.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
@@ -84,21 +84,21 @@ const abandoned = { kind: 'abandoned' } as const;
 // A spoken correction follows its result closely; later words Decision cannot place keep their ordinary spoken refusal.
 export const followUpWindowMs = 2 * 60_000;
 
-// The window a PC tool last worked in, with whatever else the PC records to identify what was in it.
-type PcUse = NonNullable<ReturnType<typeof pcUsedWindow.getStore>>;
-/** A PI turn on Dan's PC: the target Voice handed in, and the turn its PC tools write their own to. */
-type PiPcRun = { readonly sessionId: string; readonly clientId: string; readonly pcTurn: PcTurn; readonly handed: PcTurn['target'] };
+/** A PI turn on Dan's PC, and the turn its PC tools write what they are on to. */
+type PiPcRun = { readonly sessionId: string; readonly clientId: string; readonly pcTurn: PcTurn };
 
 /**
- * What PI's PC tools have worked in so far, or null when they named nothing. A tool that does replaces the turn's target, so the
- * one handed in still being there means PI used no window. An empty result means it moved to one that cannot be named.
+ * What PI's PC tools leave the turn on, or null when none of them ran. The latest call's own proof wins; one that proves nothing,
+ * as a refused call does, leaves the window the turn is held to, so a follow-up cannot drift to another.
  */
-function piUsed({ pcTurn: { target }, handed }: PiPcRun): PcUse | null {
-  if (target === handed) return null;
+function piUsed({ used, target }: PcTurn): PcWindowUse | null {
+  if (!used) return null;
+  if (used.windowId) return used;
   return target && 'windowId' in target ? target : {};
 }
 
-const controlOf = (sessionId: string, clientId: string, at: number, used: PcUse | undefined) =>
+// A window and its tab or document are only ever carried or replaced together.
+const controlOf = (sessionId: string, clientId: string, at: number, used: PcWindowUse | undefined) =>
   ({ sessionId, clientId, at, ...(used?.windowId ? { window: used } : {}) });
 
 export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor {
@@ -120,7 +120,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     runningPi = undefined;
   };
   const previousControl = (sessionId: string, clientId: string): typeof lastControl => {
-    const running = runningPi?.sessionId === sessionId && runningPi.clientId === clientId ? piUsed(runningPi) : null;
+    const running = runningPi?.sessionId === sessionId && runningPi.clientId === clientId ? piUsed(runningPi.pcTurn) : null;
     if (running) return controlOf(sessionId, clientId, clock.now(), running);
     return lastControl && lastControl.sessionId === sessionId && lastControl.clientId === clientId &&
       clock.now() - lastControl.at <= followUpWindowMs ? lastControl : undefined;
@@ -224,7 +224,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
         ...(previous ? { followUp: true as const } : {}),
       };
-      const used: PcUse = {};
+      const used: PcWindowUse = {};
       const { reflexClassifier } = app;
       const windowsOrigin = request.windowsOrigin;
       const fastPath = await pcUsedWindow.run(used, () => startWindowsVoiceFastPath(
@@ -399,8 +399,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const previous = windowsOrigin ? previousControl(request.sessionId, windowsOrigin.clientId) : undefined;
       const pcTurn: PcTurn = previous?.window?.windowId
         ? { target: { ...previous.window, windowId: previous.window.windowId, carried: true } } : {};
-      const pcRun = windowsOrigin
-        ? { sessionId: request.sessionId, clientId: windowsOrigin.clientId, pcTurn, handed: pcTurn.target } : undefined;
+      const pcRun = windowsOrigin ? { sessionId: request.sessionId, clientId: windowsOrigin.clientId, pcTurn } : undefined;
       // Access Dan took back also ends what he was referring to.
       if (dispatchOrigin && !windowsOrigin) rememberControl(undefined);
       else if (pcRun) {
@@ -438,9 +437,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // PI's turn is what the next follow-up refers to, unless a later request has taken its place.
       if (pcRun && runningPi === pcRun) {
         if (result.outcome !== 'ok' || windowsOrigin?.held?.() === false) rememberControl(undefined);
-        // Dan can correct whatever PI just did or asked, but only a window its tools worked in stays pinned. Not every PC tool
-        // names one (the browser tools do not), so naming none does not mean PI left the PC alone.
-        else rememberControl(controlOf(pcRun.sessionId, pcRun.clientId, clock.now(), piUsed(pcRun) ?? undefined));
+        // Dan can correct whatever PI just did or asked, even when no window stays pinned.
+        else rememberControl(controlOf(pcRun.sessionId, pcRun.clientId, clock.now(), piUsed(pcRun.pcTurn) ?? undefined));
       }
       let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
       if (draftCommitToken) {

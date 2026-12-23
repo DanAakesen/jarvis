@@ -320,7 +320,10 @@ describe('Voice tool execution boundary', () => {
     fx.host.piTurns.run = async (turn) => {
       fx.piRuns.push(turn);
       // As pc_act does after working in the window it was handed.
-      if (turn.pcTurn?.target) turn.pcTurn.target = { windowId: 'w-1', carried: true };
+      if (turn.pcTurn?.target) {
+        turn.pcTurn.used = { windowId: 'w-1' };
+        turn.pcTurn.target = { windowId: 'w-1', carried: true };
+      }
       return piOutcome;
     };
     const speak = speaker(fx);
@@ -342,7 +345,7 @@ describe('Voice tool execution boundary', () => {
     expect(fx.piRuns.map((turn) => turn.pcTurn?.target)).toEqual([held, held, held, undefined]);
   });
 
-  /** Speaks to either tool in one Voice session, with a PI whose PC tools replace the turn's target as `pc_open` and `pc_act` do. */
+  /** Speaks to either tool in one Voice session, with a PI whose PC tools write to the turn as the real ones do. */
   function conversation(fx: Fixture) {
     const executor = handOffToPi(createVoiceToolExecutor(fx.host));
     type Pc = NonNullable<PiVoiceTurn['pcTurn']>;
@@ -386,7 +389,9 @@ describe('Voice tool execution boundary', () => {
       pi(tools: (pc: Pc) => Promise<PiVoiceTurnResult> | PiVoiceTurnResult) { pi = tools; },
     };
   }
+  // As pc_open and pc_act do: note what this latest call proved and, when it opened or acted, replace the turn's target.
   const uses = (windowId?: string) => (pc: NonNullable<PiVoiceTurn['pcTurn']>) => {
+    pc.used = windowId ? { windowId } : {};
     pc.target = windowId ? { windowId } : { unnamed: true };
     return okTurn;
   };
@@ -418,7 +423,7 @@ describe('Voice tool execution boundary', () => {
     const say = conversation(fx);
     const tab = { windowId: 'chrome', document: { tabId: 'tab-1', url: 'https://example.com/' } };
 
-    await say.ask((pc) => { pc.target = { ...tab }; return okTurn; });
+    await say.ask((pc) => { pc.used = { ...tab }; pc.target = { ...tab }; return okTurn; });
     say.pi(uses('chrome'));
     expect(await say.control(correction)).toBe(true);
     expect(fx.piRuns.at(-1)!.pcTurn!.target).toMatchObject({ windowId: 'chrome' });
@@ -436,8 +441,8 @@ describe('Voice tool execution boundary', () => {
     fx.host.clock = { now: () => now } as VoiceToolHost['clock'];
     const say = conversation(fx);
 
-    // As a first action through PI's browser tools does, which name no window.
-    await say.ask();
+    // As a first action through PI's browser tools does, which prove no window.
+    await say.ask((pc) => { pc.used = {}; return okTurn; });
     expect(await say.control(correction)).toBe(true);
     await say.control(completed, 'notepad');
     // Something unrelated, such as the calendar.
@@ -451,6 +456,26 @@ describe('Voice tool execution boundary', () => {
 
     // The page PI opened last names no window either, so the Notepad window is not held on.
     expect(say.windows).toEqual([undefined, undefined, 'notepad', undefined, 'notepad', undefined, undefined]);
+  });
+
+  it('carries the window and document PI\'s latest PC call proved, and keeps them when it proves nothing', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+    const held = () => fx.piRuns.at(-1)!.pcTurn!.target;
+    const tab = { windowId: 'chrome', document: { tabId: 'tab-2', url: 'https://example.com/' } };
+
+    await say.control(completed, 'notepad');
+    // As a refused pc_act leaves the turn, for instance after Dan changed tabs.
+    await say.ask((pc) => { pc.used = {}; return okTurn; });
+    await say.control(correction);
+    expect(held()).toEqual({ windowId: 'notepad', document: { title: 'notepad' }, carried: true });
+    // As pc_active_window does: it proves another window and leaves the target alone.
+    await say.ask((pc) => { pc.used = { ...tab }; return okTurn; });
+    await say.ask((pc) => { pc.used = { windowId: 'calculator' }; return okTurn; });
+    expect(held()).toEqual({ ...tab, carried: true });
+    // A window proved without a document never borrows the earlier one.
+    await say.ask();
+    expect(held()).toEqual({ windowId: 'calculator', carried: true });
   });
 
   it('forgets the window when access is revoked or PI fails, and never gives it to another computer or session', async () => {
@@ -481,7 +506,7 @@ describe('Voice tool execution boundary', () => {
     await say.control(completed, 'notepad');
 
     say.pi((pc) => {
-      pc.target = { windowId: 'chrome' };
+      uses('chrome')(pc);
       return new Promise((resolve) => { finish = resolve; });
     });
     const running = say.say(VOICE_TOOL_ASK_JARVIS, {});
