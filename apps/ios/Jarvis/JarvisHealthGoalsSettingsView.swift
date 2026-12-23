@@ -1,8 +1,8 @@
 import JarvisCore
 import SwiftUI
 
-/// Sleep, calorie, carb and fat goals for Home and Health. The sleep goal is shared through the server when it offers
-/// one; the others are stored on this device. Protein uses the server target.
+/// Sleep, carb and fat goals for Home and Health. The sleep goal is shared through the server when it offers one;
+/// carbs and fat are stored on this device. Calories and protein come from the nutrition targets.
 struct JarvisHealthGoalsSettingsView: View {
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
@@ -13,7 +13,8 @@ struct JarvisHealthGoalsSettingsView: View {
     @State private var original = JarvisHealthGoals.load()
     @State private var sleep = ""
     @State private var sleepBaseline = ""
-    @State private var kcal = ""
+    /// The server does not offer a shared sleep goal yet, which is not the same as none being set.
+    @State private var sleepUnshared = false
     @State private var carbs = ""
     @State private var fat = ""
     @State private var saving = false
@@ -34,7 +35,7 @@ struct JarvisHealthGoalsSettingsView: View {
     /// An empty field means no goal; nil while a field holds something that is not a usable number.
     private var edited: JarvisHealthGoals? {
         let fields: [(String, Double, Bool)] = [
-            (sleep, 24, true), (kcal, 20_000, false), (carbs, 2_000, false), (fat, 2_000, false),
+            (sleep, 24, true), (carbs, 2_000, false), (fat, 2_000, false),
         ]
         guard fields.allSatisfy({ text, maximum, allowsZero in
             text.trimmingCharacters(in: .whitespaces).isEmpty
@@ -42,7 +43,7 @@ struct JarvisHealthGoalsSettingsView: View {
         }) else { return nil }
         return JarvisHealthGoals(
             sleepHours: Self.parseSleep(sleep),
-            kcal: Self.parse(kcal, maximum: 20_000),
+            kcal: original.kcal,
             carbsGrams: Self.parse(carbs, maximum: 2_000),
             fatGrams: Self.parse(fat, maximum: 2_000)
         )
@@ -64,7 +65,11 @@ struct JarvisHealthGoalsSettingsView: View {
             }
             field(.sleepGoal, text: $sleep, id: "health.goal.sleep")
                 .disabled(readOnly)
-            field(.goalKcal, text: $kcal, id: "health.goal.kcal")
+            if sleepUnshared {
+                Text(copy(.sleepNotShared))
+                    .font(JarvisFont.font(.bodySmall))
+                    .foregroundStyle(JarvisTextTone.secondary.style)
+            }
             field(.goalCarbs, text: $carbs, id: "health.goal.carbs")
             field(.goalFat, text: $fat, id: "health.goal.fat")
         }
@@ -84,7 +89,6 @@ struct JarvisHealthGoalsSettingsView: View {
         original = JarvisHealthGoals.load()
         sleep = Self.text(original.sleepHours)
         sleepBaseline = sleep
-        kcal = Self.text(original.kcal)
         carbs = Self.text(original.carbsGrams)
         fat = Self.text(original.fatGrams)
         error = nil
@@ -96,11 +100,14 @@ struct JarvisHealthGoalsSettingsView: View {
             guard !Task.isCancelled else { return }
             switch update {
             case .cached(let value, _), .fresh(let value):
+                sleepUnshared = false
                 show(value.targets.sleepHours)
             case .refreshing: break
             case .failed(let failure, _):
                 // An older server shares no sleep goal; the one on this device still applies.
-                if (failure as? JarvisSettingsClientError) != .notFound {
+                if (failure as? JarvisSettingsClientError) == .notFound {
+                    sleepUnshared = true
+                } else {
                     error = copy(.loadFailed)
                     onFailure(failure)
                 }
@@ -140,6 +147,10 @@ struct JarvisHealthGoalsSettingsView: View {
             }
         } catch JarvisSettingsClientError.notFound {
             // An older server: keep the goal on this device until it can be shared.
+        } catch JarvisSettingsClientError.httpStatus(400) {
+            // The value is already in range, so the server refuses because it has no coach profile to hold it.
+            error = copy(.sleepNeedsProfile)
+            return
         } catch {
             self.error = copy(.saveFailed)
             onFailure(error)
@@ -156,6 +167,7 @@ struct JarvisHealthGoalsSettingsView: View {
 
     private static func text(_ value: Double?) -> String {
         guard let value else { return "" }
-        return value == value.rounded() ? String(Int(value)) : String(value)
+        if value == value.rounded() { return String(Int(value)) }
+        return String(value).replacingOccurrences(of: ".", with: Locale.current.decimalSeparator ?? ".")
     }
 }

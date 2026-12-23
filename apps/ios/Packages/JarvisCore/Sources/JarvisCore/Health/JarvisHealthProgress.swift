@@ -28,6 +28,8 @@ public struct JarvisHealthProgress: Codable, Equatable, Sendable {
     }
     public struct TodayBudget: Codable, Equatable, Sendable {
         public let protein: Protein
+        /// Missing from an older server.
+        public let kcal: JarvisTodayNutritionBudget.Calories?
     }
     public struct Targets: Codable, Equatable, Sendable {
         public let proteinGrams: Double?
@@ -117,6 +119,16 @@ public struct JarvisDailyEnergy: Equatable, Sendable {
     public let budget: Double?
     public let eaten: Double?
     public let left: Double?
+
+    /// Today's calorie budget from progress, the same read as the burned figures. The nutrition budget read stands
+    /// in when progress has none, or when only the budget read is current.
+    public static func calories(
+        progress: JarvisHealthProgress?, progressFailed: Bool, budget: JarvisTodayNutritionBudget?, today: String
+    ) -> JarvisTodayNutritionBudget.Calories? {
+        let fromProgress = progress?.date == today ? progress?.todayBudget.kcal : nil
+        let fromBudget = budget?.localDate == today ? budget?.kcal : nil
+        return progressFailed ? fromBudget ?? fromProgress : fromProgress ?? fromBudget
+    }
 
     public init(calories: JarvisTodayNutritionBudget.Calories?, burn: JarvisHealthProgress.TodayBurn?) {
         restingBurned = burn?.restingKcal

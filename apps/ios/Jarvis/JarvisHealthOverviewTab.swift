@@ -36,7 +36,7 @@ struct JarvisHealthOverviewTab: View {
     // MARK: Figures
 
     private var energy: JarvisDailyEnergy {
-        JarvisDailyEnergy(calories: data.todayBudget?.kcal,
+        JarvisDailyEnergy(calories: snapshot.calories,
                           burn: data.progress.flatMap { $0.date == today ? $0.todayBurn : nil })
     }
 
@@ -165,11 +165,11 @@ struct JarvisHealthOverviewTab: View {
     private var todayCard: some View {
         let energy = energy
         return framed(JarvisPanel(title: "Today", accessory: { caption(format.day(today)) }) {
-            if data.todayBudget == nil && data.budgetFailure == nil && data.loading {
+            if snapshot.calories == nil && data.budgetFailure == nil && data.loading {
                 placeholder(height: theme.size.skeletonLineHeight * 3)
             } else {
                 burned(energy)
-                if data.todayBudget == nil && data.budgetFailure != nil { couldNotLoad }
+                if snapshot.calories == nil && data.budgetFailure != nil { couldNotLoad }
                 calories(energy)
                 proteinRows
                 stepsAndSleep
@@ -289,7 +289,7 @@ struct JarvisHealthOverviewTab: View {
     }
 
     @ViewBuilder private func budgetDisclosure(_ energy: JarvisDailyEnergy) -> some View {
-        if let resting = energy.restingTarget, let active = data.todayBudget?.kcal.activeKcal,
+        if let resting = energy.restingTarget, let active = energy.budgetActive,
            let budget = energy.budget {
             DisclosureGroup {
                 caption(budgetSentence(energy, resting: resting, active: active, budget: budget))

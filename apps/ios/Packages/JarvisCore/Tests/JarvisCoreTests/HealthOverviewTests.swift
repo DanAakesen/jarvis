@@ -284,6 +284,26 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertEqual(older.budgetActive, 500)
     }
 
+    func testTodayCalorieBudgetComesFromProgressAndFallsBackToTheBudgetRead() throws {
+        let progress = try JSONDecoder().decode(JarvisHealthProgress.self, from: Data(#"""
+        {"date":"2026-12-11","days":[],"previousDays":[],"summaries":{},
+         "todayBudget":{"kcal":{"state":"ready","reasons":[],"allowanceKcal":2100},
+                        "protein":{"targetGrams":null,"eatenKnownGrams":null,"unknownProteinMeals":0}},
+         "targets":{"proteinGrams":null,"steps":null,"sleepHours":null}}
+        """#.utf8))
+        let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(#"""
+        {"localDate":"2026-12-11","kcal":{"allowanceKcal":2000}}
+        """#.utf8))
+        func allowance(failed: Bool, _ budget: JarvisTodayNutritionBudget?, _ today: String = "2026-12-11") -> Double? {
+            JarvisDailyEnergy.calories(progress: progress, progressFailed: failed, budget: budget, today: today)?
+                .allowanceKcal
+        }
+        XCTAssertEqual(allowance(failed: false, budget), 2_100)
+        XCTAssertEqual(allowance(failed: true, budget), 2_000, "a current budget read beats stale progress")
+        XCTAssertEqual(allowance(failed: true, nil), 2_100)
+        XCTAssertNil(allowance(failed: false, budget, "2026-12-12"), "another day's figures are not today's")
+    }
+
     func testProteinFallsBackToLoadedMealsAndSaysWhenSomeAreUnknown() {
         let protein = JarvisDailyProtein(progress: nil, fallbackTarget: 130, fallbackMeals: [40, nil, 25])
         XCTAssertEqual(protein.eaten, 65)

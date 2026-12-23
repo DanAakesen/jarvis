@@ -45,6 +45,11 @@ struct JarvisHealthSnapshot {
     var client: JarvisHealthClient?
     var dashboardLoadID: UUID?
     var isRefreshing = false
+
+    var calories: JarvisTodayNutritionBudget.Calories? {
+        JarvisDailyEnergy.calories(progress: data.progress, progressFailed: data.progressFailed,
+                                   budget: data.todayBudget, today: today)
+    }
 }
 
 /// What the cards can ask the Health area to do. Every default does nothing, so a preview needs no wiring.

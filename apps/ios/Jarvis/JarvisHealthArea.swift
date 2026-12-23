@@ -37,6 +37,8 @@ struct JarvisHealthDashboardData {
     /// This week (body composition, protein and goals), the last 30 days (budget on logged days) and the weekly lines.
     /// Optional extras: a failed read leaves its values empty rather than raising the page notice.
     var progress: JarvisHealthProgress?
+    /// The last read of this week's progress failed, so `progress` may be older than the budget read.
+    var progressFailed = false
     var monthProgress: JarvisHealthProgress?
     var weekly: JarvisHealthWeeklyAssessment?
     var trainingTargetFailure: JarvisHealthFailure?
@@ -881,6 +883,7 @@ struct JarvisHealthArea: View {
         let results = await (week, month, weekly)
         guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
         if let value = results.0.value, value.date == day { dashboard?.progress = value }
+        dashboard?.progressFailed = results.0.failure != nil
         if let value = results.1.value, value.date == day { dashboard?.monthProgress = value }
         if let value = results.2.value { dashboard?.weekly = value }
     }

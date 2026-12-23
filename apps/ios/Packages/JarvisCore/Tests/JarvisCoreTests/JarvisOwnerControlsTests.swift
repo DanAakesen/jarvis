@@ -3596,24 +3596,30 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
     func testSharedSleepGoalIsReadAndSavedThroughTheSettingsClient() async throws {
         let transport = OwnerFakeTransport([
-            ("GET", "/api/health/sleep-target", 200, sleepJSON("7.25")),
-            ("PATCH", "/api/health/sleep-target", 200, sleepJSON("0")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("6.75")),
+            ("PATCH", "/api/health/sleep-target", 200, sleepJSON("7.5")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("null")),
             ("PATCH", "/api/health/sleep-target", 200, sleepJSON("8")),
             ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("PATCH", "/api/health/sleep-target", 400, Data(#"{"error":"no coach profile"}"#.utf8)),
         ])
         let client = JarvisSettingsClient(client: try makeClient(transport))
         let loaded = try await client.loadSleepTarget()
-        XCTAssertEqual(loaded.targets.sleepHours, 7.25)
-        let saved = try await client.saveSleepTarget(0)
-        XCTAssertEqual(saved.targets.sleepHours, 0, "zero is a goal")
-        for failing in [6.5, 6.5] {
+        XCTAssertEqual(loaded.targets.sleepHours, 6.75)
+        let saved = try await client.saveSleepTarget(7.5)
+        XCTAssertEqual(saved.targets.sleepHours, 7.5)
+        let unset = try await client.loadSleepTarget()
+        XCTAssertNil(unset.targets.sleepHours, "no goal set is an answer, not a missing route")
+        var refusals: [JarvisSettingsClientError?] = []
+        for hours in [6.5, 6.5, 0] {
             do {
-                try await client.saveSleepTarget(failing)
+                try await client.saveSleepTarget(hours)
                 XCTFail("a different or refused answer is not a save")
             } catch {
-                XCTAssertNotEqual(error as? JarvisSettingsClientError, .notFound)
+                refusals.append(error as? JarvisSettingsClientError)
             }
         }
+        XCTAssertEqual(refusals, [.invalidResponse, .unavailable, .httpStatus(400)], "none reads as a missing route")
         for invalid in [-1, 24.5, Double.nan] {
             do {
                 try await client.saveSleepTarget(invalid)
@@ -3621,9 +3627,9 @@ final class JarvisOwnerControlsTests: XCTestCase {
             } catch {}
         }
         let requests = await transport.requests
-        XCTAssertEqual(requests.count, 4)
+        XCTAssertEqual(requests.count, 6)
         let body = try XCTUnwrap(requests[1].body)
-        XCTAssertEqual(try JSONDecoder().decode([String: Double].self, from: body), ["sleepHours": 0])
+        XCTAssertEqual(try JSONDecoder().decode([String: Double].self, from: body), ["sleepHours": 7.5])
 
         let older = JarvisSettingsClient(client: try makeClient(OwnerFakeTransport([])))
         do {
@@ -3635,7 +3641,11 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     private func sleepJSON(_ hours: String) -> Data {
-        Data(#"{"targets":{"sleepHours":\#(hours)},"missing":[],"updatedAt":null}"#.utf8)
+        let missing = hours == "null" ? #"["sleepHours"]"# : "[]"
+        return Data("""
+        {"targets":{"sleepHours":\(hours)},"missing":\(missing),"updatedAt":null,
+         "bounds":{"sleepHours":{"label":"Sleep per night","unit":"h","min":0,"max":24}}}
+        """.utf8)
     }
 
     private func budgetJSON(cap: Double, revision: String) -> Data {

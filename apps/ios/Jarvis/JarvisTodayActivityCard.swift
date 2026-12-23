@@ -59,8 +59,9 @@ struct JarvisTodayActivityCard: View {
     // MARK: Energy
 
     private var energy: JarvisDailyEnergy {
-        let budget = model.energy.value.flatMap { $0.localDate == todayKey ? $0 : nil }
-        return JarvisDailyEnergy(calories: budget?.kcal, burn: progress?.todayBurn)
+        let calories = JarvisDailyEnergy.calories(progress: progress, progressFailed: model.progress.failure != nil,
+                                                  budget: model.energy.value, today: todayKey)
+        return JarvisDailyEnergy(calories: calories, burn: progress?.todayBurn)
     }
 
     private var burned: some View {
@@ -112,7 +113,8 @@ struct JarvisTodayActivityCard: View {
                 JarvisKeyValueRow(label: copy(.calorieEaten), value: number(energy.eaten))
             }
         }
-        .jarvisStale(model.energy.value != nil && model.energy.failure != nil)
+        .jarvisStale(model.energy.failure != nil
+                     && (model.progress.failure != nil || progress?.todayBudget.kcal == nil))
         .accessibilityIdentifier("today.activity.budget")
     }
 
