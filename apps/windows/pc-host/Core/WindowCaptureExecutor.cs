@@ -88,6 +88,8 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
 
     internal void InvalidateSnapshot() => _snapshot = null;
 
+    internal WindowIdentity? SnapshotIdentity => _snapshot?.Frame.Identity;
+
     public void ActAt(
         string snapshotId,
         int x,

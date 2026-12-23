@@ -122,6 +122,8 @@ public sealed class UiAutomationExecutor
 
     internal void InvalidateSnapshot() => _snapshot = null;
 
+    internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity;
+
     internal UiAutomationFreshness TryVerifyWindow(
         string snapshotId,
         CancellationToken cancellationToken,

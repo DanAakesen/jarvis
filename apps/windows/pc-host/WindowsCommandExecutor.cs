@@ -117,7 +117,10 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var windowId = arguments.TryGetProperty("windowId", out var id) ? id.GetString()! : null;
         if (windowId is not null && !_switcher.IsInFront(windowId)) throw new CommandRefusedException("not_found");
         var result = observe();
-        if (windowId is not null && !_switcher.IsInFront(windowId))
+        // The reading takes the front window itself, so another one can have been in front for just that moment.
+        var read = capture ? _windowCapture.SnapshotIdentity : _uiAutomation.SnapshotIdentity;
+        if (windowId is not null &&
+            (!_switcher.IsInFront(windowId) || read is { } bound && !_switcher.IsPartOf(windowId, bound)))
         {
             InvalidateSnapshots();
             throw new CommandRefusedException("not_found");
@@ -493,6 +496,22 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var segment = $" - {name} - ";
         return window => window.ProcessName == "code" &&
             $" - {window.Title.TrimStart('●', ' ')} - ".Contains(segment, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // A VS Code window showing exactly this path. A file or folder beside it can be called "<name> - …", and its
+    // title then carries this path as a part too.
+    private static Func<DesktopWindow, bool> CodeWindowShowing(string path)
+    {
+        var folder = Path.GetDirectoryName(path);
+        var prefix = Path.GetFileName(path) + " - ";
+        var longer = Directory.Exists(folder)
+            ? Directory.EnumerateFileSystemEntries(folder)
+                .Where(entry => Path.GetFileName(entry).StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .ToArray()
+            : [];
+        var names = CodeWindowNaming(path);
+        return window => names(window) &&
+            !longer.Any(other => window.Title.Contains(other, StringComparison.OrdinalIgnoreCase));
     }
 
     private static DesktopWindow? OnlyOne(IEnumerable<DesktopWindow> windows) =>
@@ -900,7 +919,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         bool windowIdentity, Func<Task> launch, CancellationToken cancellationToken)
     {
         var path = Path.TrimEndingDirectorySeparator(fullPath);
-        var proves = CodeWindowNaming(path);
+        var proves = CodeWindowShowing(path);
         var names = CodeWindowNaming(Path.GetFileName(path));
         var editors = switcher.Find(window => window.ProcessName == "code");
         var namesakes = editors.Where(names).Select(window => window.Identity).ToHashSet();
@@ -911,12 +930,15 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 OnlyOne(windows.Where(window => editors.Count == 1 || !namesakes.Contains(window.Identity))),
             launch, editors.Count == 0 ? AppTimeout : EditorTimeout, EditorSettle, cancellationToken)
             .ConfigureAwait(false);
-        var front = result.InFront ? switcher.FindById(result.WindowId!) : null;
-        if (switcher.Find(proves).Any(window => window.Identity == front))
+        var front = result.InFront && switcher.IsInFront(result.WindowId!) ? switcher.FindById(result.WindowId!) : null;
+        if (switcher.Find(proves).FirstOrDefault(window => window.Identity == front) is { } shown)
         {
             if (!windowIdentity) return new { opened = true };
-            // The id stands for this document in this window, not for whatever the window shows next.
-            if (switcher.RememberDocument(front!.Value, path, proves) is { } windowId)
+            // The id stands for this title, not for whatever the window shows next. Carrying the path is not
+            // enough later: "README.md - backup.md" carries "README.md".
+            var title = shown.Title.TrimStart('●', ' ');
+            if (switcher.RememberDocument(shown.Identity, path,
+                    window => window.Title.TrimStart('●', ' ') == title) is { } windowId)
                 return new { opened = true, windowId };
         }
         // An older backend rejects the unverified receipt, so to it an unconfirmed window is a failure.
@@ -952,6 +974,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         InvalidateSnapshots();
         var windowId = await _switcher.FocusAsync(window, cancellationToken).ConfigureAwait(false) ??
             throw new CommandRefusedException("failed");
+        // Raising the window can change what it shows.
+        if (requested is not null && _switcher.FindById(requested) is null)
+            throw new CommandRefusedException("not_found");
         // An id keeps its meaning: one for a document is not traded for one for the whole window.
         return windowIdentity ? new { activated = true, windowId = requested ?? windowId } : new { activated = true };
     }

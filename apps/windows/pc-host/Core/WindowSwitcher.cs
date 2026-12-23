@@ -63,7 +63,8 @@ public sealed class WindowSwitcher(IWindowSystem system)
     private Remembered Keep(WindowIdentity identity, string? document, Func<DesktopWindow, bool>? stillShows)
     {
         var entry = _remembered.Find(item => item.Identity == identity && item.Document == document) ??
-            new Remembered(identity, document, stillShows);
+            new Remembered(identity, document);
+        entry.StillShows = stillShows;
         _remembered.Remove(entry);
         _remembered.Add(entry);
         if (_remembered.Count > MaxRemembered) _remembered.RemoveAt(0);
@@ -92,6 +93,10 @@ public sealed class WindowSwitcher(IWindowSystem system)
 
     /// <summary>True while the remembered window, or a dialog of it, is in front.</summary>
     public bool IsInFront(string windowId) => FindById(windowId) is { } window && IsInFront(window.Handle);
+
+    /// <summary>True when this is the remembered window itself, or a dialog of it.</summary>
+    public bool IsPartOf(string windowId, WindowIdentity other) => FindById(windowId) is { } window &&
+        (other.Handle == window.Handle ? other == window : system.RootOwner(other.Handle) == window.Handle);
 
     /// <summary>
     /// Returns the window's id once it is in front, or null when Windows did not put it there. A handle that
@@ -230,12 +235,12 @@ public sealed class WindowSwitcher(IWindowSystem system)
     private bool IsStillOpen(Remembered entry) => system.Describe(entry.Identity.Handle) is { } window &&
         window.Identity == entry.Identity && entry.StillShows?.Invoke(window) != false;
 
-    private sealed class Remembered(WindowIdentity identity, string? document, Func<DesktopWindow, bool>? stillShows)
+    private sealed class Remembered(WindowIdentity identity, string? document)
     {
         public string Id { get; } = Guid.NewGuid().ToString("D");
         public WindowIdentity Identity { get; } = identity;
         public string? Document { get; } = document;
-        public Func<DesktopWindow, bool>? StillShows { get; } = stillShows;
+        public Func<DesktopWindow, bool>? StillShows { get; set; }
         public List<string> Titles { get; } = [];
     }
 }

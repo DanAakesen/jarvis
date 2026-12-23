@@ -1333,6 +1333,94 @@ public sealed class WindowSwitcherTests
         Assert.Equal(1, sent);
     }
 
+    [Theory]
+    [InlineData("uia_snapshot")]
+    [InlineData("window_capture")]
+    public async Task Observe_BoundToAWindow_RefusesAReadingOfAnotherOne(string command)
+    {
+        var editor = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var vault = _desktop.Add(8, "Vault", "vault");
+        var dialog = _desktop.Add(9, "Find", "editor", processId: 70);
+        _desktop.Owners[dialog] = editor;
+        _desktop.Foreground = editor;
+        var input = new SyntheticInput(_desktop, () => false, () => { });
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        var windowId = executor.Switcher.Remember(_desktop.Describe(editor)!.Identity)!;
+        Task<object> Observe() => executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+            JsonSerializer.SerializeToElement(new { windowId })), CancellationToken.None);
+
+        await Observe();
+        // Its own dialog is still that window.
+        input.Seen = _desktop.Describe(dialog)!.Identity;
+        await Observe();
+
+        // Another window was in front for just the reading, or the handle had changed owner by then.
+        foreach (var other in new[]
+        {
+            _desktop.Describe(vault)!.Identity, _desktop.Describe(editor)!.Identity with { ProcessId = 71 },
+            default(WindowIdentity),
+        })
+        {
+            input.Seen = other;
+            Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(Observe)).Code);
+        }
+    }
+
+    [Fact]
+    public async Task OpenInEditor_NeverTakesAFileThatExtendsTheName()
+    {
+        var folder = Directory.CreateTempSubdirectory("pc-host-");
+        try
+        {
+            var path = Path.Combine(folder.FullName, "README.md");
+            File.WriteAllText(path, "");
+            File.WriteAllText(path + " - backup.md", "");
+            var title = path + " - jarvis - Visual Studio Code";
+            var backup = path + " - backup.md - jarvis - Visual Studio Code";
+            var editor = _desktop.Add(2, backup, "code");
+
+            var (result, _) = await OpenInEditor(path, () => _desktop.Foreground = editor);
+            Assert.Equal(Unverified, result);
+
+            (result, _) = await OpenInEditor(path, () => _desktop.Rename(editor, title));
+            var windowId = JsonDocument.Parse(result).RootElement.GetProperty("windowId").GetString()!;
+            _desktop.Rename(editor, "● " + title);
+            Assert.NotNull(_switcher.FindById(windowId));
+
+            // The other tab counts for nothing, also when its file was not there to be seen at the open.
+            File.Delete(path + " - backup.md");
+            _desktop.Rename(editor, backup);
+            Assert.Null(_switcher.FindById(windowId));
+        }
+        finally
+        {
+            folder.Delete(true);
+        }
+    }
+
+    [Fact]
+    public async Task FocusWindow_ByADocumentId_FailsWhenRaisingTheWindowShowsSomethingElse()
+    {
+        const string path = @"C:\Repo\jarvis\README.md";
+        const string title = path + " - jarvis - Visual Studio Code";
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        var editor = _desktop.Add(2, title, "code");
+        _desktop.Foreground = editor;
+        var (opened, _) = await OpenInEditor(path, () => { }, switcher: executor.Switcher);
+        var windowId = JsonDocument.Parse(opened).RootElement.GetProperty("windowId").GetString()!;
+        _desktop.Foreground = _chat;
+        _desktop.Activated = handle =>
+        {
+            _desktop.Foreground = handle;
+            _desktop.Rename(handle, @"C:\Repo\jarvis\secrets.md - jarvis - Visual Studio Code");
+        };
+
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(() => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", "focus_window",
+                JsonSerializer.SerializeToElement(new { windowId }), true), CancellationToken.None))).Code);
+        Assert.Equal([editor], _desktop.Activations);
+    }
+
     // One control and one picture of the editor; the input runs through the same guards as the real providers.
     private sealed class SyntheticInput(FakeDesktop desktop, Func<bool> sensitive, Action send)
         : IUiAutomationProvider, IWindowCaptureProvider
@@ -1342,8 +1430,11 @@ public sealed class WindowSwitcherTests
 
         public Func<bool> Sensitive => sensitive;
 
+        // The window a reading binds to; the real providers take whichever is in front at that moment.
+        public WindowIdentity Seen { get; set; } = Editor;
+
         public UiAutomationView? Observe(CancellationToken cancellationToken) => new("code", "7",
-            [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Editor);
+            [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Seen);
 
         public void Act(UiAutomationControl control, UiAutomationAction action, string? value,
             WindowIdentity target, CancellationToken cancellationToken, Action? stillTargeted = null)
@@ -1355,7 +1446,7 @@ public sealed class WindowSwitcherTests
         }
 
         public WindowCaptureFrame? Capture(CancellationToken cancellationToken) => new(
-            "code", "7", 100, 200, 800, 600, 400, 300, [137, 80, 78, 71, 13, 10, 26, 10], Editor);
+            "code", "7", 100, 200, 800, 600, 400, 300, [137, 80, 78, 71, 13, 10, 26, 10], Seen);
 
         public void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action,
             CancellationToken cancellationToken, Action? stillTargeted = null) => WindowCaptureExecutor.SendAt(
