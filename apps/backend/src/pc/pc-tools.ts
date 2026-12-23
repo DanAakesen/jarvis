@@ -7,7 +7,7 @@ import {
   type ClipboardReadResult,
 } from '@jarvis/contracts';
 import {
-  mayHaveHappened, pcCommandFailed, pcNotOpen, pcPaused, pcUnreadable,
+  mayHaveHappened, pcActionScope, pcCommandFailed, pcNotOpen, pcPaused, pcUnreadable,
   type DesktopPcChannel, type DesktopPcStatus,
 } from '../core/desktop-pc.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
@@ -318,6 +318,7 @@ export class PcDispatcher {
   }
 
   private async run(host: 'desktop' | 'bridge' | undefined, command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>> {
+    this.desktop?.assertSameHost();
     // A request from the Windows app acts only on that computer: never on another PC host or the older tray app.
     const origin = windowsTurn.getStore();
     if (windowsUnboundTurn.getStore() || (origin && !this.desktop?.isOriginHost(origin))) {
@@ -407,7 +408,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     ...tool,
     execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
       if (!options.desktop) pc.bind(request.server.workspaceCommands.desktopPc);
-      return tool.execute(input, request, signal);
+      return pcActionScope()(() => tool.execute(input, request, signal));
     },
   });
   const targets = createTurnTargets();

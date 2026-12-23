@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { pcNotOpen } from './desktop-pc.js';
+import { pcActionScope, pcNotOpen } from './desktop-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -3276,7 +3276,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         reflexSafe: true,
         sensitive: true,
         wakeRefusal: (input) => (input?.mode === 'observe' ? undefined : 'Acting in the browser requires a live Chat or Voice turn. Nothing was done.'),
-        execute: async (input, request, signal) => {
+        execute: (input, request, signal) => pcActionScope()(async () => {
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
               (input.url !== undefined && typeof input.url !== 'string') ||
@@ -3345,7 +3345,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
           return useInternal
             ? panelTask.run({ navigated: false }, () => agent.runTask(task, request, signal, vision))
             : agent.runTask(task, request, signal, vision);
-        },
+        }),
       },
       {
         name: 'browser_do_shared',
@@ -3363,7 +3363,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         },
         sensitive: true,
         wakeRefusal: (input) => (input?.mode === 'observe' ? undefined : 'Shared-screen browser actions require a live turn. Nothing was done.'),
-        execute: async (input, request, signal) => {
+        execute: (input, request, signal) => pcActionScope()(async () => {
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
               (input.url !== undefined && typeof input.url !== 'string') ||
@@ -3385,7 +3385,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             ...request.sharedScreenContext,
             ...(input.tabTitle === undefined ? {} : { tabTitle: input.tabTitle }),
           }, request, signal, vision);
-        },
+        }),
       },
     ],
     registerRoutes: async () => {},

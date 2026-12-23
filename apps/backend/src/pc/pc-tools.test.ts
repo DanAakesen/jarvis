@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import { DesktopPcChannel, type DesktopPcFrame, type PcCapability } from '../core/desktop-pc.js';
+import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
+import { DesktopPcChannel, pcDisconnected, pcReplaced, type DesktopPcFrame, type PcCapability } from '../core/desktop-pc.js';
 import { withConfirmationTurn } from '../core/owner-interactions.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { windowsTurn } from '../core/windows-origin.js';
@@ -110,6 +111,106 @@ describe('where a PC command goes', () => {
     const refused = await rejection(new PcDispatcher({ desktop: app.channel }).execute(mute, live(), logger));
     expect(refused.message).toMatch(/paused on the PC/u);
     expect(app.frames.filter((frame) => frame.event === 'pc-command')).toEqual([]);
+  });
+});
+
+describe('a replaced PC host', () => {
+  const served = (capabilities: PcCapability[]) => ({ controlPaused: false, wakeWord: false, capabilities, chromeExtensionVersion: '1.0.0' });
+
+  /** A second PC app taking over the host role, recording what it is sent. */
+  function replace(channel: DesktopPcChannel, capabilities: PcCapability[]) {
+    const session = randomUUID();
+    const frames: DesktopPcFrame[] = [];
+    channel.connect('owner', session, (frame) => { frames.push(frame); return true; });
+    channel.updateStatus('owner', session, served(capabilities));
+    return { session, frames };
+  }
+
+  it('asks the old host, and only it, to stop what it still owed', async () => {
+    const app = desktopApp(['media']);
+    const pc = new PcDispatcher({ desktop: app.channel });
+    const stop = new AbortController();
+    const asked = [0, 1].map(() => rejection(pc.execute(mute, stop.signal, logger)));
+    const ids = app.frames.map((frame) => (frame.data as { id: string }).id);
+    const newer = replace(app.channel, ['media']);
+    app.close();
+    stop.abort();
+    for (const error of await Promise.all(asked)) expect(error.message).toBe(pcDisconnected);
+    expect(app.frames.slice(2)).toEqual(ids.map((id) => ({ event: 'pc-cancel', data: { id } })));
+    expect(newer.frames).toEqual([]);
+    expect(app.channel.isHost('owner', newer.session)).toBe(true);
+    expect(app.channel.receipt('owner', app.session, ids[0]!, { type: 'result', result: { controlled: true, action: 'mute' } })).toBe(false);
+  });
+
+  it('keeps the newest host when the old stream fails or a newer one connects during the cancel', async () => {
+    const channel = new DesktopPcChannel();
+    const session = randomUUID();
+    const newest = randomUUID();
+    const elsewhere: DesktopPcFrame[] = [];
+    const record = (frame: DesktopPcFrame) => { elsewhere.push(frame); return true; };
+    let cancels = 0;
+    const close = channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-cancel') return true;
+      cancels += 1;
+      if (cancels === 1) channel.connect('owner', newest, record);
+      throw new Error('stream gone');
+    });
+    channel.updateStatus('owner', session, served(['media']));
+    const pc = new PcDispatcher({ desktop: channel });
+    const asked = [0, 1].map(() => rejection(pc.execute(mute, live(), logger)));
+    channel.connect('owner', randomUUID(), record);
+    close();
+    for (const error of await Promise.all(asked)) expect(error.message).toBe(pcDisconnected);
+    expect(cancels).toBe(2);
+    expect(elsewhere).toEqual([]);
+    expect(channel.isHost('owner', newest)).toBe(true);
+  });
+
+  it.each([
+    ['another PC', ['apps', 'windows']],
+    ['the older tray app', []],
+  ] as [string, PcCapability[]][])('sends the rest of an action to neither the new host nor %s', async (_case, capabilities) => {
+    const app = desktopApp(['apps', 'windows']);
+    const tray: LegacyPcHost = {
+      connected: true, controlPaused: false, registerRoutes: () => undefined, close: async () => undefined,
+      execute: vi.fn(async () => ({})),
+    };
+    const pcAct = createPcModule({
+      desktop: app.channel, legacyBridge: () => tray,
+      pcActPlanner: { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1, text: 'milk' }) } as never,
+    }).tools.find((tool) => tool.name === 'pc_act')!;
+    const acting = rejection(pcAct.execute({ goal: 'Type "milk" into the note' }, request, live()) as Promise<unknown>);
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['uia_snapshot']));
+    app.answer({ type: 'result', result: {
+      snapshotId: randomUUID(), application: 'Notepad', elements: [{ index: 0, role: 'edit', name: 'Note' }],
+    } });
+    const newer = replace(app.channel, capabilities);
+    expect((await acting).message).toBe(pcReplaced);
+    expect(newer.frames).toEqual([]);
+    expect(tray.execute).not.toHaveBeenCalled();
+  });
+
+  it('sends a new PC none of a browser task that started on the old one', async () => {
+    const app = desktopApp(['apps', 'chrome']);
+    app.channel.updateStatus('owner', app.session, served(['apps', 'chrome']));
+    const pcTools = createPcModule({ desktop: app.channel }).tools;
+    const browserDo = createBrowserAgentModule(createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) }))
+      .tools.find((tool) => tool.name === 'browser_do')!;
+    const browserRequest = {
+      ...request, headers: {},
+      server: {
+        ownerObjectId: owner,
+        workspaceCommands: { execute: async () => undefined },
+        jarvisTools: { get: (name: string) => pcTools.find((tool) => tool.name === name) },
+      },
+    } as unknown as FastifyRequest;
+    const running = (browserDo.execute({ goal: 'Open the page and check it', url: 'https://example.org/' }, browserRequest, live()) as Promise<unknown>)
+      .then((result) => JSON.stringify(result), (error: Error) => error.message);
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_url']));
+    app.answer({ type: 'result', result: { opened: true } });
+    const newer = replace(app.channel, ['apps', 'chrome']);
+    expect(await running).toContain(pcReplaced);
+    expect(newer.frames).toEqual([]);
   });
 });
 
