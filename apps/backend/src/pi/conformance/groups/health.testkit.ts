@@ -107,8 +107,16 @@ function composeHealthModule(context: Parameters<GroupFactory>[0], healthTextMod
     health, nutrition, briefs: (request: FastifyRequest) => { owned(request); return briefStore; }, trainingTargets,
     lifts: (request: FastifyRequest) => { owned(request); resolveHealthBrowserOwner(request); return liftStore; },
   } as unknown as HealthReaders;
+  let sleepHours = 7.5;
   const data: HealthData = {
     query: new HealthQueryService(readers), changes, trainingTargets,
+    sleepTarget: (request) => {
+      owned(request);
+      return {
+        read: async () => ({ sleepHours, updatedAt: null }),
+        write: async (value) => { sleepHours = value; return { sleepHours, updatedAt: null }; },
+      };
+    },
     lifts: readers.lifts as never,
     workouts: ((request: FastifyRequest) => { owned(request); resolveHealthBrowserOwner(request); return workoutStore; }) as never,
     gymTools: {
@@ -310,8 +318,9 @@ export const healthGroupWith = (healthTextModel?: HealthData['healthTextModel'])
     ],
     health_coach_status: [
       query('the coaching snapshot', { operation: 'get_coach_status' }, (result) => { expect(result.coachingJudgment).toBeNull(); expect(result.health.status).toBe('available'); }),
-      query('the coach profile', { operation: 'get_coach_profile' }, (result) => expect(result).toMatchObject({ status: 'available', profile: { stepsTarget: 10_000 } })),
-      query('update the coach profile', { operation: 'update_coach_profile', patch: { stepsTarget: 11_000 } }, (result) => expect(result).toMatchObject({ status: 'committed', profile: { stepsTarget: 11_000, revision: '2' } })),
+      query('the coach profile', { operation: 'get_coach_profile' }, (result) => expect(result).toMatchObject({ status: 'available', settingsGoals: { steps: 10_000 } })),
+      query('update the coach profile', { operation: 'update_coach_profile', patch: { currentPhase: 'cut' } }, (result) => expect(result).toMatchObject({ status: 'committed', profile: { currentPhase: 'cut', revision: '2' } })),
+      query('change a Settings goal', { operation: 'update_coach_profile', patch: { sleepTargetHours: 8 } }, (result) => expect(result).toMatchObject({ status: 'committed', settingsGoals: { sleepHours: 8 } })),
       query('mark yesterday as a sick day', { operation: 'set_recovery_period', startDate: shiftDay(day, -1), endDate: shiftDay(day, -1), state: 'sick', context: 'A cold' }, (result) => expect(result).toMatchObject({ status: 'committed', affectedDays: 1 })),
       query('clear the recovery day again', { operation: 'set_recovery_period', startDate: shiftDay(day, -1), endDate: shiftDay(day, -1), state: 'clear' }, (result) => expect(result).toMatchObject({ status: 'committed', affectedDays: 1 })),
       { label: 'a profile field that does not exist', arguments: { operation: 'update_coach_profile', patch: { shoeSize: 44 } }, expect: 'refused' },

@@ -1,15 +1,9 @@
 import sql from 'mssql';
 import { databaseReadRequest } from '../../database/wake-retry.js';
-import { parseSleepHours } from '../sleep-target.js';
 import {
   addDays, bodyContextDays, bodyFatMetric, leanMassMetric, muscleMassMetrics, progressMetricNames, weightMetrics,
   type ProgressEntryRow, type ProgressLiftRow, type ProgressMetricRow, type ProgressRows, type ProgressWorkoutRow,
 } from './model.js';
-
-export interface ProgressRead {
-  readonly rows: ProgressRows;
-  readonly sleepTargetHours: number | null;
-}
 
 const metricParameters = progressMetricNames.map((_, index) => `@metric${index}`).join(',');
 const bodyMetricNames: readonly string[] = [...weightMetrics, bodyFatMetric, leanMassMetric, ...muscleMassMetrics];
@@ -40,11 +34,10 @@ SELECT exercise_name, exercise_key, weight_kg, reps, sets, performed_at, workout
   FROM daily.lift_entries
   WHERE owner_object_id=@owner AND deleted_at IS NULL
     AND (gym_day BETWEEN CONVERT(char(10), @wideFrom, 23) AND CONVERT(char(10), @wideTo, 23)
-      OR gym_day IS NULL AND performed_at >= @wideFrom AND performed_at < DATEADD(day, 1, @wideTo));
-SELECT sleep_target_hours FROM daily.coach_profiles WHERE owner_object_id=@owner;`;
+      OR gym_day IS NULL AND performed_at >= @wideFrom AND performed_at < DATEADD(day, 1, @wideTo));`;
 
 export async function readProgressRows(pool: sql.ConnectionPool, owner: string,
-  window: { from: string; to: string; today: string }, signal: AbortSignal): Promise<ProgressRead> {
+  window: { from: string; to: string; today: string }, signal: AbortSignal): Promise<ProgressRows> {
   signal.throwIfAborted();
   const date = (value: string) => new Date(`${value}T00:00:00Z`);
   const request = databaseReadRequest(pool)
@@ -62,13 +55,10 @@ export async function readProgressRows(pool: sql.ConnectionPool, owner: string,
   try {
     const result = await request.query(command);
     signal.throwIfAborted();
-    const [metrics, sleep, meals, workouts, entries, lifts, profile] = result.recordsets as unknown as [
+    const [metrics, sleep, meals, workouts, entries, lifts] = result.recordsets as unknown as [
       ProgressMetricRow[], ProgressRows['sleep'], ProgressRows['meals'], ProgressWorkoutRow[],
-      ProgressEntryRow[], ProgressLiftRow[], { sleep_target_hours: number }[],
+      ProgressEntryRow[], ProgressLiftRow[],
     ];
-    return {
-      rows: { metrics, sleep, meals, workouts, entries, lifts },
-      sleepTargetHours: parseSleepHours(profile[0]?.sleep_target_hours),
-    };
+    return { metrics, sleep, meals, workouts, entries, lifts };
   } finally { signal.removeEventListener('abort', cancel); }
 }

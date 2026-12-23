@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { AuthenticationDenied } from '../../auth/verify.js';
-import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
+import { ToolFailure } from '../../core/tool-registry.js';
 import { resolveHealthOwner } from '../owner.js';
 import { parseSleepHours, sleepTargetBound, type SleepTargetAccess, type StoredSleepTarget } from '../sleep-target.js';
 
@@ -28,7 +28,6 @@ export function sleepTargetRoutes(access: SleepTargetAccess): FastifyPluginAsync
     const bounded = async (reply: FastifyReply, work: (signal: AbortSignal) => Promise<StoredSleepTarget>) => {
       try { return present(await work(AbortSignal.timeout(30_000))); }
       catch (error) {
-        if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
         if (error instanceof ToolFailure) return reply.code(503).send({ error: error.message });
         throw error;
       }

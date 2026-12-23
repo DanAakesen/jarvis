@@ -12,7 +12,8 @@ import type { HealthCoachStore } from '../coach-store.js';
 import type { HealthData } from '../query.js';
 import { profilePatch } from '../coach-store.js';
 import { resolveHealthOwner } from '../owner.js';
-import { presentTrainingTargets } from '../training/targets.js';
+import type { NutritionTargetsAccess } from '../nutrition/targets-store.js';
+import { parseTrainingTargetsPatch, presentTrainingTargets } from '../training/targets.js';
 
 type Input = Record<string, unknown>;
 type CoachAccess = (request: FastifyRequest) => HealthCoachStore;
@@ -159,7 +160,58 @@ async function healthSummary(data: HealthData, request: FastifyRequest, signal: 
   };
 }
 
-export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, coach: CoachAccess, now: () => number = Date.now): JarvisTool[] {
+// Goals Dan sets in Settings. The coach profile still stores older copies, which Chat must neither show nor change.
+const nutritionGoalFields = ['deficitRate', 'proteinMinimumGrams', 'proteinPerKg'];
+const trainingGoalFields: Record<string, string> = {
+  stepsTarget: 'dailySteps', gymTargetWeekly: 'gymSessionsPerWeek', runTargetWeekly: 'runSessionsPerWeek',
+};
+const profileGoalFields = new Set([...nutritionGoalFields, ...Object.keys(trainingGoalFields), 'sleepTargetHours']);
+const withoutGoals = (profile: Record<string, unknown> | null) => profile &&
+  Object.fromEntries(Object.entries(profile).filter(([field]) => !profileGoalFields.has(field)));
+
+async function settingsGoals(data: HealthData, nutritionTargets: NutritionTargetsAccess | undefined, request: FastifyRequest, signal: AbortSignal) {
+  if (!nutritionTargets || !data.trainingTargets || !data.sleepTarget) return { status: 'unavailable' as const };
+  const [food, training, sleep] = await Promise.all([
+    nutritionTargets(request).read(signal), data.trainingTargets(request).read(signal), data.sleepTarget(request).read(signal),
+  ]);
+  return {
+    restingKcal: food.targets.restingKcal, deficitKcal: food.targets.deficitKcal, proteinGrams: food.targets.proteinGrams,
+    steps: training.targets.dailySteps, sleepHours: sleep.sleepHours,
+    gymSessionsPerWeek: training.targets.gymSessionsPerWeek, runsPerWeek: training.targets.runSessionsPerWeek,
+  };
+}
+
+async function saveGoals(data: HealthData, patch: Record<string, unknown>, request: FastifyRequest, signal: AbortSignal) {
+  const fields = Object.keys(patch);
+  if (fields.some(field => !profileGoalFields.has(field))) {
+    throw new ToolRefusal('Change Settings goals separately from other profile fields. Nothing was changed.');
+  }
+  if (fields.some(field => nutritionGoalFields.includes(field))) {
+    throw new ToolRefusal('Protein and deficit goals are the Settings nutrition targets; use health_nutrition_targets. Nothing was changed.');
+  }
+  const training = Object.fromEntries(fields.filter(field => field in trainingGoalFields).map(field => [trainingGoalFields[field]!, patch[field]]));
+  const parsed = Object.keys(training).length ? parseTrainingTargetsPatch(training) : undefined;
+  if (parsed && !parsed.ok) throw new ToolRefusal(parsed.reason);
+  const sleepHours = patch.sleepTargetHours as number | undefined;
+  if (parsed && !data.trainingTargets || sleepHours !== undefined && !data.sleepTarget) {
+    throw new ToolFailure('Settings goals are unavailable. Nothing was changed.');
+  }
+  const interactions = request.server.ownerInteractions;
+  if (!interactions) throw new ToolRefusal('Action execution is unavailable. No goal was changed.');
+  await interactions.runRequested('other', `Review this exact Settings goal change in Now.\n${JSON.stringify({ patch })}`, async () => {
+    if (parsed) await data.trainingTargets!(request).write(parsed.patch, signal);
+    if (sleepHours === undefined) return;
+    try {
+      await data.sleepTarget!(request).write(sleepHours, signal);
+    } catch (error) {
+      if (!parsed) throw error;
+      throw new ToolFailure('The training goals were saved, but the sleep goal was not. Read the coach profile before retrying.');
+    }
+  }, signal, { channel: 'browser', lifetimeSeconds: 120 });
+}
+
+export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, coach: CoachAccess, now: () => number = Date.now,
+  nutritionTargets?: NutritionTargetsAccess): JarvisTool[] {
   const readTool = (name: string, description: string, inputSchema: Record<string, unknown>, execute: JarvisTool['execute']): JarvisTool => ({
     name, description, inputSchema, sensitive: true, denyOnPhone: true,
     execute: async (input, request, signal) => {
@@ -325,15 +377,16 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       const summary = await healthSummary(data, request, signal, now());
       const today = copenhagenToday(now());
       const weekStart = new Date(Date.parse(`${today}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
-      const [mealDays, profile, recovery] = await Promise.all([
+      const [mealDays, stored, recovery, goals] = await Promise.all([
         nutrition(request).days({ from: weekStart, to: today, limit: 20 }, signal),
         coach(request).profile(signal),
         coach(request).recovery(weekStart, today, signal),
+        settingsGoals(data, nutritionTargets, request, signal),
       ]);
       return { generatedAt: new Date(now()).toISOString(), timeZone: 'Europe/Copenhagen', health: summary,
         nutrition: { period: { startDate: weekStart, endDate: today }, days: mealDays.rows, source: 'daily.nutrition_meals',
           sourceCompleteness: 'unknown' },
-        profile, recoveryDays: recovery.map(row => row.recovery_date instanceof Date ? row.recovery_date.toISOString().slice(0, 10) : String(row.recovery_date).slice(0, 10)),
+        profile: { ...stored, profile: withoutGoals(stored.profile) }, settingsGoals: goals, recoveryDays: recovery.map(row => row.recovery_date instanceof Date ? row.recovery_date.toISOString().slice(0, 10) : String(row.recovery_date).slice(0, 10)),
         coachingJudgment: null, fixedRenderer: false, commitments: null };
     });
   const coachProfileTool: JarvisTool = {
@@ -350,21 +403,26 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       const store = coach(request);
       if (input.operation === 'read') {
         if ('patch' in input) throw new ToolRefusal('Profile reads do not accept a patch.');
-        return store.profile(signal);
+        const [stored, goals] = await Promise.all([store.profile(signal), settingsGoals(data, nutritionTargets, request, signal)]);
+        return { ...stored, profile: withoutGoals(stored.profile), settingsGoals: goals };
       }
       if (input.operation !== 'update' || !input.patch || typeof input.patch !== 'object' || Array.isArray(input.patch)) throw new ToolRefusal('Choose read or update with a profile patch.');
       const patch = profilePatch(input.patch);
+      if (Object.keys(patch).some(field => profileGoalFields.has(field))) {
+        await saveGoals(data, patch, request, signal);
+        return { status: 'committed', settingsGoals: await settingsGoals(data, nutritionTargets, request, signal) };
+      }
       const current = await store.profile(signal);
       if (current.status !== 'available') throw new ToolRefusal('The coach profile is not configured; no defaults are invented.');
       const revision = BigInt(String(current.profile.revision));
-      const summary = `Review this exact coach profile update in Now. Nothing has changed yet.\n${JSON.stringify({ before: current.profile, patch })}`;
+      const summary = `Review this exact coach profile update in Now. Nothing has changed yet.\n${JSON.stringify({ before: withoutGoals(current.profile), patch })}`;
       if (summary.length > 8_000) throw new ToolRefusal('The profile change is too large to review safely.');
       const interactions = request.server.ownerInteractions;
       if (!interactions) throw new ToolRefusal('Action execution is unavailable. No profile field was changed.');
       return interactions.runRequested('other', summary, async () => {
         const latest = await store.profile(signal);
         if (latest.status !== 'available' || BigInt(String(latest.profile.revision)) !== revision) throw new ToolRefusal('The coach profile changed. Read it and review the update again.');
-        return { status: 'committed', profile: await store.updateProfile(patch, revision, signal) };
+        return { status: 'committed', profile: withoutGoals(await store.updateProfile(patch, revision, signal)) };
       }, signal, { channel: 'browser', lifetimeSeconds: 120 });
     },
   };
@@ -479,7 +537,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
     },
     {
       ...grouped('health_coach_status',
-        'Read conversational Status, read or update the saved coach profile, or mark/clear recovery dates. Use get_coach_status, get_coach_profile, update_coach_profile, or set_recovery_period. Execute requested writes directly; no fixed Status renderer, commitments, defaults or measured-data changes.',
+        'Read conversational Status, read or update the saved coach profile, or mark/clear recovery dates. Use get_coach_status, get_coach_profile, update_coach_profile, or set_recovery_period. Goals are settingsGoals from Settings; a patch with only stepsTarget, gymTargetWeekly, runTargetWeekly or sleepTargetHours changes that Settings goal, and protein or deficit goals use health_nutrition_targets. Execute requested writes directly; no fixed Status renderer, commitments, defaults or measured-data changes.',
         [{ operation: 'get_coach_status', tool: coachStatusTool },
           { operation: 'get_coach_profile', tool: coachProfileTool, injected: { operation: 'read' }, exclude: ['patch'] },
           { operation: 'update_coach_profile', tool: coachProfileTool, required: ['patch'], injected: { operation: 'update' } },
