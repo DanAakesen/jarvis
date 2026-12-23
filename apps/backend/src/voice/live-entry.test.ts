@@ -155,7 +155,7 @@ interface FakeStore {
 
 // Message ids are plain numbers, as in the SQL store: the work context orders owner messages by them. The receipt rules are the shared
 // ones (`core/conversation-submissions.ts`), applied in the SQL store's order, the way the storage owner's own tests do.
-function createFakeStore(): FakeStore {
+function createFakeStore(firstMessageId = 1): FakeStore {
   const created: FakeStore['created'] = [];
   const ended: FakeStore['ended'] = [];
   const messages: Array<FakeStore['messages'][number]> = [];
@@ -208,7 +208,7 @@ function createFakeStore(): FakeStore {
         if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
         if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
       }
-      const id = String(messages.length + 1);
+      const id = String(messages.length + firstMessageId);
       messages.push({
         id,
         sessionId: input.sessionId,
@@ -5799,7 +5799,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         if (frame.event === 'pc-command') setImmediate(() => app.workspaceCommands.desktopPc.receipt(ownerId, connection.sessionId, frame.data.id, { type: 'result', result: { opened: true } }));
         return true;
       }, lease);
-      app.workspaceCommands.desktopPc.updateStatus(ownerId, connection.sessionId, { controlPaused: false, wakeWord: false, capabilities: ['apps'] });
+      app.workspaceCommands.desktopPc.updateStatus(ownerId, connection.sessionId, { controlPaused: false, wakeWord: false, capabilities: ['apps', 'chrome'] });
     }
     const shared = options.shared;
     app.workspaceCommands.updateSnapshot(ownerId, connection.sessionId, {
@@ -5866,9 +5866,10 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly reflexClassifier?: ReflexClassifier;
     /** Signs PI in to the tool route and adds the core and PC tools. */
     readonly piAuth?: ReturnType<typeof createPiAuth>;
+    readonly firstMessageId?: number;
   } = {}) {
     const service = await startFakeFoundry();
-    const store = createFakeStore();
+    const store = createFakeStore(options.firstMessageId);
     if (options.screen) store.store.getSession = async id => ({ id, endedAt: null }) as ConversationSession;
     const provider = simulatedProvider();
     const { auth, ownerSessions } = createAuth();
@@ -5893,8 +5894,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         ...(options.piAuth ? [coreModule, createPcModule()] : []),
         ...(options.pcTools && !options.piAuth ? [createPcModule(options.pcTools)] : []),
         // The app's own workspace and browser tools, as production registers them, so a Windows call's fast path has its targets.
-        ...(options.windowsApp && !options.piAuth ? [
-          { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
+        ...(options.windowsApp && !options.piAuth ? [{ id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} }] : []),
+        ...(options.windowsApp ? [
           createBrowserAgentModule(createBrowserAgent(
             { decide: async () => ({ operation: 'done' as const, confidence: 1 }) },
             { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
@@ -7271,7 +7272,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
 
     /** A typed Windows trial call whose app is also Dan's PC, with PI calling tools as the running turn does. */
-    async function pcTurnCall(reflexClassifier?: ReflexClassifier) {
+    async function pcTurnCall(reflexClassifier?: ReflexClassifier, firstMessageId?: number) {
       const shared = { tabId: `web-${randomUUID()}`, otherTabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
       const commands: Array<Record<string, unknown>> = [];
       const pcFrames: DesktopPcFrame[] = [];
@@ -7280,7 +7281,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       let pause = false;
       let reading = false;
       const trial = await startTrialCall({
-        scope: 'windows', windowsApp: { commands, shared, pcFrames }, piAuth, ...(reflexClassifier ? { reflexClassifier } : {}),
+        scope: 'windows', windowsApp: { commands, shared, pcFrames }, piAuth, ...(reflexClassifier ? { reflexClassifier } : {}), firstMessageId,
         proactiveRead: () => pause ? new Promise(resolve => { reading = true; release = () => resolve(undefined); }) : Promise.resolve(undefined),
       });
       // The tool route reads the turn's owner message before it runs a tool.
@@ -7295,7 +7296,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const pcCommands = () => pcFrames.flatMap(frame => frame.event === 'pc-command' ? [frame.data.command] : []);
       await trial.device.waitFor(() => trial.device.typed.view().ready, 'typed ready');
       return {
-        ...trial, shared, commands, openApp, openNotes, pcCommands,
+        ...trial, shared, commands, openApp, openNotes, pcCommands, tool,
         pauseProactive: () => { pause = true; },
         readingProactive: () => reading,
         resumeProactive: () => release?.(),
@@ -7453,6 +7454,63 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(await call.openApp(run.messageId)).toMatchObject({ outcome: 'ok' });
       expect(call.pcCommands()).toEqual(['open_app']);
     });
+
+    /** Every way PI can move what Dan shared: the shared tab, Chrome on the PC, a new internal tab and the app's own controls. */
+    const sharedBrowserAsks = [
+      ['browser_do', { goal: 'scroll down' }],
+      ['browser_do_shared', { goal: 'scroll down' }],
+      ['browser_do', { goal: 'scroll down', surface: 'chrome' }],
+      ['browser_do', { goal: 'open the news', url: 'https://www.dr.dk/', newTab: true }],
+    ] as const;
+    const reached = (call: Awaited<ReturnType<typeof pcTurnCall>>) => call.shared.frames.length + call.pcCommands().length + call.commands.length;
+    const connectPhone = (app: ReturnType<typeof buildApp>) => {
+      const commands: Array<Record<string, unknown>> = [];
+      const connection: { sessionId: string } = app.workspaceCommands.connect(ownerId, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          commands.push(data.command as unknown as Record<string, unknown>);
+          setImmediate(() => app.workspaceCommands.acknowledge(ownerId, connection.sessionId, data.command.commandId, true));
+        }
+        return true;
+      }, false);
+      app.workspaceCommands.updateSnapshot(ownerId, connection.sessionId,
+        { device: { kind: 'phone' }, windows: [], contextPanelOpen: false, view: { page: 'home' } } as never);
+      return commands;
+    };
+
+    const askers = [
+      ['spoken', (call: Awaited<ReturnType<typeof pcTurnCall>>) => sayAsk(call, call.sessionId, 'Scroll the news, then open Notes on my phone.', 0)],
+      ['typed', (call: Awaited<ReturnType<typeof pcTurnCall>>) => { call.device.sendTyped('Scroll the news, then open Notes on my phone.'); }],
+    ] as const;
+    it.each(askers.flatMap(asker => lostAccess.map(lost => [asker[0], lost[0], asker[1], lost[1]] as const)))(
+      'refuses a running %s turn\'s browser and Windows control once %s, and still opens what Dan names on his phone',
+      async (_kind, _name, ask, interrupt) => {
+        // Ids no earlier case used: the fast path's process-wide receipts are keyed by message id and would answer for browser_do.
+        const call = await pcTurnCall(undefined, 900_000);
+        const phone = connectPhone(call.app);
+        ask(call);
+        await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+        const run = call.provider.runs[0]!;
+        for (const [name, input] of sharedBrowserAsks) {
+          const before = reached(call);
+          const response = await call.tool(run.messageId, name, input);
+          expect(reached(call), `${name} ${JSON.stringify(input)} reaches the app while he shares: ${JSON.stringify(response)}`).toBeGreaterThan(before);
+        }
+        expect(call.shared.frames.length).toBeGreaterThan(0);
+        expect(call.pcCommands().length).toBeGreaterThan(0);
+
+        await interrupt(call);
+        const after = reached(call);
+        for (const [name, input] of [...sharedBrowserAsks, ['control_windows', { request: 'Open Notes.' }] as const]) {
+          expect((await call.tool(run.messageId, name, input)).outcome, `${name} ${JSON.stringify(input)}`).toBe('refused');
+        }
+        expect(reached(call)).toBe(after);
+
+        expect(await call.tool(run.messageId, 'workspace_command',
+          { commandId: `phone-${randomUUID()}`, operation: 'navigate', page: 'notes', target: 'phone' })).toMatchObject({ outcome: 'ok' });
+        expect(phone).toEqual([expect.objectContaining({ page: 'notes', target: 'phone' })]);
+        expect(await call.tool(run.messageId, 'get_system_health', {})).toMatchObject({ outcome: 'ok' });
+        expect(reached(call)).toBe(after);
+      });
 
     it.each(lostAccess)('sends nothing for a spoken Windows control if %s while it was being decided', async (name, interrupt) => {
       let decide!: () => void;
