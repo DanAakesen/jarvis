@@ -1477,10 +1477,10 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
       // The click turn pins the window in front, and the window_capture before uia_act rechecks it.
       expect(h.pc.commands.map(({ command }) => command)).toEqual(
-        ['open_app', 'active_window', 'uia_snapshot', 'window_capture', 'uia_act', 'uia_snapshot', 'close_app']);
+        ['open_app', 'active_window', 'uia_snapshot', 'window_capture', 'uia_act', 'uia_snapshot', 'active_window', 'close_app']);
       expect(h.pc.commands[0]!.arguments).toEqual({ app: 'Notepad' });
       expect(h.pc.commands[4]!.arguments).toMatchObject({ action: 'click', elementIndex: 1 });
-      expect(h.pc.commands[6]!.arguments).toEqual({ app: 'Notepad' });
+      expect(h.pc.commands[7]!.arguments).toEqual({ app: 'Notepad' });
       expect(receipts).toMatchObject([
         { result: { status: 'completed', message: 'Opened Notepad.' } },
         { result: { status: 'completed', message: 'Pressed it in the app on your PC.' } },
