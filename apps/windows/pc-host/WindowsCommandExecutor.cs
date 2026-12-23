@@ -218,14 +218,6 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var (screenX, screenY) = WindowCaptureExecutor.ScreenPoint(frame, x, y,
-            WindowsUiAutomationProvider.IsSensitiveControlFocused, GetForegroundWindow, Identify,
-            handle => !IsIconic(handle) && GetWindowRect(handle, out var rect)
-                ? (rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top)
-                : null);
-        if (!SetCursorPos(screenX, screenY)) throw new WindowCaptureRefusedException("failed");
-        cancellationToken.ThrowIfCancellationRequested();
-
         var inputs = action switch
         {
             WindowPointAction.Click =>
@@ -234,11 +226,20 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             WindowPointAction.ScrollDown => [MouseInputEvent(unchecked((uint)-120), 0x0800)],
             _ => throw new WindowCaptureRefusedException("not_allowed"),
         };
-        var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
-        if (action == WindowPointAction.Click && sent == 1)
-            _ = SendInput(1, [MouseInputEvent(0, 0x0004)], Marshal.SizeOf<NativeInput>());
-        if (sent != inputs.Length) throw new WindowCaptureRefusedException("failed");
-        cancellationToken.ThrowIfCancellationRequested();
+        WindowCaptureExecutor.SendAt(frame, x, y,
+            WindowsUiAutomationProvider.IsSensitiveControlFocused, GetForegroundWindow, Identify,
+            handle => !IsIconic(handle) && GetWindowRect(handle, out var rect)
+                ? (rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top)
+                : null,
+            SetCursorPos,
+            () =>
+            {
+                var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
+                if (action == WindowPointAction.Click && sent == 1)
+                    _ = SendInput(1, [MouseInputEvent(0, 0x0004)], Marshal.SizeOf<NativeInput>());
+                if (sent != inputs.Length) throw new WindowCaptureRefusedException("failed");
+            },
+            cancellationToken);
     }
 
     private object ActOnPoint(string command, JsonElement arguments, CancellationToken cancellationToken)

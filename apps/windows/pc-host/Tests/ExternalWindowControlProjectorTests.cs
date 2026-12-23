@@ -510,6 +510,9 @@ public sealed class ExternalWindowControlProjectorTests
         var snapshot = executor.Observe(CancellationToken.None);
 
         Assert.Equal(view.Identity, executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None));
+        Assert.True(executor.Act(snapshot.SnapshotId, 0, UiAutomationAction.Type, "x", confirmed: true, CancellationToken.None));
+        Assert.Equal(view.Identity, provider.Target);
+        snapshot = executor.Observe(CancellationToken.None);
         provider.CurrentView = view with { Identity = view.Identity with { ProcessId = 8 } };
         Assert.Equal("stale", Assert.Throws<UiAutomationRefusedException>(() =>
             executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None)).Code);
@@ -546,6 +549,7 @@ public sealed class ExternalWindowControlProjectorTests
         public Action? OnObserve { get; set; }
         public int ObserveCalls { get; private set; }
         public int ActCalls { get; private set; }
+        public WindowIdentity Target { get; private set; }
 
         public UiAutomationView? Observe(CancellationToken cancellationToken)
         {
@@ -561,9 +565,11 @@ public sealed class ExternalWindowControlProjectorTests
             UiAutomationControl control,
             UiAutomationAction action,
             string? value,
+            WindowIdentity target,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            Target = target;
             ActCalls++;
         }
     }

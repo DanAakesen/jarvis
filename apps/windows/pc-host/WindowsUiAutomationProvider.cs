@@ -80,21 +80,23 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         UiAutomationControl control,
         UiAutomationAction action,
         string? value,
+        WindowIdentity target,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (control.NativeElement is not AutomationElement element)
             throw new CommandRefusedException("stale");
 
+        Action effect;
         switch (action)
         {
             case UiAutomationAction.Click:
                 if (element.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke))
-                    ((InvokePattern)invoke).Invoke();
+                    effect = ((InvokePattern)invoke).Invoke;
                 else if (element.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
-                    ((TogglePattern)toggle).Toggle();
+                    effect = ((TogglePattern)toggle).Toggle;
                 else if (element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection))
-                    ((SelectionItemPattern)selection).Select();
+                    effect = ((SelectionItemPattern)selection).Select;
                 else
                     throw new CommandRefusedException("blocked");
                 break;
@@ -103,20 +105,21 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
                     throw new CommandRefusedException("blocked");
                 var valuePattern = (ValuePattern)pattern;
                 if (valuePattern.Current.IsReadOnly) throw new CommandRefusedException("blocked");
-                valuePattern.SetValue(value);
+                effect = () => valuePattern.SetValue(value);
                 break;
             case UiAutomationAction.ScrollUp:
             case UiAutomationAction.ScrollDown:
                 if (!element.TryGetCurrentPattern(ScrollPattern.Pattern, out var scroll))
                     throw new CommandRefusedException("blocked");
-                ((ScrollPattern)scroll).ScrollVertical(action == UiAutomationAction.ScrollUp
+                effect = () => ((ScrollPattern)scroll).ScrollVertical(action == UiAutomationAction.ScrollUp
                     ? ScrollAmount.SmallDecrement
                     : ScrollAmount.SmallIncrement);
                 break;
             default:
                 throw new CommandRefusedException("not_allowed");
         }
-        cancellationToken.ThrowIfCancellationRequested();
+        // Finding the pattern calls into the app, so the window and the cancellation are checked after it.
+        InputGuard.Run(target, GetForegroundWindow, WindowsCommandExecutor.Identify, effect, cancellationToken);
     }
 
     private void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)

@@ -45,10 +45,12 @@ public interface IUiAutomationProvider
 {
     UiAutomationView? Observe(CancellationToken cancellationToken);
 
+    // Acts only while the target window is still in front.
     void Act(
         UiAutomationControl control,
         UiAutomationAction action,
         string? value,
+        WindowIdentity target,
         CancellationToken cancellationToken);
 }
 
@@ -248,7 +250,7 @@ public sealed class UiAutomationExecutor
             return false;
 
         cancellationToken.ThrowIfCancellationRequested();
-        _provider.Act(current, action, value, cancellationToken);
+        _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken);
         _snapshot = null;
         return true;
     }

@@ -102,15 +102,45 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         Func<IntPtr, WindowIdentity?> identify,
         Func<IntPtr, (int Left, int Top, int Width, int Height)?> bounds)
     {
+        if (sensitive()) throw new WindowCaptureRefusedException("blocked");
+        RequireInPlace(frame, foreground, identify, bounds);
+        return (frame.Left + Math.Min(frame.WindowWidth - 1, (int)((x + 0.5) * frame.WindowWidth / frame.Width)),
+            frame.Top + Math.Min(frame.WindowHeight - 1, (int)((y + 0.5) * frame.WindowHeight / frame.Height)));
+    }
+
+    internal static void SendAt(
+        WindowCaptureFrame frame,
+        int x,
+        int y,
+        Func<bool> sensitive,
+        Func<IntPtr> foreground,
+        Func<IntPtr, WindowIdentity?> identify,
+        Func<IntPtr, (int Left, int Top, int Width, int Height)?> bounds,
+        Func<int, int, bool> move,
+        Action send,
+        CancellationToken cancellationToken)
+    {
+        var (screenX, screenY) = ScreenPoint(frame, x, y, sensitive, foreground, identify, bounds);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!move(screenX, screenY)) throw new WindowCaptureRefusedException("failed");
+        // Hovering can itself raise another window, and Dan can stop the command while the pointer moves.
+        RequireInPlace(frame, foreground, identify, bounds);
+        cancellationToken.ThrowIfCancellationRequested();
+        send();
+    }
+
+    private static void RequireInPlace(
+        WindowCaptureFrame frame,
+        Func<IntPtr> foreground,
+        Func<IntPtr, WindowIdentity?> identify,
+        Func<IntPtr, (int Left, int Top, int Width, int Height)?> bounds)
+    {
         if (!long.TryParse(frame.WindowId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var windowId))
             throw new WindowCaptureRefusedException("stale");
         var handle = new IntPtr(windowId);
-        if (sensitive()) throw new WindowCaptureRefusedException("blocked");
         if (foreground() != handle || identify(handle) != frame.Identity ||
             bounds(handle) != (frame.Left, frame.Top, frame.WindowWidth, frame.WindowHeight))
             throw new WindowCaptureRefusedException("stale");
-        return (frame.Left + Math.Min(frame.WindowWidth - 1, (int)((x + 0.5) * frame.WindowWidth / frame.Width)),
-            frame.Top + Math.Min(frame.WindowHeight - 1, (int)((y + 0.5) * frame.WindowHeight / frame.Height)));
     }
 
     private static bool IsValidFrame(WindowCaptureFrame frame) =>

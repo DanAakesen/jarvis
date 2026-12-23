@@ -347,6 +347,68 @@ public sealed class WindowSwitcherTests
         Assert.Equal("blocked", Refusal());
     }
 
+    [Fact]
+    public void PointInput_ChecksTheWindowAndTheCancellationAgainAfterThePointerMoved()
+    {
+        var identity = new WindowIdentity(7, 70, 1);
+        var frame = new WindowCaptureFrame("notepad", "7", 100, 200, 800, 600, 400, 300, [], identity);
+        IntPtr front = 7;
+        using var stop = new CancellationTokenSource();
+        var sent = 0;
+        void Send(Func<bool> moved) => WindowCaptureExecutor.SendAt(frame, 10, 20, () => false, () => front,
+            _ => identity, _ => (100, 200, 800, 600), (_, _) => moved(), () => sent++, stop.Token);
+
+        Send(() => true);
+        Assert.Equal(1, sent);
+        Assert.Equal("failed", Assert.Throws<WindowCaptureRefusedException>(() => Send(() => false)).Code);
+        Assert.Equal("stale", Assert.Throws<WindowCaptureRefusedException>(() =>
+            Send(() => { front = 8; return true; })).Code);
+        front = 7;
+        Assert.ThrowsAny<OperationCanceledException>(() => Send(() => { stop.Cancel(); return true; }));
+        Assert.Equal(1, sent);
+    }
+
+    [Fact]
+    public void ControlInput_RunsOnlyForTheWindowStillInFrontAndACommandStillWanted()
+    {
+        var identity = new WindowIdentity(7, 70, 1);
+        IntPtr front = 7;
+        var owner = identity;
+        using var stop = new CancellationTokenSource();
+        var effects = 0;
+        void Run() => InputGuard.Run(identity, () => front, _ => owner, () => effects++, stop.Token);
+        string Refusal() => Assert.Throws<UiAutomationRefusedException>(Run).Code;
+
+        Run();
+        front = 8;
+        Assert.Equal("stale", Refusal());
+        (front, owner) = (7, identity with { ProcessId = 71 });
+        Assert.Equal("stale", Refusal());
+        owner = identity;
+        stop.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(Run);
+        Assert.Equal(1, effects);
+    }
+
+    [Fact]
+    public void Cancel_ReachesEveryQueuedOrRunningCommandAndKeepsNoOtherIds()
+    {
+        var cancellations = new CommandCancellations();
+        var running = cancellations.Add("running");
+        var queued = cancellations.Add("queued");
+        for (var late = 0; late < 200; late++) cancellations.Cancel($"finished-{late}");
+        Assert.Equal(2, cancellations.Count);
+
+        cancellations.Cancel("queued");
+        cancellations.Cancel("running");
+        Assert.True(queued.IsCancellationRequested);
+        Assert.True(running.IsCancellationRequested);
+
+        cancellations.Remove("running");
+        cancellations.Remove("queued");
+        Assert.Equal(0, cancellations.Count);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
