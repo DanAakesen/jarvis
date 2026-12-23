@@ -1,0 +1,69 @@
+import type { HealthProgress, HealthProgressPeriod, HealthWeeklyAssessment } from '@jarvis/contracts';
+import type sql from 'mssql';
+import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
+import { copenhagenDate } from '../nutrition/model.js';
+import { NutritionTargetsStore } from '../nutrition/targets-store.js';
+import { TrainingTargetsStore } from '../training/targets-store.js';
+import { addDays, buildProgress, isCalendarDate, progressRanges, weeklyFacts } from './model.js';
+import { readProgressRows } from './store.js';
+
+export interface HealthProgressQuery {
+  readonly period: HealthProgressPeriod;
+  /** Copenhagen calendar date; defaults to today. */
+  readonly date?: string;
+}
+
+export interface HealthProgressReader {
+  read(query: HealthProgressQuery, signal: AbortSignal): Promise<HealthProgress>;
+  /** The last 7 completed days against the 7 before, for Home and the Health briefing. */
+  weeklyAssessment(signal: AbortSignal): Promise<HealthWeeklyAssessment>;
+}
+
+/** Owner-bound server reader over stored records. It needs no request and calls no model or outside service. */
+export function createHealthProgress(pool: sql.ConnectionPool, ownerObjectId: string,
+  now: () => string = () => new Date().toISOString()): HealthProgressReader {
+  const nutritionTargets = NutritionTargetsStore.forOwner(pool, ownerObjectId);
+  const trainingTargets = TrainingTargetsStore.forOwner(pool, ownerObjectId);
+  const owner = ownerObjectId.toLowerCase();
+
+  const assemble = async (period: HealthProgressPeriod, date: string, today: string, at: string, signal: AbortSignal) => {
+    const { current, previous } = progressRanges(period, date, today);
+    try {
+      const [read, nutrition, training] = await Promise.all([
+        readProgressRows(pool, owner, { from: previous.from, to: current.to, today }, signal),
+        nutritionTargets.read(signal),
+        trainingTargets.read(signal),
+      ]);
+      return buildProgress({
+        period, date, today, now: at, rows: read.rows,
+        targets: {
+          restingKcal: nutrition.targets.restingKcal,
+          deficitKcal: nutrition.targets.deficitKcal,
+          proteinGrams: nutrition.targets.proteinGrams,
+          steps: training.targets.dailySteps,
+          sleepHours: read.sleepTargetHours,
+          gymSessionsPerWeek: training.targets.gymSessionsPerWeek,
+          runsPerWeek: training.targets.runSessionsPerWeek,
+        },
+      });
+    } catch {
+      if (signal.aborted) throw signal.reason;
+      throw new ToolFailure('Health progress is unavailable.');
+    }
+  };
+
+  return {
+    async read(query, signal) {
+      const at = now();
+      const today = copenhagenDate(at);
+      const date = query.date ?? today;
+      if (!isCalendarDate(date) || date > today) throw new ToolRefusal('Choose a date up to today.');
+      return assemble(query.period, date, today, at, signal);
+    },
+    async weeklyAssessment(signal) {
+      const at = now();
+      const today = copenhagenDate(at);
+      return weeklyFacts(await assemble('7d', addDays(today, -1), today, at, signal));
+    },
+  };
+}

@@ -13,6 +13,7 @@ import { healthNutritionTargetsTool } from './tools/nutrition-targets.js';
 import { healthNutritionSuggestTool } from './tools/nutrition-suggest.js';
 import { nutritionTargetsRoutes } from './routes/nutrition-targets.js';
 import { trainingTargetsRoutes } from './routes/training-targets.js';
+import { sleepTargetRoutes } from './routes/sleep-target.js';
 import type { NutritionSuggestionSources } from './nutrition/suggestion-adapter.js';
 import type { NutritionTargetsAccess } from './nutrition/targets-store.js';
 import type { TrainingTargetsAccess } from './training/targets-store.js';
@@ -21,6 +22,7 @@ import { isLegacyDailyRequest, serveLegacyDailyAlias } from './legacy-alias.js';
 import { gymTools } from './tools/gym.js';
 import { manualMealRoutes } from './routes/manual-meals.js';
 import { mealLogRoutes } from './routes/meal-log.js';
+import { progressRoutes } from './routes/progress.js';
 import { liftRoutes } from './routes/lifts.js';
 import { workoutRoutes } from './routes/workouts.js';
 import { trainingImportRoutes } from './routes/training-import.js';
@@ -52,6 +54,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
       if (data) {
         await app.register(healthQueryRoutes(data.query));
         if (data.mealLog) await app.register(mealLogRoutes(data.mealLog));
+        if (data.progress) await app.register(progressRoutes(data.progress));
         const history = data.dashboardHistory;
         if (history) {
           app.get<{ Params: { kind: 'training' | 'steps' | 'sleep' | 'nutrition' | 'body' } }>('/health/dashboard-history/:kind', {
@@ -66,6 +69,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
         }
         if (nutritionTargets) await app.register(nutritionTargetsRoutes(nutritionTargets, nutritionSuggestions));
         if (trainingTargets) await app.register(trainingTargetsRoutes(trainingTargets));
+        if (data.sleepTarget) await app.register(sleepTargetRoutes(data.sleepTarget));
         if (internalNutrition) await app.register(manualMealRoutes(internalNutrition, data.mealPhotoEstimate));
         if (data.lifts) await app.register(liftRoutes(data.lifts, data.healthTextModel));
         if (data.workouts) await app.register(workoutRoutes(data.workouts));
