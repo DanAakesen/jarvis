@@ -69,47 +69,52 @@ public struct JarvisHealthChartValues: Equatable, Sendable {
     }
 }
 
-/// Goals shown as target chips and dashed target lines. Stored on the device; protein falls back to the server target.
+/// The goals the owner saved under Settings → Health goals, stored on the device. Nil means no goal is set. Protein,
+/// steps, energy and training goals are the server targets from Settings.
 public struct JarvisHealthGoals: Equatable, Sendable {
-    public var sleepHours: Double
-    public var kcal: Double
-    public var proteinGrams: Double
-    public var carbsGrams: Double
-    public var fatGrams: Double
+    public var sleepHours: Double?
+    public var kcal: Double?
+    public var carbsGrams: Double?
+    public var fatGrams: Double?
 
-    public static let defaults = JarvisHealthGoals(
-        sleepHours: 8, kcal: 2_200, proteinGrams: 130, carbsGrams: 250, fatGrams: 70
-    )
+    public init(sleepHours: Double? = nil, kcal: Double? = nil, carbsGrams: Double? = nil, fatGrams: Double? = nil) {
+        self.sleepHours = sleepHours
+        self.kcal = kcal
+        self.carbsGrams = carbsGrams
+        self.fatGrams = fatGrams
+    }
 
     public enum Key: String, CaseIterable, Sendable {
         case sleepHours = "jarvis.health.goal.sleepHours"
         case kcal = "jarvis.health.goal.kcal"
-        case proteinGrams = "jarvis.health.goal.proteinGrams"
         case carbsGrams = "jarvis.health.goal.carbsGrams"
         case fatGrams = "jarvis.health.goal.fatGrams"
     }
 
     public static func load(from store: UserDefaults = .standard) -> JarvisHealthGoals {
-        func read(_ key: Key, _ fallback: Double) -> Double {
-            guard store.object(forKey: key.rawValue) != nil else { return fallback }
+        func read(_ key: Key) -> Double? {
             let value = store.double(forKey: key.rawValue)
-            return value > 0 ? value : fallback
+            return value.isFinite && value > 0 ? value : nil
         }
-        let base = defaults
         return JarvisHealthGoals(
-            sleepHours: read(.sleepHours, base.sleepHours),
-            kcal: read(.kcal, base.kcal),
-            proteinGrams: read(.proteinGrams, base.proteinGrams),
-            carbsGrams: read(.carbsGrams, base.carbsGrams),
-            fatGrams: read(.fatGrams, base.fatGrams)
+            sleepHours: read(.sleepHours),
+            kcal: read(.kcal),
+            carbsGrams: read(.carbsGrams),
+            fatGrams: read(.fatGrams)
         )
     }
 
+    /// An unset goal removes its stored value.
     public func save(to store: UserDefaults = .standard) {
-        store.set(sleepHours, forKey: Key.sleepHours.rawValue)
-        store.set(kcal, forKey: Key.kcal.rawValue)
-        store.set(proteinGrams, forKey: Key.proteinGrams.rawValue)
-        store.set(carbsGrams, forKey: Key.carbsGrams.rawValue)
-        store.set(fatGrams, forKey: Key.fatGrams.rawValue)
+        let values: [(Key, Double?)] = [
+            (.sleepHours, sleepHours), (.kcal, kcal), (.carbsGrams, carbsGrams), (.fatGrams, fatGrams),
+        ]
+        for (key, value) in values {
+            if let value {
+                store.set(value, forKey: key.rawValue)
+            } else {
+                store.removeObject(forKey: key.rawValue)
+            }
+        }
     }
 }

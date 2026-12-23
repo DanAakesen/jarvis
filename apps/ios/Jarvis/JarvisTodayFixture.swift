@@ -11,6 +11,7 @@ struct JarvisTodayFixture {
     let steps: JarvisStepsSnapshot
     let gymEntries: [JarvisGymLogEntry]
     let weeklyTrainingTarget = 5.0
+    let sleepGoalHours = 7.0
     var dailyActivity: JarvisDailyActivitySnapshot {
         let calendar = JarvisHealthSyncWindow.calendar
         let formatter = DateFormatter()

@@ -2,6 +2,18 @@ import XCTest
 @testable import JarvisCore
 
 final class HealthOverviewTests: XCTestCase {
+    func testChartGoalsAreOnlyWhatSettingsSavedAndFollowChanges() throws {
+        let suite = "health-goals-\(UUID().uuidString)"
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(), "unset has no invented goal")
+        JarvisHealthGoals(sleepHours: 6.5, carbsGrams: 180).save(to: store)
+        XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(sleepHours: 6.5, carbsGrams: 180))
+        JarvisHealthGoals(sleepHours: 9, fatGrams: 55).save(to: store)
+        XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(sleepHours: 9, fatGrams: 55),
+                       "a cleared goal is removed")
+    }
+
     func testWeeklyPaceOwesNothingOnTheFirstDayAndNeedsATargetAndData() {
         // Monday: nothing is owed yet, even with no steps so far today.
         XCTAssertEqual(JarvisHealthWeek.dayNumber("2026-12-07"), 1)

@@ -280,7 +280,7 @@ enum JarvisHealthFixture {
             }
         }
         var value = JarvisHealthSnapshot(
-            data: data, today: today, now: JarvisHealthPreview.now, goals: .defaults,
+            data: data, today: today, now: JarvisHealthPreview.now, goals: JarvisHealthGoals(sleepHours: 7.5),
             night: state == "loaded" || state == "sync" || state == "stale"
                 ? JarvisSleepTimeline(segments: JarvisHealthPreview.nightStages) : JarvisSleepTimeline(segments: []),
             language: .en

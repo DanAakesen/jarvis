@@ -55,6 +55,8 @@ final class JarvisTodayModel: ObservableObject {
     @Published private(set) var sleep = JarvisTodaySection<JarvisHomeSleep>()
     @Published private(set) var energy = JarvisTodaySection<JarvisTodayNutritionBudget>()
     @Published private(set) var progress = JarvisTodaySection<JarvisHealthProgress>()
+    /// The sleep goal saved in Settings; nil means none is set.
+    @Published private(set) var sleepGoal: Double?
     @Published private(set) var lastLoadedAt: Date?
     @Published private(set) var now: Date
     @Published var activity = JarvisTodayActivityState(range: .week)
@@ -163,6 +165,7 @@ final class JarvisTodayModel: ObservableObject {
             await (force ? briefing.reload() : briefing.ensure())
             return
         }
+        sleepGoal = JarvisHealthGoals.load().sleepHours
         async let loadedCalendar: Void = loadCalendar(force: force)
         async let loadedTasks: Void = loadTasks(force: force)
         async let loadedSteps: Void = loadSteps()
@@ -271,6 +274,7 @@ final class JarvisTodayModel: ObservableObject {
         sleep = JarvisTodaySection(value: fixture.sleep, isLoading: false)
         energy = JarvisTodaySection(value: fixture.energy, isLoading: false)
         progress = JarvisTodaySection(value: fixture.progress, isLoading: false)
+        sleepGoal = fixture.sleepGoalHours
         lastLoadedAt = now
     }
 

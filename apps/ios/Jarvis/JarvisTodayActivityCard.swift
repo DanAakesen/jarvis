@@ -192,7 +192,7 @@ struct JarvisTodayActivityCard: View {
             on: todayKey, in: [progress], stored: night?.date == todayKey ? night?.total : nil
         )
         let failure = progress != nil ? model.progress.failure : model.sleep.failure
-        let goal = model.progress.value?.targets.sleepHours.flatMap { $0 > 0 ? $0 : nil }
+        let goal = model.sleepGoal
         var detail = copy(.notRecorded)
         var fraction = 0.0
         if let total {

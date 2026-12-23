@@ -210,6 +210,8 @@ public struct JarvisGymWidgetData: Codable, Equatable, Sendable {
         return Array(repeating: filler, count: count - tail.count) + tail
     }
 
+    /// The step goal from Settings; nil when none is set.
+    public var stepTarget: Int? { stepGoal > 0 ? stepGoal : nil }
     public var stepsToday: Int { dailySteps.last ?? 0 }
     public var averageSteps: Int { dailySteps.isEmpty ? 0 : dailySteps.reduce(0, +) / dailySteps.count }
     public var workoutsDone: Int { liftsDone + runsDone }

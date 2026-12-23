@@ -1,7 +1,7 @@
 import JarvisCore
 import SwiftUI
 
-/// Sleep, calorie, carb and fat goals for the Health charts. Stored on this device; protein uses the server target.
+/// Sleep, calorie, carb and fat goals for Home and Health. Stored on this device; protein uses the server target.
 struct JarvisHealthGoalsSettingsView: View {
     let language: JarvisAppLanguage
 
@@ -22,17 +22,18 @@ struct JarvisHealthGoalsSettingsView: View {
         return value
     }
 
+    /// An empty field means no goal; nil while a field holds something that is not a usable number.
     private var edited: JarvisHealthGoals? {
-        guard let sleep = Self.parse(sleep, maximum: 24),
-              let kcal = Self.parse(kcal, maximum: 20_000),
-              let carbs = Self.parse(carbs, maximum: 2_000),
-              let fat = Self.parse(fat, maximum: 2_000) else { return nil }
-        var goals = original
-        goals.sleepHours = sleep
-        goals.kcal = kcal
-        goals.carbsGrams = carbs
-        goals.fatGrams = fat
-        return goals
+        let fields: [(String, Double)] = [(sleep, 24), (kcal, 20_000), (carbs, 2_000), (fat, 2_000)]
+        guard fields.allSatisfy({ text, maximum in
+            text.trimmingCharacters(in: .whitespaces).isEmpty || Self.parse(text, maximum: maximum) != nil
+        }) else { return nil }
+        return JarvisHealthGoals(
+            sleepHours: Self.parse(sleep, maximum: 24),
+            kcal: Self.parse(kcal, maximum: 20_000),
+            carbsGrams: Self.parse(carbs, maximum: 2_000),
+            fatGrams: Self.parse(fat, maximum: 2_000)
+        )
     }
 
     var body: some View {
@@ -64,7 +65,8 @@ struct JarvisHealthGoalsSettingsView: View {
         JarvisSettingsTextField(title: copy(title), text: text, identifier: id, keyboard: .decimalPad)
     }
 
-    private static func text(_ value: Double) -> String {
-        value == value.rounded() ? String(Int(value)) : String(value)
+    private static func text(_ value: Double?) -> String {
+        guard let value else { return "" }
+        return value == value.rounded() ? String(Int(value)) : String(value)
     }
 }

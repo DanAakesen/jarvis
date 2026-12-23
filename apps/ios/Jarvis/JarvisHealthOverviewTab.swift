@@ -54,7 +54,7 @@ struct JarvisHealthOverviewTab: View {
         let target: Double? = data.progress.map(\.targets.steps) ?? derived.dailyStepTarget
         return target.flatMap { $0 > 0 ? $0 : nil }
     }
-    private var sleepTarget: Double? { data.progress?.targets.sleepHours.flatMap { $0 > 0 ? $0 : nil } }
+    private var sleepTarget: Double? { snapshot.goals.sleepHours }
 
     private var weekSessions: [JarvisHealthSession] {
         derived.countedSessions.filter { derived.week.contains($0.day) && $0.day <= today }

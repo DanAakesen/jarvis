@@ -81,13 +81,10 @@ struct JarvisHealthNutritionTab: View {
         scan.start(photo, client: client)
     }
 
-    /// What is left of today's allowance before a new meal; nil until today's energy is known.
+    /// What is left of today's allowance before a new meal; nil without a server budget from the nutrition targets.
     private var kcalLeft: Double? {
-        let budget = snapshot.data.todayBudget?.kcal
-        guard budget != nil || mealsKnown else { return nil }
-        let eaten = budget?.eatenKcal ?? mealsKcal
-        let allowance = budget?.allowanceKcal ?? snapshot.goals.kcal
-        return allowance - eaten
+        guard let budget = snapshot.data.todayBudget?.kcal, let allowance = budget.allowanceKcal else { return nil }
+        return allowance - (budget.eatenKcal ?? mealsKcal)
     }
 
     private var mealsKnown: Bool {
