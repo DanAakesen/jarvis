@@ -8,7 +8,7 @@ import { Loading } from "../design/Loading";
 import { useChartGoal, useSleepGoal } from "../ui/ChartGoals";
 import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
 import { muscleGroups, type Lift, type Row } from "../chat/health-data";
-import { catchUp, liftsByExercise, streaks, weeksOf, workoutTypes, zoneMinutes } from "./health-math.mjs";
+import { calorieBudget, catchUp, liftsByExercise, streaks, weeksOf, workoutTypes, zoneMinutes } from "./health-math.mjs";
 import { heartRate, useHealth, useLifts, useMetric, useNutritionTargets, useRows, useTrainingTargets, useStored, valuesOf, yearOf } from "./health-read";
 import { useHealthProgress } from "./progress-data";
 import { dayPace, shareStanding, standing, standingWord, type Tone } from "../design/standing.mjs";
@@ -31,8 +31,10 @@ export function useEnergy() {
   const nutrient = (field: string) => valuesOf(days.data?.items, "meal_date", year, row => row[field]);
   const eaten = nutrient("energy_kcal");
   const burned = year.map((_, i) => resting[i] === null || burnt[i] === null ? null : resting[i]! + burnt[i]!);
+  const restingTarget = targets.data?.targets.restingKcal ?? null, deficitTarget = targets.data?.targets.deficitKcal ?? null;
   return { year, resting, active: burnt, eaten, burned, nutrient, deficit: year.map((_, i) => burned[i] === null || eaten[i] === null ? null : burned[i]! - eaten[i]!),
-    deficitTarget: targets.data?.targets.deficitKcal ?? null, proteinTarget: targets.data?.targets.proteinGrams ?? null, reads: [active, basal, days, targets] };
+    budget: burnt.map(kcal => calorieBudget(restingTarget, kcal, deficitTarget)),
+    deficitTarget, proteinTarget: targets.data?.targets.proteinGrams ?? null, reads: [active, basal, days, targets] };
 }
 
 const trainingTypes: ChartType[] = ["heat", "bars", "line", "area", "dots"];
@@ -105,7 +107,7 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
   const usual = (values: (number | null)[], text: (v: number) => string) => { const mean = average(values); return mean === null ? undefined : "avg " + text(mean) + " " + view.within; };
   const goal = targets.data?.targets.dailySteps ?? null, burned = served ? served.burnedKcal : energy.burned[at] ?? null, eaten = energy.eaten[at] ?? null, active = served ? served.activeKcal : energy.active[at] ?? null;
   // A day that is still running is judged against what is due by now; its energy is not judged at all, since what was burned is not final.
-  const open = day === today, budget = burned === null ? null : burned - (energy.deficitTarget ?? 0), eatenTone = open ? null : standing(eaten, budget, { lower: true, near: .9 });
+  const open = day === today, budget = served ? served.budgetKcal : energy.budget[at] ?? null, eatenTone = open ? null : standing(eaten, budget, { lower: true, near: .9 });
   const stages = night ? [
     { name: "Deep", colour: tone(1), value: hours(night.deep_hours), text: hoursText(hours(night.deep_hours) ?? 0) }, { name: "Core", colour: tone(2), value: hours(night.core_hours ?? night.light_hours), text: hoursText(hours(night.core_hours ?? night.light_hours) ?? 0) },
     { name: "REM", colour: tone(3), value: hours(night.rem_hours), text: hoursText(hours(night.rem_hours) ?? 0) }, { name: "Awake", colour: tone(6), value: hours(night.awake_hours), text: hoursText(hours(night.awake_hours) ?? 0) }] : [];
@@ -121,7 +123,7 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
     controls={<Stepper what="day" label={dayText(day, true)} previous={at > 0 && day > first ? () => onSelect(year[at - 1]) : undefined} next={at >= 0 && at < year.length - 1 && day < last ? () => onSelect(year[at + 1]) : undefined} />}>{() => <div className="jv-hl-day">
       <div className="jv-kpi jv-hl-day__top"><div className="jv-kpi__label"><Lightning aria-hidden="true" />{card}</div>
         <div className="jv-kpi__value"><span className="num-lg">{shownBurned === null ? "–" : <Roll>{whole(shownBurned)}</Roll>}</span>{shownBurned !== null && <span className="jv-unit">kcal</span>}</div>
-        {compared && compared.burned > 0 && <div className={"jv-kpi__bar" + (barTone ? " is-" + barTone : "")} role="img" aria-label={"Eaten " + whole(compared.eaten) + " of " + whole(compared.burned) + " kcal burned" + (barTone ? ", " + standingWord(barTone, true) + (energy.deficitTarget ? " with your deficit target" : "") : "")} style={{ "--v": Math.min(100, compared.eaten / compared.burned * 100) } as unknown as CSSProperties}><i /></div>}
+        {compared && compared.burned > 0 && <div className={"jv-kpi__bar" + (barTone ? " is-" + barTone : "")} role="img" aria-label={"Eaten " + whole(compared.eaten) + " of " + whole(compared.burned) + " kcal burned" + (barTone ? ", " + standingWord(barTone, true) + " against your " + whole(budget!) + " kcal budget" : "")} style={{ "--v": Math.min(100, compared.eaten / compared.burned * 100) } as unknown as CSSProperties}><i /></div>}
         {!single && <div className="jv-kpi__foot"><span>{burnedDays.length ? burnedDays.length + " of " + periodBurned.length + " days known · avg " + whole(average(burnedDays)!) + " kcal a day" : "No calories burned synced " + view.inPeriod}</span></div>}
         <div className="jv-kpi__foot"><span>{compared ? whole(Math.abs(compared.burned - compared.eaten)) + " kcal " + (compared.eaten <= compared.burned ? "under" : "over") + " what you burned" + (single ? "" : " on " + compared.days + (compared.days === 1 ? " logged day" : " logged days"))
           : single ? (missing ? missing + " · " : "") + (eaten === null ? "No meals logged this day" : whole(eaten) + " kcal eaten") : "No day with both meals and calories burned"}</span></div></div>
@@ -367,12 +369,13 @@ export function connect(values: (number | null)[]) {
 /** Days with a nutrition log. A day without one is empty and is never averaged as zero. */
 export function NutritionOverview() {
   const { today } = useHealth(), energy = useEnergy(), view = useWindow();
-  const energyGoal = useChartGoal("Energy"), carbGoal = useChartGoal("Carbohydrates"), fatGoal = useChartGoal("Fat");
+  const carbGoal = useChartGoal("Carbohydrates"), fatGoal = useChartGoal("Fat");
+  const budgetMean = average(view.cut(energy.budget.map((v, i) => energy.eaten[i] === null ? null : v)));
   const grid = energy.year.slice(-84), logged = energy.eaten.slice(-84).map(v => v === null ? null : 1), count = known(logged).length;
   const lastAt = lastKnown(energy.eaten), last = lastAt < 0 ? null : energy.year[lastAt], quiet = last === null || last < addDays(today, -7);
   const stretches = logged.filter((v, i) => v !== null && (logged[i - 1] ?? null) === null).length;
   // Calories, carbohydrates and fat are limits to stay under; protein is a floor to reach.
-  const rows = [{ name: "Calories", values: energy.eaten, target: energyGoal as number | null, unit: "kcal", lower: true }, { name: "Protein", values: energy.nutrient("protein_grams"), target: energy.proteinTarget, unit: "g", lower: false },
+  const rows = [{ name: "Calories", values: energy.eaten, target: budgetMean, unit: "kcal", lower: true }, { name: "Protein", values: energy.nutrient("protein_grams"), target: energy.proteinTarget, unit: "g", lower: false },
     { name: "Carbs", values: energy.nutrient("carbohydrates_grams"), target: carbGoal, unit: "g", lower: true }, { name: "Fat", values: energy.nutrient("fat_grams"), target: fatGoal, unit: "g", lower: true }]
     .map(row => ({ ...row, mean: average(view.cut(row.values)) })).filter(row => row.mean !== null).map(row => ({ ...row, tone: standing(row.mean, row.target, { lower: row.lower, near: row.lower ? .9 : .8 }) }));
   return <Panel title="Nutrition" w={4} reads={energy.reads} fresh={quiet && count > 0 ? <span className="jv-status jv-status--idle"><i className="jv-hl-ring" />Not logging now</span> : undefined}

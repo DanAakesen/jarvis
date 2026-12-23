@@ -1,23 +1,23 @@
-import {createContext,useContext,useEffect,useRef,useState,useSyncExternalStore} from "react";
-import {localDate,number,type Budget} from "../chat/health-data";
+import {useEffect,useRef,useState,useSyncExternalStore} from "react";
+import {number} from "../chat/health-data";
 import {useHomeRead} from "../home/useHomeRead";
 
+// Calories and protein come from Settings → Nutrition targets, so only goals without a server target live here.
 const spec={
-  Sleep:{unit:"h",initial:8,max:24},
-  Energy:{unit:"kcal",initial:2200,max:20000},
-  Carbohydrates:{unit:"g",initial:250,max:2000},
-  Fat:{unit:"g",initial:70,max:2000}
+  Sleep:{unit:"h",max:24},
+  Carbohydrates:{unit:"g",max:2000},
+  Fat:{unit:"g",max:2000}
 };
 type Goal=keyof typeof spec;
-const label=(goal:Goal|"Protein")=>goal==="Energy"?"Calories":goal;
 const key=(goal:Goal)=>"jarvis.chart-goal."+goal;
 const valid=(goal:Goal,value:number)=>value>0&&value<=spec[goal].max;
-function read(goal:Goal){
+/** A goal the owner saved on this PC; null when never set. */
+function read(goal:Goal):number|null{
   try{
     const value=Number(localStorage.getItem(key(goal)));
     if(valid(goal,value))return value;
   }catch{}
-  return spec[goal].initial;
+  return null;
 }
 function subscribe(fn:()=>void){
   window.addEventListener("chart-goal",fn);
@@ -46,13 +46,19 @@ export function useSleepGoal(account:string|null){
   return window.jarvisWindow?saved:local;
 }
 
-/** `current` is the value in force; the field follows it until the owner types. */
-function GoalInput({goal,current,note,unsaved,write}:{goal:Goal;current:number;note?:string;unsaved?:boolean;write:(value:number)=>Promise<void>|void}){
+/** `current` is the value in force, or null when unset; the field follows it until the owner types. `clear` unsets it. */
+function GoalInput({goal,current,note,unsaved,write,clear}:{goal:Goal;current:number|null;note?:string;unsaved?:boolean;write:(value:number)=>Promise<void>|void;clear?:()=>void}){
   const [draft,setDraft]=useState<string|null>(null),[error,setError]=useState("");
+  const shown=current===null?"":String(current);
   async function save(enter:boolean){
     // Enter also saves an untouched value that Jarvis does not have yet; leaving the field does not.
     if(draft===null&&!(enter&&unsaved))return;
-    const typed=draft??String(current),value=Number(typed.trim().replace(",","."));
+    const typed=(draft??shown).trim(),value=Number(typed.replace(",","."));
+    if(!typed&&(clear||current===null)){
+      try{clear?.();setDraft(null);setError("");}
+      catch(e){setError(e instanceof Error?e.message:"Could not save this goal.");}
+      return;
+    }
     if(!valid(goal,value)){setError("Use a positive number up to "+number(spec[goal].max)+".");return;}
     try{
       await write(value);
@@ -60,8 +66,8 @@ function GoalInput({goal,current,note,unsaved,write}:{goal:Goal;current:number;n
     }catch(e){setError(e instanceof Error?e.message:"Could not save this goal.");}
   }
   // The unit is also on the label as data, so Settings can show it outside the field.
-  return <label className="chart-goal" data-unit={spec[goal].unit}><span>{label(goal)} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
-    <input aria-label={label(goal)+" goal"} inputMode="decimal" value={draft??String(current)}
+  return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
+    <input aria-label={goal+" goal"} inputMode="decimal" placeholder="Unset" value={draft??shown}
       aria-invalid={!!error} onChange={e=>{setDraft(e.target.value);setError("");}} onBlur={()=>void save(false)}
       onKeyDown={e=>{
         if(e.key==="Enter"){e.preventDefault();void save(true);}
@@ -75,8 +81,13 @@ function keep(goal:Goal,value:number){
   catch{throw new Error("Could not save this goal on this PC.");}
   window.dispatchEvent(new Event("chart-goal"));
 }
+function forget(goal:Goal){
+  try{localStorage.removeItem(key(goal));}
+  catch{throw new Error("Could not save this goal on this PC.");}
+  window.dispatchEvent(new Event("chart-goal"));
+}
 function GoalField({goal}:{goal:Goal}){
-  return <GoalInput goal={goal} current={useSyncExternalStore(subscribe,()=>read(goal))} write={value=>keep(goal,value)}/>;
+  return <GoalInput goal={goal} current={useSyncExternalStore(subscribe,()=>read(goal))} write={value=>keep(goal,value)} clear={()=>forget(goal)}/>;
 }
 function SleepField({account}:{account:string|null}){
   const local=useSyncExternalStore(subscribe,()=>read("Sleep")),saved=useSavedSleepGoal(account);
@@ -88,30 +99,17 @@ function SleepField({account}:{account:string|null}){
     window.dispatchEvent(new CustomEvent("sleep-goal",{detail:value}));
     keep("Sleep",value);
   }
-  const note=!api||!account?undefined:saved.unsaved?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal; showing this PC's.":undefined;
-  return <GoalInput goal="Sleep" current={saved.value??local} unsaved={saved.unsaved} note={note} write={write}/>;
+  // A value only this PC has is offered for saving, never drawn on the charts.
+  const offered=saved.unsaved&&local!==null;
+  const note=!api||!account?undefined:offered?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal"+(local===null?".":"; showing this PC's."):undefined;
+  return <GoalInput goal="Sleep" current={saved.value??(saved.unsaved||saved.failed||!api||!account?local:null)} unsaved={offered} note={note} write={write}/>;
 }
 export function ChartGoals({metric,account}:{metric?:"sleep"|"nutrition";account:string|null}){
   return <section className="chart-goals">
-    <p>The sleep goal is saved to Jarvis and shared with your devices; the other chart goals save on this PC. Jarvis uses the shared calorie allowance for today and the shared protein target when available.</p>
+    <p>The sleep goal is saved to Jarvis and shared with your devices; carbohydrate and fat goals save on this PC. Calories and protein follow your Nutrition targets.</p>
     <div>{(Object.keys(spec) as Goal[]).filter(g=>!metric||(metric==="sleep")===(g==="Sleep")).map(g=>g==="Sleep"?<SleepField key={g} account={account}/>:<GoalField key={g} goal={g}/>)}</div>
   </section>;
 }
 
-/** A daily chart goal saved on this PC. */
+/** A daily chart goal saved on this PC; null when unset. */
 export const useChartGoal=(goal:Exclude<Goal,"Sleep">)=>useSyncExternalStore(subscribe,()=>read(goal));
-
-export const GoalBudget=createContext<Budget|null>(null);
-export function GoalBar({goal,value,day}:{goal:Goal|"Protein";value:unknown;day?:string}){
-  const budget=useContext(GoalBudget);
-  const local=useSyncExternalStore(subscribe,()=>goal==="Protein"?130:read(goal));
-  const target=goal==="Protein"?(budget?budget.protein?.targetGrams??local:null):
-    goal==="Energy"&&day===(budget?.localDate??localDate(new Date()))?budget?.kcal.allowanceKcal:local;
-  if(typeof value!=="number"||!Number.isFinite(value)||!target||target<0)return null;
-  const unit=goal==="Protein"?"g":spec[goal].unit;
-  const percent=Math.max(0,Math.min(100,100*value/target));
-  return <div className="chart-goal-bar">
-    <span>{label(goal)} goal · {number(value)} / {number(target)} {unit}</span>
-    <div aria-hidden><i style={{width:percent+"%"}}/></div>
-  </div>;
-}

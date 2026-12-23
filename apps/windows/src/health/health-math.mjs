@@ -76,6 +76,12 @@ export function zoneMinutes(rates, max) {
 
 export { sessionsOf };
 
+/** A day's calorie budget from the Nutrition targets: resting target + active − deficit. Unknown when any of them is.
+ * @param {number|null} resting @param {number|null} active @param {number|null} deficit */
+export function calorieBudget(resting, active, deficit) {
+  return resting === null || active === null || deficit === null ? null : resting + active - deficit;
+}
+
 /** Sessions per week against the two weekly targets. `met` is null when no target is set.
  * @param {{kind:string,day:string,minutes:number|null}[]} sessions @param {string[]} mondays
  * @param {number|null} gymTarget @param {number|null} runTarget */

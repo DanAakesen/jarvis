@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { catchUp, liftsByExercise, sessionsOf, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
+import { calorieBudget, catchUp, liftsByExercise, sessionsOf, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
+
+test("the calorie budget follows the Nutrition targets and is unknown when one is unset", () => {
+  assert.equal(calorieBudget(2100, 400, 500), 2000);
+  assert.equal(calorieBudget(2100, 400, 0), 2500);
+  assert.equal(calorieBudget(null, 400, 500), null);
+  assert.equal(calorieBudget(2100, null, 500), null);
+  assert.equal(calorieBudget(2100, 400, null), null);
+});
 
 test("a slow day raises what the rest of the week needs", () => {
   // Thursday after two slow days: three finished days, today is index 3.

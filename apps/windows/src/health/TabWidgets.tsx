@@ -310,11 +310,12 @@ export function LoggedDays() {
 }
 
 export function OnLoggedDays() {
-  const energy = useEnergy(), view = useWindow(), body = useBody(), energyGoal = useChartGoal("Energy"), carbGoal = useChartGoal("Carbohydrates"), fatGoal = useChartGoal("Fat");
+  const energy = useEnergy(), view = useWindow(), body = useBody(), carbGoal = useChartGoal("Carbohydrates"), fatGoal = useChartGoal("Fat");
   const mean = (values: (number | null)[]) => average(view.cut(values)), eaten = mean(energy.eaten), protein = mean(energy.nutrient("protein_grams")), carbs = mean(energy.nutrient("carbohydrates_grams")), fat = mean(energy.nutrient("fat_grams"));
-  const budget = energy.deficitTarget, judged = view.cut(energy.year.map((_, i) => energy.eaten[i] === null || energy.burned[i] === null || budget === null ? null : energy.eaten[i]! <= energy.burned[i]! - budget));
+  const deficitTarget = energy.deficitTarget, judged = view.cut(energy.year.map((_, i) => energy.eaten[i] === null || energy.budget[i] === null ? null : energy.eaten[i]! <= energy.budget[i]!));
+  const budgetMean = mean(energy.budget.map((v, i) => energy.eaten[i] === null ? null : v));
   // Calories, carbohydrates and fat are limits to stay under; protein is a floor to reach.
-  const rows = [{ name: "Calories", value: eaten, target: energyGoal as number | null, unit: "kcal", lower: true }, { name: "Protein", value: protein, target: energy.proteinTarget, unit: "g", lower: false }, { name: "Carbs", value: carbs, target: carbGoal, unit: "g", lower: true }, { name: "Fat", value: fat, target: fatGoal, unit: "g", lower: true }].filter(row => row.value !== null)
+  const rows = [{ name: "Calories", value: eaten, target: budgetMean, unit: "kcal", lower: true }, { name: "Protein", value: protein, target: energy.proteinTarget, unit: "g", lower: false }, { name: "Carbs", value: carbs, target: carbGoal, unit: "g", lower: true }, { name: "Fat", value: fat, target: fatGoal, unit: "g", lower: true }].filter(row => row.value !== null)
     .map(row => ({ ...row, tone: standing(row.value, row.target, { lower: row.lower, near: row.lower ? .9 : .8 }) }));
   const within = judged.filter(v => v === true).length, judgedDays = judged.filter(v => v !== null).length;
   return <Panel title="On the days you logged" sub={"averages · " + view.heading} w={5} loading="tiles" reads={[...energy.reads, ...body.reads]}>{() => eaten === null
@@ -327,7 +328,7 @@ export function OnLoggedDays() {
         .map(part => ({ ...part, text: Math.round(part.value / (protein * 4 + carbs * 4 + fat * 9) * 100) + "%" }))} />}
       <Stats>
         {protein !== null && body.latest !== null && <Stat label="Protein per kg" value={two(protein / body.latest)} unit="g" />}
-        <Stat label="Average deficit" tone={standing(mean(energy.deficit), budget)} value={mean(energy.deficit) === null ? null : signed(mean(energy.deficit)!, whole)} unit="kcal" />
+        <Stat label="Average deficit" tone={standing(mean(energy.deficit), deficitTarget)} value={mean(energy.deficit) === null ? null : signed(mean(energy.deficit)!, whole)} unit="kcal" />
         {known(judged as (number | null)[]).length > 0 && <Stat label="Days within budget" tone={shareStanding(within, judgedDays)} value={within} unit={"of " + judgedDays} />}
       </Stats>
     </>}</Panel>;

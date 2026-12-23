@@ -52,7 +52,7 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNot
         <dl className="jv-day__math">
           {row("Resting target", or(kcal?.restingKcal))}
           {row("Active", typeof kcal?.activeKcal === "number" ? "+" + whole(kcal.activeKcal) : "–")}
-          {row("Deficit goal", typeof kcal?.deficitKcal === "number" ? "−" + whole(kcal.deficitKcal) : "–")}
+          {row("Deficit goal", typeof kcal?.deficitKcal === "number" ? (kcal.deficitKcal ? "−" : "") + whole(kcal.deficitKcal) : "–")}
           {row("Budget", or(allowance), "is-sum")}
           {row("Eaten", or(eaten), "is-eaten")}
         </dl>
