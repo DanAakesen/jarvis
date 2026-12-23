@@ -324,7 +324,7 @@ struct JarvisProactiveSettingsTabView: View {
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
                         .monospacedDigit()
-                        .frame(maxWidth: JarvisSettingsLayout.hexWidth)
+                        .frame(width: JarvisSettingsLayout.hexWidth)
                         .disabled(!canEdit || maxBudget == 0)
                         .onSubmit {
                             budgetFocused = false
@@ -514,13 +514,14 @@ struct JarvisProactiveSettingsTabView: View {
     }
 }
 
-/// Chips that wrap onto as many lines as they need.
+/// Chips, buttons and swatches that wrap onto as many lines as they need.
 struct JarvisFlowChips<Content: View>: View {
     @Environment(\.jarvisTheme) private var theme
+    var spacing: CGFloat?
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        JarvisFlowLayout(spacing: theme.spacing.small) { content() }
+        JarvisFlowLayout(spacing: spacing ?? theme.spacing.small) { content() }
     }
 }
 
@@ -533,26 +534,34 @@ private struct JarvisFlowLayout: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let result = arrange(width: bounds.width, subviews: subviews)
-        for (index, origin) in result.origins.enumerated() {
-            subviews[index].place(at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
+        for (index, part) in result.parts.enumerated() {
+            subviews[index].place(at: CGPoint(x: bounds.minX + part.origin.x, y: bounds.minY + part.origin.y),
+                                  proposal: part.proposal)
         }
     }
 
-    private func arrange(width: CGFloat, subviews: Subviews) -> (size: CGSize, origins: [CGPoint]) {
-        var origins: [CGPoint] = []
+    private func arrange(width: CGFloat, subviews: Subviews)
+        -> (size: CGSize, parts: [(origin: CGPoint, proposal: ProposedViewSize)]) {
+        var parts: [(origin: CGPoint, proposal: ProposedViewSize)] = []
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, widest: CGFloat = 0
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width {
+            var proposal = ProposedViewSize.unspecified
+            var size = subview.sizeThatFits(proposal)
+            // Anything wider than a whole line gets the line's width, so its text wraps instead of running off.
+            if size.width > width {
+                proposal = ProposedViewSize(width: width, height: nil)
+                size = subview.sizeThatFits(proposal)
+            }
+            if x > 0, x + size.width > width + 0.5 {
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
             }
-            origins.append(CGPoint(x: x, y: y))
+            parts.append((CGPoint(x: x, y: y), proposal))
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
             widest = max(widest, x - spacing)
         }
-        return (CGSize(width: widest, height: y + rowHeight), origins)
+        return (CGSize(width: widest, height: y + rowHeight), parts)
     }
 }

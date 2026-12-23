@@ -895,43 +895,55 @@ private struct JarvisDeploymentRequestPanel: View {
     }
 
     private var quickActionsRow: some View {
-        JarvisThemeHStack(spacing: .small) {
-            Button(JarvisSettingsCopy.requestModel) {
-                modelFocused = false
-                Task {
-                    await controller.submitQuickRequest(
-                        client: client,
-                        readOnly: readOnly,
-                        onFailure: onFailure,
-                        onRefreshSettings: onRefreshSettings
-                    )
-                }
+        ViewThatFits(in: .horizontal) {
+            JarvisThemeHStack(spacing: .small) {
+                quickRequestActions
+                Spacer(minLength: 0)
+                detailedOptionsToggle
             }
-            .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
-            .disabled(client == nil || readOnly || !controller.canSubmitQuickRequest)
-            .accessibilityIdentifier("settings.deployment.requestQuick")
-
-            Button(JarvisSettingsCopy.checkOptions) {
-                modelFocused = false
-                Task { await controller.runFilteredDiscovery(client: client) }
+            JarvisFlowChips {
+                quickRequestActions
+                detailedOptionsToggle
             }
-            .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
-            .disabled(client == nil || controller.isDiscovering || !JarvisDeploymentOptionsLogic.validModelName(controller.trimmedModelName))
-            .accessibilityIdentifier("settings.deployment.checkOptions")
-
-            Spacer(minLength: 0)
-
-            Button(controller.showDetailedOptions ? JarvisSettingsCopy.hideDetailedOptions : JarvisSettingsCopy.detailedOptions) {
-                controller.showDetailedOptions.toggle()
-                if controller.showDetailedOptions {
-                    controller.applyDiscoveredDefaultsIfEmpty()
-                }
-            }
-            .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-            .accessibilityIdentifier("settings.deployment.toggleDetailed")
         }
         .jarvisPadding(.horizontal, .large)
         .jarvisPadding(.vertical, .small)
+    }
+
+    @ViewBuilder private var quickRequestActions: some View {
+        Button(JarvisSettingsCopy.requestModel) {
+            modelFocused = false
+            Task {
+                await controller.submitQuickRequest(
+                    client: client,
+                    readOnly: readOnly,
+                    onFailure: onFailure,
+                    onRefreshSettings: onRefreshSettings
+                )
+            }
+        }
+        .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
+        .disabled(client == nil || readOnly || !controller.canSubmitQuickRequest)
+        .accessibilityIdentifier("settings.deployment.requestQuick")
+
+        Button(JarvisSettingsCopy.checkOptions) {
+            modelFocused = false
+            Task { await controller.runFilteredDiscovery(client: client) }
+        }
+        .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
+        .disabled(client == nil || controller.isDiscovering || !JarvisDeploymentOptionsLogic.validModelName(controller.trimmedModelName))
+        .accessibilityIdentifier("settings.deployment.checkOptions")
+    }
+
+    private var detailedOptionsToggle: some View {
+        Button(controller.showDetailedOptions ? JarvisSettingsCopy.hideDetailedOptions : JarvisSettingsCopy.detailedOptions) {
+            controller.showDetailedOptions.toggle()
+            if controller.showDetailedOptions {
+                controller.applyDiscoveredDefaultsIfEmpty()
+            }
+        }
+        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+        .accessibilityIdentifier("settings.deployment.toggleDetailed")
     }
 
     private var detailedFieldsBox: some View {

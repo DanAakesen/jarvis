@@ -19,14 +19,14 @@ void app.whenReady().then(async()=>{
    const {HostedAsset}=await import('/src/chat/GeneratedResult.tsx');
    let attempts=0;
    window.jarvisWindow={
-     prepareArtifact:async()=>{if(!attempts++)throw Error("private error");return {url:"./orb-orange.png"}},
+     prepareArtifact:async()=>{if(!attempts++)throw Error("private error");return {url:"./sample-image.svg"}},
      releaseArtifact:async()=>{window.released=true;}
    };
    const host=document.createElement('div');
    host.className="chat-view";host.style="position:fixed;inset:80px;width:400px;height:340px";
    document.body.append(host);
    window.testRoot=dom.createRoot(host);
-   window.testRoot.render(React.createElement(HostedAsset,{id:"sample",source:"sample",kind:"attachment",title:"Orb"}));
+   window.testRoot.render(React.createElement(HostedAsset,{id:"sample",source:"sample",kind:"attachment",title:"Sample image"}));
  })()`);
  const run=js=>wc.executeJavaScript(js);
  await delay(450);
