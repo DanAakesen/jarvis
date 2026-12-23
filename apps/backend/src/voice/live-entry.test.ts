@@ -5888,8 +5888,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
   it.each<{ name: string; saved: string; asked: string; lines: string[]; talk: (live: ReturnType<typeof speaker>) => void }>([
     {
-      name: 'words he adds while Jarvis answers', saved: 'Check my calendar please', asked: 'Check my calendar',
-      lines: ['dan/-: Check my calendar please', 'jarvis/gpt-live-1.2: Sure.'],
+      name: 'words he adds while Jarvis answers', saved: 'Check my calendar', asked: 'Check my calendar',
+      lines: ['dan/-: Check my calendar', 'dan/-: please', 'jarvis/gpt-live-1.2: Sure.'],
       talk: live => { live.dan('Check my calendar', 1_000); live.handoff(1, 1_900); live.dan(' please', 2_000); live.jarvis('Sure.', 3_000); },
     },
     {
@@ -5967,7 +5967,35 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => store.messages.some(message => message.text === `Answer ${n}.`), 'the answer stored');
     }
     expect(provider.runs.map(run => run.text)).toEqual(['Check my calendar.', 'And my mail.']);
-    expect(provider.runs[1]!.messageId).not.toBe(provider.runs[0]!.messageId);
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Check my calendar.', 'dan: And my mail.', 'jarvis: Sure.', 'jarvis: Answer 1.', 'jarvis: Answer 2.',
+    ]);
+    expect(provider.runs.map(run => run.messageId)).toEqual(store.messages.slice(0, 2).map(message => message.id));
+  });
+
+  it.each(['before', 'after'])('keeps two turns around a greeting apart when Jarvis is transcribed late, %s the handoff', async when => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan('Good morning.', 1_000);
+    live.dan('Check my calendar.', 4_000);
+    if (when === 'before') live.jarvis('How can I help?', 2_200);
+    live.handoff(1, 4_900);
+    if (when === 'after') live.jarvis('How can I help?', 2_200);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Here it is.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Good morning.', 'jarvis: How can I help?', 'dan: Check my calendar.', 'jarvis: Here it is.',
+    ]);
+    expect(provider.runs[0]).toMatchObject({ messageId: store.messages[2]!.id, text: 'Check my calendar.' });
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the follow-up');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: Check my calendar.\nJarvis: Here it is.');
   });
 
   it.each<{ name: string; announced?: number[]; order: number[]; spoke?: boolean }>([
@@ -6001,8 +6029,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await device.waitFor(() => device.typed.view().ready, 'typed ready');
     device.sendTyped('And tomorrow?');
     await until(() => provider.runs.length === 3, 'the follow-up');
-    expect(provider.runs[2]!.earlierTurns!.split('\n').filter(line => line.startsWith('Dan:')).sort())
-      .toEqual(['Dan: And my mail.', 'Dan: Check my calendar.']);
+    expect(provider.runs[2]!.earlierTurns!.split('\n').filter(line => line.startsWith('Dan:')))
+      .toEqual(['Dan: Check my calendar.', 'Dan: And my mail.']);
   });
 
   it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {

@@ -7,17 +7,18 @@
  * follow audio cadence rather than turns, both sides' fragments can interleave, and no transcript-done event exists. So the cut is
  * ours and unverified against a real call. A Jarvis message ends after a quiet spell, at a gap on the timeline, when Dan speaks after
  * it, at a request Dan made over it, when a PI answer reaches the model, before a typed message, when the session drops or ends, and at a
- * length cap. A message of Dan's ends when Jarvis has spoken after it, after a long quiet spell, at a request (below), before a typed
- * message, when the session ends and at a length cap. Each message is handed over once, when it ends; there are no partial messages.
+ * length cap. A message of Dan's ends where Jarvis spoke with none of Dan's words over it (also when that transcript comes after
+ * his later words), after a long quiet spell, at every handoff to the backend, before a typed message, when the session ends and at
+ * a length cap. Each message is handed over once, when it ends; there are no partial messages.
  * Messages are handed over in the order they started, so speech that began over Dan's follows his. Words of his that arrive after the
  * call ended, before Foundry's `session.closed`, are still taken: a sentence he was saying at the end waits for them.
  *
  * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at the handoff and
  * gives back the message that holds those fragments, even when it was saved before the tool call came and holds more than them, so
  * the request is in History once. It goes by place on the timeline, never by text: the same words said twice stay two messages. A
- * message is one request's only, and a new handoff ends the words of the one before it, also words transcribed after both. Where
- * the request's words begin never cuts his message: G1 may start them where Jarvis's speech ended, and speech over him must not
- * split his sentence in History.
+ * message is one request's only. A word he adds after a handoff is its own message, whether or not the request was saved yet. Where
+ * the request's words begin never cuts his message by itself: G1 may start them where Jarvis's speech ended, and speech over him
+ * must not split his sentence in History.
  *
  * Nothing links speech to a PI answer, so a message counts as that answer said aloud only when all of it repeats the answer word for
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
@@ -112,9 +113,10 @@ export function createLiveSpokenReplies(options: {
     held.push({ start: said[0]!.start, write: () => { message.stored = options.heard(text); } });
   };
 
-  // A handoff that a later one followed ends the words of its own request, also words transcribed only after both.
+  // Each handoff ends the words before it, also words transcribed only after it or after a later one. Cutting at the latest one too
+  // keeps a request's words apart from the next when they are saved before that next handoff is known.
   const closeDan = (before = Infinity): void => {
-    for (const at of handoffs.slice(0, -1)) if (at < before) cutDan(at);
+    for (const at of handoffs) if (at < before) cutDan(at);
     cutDan(before);
   };
 
@@ -155,8 +157,8 @@ export function createLiveSpokenReplies(options: {
     open = undefined;
     const text = segment?.text.trim();
     if (segment && text) {
-      // What Dan had finished saying when this speech started is its own message.
-      if (dan.every(fragment => fragment.end <= segment.start)) closeDan();
+      // Speech with none of Dan's words over it separates what he said before it from what he says after it.
+      if (dan.every(fragment => fragment.end <= segment.start || fragment.start >= segment.end)) closeDan(segment.start);
       const voices = repeatOf(text, segment.start, segment.since);
       held.push({ start: segment.start, write: () => { options.emit({ text, ...(voices ? { voices } : {}) }); } });
     }
@@ -229,6 +231,9 @@ export function createLiveSpokenReplies(options: {
     },
     flush,
     claim: (from, at) => {
+      // Speech Dan has spoken after is over, also when its transcript came only after those words.
+      const speaking = open;
+      if (speaking && dan.some(fragment => fragment.start >= speaking.end)) close();
       closeDan(at);
       const request = [...heard].reverse().find(message => !message.claimed && message.said.some(word => word.start >= from && word.start < at));
       if (request) request.claimed = true;

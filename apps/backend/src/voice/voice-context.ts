@@ -23,7 +23,7 @@ interface VoiceHistoryEntry {
 export interface VoiceHistory {
   /** Records one turn. The same id and role again replaces its text; empty text records nothing. */
   record(role: 'dan' | 'jarvis', id: string, text: string, answersId?: string): void;
-  /** Ties a recorded turn to the History message it was stored as. */
+  /** Ties a recorded turn to the History message it was stored as. With `storedOrder`, a turn of Dan's then takes that place. */
   stored(role: 'dan' | 'jarvis', id: string, messageId: string): void;
   /** The newest turns that fit the bound, oldest first, without the turn `excludeOwnerId` names (the one being answered). */
   format(excludeOwnerId?: string): string | undefined;
@@ -34,7 +34,10 @@ export interface VoiceHistory {
   quotedMessageIds(excludeOwnerId?: string): () => readonly string[];
 }
 
-export function createVoiceHistory(): VoiceHistory {
+const storedAfter = (other: string | undefined, messageId: string): boolean =>
+  other !== undefined && /^\d+$/u.test(other) && /^\d+$/u.test(messageId) && BigInt(other) > BigInt(messageId);
+
+export function createVoiceHistory(options: { readonly storedOrder?: boolean } = {}): VoiceHistory {
   const history: VoiceHistoryEntry[] = [];
   const quoted = (excludeOwnerId?: string) => {
     const turns: { entry: VoiceHistoryEntry; line: string }[] = [];
@@ -65,8 +68,13 @@ export function createVoiceHistory(): VoiceHistory {
       while (history.length > MAX_VOICE_HISTORY_ENTRIES) history.shift();
     },
     stored(role, id, messageId) {
-      const entry = history.find(other => other.id === id && other.role === role);
-      if (entry) entry.messageId = messageId;
+      const index = history.findIndex(other => other.id === id && other.role === role);
+      const entry = history[index];
+      if (!entry) return;
+      entry.messageId = messageId;
+      if (!options.storedOrder || role !== 'dan') return;
+      const later = history.findIndex(other => other.role === 'dan' && storedAfter(other.messageId, messageId));
+      if (later >= 0 && later < index) history.splice(later, 0, ...history.splice(index, 1));
     },
     format(excludeOwnerId) {
       const turns = quoted(excludeOwnerId);

@@ -197,7 +197,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     log: turn => { app.log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn'); },
   });
   // The same two notes the Realtime relay gives its PI turns, from the same owner (`voice-context.ts`). Only verified material goes in.
-  const history = createVoiceHistory();
+  // Stored order: two asks can reach PI in another order than Dan spoke them.
+  const history = createVoiceHistory({ storedOrder: true });
   const proactiveContext = createProactiveContextRead({
     reader: () => app.proactiveConversationContext,
     ownerId: context.ownerObjectId,
