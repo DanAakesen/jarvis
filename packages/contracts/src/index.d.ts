@@ -306,6 +306,8 @@ export interface HealthProgressDay {
   readonly fatMassKg: number | null;
   readonly leanBodyMassKg: number | null;
   readonly muscleMassKg: number | null;
+  /** Body figures recorded that day but left out as implausible next to neighbouring readings; their fields are null. */
+  readonly excludedReadings: readonly ('weightKg' | 'bodyFatPercent' | 'leanBodyMassKg' | 'muscleMassKg')[];
 }
 export interface HealthProgressStat {
   /** Always null for body measurements. */
@@ -317,6 +319,7 @@ export interface HealthProgressStat {
 export interface HealthProgressSummary {
   readonly current: HealthProgressStat;
   readonly previous: HealthProgressStat;
+  /** Null when a period has no data, or when body averages differ too much to be the same baseline. */
   readonly averageChange: number | null;
 }
 /** Calorie totals over days that have logged meals and a known budget. */

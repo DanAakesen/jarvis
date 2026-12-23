@@ -38,7 +38,9 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   [`progress/`](progress/model.ts): one SQL batch per selected period, the
   nutrition budget rule and the workout matcher that monthly training history
   uses. `createHealthProgress` gives Home and the Health briefing the same
-  weekly facts in process, without a request or a model call.
+  weekly facts in process, without a request or a model call. A body reading far
+  from its neighbours is left out and named in `excludedReadings`; body averages
+  too far apart give no change.
 - [Nutrition](nutrition/README.md) owns the meal ledger and its owner-facing
   tools. [Health upload](health-upload/README.md) owns ingestion and delivery
   receipts. See the [native contract](../../../../docs/ios/integration-contract.md)

@@ -150,8 +150,69 @@ function dayBudget(metrics: readonly ProgressMetricRow[], meals: readonly Record
   return { totals, figures: deriveBudget({ targets: context.targets, burn, meals: totals }) };
 }
 
+function bodyReading(rows: readonly ProgressMetricRow[]) {
+  // Ingestion stores percent; the Watch and widgets also accept a stored fraction, so this does too.
+  const fraction = measurement(rows, [bodyFatMetric], 'fraction');
+  const percent = measurement(rows, [bodyFatMetric], '%') ?? (fraction === null ? null : round2(fraction * 100));
+  return {
+    weightKg: measurement(rows, weightMetrics, 'kg'),
+    bodyFatPercent: percent !== null && percent < 100 ? percent : null,
+    leanBodyMassKg: measurement(rows, [leanMassMetric], 'kg'),
+    muscleMassKg: measurement(rows, muscleMassMetrics, 'kg'),
+  };
+}
+
+type BodyMetric = keyof ReturnType<typeof bodyReading>;
+/** How far a reading, or a period average, may plausibly sit from its neighbours before it is another baseline. */
+const plausibleShare: Partial<Record<HealthProgressMetric, number>> = {
+  weightKg: 0.12, leanBodyMassKg: 0.12, muscleMassKg: 0.12, bodyFatPercent: 0.3, fatMassKg: 0.3,
+};
+/** Days of body readings around a period that the outlier rule judges against. */
+export const bodyContextDays = 60;
+
+/** The Windows Health rule: the worst reading that sits far from up to three neighbours each side is left out first. */
+function implausibleDates(readings: { date: string; value: number }[], share: number): Set<string> {
+  const kept = [...readings];
+  const out = new Set<string>();
+  for (;;) {
+    let worst = -1;
+    let most = share;
+    kept.forEach((reading, at) => {
+      const around = [...kept.slice(Math.max(0, at - 3), at), ...kept.slice(at + 1, at + 4)]
+        .filter(other => Math.abs(Date.parse(other.date) - Date.parse(reading.date)) <= bodyContextDays * dayMs)
+        .map(other => other.value).sort((a, b) => a - b);
+      if (around.length < 2) return;
+      const half = Math.floor(around.length / 2);
+      const middle = around.length % 2 ? around[half]! : (around[half - 1]! + around[half]!) / 2;
+      const off = Math.abs(reading.value - middle) / middle;
+      if (off > most) { most = off; worst = at; }
+    });
+    if (worst < 0) return out;
+    out.add(kept[worst]!.date);
+    kept.splice(worst, 1);
+  }
+}
+
+/** Implausible body figures per day. A rejected weigh-in takes the rest of that scale reading with it. */
+function excludedBody(metrics: ReadonlyMap<string, ProgressMetricRow[]>): Map<string, BodyMetric[]> {
+  const readings = [...metrics].sort(([a], [b]) => a.localeCompare(b)).map(([date, rows]) => ({ date, ...bodyReading(rows) }));
+  const excluded = new Map<string, BodyMetric[]>();
+  const reject = (date: string, metric: BodyMetric) => excluded.set(date, [...(excluded.get(date) ?? []), metric]);
+  const judge = (metric: BodyMetric, skip: Set<string>) => implausibleDates(
+    readings.flatMap(reading => reading[metric] === null || skip.has(reading.date) ? [] : [{ date: reading.date, value: reading[metric] }]),
+    plausibleShare[metric]!);
+  const weighed = judge('weightKg', new Set());
+  for (const metric of ['bodyFatPercent', 'leanBodyMassKg', 'muscleMassKg'] as const) {
+    const out = judge(metric, weighed);
+    for (const reading of readings) if (reading[metric] !== null && (weighed.has(reading.date) || out.has(reading.date))) reject(reading.date, metric);
+  }
+  for (const date of weighed) reject(date, 'weightKg');
+  return excluded;
+}
+
 export function buildDays(rows: ProgressRows, period: HealthProgressRange, context: BuildContext): HealthProgressDay[] {
   const metrics = groupByDay(rows.metrics, row => row.metric_date);
+  const excluded = excludedBody(metrics);
   const meals = groupByDay(rows.meals, row => row.day);
   const sleep = new Map(rows.sleep.map(row => [row.day, row.hours]));
   return datesIn(period).map(date => {
@@ -160,11 +221,10 @@ export function buildDays(rows: ProgressRows, period: HealthProgressRange, conte
     const isToday = date === context.today;
     // A past day without logged meals is unknown, not a day without food.
     const unlogged = totals.meals === 0 && !isToday;
-    const weightKg = measurement(dayMetrics, weightMetrics, 'kg');
-    // Ingestion stores percent; the Watch and widgets also accept a stored fraction, so this does too.
-    const fraction = measurement(dayMetrics, [bodyFatMetric], 'fraction');
-    const percent = measurement(dayMetrics, [bodyFatMetric], '%') ?? (fraction === null ? null : round2(fraction * 100));
-    const bodyFatPercent = percent !== null && percent < 100 ? percent : null;
+    const body = bodyReading(dayMetrics);
+    const excludedReadings = excluded.get(date) ?? [];
+    for (const metric of excludedReadings) body[metric] = null;
+    const { weightKg, bodyFatPercent } = body;
     return {
       date,
       partial: isToday,
@@ -179,8 +239,9 @@ export function buildDays(rows: ProgressRows, period: HealthProgressRange, conte
       weightKg,
       bodyFatPercent,
       fatMassKg: weightKg !== null && bodyFatPercent !== null ? round2(weightKg * bodyFatPercent / 100) : null,
-      leanBodyMassKg: measurement(dayMetrics, [leanMassMetric], 'kg'),
-      muscleMassKg: measurement(dayMetrics, muscleMassMetrics, 'kg'),
+      leanBodyMassKg: body.leanBodyMassKg,
+      muscleMassKg: body.muscleMassKg,
+      excludedReadings,
     };
   });
 }
@@ -204,7 +265,10 @@ export function summarize(current: readonly HealthProgressDay[], previous: reado
   return Object.fromEntries(summaryMetrics.map(metric => {
     const now = stat(current, metric);
     const before = stat(previous, metric);
-    const averageChange = now.average !== null && before.average !== null ? round2(now.average - before.average) : null;
+    const change = now.average !== null && before.average !== null ? round2(now.average - before.average) : null;
+    // Sparse body readings from another baseline are not a trend.
+    const share = plausibleShare[metric];
+    const averageChange = change !== null && share !== undefined && Math.abs(change) > before.average! * share ? null : change;
     return [metric, { current: now, previous: before, averageChange }];
   })) as Record<HealthProgressMetric, HealthProgressSummary>;
 }
@@ -411,7 +475,7 @@ export function weeklyFacts(progress: HealthProgress): HealthWeeklyAssessment {
     if (summary.current.average === null) { missing.push(key); return; }
     const change = summary.averageChange;
     const shown = change === null ? null : Number(change.toFixed(digits));
-    const comparison = shown === null ? 'no data the week before'
+    const comparison = shown === null ? summary.previous.average === null ? 'no data the week before' : 'not comparable with the week before'
       : shown === 0 ? 'unchanged from the week before'
         : `${direction(shown)} ${number(Math.abs(shown), digits)} ${unit} from the week before`.replace('  ', ' ');
     const value = `${number(summary.current.average, digits)} ${unit}`.trim();

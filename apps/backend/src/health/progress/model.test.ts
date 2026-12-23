@@ -91,6 +91,23 @@ describe('daily figures and totals', () => {
     expect(progress.summaries.muscleMassKg.current).toEqual({ total: null, average: null, recordedDays: 0 });
   });
 
+  it('leaves out a stray scale reading with its body fat and never shows it as a trend', () => {
+    const weighIn = (date: string, kg: number) => [metric(date, 'body_mass', kg, 'kg'), metric(date, 'body_fat_percentage', 20, '%')];
+    const stray = build({ metrics: [...weighIn('2026-04-20', 58), ...weighIn('2026-05-05', 84), ...weighIn('2026-05-12', 84.5)] });
+    expect(stray.summaries.weightKg).toMatchObject({ current: { average: 84.5 }, previous: { average: 84 }, averageChange: 0.5 });
+    const inPeriod = build({ metrics: [...weighIn('2026-05-05', 58), ...weighIn('2026-05-11', 84), ...weighIn('2026-05-12', 84.5)] });
+    expect(inPeriod.previousDays[1]).toMatchObject({
+      weightKg: null, bodyFatPercent: null, fatMassKg: null, excludedReadings: ['bodyFatPercent', 'weightKg'],
+    });
+  });
+
+  it('gives no change between two readings from different baselines', () => {
+    const progress = build({ metrics: [metric('2026-05-05', 'body_mass', 58, 'kg'), metric('2026-05-12', 'body_mass', 84, 'kg')] });
+    expect(progress.summaries.weightKg).toMatchObject({ current: { average: 84 }, previous: { average: 58 }, averageChange: null });
+    expect(weeklyFacts(progress).facts.find(fact => fact.key === 'weight'))
+      .toMatchObject({ change: null, text: 'Weight 84 kg on average (1 measurement), not comparable with the week before.' });
+  });
+
   it('totals and averages recorded days against the same elapsed days', () => {
     expect(progress.summaries.activeKcal).toEqual({
       current: { total: 1500, average: 500, recordedDays: 3 },
