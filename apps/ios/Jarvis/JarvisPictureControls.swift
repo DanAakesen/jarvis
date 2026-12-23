@@ -298,7 +298,7 @@ struct JarvisVideoRoundButton: View {
     }
 }
 
-/// A pill with words on the live video ("Smaller", "Stop camera"): 36 pt high, in a 44 pt touch area.
+/// A pill with words on the live video ("Minimize", "Stop camera"): 36 pt high, in a 44 pt touch area.
 struct JarvisVideoPillButton: View {
     let title: String
     let systemImage: String
@@ -314,6 +314,7 @@ struct JarvisVideoPillButton: View {
                     .font(JarvisFont.font(size: JarvisPictureMetrics.onVideoIcon, weight: .medium))
                 Text(title)
                     .font(JarvisFont.font(size: JarvisPictureMetrics.onVideoLabel, weight: .medium))
+                    .lineLimit(1)
             }
             .foregroundStyle(design.palette.ink)
             .padding(.horizontal, JarvisPictureMetrics.onVideoPillPaddingX)

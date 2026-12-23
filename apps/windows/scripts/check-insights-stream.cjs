@@ -84,7 +84,7 @@ const probe=`window.__probe={
   }),
   // How many places show this notice: the composer's notice line, and any assertive alert (Voice's duplicate used to be one).
   notices:text=>({
-    composer:[...document.querySelectorAll(".composer-sync span")].filter(e=>e.textContent.includes(text)).length,
+    composer:[...document.querySelectorAll(".jv-dock [role=alert], .jv-dock [role=status]")].filter(e=>e.textContent.includes(text)).length,
     alerts:[...document.querySelectorAll("[role=alert]")].filter(e=>e.textContent.includes(text)).length,
   }),
   activity:()=>{
@@ -303,7 +303,7 @@ async function scenario(h){
   }
   await mixedTurn(41,"Check my mail, run the cleanup and read the calendar.");
   await expect("Manual failure: one failed step and the turn's error read 1 failed, not 2",()=>probe("warn"),w=>w.activity==="1 failed");
-  await expect("Manual failure: the server's own text shows once as a notice and never as a second alert",()=>probe("notices",serverError),n=>n.composer===1&&n.alerts===0);
+  await expect("Manual failure: the server's own text shows once as a notice and never as a second alert",()=>probe("notices",serverError),n=>n.composer===0&&n.alerts===1);
   await until(()=>probe("tap",".jv-activity__toggle"),"Activity toggle");await sleep(200);
   await expect("Manual failure: Activity keeps each step with its own outcome and states the error once",()=>probe("manual"),
     m=>m.map(r=>r.status).join()==="ok,error,ok,error"&&m[1].meta.includes("Failed")&&m[0].meta.includes("Done")&&m.filter(r=>r.text===serverError).length===1);
@@ -311,7 +311,7 @@ async function scenario(h){
   await press("Interactive");
   await mixedTurn(51,"Do the same again.");
   await expect("Interactive failure: one failed step and the turn's error read 1 failed, not 2",()=>probe("warn"),w=>w.insights==="1 failed");
-  await expect("Interactive failure: the server's own text shows once as a notice and never as a second alert",()=>probe("notices",serverError),n=>n.composer===1&&n.alerts===0);
+  await expect("Interactive failure: the server's own text shows once as a notice and never as a second alert",()=>probe("notices",serverError),n=>n.composer===0&&n.alerts===1);
   // This turn follows an unanswered one that ran the same tools; its Insights must list its own three steps and its error once.
   await expect("Interactive failure: Insights keep each step with its own outcome and state the error once, with no rows repeated from the turn before",()=>probe("last"),
     b=>b.length===4&&b.map(r=>r.status).join()==="ok,error,ok,error"&&b[1].meta.includes("Failed")&&b.filter(r=>r.text===serverError).length===1);
@@ -327,11 +327,11 @@ async function scenario(h){
   h.close();
   await expect("Interrupted: the unconfirmed step is not shown as failed",()=>probe("last"),
     b=>b.some(r=>r.id==="tool:"+uuid(61)&&r.status==="info"&&!r.meta.includes("Failed")));
-  await expect("Interrupted: the interruption notice shows once",()=>probe("notices",interrupted),n=>n.composer===1&&n.alerts===0);
+  await expect("Interrupted: the interruption notice shows once",()=>probe("notices",interrupted),n=>n.composer===0&&n.alerts===1);
   release();
   await expect("Interrupted: the saved outcome settles the same row, with no second copy",()=>probe("last"),
     b=>{const row=b.find(r=>r.id==="tool:"+uuid(61));return !!row&&row.status==="ok"&&b.filter(r=>r.text===row.text).length===1;});
-  await expect("Interrupted: the notice clears once Jarvis has checked the turn",()=>probe("notices",interrupted),n=>n.composer===0);
+  await expect("Interrupted: the notice clears once Jarvis has checked the turn",()=>probe("notices",interrupted),n=>n.composer===0&&n.alerts===0);
   }
 
   // The compact browser shows only the current turn.

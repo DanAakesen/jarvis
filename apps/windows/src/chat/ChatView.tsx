@@ -762,7 +762,6 @@ export function ChatView({
               {full?<IconButton className="voice-hangup" label="End voice and return to typing" onClick={() => dispatch({ type: "voice", active: false })}><PhoneDisconnect size={19} /></IconButton>
                 :<Button className="voice-end" aria-label="End voice and return to typing" onClick={() => dispatch({ type: "voice", active: false })}>End</Button>}
             </div>
-            {!full&&chat.error && <p role="alert">{chat.error}</p>}
             {!chat.live && <p className="chat-footnote">Microphone and audio are off in this preview.</p>}
           </motion.div>
         )}
