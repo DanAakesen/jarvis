@@ -2,7 +2,6 @@ import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
-import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
 import type { PiMessageRecord } from '../pi/store.js';
@@ -332,56 +331,65 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it('S5 Nutrition: log a meal, ask for calories logged and left, then protein still needed', async () => {
+    it('S5 Nutrition: log a meal, ask for calories logged and left, then protein still needed, in all three', async () => {
       const approval = 'That portion sounds about right. Put it in my food diary.';
-      const approvalPrompts: string[] = [];
-      const { rows, chat, chatWorld, voiceWorld } = await runBoth({
-        title: 'S5 Nutrition: "log 200 g chicken and rice", "calories logged and left", "protein still needed"',
-        ...sequence(['Log 200 grams of chicken and rice.', approval, 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
+      const readerPrompts: Array<{ reply: { text: string }; draft: { messageId: string; mealName: string } }> = [];
+      const meals = async (world: ParityWorld) => (await world.daily.nutrition.store.history({ limit: 10 }, new AbortController().signal)).rows;
+      const captured = async (world: ParityWorld) => (await meals(world)).map(meal => meal.capture_method);
+      // The day every parity turn is stamped with, which is the day PI is told and the meal is filed under.
+      const turnDay = '2026-11-21';
+      const dayAndTargets = [
+        find('health query nutrition targets'),
+        call('health_query', { source: 'daily.nutrition.days', startDate: turnDay, endDate: turnDay }),
+        call('health_nutrition_targets', { operation: 'read' }),
+      ];
+      const logged = (tools: Parameters<typeof result>[0]) => result(tools, -2).items[0] as { energy_kcal: number; protein_grams: number };
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+        title: 'S5 Nutrition: "log 200 g chicken breast", "calories logged and left", "protein still needed"',
+        ...sequenceLive(['Log 200 grams of chicken breast.', approval, 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
         setup(world) {
-          world.app.approvalInterpreter = createApprovalInterpreter({ model: async prompt => {
-            approvalPrompts.push(prompt.user);
-            return JSON.stringify({ verdict: 'approve', confidence: 1 });
-          } });
+          world.daily.nutrition.reader = async prompt => {
+            const asked = JSON.parse(prompt.user) as typeof readerPrompts[number];
+            readerPrompts.push(asked);
+            return JSON.stringify({ status: 'approved', offerMessageId: asked.draft.messageId, food: null, mealType: null, mealDate: null, localTime: null });
+          };
         },
         script: [
           { steps: [
             { say: 'Logging that meal.' }, find('health food review log estimate'),
-            call('health_food_review', { change: { operation: 'log_estimate', food: { mealName: 'Chicken and rice', referenceComponents: [{ name: 'chicken', grams: 100 }, { name: 'rice', grams: 100 }] } } }),
+            call('health_food_review', { change: { operation: 'log_estimate', food: { mealName: 'Chicken breast', referenceComponents: [{ name: 'chicken breast', grams: 200, preparationMethod: null }] } } }),
             { say: tools => String(result(tools).presentation) },
           ] },
           { steps: [
             find('health food review confirm estimate'),
             call('health_food_review', { change: { operation: 'confirm_estimate' } }),
-            { say: tools => `Logged chicken and rice: about ${result(tools).record.energyKcal} calories and ${result(tools).record.proteinGrams} grams of protein.` },
+            { say: tools => `Logged chicken breast: about ${result(tools).record.energy_kcal} calories and ${result(tools).record.protein_grams} grams of protein.` },
           ] },
           { steps: [
-            { say: 'Checking your day.' }, find('health query nutrition targets'),
-            call('health_query', { source: 'nutrition' }), call('health_nutrition_targets', { operation: 'read' }),
-            { say: tools => `You have logged ${result(tools, -2).energyKcal} calories, so ${result(tools).targets.energyKcal - result(tools, -2).energyKcal} are left today.` },
+            { say: 'Checking your day.' }, ...dayAndTargets,
+            { say: tools => `You have logged ${logged(tools).energy_kcal} calories, so ${result(tools).targets.restingKcal - result(tools).targets.deficitKcal - logged(tools).energy_kcal} are left today.` },
           ] },
           { steps: [
-            { say: 'Checking protein.' }, find('health query nutrition targets'),
-            call('health_query', { source: 'nutrition' }), call('health_nutrition_targets', { operation: 'read' }),
-            { say: tools => `You still need ${result(tools).targets.proteinGrams - result(tools, -2).proteinGrams} grams of protein today.` },
+            { say: 'Checking protein.' }, ...dayAndTargets,
+            { say: tools => `You still need ${result(tools).targets.proteinGrams - logged(tools).protein_grams} grams of protein today.` },
           ] },
         ],
         rules: {
           'meal capture method': rule('the meal records how it was captured: typed text in chat, voice when spoken', ((chat: string[], voice: string[]) => chat.length === 1 && chat[0] === 'text' && voice.length === 1 && voice[0] === 'voice') as never),
         },
-        extra: (chatSide, voiceSide) => ({
-          'meal capture method': { chat: chatSide.daily.nutrition.meals.map(meal => meal.captureMethod), voice: voiceSide.daily.nutrition.meals.map(meal => meal.captureMethod) },
-        }),
+        extra: async (chatSide, voiceSide) => ({ 'meal capture method': { chat: await captured(chatSide), voice: await captured(voiceSide) } }),
       });
-      expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply', 'reply']);
-      expect([chatWorld.daily.nutrition.meals.length, voiceWorld.daily.nutrition.meals.length]).toEqual([1, 1]);
-      expect(approvalPrompts).toHaveLength(2);
-      for (const prompt of approvalPrompts) {
-        expect(prompt).toContain(approval);
-        expect(prompt).toContain('Chicken and rice');
+      for (const observation of [chat, voice, live!]) {
+        expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply', 'reply']);
+        expect(observation.turns.at(-2)!.reply).toContain('2070 are left today');
+        expect(observation.turns.at(-1)!.reply).toContain('need 88 grams of protein');
       }
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) expect(await meals(world)).toEqual([expect.objectContaining({ energy_kcal: 330, protein_grams: 62 })]);
+      expect(await captured(liveWorld!)).toEqual(['voice']);
+      expect(readerPrompts.map(prompt => [prompt.reply.text, prompt.draft.mealName])).toEqual(Array(3).fill([approval, 'Chicken breast']));
       expectParity(rows);
-    }, 120_000);
+      expectParity(liveRows!, ['voice', 'live']);
+    }, 150_000);
   });
 
   describe('failures, writes and the harness', () => {
@@ -1226,19 +1234,20 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
     it.each([
       ['English', 'When is my next event?', [], /^I couldn't find your next event in the part of your calendar I read, so I can't say whether/u],
       ['Danish', 'Hvornår er min næste aftale?', [visit], /^Den næste aftale, jeg fandt, er mandag den 23\. november, 10:00 til 12:00, Visit\. Nogle kalendere kunne ikke læses/u],
-    ])('S18k never calls the next event certain or none coming when a calendar could not be read, in both channels (%s)', async (language, question, events, words) => {
-      const { rows, chat, voice } = await runBoth({
+    ])('S18k never calls the next event certain or none coming when a calendar could not be read, in all three (%s)', async (language, question, events, words) => {
+      const { rows, liveRows, chat, voice, live } = await runBoth({
         title: `S18k: a next-event read with an unreadable calendar ends with no text (${language})`,
         world: { google: withUnreadableCalendar(events) },
-        ...sequence([question]),
+        ...sequenceLive([question]),
         script: nextRead,
       });
-      for (const observation of [chat, voice]) {
+      for (const observation of [chat, voice, live!]) {
         expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringMatching(words) });
         expect(observation.turns[0]!.reply).not.toMatch(/nothing in your calendar|ikke noget i din kalender|Your next event|Din næste aftale er/u);
       }
-      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      expect([voice.turns[0]!.reply, live!.turns[0]!.reply]).toEqual([chat.turns[0]!.reply, chat.turns[0]!.reply]);
       expectParity(rows);
+      expectParity(liveRows!, ['voice', 'live']);
     }, 60_000);
 
     const journeys = [

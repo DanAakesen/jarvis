@@ -280,7 +280,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   const taps: ParityWorld['taps'] = [];
   const today = dayKey(new Date());
   const tomorrow = dayKey(new Date(Date.now() + 86_400_000));
-  const daily = createDailyCore(store, today);
+  const daily = createDailyCore(store, today, parityOwner);
   const secretAuth = createPiAuth(config.auth.tenantId, mcpSecret);
 
   const logger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
