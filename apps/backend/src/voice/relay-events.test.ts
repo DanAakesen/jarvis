@@ -1780,7 +1780,12 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       let classified = 0;
       const relay = await startRelay(
         storeFor('72059'),
-        { async *stream(input) { inputs.push(input); yield 'Typed hello in Notepad.'; } },
+        { async *stream(input) {
+          inputs.push(input);
+          // As pc_open does with the window it put in front.
+          if (inputs.length === 1 && input.pcTurn) input.pcTurn.target = { windowId: 'w-1' };
+          yield 'Typed hello in Notepad.';
+        } },
         undefined,
         {
           headers: { 'x-jarvis-voice-scope': 'windows' },
@@ -1821,6 +1826,14 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(await control('call_resumed')).toMatchObject({ ok: false, status: 'uncorrelated_turn' });
       expect(inputs).toHaveLength(1);
       expect(classified).toBe(1);
+
+      // The next words come through the other tool and stay on the window PI opened.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_back' });
+      await relay.commitTurn('item_back');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Actually go back' });
+      relay.sendUpstream(completedToolResponse('call_back', VOICE_TOOL_ASK_JARVIS, { request: 'Actually go back' }));
+      await until(() => inputs.length === 2, 'PI got the follow-up');
+      expect(inputs[1]!.pcTurn?.target).toEqual({ windowId: 'w-1', carried: true });
     });
 
     it('proves real /voice relay Windows v2 Decision integration: v2 control, show-data, safe PC tool, single-attempt failure receipts (429/404/bad JSON -> 1 POST, 0 PI), mid-utterance grant revocation, replay ledger, and cancellation (#2563)', async () => {

@@ -317,7 +317,12 @@ describe('Voice tool execution boundary', () => {
   it('pins a handed-off follow-up to the window the earlier command used, and only while PI confirms it', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     let piOutcome: PiVoiceTurnResult = okTurn;
-    fx.host.piTurns.run = async (turn) => { fx.piRuns.push(turn); return piOutcome; };
+    fx.host.piTurns.run = async (turn) => {
+      fx.piRuns.push(turn);
+      // As pc_act does after working in the window it was handed.
+      if (turn.pcTurn?.target) turn.pcTurn.target = { windowId: 'w-1', carried: true };
+      return piOutcome;
+    };
     const speak = speaker(fx);
     const followUp = { piHandOff: true, followUpHandOff: true };
 
@@ -333,9 +338,176 @@ describe('Voice tool execution boundary', () => {
     await expect(speak(followUp)).rejects.toThrow('PI stopped');
     expect(await speak({ terminalStatus: 'rejected' })).toBe(false);
 
-    const carried = { target: { windowId: 'w-1', carried: true } };
-    // A compound request names its own target, so it is never pinned.
-    expect(fx.piRuns.map((turn) => turn.pcTurn)).toEqual([carried, carried, {}, {}]);
+    const held = { windowId: 'w-1', carried: true };
+    expect(fx.piRuns.map((turn) => turn.pcTurn?.target)).toEqual([held, held, held, undefined]);
+  });
+
+  /** Speaks to either tool in one Voice session, with a PI whose PC tools replace the turn's target as `pc_open` and `pc_act` do. */
+  function conversation(fx: Fixture) {
+    const executor = handOffToPi(createVoiceToolExecutor(fx.host));
+    type Pc = NonNullable<PiVoiceTurn['pcTurn']>;
+    const windows: (string | undefined)[] = [];
+    let turn = 0;
+    let pi: (pc: Pc) => Promise<PiVoiceTurnResult> | PiVoiceTurnResult = () => okTurn;
+    fx.host.piTurns.run = async (dispatched) => {
+      fx.piRuns.push(dispatched);
+      const target = dispatched.pcTurn?.target;
+      windows.push(target && 'windowId' in target && target.carried ? target.windowId : undefined);
+      return pi(dispatched.pcTurn ?? {});
+    };
+    const say = (tool: string, extra: Partial<VoiceToolRequest>) => {
+      turn += 1;
+      const spoken = run(fx, request({
+        tool: tool as VoiceToolRequest['tool'], callId: `call-${turn}`, turnId: `turn-${turn}`, messageId: `message-${turn}`,
+        windowsOrigin: pcOrigin('pc-1'), ...extra,
+      }));
+      return { ...spoken, done: executor.execute(spoken.run) };
+    };
+    return {
+      /** The window each PI turn was held to, in order. */
+      windows,
+      say,
+      /** A `control_windows` utterance; answers whether the fast path was offered it as a follow-up. */
+      async control(outcome: Record<string, unknown>, usedWindowId = '', extra: Partial<VoiceToolRequest> = {}) {
+        vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
+          if (usedWindowId) Object.assign(pcUsedWindow.getStore()!, { windowId: usedWindowId, document: { title: usedWindowId } });
+          return outcome as never;
+        });
+        await say(VOICE_TOOL_CONTROL_WINDOWS, extra).done;
+        return (vi.mocked(startWindowsVoiceFastPath).mock.lastCall![6] as { followUp?: true }).followUp === true;
+      },
+      /** An `ask_jarvis` utterance, with what PI's PC tools do in it. */
+      async ask(tools: (pc: Pc) => Promise<PiVoiceTurnResult> | PiVoiceTurnResult = () => okTurn,
+        extra: Partial<VoiceToolRequest> = {}) {
+        pi = tools;
+        await say(VOICE_TOOL_ASK_JARVIS, extra).done;
+        pi = () => okTurn;
+      },
+      pi(tools: (pc: Pc) => Promise<PiVoiceTurnResult> | PiVoiceTurnResult) { pi = tools; },
+    };
+  }
+  const uses = (windowId?: string) => (pc: NonNullable<PiVoiceTurn['pcTurn']>) => {
+    pc.target = windowId ? { windowId } : { unnamed: true };
+    return okTurn;
+  };
+  const completed = { terminalStatus: 'completed', reply: 'Opened.' };
+  const compound = { terminalStatus: 'ambiguous', reply: 'One thing at a time.', piHandOff: true };
+  const correction = { terminalStatus: 'ambiguous', reply: 'Which one?', piHandOff: true, followUpHandOff: true };
+  const missing = { terminalStatus: 'missing', reply: 'I cannot find that.', piHandOff: true, followUpHandOff: true };
+
+  it('holds a compound correction, a missing click and a correction through ask_jarvis to the window just used', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+
+    await say.control(completed, 'notepad');
+    // "No, close that and open the other one": compound, so PI gets it without the follow-up flag.
+    await say.control(compound);
+    await say.control(completed, 'notepad');
+    await say.control(missing);
+    await say.control(completed, 'notepad');
+    // "Actually go back", sent straight to ask_jarvis.
+    await say.ask();
+
+    expect(say.windows).toEqual(['notepad', 'notepad', 'notepad']);
+    // The tab or document the PC named travels with its window.
+    expect(fx.piRuns.at(-1)!.pcTurn!.target).toEqual({ windowId: 'notepad', document: { title: 'notepad' }, carried: true });
+  });
+
+  it('grounds a control_windows follow-up in what PI used on its own ask_jarvis turn', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+    const tab = { windowId: 'chrome', document: { tabId: 'tab-1', url: 'https://example.com/' } };
+
+    await say.ask((pc) => { pc.target = { ...tab }; return okTurn; });
+    say.pi(uses('chrome'));
+    expect(await say.control(correction)).toBe(true);
+    expect(fx.piRuns.at(-1)!.pcTurn!.target).toMatchObject({ windowId: 'chrome' });
+    expect(fx.piRuns.at(-1)!.pcTurn).not.toBe(fx.piRuns[0]!.pcTurn);
+    // An app PI opened is the new target even before anything is clicked in it.
+    await say.ask(uses('spotify'));
+    await say.control(correction);
+
+    expect(say.windows).toEqual([undefined, 'chrome', 'chrome', 'spotify']);
+  });
+
+  it('drops the window, but still lets PI have a follow-up, after a PI turn that named no window', async () => {
+    let now = 0;
+    const fx = fixture({ voiceScope: 'windows' });
+    fx.host.clock = { now: () => now } as VoiceToolHost['clock'];
+    const say = conversation(fx);
+
+    // As a first action through PI's browser tools does, which name no window.
+    await say.ask();
+    expect(await say.control(correction)).toBe(true);
+    await say.control(completed, 'notepad');
+    // Something unrelated, such as the calendar.
+    await say.ask();
+    await say.control(correction);
+    await say.control(completed, 'notepad');
+    await say.ask(uses());
+    await say.control(correction);
+    now = followUpWindowMs + 1;
+    expect(await say.control(correction)).toBe(false);
+
+    // The page PI opened last names no window either, so the Notepad window is not held on.
+    expect(say.windows).toEqual([undefined, undefined, 'notepad', undefined, 'notepad', undefined, undefined]);
+  });
+
+  it('forgets the window when access is revoked or PI fails, and never gives it to another computer or session', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+    const revoked = { appId: 'windows-app', clientId: 'pc-1', held: () => false } as unknown as WindowsTurnOrigin;
+
+    await say.control(completed, 'notepad');
+    await say.ask(undefined, { windowsOrigin: pcOrigin('pc-2') });
+    await say.ask(undefined, { sessionId: 'session-2' });
+    await say.control(completed, 'notepad');
+    await say.ask(undefined, { windowsOrigin: revoked });
+    expect(await say.control(correction)).toBe(false);
+    await say.control(completed, 'notepad');
+    await say.say(VOICE_TOOL_CONTROL_WINDOWS, { windowsOrigin: revoked }).done;
+    expect(await say.control(correction)).toBe(false);
+    await say.control(completed, 'notepad');
+    await say.ask(() => ({ ...okTurn, outcome: 'failed' }));
+    expect(await say.control(correction)).toBe(false);
+
+    expect(say.windows).toEqual([undefined, undefined, undefined, undefined, undefined, 'notepad', undefined]);
+  });
+
+  it('follows the window a running PI turn reached, and lets no older turn replace what came after it', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+    let finish!: (result: PiVoiceTurnResult) => void;
+    await say.control(completed, 'notepad');
+
+    say.pi((pc) => {
+      pc.target = { windowId: 'chrome' };
+      return new Promise((resolve) => { finish = resolve; });
+    });
+    const running = say.say(VOICE_TOOL_ASK_JARVIS, {});
+    await vi.waitFor(() => expect(say.windows).toHaveLength(1));
+    // Said while PI still works: it means where PI is now, not where the last finished command was.
+    running.supersede();
+    const finishFirst = finish;
+    say.pi(uses('paint'));
+    await say.say(VOICE_TOOL_ASK_JARVIS, {}).done;
+    finishFirst({ ...okTurn, outcome: 'superseded' });
+    await running.done;
+    await say.control(correction);
+
+    // Dan talking over a command's result does not undo what it did.
+    let release!: (outcome: never) => void;
+    vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(() => {
+      pcUsedWindow.getStore()!.windowId = 'word';
+      return new Promise((resolve) => { release = resolve; });
+    });
+    const talkedOver = say.say(VOICE_TOOL_CONTROL_WINDOWS, {});
+    talkedOver.supersede();
+    release(completed as never);
+    await talkedOver.done;
+    await say.control(correction);
+
+    expect(say.windows).toEqual(['notepad', 'chrome', 'paint', 'word']);
   });
 
   it.each([
