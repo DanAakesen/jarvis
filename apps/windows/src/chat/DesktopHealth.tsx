@@ -16,6 +16,7 @@ import { Recovery } from "../health/RecoveryPanel";
 import { DayFigures, Energy, NutritionOverview, SessionPanel, SleepStages, Strength, TrainingYear, WeekCatchUp, WorkoutTypes, bodyParts } from "../health/OverviewWidgets";
 import { BedtimeWake, BodyChart, BudgetToday, ByWeekday, Composition, Distance, EarlierWeeksPanel, EveryDay, Goals, GymNotes, History, LoggedDays, LoggedYear, Meals, Night, OnLoggedDays, Records, Runs, SessionsTable, SleepTrend, TrainingTime, WeeksTarget, WorkoutLog } from "../health/TabWidgets";
 import { BodyTrends } from "./BodyTrends";
+import { refreshSleepGoal } from "../ui/ChartGoals";
 import { HealthCapture } from "./HealthCapture";
 import { localDate, muscleGroups, type Capture, type HealthRoute, type Lift, type Workout } from "./health-data";
 import "../design/health.css";
@@ -144,7 +145,7 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
     <header className="jv-pagehead"><h1>Health</h1><Synced /><span className="jv-grow" />
       {span === "day" && <DayStepper today={today} day={day} setDay={setDay} />}
       <div className="jv-seg" role="group" aria-label="Period" data-control="choice">{spans.map(([days, name]) => <button type="button" key={days} aria-pressed={span === days} onClick={() => setSpan(days)}>{name}</button>)}</div>
-      {!layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh health data" title="Refresh" onClick={() => store.refresh()}><ArrowClockwise size={15} aria-hidden="true" /></button>}
+      {!layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh health data" title="Refresh" onClick={() => { store.refresh(); refreshSleepGoal(); }}><ArrowClockwise size={15} aria-hidden="true" /></button>}
       <LayoutTools layout={layout} beforeEdit={() => { setCapture(null); setEditing(null); }} />
       {!layout.editing && <div className="jv-row" role="group" aria-label="Log health entry">{log("meal")}{log("lift")}{log("workout", true)}</div>}
     </header>

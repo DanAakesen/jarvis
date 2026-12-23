@@ -39,20 +39,23 @@ function useSavedSleepGoal(account:string|null){
   refresh.current=read.refresh;
   useEffect(()=>{
     const saved=(e:Event)=>{setWritten((e as CustomEvent<number>).detail);refresh.current();};
+    // Another device may have changed the goal, so it is read again on focus and on a page's Refresh.
+    const again=()=>refresh.current();
     window.addEventListener("sleep-goal",saved);
-    return ()=>window.removeEventListener("sleep-goal",saved);
+    window.addEventListener("sleep-goal-read",again);
+    window.addEventListener("focus",again);
+    return ()=>{window.removeEventListener("sleep-goal",saved);window.removeEventListener("sleep-goal-read",again);window.removeEventListener("focus",again);};
   },[]);
   useEffect(()=>setWritten(undefined),[read.data]);
   return {value:written??read.data?.targets.sleepHours??null,unsaved:written===undefined&&read.data?.targets.sleepHours===null,failed:!!read.error&&!read.data};
 }
-/** The one sleep goal every chart and the Settings field use: Jarvis's when it holds one. This PC's saved goal applies
- *  only while Jarvis holds none or cannot be read, and in the browser preview, which has no Jarvis. */
+export const refreshSleepGoal=()=>window.dispatchEvent(new Event("sleep-goal-read"));
+/** The one sleep goal every chart and the Settings field use: Jarvis's, with no stand-in when it is unset or cannot be
+ *  read. A goal saved on this PC applies only in the browser preview, which has no Jarvis. */
 function useSleepSources(account:string|null){
   const local=useSyncExternalStore(subscribe,()=>read("Sleep")),saved=useSavedSleepGoal(account);
-  const useLocal=saved.unsaved||saved.failed||!window.jarvisWindow||!account;
-  const value=saved.value??(useLocal?local:null);
-  // Unavailable is not unset: Jarvis could not be read and this PC holds no goal either.
-  return {local,saved,value,unavailable:value===null&&saved.failed};
+  const shared=!!window.jarvisWindow&&!!account;
+  return {local,saved,value:shared?saved.value:local,unavailable:shared&&saved.failed};
 }
 export const useSleepGoal=(account:string|null)=>useSleepSources(account).value;
 export const useSleepTarget=(account:string|null)=>useSleepSources(account);
@@ -128,11 +131,11 @@ function SleepField({account}:{account:string|null}){
     seen.current=hours!;
     keep("Sleep",hours!);
   }
-  const offered=saved.unsaved&&local!==null;
-  const note=!api||!account?undefined:offered?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal"+(local===null?".":"; showing this PC's."):undefined;
-  // Jarvis keeps a shared goal once set, so only a goal saved on this PC alone can be emptied.
-  return <GoalInput goal="Sleep" current={current} empty={unavailable?"Unavailable":"Unset"} unsaved={offered} note={note} write={write} begin={begin}
-    clear={saved.value===null?()=>forget("Sleep"):undefined} invalid="Use a number from 0 to 24. A shared goal cannot be cleared."/>;
+  const offered=!!api&&!!account&&saved.unsaved&&local!==null;
+  const note=!api||!account?undefined:offered?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal.":undefined;
+  // Jarvis keeps a shared goal once set, so only a goal saved on this PC alone can be emptied, and not while Jarvis cannot be read.
+  return <GoalInput goal="Sleep" current={offered?local:current} empty={unavailable?"Unavailable":"Unset"} unsaved={offered} note={note} write={write} begin={begin}
+    clear={saved.value===null&&!unavailable?()=>forget("Sleep"):undefined} invalid="Use a number from 0 to 24. A shared goal cannot be cleared."/>;
 }
 export function ChartGoals({metric,account}:{metric?:"sleep"|"nutrition";account:string|null}){
   return <section className="chart-goals">
