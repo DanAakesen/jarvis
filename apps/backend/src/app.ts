@@ -109,6 +109,7 @@ export interface BuildAppOptions {
   /** Present only when the inbox is enabled: installs the capture route's early rate limits and its write-only credential check. */
   readonly inboxCapture?: { readonly credentials?: InboxCaptureCredentials };
   readonly proactiveConversationContext?: import('./proactive/conversation-context.js').ProactiveConversationContext;
+  readonly proactiveInboxView?: import('./proactive/inbox-view.js').ProactiveInboxView;
   readonly activityKit?: ActivityKitServices;
   readonly approvalNotifications?: ApprovalNotificationServices;
   readonly notifyApproval?: (confirmation: BrowserConfirmation) => void | Promise<void>;
@@ -260,6 +261,7 @@ declare module 'fastify' {
     sandboxHeartbeat: SandboxHeartbeat | null;
     conversationAgent: ConversationAgent | null;
     proactiveConversationContext: import('./proactive/conversation-context.js').ProactiveConversationContext | null;
+    proactiveInboxView: import('./proactive/inbox-view.js').ProactiveInboxView | null;
     conversationRuntimeTests: import('./core/runtime-test-availability.js').ConversationRuntimeTestReader | null;
     managedRuntime: import('./core/managed-runtime-routes.js').ManagedRuntimeServices | null;
     piAgent: ConversationAgent | null;
@@ -512,6 +514,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   };
   app.decorate('nativeResults', new NativeResultBuffer());
   app.decorate('proactiveConversationContext', options.proactiveConversationContext ?? null);
+  app.decorate('proactiveInboxView', options.proactiveInboxView ?? null);
   app.decorate('conversationRuntimeTests', options.conversationRuntimeTests ?? null);
   app.decorate('managedRuntime', options.managedRuntime ?? null);
   app.decorate('piAgent', options.piAgent ?? null);

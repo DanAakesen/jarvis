@@ -273,6 +273,7 @@ import { composeHealth } from './health/composition.js';
 import { registerProactive } from './proactive/composition.js';
 import { readSnoozedIdentities } from './proactive/snoozed-identities.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
+import { createProactiveInboxView, registerProactiveInboxRoutes } from './proactive/inbox-view.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
 import { createXSearchTool } from './pi/x-search-tool.js';
 import { createXStreamSource, searchRecentX } from './proactive/sources/x.js';
@@ -1580,7 +1581,7 @@ try {
         proactive: proactiveStore,
         area: piArea,
         inbox: inboxStore,
-        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, activeXWatches, liveXContext.textUnavailable) } : {}),
+        deliverXFinding: createXFindingDelivery(proactiveStore.items, inboxStore, activeXWatches, liveXContext.textUnavailable),
         ...(piSituationService ? { situation: piSituationService } : {}),
         ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
         now: () => new Date(),
@@ -2096,6 +2097,10 @@ try {
       },
     })
     : undefined;
+  const proactiveInboxView = proactiveStore && database ? createProactiveInboxView({
+    items: proactiveStore.items,
+    ...(config.inboxEnabled && inboxStore ? { inbox: inboxStore, index: inboxIndex } : {}),
+  }) : undefined;
   const app = buildApp(config, logger, {
     piAuth,
     piBudgetSettings,
@@ -2254,12 +2259,14 @@ try {
     ...(proactiveStore && database ? { proactiveConversationContext: createProactiveConversationContext(
       config.auth.ownerObjectId, proactiveStore.items,
       createSqlConversationSelectionStore(database.pool, config.auth.ownerObjectId),
-      piStore,
+      piStore, undefined, proactiveInboxView?.currentData,
     ) } : {}),
+    ...(proactiveInboxView ? { proactiveInboxView } : {}),
     ...(ownerInteractions ? { ownerInteractions } : {}),
     ...(phoneSessionStore ? { phoneSessionStore } : {}),
   });
   announceSharedMessage = () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' });
+  if (proactiveInboxView) registerProactiveInboxRoutes(app, proactiveInboxView, config.auth.ownerObjectId);
   registerPushRoutes(app, config.pushEnabled, () => ({
     store: createPushStore(database!.pool),
     ...(proactiveStore ? {
@@ -2493,7 +2500,7 @@ try {
   if (config.proactiveEnabled && inboxStore && settingsStore && activeXWatches && chatDelivery && xPosts && database && proactiveStore) {
     const streamStore = createXStreamStore(database.pool);
     const posts = xPosts;
-    const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
+    const delivery = createXDeliveryWorker(posts, createXWatchDelivery(proactiveStore.items, inboxStore, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
       await chatDelivery.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
     }, { enqueue: async event => {

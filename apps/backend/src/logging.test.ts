@@ -1162,6 +1162,17 @@ describe('structured log export', () => {
     expect([...unregistered]).toEqual([]);
   });
 
+  it.each(['proactive.asked_marker_failed', 'proactive.inbox_unavailable'])('exports only bounded failure fields: %s', (event) => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const fields = { reqId: '11111111-1111-4111-8111-111111111111', kind: 'timeout', statusCode: 503 };
+    logger.warn({ ...fields, err: new Error('private-failure'), title: 'private-title', itemId: 'private-item' }, event);
+    expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: event, ...fields });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
   it.each(['internal_error', 'hook_failed', 'private-provider-text'])(
     'exports only the allowlisted proactive reason code and run ID: %s', (reason) => {
       const records: string[] = [];

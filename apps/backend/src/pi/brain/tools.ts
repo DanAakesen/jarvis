@@ -457,10 +457,10 @@ export function createBrainTools(options: {
         }
         const declaredSources = [...new Set([...canonicalEvidence.map(({ source }) => source as SourceId), ...extraWatchSources])];
         if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
-          return refuse('x_inbox_only', 'The owner selected Inbox for this watched X post. Add the finding to its Inbox item.');
+          return refuse('x_inbox_only', 'The owner selected Inbox for this watched X post and it is already there. Do not send it.');
         }
         if (canonicalEvidence.every(entry => entry.xDelivery === 'already_notified')) {
-          return refuse('x_notified', 'This X alert has already been delivered. Add context to its Inbox item, or cite additional evidence for a new finding.');
+          return refuse('x_notified', 'This X alert has already been delivered. Cite additional evidence for a new finding.');
         }
         if (category === 'weather' || relatedCategories.includes('weather') || checkedSources.includes('weather')) {
           const forecast = await options.weather?.read({ now: options.now(), settings, signal });
@@ -504,13 +504,15 @@ export function createBrainTools(options: {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
           const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
-          if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
+          const saved = 'path' in item ? { path: item.path } : { itemId: item.itemId };
+          const reference = 'path' in item ? item.path : 'finding:' + item.itemId;
+          if (!brain.wrote.includes(reference)) brain.wrote.push(reference);
           if (item.inboxOnly) {
             const refs = watches
               .filter(entry => entry.origin === 'event' && typeof entry.ref === 'string')
               .map(entry => entry.ref!);
             if (refs.length) brain.inboxEventIds = [...new Set([...(brain.inboxEventIds ?? []), ...refs])];
-            return { delivery: 'inbox', path: item.path, pushed: false, ...sourceNote };
+            return { delivery: 'inbox', ...saved, pushed: false, ...sourceNote };
           }
           deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
           body = item.text;

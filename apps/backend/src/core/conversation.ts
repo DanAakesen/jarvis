@@ -15,8 +15,10 @@ import type { PiTurnWriteOutcome } from '../pi/turns.js';
 import type { BackendModule } from '../modules.js';
 import type {
   ConversationChannel,
+  ConversationHistoryPage,
   ConversationLanguage,
   ConversationRole,
+  ConversationSession,
   ConversationSteeringMessage,
 } from './conversation-store.js';
 import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError,
@@ -54,9 +56,12 @@ import { mapVisionErrorReason, type VoiceFrameCaptioner } from '../voice/iphone-
 import { registerConversationSummaryRoutes } from './conversation-summary.js';
 import { approvalDeciderFor } from './approval-interpreter.js';
 import { readRuntimeTests, runtimeTestUnavailableMessage } from './runtime-test-availability.js';
+import { safeErrorFields } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import { failureWords } from '../pi/tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
+import { inboxSubjectSchema, type InboxSubjectRef } from '../proactive/inbox-view.js';
+import { inboxSubjectInput, type AttachedSubject } from '../proactive/conversation-context.js';
 import { failureCopy } from '@jarvis/contracts';
 import { createUnconfiguredPiAgent } from '../pi/gateway.js';
 import { registerManagedRuntimeRoutes } from './managed-runtime-routes.js';
@@ -225,6 +230,7 @@ interface PendingChatFollowUp {
   readonly message: ConversationSteeringMessage;
   readonly fastPathReply?: string;
   readonly fastPathNote?: string;
+  readonly subject?: AttachedSubject | null;
 }
 
 interface ActiveChatTurn {
@@ -251,6 +257,20 @@ function validId(value: string): boolean {
 // Whether the caller's own owner session started the turn. Unknown, so left out, when the caller has no owner session to compare.
 function startedByCaller(turn: ActiveChatTurn, caller: { ownerSession: { id: string } | null }): { own: boolean } | undefined {
   return caller.ownerSession ? { own: turn.ownerSessionId === caller.ownerSession.id } : undefined;
+}
+
+// With an attached Inbox item the words travel in `subjectText`, so a server too old to know `inboxSubject` refuses the message
+// for having no `text` instead of stripping the field and answering about something else.
+function acceptInboxSubject(body: unknown, incompatible: readonly string[] = []): boolean {
+  if (!body || typeof body !== 'object') return true;
+  const fields = body as Record<string, unknown>;
+  if (Object.hasOwn(fields, 'inboxSubject') && !inboxSubjectSchema.nullable().safeParse(fields.inboxSubject).success) return false;
+  if (!fields.inboxSubject) return !Object.hasOwn(fields, 'subjectText');
+  if (Object.hasOwn(fields, 'text') || typeof fields.subjectText !== 'string' ||
+      incompatible.some(key => Object.hasOwn(fields, key))) return false;
+  fields.text = fields.subjectText;
+  delete fields.subjectText;
+  return true;
 }
 
 // A refused steer says which of four different reasons applied; none of them is replayable as a new turn. A refused draft says
@@ -296,6 +316,19 @@ const sessionSchema = {
 const historySchema = {
   type: 'object',
   properties: {
+    currentInboxSubject: {
+      type: ['object', 'null'],
+      properties: {
+        sessionId: { type: 'string' },
+        kind: { type: 'string', enum: ['finding', 'capture'] },
+        id: { type: 'string' },
+        title: { type: ['string', 'null'] },
+        attachedAt: { type: 'string', format: 'date-time' },
+        expiresAt: { type: 'string', format: 'date-time' },
+      },
+      required: ['sessionId', 'kind', 'id', 'title', 'attachedAt', 'expiresAt'],
+      additionalProperties: false,
+    },
     messages: {
       type: 'array',
       items: {
@@ -475,6 +508,32 @@ return {
       owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds),
       ...(turnId === undefined ? {} : { turnId }),
     } } : {};
+    // Resolved before anything is stored: a changed item refuses the message rather than being swapped for another.
+    const resolveInboxSubject = async (ref: InboxSubjectRef) => app.proactiveConversationContext
+      ? app.proactiveInboxView?.resolveSubject(ref, AbortSignal.timeout(5_000)).catch(() => undefined)
+      : undefined;
+    // Only for an accepted message. The marker is history only, so failing to save it never fails the message.
+    const rememberSubject = (owner: string | undefined, subject: AttachedSubject | null | undefined) => {
+      if (!owner || !subject?.finding) return;
+      void app.proactiveConversationContext?.markAsked?.(owner, subject.finding.itemId)
+        .catch((error: unknown) => app.log.warn(safeErrorFields(error), 'proactive.asked_marker_failed'));
+    };
+    // The item "this" would mean if Dan sent next in the conversation the page shows. Undefined when that cannot be told,
+    // so a client never reads a failed lookup as "nothing attached".
+    const readCurrentSubject = async (owner: string, page: ConversationHistoryPage, session: ConversationSession | null) => {
+      const context = app.proactiveConversationContext;
+      if (!context?.currentSubject) return undefined;
+      if (session && session.endedAt !== null) return null;
+      const latest = [...page.messages].reverse().find(message => message.channel === 'chat');
+      if (!latest) return page.nextCursor ? undefined : null;
+      try {
+        const subject = await context.currentSubject(owner, latest.id);
+        return subject && { sessionId: latest.sessionId, ...subject };
+      } catch (error) {
+        app.log.warn(safeErrorFields(error), 'proactive.current_subject_failed');
+        return undefined;
+      }
+    };
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
     // A stop is acknowledged at once, but the session is reusable only when the turn has unwound and left `activeTurns`: work that
     // ignores the abort finishes first and its answer is never stored. Until then the turn is stopping, and neither a new turn nor
@@ -662,6 +721,8 @@ return {
         windowsOrigin?: WindowsOriginInput;
         mailSelection?: MailSelection;
         homeBriefingRef?: HomeBriefingRef;
+        /** The Inbox item shown as attached to this message; null when the client shows none. */
+        inboxSubject?: InboxSubjectRef | null;
         draftRevision?: number;
         submissionId?: string;
         attachmentIds?: string[];
@@ -677,6 +738,7 @@ return {
           (!homeBriefingRefSchema.safeParse(body.homeBriefingRef).success || 'mailSelection' in body || !('windowsOrigin' in body))) {
           return reply.code(400).send({ error: 'invalid_briefing_request' });
         }
+        if (!acceptInboxSubject(body, ['homeBriefingRef', 'mailSelection'])) return reply.code(400).send({ error: 'invalid_request' });
         if (typeof body !== 'object' || body === null || !Object.hasOwn(body, 'visualContext')) return;
         if (!normalizeVisualContext((body as Record<string, unknown>).visualContext)) {
           return reply.code(400).send({ error: 'Invalid visual context' });
@@ -692,6 +754,8 @@ return {
             windowsOrigin: windowsOriginSchema,
             homeBriefingRef: { type: 'object', properties: { id: { type: 'string' }, revision: { type: 'string' } },
               required: ['id', 'revision'], additionalProperties: false },
+            // Validated strictly in preValidation; a typed schema here would coerce it.
+            inboxSubject: {},
             mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
               properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
             draftRevision: draftRevisionSchema,
@@ -792,6 +856,14 @@ return {
       if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
         return reply.code(409).send({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
       }
+      let attachedSubject: AttachedSubject | null | undefined = request.body.inboxSubject === null ? null : undefined;
+      if (request.body.inboxSubject) {
+        if (!owner || !piRequested) return reply.code(400).send({ error: 'invalid_request' });
+        const resolved = await resolveInboxSubject(request.body.inboxSubject);
+        if (resolved === 'stale') return reply.code(409).send({ error: 'stale_subject' });
+        if (!resolved) return reply.code(503).send({ error: 'subject_unavailable' });
+        attachedSubject = resolved;
+      }
       const agent = piRequested ? (app.piAgent ?? createUnconfiguredPiAgent()) : app.conversationAgent;
       if (!agent) return reply.code(503).send({ error: 'Chat is unavailable until the Jarvis agent is configured' });
       const runtimeOption = session.runtimeTest ? (await runtimeTests())[session.runtimeTest] : undefined;
@@ -873,6 +945,7 @@ return {
           ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
             ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
           ...submissionInput(turnSubmission, 'turn', text, attachmentIds),
+          ...inboxSubjectInput(attachedSubject),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
           ...(attachmentIds.length > 0 ? {
@@ -898,6 +971,7 @@ return {
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
+      rememberSubject(owner, attachedSubject);
       if (owner && requestView) app.workContext?.noteRequest(owner, userMessage.id, requestView);
       activeTurn.consumedThrough = userMessage.id;
       let agentVisualContext = visualContext;
@@ -948,6 +1022,7 @@ return {
         const windowsMessages = new Set<string>();
         const uiNavigationMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
+        const subjectReleases: Array<() => void> = [];
         const readHeader = (name: string): string => {
           const raw = request.headers[name];
           return typeof raw === 'string' ? raw.trim() : '';
@@ -987,6 +1062,10 @@ return {
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
             nativeResultMessages.add(turnMessageId);
+            if (attachedSubject !== undefined && piRequested) {
+              const release = app.proactiveConversationContext?.bindTurn?.(turnMessageId);
+              if (release) subjectReleases.push(release);
+            }
             let partial = '';
             let partialBytes = 0;
             let lastCodeUnit = NaN;
@@ -1037,7 +1116,10 @@ return {
               } else {
                 let proactiveContext: string | undefined;
                 if (!session.runtimeTest && app.proactiveConversationContext) {
-                  const readPromise = app.proactiveConversationContext.read(request.principal!.objectId);
+                  const readPromise = attachedSubject === undefined
+                    ? app.proactiveConversationContext.read(request.principal!.objectId)
+                    : app.proactiveConversationContext.read(request.principal!.objectId,
+                      { subject: attachedSubject, messageId: turnMessageId });
                   try {
                     if (signal.aborted) {
                       void readPromise.catch(() => {});
@@ -1365,6 +1447,9 @@ return {
               turnFastPathReply = nextFollowUp.fastPathReply;
               turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
               turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
+              // A steer continues the turn's attached item unless it attaches another one.
+              if (nextFollowUp.subject) attachedSubject = nextFollowUp.subject;
+              else if (nextFollowUp.subject === null) attachedSubject ??= null;
               isSteering = true;
               activeTurn.roundController = null;
               continue;
@@ -1482,6 +1567,7 @@ return {
           for (const id of nativeResultMessages) app.nativeResults?.discardTurn(app.ownerObjectId, id);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
+          for (const release of subjectReleases) release();
           if (request.principal) {
             for (const id of uiNavigationMessages) app.uiNavigation.unbindChatTurn(request.principal.objectId, id);
           }
@@ -1507,15 +1593,20 @@ return {
 
     app.post<{
       Params: { sessionId: string };
-      Body: { text: string; draftRevision?: number; submissionId?: string };
+      Body: { text: string; inboxSubject?: InboxSubjectRef | null; draftRevision?: number; submissionId?: string };
     }>('/conversation/sessions/:sessionId/steer', {
-      preValidation: async (request, reply) => rejectCoercedDraftRevision(request, reply),
+      preValidation: async (request, reply) => {
+        if (rejectCoercedDraftRevision(request, reply)) return reply;
+        if (!acceptInboxSubject(request.body)) return reply.code(400).send({ error: 'invalid_request' });
+      },
       schema: {
         params: { type: 'object', properties: { sessionId: idSchema }, required: ['sessionId'], additionalProperties: false },
         body: {
           type: 'object',
           properties: {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
+            // Validated strictly in preValidation, as on send.
+            inboxSubject: {},
             draftRevision: draftRevisionSchema,
             submissionId: submissionIdSchema,
           },
@@ -1538,7 +1629,15 @@ return {
       const submission = submissionScope(request, request.body.submissionId);
       const priorSteer = await priorSubmission(submission, text, []);
       if (priorSteer) return reply.code(409).send(priorSteer);
-      // Read only after the receipt lookup: the turn can finish or be replaced while it waits, and nothing may await before the write is queued.
+      let subject: AttachedSubject | null | undefined = request.body.inboxSubject === null ? null : undefined;
+      if (request.body.inboxSubject) {
+        if (!owner) return reply.code(400).send({ error: 'invalid_request' });
+        const resolved = await resolveInboxSubject(request.body.inboxSubject);
+        if (resolved === 'stale') return reply.code(409).send({ error: 'stale_subject' });
+        if (!resolved) return reply.code(503).send({ error: 'subject_unavailable' });
+        subject = resolved;
+      }
+      // Read only after the lookups: the turn can finish or be replaced while they wait, and nothing may await before the write is queued.
       const activeTurn = activeTurns.get(sessionId);
       const steerSubmission = activeTurn?.runtimeTest ? undefined : submission;
       const target = request.headers['x-jarvis-turn-id'];
@@ -1559,12 +1658,14 @@ return {
           ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
         });
       }
+      if (subject && activeTurn.runtimeTest) return reply.code(400).send({ error: 'invalid_request' });
       // Register the write before yielding so a response finishing concurrently waits for admitted steering.
       const write = activeTurn.steeringWrites.then(async () => {
         const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null,
           ...(owner && request.body.draftRevision !== undefined && !activeTurn.runtimeTest
             ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
           ...submissionInput(steerSubmission, 'steer', text, [], activeTurn.rootMessageId),
+          ...inboxSubjectInput(subject),
         });
         if (!saved) return null;
         // Pin the stop in view before this steer's own stop attempt, which records a newer one against saved.id.
@@ -1595,11 +1696,12 @@ return {
               }
               activeTurn.pendingFollowUps.push({
                 message: saved,
+                ...(subject === undefined ? {} : { subject }),
                 ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),
                 fastPathNote: stopOutcome.note,
               });
             } else {
-              activeTurn.pendingFollowUps.push({ message: saved });
+              activeTurn.pendingFollowUps.push({ message: saved, ...(subject === undefined ? {} : { subject }) });
             }
           }
         } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {
@@ -1619,6 +1721,7 @@ return {
         throw error;
       }
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
+      rememberSubject(owner, subject);
       return reply.code(202).send({ ...message, sourceTurnId: activeTurn.rootMessageId,
         ...(steerSubmission ? { submissionId: steerSubmission.id } : {}) });
     });
@@ -1932,7 +2035,14 @@ return {
         ...(!sourceMessageId && !sessionId ? { excludeRuntimeTests: true } : {}),
         ...(submissionOwner && app.conversationStore.readSubmission ? { submissionOwner: submissionOwner.toLowerCase() } : {}),
       });
-      return { ...page, ...(sourceMessageId && session?.runtimeTest ? { runtimeTest: session.runtimeTest } : {}) };
+      // Only a newest-page read shows where Dan would send next.
+      const currentInboxSubject = before === undefined && !sourceMessageId && submissionOwner
+        ? await readCurrentSubject(submissionOwner, page, session) : undefined;
+      return {
+        ...page,
+        ...(currentInboxSubject === undefined ? {} : { currentInboxSubject }),
+        ...(sourceMessageId && session?.runtimeTest ? { runtimeTest: session.runtimeTest } : {}),
+      };
     });
 
     app.get<{

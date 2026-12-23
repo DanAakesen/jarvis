@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { createProactiveConversationContext, findingMaterial, type ConversationSelection } from './conversation-context.js';
+import {
+  createProactiveConversationContext, findingMaterial, inboxSubjectInput, type AttachedSubject, type ConversationSelection,
+} from './conversation-context.js';
+import { savedBindings, type SavedMessage } from './conversation-selections.testkit.js';
 import type { Item } from './types.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
@@ -185,6 +188,130 @@ describe('proactive conversation context', () => {
     expect(text).toContain('CarPlay');
     expect(text).toContain('clearly distinct from confirmed outcomes and receipts without implying a new action or repeating one');
     expect(text).toContain('never recite credentials, tokens, passwords, or OTP/verification codes aloud');
+  });
+
+  it('answers "why this" from the attached item after a newer one arrived, and nothing when the chip was removed', async () => {
+    const itemA = makeFinding(findingA, 'Renew passport');
+    const itemB = makeFinding(findingB, 'Flight check-in');
+    const attached = { data: { kind: 'finding', title: itemA.title }, finding: { itemId: findingA, material: findingMaterial(itemA) } };
+    const messages: SavedMessage[] = [
+      { id: '42', sessionId: '7', role: 'dan', at: now, ...inboxSubjectInput(attached) },
+      { id: '44', sessionId: '8', role: 'dan', at: now },
+      { id: '45', sessionId: '9', role: 'dan', at: now, ...inboxSubjectInput({ data: {}, captureId: 'abcdef0123456789' }) },
+    ];
+    const context = createProactiveConversationContext(
+      owner,
+      { async get(id) { return id === findingA ? itemA : itemB; } },
+      { async read() { return { itemId: findingB, selectedAt: now }; }, async select() { return true; },
+        ...savedBindings(() => messages) },
+      undefined,
+      () => now,
+    );
+
+    const text = await context.read(owner, { subject: attached });
+    expect(text).toContain('Renew passport');
+    expect(text).not.toContain('Flight check-in');
+    expect(await context.read(owner, { subject: null })).toBeUndefined();
+    expect(await context.read('22222222-2222-4222-8222-222222222222', { subject: attached })).toBeUndefined();
+    // A client that predates subjects keeps the persisted selection.
+    expect(await context.read(owner)).toContain('Flight check-in');
+
+    context.bindTurn!('42');
+    expect(await context.openedFinding!(owner, '42'))
+      .toEqual({ itemId: findingA, material: findingMaterial(itemA), selectedAt: now, bound: true });
+    context.bindTurn!('44');
+    expect(await context.openedFinding!(owner, '44')).toBeUndefined();
+    context.bindTurn!('45');
+    expect((await context.openedFinding!(owner, '45'))?.itemId).toBe('capture:abcdef0123456789');
+  });
+
+  it('keeps the attached item on later messages across a restart, not an older proactive message, until removed', async () => {
+    let clock = now.getTime();
+    const delivery = (text: string) => ({
+      ownerObjectId: owner, runId: '00000000-0000-4000-8000-000000000003', sessionId: '7', messageId: '42',
+      textHash: 'a'.repeat(64), text, evidence: [], followUpIds: [], at: new Date(clock),
+    });
+    let latest = delivery('Shall I move the flight check-in?');
+    const messages: SavedMessage[] = [];
+    const start = (describe?: Parameters<typeof createProactiveConversationContext>[5]) => createProactiveConversationContext(
+      owner,
+      { async get() { return undefined; } },
+      { async read() { return undefined; }, async select() { return true; }, async clear() { return false; },
+        async markAsked() {}, ...savedBindings(() => messages) },
+      { async latestProactiveMessage() { return latest; } },
+      () => new Date(clock),
+      describe,
+    );
+    const titles: Record<string, string> = { [findingA]: 'Renew passport', abcdef0123456789: 'Greenhouse idea' };
+    let context = start(async (_kind, id) => ({ title: titles[id] }));
+    const say = (attached?: AttachedSubject, sessionId = '7') => {
+      clock += 60_000;
+      const id = String(messages.length + 1);
+      messages.push({ id, sessionId, role: 'dan', at: new Date(clock), ...inboxSubjectInput(attached) });
+      return context.read(owner, { subject: null, messageId: id });
+    };
+    const passport = { data: {}, finding: { itemId: findingA, material: 'm' } };
+
+    expect(await say()).toContain('flight check-in');
+    await say(passport);
+    const followUp = await say();
+    expect(followUp).toContain('"attachedItem":{"title":"Renew passport"}');
+    expect(followUp).not.toContain('flight check-in');
+    expect(await say(undefined, '8')).toContain('flight check-in');
+
+    latest = delivery('Should I book the taxi?');
+    context = start();
+    const restarted = await say();
+    expect(restarted).toContain(`"attachedItem":{"kind":"finding","id":"${findingA}"}`);
+    expect(restarted).toContain('book the taxi');
+
+    context = start(async (_kind, id) => ({ title: titles[id] }));
+    await say({ data: {}, captureId: 'abcdef0123456789' });
+    const newerItem = await say();
+    expect(newerItem).toContain('Greenhouse idea');
+    expect(newerItem).not.toContain('Renew passport');
+    expect(newerItem).not.toContain('book the taxi');
+
+    await say(passport);
+    await context.clear!(owner, findingA);
+    context = start();
+    expect(await say()).toBeUndefined();
+  });
+
+  it('names the attached item only to the owner', async () => {
+    const context = createProactiveConversationContext(
+      owner,
+      { async get() { return undefined; } },
+      { async read() { return undefined; }, async select() { return true; }, ...savedBindings(() => [
+        { id: '1', sessionId: '7', role: 'dan', at: now, ...inboxSubjectInput({ data: {}, captureId: 'abcdef0123456789' }) },
+      ]) },
+      undefined,
+      () => now,
+    );
+
+    expect(await context.currentSubject!('22222222-2222-4222-8222-222222222222', '1')).toBeNull();
+    expect(await context.currentSubject!(owner, '1')).toMatchObject({ kind: 'capture', id: 'abcdef0123456789', title: null });
+  });
+
+  it('drops the opened selection of a removed note’s linked findings only', async () => {
+    const cleared: string[] = [];
+    const context = createProactiveConversationContext(
+      owner,
+      {
+        async get() { return undefined; },
+        async listByKey() {
+          return [
+            { key: 'inbox:abcdef0123456789:2026-11-19', item: { id: findingA } as Item },
+            { key: 'inbox:abcdef01234567890', item: { id: findingB } as Item },
+          ];
+        },
+      },
+      { async read() { return undefined; }, async select() { return true; },
+        async clear(id) { cleared.push(id); return true; }, async markAsked() {}, ...savedBindings(() => []) },
+    );
+
+    expect(await context.clear!(owner, 'abcdef0123456789')).toBe(true);
+    expect(cleared).toEqual([findingA]);
   });
 
   it('preserves a usable fresh opened selection when latestProactiveMessage fails, without stale fallback', async () => {

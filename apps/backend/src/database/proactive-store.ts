@@ -623,6 +623,11 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               WHERE owner_object_id = @owner AND ${keyFilter};`);
           const existingRow = existingResult.recordset[0];
           const existing = existingRow ? mapItem(existingRow) : undefined;
+          if (input.keepExisting && existing) {
+            check();
+            await transaction.commit();
+            return existing;
+          }
           const priorEvidence = existingRow ? parseEvidence(existingRow.evidence_json) : undefined;
           const changed = existing !== undefined && (
             existing.dueAt !== input.dueAt ||
@@ -645,7 +650,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('owner', sql.UniqueIdentifier, owner)
             .input('key', sql.NVarChar(64), input.dedupeKey)
             .input('title', sql.NVarChar(200), input.title)
-            .input('body', sql.NVarChar(500), input.body)
+            .input('body', sql.NVarChar(4000), input.body)
             .input('category', sql.NVarChar(32), input.category)
             .input('ownerRequested', sql.Bit, input.ownerRequested === true)
             .input('suggestionScope', sql.NVarChar(16), input.suggestionScope ?? 'unknown')
@@ -721,6 +726,21 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
         } finally {
           guard?.signal.removeEventListener('abort', cancel);
         }
+      },
+      async listByKey(prefix: string, limit: number) {
+        const settings = await readSettings();
+        const request = databaseReadRequest(pool)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('prefix', sql.NVarChar(64), prefix)
+          .input('limit', sql.Int, limit);
+        const policy = applyItemPolicy(request, settings);
+        const { recordset } = await request.query<ItemRow & { dedupe_key: string }>(`
+          SELECT TOP (@limit) ${itemSelect()}, dedupe_key FROM dbo.proactive_items
+          WHERE owner_object_id = @owner AND kind = N'finding' AND dedupe_key LIKE @prefix + N'%' ${policy}
+          ORDER BY created_at DESC, id DESC;`);
+        return recordset
+          .map((row) => ({ key: row.dedupe_key, item: mapItem(row) }))
+          .filter(({ item }) => itemAllowed(settings, item));
       },
       async markTodoAdded(itemIds: readonly string[]) {
         if (itemIds.length === 0) return;

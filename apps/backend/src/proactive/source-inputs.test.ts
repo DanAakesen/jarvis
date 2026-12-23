@@ -4,8 +4,7 @@ import { createXPostStore } from '../database/x-post-store.js';
 import { newsDetail, newsEvidence } from './events/news-evidence.js';
 import { groupKey } from './events/priority/signals.js';
 import { rankingPrefix, scoreStamp } from './events/priority/stamp.js';
-import { createInboxStore } from '../inbox/store.js';
-import { memoryConversations, memoryVault } from '../pi/brain/brain.testkit.js';
+import { memoryConversations } from '../pi/brain/brain.testkit.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 import { canForceXWatchPromptWake } from '../pi/activation-slots.js';
 import { createMemoryProactiveStore } from './store.js';
@@ -110,10 +109,11 @@ it('sends one derived reset through the Inbox and Chat receipt despite the gap, 
   const conversations = memoryConversations();
   const push = vi.fn();
   const comms = createBrainComms({ conversations: conversations.store, ownerObjectId: 'owner', push, announce: vi.fn(), now: () => now });
-  const vault = memoryVault();
+  const findings = createMemoryProactiveStore();
+  const saved = async () => (await findings.items.list('all', 10, now)).length;
   let active = [expanded];
   const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
-  const deliver = createXWatchDelivery(createInboxStore({ vault }), undefined, async (id, text, signal, title) => {
+  const deliver = createXWatchDelivery(findings.items, undefined, async (id, text, signal, title) => {
     await comms.send({ text, notificationTitle: title! }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
   }, sink, async () => ({ watches: active }));
   const notice = match()!;
@@ -123,7 +123,7 @@ it('sends one derived reset through the Inbox and Chat receipt despite the gap, 
   await deliver(notice, signal);
   expect(push).toHaveBeenCalledOnce();
   expect(conversations.proactiveReceipts.size).toBe(1);
-  expect(vault.files.size).toBe(1);
+  expect(await saved()).toBe(1);
   expect(conversations.messages.at(-1)?.text).toContain('by 20 Dec, 01:00 Copenhagen time');
   const store = createMemoryProactiveStore();
   const scorer = createFakeScorer({ answer: ({ inputs }) => ({ scores: inputs.map(({ ref }) => ({ ref, score: 99, reasons: ['policy_match'] })) }) });
@@ -138,7 +138,7 @@ it('sends one derived reset through the Inbox and Chat receipt despite the gap, 
   await deliver({ ...notice, id: '124' }, signal);
   await screen();
   expect(await explain()).toContainEqual(expect.objectContaining({ outcome: 'x:inbox_only', deliveryConfirmed: false, nextStep: null }));
-  expect(vault.files.size).toBe(2);
+  expect(await saved()).toBe(2);
   active = [{ ...expanded, enabled: false }];
   await deliver({ ...notice, id: '125' }, signal);
   active = [{ ...expanded, interest: 'Another subject' }];
@@ -146,7 +146,7 @@ it('sends one derived reset through the Inbox and Chat receipt despite the gap, 
   active = [];
   await deliver({ ...notice, id: '127' }, signal);
   expect(push).toHaveBeenCalledOnce();
-  expect(vault.files.size).toBe(2);
+  expect(await saved()).toBe(2);
 });
 
 it.each([false, true])('screens each new story and live post together before cutoffs, syndicated critical feed first=%s', async reverse => {
@@ -180,7 +180,7 @@ it.each([false, true])('screens each new story and live post together before cut
   const text = 'Fresh private transient announcement';
   const notice = match(watches, { ...post, text })!;
   live.offer(post.id, text);
-  const deliver = createXWatchDelivery({ create: vi.fn() }, undefined, vi.fn(), sink, read);
+  const deliver = createXWatchDelivery(createMemoryProactiveStore().items, undefined, vi.fn(), sink, read);
   await deliver(notice, signal);
   const scorer = createFakeScorer({ answer: ({ inputs }) => ({
     scores: inputs.map(({ ref }) => ({ ref, score: 65, reasons: ['policy_match'] })),
@@ -247,7 +247,7 @@ it('admits both important sources to the first scoring batch ahead of an older b
 });
 
 it('replays a committed direct receipt after a failed enqueue and a downgrade through the SQL notice codec', async () => {
-  const inbox = createInboxStore({ vault: memoryVault() });
+  const findings = createMemoryProactiveStore();
   const notice = match()!;
   const fields: Record<string, unknown> = {};
   const request = {
@@ -262,7 +262,7 @@ it('replays a committed direct receipt after a failed enqueue and a downgrade th
   const enqueue = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(undefined);
   const push = vi.fn();
   const saved = vi.fn(async () => push.mock.calls.length === 1);
-  const deliver = () => createXWatchDelivery(inbox, undefined, push, { enqueue }, async () => ({ watches: [watch] }), undefined, saved);
+  const deliver = () => createXWatchDelivery(findings.items, undefined, push, { enqueue }, async () => ({ watches: [watch] }), undefined, saved);
   await expect(deliver()((await posts.next())!.notice, signal)).rejects.toThrow('offline');
   watch = { ...expanded, priority: 'high' };
   await deliver()((await posts.next())!.notice, signal);
@@ -282,7 +282,7 @@ it('keeps the surviving exact or person match through a removal or edit, without
   let watches: PrioritizedXWatch[] = [topic, person];
   const queue = memoryQueue();
   const read = async () => ({ watches });
-  const deliver = createXWatchDelivery({ create: vi.fn() }, undefined, vi.fn(), {
+  const deliver = createXWatchDelivery(createMemoryProactiveStore().items, undefined, vi.fn(), {
     enqueue: async event => { await queue.enqueue(event, now); },
   }, read);
   await deliver(notice, signal);
@@ -438,7 +438,7 @@ describe('the same announcement on X and in an RSS feed', () => {
     const live = createLiveXContext(() => now.getTime());
     if (options.liveText) live.offer(post.id, headline);
     const watches = { watches: [options.delivered ?? watch] };
-    const deliver = createXWatchDelivery(createInboxStore({ vault: memoryVault() }), undefined, vi.fn(), sink, async () => watches);
+    const deliver = createXWatchDelivery(createMemoryProactiveStore().items, undefined, vi.fn(), sink, async () => watches);
     const notice = match([options.delivered ?? watch], { ...post, text: options.text ?? headline })!;
     await deliver(notice, signal);
     await deliver(notice, signal);
@@ -554,7 +554,7 @@ it.each([0, SCREEN_WINDOW])('invalidates an equal-priority removed interest befo
   const read = async () => ({ watches });
   const text = 'Transient status';
   const notice = match(watches, { ...post, text })!;
-  await createXWatchDelivery({ create: vi.fn() }, undefined, vi.fn(), {
+  await createXWatchDelivery(createMemoryProactiveStore().items, undefined, vi.fn(), {
     enqueue: async event => { await queue.enqueue(event, now); },
   }, read)(notice, signal);
   const scorer = createFakeScorer({ answer: ({ inputs }) => ({
