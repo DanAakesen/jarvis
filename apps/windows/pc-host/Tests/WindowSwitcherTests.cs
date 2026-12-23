@@ -25,7 +25,7 @@ public sealed class WindowSwitcherTests
 
         Assert.True(result.InFront);
         Assert.Equal((IntPtr)2, _desktop.Foreground);
-        Assert.Equal((IntPtr)2, _switcher.FindById(result.WindowId!));
+        Assert.Equal((IntPtr)2, _switcher.FindById(result.WindowId!)?.Handle);
     }
 
     [Fact]
@@ -67,10 +67,11 @@ public sealed class WindowSwitcherTests
         Assert.False(result.InFront);
         Assert.InRange(_desktop.Activations.Count, 1, 3);
         Assert.InRange(_desktop.Now - started, 0, 3000);
-        Assert.Equal(editor, _switcher.FindById(result.WindowId!));
+        Assert.Equal(editor, _switcher.FindById(result.WindowId!)?.Handle);
         Assert.False(_switcher.IsInFront(result.WindowId!));
         _desktop.Activated = null;
-        Assert.Equal(result.WindowId, await _switcher.FocusAsync(editor, CancellationToken.None));
+        Assert.Equal(result.WindowId,
+            await _switcher.FocusAsync(_desktop.Describe(editor)!.Identity, CancellationToken.None));
     }
 
     [Theory]
@@ -85,7 +86,7 @@ public sealed class WindowSwitcherTests
             if (reusedComesForward) _desktop.Foreground = handle;
         };
 
-        Assert.Null(await _switcher.FocusAsync(editor, CancellationToken.None));
+        Assert.Null(await _switcher.FocusAsync(_desktop.Describe(editor)!.Identity, CancellationToken.None));
         Assert.Equal([2], _desktop.Activations);
     }
 
@@ -95,21 +96,21 @@ public sealed class WindowSwitcherTests
         var editor = _desktop.Add(2, "Draft - Editor", "editor");
         var id = _switcher.Remember(editor)!;
         _desktop.Rename(editor, "Report - Editor");
-        Assert.Equal(editor, _switcher.FindByTitle("Draft - Editor"));
-        Assert.Equal(editor, _switcher.FindById(id));
+        Assert.Equal(editor, _switcher.FindByTitle("Draft - Editor")?.Handle);
+        Assert.Equal(editor, _switcher.FindById(id)?.Handle);
 
         // A window that has the title now wins over one that had it before.
         var later = _desktop.Add(3, "Draft - Editor", "editor");
-        Assert.Equal(later, _switcher.FindByTitle("Draft - Editor"));
+        Assert.Equal(later, _switcher.FindByTitle("Draft - Editor")?.Handle);
         _desktop.Add(5, "Draft - Editor", "editor");
-        Assert.Equal(IntPtr.Zero, _switcher.FindByTitle("Draft - Editor"));
+        Assert.Null(_switcher.FindByTitle("Draft - Editor"));
 
         _desktop.Close(later);
         _desktop.Close(5);
         var second = _desktop.Add(4, "Draft - Editor", "editor");
         _switcher.Remember(second);
         _desktop.Rename(second, "Notes - Editor");
-        Assert.Equal(IntPtr.Zero, _switcher.FindByTitle("Draft - Editor"));
+        Assert.Null(_switcher.FindByTitle("Draft - Editor"));
     }
 
     [Fact]
@@ -119,10 +120,10 @@ public sealed class WindowSwitcherTests
         var id = _switcher.Remember(editor)!;
 
         _desktop.Add(2, "Password manager", "vault", processId: 99);
-        Assert.Equal(IntPtr.Zero, _switcher.FindById(id));
-        Assert.Equal(IntPtr.Zero, _switcher.FindByTitle("Draft - Editor"));
+        Assert.Null(_switcher.FindById(id));
+        Assert.Null(_switcher.FindByTitle("Draft - Editor"));
         _desktop.Close(editor);
-        Assert.Equal(IntPtr.Zero, _switcher.FindById(id));
+        Assert.Null(_switcher.FindById(id));
     }
 
     [Fact]
@@ -182,6 +183,32 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
+    public async Task FocusWindow_LeavesAHandleReusedAfterTheLookupAlone()
+    {
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments), true), CancellationToken.None));
+        _desktop.Foreground = _desktop.Add(2, "Draft - Editor", "editor");
+        var windowId = (await Run("active_window", new { })).GetProperty("windowId").GetString();
+        _desktop.Foreground = _chat;
+
+        foreach (var arguments in new object[] { new { windowId }, new { title = "Draft - Editor" } })
+        {
+            _desktop.Add(2, "Draft - Editor", "editor");
+            // The handle goes to another program right after the window was found.
+            _desktop.Described = window =>
+            {
+                if (window.ProcessName == "editor") _desktop.Add(2, "Password manager", "vault", processId: 99);
+            };
+            Assert.Equal("failed", (await Assert.ThrowsAsync<CommandRefusedException>(
+                () => Run("focus_window", arguments))).Code);
+            _desktop.Described = null;
+        }
+        Assert.Empty(_desktop.Activations);
+    }
+
+    [Fact]
     public async Task Observe_BoundToAWindow_IsRefusedWhenItLosesTheForeground()
     {
         _desktop.Foreground = _desktop.Add(2, "Draft - Editor", "editor");
@@ -200,54 +227,56 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
-    public void OpenApp_IdentifiesTheAppByItsProcessBeforeItsTitle()
+    public void OpenApp_IdentifiesTheAppByItsProcessAndNeverByATitleAlone()
     {
         var notepad = WindowsCommandExecutor.WindowsOf(new InstalledApp("Notepad", @"C:\Windows\notepad.exe"));
         var word = WindowsCommandExecutor.WindowsOf(new InstalledApp("Word", @"C:\Office\WINWORD.EXE"));
         var codex = WindowsCommandExecutor.WindowsOf(new InstalledApp("Codex", "OpenAI.Codex_x!App", true));
+        var calculator = WindowsCommandExecutor.WindowsOf(Calculator);
+        var music = WindowsCommandExecutor.WindowsOf(new InstalledApp("Music", @"C:\Chrome\chrome_proxy.exe"));
         DesktopWindow Window(string title, string process, string appId = "") => new(default, title, process, appId);
-        var titled = Window("Untitled - Notepad", "applicationframehost");
 
-        Assert.True(notepad.Wanted(titled));
-        Assert.False(notepad.Own(titled));
-        Assert.True(notepad.Own(Window("Draft", "notepad")));
-        Assert.True(word.Own(Window("Budget - Word", "winword")));
-        Assert.True(codex.Own(Window("New chat", "renderer", "openai.codex_x!app")));
-        Assert.False(codex.Own(Window("B - Codex", "renderer", "Other_y!App")));
-        Assert.False(notepad.Wanted(Window("Notepad tips - Chat", "chat")));
-        Assert.False(notepad.Wanted(Window("Notepad", "chrome")));
-        Assert.False(codex.Wanted(Window("B - Codex", "windowsterminal")));
-        Assert.False(word.Wanted(Window("Passwords", "1password")));
-        Assert.True(WindowsCommandExecutor.WindowsOf(new InstalledApp("Music", @"C:\Chrome\chrome_proxy.exe"))
-            .Wanted(Window("Music", "chrome")));
+        Assert.True(notepad(Window("Draft", "notepad")));
+        Assert.True(word(Window("Budget - Word", "winword")));
+        Assert.True(codex(Window("New chat", "renderer", "openai.codex_x!app")));
+        // A title counts only inside the process that shows this kind of app's windows.
+        Assert.True(calculator(Window("Calculator", "applicationframehost")));
+        Assert.True(music(Window("Music", "chrome")));
+
+        Assert.False(codex(Window("B - Codex", "renderer", "Other_y!App")));
+        Assert.False(codex(Window("Codex", "explorer")));
+        Assert.False(codex(Window("B - Codex", "windowsterminal")));
+        Assert.False(word(Window("Word", "editor")));
+        Assert.False(word(Window("Passwords", "1password")));
+        Assert.False(calculator(Window("Calculator", "explorer")));
+        Assert.False(notepad(Window("Untitled - Notepad", "applicationframehost")));
+        Assert.False(notepad(Window("Notepad", "chrome")));
+        Assert.False(music(Window("Music - Google Chrome", "chrome")));
     }
 
     [Fact]
-    public async Task OpenApp_NeverAcceptsALookalikeTitleThatWasAlreadyOpen()
+    public async Task OpenApp_WaitsForTheAppInsteadOfTakingAWindowTitledLikeIt()
     {
         var lookalike = _desktop.Add(2, "Draft - Codex", "editor");
         Task<SwitchResult> Run(Action launch) => OpenApp("Codex", @"C:\Apps\Codex.exe", launch);
 
-        // The real app never shows: neither the lookalike's title change nor its being in front counts.
-        foreach (var front in new[] { _chat, lookalike })
+        // The real app never shows: neither the lookalike's title change nor its coming forward counts.
+        var missed = await Run(() => _desktop.After(100, () =>
         {
-            _desktop.Foreground = front;
-            var missed = await Run(() => _desktop.After(300, () => _desktop.Rename(lookalike, "B - Codex")));
-            Assert.Equal(default, missed);
-        }
+            _desktop.Rename(lookalike, "B - Codex");
+            _desktop.Foreground = lookalike;
+        }));
+        Assert.Equal(default, missed);
         Assert.Empty(_desktop.Activations);
 
-        _desktop.Foreground = lookalike;
-        var opened = await Run(() => _desktop.After(3000, () => _desktop.Add(3, "Codex", "codex")));
+        // A folder window named like the app shows up before the app does.
+        var opened = await Run(() =>
+        {
+            _desktop.After(900, () => _desktop.Add(3, "Codex", "explorer"));
+            _desktop.After(1600, () => _desktop.Add(4, "Codex", "codex"));
+        });
         Assert.True(opened.InFront);
-        Assert.Equal((IntPtr)3, _desktop.Foreground);
-
-        // The launch raising an open window is still a match when only the title can tell.
-        _desktop.Close(3);
-        _desktop.Foreground = _chat;
-        var raised = await Run(() => _desktop.After(300, () => _desktop.Foreground = lookalike));
-        Assert.True(raised.InFront);
-        Assert.Equal(lookalike, _switcher.FindById(raised.WindowId!));
+        Assert.Equal([4], _desktop.Activations);
     }
 
     [Fact]
@@ -272,25 +301,27 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
-    public async Task Open_WithTwoNewTitleMatches_ConfirmsOnlyOneThatTakesTheFront()
+    public async Task Open_WithTwoNewWindows_ConfirmsOnlyOneThatTakesTheFront()
     {
         Task<SwitchResult> Run(int first, bool secondComesForward) => OpenApp("Teams", @"C:\Apps\launcher.exe", () =>
         {
-            _desktop.Add(first, "Chat | Teams", "other-process");
-            var second = _desktop.Add(first + 1, "Meeting | Teams", "other-process");
+            _desktop.Add(first, "Chat | Teams", "teams");
+            var second = _desktop.Add(first + 1, "Meeting | Teams", "teams");
             if (secondComesForward) _desktop.After(1000, () => _desktop.Foreground = second);
         });
 
         Assert.False((await Run(2, false)).InFront);
+        _desktop.Close(2);
+        _desktop.Close(3);
         var opened = await Run(4, true);
 
         Assert.True(opened.InFront);
-        Assert.Equal((IntPtr)5, _switcher.FindById(opened.WindowId!));
+        Assert.Equal((IntPtr)5, _switcher.FindById(opened.WindowId!)?.Handle);
         Assert.Empty(_desktop.Activations);
     }
 
     [Fact]
-    public async Task CloseApp_ClosesOnlyWindowsOfThatAppByProcessOrWholeTitle()
+    public async Task CloseApp_ClosesOnlyWindowsOfThatAppNeverOneThatOnlyHasItsName()
     {
         _desktop.Add(2, "Passwords - 1Password", "1password");
         _desktop.Add(3, "Codex", "windowsterminal");
@@ -310,6 +341,15 @@ public sealed class WindowSwitcherTests
         Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(() => Close("Codex"))).Code);
         Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(() => Close("Pass"))).Code);
         Assert.Equal(2, _desktop.CloseRequests.Count);
+
+        // With the apps themselves gone, windows that merely carry their names stay open.
+        _desktop.Close(word);
+        _desktop.Close(calculator);
+        _desktop.Add(8, "Calculator", "explorer");
+        _desktop.CloseRequests.Clear();
+        foreach (var app in new[] { "Word", "Calculator" })
+            Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(() => Close(app))).Code);
+        Assert.Empty(_desktop.CloseRequests);
     }
 
     [Fact]
@@ -341,10 +381,24 @@ public sealed class WindowSwitcherTests
         };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Close("Notepad", stop.Token));
         Assert.Equal([first], _desktop.CloseRequests);
+
+        // Stopped while the first window is being looked up again, right before it would be asked to close.
+        using var late = new CancellationTokenSource();
+        var looks = 0;
+        _desktop.CloseRequests.Clear();
+        _desktop.Described = window =>
+        {
+            if (window.Identity.Handle == first && ++looks == 2) late.Cancel();
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Close("Notepad", late.Token));
+        Assert.Empty(_desktop.CloseRequests);
     }
 
+    private static readonly InstalledApp Calculator = new("Calculator", "Microsoft.WindowsCalculator_x!App", true);
+
     private async Task<string> Close(string app, CancellationToken cancellationToken = default) =>
-        JsonSerializer.Serialize(await new WindowsCommandExecutor(null, null, _desktop).ExecuteAsync(
+        JsonSerializer.Serialize(await new WindowsCommandExecutor(null, null, _desktop,
+            () => [new("Word", @"C:\Office\WINWORD.EXE"), Calculator]).ExecuteAsync(
             new BridgeCommand("1", "command", "close_app", JsonSerializer.SerializeToElement(new { app })),
             cancellationToken));
 
@@ -380,13 +434,18 @@ public sealed class WindowSwitcherTests
         Assert.InRange(took, 0, 3000);
     }
 
-    [Fact]
-    public async Task OpenInEditor_ARestoredNamesakeOnAColdStartIsNotSuccess()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OpenInEditor_ARestoredNamesakeOnAColdStartIsNotSuccess(bool windowIdentity)
     {
-        var (result, _) = await OpenInEditor(@"C:\Repo\jarvis\README.md", () =>
-            _desktop.After(5000, () => _desktop.Add(2, "README.md - other - Visual Studio Code", "code")));
+        Task<(string Result, long Milliseconds)> Run() => OpenInEditor(@"C:\Repo\jarvis\README.md", () =>
+            _desktop.After(5000, () => _desktop.Add(2, "README.md - other - Visual Studio Code", "code")),
+            windowIdentity);
 
-        Assert.Equal(Unverified, result);
+        // An older backend rejects an unverified receipt, so it is told the open failed.
+        if (windowIdentity) Assert.Equal(Unverified, (await Run()).Result);
+        else Assert.Equal("failed", (await Assert.ThrowsAsync<CommandRefusedException>(Run)).Code);
     }
 
     [Fact]
@@ -575,20 +634,52 @@ public sealed class WindowSwitcherTests
     [Fact]
     public void Cancel_ReachesEveryQueuedOrRunningCommandAndKeepsNoOtherIds()
     {
+        var limit = TimeSpan.FromSeconds(14);
         var cancellations = new CommandCancellations();
-        var running = cancellations.Add("running");
-        var queued = cancellations.Add("queued");
+        cancellations.Add("running");
+        cancellations.Add("queued");
+        var running = cancellations.Start("running", limit);
         for (var late = 0; late < 200; late++) cancellations.Cancel($"finished-{late}");
         Assert.Equal(2, cancellations.Count);
 
         cancellations.Cancel("queued");
         cancellations.Cancel("running");
-        Assert.True(queued.IsCancellationRequested);
+        Assert.True(cancellations.Start("queued", limit).IsCancellationRequested);
         Assert.True(running.IsCancellationRequested);
 
         cancellations.Remove("running");
         cancellations.Remove("queued");
         Assert.Equal(0, cancellations.Count);
+    }
+
+    [Fact]
+    public void Cancel_IsSeenByTheVeryNextEffectCheck()
+    {
+        using var stopping = new CancellationTokenSource();
+        var cancellations = new CommandCancellations(stopping.Token);
+        var identity = new WindowIdentity(7, 70, 1);
+        var effects = 0;
+        CancellationToken Start(string id)
+        {
+            cancellations.Add(id);
+            return cancellations.Start(id, TimeSpan.FromSeconds(14));
+        }
+
+        // Stop is delivered on another thread than the one about to act, so repeat to catch a late hand-over.
+        for (var run = 0; run < 1000; run++)
+        {
+            var id = run.ToString();
+            var token = Start(id);
+            cancellations.Cancel(id);
+            Assert.ThrowsAny<OperationCanceledException>(() =>
+                InputGuard.Run(identity, () => 7, _ => identity, () => effects++, token));
+            cancellations.Remove(id);
+        }
+        Assert.Equal(0, effects);
+
+        var running = Start("running");
+        stopping.Cancel();
+        Assert.True(running.IsCancellationRequested);
     }
 
     [Theory]
@@ -656,10 +747,11 @@ public sealed class WindowSwitcherTests
 
     private static DesktopWindow? TopMost(IReadOnlyList<DesktopWindow> windows) => windows.FirstOrDefault();
 
-    private async Task<(string Result, long Milliseconds)> OpenInEditor(string path, Action launch)
+    private async Task<(string Result, long Milliseconds)> OpenInEditor(
+        string path, Action launch, bool windowIdentity = true)
     {
         var started = _desktop.Now;
-        var result = await WindowsCommandExecutor.OpenInEditorAsync(_switcher, path, () =>
+        var result = await WindowsCommandExecutor.OpenInEditorAsync(_switcher, path, windowIdentity, () =>
         {
             launch();
             return Task.CompletedTask;
@@ -691,6 +783,8 @@ public sealed class WindowSwitcherTests
         public IntPtr Foreground { get; set; }
         public Action<IntPtr>? Activated { get; set; }
         public Action? Enumerated { get; set; }
+        // Runs after the window was read, so whatever it changes shows from the next look.
+        public Action<DesktopWindow>? Described { get; set; }
         public Dictionary<IntPtr, IntPtr> Owners { get; } = [];
         public List<IntPtr> Activations { get; } = [];
         public Func<IntPtr, bool>? CloseRequested { get; set; }
@@ -722,7 +816,12 @@ public sealed class WindowSwitcherTests
             return _order.ToArray();
         }
 
-        public DesktopWindow? Describe(IntPtr handle) => _windows.GetValueOrDefault(handle);
+        public DesktopWindow? Describe(IntPtr handle)
+        {
+            var window = _windows.GetValueOrDefault(handle);
+            if (window is not null) Described?.Invoke(window);
+            return window;
+        }
 
         public void Activate(IntPtr handle)
         {

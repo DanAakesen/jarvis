@@ -2,22 +2,40 @@ using System.Collections.Concurrent;
 
 namespace Jarvis.PcHost.Core;
 
-/// <summary>A token for every queued or running command. A cancel for any other id is not kept.</summary>
-public sealed class CommandCancellations
+/// <summary>
+/// A cancel source for every queued or running command; a cancel for any other id is not kept. A command runs
+/// under that source's own token: a linked copy would hear of a cancel only later, on another thread, when the
+/// input may already have been sent.
+/// </summary>
+public sealed class CommandCancellations(CancellationToken stopping = default)
 {
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _pending = new(StringComparer.Ordinal);
 
     internal int Count => _pending.Count;
 
-    public CancellationToken Add(string id) => _pending.GetOrAdd(id, static _ => new CancellationTokenSource()).Token;
+    public void Add(string id) =>
+        _pending.GetOrAdd(id, _ => CancellationTokenSource.CreateLinkedTokenSource(stopping));
 
-    // CancelAsync marks the token at once and runs what waits on it elsewhere, so the reader never stalls.
-    public void Cancel(string id)
+    /// <summary>The token the command runs under; already cancelled when it is no longer wanted.</summary>
+    public CancellationToken Start(string id, TimeSpan limit)
     {
-        if (_pending.TryGetValue(id, out var source)) _ = source.CancelAsync();
+        if (!_pending.TryGetValue(id, out var source)) return new CancellationToken(canceled: true);
+        source.CancelAfter(limit);
+        return source.Token;
     }
 
-    public void Remove(string id) => _pending.TryRemove(id, out _);
+    // CancelAsync marks the token before it returns and runs what waits on it elsewhere, so the reader never stalls.
+    public void Cancel(string id)
+    {
+        if (!_pending.TryGetValue(id, out var source)) return;
+        try { _ = source.CancelAsync(); }
+        catch (ObjectDisposedException) { } // The command has just finished.
+    }
+
+    public void Remove(string id)
+    {
+        if (_pending.TryRemove(id, out var source)) source.Dispose();
+    }
 }
 
 /// <summary>The last step before input: the intended window is still in front and the command is still wanted.</summary>

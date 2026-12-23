@@ -22,17 +22,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // A running VS Code answers sooner than a cold start, and needs a moment to raise the right window itself.
     private static readonly TimeSpan EditorTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan EditorSettle = TimeSpan.FromMilliseconds(1500);
-    private static readonly HashSet<string> Browsers =
-        new(["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"], StringComparer.OrdinalIgnoreCase);
-    // Like a browser tab, a terminal can be titled anything.
-    private static readonly HashSet<string> Terminals =
-        new(["windowsterminal", "cmd", "conhost", "openconsole", "powershell", "pwsh"], StringComparer.OrdinalIgnoreCase);
     private readonly UiAutomationExecutor _uiAutomation = new(new WindowsUiAutomationProvider());
     private readonly WindowCaptureExecutor _windowCapture;
     private readonly KeyboardExecutor _keyboard;
     private readonly Control? _clipboardDispatcher;
     private readonly IWindowSystem _windows;
     private readonly WindowSwitcher _switcher;
+    private readonly Func<IReadOnlyList<InstalledApp>> _installedApps;
     // Process lookups are slow enough to cache while one command polls the windows.
     private readonly Dictionary<uint, (string Name, long Started, string AppId)> _processes = [];
 
@@ -41,8 +37,10 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     {
     }
 
-    internal WindowsCommandExecutor(KeyboardExecutor? keyboard, Control? clipboardDispatcher, IWindowSystem? windows)
+    internal WindowsCommandExecutor(KeyboardExecutor? keyboard, Control? clipboardDispatcher, IWindowSystem? windows,
+        Func<IReadOnlyList<InstalledApp>>? installedApps = null)
     {
+        _installedApps = installedApps ?? FindInstalledApps;
         _windowCapture = new WindowCaptureExecutor(this);
         _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider());
         _clipboardDispatcher = clipboardDispatcher;
@@ -63,11 +61,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "open_app" => await OpenAppAsync(command.Arguments.GetProperty("app").GetString()!,
                 command.WindowIdentity, cancellationToken).ConfigureAwait(false),
             "close_app" => CloseApp(command.Arguments.GetProperty("app").GetString()!, cancellationToken),
-            "media" => ControlMedia(command.Arguments.GetProperty("action").GetString()!),
+            "media" => ControlMedia(command.Arguments.GetProperty("action").GetString()!, cancellationToken),
             "open_folder" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
-                expectFile: false, cancellationToken).ConfigureAwait(false),
+                expectFile: false, command.WindowIdentity, cancellationToken).ConfigureAwait(false),
             "open_file" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
-                expectFile: true, cancellationToken).ConfigureAwait(false),
+                expectFile: true, command.WindowIdentity, cancellationToken).ConfigureAwait(false),
             "active_window" => ReadActiveWindow(command.WindowIdentity),
             "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, cancellationToken)
                 .ConfigureAwait(false),
@@ -321,7 +319,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private async Task<object> OpenAppAsync(string app, bool windowIdentity, CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
-        var matches = InstalledAppMatcher.FindBestMatches(app, FindInstalledApps());
+        var matches = InstalledAppMatcher.FindBestMatches(app, _installedApps());
         if (matches.Count == 0) throw new CommandRefusedException("not_found");
         if (matches.Count > 1)
             return new { opened = false, candidates = matches.Select(match => match.Name).ToArray() };
@@ -356,18 +354,30 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             : new { opened = true, app, foreground = false, windowId = result.WindowId };
     }
 
-    // The app's own process (name or packaged app id) identifies its window. Without it, a title that is or
-    // ends with the app's name ("Untitled - Notepad") is the only other clue.
-    internal static AppWindows WindowsOf(InstalledApp app)
+    private static string BaseName(InstalledApp app)
     {
         var suffix = app.Name.IndexOf(" (", StringComparison.Ordinal);
-        var name = suffix > 0 ? app.Name[..suffix] : app.Name;
+        return suffix > 0 ? app.Name[..suffix] : app.Name;
+    }
+
+    // The app's own process (name or packaged app id) identifies its window. A title never does on its own: an
+    // Explorer folder or an editor can be titled anything. It counts only inside the process that shows the app's
+    // windows for it: Windows' frame host for a packaged app, the browser for an installed web app.
+    internal static Func<DesktopWindow, bool> WindowsOf(InstalledApp app)
+    {
+        var name = BaseName(app);
         var wanted = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(name));
         // A packaged app's target is an id, and Squirrel shortcuts point at a shared updater.
         var executable = app.IsPackaged
             ? string.Empty
             : InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(app.ExecutablePath ?? app.Target));
         if (executable == "update") executable = string.Empty;
+        var host = app.IsPackaged ? "applicationframehost" : executable switch
+        {
+            "chromeproxy" => "chrome",
+            "msedgeproxy" => "msedge",
+            _ => null,
+        };
 
         bool Own(DesktopWindow window)
         {
@@ -377,18 +387,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 wanted.Length >= 5 && process.EndsWith(wanted, StringComparison.Ordinal));
         }
 
-        // Only an installed web app is allowed to be a browser window.
-        bool MayBeNamed(DesktopWindow window) => !Terminals.Contains(window.ProcessName) &&
-            (executable is "chromeproxy" or "msedgeproxy" || !Browsers.Contains(window.ProcessName));
+        bool Hosted(DesktopWindow window) => window.ProcessName == host &&
+            (window.Title.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                new[] { " - ", " – ", " — ", " | " }.Any(separator =>
+                    window.Title.EndsWith(separator + name, StringComparison.OrdinalIgnoreCase)));
 
-        bool Named(DesktopWindow window) =>
-            MayBeNamed(window) && window.Title.Equals(name, StringComparison.OrdinalIgnoreCase);
-
-        bool Suffixed(DesktopWindow window) =>
-            MayBeNamed(window) && new[] { " - ", " – ", " — ", " | " }.Any(separator =>
-                window.Title.EndsWith(separator + name, StringComparison.OrdinalIgnoreCase));
-
-        return new(window => Own(window) || Named(window) || Suffixed(window), Own, Named);
+        return window => Own(window) || Hosted(window);
     }
 
     // A VS Code window with this folder, file or path as a whole part of its title.
@@ -571,27 +575,30 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             .Where(window => window.Identity.ProcessId != self).ToArray();
         var targets = open.Where(window => InstalledAppMatcher.IsProcessOf(
             InstalledAppMatcher.Normalize(window.ProcessName), wanted)).ToArray();
-        // Without such a process only a whole title counts ("Calculator" is hosted by another one). Terminals
-        // can be titled anything, and Explorer names its windows after folders.
+        // Without such a process, the installed app of exactly this name says which windows are its own
+        // ("Calculator" is hosted by another one). A title alone never does.
         if (targets.Length == 0)
-            targets = open.Where(window => window.ProcessName != "explorer" &&
-                !Terminals.Contains(window.ProcessName) &&
-                InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(window.Title)) == wanted).ToArray();
+        {
+            var owners = _installedApps().Where(candidate =>
+                    InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(BaseName(candidate))) == wanted)
+                .Select(WindowsOf).ToArray();
+            targets = open.Where(window => owners.Any(owns => owns(window))).ToArray();
+        }
         if (targets.Length == 0) throw new CommandRefusedException("not_found");
 
         var closed = 0;
         foreach (var window in targets.Take(10))
         {
+            if (_windows.Describe(window.Identity.Handle)?.Identity != window.Identity) continue;
+            // Checked after the second look, so a Stop during it still keeps the window open.
             cancellationToken.ThrowIfCancellationRequested();
-            if (_windows.Describe(window.Identity.Handle)?.Identity == window.Identity &&
-                _windows.RequestClose(window.Identity.Handle))
-                closed++;
+            if (_windows.RequestClose(window.Identity.Handle)) closed++;
         }
         if (closed == 0) throw new CommandRefusedException("failed");
         return new { closing = true, windows = closed };
     }
 
-    private static object ControlMedia(string action)
+    private static object ControlMedia(string action, CancellationToken cancellationToken)
     {
         if (!CommandPolicy.TryGetMediaVirtualKey(action, out var key))
             throw new CommandRefusedException("not_allowed");
@@ -600,6 +607,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             KeyboardInputEvent(key, 0),
             KeyboardInputEvent(key, KeyEventKeyUp),
         };
+        cancellationToken.ThrowIfCancellationRequested();
         var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
         if (sent == 1)
         {
@@ -751,7 +759,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     private async Task<object> OpenRepoPathAsync(
-        string relativePath, bool expectFile, CancellationToken cancellationToken)
+        string relativePath, bool expectFile, bool windowIdentity, CancellationToken cancellationToken)
     {
         if (!RepoPathResolver.TryResolve(RepoRoot, relativePath, expectFile, out var fullPath))
             throw new CommandRefusedException("not_found");
@@ -761,7 +769,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var start = new ProcessStartInfo(code) { UseShellExecute = false };
         start.ArgumentList.Add(fullPath);
         InvalidateSnapshots();
-        return await OpenInEditorAsync(_switcher, fullPath, () =>
+        return await OpenInEditorAsync(_switcher, fullPath, windowIdentity, () =>
         {
             using var process = Process.Start(start);
             // Best-effort as for open_app; the confirmed window decides the result.
@@ -772,8 +780,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     // "opened" needs a VS Code title carrying the whole path. The default titles carry only the leaf name, which a
     // namesake shares, so they report no more than the launch.
-    internal static async Task<object> OpenInEditorAsync(
-        WindowSwitcher switcher, string fullPath, Func<Task> launch, CancellationToken cancellationToken)
+    internal static async Task<object> OpenInEditorAsync(WindowSwitcher switcher, string fullPath,
+        bool windowIdentity, Func<Task> launch, CancellationToken cancellationToken)
     {
         var path = Path.TrimEndingDirectorySeparator(fullPath);
         var proves = CodeWindowNaming(path);
@@ -787,10 +795,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 OnlyOne(windows.Where(window => editors.Count == 1 || !namesakes.Contains(window.Identity))),
             launch, editors.Count == 0 ? AppTimeout : EditorTimeout, EditorSettle, cancellationToken)
             .ConfigureAwait(false);
-        var front = result.InFront ? switcher.FindById(result.WindowId!) : IntPtr.Zero;
-        return switcher.Find(proves).Any(window => window.Identity.Handle == front)
-            ? new { opened = true }
-            : new { launched = true, verified = false };
+        var front = result.InFront ? switcher.FindById(result.WindowId!) : null;
+        if (switcher.Find(proves).Any(window => window.Identity == front)) return new { opened = true };
+        // An older backend rejects the unverified receipt, so to it an unconfirmed window is a failure.
+        if (!windowIdentity) throw new CommandRefusedException("failed");
+        return new { launched = true, verified = false };
     }
 
     private static void AllowForeground(Process? process)
@@ -813,12 +822,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private async Task<object> FocusWindowAsync(
         JsonElement arguments, bool windowIdentity, CancellationToken cancellationToken)
     {
-        var handle = arguments.TryGetProperty("windowId", out var id)
+        var window = (arguments.TryGetProperty("windowId", out var id)
             ? _switcher.FindById(id.GetString()!)
-            : _switcher.FindByTitle(arguments.GetProperty("title").GetString()!);
-        if (handle == IntPtr.Zero) throw new CommandRefusedException("not_found");
+            : _switcher.FindByTitle(arguments.GetProperty("title").GetString()!)) ??
+            throw new CommandRefusedException("not_found");
         InvalidateSnapshots();
-        var windowId = await _switcher.FocusAsync(handle, cancellationToken).ConfigureAwait(false) ??
+        var windowId = await _switcher.FocusAsync(window, cancellationToken).ConfigureAwait(false) ??
             throw new CommandRefusedException("failed");
         return windowIdentity ? new { activated = true, windowId } : new { activated = true };
     }

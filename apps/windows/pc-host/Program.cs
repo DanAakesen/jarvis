@@ -48,9 +48,9 @@ sealed class HostContext : ApplicationContext
     private readonly Control _dispatcher = new();
     private readonly Stream _output = Console.OpenStandardOutput();
     private readonly SemaphoreSlim _writing = new(1, 1);
-    private readonly System.Threading.Channels.Channel<(BridgeCommand Command, CancellationToken Cancelled)> _queue =
-        System.Threading.Channels.Channel.CreateBounded<(BridgeCommand, CancellationToken)>(16);
-    private readonly CommandCancellations _cancellations = new();
+    private readonly System.Threading.Channels.Channel<BridgeCommand> _queue =
+        System.Threading.Channels.Channel.CreateBounded<BridgeCommand>(16);
+    private readonly CommandCancellations _cancellations;
     private readonly NativeMessagingBrowserPort _extension = new();
     private readonly BrowserExecutor _browser;
     private readonly WindowsCommandExecutor _commands;
@@ -64,6 +64,7 @@ sealed class HostContext : ApplicationContext
     {
         _dispatcher.CreateControl();
         _ = _dispatcher.Handle;
+        _cancellations = new CommandCancellations(_stopping.Token);
         var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider());
         _browser = new BrowserExecutor(() => _chrome, WindowsCommandExecutor.ReadActiveWindowTitle,
             extensionPort: _extension, keyboardExecutor: keyboard,
@@ -116,7 +117,8 @@ sealed class HostContext : ApplicationContext
             case "command":
                 var command = JsonSerializer.Deserialize<BridgeCommand>(line, Json);
                 if (command is null || !Guid.TryParse(command.Id, out _)) return;
-                if (!_queue.Writer.TryWrite((command, _cancellations.Add(command.Id))))
+                _cancellations.Add(command.Id);
+                if (!_queue.Writer.TryWrite(command))
                 {
                     _cancellations.Remove(command.Id);
                     _ = WriteAsync(Failure(command.Id, "failed"));
@@ -144,16 +146,17 @@ sealed class HostContext : ApplicationContext
     {
         try
         {
-            await foreach (var (command, cancelled) in _queue.Reader.ReadAllAsync(_stopping.Token).ConfigureAwait(false))
-                await RunAsync(command, cancelled).ConfigureAwait(false);
+            await foreach (var command in _queue.Reader.ReadAllAsync(_stopping.Token).ConfigureAwait(false))
+                await RunAsync(command).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
     }
 
-    private async Task RunAsync(BridgeCommand command, CancellationToken cancelled)
+    private async Task RunAsync(BridgeCommand command)
     {
         try
         {
+            var cancelled = _cancellations.Start(command.Id, TimeSpan.FromSeconds(14));
             if (cancelled.IsCancellationRequested) return;
             object response;
             try
@@ -162,27 +165,25 @@ sealed class HostContext : ApplicationContext
                     throw new CommandRefusedException("not_allowed");
                 if (_paused && CommandPolicy.IsControlAction(command.Command))
                     throw new CommandRefusedException("paused");
-                using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token, cancelled);
-                limit.CancelAfter(TimeSpan.FromSeconds(14));
                 object value;
                 if (command.Command == "open_url")
                 {
                     // Chrome cannot take the foreground from the background; bring it forward.
                     value = await _commands.OpenInBrowserAsync(
                         () => _browser.OpenUrlAsync(command.Arguments.GetProperty("url").GetString()!,
-                            _commands.OpenUrlInDefaultBrowser, limit.Token),
-                        limit.Token).ConfigureAwait(false);
+                            _commands.OpenUrlInDefaultBrowser, cancelled),
+                        cancelled).ConfigureAwait(false);
                 }
                 else if (command.Command.StartsWith("browser_", StringComparison.Ordinal))
                 {
                     if (!_chrome) throw new CommandRefusedException("browser_off");
                     // Chrome is reached through the extension only; the bridge's debugging-port route is not kept.
                     if (!_extension.IsConnected) throw new CommandRefusedException("not_found");
-                    value = await _browser.ExecuteAsync(command, limit.Token).ConfigureAwait(false);
+                    value = await _browser.ExecuteAsync(command, cancelled).ConfigureAwait(false);
                 }
                 else
                 {
-                    value = await _commands.ExecuteAsync(command, limit.Token).ConfigureAwait(false);
+                    value = await _commands.ExecuteAsync(command, cancelled).ConfigureAwait(false);
                 }
                 response = new BridgeResponse(command.Id, "result", value);
             }

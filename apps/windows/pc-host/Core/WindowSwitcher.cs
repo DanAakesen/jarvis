@@ -5,12 +5,6 @@ public readonly record struct WindowIdentity(IntPtr Handle, uint ProcessId, long
 
 public sealed record DesktopWindow(WindowIdentity Identity, string Title, string ProcessName, string AppId = "");
 
-// Own: the window's process says it is the app. Named: its whole title is the app's name.
-public sealed record AppWindows(
-    Func<DesktopWindow, bool> Wanted,
-    Func<DesktopWindow, bool> Own,
-    Func<DesktopWindow, bool> Named);
-
 public interface IWindowSystem
 {
     long Now { get; }
@@ -51,35 +45,36 @@ public sealed class WindowSwitcher(IWindowSystem system)
         return entry.Id;
     }
 
-    public IntPtr FindById(string windowId)
+    public WindowIdentity? FindById(string windowId)
     {
         var entry = _remembered.Find(item => item.Id.Equals(windowId, StringComparison.OrdinalIgnoreCase));
-        return entry is not null && IsStillOpen(entry) ? entry.Identity.Handle : IntPtr.Zero;
+        return entry is not null && IsStillOpen(entry) ? entry.Identity : null;
     }
 
     /// <summary>
     /// The one window with this title now, else the only one Jarvis saw with it before its title changed.
     /// Nothing when several windows fit.
     /// </summary>
-    public IntPtr FindByTitle(string title)
+    public WindowIdentity? FindByTitle(string title)
     {
-        var current = system.Windows().Where(handle => system.Describe(handle)?.Title == title).Take(2).ToArray();
-        if (current.Length > 0) return current.Length == 1 ? current[0] : IntPtr.Zero;
+        var current = Matching(window => window.Title == title).Take(2).ToArray();
+        if (current.Length > 0) return current.Length == 1 ? current[0].Identity : null;
         var earlier = _remembered.Where(entry => entry.Titles.Contains(title) && IsStillOpen(entry)).Take(2).ToArray();
-        return earlier.Length == 1 ? earlier[0].Identity.Handle : IntPtr.Zero;
+        return earlier.Length == 1 ? earlier[0].Identity : null;
     }
 
     public IReadOnlyList<DesktopWindow> Find(Func<DesktopWindow, bool> wanted) => Matching(wanted).ToArray();
 
     /// <summary>True while the remembered window, or a dialog of it, is in front.</summary>
-    public bool IsInFront(string windowId) =>
-        FindById(windowId) is var handle && handle != IntPtr.Zero && IsInFront(handle);
+    public bool IsInFront(string windowId) => FindById(windowId) is { } window && IsInFront(window.Handle);
 
-    /// <summary>Returns the window's id once it is in front, or null when Windows did not put it there.</summary>
-    public async Task<string?> FocusAsync(IntPtr handle, CancellationToken cancellationToken)
+    /// <summary>
+    /// Returns the window's id once it is in front, or null when Windows did not put it there. A handle that
+    /// another window has taken over since it was found is left alone.
+    /// </summary>
+    public async Task<string?> FocusAsync(WindowIdentity window, CancellationToken cancellationToken)
     {
-        var identity = system.Describe(handle)?.Identity;
-        var result = await SwitchAsync(() => identity, FocusTimeout, cancellationToken).ConfigureAwait(false);
+        var result = await SwitchAsync(() => window, FocusTimeout, cancellationToken).ConfigureAwait(false);
         return result.InFront ? result.WindowId : null;
     }
 
@@ -94,24 +89,22 @@ public sealed class WindowSwitcher(IWindowSystem system)
         TimeSpan timeout,
         TimeSpan settle,
         CancellationToken cancellationToken) =>
-        LaunchAsync(wanted, running, null, launch, timeout, settle, cancellationToken);
+        LaunchAsync(wanted, running, launch, timeout, settle, cancellationToken);
 
     /// <summary>
-    /// The same for an installed app: windows its process identifies win over matching titles, and between
-    /// several of them only one that takes the front counts.
+    /// The same for an installed app: between several of its windows only one that takes the front counts.
     /// </summary>
     public Task<SwitchResult> OpenAppAsync(
-        AppWindows app,
+        Func<DesktopWindow, bool> wanted,
         Func<Task> launch,
         TimeSpan timeout,
         TimeSpan settle,
         CancellationToken cancellationToken) =>
-        LaunchAsync(app.Wanted, OnlyMainWindow, app, launch, timeout, settle, cancellationToken);
+        LaunchAsync(wanted, OnlyMainWindow, launch, timeout, settle, cancellationToken);
 
     private async Task<SwitchResult> LaunchAsync(
         Func<DesktopWindow, bool> wanted,
         Func<IReadOnlyList<DesktopWindow>, DesktopWindow?> running,
-        AppWindows? app,
         Func<Task> launch,
         TimeSpan timeout,
         TimeSpan settle,
@@ -121,7 +114,6 @@ public sealed class WindowSwitcher(IWindowSystem system)
         var previous = system.Foreground;
         var previousTitle = system.Describe(previous)?.Title;
         var before = Matching(wanted).Select(window => window.Identity).ToHashSet();
-        var existed = app is null ? [] : Matching(_ => true).Select(window => window.Identity).ToHashSet();
         cancellationToken.ThrowIfCancellationRequested();
         await launch().ConfigureAwait(false);
         var settled = system.Now + (long)Math.Min(settle.TotalMilliseconds, timeout.TotalMilliseconds * 0.8);
@@ -130,14 +122,6 @@ public sealed class WindowSwitcher(IWindowSystem system)
         {
             var matches = Matching(wanted).ToArray();
             var front = system.Foreground;
-            if (app is not null)
-            {
-                var own = matches.Where(app.Own).ToArray();
-                // Another program's "B - Codex" that was open all along is not Codex, unless the launch raised it.
-                matches = own.Length > 0 ? own : matches.Where(window => app.Named(window) ||
-                    !existed.Contains(window.Identity) ||
-                    window.Identity.Handle == front && front != previous).ToArray();
-            }
             var current = matches.FirstOrDefault(window => window.Identity.Handle == front);
             if (current is not null &&
                 (front != previous || !before.Contains(current.Identity) || current.Title != previousTitle))
