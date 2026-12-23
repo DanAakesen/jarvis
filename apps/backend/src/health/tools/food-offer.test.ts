@@ -351,6 +351,41 @@ describe('approving an estimate of a photo', () => {
     expect((await resolve([seen, { ...shown, text }], 'proteindrik', undefined, answer)).result).toEqual({ status: 'unanswered' });
   });
 
+  it.each(['Arla Protein: 101 kalorier, 24 g protein, 0 g fedt', 'Lavt fedt: 101 kal, 24 g protein, 0 g fedt',
+    'Arla Protein: ca. 101 kalorie, 24 g protein, 0 g fedt'])('reads Danish calories in "%s" as energy only', async text => {
+    const named = { ...uploaded, text: 'Min Arla Protein' };
+    const unit = text.match(/101 kal\p{L}*/u)![0];
+    const answer = output('Arla Protein');
+    Object.assign(answer.food, { energyKcal: { value: 101, quote: unit } });
+    expect((await resolve([named, { ...shown, text }], 'Arla Protein', undefined, answer)).result)
+      .toMatchObject(saved('Arla Protein'));
+    for (const macro of ['proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams']) {
+      const mixedUp = output('Arla Protein');
+      Object.assign(mixedUp.food, { energyKcal: { value: 101, quote: unit }, proteinGrams: null, fatGrams: null,
+        [macro]: { value: 101, quote: unit } });
+      expect((await resolve([named, { ...shown, text }], 'Arla Protein', undefined, mixedUp)).result)
+        .toEqual({ status: 'unanswered' });
+    }
+  });
+
+  it.each([
+    'I dag: 1800 kcal, og du har drukket 2 l.',
+    'I dag har du drukket 2 l, spist 1800 kcal.',
+    'I dag: 1800 kcal. Du har drukket ca. 2 l i dag',
+    'I dag: 1800 kcal og 2 l med vand.',
+    'I dag: 1800 kcal og 2 l i væske.',
+  ])('does not count fluid intake as the portion in "%s"', async text => {
+    const answer = output('proteindrik');
+    Object.assign(answer.food, { energyKcal: { value: 1800, quote: '1800 kcal' }, proteinGrams: null, fatGrams: null });
+    expect((await resolve([seen, { ...shown, text }], 'proteindrik', undefined, answer)).result).toEqual({ status: 'unanswered' });
+  });
+
+  it.each(['Du har drukket 330 ml, ca. 101 kcal, 24 g protein, 0 g fedt',
+    'Du har drukket 330 ml proteindrik: 101 kcal, 24 g protein, 0 g fedt',
+  ])('still saves the drink written as "%s"', async text => {
+    expect((await resolve([seen, { ...shown, text }], 'proteindrik')).result).toMatchObject(saved('proteindrik'));
+  });
+
   it('checks units for named food in a picture reply that states no portion', async () => {
     const named = { ...uploaded, text: 'Min shake med 300 ml vand' };
     const offer = { ...shown, text: 'Anslået for hele shaken, rørt op med 300 ml vand: 101 kcal, 24 g protein og 0 g fedt.' };

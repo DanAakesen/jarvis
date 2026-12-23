@@ -112,7 +112,7 @@ const nutrientNamePattern = new RegExp(`(?<![\\p{L}])(?:\\p{L}*?(?:${
 // A figure after a nutrient name, past any hedge; one stated in another unit is not that nutrient's amount.
 const hedge = String.raw`(?:(?:ca\.?|cirka|omkring|about|around|approx\.?|på|er|is|of)\s*|[~≈(]\s*)*`;
 const namedFigure = (lead: string) => new RegExp(
-  `^${lead}\\s*${hedge}(${num})(?![\\d.,]*\\s*(?:kcal|calories|cal|kj|kilojoules?|kg|ml|cl|dl|liters?|litres?|l)(?![\\p{L}]))`, 'diu');
+  `^${lead}\\s*${hedge}(${num})(?![\\d.,]*\\s*(?:kcal|calories?|cal|kalorier?|kal|kj|kilojoules?|kg|ml|cl|dl|liters?|litres?|l)(?![\\p{L}]))`, 'diu');
 const labelledFigure = namedFigure(String.raw`\s*[:=|]`);
 const looselyLabelledFigure = namedFigure(String.raw`(?:[^\d.;,\n]{0,12}?(?:[:=|]|(?<=\s)[–—-](?=\s)))?`);
 const figureBeforeName = new RegExp(`(?<![\\d.,])(${num})\\s*(?:(?:g|grams?|gram|mg)\\s*)?(?:(?:of|af)\\s+)?$`, 'diu');

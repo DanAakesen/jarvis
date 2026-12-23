@@ -112,8 +112,8 @@ retain the `daily` namespace.
   means Jarvis's latest calorie reply answers the turn carrying the upload or camera look,
   that turn read no recorded health figures and saved no intake itself, the reply states a
   portion beside the calories, and nothing newer was uploaded or looked at. A portion is any
-  volume not named as water or fluid intake ("Flaske: 220 ml", "## 220 ml"), or grams
-  introduced as one ("For 220 g …", "… kcal for 220 g", "Portion:", "Serving size:") or
+  volume ("Flaske: 220 ml", "## 220 ml") except water, fluid intake or a bare "drukket 2 l", or
+  grams introduced as one ("For 220 g …", "… kcal for 220 g", "Portion:", "Serving size:") or
   heading the estimate ("220 g: 101 kcal …"), and never a figure named as a nutrient amount.
   The reply interpreter then also sees the description Chat already stored for the picture and
   may take the name from it. If nothing names the food, the confirmed totals are saved as

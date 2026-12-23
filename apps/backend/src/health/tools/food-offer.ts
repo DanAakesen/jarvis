@@ -87,7 +87,7 @@ const plain = (value: string) => value.replace(/\*\*|__/gu, '');
 
 // A cited figure fits a field only if its unit does.
 const energyFigure = /^[\d.,]*(?![\d.,]|\s*(?:kj|kilojoules?|kg|g|grams?|gram|mg|ml|cl|dl|liters?|litres?|l|%)(?![\p{L}]))/iu;
-const gramFigure = /^[\d.,]*(?![\d.,]|\s*(?:kcal|calories|cal|kj|kilojoules?|kg|mg|ml|cl|dl|liters?|litres?|l|%)(?![\p{L}]))/iu;
+const gramFigure = /^[\d.,]*(?![\d.,]|\s*(?:kcal|calories?|cal|kalorier?|kal|kj|kilojoules?|kg|mg|ml|cl|dl|liters?|litres?|l|%)(?![\p{L}]))/iu;
 const massOrVolume = new RegExp(bareMassOrVolPattern, 'giu');
 const volumeUnit = /(?:l|liters?|litres?)$/iu;
 const hedgeBefore = String.raw`(?:(?:ca\.?|cirka|omkring|about|~)\s*)?$`;
@@ -100,19 +100,24 @@ const water = String.raw`(?:(?:poste|dansk|kilde|mineral)?vand(?:et|flasken?|ind
   String.raw`væske(?:n|indtag(?:et)?)?|fluids?(?:\s+intake)?)(?![\p{L}])`;
 const waterBefore = new RegExp(String.raw`(?<![\p{L}])${water}(?:\s*(?:(?:i\s+dag|i\s+alt|in\s+total|today|på|of|er|is|` +
   String.raw`ca\.?|cirka|omkring|about|around|approx\.?)(?![\p{L}])|[:=(|~≈–—-]))*\s*$`, 'iu');
-const waterAfter = new RegExp(
-  String.raw`^\s*(?:(?!(?:og|and|med|with|i|in|til|to|plus)(?![\p{L}]))\p{L}+\s+){0,2}\(?${water}`, 'iu');
+const waterAfter = new RegExp(String.raw`^\s*(?:(?:med|with|i|in)\s+)?` +
+  String.raw`(?:(?!(?:og|and|med|with|i|in|til|to|plus)(?![\p{L}]))\p{L}+\s+){0,2}\(?${water}`, 'iu');
+// "drukket 2 l" is intake when nothing says what was drunk and no calories follow for it.
+const drankBefore = /(?<![\p{L}])(?:drukket|drak|drunk|drank)(?:\s+(?:i\s+alt|ca\.?|cirka|omkring|about|around|mindst|at\s+least|hele))*\s*$/iu;
+const drankNothingNamed = /^\s*(?:$|[.!?;)\n]|,(?!\s*(?:(?:ca\.?|cirka|omkring|about)\s*)?\d[\d.,]*\s*(?:kcal|kal|calories))|(?:og|and|i\s+dag|i\s+alt|today|in\s+total)(?![\p{L}]))/iu;
 const headingLead = new RegExp(String.raw`(?:^|\n)\s*(?:(?:[-•*>]|#{1,6})\s*)?${hedgeBefore}`, 'iu');
 const headingEnd = /^\s*(?::|[–—-]\s)/u;
 // The figure opens a line as a heading, and calories follow in the same paragraph.
 const headsEstimate = (before: string, after: string) => headingLead.test(before) && headingEnd.test(after) &&
   energyTextPattern.test(after.replace(headingEnd, '').trimStart().split(/\n\s*\n/u)[0]!);
-// A volume is the portion unless it is water. Grams can be a nutrient amount, so they must be introduced or headed as one.
+// A volume is the portion unless it is water or bare intake. Grams can be a nutrient amount, so they need an introduction
+// or a heading.
 const statesPortion = (text: string, nutrients = nutrientFigures(text)) => Array.from(text.matchAll(massOrVolume))
   .some(({ 0: figure, index }) => {
     const before = text.slice(0, index);
     const after = text.slice(index + figure.length);
     return !nutrients.has(index) && !waterBefore.test(before) && !waterAfter.test(after) &&
+      !(drankBefore.test(before) && drankNothingNamed.test(after)) &&
       (volumeUnit.test(figure) || portionLead.test(before) || headsEstimate(before, after));
   });
 
