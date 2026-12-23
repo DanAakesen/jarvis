@@ -5,30 +5,23 @@ import SwiftUI
 /// Chart sizes the Health cards draw with. Spacing, radius and text always come from the theme.
 enum JarvisHealthLayout {
     static let weekBarHeight: CGFloat = 96
-    static let weekBarGap: CGFloat = 6
     static let miniBarHeight: CGFloat = 26
     static let miniBarWidth: CGFloat = 5
     static let hypnogramHeight: CGFloat = 108
     static let hypnogramLabelWidth: CGFloat = 44
-    static let nightsHeight: CGFloat = 96
     static let trainingBarsHeight: CGFloat = 72
     static let squareSize: CGFloat = 11
-    static let squareGap: CGFloat = 3
     static let dotSize: CGFloat = 8
-    static let dashLength: CGFloat = 3
     static let targetLineWidth: CGFloat = 1
-    static let rowLabelWidth: CGFloat = 72
     static let numberColumnWidth: CGFloat = 52
-    static let bodyChartHeight: CGFloat = 112
     static let heartChartHeight: CGFloat = 96
-    /// The Overview's weight line, its week of nights and its energy ring.
-    static let overviewLineHeight: CGFloat = 124
-    static let overviewDotsHeight: CGFloat = 70
-    static let overviewRingDiameter: CGFloat = 118
+    /// The Overview's body trend lines and its week of sleep stages.
+    static let overviewTrendHeight: CGFloat = 56
+    static let overviewNightsHeight: CGFloat = 104
 }
 
 enum JarvisHealthTab: String, CaseIterable, Identifiable {
-    case overview, training, steps, sleep, nutrition, body
+    case overview, training, nutrition
 
     var id: String { rawValue }
 
@@ -36,19 +29,15 @@ enum JarvisHealthTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview: "Overview"
         case .training: "Training"
-        case .steps: "Steps"
-        case .sleep: "Sleep"
         case .nutrition: "Nutrition"
-        case .body: "Body"
         }
     }
 }
 
 /// How far back a Health tab looks: the period menu in the floating bar. Every period is whole weeks ending today, so
-/// no week is cut in half and every tab covers the same days (`JarvisHealthWindow`). Every tab but Overview follows
-/// it; All (the whole stored history) exists only on Body, the one tab with a server route for it.
+/// no week is cut in half (`JarvisHealthWindow`). Training and Nutrition follow it; Overview is today and this week.
 enum JarvisHealthSpan: String, CaseIterable, Identifiable {
-    case week, month, threeMonths, year, all
+    case week, month, threeMonths, year
 
     var id: String { rawValue }
 
@@ -59,23 +48,19 @@ enum JarvisHealthSpan: String, CaseIterable, Identifiable {
         case .month: "4 weeks"
         case .threeMonths: "13 weeks"
         case .year: "52 weeks"
-        case .all: "All"
         }
     }
 
     /// The period as a panel subtitle says it.
-    var periodTitle: String {
-        self == .all ? "All readings" : "Last \(title)"
-    }
+    var periodTitle: String { "Last \(title)" }
 
-    /// Whole weeks back from today, today included; nil for all.
-    var weeks: Int? {
+    /// Whole weeks back from today, today included.
+    var weeks: Int {
         switch self {
         case .week: 1
         case .month: 4
         case .threeMonths: 13
         case .year: 52
-        case .all: nil
         }
     }
 
@@ -83,23 +68,13 @@ enum JarvisHealthSpan: String, CaseIterable, Identifiable {
     var grain: JarvisHealthBuckets.Grain {
         switch self {
         case .week, .month: .day
-        case .threeMonths, .year, .all: .week
+        case .threeMonths, .year: .week
         }
     }
 
-    /// The periods a tab offers; the Overview has none, since it is always the calendar week.
+    /// The periods a tab offers; the Overview has none.
     static func options(for tab: JarvisHealthTab) -> [Self] {
-        switch tab {
-        case .overview: []
-        case .body: allCases
-        case .training, .steps, .sleep, .nutrition: [.week, .month, .threeMonths, .year]
-        }
-    }
-
-    /// The period a tab shows for this choice: a choice the tab does not offer falls back to its longest one.
-    func resolved(for tab: JarvisHealthTab) -> Self {
-        let options = Self.options(for: tab)
-        return options.contains(self) ? self : options.last ?? self
+        tab == .overview ? [] : allCases
     }
 }
 
@@ -148,15 +123,6 @@ struct JarvisHealthFormat {
     func weekday(_ day: String) -> String {
         let letters = ["M", "T", "W", "T", "F", "S", "S"]
         return JarvisHealthDays.weekday(day).map { letters[$0] } ?? ""
-    }
-
-    /// The weekday's full name, for VoiceOver and the week heading.
-    func weekdayName(_ day: String) -> String {
-        guard let date = JarvisHealthDays.date(day) else { return day }
-        var style = Date.FormatStyle(locale: language.locale, calendar: Calendar(identifier: .gregorian),
-                                     timeZone: TimeZone(secondsFromGMT: 0) ?? .current)
-        style = style.weekday(.wide)
-        return date.formatted(style)
     }
 
     func clock(_ date: Date) -> String {

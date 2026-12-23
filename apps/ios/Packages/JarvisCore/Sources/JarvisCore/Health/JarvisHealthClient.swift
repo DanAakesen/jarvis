@@ -174,6 +174,39 @@ public struct JarvisNutritionTargets: Codable, Equatable, Sendable {
     }
 }
 
+/// The shared sleep goal (`/health/sleep-target`) behind Settings, Home and Health. nil means no goal is set.
+public struct JarvisSleepTarget: Codable, Equatable, Sendable {
+    public let targets: Values
+
+    public struct Values: Codable, Equatable, Sendable {
+        public let sleepHours: Double?
+    }
+}
+
+public enum JarvisSleepGoal {
+    public static func valid(_ hours: Double?) -> Double? {
+        hours.flatMap { $0.isFinite && (0...24).contains($0) ? $0 : nil }
+    }
+
+    /// The share of the goal slept. A goal of zero is already reached, so nothing is divided by zero.
+    public static func fraction(total: Double, goal: Double?) -> Double {
+        guard let goal = valid(goal) else { return 0 }
+        return goal > 0 ? total / goal : 1
+    }
+}
+
+/// The shared sleep goal as Home and Health show it: the server's answer, or the last one read from it.
+public struct JarvisSharedSleepGoal: Equatable, Sendable {
+    public let hours: Double?
+    /// The read failed and the server was never read before, which is not the same as no goal set.
+    public let isUnavailable: Bool
+
+    public init(_ read: JarvisResolved<JarvisSleepTarget>) {
+        hours = JarvisSleepGoal.valid(read.value?.targets.sleepHours)
+        isUnavailable = read.value == nil && read.error != nil
+    }
+}
+
 public enum JarvisHealthClientError: Error, Equatable, Sendable {
     case invalidResponse
     case responseTooLarge
@@ -265,8 +298,53 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         }
     }
 
+    public func fetchSleepTarget(validator: String?) async throws -> JarvisFetchResult<JarvisSleepTarget> {
+        try await client.conditionalGet(path: ["health", "sleep-target"], validator: validator) {
+            guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+            return try self.decode($0.body)
+        }
+    }
+
+    public func sleepTarget() async throws -> JarvisSleepTarget {
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["health", "sleep-target"], idempotent: true
+        )
+        guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+        return try decode(response.body)
+    }
+
+    @discardableResult
+    public func saveSleepTarget(_ hours: Double) async throws -> JarvisSleepTarget {
+        guard JarvisSleepGoal.valid(hours) != nil else { throw JarvisClientError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .patch, path: ["health", "sleep-target"],
+            body: try JSONEncoder().encode(["sleepHours": hours]), idempotent: false
+        )
+        guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+        let saved: JarvisSleepTarget = try decode(response.body)
+        guard saved.targets.sleepHours == hours else { throw JarvisHealthClientError.invalidResponse }
+        return saved
+    }
+
     public func fetchTodayNutritionBudget(validator: String?) async throws -> JarvisFetchResult<JarvisTodayNutritionBudget> {
         try await client.conditionalGet(path: ["health", "nutrition-budget"], validator: validator) {
+            guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+            return try self.decode($0.body)
+        }
+    }
+
+    /// `period` is `day`, `week` or `30d`, ending today in the server's zone.
+    public func fetchHealthProgress(period: String, validator: String?) async throws -> JarvisFetchResult<JarvisHealthProgress> {
+        try await client.conditionalGet(
+            path: ["health", "progress"], queryItems: [URLQueryItem(name: "period", value: period)], validator: validator
+        ) {
+            guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+            return try self.decode($0.body)
+        }
+    }
+
+    public func fetchWeeklyAssessment(validator: String?) async throws -> JarvisFetchResult<JarvisHealthWeeklyAssessment> {
+        try await client.conditionalGet(path: ["health", "progress", "weekly"], validator: validator) {
             guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
             return try self.decode($0.body)
         }

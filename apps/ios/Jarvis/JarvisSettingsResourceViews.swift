@@ -656,6 +656,9 @@ struct JarvisTargetsSettingsView: View {
             self.targets = fresh
             drafts = Dictionary(uniqueKeysWithValues: kind.keys.map { ($0, draftText($0, targets: fresh)) })
             await JarvisAppCache.invalidate(.settings, scope: kind == .training ? "trainingTargets" : "nutritionTargets")
+            // Health, Home, widgets and Watch read these targets; drop their cached copies and publish again.
+            await JarvisAppCache.invalidateAll(.health)
+            Task { await JarvisWidgetSnapshotPublisher.shared.refresh() }
             error = copy(.saved)
         } catch {
             self.error = copy(.saveFailed)

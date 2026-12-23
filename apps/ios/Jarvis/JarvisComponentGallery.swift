@@ -585,7 +585,8 @@ struct JarvisDesignGallery: View {
                     JarvisDelta(text: "12%", isUp: true, isGood: true)
                 }
                 JarvisKpiTile(label: "Sleep", systemImage: "moon", value: "7.2", unit: "h") {
-                    JarvisSparkline(values: [6.1, 7.4, nil, 6.8, 7.9, 7.0, 7.2], height: 18)
+                    JarvisSparkline(values: [6.1, 7.4, nil, 6.8, 7.9, 7.0, 7.2],
+                                    comparison: [6.4, 6.9, 7.1, 6.5, 7.2, 6.8, 6.9], height: 18)
                 }
             }
         }
@@ -614,6 +615,7 @@ struct JarvisDesignGallery: View {
         }
         JarvisPanel(title: "Week forms") {
             JarvisStatusTag(tone: .warn, title: "Sample behind")
+            JarvisProgressLine(fraction: 0.6)
             JarvisProgressTrack(fraction: 0.47, leadingLabel: "start", trailingLabel: "goal", middleLabel: "halfway",
                                 summary: "Sample track, about half way")
             JarvisSessionStrip(days: ["M", "T", "W", "T", "F", "S", "S"].enumerated().map { index, label -> JarvisSessionStrip.Day in
