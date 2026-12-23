@@ -55,7 +55,8 @@ const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex 
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
-type TurnTarget = { windowId: string } | { unconfirmed: true };
+// `unnamed`: opened without a window id, which only an older PC app is excused for.
+type TurnTarget = { windowId: string } | { unconfirmed: true } | { unnamed: true };
 const forgottenOpen = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
 /** A live turn's own window. Its owner holds it, so it lasts exactly as long as the turn, however many others run. */
 export type PcTurn = { target?: TurnTarget };
@@ -308,6 +309,9 @@ export class PcDispatcher {
       chromeExtensionVersion: null, wakeWordEnabled: null, capabilities: [], host: tray ? 'bridge' : null,
     };
   }
+
+  /** Whether the connected desktop app has shown that it ties input to windows. */
+  namesWindows(): boolean { return this.desktop?.namesWindows === true; }
 
   async execute(command: PcCommand, signal: AbortSignal, logger: PcTimingLogger): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
@@ -645,11 +649,17 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         sensitive: true,
         execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
           const target = targets.get();
-          if (target && 'unconfirmed' in target) throw new ToolRefusal(unconfirmedOpen);
+          const unnamed = target !== undefined && 'unnamed' in target;
+          // An app that names windows shows it in this read, before anything is typed.
+          if (unnamed && !pc.namesWindows()) {
+            await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log);
+          }
+          if (target && ('unconfirmed' in target || (unnamed && pc.namesWindows())))
+            throw new ToolRefusal(unconfirmedOpen);
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
-          const guarded = guardedPcActBridge(pc, request.log, target);
+          const guarded = guardedPcActBridge(pc, request.log, target && 'windowId' in target ? target : undefined);
           return runPcAct(input, request, signal, {
             ...guarded,
             capture: async (commandSignal) => {
@@ -835,13 +845,15 @@ async function readWindowsObservation(
 function guardedPcActBridge(
   pc: PcDispatcher,
   logger: PcTimingLogger,
-  target?: Exclude<TurnTarget, { unconfirmed: true }>,
+  target?: { windowId: string },
   moved = openedWindowMoved,
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
   captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
   sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
 } {
+  // Proof between steps needs window ids. An older PC app has none, so it keeps the application check alone.
+  const strict = () => pc.namesWindows();
   let observedApplication: string | undefined;
   let sent: { evidence: string | undefined } | undefined;
   // The window pc_open named, or else the first one in front that has an id before anything is sent.
@@ -863,25 +875,25 @@ function guardedPcActBridge(
   let tab: string | undefined;
   let loneTab: string | undefined;
   const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) =>
-    readWindowsObservation(pc, source, signal, logger, windowId, (id, alone) => {
+    readWindowsObservation(pc, source, signal, logger, windowId, strict() ? (id, alone) => {
       tab = id;
       startTab ??= id;
       loneTab = alone ? id : undefined;
-    }).catch(refuseMoved);
+    } : undefined).catch(refuseMoved);
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
     const current = await read(source, signal);
     if (!observedApplication || current.application !== observedApplication)
       throw new ToolRefusal(applicationChanged);
     // One Chrome window shows many tabs, so the tab this run started on has to still be showing.
-    if (tab !== startTab) throw new ToolRefusal(tabChanged);
+    if (strict() && tab !== startTab) throw new ToolRefusal(tabChanged);
   };
   const sendInput = async (command: PcCommand, signal: AbortSignal) => {
     // The PC ties each input to the window of its snapshot. A further one also needs proof that it is the same
     // target as before: the window's id, or else the one Chrome tab that can be in front.
     const inChrome = observedApplication === 'chrome';
     const evidence = windowId ?? (inChrome ? loneTab : undefined);
-    if (sent && (!evidence || evidence !== sent.evidence))
+    if (sent && strict() && (!evidence || evidence !== sent.evidence))
       throw new ToolRefusal(inChrome ? unprovenTab : unprovenWindow);
     signal.throwIfAborted();
     try {
@@ -911,12 +923,14 @@ function guardedPcActBridge(
         }
       }
       let result = await read('uia_snapshot', signal);
-      // A tab switch keeps the same window, so retake the snapshot to have the tab read on both sides of it.
-      if (result.application === 'chrome') result = await read('uia_snapshot', signal);
-      // An owned dialog keeps a pinned window in front; without an id only the application can be held.
-      if (unbound && observedApplication && result.application !== observedApplication)
-        throw new ToolRefusal(applicationChanged);
-      if (result.application === 'chrome' && tab !== startTab) throw new ToolRefusal(tabChanged);
+      if (strict()) {
+        // A tab switch keeps the same window, so retake the snapshot to have the tab read on both sides of it.
+        if (result.application === 'chrome') result = await read('uia_snapshot', signal);
+        // An owned dialog keeps a pinned window in front; without an id only the application can be held.
+        if (unbound && observedApplication && result.application !== observedApplication)
+          throw new ToolRefusal(applicationChanged);
+        if (result.application === 'chrome' && tab !== startTab) throw new ToolRefusal(tabChanged);
+      }
       observedApplication = result.application;
       return result;
     },
@@ -1153,8 +1167,9 @@ function createTurnTargets() {
 
 function openedTarget(result: Record<string, unknown>): TurnTarget {
   // Only a window id proves where follow-on input would land: the PC reads that window only while it is in front.
-  // A page open names none, and nor does an older PC app, so another window of the same app is never accepted.
-  return isWindowId(result.windowId) ? { windowId: result.windowId } : { unconfirmed: true };
+  if (isWindowId(result.windowId)) return { windowId: result.windowId };
+  // Known not to be in front; otherwise the open just names no window, as a page open or an older PC app does.
+  return result.inFront === false ? { unconfirmed: true } : { unnamed: true };
 }
 
 async function runCodexPrompt(
@@ -1196,11 +1211,14 @@ async function runCodexPrompt(
   }
   // Acting now would type the prompt into whichever other app is in front.
   if (opened.inFront === false) throw new ToolRefusal('Codex did not come to the front; no prompt was entered.');
-  if (!isWindowId(opened.windowId)) {
+  const windowId = isWindowId(opened.windowId) ? opened.windowId : undefined;
+  // An older PC app names no window, so it keeps typing into whatever is in front and says so.
+  if (!windowId && pc.namesWindows()) {
     throw new ToolRefusal('Jarvis could not confirm that Codex is in front, so no prompt was entered.');
   }
+  const into = windowId ? 'Codex' : 'the window in front after opening Codex';
 
-  const bridge = guardedPcActBridge(pc, request.log, { windowId: opened.windowId }, codexMoved);
+  const bridge = guardedPcActBridge(pc, request.log, windowId ? { windowId } : undefined, codexMoved);
   const result = await runPcAct({ goal }, request, signal, bridge, {
     planner: options.pcActPlanner!,
     confirmOverwrites: false,
@@ -1212,14 +1230,14 @@ async function runCodexPrompt(
   }
   if (result.status === 'completed') {
     throw new ToolFailure(
-      'Jarvis typed the prompt into Codex but pressed nothing after it, so it was not sent. Check Codex before asking again.',
+      `Jarvis typed the prompt into ${into} but pressed nothing after it, so it was not sent. Check Codex before asking again.`,
       { outcomeUnknown: true },
     );
   }
   return {
     ...result,
-    result: 'Typed the prompt into Codex and pressed a control or key. Jarvis cannot verify that Codex received it; ' +
-      'check Codex before sending it again.',
+    result: `Typed the prompt into ${into} and pressed a control or key. Jarvis cannot verify that ` +
+      `${windowId ? '' : 'it was Codex or that '}Codex received it; check Codex before sending it again.`,
   };
 }
 

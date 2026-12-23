@@ -38,6 +38,13 @@ const owner = '11111111-2222-4333-8444-555555555555';
 const request = { log: logger, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
 const commands = (frames: DesktopPcFrame[]) => frames.flatMap((frame) => frame.event === 'pc-command' ? [frame.data.command] : []);
 
+/** One answer with a window id is how the current app shows that it names windows. */
+function nameAWindow(app: ReturnType<typeof desktopApp>) {
+  void app.channel.request('active_window', {}, live());
+  app.answer({ type: 'result', result: { title: 'Jarvis', windowId: randomUUID() } });
+  app.frames.length = 0;
+}
+
 describe('where a PC command goes', () => {
   it('goes to the desktop app for what it serves, to the older tray app for the rest, and is refused the same way when neither is there', async () => {
     const app = desktopApp(['media']);
@@ -324,10 +331,11 @@ describe('codex_prompt', () => {
   it.each([
     ['did not come to the front', { opened: true, app: 'Codex', foreground: false },
       'Codex did not come to the front; no prompt was entered.'],
-    ['was only asked to start by an older PC app', { opened: true, app: 'Codex' },
+    ['was opened without naming its window', { opened: true, app: 'Codex' },
       'Jarvis could not confirm that Codex is in front, so no prompt was entered.'],
   ])('enters no prompt when Codex %s', async (_case, result, message) => {
     const { codex, app } = setup();
+    nameAWindow(app);
     const running = rejection(codex.execute({ prompt: 'Summarise the open pull requests in dan/jarvis' }, request, live()) as Promise<unknown>);
     await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app']));
     app.answer({ type: 'result', result });
@@ -511,14 +519,17 @@ describe('follow-on input of the same request', () => {
     ['a page', { target: 'url', value: 'https://example.com' }, 'open_url'],
     ['a file', { target: 'file', value: 'jarvis/README.md' }, 'open_file'],
     ['a folder', { target: 'folder', value: 'jarvis' }, 'open_folder'],
-  ])('reads and types nothing after %s opens without naming its window', async (_case, input, command) => {
-    const { app, run, open } = setup();
+  ])('reads and types nothing after %s opens without naming its window on a PC app that names them', async (_case, input, command) => {
+    const { app, run, sent, open } = setup();
     await open('101', input, { type: 'result', result: { opened: true } });
-    expect((await rejection(run('101', 'pc_act', goal))).message).toMatch(/nothing was clicked or typed/u);
-    expect(commands(app.frames)).toEqual([command]);
+    const acting = rejection(run('101', 'pc_act', goal));
+    await sent(2);
+    app.answer({ type: 'result', result: { title: 'Front', windowId: randomUUID() } });
+    expect((await acting).message).toMatch(/nothing was clicked or typed/u);
+    expect(commands(app.frames)).toEqual([command, 'active_window']);
   });
 
-  it('binds only its own request, and types nothing after an older PC app opens without naming the window', async () => {
+  it('binds only its own request, and refuses an open that a PC app naming windows did not name', async () => {
     const { app, run, sent, open, lastArguments } = setup();
     await open('101', notepad, { type: 'result', result: { opened: true, app: 'Notepad', windowId: randomUUID() } });
     await open('103', { target: 'app', value: 'Codex' }, { type: 'result', result: { opened: true, app: 'Codex' } });
@@ -563,8 +574,9 @@ describe('a pc_act run keeps to the window it started in', () => {
   const field = (application = 'Notepad') => ({ snapshotId: randomUUID(), application, elements: [{ index: 0, role: 'edit', name: 'Note' }] });
   const capture = () => ({ snapshotId: randomUUID(), application: 'Notepad', width: 1, height: 1, png });
 
-  function start() {
+  function start(named = false) {
     const app = desktopApp(['windows', 'chrome']);
+    if (named) nameAWindow(app);
     const steps = [
       { operation: 'click', confidence: 1, targetIndex: 0 },
       { operation: 'type', confidence: 1, targetIndex: 0, text: 'milk' },
@@ -629,7 +641,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     ['the same app', 'Notepad', ['window_capture'], 'did not identify the window'],
     ['another app', 'Calculator', [], 'application changed'],
   ])('sends one input only when the PC names no window, then shows %s', async (_case, application, recheck, message) => {
-    const { acting, reply, inputs } = start();
+    const { acting, reply, inputs } = start(true);
     await reply('active_window', { title: 'Notes' });
     await reply('uia_snapshot', field());
     await reply('window_capture', capture());
@@ -684,12 +696,19 @@ describe('a pc_act run keeps to the window it started in', () => {
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never });
     const run = () => withConfirmationTurn('301', () => tools.find((entry) => entry.name === 'pc_act')!
       .execute({ goal: 'Click the note' }, request, live()) as Promise<unknown>);
-    return { front, after, planned, run, inputs: () => inputs };
+    const named = async () => {
+      const current = front.windowId;
+      front.windowId = randomUUID();
+      await channel.request('active_window', {}, live());
+      front.windowId = current;
+    };
+    return { front, after, planned, named, run, inputs: () => inputs };
   }
 
   it('keeps going in Chrome without a window id while only one tab can be the one in front', async () => {
     const pc = scripted('click', 'click', 'done');
     pc.front.application = 'chrome';
+    await pc.named();
 
     expect(await pc.run()).toMatchObject({ status: 'completed' });
     expect(pc.inputs()).toBe(2);
@@ -698,6 +717,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   it('sends one input in Chrome when another tab could be the one in front', async () => {
     const pc = scripted('click', 'click', 'done');
     Object.assign(pc.front, { application: 'chrome', tabs: ['tab-1', 'tab-2'] });
+    await pc.named();
 
     expect(await rejection(pc.run())).toMatchObject({
       outcomeUnknown: true, message: expect.stringContaining('which Chrome tab is in front'),
@@ -705,9 +725,18 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(pc.inputs()).toBe(1);
   });
 
+  it('keeps an older PC app going through Chrome steps, since none of its answers can show the tab', async () => {
+    const pc = scripted('click', 'click', 'done');
+    Object.assign(pc.front, { application: 'chrome', tabs: ['tab-1', 'tab-2'] });
+
+    expect(await pc.run()).toMatchObject({ status: 'completed' });
+    expect(pc.inputs()).toBe(2);
+  });
+
   it.each(['with', 'without'])('reports nothing done from a tab that took the front, %s a window id', async (identity) => {
     const pc = scripted('click', 'done');
     Object.assign(pc.front, { application: 'chrome', windowId: identity === 'with' ? randomUUID() : undefined });
+    await pc.named();
     pc.after.input = () => { pc.front.tabs = ['tab-2']; };
 
     // The press may itself have changed the tab, so the receipt is unverified rather than failed.
@@ -764,6 +793,61 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(stopped).toBeInstanceOf(ToolRefusal);
     expect(stopped.message).toBe('PC task stopped before completion.');
     expect(inputs()).toEqual([]);
+  });
+});
+
+describe('a PC app that names no window', () => {
+  /** The same PC answering as the installed older app does: without window ids. */
+  function older() {
+    const channel = new DesktopPcChannel();
+    const receipt = channel.receipt.bind(channel);
+    channel.receipt = (owner, session, id, reply) => {
+      const answer = structuredClone(reply) as { result?: { windowId?: string } };
+      delete answer.result?.windowId;
+      return receipt(owner, session, id, answer);
+    };
+    const pc = new FakePc(channel);
+    pc.attach();
+    const steps: object[] = [];
+    const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide: async () => steps.shift() } as never });
+    const run = (name: string, input: unknown) => withConfirmationTurn('201', async () =>
+      tools.find((tool) => tool.name === name)!.execute(input, request, live()));
+    const inputs = () => pc.commands.filter((entry) => entry.command === 'uia_act');
+    return { pc, steps, run, inputs };
+  }
+  const type = (targetIndex = 0) => ({ operation: 'type', confidence: 1, targetIndex, text: 'hello' });
+  const click = (targetIndex: number) => ({ operation: 'click', confidence: 1, targetIndex });
+  const done = { operation: 'done', confidence: 1 };
+
+  it.each([
+    ['an app', { target: 'app', value: 'Notepad' }, [type(), click(1), done]],
+    ['a window', { target: 'window', value: 'Untitled - Notepad' }, [type(), click(1), done]],
+    ['a page', { target: 'url', value: 'https://example.com/' }, [type(1), click(2), done]],
+  ])('still enters several steps after opening %s', async (_case, opening, planned) => {
+    const { steps, run, inputs } = older();
+    steps.push(...planned);
+    await run('pc_open', opening);
+
+    expect(await run('pc_act', { goal: 'Type "hello" and press it' })).toMatchObject({ textEntered: true });
+    expect(inputs()).toHaveLength(2);
+  });
+
+  it('types a Codex prompt and says it could not verify the window', async () => {
+    const { pc, steps, run } = older();
+    steps.push(type(), { operation: 'keys', confidence: 1, keys: ['Enter'] }, done);
+
+    expect(await run('codex_prompt', { prompt: 'hello' })).toMatchObject({
+      result: expect.stringContaining('cannot verify that it was Codex'),
+    });
+    expect(pc.typed).toEqual(['hello']);
+  });
+
+  it('types nothing after an open that failed', async () => {
+    const { pc, run } = older();
+    await rejection(run('pc_open', { target: 'window', value: 'Missing' }));
+
+    expect((await rejection(run('pc_act', { goal: 'Type "hello"' }))).message).toMatch(/nothing was clicked or typed/u);
+    expect(pc.commands.map((entry) => entry.command)).toEqual(['focus_window']);
   });
 });
 

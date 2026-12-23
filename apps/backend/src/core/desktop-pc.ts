@@ -54,7 +54,9 @@ export type DesktopPcFrame =
   | { event: 'pc-cancel'; data: { id: string } }
   | { event: 'pc-voice-state'; data: { active: boolean } };
 type Sender = (frame: DesktopPcFrame) => boolean;
-type Host = { owner: string; session: string; client?: string; send: Sender; status?: DesktopPcStatusInput };
+type Host = {
+  owner: string; session: string; client?: string; send: Sender; status?: DesktopPcStatusInput; namesWindows?: boolean;
+};
 type Pending = { settle: (reply?: unknown, error?: Error) => void };
 
 const actionHost = new AsyncLocalStorage<{ first?: { host: Host | undefined } }>();
@@ -125,6 +127,12 @@ export class DesktopPcChannel {
   get connected(): boolean { return this.host?.status !== undefined; }
   get controlPaused(): boolean { return this.host?.status?.controlPaused === true; }
 
+  /**
+   * True once this connection has answered in a way only an app that ties input to windows does. An older app never
+   * does, so it keeps the targeting it was built for.
+   */
+  get namesWindows(): boolean { return this.host?.namesWindows === true; }
+
   hasPendingForSession(session: string): boolean {
     return this.host?.session === session && this.pending.size > 0;
   }
@@ -190,6 +198,7 @@ export class DesktopPcChannel {
     const host = this.host;
     const call = this.pending.get(id);
     if (!call || !host || host.owner !== owner || host.session !== session) return false;
+    if (showsWindowNaming(reply)) host.namesWindows = true;
     call.settle(reply);
     return true;
   }
@@ -243,6 +252,14 @@ export class DesktopPcChannel {
       try { listener(); } catch { /* A status listener must not break the channel. */ }
     }
   }
+}
+
+/** A window id, "not in front" or "started, not verified": older apps send none of these. */
+function showsWindowNaming(reply: unknown): boolean {
+  const answer = reply as { type?: unknown; result?: unknown } | null | undefined;
+  if (answer?.type !== 'result') return false;
+  const result = answer.result as { windowId?: unknown; foreground?: unknown; launched?: unknown } | null | undefined;
+  return typeof result?.windowId === 'string' || result?.foreground === false || result?.launched === true;
 }
 
 export function isWakeTimestamp(value: unknown): value is string {
