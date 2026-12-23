@@ -868,14 +868,42 @@ public sealed class WindowSwitcherTests
         Assert.Equal(windowId, (await OpenUrl(new OpenedTab("tab_9"))).GetProperty("windowId").GetString());
 
         Assert.Equal("""{"opened":true}""", (await OpenUrl(new OpenedTab("tab_9"), tabIdentity: false)).GetRawText());
-        // Without the extension no tab is known, and a window that is not in front proves nothing.
+        // Without the extension no tab is known, whether or not the window came forward.
         var direct = new OpenedWithoutExtension(true, "Opened directly.");
-        Assert.Equal("""{"opened":true,"note":"Opened directly."}""", (await OpenUrl(direct)).GetRawText());
+        var behind = await OpenUrl(direct);
+        Assert.Equal("unknown", behind.GetProperty("tab").GetString());
+        Assert.Equal(windowId, behind.GetProperty("windowId").GetString());
         _desktop.Activated = null;
         var unnamed = await OpenUrl(direct);
+        Assert.Equal("Opened directly.", unnamed.GetProperty("note").GetString());
         Assert.Equal("unknown", unnamed.GetProperty("tab").GetString());
         Assert.Equal(windowId, unnamed.GetProperty("windowId").GetString());
         Assert.Equal(browser, _desktop.Foreground);
+        // An extension Chrome has not reloaded yet opens the page but names no tab.
+        var legacy = await OpenUrl(new OpenedTab(null));
+        Assert.Equal("unknown", legacy.GetProperty("tab").GetString());
+        Assert.Equal(windowId, legacy.GetProperty("windowId").GetString());
+    }
+
+    [Theory]
+    [InlineData("tab_9", "tab_9")]
+    [InlineData(null, "unknown")]
+    public async Task OpenUrl_StillReportsThePageWhenChromeShowsNoWindowYet(string? created, string tab)
+    {
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        using var cancel = new CancellationTokenSource();
+
+        var named = JsonSerializer.SerializeToElement(await executor.OpenInBrowserAsync(
+            () =>
+            {
+                // Ends the wait for a window early, as running out of time would.
+                cancel.Cancel();
+                return Task.FromResult<object>(new OpenedTab(created));
+            },
+            cancel.Token,
+            tabIdentity: true));
+
+        Assert.Equal($$"""{"opened":true,"tab":"{{tab}}"}""", named.GetRawText());
     }
 
     [Theory]
@@ -919,6 +947,15 @@ public sealed class WindowSwitcherTests
 
         object waiting = new { opened = true, app = "Editor", windowId, foreground = false };
         Assert.Same(waiting, await executor.NameShownTabAsync(waiting, Never, CancellationToken.None));
+
+        // Chrome left in the background: its tab cannot be proven, and is not looked up.
+        var browser = _desktop.Add(4, "Budget - Google Chrome", "chrome", appId: "Chrome");
+        var chrome = executor.Switcher.Remember(_desktop.Describe(browser)!.Identity)!;
+        var behind = JsonSerializer.SerializeToElement(await executor.NameShownTabAsync(
+            new { opened = true, app = "Google Chrome", windowId = chrome, foreground = false },
+            Never, CancellationToken.None));
+        Assert.Equal("unknown", behind.GetProperty("tab").GetString());
+        Assert.False(behind.GetProperty("foreground").GetBoolean());
     }
 
     [Fact]

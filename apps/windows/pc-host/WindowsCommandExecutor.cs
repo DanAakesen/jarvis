@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Jarvis.PcHost.Core;
@@ -115,13 +116,21 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return result switch
         {
             // The tab id proves the target wherever Dan has gone since; the window is where input to it is tried.
-            OpenedTab tab when tabIdentity && switched.WindowId is { } windowId =>
-                new { opened = true, tab = tab.TabId, windowId },
+            // An extension Chrome has not reloaded yet names no tab.
+            OpenedTab tab when tabIdentity => PageReceipt(tab.TabId ?? UnknownTab, switched.WindowId),
             OpenedTab => new { opened = true },
-            OpenedWithoutExtension direct when tabIdentity && switched is { InFront: true, WindowId: { } windowId } =>
-                new { opened = true, note = direct.Note, tab = UnknownTab, windowId },
+            OpenedWithoutExtension direct when tabIdentity => PageReceipt(UnknownTab, switched.WindowId, direct.Note),
             _ => result!,
         };
+    }
+
+    // Chrome may not have shown a window yet. The tab, known or not, is reported without one.
+    private static JsonObject PageReceipt(string tab, string? windowId, string? note = null)
+    {
+        var receipt = new JsonObject { ["opened"] = true, ["tab"] = tab };
+        if (note is not null) receipt["note"] = note;
+        if (windowId is not null) receipt["windowId"] = windowId;
+        return receipt;
     }
 
     // A tab lookup is a few local messages; a slow or missing extension must not hold up the receipt.
@@ -130,17 +139,21 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     /// <summary>
     /// Adds what an app open or window switch landed on: the proven Chrome tab, "unknown" for a Chrome window
-    /// whose tab cannot be proven, or "none" for any other app. A window not in front gets nothing.
+    /// whose tab cannot be proven, or "none" for any other app. A Chrome window that did not come to the front is
+    /// "unknown", and another app that did not gets nothing.
     /// </summary>
     internal async Task<object> NameShownTabAsync(
         object result, Func<CancellationToken, Task<string?>> shownTab, CancellationToken cancellationToken)
     {
         var receipt = JsonSerializer.SerializeToNode(result, BridgeJson)!.AsObject();
-        if (receipt.ContainsKey("foreground") || receipt["windowId"]?.GetValue<string>() is not { } windowId ||
+        if (receipt["windowId"]?.GetValue<string>() is not { } windowId ||
             _switcher.FindById(windowId) is not { } identity || _windows.Describe(identity.Handle) is not { } window)
         {
             return result;
         }
+        // Left in the background, what Chrome shows once it comes forward may no longer be what was asked for.
+        var background = receipt.ContainsKey("foreground");
+        if (background && window.ProcessName != "chrome") return result;
         string tab = NoTab;
         if (window.ProcessName == "chrome")
         {
@@ -150,7 +163,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             try
             {
                 // The window in front before and after the lookup, so another one's tab is never named.
-                if (_switcher.IsInFront(windowId) &&
+                if (!background && _switcher.IsInFront(windowId) &&
                     await shownTab(until.Token).ConfigureAwait(false) is { } tabId &&
                     _switcher.IsInFront(windowId))
                 {
