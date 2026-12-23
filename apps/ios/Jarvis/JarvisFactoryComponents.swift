@@ -84,6 +84,7 @@ extension JarvisFactoryCopy {
         case .noPullRequest: "No PR yet"
         case .pullRequestOpen: "PR open"
         case .needsYou: "Needs you"
+        case .awaitingTest: FactoryAwaitingTest.note
         case .activity(let text): text
         }
     }
@@ -119,10 +120,13 @@ struct FactoryRowLabel: View {
 
     private var noteColor: Color {
         let palette = design.palette
+        let factory = JarvisPalette.shared.factoryColors
         switch row.note {
         case .checksFailed, .sessionCrashed, .sessionExpired: return palette.critical
         case .checksPassed: return palette.positive
-        case .activity: return palette.accentInk
+        case .awaitingTest: return factory.color(.test)
+        case .needsYou: return factory.color(.decision)
+        case .activity: return factory.color(row.needsDecision ? .decision : .working)
         default: return palette.inkMuted
         }
     }
@@ -145,7 +149,8 @@ struct FactoryRowLabel: View {
                 tagLine
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if showsNote {
+            // On a card awaiting a test the blue tag says so; the note is left for what is new, such as failed checks.
+            if showsNote, row.note != .awaitingTest {
                 Text(copy.note(row.note))
                     .font(JarvisFont.font(size: 12, weight: .medium))
                     .foregroundStyle(noteColor)
@@ -160,6 +165,9 @@ struct FactoryRowLabel: View {
     private var tagLine: some View {
         let palette = design.palette
         return HStack(spacing: theme.spacing.compact) {
+            if row.isAwaitingTest {
+                JarvisStatusTag(tone: .factory(.test), title: FactoryOverviewCopy.tone(.test))
+            }
             if let agent = FactoryFloor.agentOf(card) { FactoryTag(text: copy.agent(agent)) }
             if let pr = card.pr {
                 Text("PR #\(pr.number)")
@@ -172,7 +180,11 @@ struct FactoryRowLabel: View {
                     .foregroundStyle(palette.caution)
             }
             if showsLabels {
-                ForEach(card.issue.labels.prefix(3), id: \.self) { label in FactoryTag(text: label) }
+                // The tag above replaces the test label, and the legacy decision label would read as a decision.
+                let labels = row.isAwaitingTest
+                    ? card.issue.labels.filter { !["needs-decision", FactoryAwaitingTest.label].contains($0.lowercased()) }
+                    : card.issue.labels
+                ForEach(labels.prefix(3), id: \.self) { label in FactoryTag(text: label) }
             }
         }
         .lineLimit(1)
@@ -251,17 +263,42 @@ struct FactorySheetHeader: View {
 
 /// The four figures on the Floor in one panel, split by hairlines.
 struct FactoryKpiCell: Identifiable {
+    /// Red is a decision, blue is a test; the words always say which.
+    enum Tone { case plain, quiet, alert, test }
+
+    struct Line: Identifiable {
+        let text: String
+        let tone: Tone
+        var id: String { text }
+
+        init(_ text: String, tone: Tone = .quiet) {
+            self.text = text
+            self.tone = tone
+        }
+    }
+
     let id: String
     let label: String
     let value: String
-    let detail: String
-    var isAlert = false
+    let lines: [Line]
+    var valueTone: Tone = .plain
 }
 
 struct FactoryKpiStrip: View {
     let cells: [FactoryKpiCell]
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+
+    private func color(_ tone: FactoryKpiCell.Tone) -> Color {
+        let palette = design.palette
+        let factory = JarvisPalette.shared.factoryColors
+        return switch tone {
+        case .plain: palette.ink
+        case .quiet: palette.inkFaint
+        case .alert: factory.color(.decision)
+        case .test: factory.color(.test)
+        }
+    }
 
     var body: some View {
         let palette = design.palette
@@ -276,14 +313,16 @@ struct FactoryKpiStrip: View {
                             .minimumScaleFactor(0.8)
                         Text(cell.value)
                             .jarvisType(.numMD)
-                            .foregroundStyle(cell.isAlert ? palette.critical : palette.ink)
+                            .foregroundStyle(color(cell.valueTone))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
-                        Text(cell.detail)
-                            .jarvisType(.micro)
-                            .foregroundStyle(palette.inkFaint)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
+                        ForEach(cell.lines) { line in
+                            Text(line.text)
+                                .jarvisType(.micro)
+                                .foregroundStyle(color(line.tone))
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                        }
                     }
                     .padding(.horizontal, theme.spacing.small)
                     .padding(.vertical, theme.spacing.medium)
@@ -349,7 +388,7 @@ struct FactoryStageLine: View {
 
     private func rail(isOn: Bool) -> some View {
         Rectangle()
-            .fill(isOn ? design.palette.accent : design.palette.track)
+            .fill(isOn ? JarvisPalette.shared.factoryColors.color(.done) : design.palette.track)
             .frame(height: JarvisFactoryLayout.hairline * 2)
             .frame(maxWidth: .infinity)
     }
@@ -357,12 +396,14 @@ struct FactoryStageLine: View {
     @ViewBuilder
     private func dot(_ stage: FactoryFlowStage) -> some View {
         let palette = design.palette
+        let factory = JarvisPalette.shared.factoryColors
         switch stage.state {
         case "complete":
-            Circle().fill(palette.accent).frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
+            Circle().fill(factory.color(.done))
+                .frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
         case "current":
-            Circle().fill(palette.accentSoft)
-                .overlay { Circle().strokeBorder(palette.accent, lineWidth: JarvisFactoryLayout.outline) }
+            Circle().fill(factory.color(.working).opacity(0.14))
+                .overlay { Circle().strokeBorder(factory.color(.working), lineWidth: JarvisFactoryLayout.outline) }
                 .frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)
         case "blocked":
             Circle().fill(palette.critical).frame(width: JarvisFactoryLayout.stageDot, height: JarvisFactoryLayout.stageDot)

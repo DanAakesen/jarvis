@@ -5,6 +5,7 @@ import {
   validateSettingsPatch, type SettingsPatch,
 } from './settings.js';
 import { readCatalogueWithCodex } from './model-catalog.js';
+import { changesFactoryLabelColours } from '../factory/label-colours.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { isRecord, receiptName, type ToolReceipt } from './tool-receipt.js';
 import { hasCredentialMarker } from './memory-policy.js';
@@ -115,6 +116,7 @@ export async function applySettingsPatch(
       }
     }
     publishSettingsChanged(request.server);
+    if (changesFactoryLabelColours(acceptedPatch.appearance)) request.server.onFactoryColoursChanged?.();
     if (embeddingModelChanged) await request.server.onEmbeddingModelChanged?.(request.server.backgroundJobs);
     if (workMirrorChanged) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);
     const saved = await readSettings(store, catalogue);

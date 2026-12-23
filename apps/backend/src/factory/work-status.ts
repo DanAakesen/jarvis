@@ -6,7 +6,7 @@ import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '.
 import { resolveRollout } from './rollout.js';
 import type { DeployNeed } from './deploy-need.js';
 import type { TaskRecord } from './task-store.js';
-import { activelyWorked, blockedReason, type WorkPullRequest } from './board.js';
+import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, parkedReason, type WorkPullRequest } from './board.js';
 import type { Project } from './projects.js';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { projectSelectorSchema, resolveProjectFromList } from './project-context.js';
@@ -194,22 +194,36 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
       }
     }
   }
+  // Shared with the Factory overview: what GitHub already confirmed stands when it cannot be read now.
+  const confirmed = app.factoryDeliveryEvidence;
+  // Whether this reading could have missed a linked pull request, and so a newer merge.
+  let complete = true;
   if (issue) {
     const linked = await read(async () => app.factoryBoardReader.issuePullRequests!(project.repo,
       await repositoryToken(), issueNumber!), 'Historical pull request links unavailable.');
-    for (const number of linked ?? []) prNumbers.add(number);
+    complete = linked !== null;
+    for (const number of linked ?? confirmed?.mergedPulls(project.repo)
+      .filter((pull) => pull.linkedIssues.includes(issueNumber!)).map((pull) => pull.number) ?? []) prNumbers.add(number);
   }
   const pulls: WorkPullRequest[] = [];
+  const answered: WorkPullRequest[] = [];
+  complete &&= prNumbers.size <= 20;
   if (prNumbers.size > 20) warn('Pull request result limit reached.');
   for (const number of [...prNumbers].slice(0, 20)) {
-    const pull = await read(async () => app.factoryBoardReader.readPullRequest!(project.repo,
+    const live = await read(async () => app.factoryBoardReader.readPullRequest!(project.repo,
       await repositoryToken(), number), 'Pull request or checks unavailable.');
+    complete &&= live !== null;
+    const pull = live ?? confirmed?.mergedPull(project.repo, number);
+    if (pull) answered.push(pull);
     if (pull?.checksIncomplete) warn('Pull request checks unavailable or incomplete.');
     if (pull && (matched.some((task) => task.pullRequest?.number === number) ||
       records?.pullRequests.some((record) => record.number === number &&
         matched.some((task) => task.id === record.taskId)) ||
       pull.linkedIssues.includes(issueNumber ?? 0))) pulls.push(pull);
   }
+  // Recorded together, so the overview never sees a new merge without knowing whether this reading missed one.
+  for (const pull of answered) confirmed?.recordPull(project.repo, pull);
+  if (issueNumber) confirmed?.recordReading(project.repo, issueNumber, issue !== null && complete, Date.now());
   result.pullRequests = pulls.map((pull) => ({
     number: pull.number, url: pull.url, state: pull.state, draft: pull.draft,
     merged: pull.state === 'merged',
@@ -249,7 +263,9 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     if (rollout?.needsActionsLookup) {
       const lookup = await read(async () => ({ run: await createGitHubActionsRunClient(app.githubAppTokenIssuer!)
         .latestDeployment(project.repo, project.default_branch, signal, sha) }), 'Exact-commit deployment lookup unavailable.');
-      if (lookup) { run = lookup.run; rollout = resolve(run); }
+      if (lookup) confirmed?.recordRun(project.repo, sha, lookup.run, Date.now());
+      const known = lookup ? lookup.run : confirmed?.unfinishedRun(project.repo, sha);
+      if (known !== undefined) { run = known; rollout = resolve(run); }
     }
     if (rollout?.needsDeployNeed && app.factoryBoardReader.readDeployNeed) {
       const need = await read(async () => app.factoryBoardReader.readDeployNeed!(project.repo, await repositoryToken(),
@@ -291,30 +307,42 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   // A verified merge is delivered even when the issue is still open: that is cleanup, unless a different open pull request is live work.
   const delivered = Boolean(issue) && delivery.length > 0 && verified && !result.partial &&
     (issue!.state === 'closed' || !openPull);
-  // The same technical block the board and the overview show: an open issue with no agent on it right now.
+  // The same technical block the board and the overview show: an open issue with no agent on it right now, or a test waiting on it.
   let blocked: string | null = null;
-  if (issue?.state === 'open' && !delivered && !running && !labelled('needs-decision')) {
+  let parked: string | null = null;
+  const testing = issue !== null && awaitsDanTest(issue);
+  if (issue?.state === 'open' && (testing || (!delivered && !running && !labelled('needs-decision')))) {
     const links = app.factoryBoardReader.readBlockedBy
       ? await read(async () => app.factoryBoardReader.readBlockedBy!(project.repo, await repositoryToken(), issueNumber!),
         'Blocked-by links unavailable.')
       : null;
     blocked = blockedReason({ labels: issue.labels, blockedBy: links ?? [] });
     if (blocked) warnings.push(links?.length ? `${blocked}.` : 'Blocked: the issue carries the blocked label.');
+    if (testing) parked = parkedReason({ labels: issue.labels, blockedBy: links ?? [] });
+    if (parked === 'Deferred') warnings.push('Deferred: the issue carries the deferred label.');
   }
+  // As the overview: a test is held back while the latest delivery is deploying or failed, unless a separate pull request is still open.
+  const latest = [...delivery].sort((left, right) => Date.parse(left.mergedAt ?? '') - Date.parse(right.mergedAt ?? '')).at(-1);
+  const undeployed = latest !== undefined && ['pending', 'failed'].includes(deploymentOf(latest) ?? '') &&
+    (!openPull || matched.some((task) => task.pullRequest?.number === latest.number));
   // A `Running` task that reaches this list has an expired session: `running` already took every live one.
   const claimed = labelled('jarvis', 'copilot', 'copilotlocal', 'codex', 'dan');
   // A claimed issue with no task-owned merge is still its worker's, as the board shows it; the warning above says what merged where.
   const mergedElsewhere = notInDefault.length > 0 && (!claimed ||
     notInDefault.some((pull) => matched.some((task) => task.pullRequest?.number === pull.number)));
-  const stopped = matched.some((task) => task.state === 'NeedsAttention') || (!openPull && (mergedElsewhere ||
-    matched.some((task) => ['Running', 'Cancelled', 'Paused', 'PauseRequested'].includes(task.state)) ||
-    pulls.some((pull) => pull.state === 'closed')));
+  // A draft link is not work by itself, so it neither keeps a stopped task going nor counts as progress.
+  const readyPull = pulls.some((pull) => pull.state === 'open' && !pull.draft);
+  const stopped = matched.some((task) => task.state === 'NeedsAttention') ||
+    (!readyPull && matched.some((task) => ['Running', 'Cancelled', 'Paused', 'PauseRequested'].includes(task.state))) ||
+    (!openPull && (mergedElsewhere || pulls.some((pull) => pull.state === 'closed')));
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
-  // An open `needs-decision` issue is red whatever else is true of it (verified delivery, a live pull request or a stopped agent): Dan has to
-  // answer it, and the Factory board's Needs Dan column counts the same issues.
-  if (issue?.state === 'open' && labelled('needs-decision')) result.verdict = 'needs_attention';
+  // An open test or decision comes first whatever else is true of the issue (verified delivery, a live pull request or a stopped agent), and
+  // the Factory board's Needs Dan column counts both. Only a decision is red; a test label wins over a leftover decision label.
+  if (testing && !parked && !undeployed) result.verdict = 'ready_for_test';
+  else if (issue !== null && awaitsDanDecision(issue)) result.verdict = 'needs_attention';
+  else if (parked) result.verdict = 'waiting';
   else if (delivered) result.verdict = 'delivered';
   else if (result.partial || (selectedTask && !selectedTask.issueNumber)) result.verdict = 'unconfirmed';
   else if (rollingOut) result.verdict = 'in_progress';
@@ -323,7 +351,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     result.verdict = 'unconfirmed';
   } else if (blocked) result.verdict = 'waiting';
   else if (running) result.verdict = 'in_progress';
-  else if (stopped) result.verdict = 'waiting';
+  else if (stopped || (openPull && !readyPull && !claimed)) result.verdict = 'waiting';
   else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) || claimed) {
     result.verdict = 'in_progress';
   } else if (issue || matched.length) result.verdict = 'not_started';

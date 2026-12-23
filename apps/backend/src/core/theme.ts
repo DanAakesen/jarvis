@@ -52,7 +52,7 @@ function settingsPatch(value: unknown): SettingsPatch {
 
 export const setThemeTool: JarvisTool = {
   name: 'set_theme',
-  description: 'Set shared Jarvis Appearance settings. Saved themes live in appearance.themes and the selected one in appearance.theme-id. Set a colour to null to remove its override and use the theme default, or use reset: true to clear colour overrides and the selected theme.',
+  description: 'Set shared Jarvis Appearance settings. Saved themes live in appearance.themes and the selected one in appearance.theme-id. Set a colour to null to remove its override and use the theme default, or use reset: true to clear colour overrides and the selected theme. reset leaves the factory-* status colours; set those to null to reset them.',
   inputSchema,
   validateInput: (input) => nullNumberTokens(input).length === 0 && invalidThemeFields(input).length === 0,
   explainInvalidInput(input) {

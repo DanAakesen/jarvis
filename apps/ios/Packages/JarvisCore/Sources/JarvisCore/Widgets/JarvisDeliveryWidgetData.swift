@@ -49,11 +49,20 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
     public var working: Int
     public var queued: Int
     public var done: Int
+    /// Work waiting for Dan's test, counted apart from `needsDan`. Absent in snapshots written before it was stored.
+    public var tests: Int?
+    /// "projectId#number" of every item waiting for a test, also beyond `items`, so its task is not drawn as work.
+    public var testIssues: [String]?
+    /// The `testIssues` with failed checks, so one built without a Factory task still counts as failed.
+    public var failingTests: [String]?
+    /// "projectId#number" of listed work that is no test, so a test label cannot drop its task from the counts.
+    public var heldIssues: [String]?
     /// Items that are not done, in the backend's order: what needs Dan first.
     public var items: [Item]
 
     public init(
-        generatedAt: Date, isStale: Bool = false, needsDan: Int, working: Int, queued: Int, done: Int, items: [Item]
+        generatedAt: Date, isStale: Bool = false, needsDan: Int, working: Int, queued: Int, done: Int, items: [Item],
+        tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil, heldIssues: [String]? = nil
     ) {
         self.generatedAt = generatedAt
         self.isStale = isStale
@@ -61,14 +70,21 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         self.working = max(working, 0)
         self.queued = max(queued, 0)
         self.done = max(done, 0)
+        self.tests = max(tests, 0)
+        self.testIssues = testIssues
+        self.failingTests = failingTests
+        self.heldIssues = heldIssues
         self.items = Array(items.prefix(Self.maxItems))
     }
 
-    public var isEmpty: Bool { needsDan + working + queued + done == 0 }
+    public var isEmpty: Bool { needsYouTotal + working + queued + done == 0 }
+    /// Decisions and tests together.
+    public var needsYouTotal: Int { needsDan + count(.test) }
 
     public func count(_ tone: FactoryOverviewTone) -> Int {
         switch tone {
         case .needsDan: needsDan
+        case .test: tests ?? 0
         case .working: working
         case .queued: queued
         case .done: done
@@ -97,19 +113,28 @@ public extension JarvisWidgetBuilder {
         }
         let open = ranked.map(\.element).filter { $0.tone != .done }
         let items = open.prefix(JarvisDeliveryWidgetData.maxItems).map { item in
-            JarvisDeliveryWidgetData.Item(
+            // A test is not at a step Dan has to read past, so it carries none. Failed checks lead its line, so
+            // truncation cannot hide them.
+            let isTest = item.tone == .test
+            let line = item.action ?? item.headline
+            return JarvisDeliveryWidgetData.Item(
                 id: item.issue.number,
                 title: item.issue.title,
                 tone: item.tone,
-                line: item.action ?? item.headline,
+                line: isTest && item.hasFailedChecks ? "\(FactoryAwaitingTest.failedChecks) \u{00b7} \(line)" : line,
                 area: item.area?.name,
                 priority: item.priority,
-                stepsDone: item.completedSteps,
-                stepCount: item.steps.count,
-                stepName: item.activeStep.map { FactoryOverviewCopy.step($0.id) }
+                stepsDone: isTest ? 0 : item.completedSteps,
+                stepCount: isTest ? 0 : item.steps.count,
+                stepName: isTest ? nil : item.activeStep.map { FactoryOverviewCopy.step($0.id) }
             )
         }
         let generated = overviews.compactMap { FactoryOverviewTime.date($0.generatedAt) }.min() ?? now
+        func testKeys(where include: (FactoryOverviewItem) -> Bool) -> [String] {
+            overviews.flatMap { overview in
+                overview.items(in: .test).filter(include).map { "\(overview.project.id)#\($0.issue.number)" }
+            }
+        }
         return JarvisDeliveryWidgetData(
             generatedAt: min(generated, now),
             isStale: overviews.contains { $0.stale },
@@ -117,7 +142,13 @@ public extension JarvisWidgetBuilder {
             working: overviews.reduce(0) { $0 + $1.counts.working },
             queued: overviews.reduce(0) { $0 + $1.counts.queued },
             done: overviews.reduce(0) { $0 + $1.counts.done },
-            items: Array(items)
+            items: Array(items),
+            tests: overviews.reduce(0) { $0 + ($1.counts.tests ?? 0) },
+            testIssues: testKeys { _ in true },
+            failingTests: testKeys(where: \.hasFailedChecks),
+            heldIssues: overviews.flatMap { overview in
+                overview.issuesNotOfferedForTest.map { "\(overview.project.id)#\($0)" }
+            }
         )
     }
 }
@@ -134,11 +165,6 @@ public enum FactoryOverviewTime {
 }
 
 public extension JarvisWidgetPhrase {
-    /// "1 needs you" / "2 need you" in the Delivery header, nil when nothing needs Dan.
-    static func deliveryNeedsYou(_ data: JarvisDeliveryWidgetData, language: JarvisAppLanguage) -> String? {
-        data.needsDan > 0 ? needsYou(data.needsDan, language: language) : nil
-    }
-
     /// "As of 14:05" once figures are not current, with the date instead of the time when they are from an earlier
     /// day. Nil while they are current.
     static func asOf(
@@ -167,9 +193,11 @@ public extension JarvisWidgetPhrase {
         return parts.joined(separator: " \u{00b7} ")
     }
 
+    /// The backend's needs-Dan bucket reads as decisions, because "Needs you" is the total that includes tests.
     static func label(_ tone: FactoryOverviewTone, language: JarvisAppLanguage) -> String {
         let copy: JarvisWidgetCopy = switch tone {
-        case .needsDan: .awaiting
+        case .needsDan: .decisionsTitle
+        case .test: .awaitingTest
         case .working: .working
         case .queued: .queued
         case .done: .doneTitle

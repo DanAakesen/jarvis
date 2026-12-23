@@ -1392,7 +1392,8 @@ struct JarvisAppearanceRow<Control: View>: View {
 
 /// A 7 pt status dot (`.jv-po-dot`): filled circle for ok/warn/bad/neutral/accent, hollow 1.5 pt ring for `.off`.
 struct JarvisStatusDot: View {
-    enum Tone: Sendable { case ok, warn, bad, neutral, accent, off }
+    /// `.factory` takes the Factory state colour chosen under Settings, Appearance, Factory.
+    enum Tone: Hashable, Sendable { case ok, warn, bad, neutral, accent, off, info, factory(JarvisFactoryColorRole) }
 
     let tone: Tone
     @Environment(\.jarvisDesign) private var design
@@ -1406,6 +1407,8 @@ struct JarvisStatusDot: View {
             case .bad: Circle().fill(palette.critical)
             case .neutral: Circle().fill(palette.inkFaint)
             case .accent: Circle().fill(palette.accent)
+            case .info: Circle().fill(palette.info)
+            case .factory(let role): Circle().fill(JarvisPalette.shared.factoryColors.color(role))
             case .off: Circle().strokeBorder(palette.inkFaint, lineWidth: 1.5)
             }
         }
@@ -1437,6 +1440,8 @@ struct JarvisStatusStrip: View {
         case .warn: palette.caution
         case .bad: palette.critical
         case .accent: palette.accent
+        case .info: palette.info
+        case .factory(let role): JarvisPalette.shared.factoryColors.color(role)
         case .neutral, .off: palette.inkFaint.opacity(0.35)
         }
     }
@@ -1488,6 +1493,8 @@ struct JarvisKeyValueRow: View {
         switch tone {
         case .bad: palette.critical
         case .warn: palette.caution
+        case .factory(let role) where role == .decision || role == .working:
+            JarvisPalette.shared.factoryColors.color(role)
         default: palette.ink
         }
     }

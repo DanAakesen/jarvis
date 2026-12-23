@@ -17,6 +17,9 @@
  * boundary, one that starts after the delegation, and one that arrives with an unreadable timeline is not used. Nothing is guessed:
  * with no `offset_ms` for the delegation, or no fragment in that window, the words are `uncorrelated`; with no input fragment at all
  * on this session, the service gave no transcript. Fragments are kept for the life of the grant, which is the call, at most two hours.
+ *
+ * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
+ * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
  */
 
 export type LiveSpokenWordsRead =

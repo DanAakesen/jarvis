@@ -202,6 +202,18 @@ enum JarvisSettingsCopy {
     static let backdropOffline = "Jarvis is offline. The picture was not uploaded and the saved backdrop is unchanged."
     static let backdropUnreadable = "The picture could not be read. The saved backdrop is unchanged."
     static let backdropFailed = "The picture could not be uploaded. The saved backdrop is unchanged."
+    static let factoryColours = "Factory"
+    static let factoryColoursServerLacks = "This Jarvis server does not offer Factory colours yet."
+    static let factoryColoursReset = "Reset to defaults"
+    static func factoryColour(_ role: JarvisFactoryColorRole) -> String {
+        switch role {
+        case .decision: "Decisions"
+        case .test: "Awaiting test"
+        case .working: "Working"
+        case .queued: "Queued"
+        case .done: "Done"
+        }
+    }
     static let appearance = "Appearance"
     static let glowColour = "Glow colour"
     static let dials = "Surfaces"

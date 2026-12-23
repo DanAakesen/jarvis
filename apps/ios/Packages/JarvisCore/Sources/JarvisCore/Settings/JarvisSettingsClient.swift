@@ -1129,6 +1129,11 @@ public enum JarvisSettingsLogic {
         return word.hasPrefix(token)
     }
 
+    /// Appearance colours that a null puts back to their default.
+    private static let clearableColorKeys: Set<String> = Set(
+        ["accent", "accent-secondary", "card-glow-color"] + JarvisFactoryColorRole.allCases.map(\.settingKey)
+    )
+
     public static func changes(from saved: JarvisSettingsValue, to edited: JarvisSettingsValue) -> JarvisSettingsPatch? {
         guard case .object(let savedAreas) = saved, case .object(let editedAreas) = edited else { return nil }
         var areas: [String: [String: JarvisSettingsValue]] = [:]
@@ -1148,7 +1153,7 @@ public enum JarvisSettingsLogic {
                 }
             } else {
                 for (key, newValue) in editedValues where oldValues[key] != newValue {
-                    if area == "appearance", ["accent", "accent-secondary", "card-glow-color"].contains(key),
+                    if area == "appearance", clearableColorKeys.contains(key),
                        oldValues[key] == nil, newValue == .null { continue }
                     if area == "appearance", oldValues[key] == nil,
                        let control = JarvisMaterialControl(rawValue: key), newValue.integerValue == control.defaultPercent { continue }
@@ -1246,7 +1251,7 @@ public enum JarvisSettingsLogic {
                     valid = validSettingsFieldValue(value, options: ["full", "calm", "reduced"], allowEmpty: false)
                 case ("appearance", "theme"):
                     valid = validSettingsFieldValue(value, options: ["light", "dark", "system"])
-                case ("appearance", _) where ["accent", "accent-secondary", "card-glow-color"].contains(key):
+                case ("appearance", _) where clearableColorKeys.contains(key):
                     valid = value == .null || value.stringValue.map {
                         $0.utf8.count == 7 && matches($0, pattern: #"^#[a-fA-F0-9]{6}$"#)
                     } == true

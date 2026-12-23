@@ -4,13 +4,20 @@ import WidgetKit
 
 /// Small pure helpers the calendar and task widgets share: what to list, what is late, and the short lines.
 enum JarvisWidgetAgenda {
-    /// "1 needs you" when approvals or decisions wait, otherwise nothing. Once the count is not current it shows
-    /// even at zero.
+    /// "3 need you" while something waits on the user, otherwise nothing. Once the count is not current it shows even
+    /// at zero.
     static func needsYou(_ entry: JarvisWidgetEntry) -> String? {
-        guard case .content(let data, _) = entry.home, data.approvals > 0 || decisionsAsOf(entry) != nil else {
+        guard case .content(let data, _) = entry.home,
+              data.needsYouTotal > 0 || decisionsAsOf(entry) != nil else {
             return nil
         }
-        return JarvisWidgetPhrase.needsYou(data.approvals, language: entry.language)
+        return JarvisWidgetPhrase.needsYou(data.needsYouTotal, language: entry.language)
+    }
+
+    /// Red while a decision waits, blue while only tests do, else the view's own colour.
+    static func needsYouColour(_ entry: JarvisWidgetEntry) -> Color? {
+        guard case .content(let data, _) = entry.home, data.needsYouTotal > 0 else { return nil }
+        return JarvisWidgetNeedsYou.colour(decisions: data.approvals, tests: data.tests ?? 0)
     }
 
     /// "As of 12:00" once the decision count is not current.
@@ -22,7 +29,23 @@ enum JarvisWidgetAgenda {
     /// The count and, when it is not current, its age, as one line.
     static func decisionLine(_ entry: JarvisWidgetEntry) -> String? {
         guard case .content(let data, _) = entry.home else { return nil }
-        return JarvisWidgetPhrase.decisionLine(data.approvals, asOf: decisionsAsOf(entry), language: entry.language)
+        return JarvisWidgetPhrase.decisionLine(
+            data.approvals, tests: data.tests ?? 0, asOf: decisionsAsOf(entry), language: entry.language
+        )
+    }
+
+    /// The total, what it is made of and, when not current, its age, as one coloured line.
+    static func needsLine(_ entry: JarvisWidgetEntry) -> Text? {
+        guard case .content(let data, _) = entry.home, let total = needsYou(entry) else { return nil }
+        var line = Text(verbatim: total).foregroundStyle(needsYouColour(entry) ?? JarvisWidgetTone.ink)
+        if data.needsYouTotal > 0 {
+            let parts = JarvisWidgetNeedsYou.breakdown(decisions: data.approvals, tests: data.tests ?? 0)
+            line = Text("\(line) \u{00b7} \(parts)")
+        }
+        if let age = decisionsAsOf(entry) {
+            line = Text("\(line) \u{00b7} \(Text(verbatim: age))")
+        }
+        return line
     }
 
     /// Today's timed entries, keeping one finished entry for context and the ones that are still to come.

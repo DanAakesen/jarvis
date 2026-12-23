@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { useFactoryRefresh } from "../chat/FactoryReadStatus";
 import { columns, sampleBoard, titleCase, validTasks, type Board, type BoardCard, type Job } from "../chat/factory-data";
-import { checkNames, toneNames, type OverviewItem } from "./overview";
+import { checkNames, needsTest, testLabel, toneNames, type ShownItem } from "./overview";
 
 const validLabels = (value: unknown): value is string[] => Array.isArray(value) && value.every(label => typeof label === "string");
 
@@ -29,7 +29,7 @@ export function useTaskLabels(account: string | null, project: string, tasks: Jo
 export function IssueLabels({ labels, compact = false }: { labels?: string[]; compact?: boolean }) {
   if (!validLabels(labels) || !labels.length) return <span className="jv-faint" title={validLabels(labels) ? "No GitHub labels" : "GitHub labels unavailable"}>–</span>;
   return <span className="jv-issue-labels" title={labels.join(", ")} aria-label={labels.join(", ")} role="group">
-    {(compact ? labels.slice(0, 1) : labels).map(label => <span className="jv-chip" key={label}><span>{label}</span></span>)}
+    {(compact ? [...labels].sort((a, b) => Number(b.toLowerCase() === testLabel) - Number(a.toLowerCase() === testLabel)).slice(0, 1) : labels).map(label => <span className="jv-chip" key={label}><span>{label}</span></span>)}
     {compact && labels.length > 1 && <span className="jv-faint">+{labels.length - 1}</span>}
   </span>;
 }
@@ -41,14 +41,18 @@ function item(number: number | undefined, title: string, labels: string[] | unde
     .filter(Boolean).join(" · ").replace(/[\r\n\t]+/g, " ");
 }
 export function copyIssues(rows: { card: BoardCard; lane: string }[]) {
-  return rows.map(({ card: { issue, pr, task }, lane }) => item(issue.number, issue.title, issue.labels, [
-    columns[lane], task?.agent ?? issue.worker, task?.activity, pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr?.checks,
-    issue.blockedBy?.length ? "Blocked by " + issue.blockedBy.map(n => "#" + n).join(", ") : undefined, issue.updatedAt,
-  ])).join("\n");
+  return rows.map(({ card: { issue, pr, task }, lane }) => {
+    const test = needsTest(issue);
+    return item(issue.number, issue.title, issue.labels, [
+      test ? toneNames.test : lane === "needs_dan" ? toneNames.needs_dan : columns[lane], ...(test ? [] : [task?.agent ?? issue.worker, task?.activity]),
+      pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr?.checks,
+      issue.blockedBy?.length ? "Blocked by " + issue.blockedBy.map(n => "#" + n).join(", ") : undefined, issue.updatedAt,
+    ]);
+  }).join("\n");
 }
-export function copyOverview(items: OverviewItem[], labels: (number: number) => string[] | undefined) {
+export function copyOverview(items: ShownItem[], labels: (number: number) => string[] | undefined) {
   return items.map(({ issue, tone, headline, action, worker, pr, evidenceAt, stale }) => item(issue.number, issue.title, labels(issue.number), [
-    toneNames[tone], headline, action, worker, pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr && checkNames[pr.checks],
+    toneNames[tone], headline, action, tone === "test" ? undefined : worker, pr && (pr.draft ? "Draft PR #" : "PR #") + pr.number, pr && checkNames[pr.checks],
     "Evidence " + evidenceAt + (stale ? " (stale)" : ""),
   ])).join("\n");
 }

@@ -18,6 +18,13 @@ test("The floor puts the task furthest along first and says who has the ball",()
   assert.equal(ballOf(task("6","Done",{pullRequest:{number:9,state:"open"}}),failedChecks),"bad","nobody is on it any more");
 });
 
+test("An ended session is not a running agent, and a task awaiting Dan's test is neither",()=>{
+  const ended=task("1","Running",{latestSessionEndReason:"idle_expired"});
+  assert.equal(ballOf(ended,null),"bad","nothing is left to wait for");
+  assert.equal(ballOf({...ended,pullRequest:{number:7,state:"open"}},report("1","checks")),"wait");
+  assert.deepEqual(floorRows([ended,task("2","Running")],{},entry=>entry.id==="2").map(row=>[row.task.id,row.ball]),[["1","bad"],["2","test"]]);
+});
+
 test("A task without a delivery report is placed by its own record",()=>{
   assert.deepEqual(floorRows([task("1","Done",{pullRequest:{number:7,state:"open"}})],{}).map(row=>[row.step,row.ball]),[["pull_request","wait"]]);
   assert.equal(ballOf(task("2","NeedsAttention"),null),"bad");

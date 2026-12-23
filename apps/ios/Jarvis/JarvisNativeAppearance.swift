@@ -1,6 +1,7 @@
 import JarvisCore
 import SwiftUI
 import UIKit
+import WidgetKit
 
 /// The server refused an appearance save. It was dropped and the server's values are shown again.
 struct JarvisAppearanceRefusal: Error, Equatable {
@@ -181,6 +182,7 @@ struct JarvisAppearanceRefusal: Error, Equatable {
         syncing = nil
         validator = nil
         state = JarvisAppearanceState()
+        if JarvisPalette.shared.setFactoryColors(.standard) { WidgetCenter.shared.reloadAllTimelines() }
         JarvisSharedThemeProfile.clear()
         JarvisBackdropPictures.shared.clear()
         UserDefaults.standard.removeObject(forKey: Self.stateKey)
@@ -219,6 +221,9 @@ struct JarvisAppearanceRefusal: Error, Equatable {
             if profileChanged { JarvisSharedThemeProfile.save(profile) }
             JarvisSettingsResponse(settings: .object(["appearance": .object(values)]), options: .object([:]),
                                    credentials: []).applyNativePalette(profileChanged: profileChanged)
+            if JarvisPalette.shared.setFactoryColors(JarvisFactoryColors(values: values)) {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
         }
     }
 

@@ -31,6 +31,25 @@ final class JarvisPaletteTests: XCTestCase {
         XCTAssertEqual(JarvisPalette(defaults: defaults).selection, widget.selection)
     }
 
+    func testWidgetsReadFactoryColoursApartFromTheAccent() throws {
+        let suite = "palette-tests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = JarvisPalette(defaults: defaults), widget = JarvisPalette(defaults: defaults)
+        let chosen = JarvisFactoryColors(values: ["factory-working": .string("#112233")])
+        XCTAssertTrue(phone.setFactoryColors(chosen))
+        XCTAssertFalse(phone.setFactoryColors(chosen))
+        phone.set(primaryHex: "226644", secondaryHex: "776655")
+        widget.reloadFromDefaults()
+        XCTAssertEqual(widget.factoryColors, chosen)
+        XCTAssertEqual(widget.primaryHex, "226644")
+
+        XCTAssertTrue(phone.setFactoryColors(.standard))
+        widget.reloadFromDefaults()
+        XCTAssertEqual(widget.factoryColors, .standard)
+        XCTAssertEqual(widget.primaryHex, "226644")
+    }
+
     func testDecodedPairValidatesBothColours() throws {
         let pair = try XCTUnwrap(JarvisPaletteSelection(primaryHex: "fe98ad", secondaryHex: "#776655"))
         XCTAssertEqual(try JSONDecoder().decode(JarvisPaletteSelection.self, from: JSONEncoder().encode(pair)), pair)

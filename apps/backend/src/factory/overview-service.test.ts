@@ -32,6 +32,11 @@ const deploying: ReleaseViewRecords = {
   }],
   deployments: [],
 };
+const deployFailed: ReleaseViewRecords = {
+  ...deploying,
+  releases: [{ ...deploying.releases[0]!, status: 'failed' }],
+  workflowRuns: [{ ...deploying.workflowRuns[0]!, status: 'completed', conclusion: 'failure' }],
+};
 const live: ReleaseViewRecords = {
   releases: [{ ...deploying.releases[0]!, status: 'released', releasedAt: new Date(start + minutes(3)).toISOString() }],
   pullRequests: [],
@@ -51,6 +56,29 @@ function merged(number: number, linked: number, mergeSha: string | null = sha): 
   return {
     number, url: `https://github.com/acme/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed',
     mergeSha, baseBranch: 'main', linkedIssues: [linked],
+  };
+}
+
+const laterSha = 'd'.repeat(40);
+const mergeRecord = (number: number): ReleaseViewRecords['pullRequests'][number] => ({
+  id: String(number), number, branch: `feature/${number}`, headSha: 'e'.repeat(40), state: 'merged', checks: 'passed', taskId: null,
+});
+const firstMergeLive: ReleaseViewRecords = { ...live, pullRequests: [mergeRecord(90)] };
+const secondMergeDeploying: ReleaseViewRecords = {
+  releases: [{ ...deploying.releases[0]!, id: '2', sha: laterSha }, ...live.releases],
+  pullRequests: [mergeRecord(91), mergeRecord(90)],
+  workflowRuns: [{ ...deploying.workflowRuns[0]!, id: '2', headSha: laterSha, releaseId: '2' }, ...live.workflowRuns],
+  deployments: live.deployments,
+};
+
+function mergedTask(number: number, pull: number): TaskRecord {
+  return {
+    id: String(number), projectId: '2', issueNumber: number, originMessageId: null, title: 'Work', request: 'Work', source: 'board',
+    agent: 'copilot', modelOverride: null, reasoningOverride: null, state: 'Done', activity: 'Done', priority: 0, attemptCount: 1,
+    nextAttemptAt: null, branch: 'feature/work',
+    pullRequest: { number: pull, url: `https://github.com/acme/app/pull/${pull}`, state: 'merged' },
+    checks: null, createdAt: new Date(start - minutes(90)).toISOString(), startedAt: new Date(start - minutes(80)).toISOString(),
+    finishedAt: new Date(start - minutes(6)).toISOString(),
   };
 }
 
@@ -264,13 +292,7 @@ describe('Factory overview service', () => {
   it('reads the merged pull request of an open issue and shows the delivery as done while the issue is still open', async () => {
     const h = harness();
     h.world.issues = [issue(23, { labels: ['CopilotLocal'] })];
-    h.world.tasks = [{
-      id: '23', projectId: '2', issueNumber: 23, originMessageId: null, title: 'Work', request: 'Work', source: 'board',
-      agent: 'copilot', modelOverride: null, reasoningOverride: null, state: 'Done', activity: 'Done', priority: 0, attemptCount: 1,
-      nextAttemptAt: null, branch: 'feature/work', pullRequest: { number: 80, url: 'https://github.com/acme/app/pull/80', state: 'merged' },
-      checks: null, createdAt: new Date(start - minutes(90)).toISOString(), startedAt: new Date(start - minutes(80)).toISOString(),
-      finishedAt: new Date(start - minutes(6)).toISOString(),
-    }];
+    h.world.tasks = [mergedTask(23, 80)];
     h.world.pulls.set(23, { ...merged(80, 23), mergedAt: new Date(start - minutes(5)).toISOString() });
     h.world.records = live;
     const overview = await h.service.get(project);
@@ -279,6 +301,131 @@ describe('Factory overview service', () => {
     expect(overview.drift).toEqual([{
       kind: 'task_issue', issue: 23, detail: 'Task 23 is done but issue #23 is still open',
     }]);
+  });
+
+  async function deliveredOpenIssue(tasks: TaskRecord[] = []) {
+    const h = harness();
+    h.world.issues = [issue(30, { labels: ['awaiting-test'] })];
+    h.world.tasks = tasks;
+    const first = { ...merged(90, 30), mergedAt: new Date(start - minutes(20)).toISOString() };
+    h.world.pulls.set(30, first);
+    h.world.records = firstMergeLive;
+    expect(h.item(await h.service.get(project), 30)).toMatchObject({ tone: 'needs_dan', awaitingTest: true });
+    const mergeAgain = () => {
+      const second = { ...merged(91, 30, laterSha), mergedAt: new Date(start).toISOString() };
+      h.issuePullRequests.mockResolvedValue([90, 91]);
+      h.readPullRequest.mockImplementation(async (_repo, _token, number) => number === 91 ? second : first);
+    };
+    return { h, mergeAgain };
+  }
+
+  it.each([
+    ['without a task', []],
+    ['with a task that points at the first merge', [mergedTask(30, 90)]],
+  ])('shows a second merge deploying on an open issue after an event, %s', async (_name, tasks) => {
+    const { h, mergeAgain } = await deliveredOpenIssue(tasks);
+    const reads = h.issuePullRequests.mock.calls.length;
+    // A check event with no new merge costs no evidence read.
+    h.service.invalidate(project.id);
+    await h.service.get(project);
+    expect(h.issuePullRequests).toHaveBeenCalledTimes(reads);
+
+    mergeAgain();
+    h.world.records = secondMergeDeploying;
+    h.service.invalidate(project.id);
+    const item = h.item(await h.service.get(project), 30);
+    expect(item).toMatchObject({ tone: 'working', headline: 'Merged — deploying to production' });
+    expect(item).not.toHaveProperty('awaitingTest');
+    expect(h.readPullRequest.mock.calls.filter((call) => call[2] === 90)).toHaveLength(1);
+  });
+
+  it('reads open issue delivery again on reconcile, so a merge that left no record is still found', async () => {
+    const { h, mergeAgain } = await deliveredOpenIssue();
+    mergeAgain();
+    h.world.action = {
+      workflow: 'Deploy', status: 'in_progress', conclusion: null, url: 'https://github.com/acme/app/actions/runs/1',
+      headSha: laterSha, startedAt: new Date(start).toISOString(), completedAt: null,
+    } as never;
+    await h.service.reconcile();
+    expect(h.item(await h.service.get(project), 30)).toMatchObject({ tone: 'working' });
+    expect(h.announce).toHaveBeenCalledWith(project.id);
+  });
+
+  it.each([
+    ['the timeline cannot be read', 'pending', [mergedTask(30, 90)]],
+    ['the timeline cannot be read', 'failed', [mergedTask(30, 90)]],
+    ['a later pull request cannot be read', 'pending', [mergedTask(30, 90)]],
+    ['a later pull request cannot be read', 'failed', [mergedTask(30, 90)]],
+    ['a newer pull request cannot be read first', 'pending', []],
+  ])('offers no test when %s while a merge has a %s deployment', async (failure, status, tasks) => {
+    const h = harness();
+    h.world.issues = [issue(30, { labels: ['awaiting-test'] })];
+    h.world.tasks = tasks;
+    h.world.pulls.set(30, { ...merged(90, 30), mergedAt: new Date(start - minutes(20)).toISOString() });
+    h.world.records = status === 'failed' ? deployFailed : deploying;
+    if (failure === 'the timeline cannot be read') h.issuePullRequests.mockRejectedValueOnce(new Error('rate limited'));
+    else h.issuePullRequests.mockResolvedValueOnce([90, 91]);
+    const expected = { tone: status === 'failed' ? 'queued' : 'working', rollout: { status } };
+
+    const partial = await h.service.get(project);
+    expect(h.item(partial, 30)).toMatchObject({ ...expected, stale: true });
+    expect(h.item(partial, 30)).not.toHaveProperty('awaitingTest');
+
+    h.advance(seconds(61));
+    const retried = await h.service.get(project);
+    expect(h.issuePullRequests).toHaveBeenCalledTimes(2);
+    expect(h.item(retried, 30)).toMatchObject({ ...expected, stale: false });
+    expect(h.item(retried, 30)).not.toHaveProperty('awaitingTest');
+  });
+
+  it('keeps a newer deploying merge from the last read when a refresh fails completely', async () => {
+    const { h, mergeAgain } = await deliveredOpenIssue([mergedTask(30, 90)]);
+    mergeAgain();
+    h.world.records = secondMergeDeploying;
+    h.service.invalidate(project.id);
+    await h.service.get(project);
+
+    h.issuePullRequests.mockRejectedValue(new Error('GitHub is down'));
+    h.readPullRequest.mockRejectedValue(new Error('GitHub is down'));
+    h.advance(minutes(16));
+    const item = h.item(await h.service.get(project), 30);
+    expect(item).toMatchObject({ tone: 'working', headline: 'Merged — deploying to production', stale: true });
+    expect(item).not.toHaveProperty('awaitingTest');
+  });
+
+  it('does not call an older live merge done while a newer one may be unread', async () => {
+    const h = harness();
+    h.world.issues = [issue(23, { labels: ['CopilotLocal'] })];
+    h.world.tasks = [mergedTask(23, 80)];
+    h.world.pulls.set(23, { ...merged(80, 23), mergedAt: new Date(start - minutes(5)).toISOString() });
+    h.world.records = live;
+    h.world.pullReadFails = true;
+    expect(h.item(await h.service.get(project), 23)).toMatchObject({ tone: 'working', rollout: null, stale: true });
+
+    h.world.pullReadFails = false;
+    h.advance(seconds(61));
+    expect(h.item(await h.service.get(project), 23)).toMatchObject({ tone: 'done', stale: false });
+  });
+
+  it.each([
+    ['running', 'in_progress', null, 'pending'],
+    ['failed', 'completed', 'failure', 'failed'],
+  ])('keeps a %s Deploy run from GitHub Actions when it cannot be read again', async (_name, status, conclusion, rollout) => {
+    const h = harness();
+    h.world.issues = [issue(30, { labels: ['awaiting-test'] })];
+    h.world.pulls.set(30, { ...merged(90, 30), mergedAt: new Date(start - minutes(40)).toISOString() });
+    h.world.action = {
+      workflow: 'Deploy', status, conclusion, url: 'https://github.com/acme/app/actions/runs/1',
+      headSha: sha, startedAt: new Date(start - minutes(39)).toISOString(), completedAt: null,
+    } as never;
+    expect(h.item(await h.service.get(project), 30)).toMatchObject({ rollout: { status: rollout } });
+
+    h.latestDeployment.mockRejectedValue(new Error('rate limited'));
+    h.advance(minutes(11));
+    const item = h.item(await h.service.get(project), 30);
+    expect(h.latestDeployment).toHaveBeenCalledTimes(2);
+    expect(item).toMatchObject({ rollout: { status: rollout }, stale: true });
+    expect(item).not.toHaveProperty('awaitingTest');
   });
 
   it('reads at most 40 closed issues per build and finishes the rest on the next one', async () => {
@@ -316,12 +463,12 @@ describe('GET /factory/overview', () => {
   const apps: ReturnType<typeof Fastify>[] = [];
   afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
-  async function route(options: { stores?: boolean; readFails?: boolean } = {}) {
+  async function route(options: { stores?: boolean; readFails?: boolean; labels?: string[] } = {}) {
     const app = Fastify();
     const hub = createEventHub<{ type: 'board'; projectId: string; version: number }>();
     const read = vi.fn(async () => {
       if (options.readFails) throw new Error('GitHub is down');
-      return { issues: [issue(1, { labels: ['needs-decision'] })], pullRequests: [] };
+      return { issues: [issue(1, { labels: options.labels ?? ['needs-decision'] })], pullRequests: [] };
     });
     Object.assign(app, {
       projectStore: { list: async () => [project] },
@@ -387,6 +534,19 @@ describe('GET /factory/overview', () => {
     hub.publish({ type: 'board', projectId: '2', version: 1 });
     await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
     expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends the test markers only to a client that asks for them', async () => {
+    const { app, read } = await route({ labels: ['awaiting-test', 'needs-decision'] });
+    const older = (await app.inject({ method: 'GET', url: '/factory/overview?project=2' })).json() as FactoryOverview;
+    const current = (await app.inject({ method: 'GET', url: '/factory/overview?project=2&include=tests' })).json() as FactoryOverview;
+    expect(older.counts).not.toHaveProperty('awaitingTest');
+    expect(older.items[0]).not.toHaveProperty('awaitingTest');
+    expect(older.items[0]).toMatchObject({ tone: 'needs_dan', headline: 'Ready for your test' });
+    expect(current.counts).toMatchObject({ needsDan: 1, awaitingTest: 1 });
+    expect(current.items[0]!.awaitingTest).toBe(true);
+    expect([isFactoryOverview(older), isFactoryOverview(current)]).toEqual([true, true]);
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
   it('rejects bad project ids, unknown projects, missing stores and unreadable GitHub', async () => {

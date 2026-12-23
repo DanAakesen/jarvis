@@ -86,7 +86,7 @@ struct FactoryTaskActivitySurface: View {
             if phase == "done" {
                 JarvisIcon(.checkmark)
                     .font(JarvisWidgetType.text(12, .semibold))
-                    .foregroundStyle(JarvisWidgetTone.positive)
+                    .foregroundStyle(JarvisWidgetTone.factory(.done))
                     .accessibilityHidden(true)
             }
             Text(isFinished ? state : headline)
@@ -105,8 +105,8 @@ struct FactoryTaskActivitySurface: View {
     }
 }
 
-/// The stage rail: one capsule per stage. Done stages are a softer accent, the current one the full accent and a
-/// blocked one the critical colour.
+/// The stage rail: one capsule per stage. Done stages are a softer Factory done colour, the current one the full
+/// working colour and a blocked one the critical colour.
 struct FactoryActivityRail: View {
     let stages: [FactoryFlowStage]
     var height: CGFloat = 5
@@ -126,11 +126,12 @@ struct FactoryActivityRail: View {
     }
 
     private func color(for state: String) -> Color {
-        let accent = onIsland ? JarvisIslandTone.accent : JarvisWidgetTone.accent
+        let done = onIsland ? JarvisIslandTone.factory(.done) : JarvisWidgetTone.factory(.done)
+        let working = onIsland ? JarvisIslandTone.factory(.working) : JarvisWidgetTone.factory(.working)
         let critical = onIsland ? JarvisIslandTone.critical : JarvisWidgetTone.critical
         switch state {
-        case "complete": return accent.opacity(0.55)
-        case "current": return accent
+        case "complete": return done.opacity(0.55)
+        case "current": return working
         case "blocked": return critical
         default: return onIsland ? JarvisIslandTone.track : JarvisWidgetTone.fillControl
         }

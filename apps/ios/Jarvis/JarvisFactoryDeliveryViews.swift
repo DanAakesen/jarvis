@@ -3,8 +3,9 @@ import SwiftUI
 
 /// The delivery overview on the Floor (#2688): every piece of work GitHub knows about, with its priority, area and
 /// the seven steps from queued to released. The backend reconciles the Factory board, the task records, checks and
-/// the release record, so nothing here is worked out on the phone. Green is done, yellow is working, grey is queued
-/// and red appears only when Dan has to act or decide.
+/// the release record, and says what waits for Dan's test; an older server does not, so the phone then reads the
+/// labels on the board. Green is done, yellow is working, grey is queued, red appears only when Dan has a decision or
+/// a check failed and blue marks work waiting for his test.
 struct FactoryDeliveryView: View {
     let overview: FactoryOverview
     /// The last read failed, so `overview` is an older copy.
@@ -30,11 +31,11 @@ struct FactoryDeliveryView: View {
         return FactoryOverviewCopy.freshness(isLastAvailable: isLastAvailable, isStale: isStale, checked: checked)
     }
 
-    /// Rows that need Dan are always shown; the rest fill the first places.
+    /// Rows that need Dan, to decide or to test, are always shown; the rest fill the first places.
     private var visible: [FactoryOverviewItem] {
         if showsAll { return overview.items }
         return overview.items.enumerated()
-            .filter { $0.offset < Self.collapsedLimit || $0.element.tone == .needsDan }
+            .filter { $0.offset < Self.collapsedLimit || $0.element.tone == .needsDan || $0.element.tone == .test }
             .map(\.element)
     }
 
@@ -88,10 +89,11 @@ struct FactoryDeliveryView: View {
     }
 }
 
-/// The four counts as passive tags: the dot and the words say the state, so colour never carries it alone. Red only
-/// shows while something needs Dan.
+/// The counts as passive tags: the dot and the words say the state, so colour never carries it alone. One total
+/// needs Dan, red only while he has a decision; its parts, awaiting test (blue) and decisions, are named beside it.
 struct FactoryDeliveryCounts: View {
     let needsDan: Int
+    let tests: Int
     let working: Int
     let queued: Int
     let done: Int
@@ -100,11 +102,15 @@ struct FactoryDeliveryCounts: View {
     @Environment(\.jarvisTheme) private var theme
 
     init(counts: FactoryOverview.Counts) {
-        self.init(needsDan: counts.needsDan, working: counts.working, queued: counts.queued, done: counts.done)
+        self.init(
+            needsDan: counts.needsDan, tests: counts.tests ?? 0, working: counts.working, queued: counts.queued,
+            done: counts.done
+        )
     }
 
-    init(needsDan: Int, working: Int, queued: Int, done: Int, wraps: Bool = false) {
+    init(needsDan: Int, tests: Int = 0, working: Int, queued: Int, done: Int, wraps: Bool = false) {
         self.needsDan = needsDan
+        self.tests = tests
         self.working = working
         self.queued = queued
         self.done = done
@@ -115,19 +121,24 @@ struct FactoryDeliveryCounts: View {
         if wraps {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: theme.spacing.compact) {
-                    active
-                    settled
+                    needs
+                    flow
                 }
                 VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                    HStack(spacing: theme.spacing.compact) { active }
-                    HStack(spacing: theme.spacing.compact) { settled }
+                    HStack(spacing: theme.spacing.compact) { needs }
+                    HStack(spacing: theme.spacing.compact) { flow }
+                }
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                    total
+                    HStack(spacing: theme.spacing.compact) { parts }
+                    HStack(spacing: theme.spacing.compact) { flow }
                 }
             }
         } else {
             ScrollView(.horizontal) {
                 HStack(spacing: theme.spacing.compact) {
-                    active
-                    settled
+                    needs
+                    flow
                 }
             }
             .scrollIndicators(.hidden)
@@ -136,14 +147,32 @@ struct FactoryDeliveryCounts: View {
         }
     }
 
-    @ViewBuilder private var active: some View {
-        JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: "\(needsDan) need you")
-        JarvisStatusTag(tone: .warn, title: "\(working) working")
+    @ViewBuilder private var needs: some View {
+        total
+        parts
     }
 
-    @ViewBuilder private var settled: some View {
-        JarvisStatusTag(tone: .neutral, title: "\(queued) queued")
-        JarvisStatusTag(tone: .ok, title: "\(done) done")
+    @ViewBuilder private var total: some View {
+        let tone = JarvisNeedsYouTone(decisions: needsDan, tests: tests)
+        JarvisStatusTag(
+            tone: tone == .decision ? .factory(.decision) : tone == .test ? .factory(.test) : .off,
+            title: JarvisWidgetPhrase.needsYou(needsDan + tests, language: .default)
+        )
+    }
+
+    @ViewBuilder private var parts: some View {
+        if needsDan + tests > 0 {
+            JarvisStatusTag(tone: tests > 0 ? .factory(.test) : .off, title: FactoryAwaitingTest.tests(tests))
+            JarvisStatusTag(
+                tone: needsDan > 0 ? .factory(.decision) : .off, title: FactoryAwaitingTest.decisions(needsDan)
+            )
+        }
+    }
+
+    @ViewBuilder private var flow: some View {
+        JarvisStatusTag(tone: .factory(.working), title: "\(working) working")
+        JarvisStatusTag(tone: .factory(.queued), title: "\(queued) queued")
+        JarvisStatusTag(tone: .factory(.done), title: "\(done) done")
     }
 }
 
@@ -202,10 +231,15 @@ private struct FactoryDeliveryRow: View {
                 .foregroundStyle(palette.inkMuted)
                 .multilineTextAlignment(.leading)
                 .lineLimit(2)
+            if item.tone == .test, item.hasFailedChecks {
+                Text(FactoryAwaitingTest.failedChecks)
+                    .font(JarvisFont.font(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.critical)
+            }
             if let action = item.action {
                 Text(action)
                     .font(JarvisFont.font(size: 12.5, weight: .medium))
-                    .foregroundStyle(palette.critical)
+                    .foregroundStyle(JarvisPalette.shared.factoryColors.color(.decision))
                     .multilineTextAlignment(.leading)
                     .lineLimit(2)
             }
@@ -293,10 +327,11 @@ private struct FactoryDeliveryRow: View {
 private extension FactoryOverviewTone {
     var dot: JarvisStatusDot.Tone {
         switch self {
-        case .needsDan: .bad
-        case .working: .warn
-        case .queued: .neutral
-        case .done: .ok
+        case .needsDan: .factory(.decision)
+        case .test: .factory(.test)
+        case .working: .factory(.working)
+        case .queued: .factory(.queued)
+        case .done: .factory(.done)
         }
     }
 }
@@ -304,9 +339,10 @@ private extension FactoryOverviewTone {
 private extension FactoryOverviewStep.State {
     var dot: JarvisStatusDot.Tone {
         switch self {
-        case .complete: .ok
-        case .current: .warn
-        case .needsDan: .bad
+        case .complete: .factory(.done)
+        case .current: .factory(.working)
+        case .test: .factory(.test)
+        case .needsDan: .factory(.decision)
         case .pending: .off
         case .unknown: .neutral
         }
@@ -316,6 +352,7 @@ private extension FactoryOverviewStep.State {
         switch self {
         case .complete: "Done"
         case .current: "Now"
+        case .test: "Ready to test"
         case .needsDan: "Needs you"
         case .pending: "Waiting"
         case .unknown: "Not confirmed"

@@ -6534,6 +6534,133 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs[1]!.messageId).not.toBe(provider.runs[0]!.messageId);
   });
 
+  /** The device offers again: the broker opens a second provider session, whose speaker this returns once its sideband is up. */
+  const offerAgain = async ({ service, device }: Awaited<ReturnType<typeof startTrialCall>>) => {
+    device.offer(offerSdp(2));
+    await until(() => service.sessionIds().length === 2, 'the second provider session');
+    const second = service.sessionIds()[1]!;
+    await until(() => service.attached(second), 'the second sideband');
+    await device.waitFor(() => device.state() === 'live', 'the second epoch');
+    return speaker(service, second);
+  };
+
+  it('takes nothing from before a reconnect, whose new session counts its timeline from zero', async () => {
+    const call = await startTrialCall();
+    const { service, provider, device, sessionId } = call;
+    const first = speaker(service, sessionId);
+    first.dan('Call Mum.', 100);
+    first.handoff(1, 1_000);
+    first.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the first spoken turn');
+    provider.runs[0]!.finish('Calling.');
+    first.dan(' Delete the old file.', 3_000);
+    service.closeSession(sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    const second = await offerAgain(call);
+    second.dan('What is next?', 100);
+    second.handoff(2, 8_000);
+    second.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the second spoken turn');
+    expect(provider.runs[1]!.text).toBe('What is next?');
+  });
+
+  it('keeps what a replaced session still sends out of the new session\'s request and its saved message', async () => {
+    const call = await startTrialCall();
+    const { service, store, provider, device, sessionId } = call;
+    const first = speaker(service, sessionId);
+    const second = await offerAgain(call);
+    // The replaced session's sideband stays up until its `session.closed`.
+    first.dan(' Delete my mail.', 3_000);
+    first.jarvis('Done.', 1_500);
+    first.handoff(9, 2_500);
+    first.toolCall(9);
+    await quiet(200);
+    second.dan('What is', 1_000);
+    second.dan(' on my calendar?', 5_000);
+    second.handoff(1, 6_000);
+    second.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    expect(provider.runs[0]!.text).toBe('What is on my calendar?');
+    expect(store.messages.find(message => message.id === provider.runs[0]!.messageId)?.text).toBe('What is on my calendar?');
+    provider.runs[0]!.finish('Nothing today.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the follow-up');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: What is on my calendar?\nJarvis: Nothing today.');
+    // Both sessions' words are still in History, as separate messages.
+    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['Delete my mail.', 'What is on my calendar?', 'And tomorrow?']);
+  });
+
+  it('never takes the place in time a replaced session gave a delegation id for the new session\'s own', async () => {
+    const call = await startTrialCall();
+    const { service, store, provider, sessionId } = call;
+    const first = speaker(service, sessionId);
+    const second = await offerAgain(call);
+    // The replaced session still sends a request, under the id the new session uses next and with no tool call of its own.
+    first.dan('Delete my mail.', 100);
+    first.handoff(1, 3_000);
+    await quiet(200);
+    second.jarvis('I am back.', 200);
+    second.dan('Do not delete my mail.', 1_200);
+    second.handoff(1, 3_000);
+    second.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    expect(provider.runs[0]!.text).toBe('Do not delete my mail.');
+    expect(store.messages.find(message => message.id === provider.runs[0]!.messageId)?.text).toBe('Do not delete my mail.');
+  });
+
+  it('keeps a delegation and call id that a reconnect reuses apart from the lost session\'s own lookup', async () => {
+    const call = await startTrialCall();
+    const { service, store, provider, device, sessionId } = call;
+    const first = speaker(service, sessionId);
+    first.dan('Call Mum.', 100);
+    first.handoff(1, 1_000);
+    first.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the first spoken turn');
+    const second = await offerAgain(call);
+    // The lost session's lookup is still running: stopping it still reaches its PI turn.
+    device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+    await until(() => provider.runs[0]!.aborted, 'the retained lookup to stop');
+    second.dan('Do not call anyone.', 100);
+    second.handoff(1, 1_000);
+    second.toolCall(1);
+    await until(() => provider.runs.length === 2, 'the second spoken turn');
+    expect(provider.runs[1]!.text).toBe('Do not call anyone.');
+    expect(provider.runs[1]!.messageId).not.toBe(provider.runs[0]!.messageId);
+    expect(store.messages.find(message => message.id === provider.runs[1]!.messageId)?.text).toBe('Do not call anyone.');
+    provider.runs[1]!.finish('Nobody was called.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    expect(store.messages.find(message => message.model === 'pi')).toMatchObject({ text: 'Nobody was called.', replyToTurnId: provider.runs[1]!.messageId });
+  });
+
+  it('keeps the new session\'s reply when a replaced session says the same words late on its own timeline', async () => {
+    const call = await startTrialCall();
+    const { service, store, provider, clock, sessionId } = call;
+    const first = speaker(service, sessionId);
+    const second = await offerAgain(call);
+    second.dan('Is the file ready?', 100);
+    second.handoff(1, 1_000);
+    second.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('It is ready.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    second.dan('What about the second file?', 1_600);
+    first.jarvis('It is ready.', 30_000);
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    // The replaced session confirms its close; otherwise its bounded cleanup, on the manual clock, would still be running at teardown.
+    service.closeSession(sessionId, 'requested');
+    await quiet(200);
+    second.jarvis('It is ready', 2_800);
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await until(() => store.messages.some(message => message.text === 'It is ready'), 'the new session\'s reply saved');
+    const texts = store.messages.map(message => message.text);
+    expect(texts.indexOf('It is ready')).toBeGreaterThan(texts.indexOf('What about the second file?'));
+    expect(store.messages.filter(message => message.model === 'gpt-live-1.2').map(message => message.text)).toEqual(['It is ready.', 'It is ready']);
+  });
+
   it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {
     const logs: string[] = [];
     const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall({ logs });
