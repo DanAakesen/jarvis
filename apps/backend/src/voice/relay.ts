@@ -4017,8 +4017,8 @@ function registerVoiceRoute(
         mail = undefined;
         revokeWindowsGrant(current.grant);
         if (isWindowsClientId(grant)) revokeWindowsGrant(grant);
-        windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface,
-          ...(current.tabId ? { tabId: current.tabId } : {}) };
+        // Dan may have moved on, so no tab from before is kept; the next words never act on the old one.
+        windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface };
         answer(false, 'refused');
         return;
       }

@@ -1524,6 +1524,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       await expect(read(first, third)).rejects.toThrow(/Sharing ended/u);
       expect(await update(6, tab(first), 'not-a-grant')).toEqual(result(6, false));
       expect(await update(7, { sessionId: foreign.sessionId, surface: 'browser', tabId: first }, crypto.randomUUID())).toEqual(result(7, false));
+      // A refused move never leaves the next words on the tab from before.
+      expect((await askTurn('refused')).origin).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser' });
       expect(await update(8, { sessionId: connection.sessionId, surface: 'desktop' })).toEqual(result(8, true));
       expect((await askTurn('desktop')).origin).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'desktop' });
 
