@@ -88,7 +88,12 @@ export const followUpWindowMs = 2 * 60_000;
 type PiPcRun = { readonly order: number; readonly sessionId: string; readonly clientId: string; readonly pcTurn: PcTurn };
 
 /** The window, with its tab or document, that a follow-up's PC input is held to, and since when. */
-type HeldWindow = { readonly use: PcWindowUse & { readonly windowId: string }; readonly at: number };
+type HeldWindow = {
+  readonly use: PcWindowUse & { readonly windowId: string };
+  readonly at: number;
+  /** A clarification already restarted the time, so the next one does not. */
+  readonly asked?: true;
+};
 /** `referredAt`: when Dan last had something done or was asked to clarify, which makes his next words a follow-up. */
 type LastControl = {
   readonly sessionId: string;
@@ -114,7 +119,8 @@ function heldAfter(
   const kept = !acted && previous?.use.windowId === windowId ? previous : undefined;
   if (kept && JSON.stringify(kept.use.document) === JSON.stringify(document)) return kept;
   // Only now seeing which tab or document the held window shows narrows the hold without restarting its time.
-  return { use: { windowId, ...(document ? { document } : {}) }, at: kept && !kept.use.document ? kept.at : now };
+  const narrowed = { windowId, ...(document ? { document } : {}) };
+  return kept && !kept.use.document ? { ...kept, use: narrowed } : { use: narrowed, at: now };
 }
 
 // Whether a request has a say over the window: it changed it, or its PC call proved there is none.
@@ -344,8 +350,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       } else if (fastPath?.terminalStatus === 'completed') {
         remember(now, window, confirms);
       } else if (fastPath?.terminalStatus === 'ambiguous' && fastPath.reply) {
-        // Jarvis asked Dan which he meant, so the window waits for his answer.
-        const waiting = window && { use: window.use, at: now };
+        // Jarvis asked Dan which he meant, so the window waits for his answer, once until input is confirmed again.
+        const waiting = window && !window.asked ? { use: window.use, at: now, asked: true as const } : window;
         remember(now, waiting, setsWindow(previous?.window, waiting, use));
       } else if (claims) {
         const referredAt = (held?.acted ? undefined : previous?.referredAt) ?? (window?.at === now ? now : undefined);

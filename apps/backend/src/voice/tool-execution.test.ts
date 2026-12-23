@@ -552,6 +552,35 @@ describe('Voice tool execution boundary', () => {
     expect(say.windows).toEqual(['notepad', 'notepad', 'notepad', undefined, 'notepad', 'notepad', 'notepad']);
   });
 
+  it('waits for Dan\'s answer to one clarification, and no repeated one holds the window for longer', async () => {
+    let now = 0;
+    const fx = fixture({ voiceScope: 'windows' });
+    fx.host.clock = { now: () => now } as VoiceToolHost['clock'];
+    const say = conversation(fx);
+    const whichOne = { terminalStatus: 'ambiguous', reply: 'Which one?' };
+
+    await say.control(completed, 'notepad');
+    now = 100_000;
+    await say.control(whichOne);
+    now = 200_000;
+    // Still within two minutes of the question, after the input itself expired.
+    await say.control(whichOne);
+    await say.ask();
+    now = 100_000 + followUpWindowMs + 1;
+    await say.ask();
+
+    // Confirmed input earns a new wait.
+    await say.control(completed, 'notepad');
+    await say.control(whichOne);
+    await say.ask((pc) => { pc.acted = true; return uses('notepad')(pc); });
+    now += 100_000;
+    await say.control(whichOne);
+    now += 100_000;
+    await say.ask();
+
+    expect(say.windows).toEqual(['notepad', undefined, 'notepad', 'notepad']);
+  });
+
   it('narrows a held window to the tab a refused call saw, without restarting its time or making a follow-up', async () => {
     let now = 0;
     const fx = fixture({ voiceScope: 'windows' });
