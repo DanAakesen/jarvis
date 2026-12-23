@@ -761,7 +761,7 @@ struct JarvisToast: View {
         .padding(.trailing, 6)
         .frame(minHeight: 44)
         .background {
-            shape.fill(palette.surfaceRaised)
+            JarvisFloatingFill(shape: shape)
                 .overlay { shape.strokeBorder(palette.lineStrong, lineWidth: 1) }
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.6 : 0.16), radius: 15, y: 14)
         }

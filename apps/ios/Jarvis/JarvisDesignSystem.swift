@@ -243,11 +243,16 @@ extension EnvironmentValues {
         set { self[JarvisBackdropKey.self] = newValue }
     }
 
-    /// How solid an in-page surface is: solid over the dotted page and for Reduce Transparency or Increase Contrast,
-    /// else `JarvisBackdropRules.surfaceOpacity` as Glass asks.
+    /// Whether surfaces show the personal backdrop: never over the dotted page, with Reduce Transparency or with
+    /// Increase Contrast.
+    var jarvisShowsBackdrop: Bool {
+        jarvisBackdrop.isPersonal && !accessibilityReduceTransparency && colorSchemeContrast != .increased
+    }
+
+    /// How solid an in-page surface is: solid when the backdrop does not show, else
+    /// `JarvisBackdropRules.surfaceOpacity` as Glass asks.
     var jarvisSurfaceOpacity: Double {
-        guard jarvisBackdrop.isPersonal, !accessibilityReduceTransparency, colorSchemeContrast != .increased else { return 1 }
-        return JarvisBackdropRules.surfaceOpacity(glass: jarvisDesign.glass)
+        jarvisShowsBackdrop ? JarvisBackdropRules.surfaceOpacity(glass: jarvisDesign.glass) : 1
     }
 }
 
@@ -598,6 +603,53 @@ struct JarvisBackdropLayer: View {
                 }
             }
         }
+    }
+}
+
+/// The ground of a panel floating above the page (a bar, the dock, a toast): `surfaceRaised`, or over a personal
+/// backdrop the same crop as the page behind the panel, tinted like an in-page surface. It is opaque either way, so
+/// the caller's opacity alone decides how much of the scrolling content shows through.
+struct JarvisFloatingFill<S: Shape>: View {
+    let shape: S
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisShowsBackdrop) private var showsBackdrop
+    @Environment(\.jarvisSurfaceOpacity) private var surfaceOpacity
+
+    var body: some View {
+        if showsBackdrop {
+            ZStack {
+                GeometryReader { proxy in
+                    JarvisBackdropLayer(windowOrigin: proxy.frame(in: .global).origin)
+                }
+                .clipShape(shape)
+                .allowsHitTesting(false)
+                shape.fill(design.palette.surfaceRaised.opacity(surfaceOpacity))
+            }
+            .compositingGroup()
+            .accessibilityHidden(true)
+        } else {
+            shape.fill(design.palette.surfaceRaised)
+        }
+    }
+}
+
+private struct JarvisFloatingBackdrop<S: Shape>: ViewModifier {
+    let shape: S
+    let isEnabled: Bool
+    @Environment(\.jarvisShowsBackdrop) private var showsBackdrop
+
+    func body(content: Content) -> some View {
+        content.background {
+            if isEnabled, showsBackdrop { JarvisFloatingFill(shape: shape) }
+        }
+    }
+}
+
+extension View {
+    /// Puts the floating ground behind a floating control that draws only a translucent field of its own, and only
+    /// over a personal backdrop.
+    func jarvisFloatingBackdrop<S: Shape>(_ shape: S, isEnabled: Bool = true) -> some View {
+        modifier(JarvisFloatingBackdrop(shape: shape, isEnabled: isEnabled))
     }
 }
 

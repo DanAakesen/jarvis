@@ -314,6 +314,7 @@ struct JarvisSettingsModelsPage: View {
                     },
                     selection: $section
                 )
+                .environment(\.jarvisSegmentsFloat, true)
             }
             .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.bottom, .xSmall)

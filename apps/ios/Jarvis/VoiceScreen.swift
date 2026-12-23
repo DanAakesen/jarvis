@@ -1165,7 +1165,7 @@ struct VoiceMiniBar: View {
         .padding(.trailing, VoiceDesign.miniPaddingTrailing)
         .padding(.vertical, VoiceDesign.miniPaddingVertical)
         .frame(minHeight: VoiceDesign.miniHeight)
-        .background(palette.surfaceRaised, in: shape)
+        .background { JarvisFloatingFill(shape: shape) }
         .overlay {
             shape.strokeBorder(palette.lineStrong, lineWidth: VoiceDesign.controlRingWidth)
             shape.strokeBorder(palette.accent.opacity(VoiceDesign.miniRing), lineWidth: VoiceDesign.controlRingWidth)
