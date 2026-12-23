@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
-import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
+import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceFastPathOperation, maxWindowsScreenControls } from './workspace-commands.js';
 import { ambiguousViewIds, quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
@@ -2763,8 +2763,8 @@ export async function executeReflexAction(
     presentation.finish(result, outcome === 'ok');
   }
   const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
-    (target.tool.name === 'browser_do' || target.tool.name === 'browser_do_shared') &&
-    isOpenedUnverifiedBrowserResult(result)
+    (((target.tool.name === 'browser_do' || target.tool.name === 'browser_do_shared') &&
+      isOpenedUnverifiedBrowserResult(result)) || isOpenedUnverifiedPcResult(target.tool.name, result))
     ? 'opened_unverified'
     : undefined;
   try {

@@ -153,9 +153,9 @@ describe('codex_prompt', () => {
   const owner = '11111111-2222-4333-8444-555555555555';
   const request = { log: logger, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
 
-  function setup() {
+  function setup(planner: { decide: () => Promise<unknown> } = { decide: async () => { throw new Error('unused'); } }) {
     const app = desktopApp(['apps', 'windows']);
-    const module = createPcModule({ desktop: app.channel, pcActPlanner: { decide: async () => { throw new Error('unused'); } } as never });
+    const module = createPcModule({ desktop: app.channel, pcActPlanner: planner as never });
     return { codex: module.tools.find((tool) => tool.name === 'codex_prompt')!, app };
   }
   const commands = (frames: DesktopPcFrame[]) => frames.flatMap((frame) => frame.event === 'pc-command' ? [frame.data.command] : []);
@@ -193,5 +193,23 @@ describe('codex_prompt', () => {
     expect(app.frames.at(-1)).toMatchObject({ data: { arguments: { windowId } } });
     app.answer({ type: 'error', error: 'not_found' });
     expect((await running).message).toBe('Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.');
+  });
+
+  it('rechecks the same Codex window before typing and types nothing once it has left the front', async () => {
+    const prompt = 'Summarise the open pull requests in dan/jarvis';
+    const { codex, app } = setup({ decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1, text: prompt }) });
+    const windowId = randomUUID();
+    const running = rejection(codex.execute({ prompt }, request, live()) as Promise<unknown>);
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app']));
+    app.answer({ type: 'result', result: { opened: true, app: 'Codex', windowId } });
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot']));
+    app.answer({ type: 'result', result: {
+      snapshotId: randomUUID(), application: 'Codex', elements: [{ index: 0, role: 'edit', name: 'Prompt' }],
+    } });
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot', 'window_capture']));
+    expect(app.frames.at(-1)).toMatchObject({ data: { arguments: { windowId } } });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await running).message).toBe('Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.');
+    expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot', 'window_capture']);
   });
 });

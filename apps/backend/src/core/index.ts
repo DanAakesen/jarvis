@@ -5,7 +5,7 @@ import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from 
 import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
-import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
+import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
@@ -484,8 +484,8 @@ export const coreModule: BackendModule = {
         }
         if (validMessageId) {
           const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
-            (tool.name === 'browser_do' || tool.name === 'browser_do_shared') &&
-            isOpenedUnverifiedBrowserResult(result)
+            (((tool.name === 'browser_do' || tool.name === 'browser_do_shared') && isOpenedUnverifiedBrowserResult(result)) ||
+              isOpenedUnverifiedPcResult(tool.name, result))
             ? 'opened_unverified'
             : undefined;
           try {

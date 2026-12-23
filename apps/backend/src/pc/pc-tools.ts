@@ -38,6 +38,7 @@ const controlActions = new Set<PcCommand['name']>([
 ]);
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
+const captureNotFound = 'The foreground Windows window is unavailable.';
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -90,7 +91,7 @@ export type PcCommand =
         text: string;
       };
   }
-  | { name: 'window_capture'; arguments: Record<string, never> }
+  | { name: 'window_capture'; arguments: Record<string, never> | { windowId: string } }
   | {
     name: 'click_point';
     arguments: { snapshotId: string; x: number; y: number; confirmed: boolean };
@@ -380,7 +381,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     if (error === 'not_found' && name === 'open_app') throw new ToolRefusal('No installed app matched that name; nothing was launched.');
     if (error === 'not_found') throw new ToolRefusal(
       name === 'window_capture'
-        ? 'The foreground Windows window is unavailable.'
+        ? captureNotFound
         : name.startsWith('uia_')
           ? observationNotFound
           : 'The requested app, folder, or window was not found.',
@@ -765,9 +766,8 @@ async function readWindowsObservation(
   logger: PcTimingLogger,
   windowId?: string,
 ): Promise<Record<string, unknown> & { application: string }> {
-  const result = await pc.execute(source === 'uia_snapshot' && windowId
-    ? { name: source, arguments: { windowId } }
-    : { name: source, arguments: {} }, signal, logger);
+  const result = await pc.execute(
+    { name: source, arguments: windowId ? { windowId } : {} }, signal, logger);
   try {
     if (typeof result.application !== 'string' ||
         !(source === 'uia_snapshot' ? validUiAutomationSnapshot(result) : validWindowCapture(result)))
@@ -799,9 +799,17 @@ function guardedPcActBridge(
     if (typeof result.title !== 'string') throw new ToolRefusal('The foreground Windows window cannot be verified.');
     return result.title;
   };
+  // A bound read is refused once another window takes the front, so the prompt cannot follow it there.
+  const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) =>
+    readWindowsObservation(pc, source, signal, logger, codexWindowId).catch((error: unknown) => {
+      if (codexWindowId && error instanceof ToolRefusal &&
+          (error.message === observationNotFound || error.message === captureNotFound))
+        throw new ToolRefusal('Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.');
+      throw error;
+    });
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
-    const current = await readWindowsObservation(pc, source, signal, logger);
+    const current = await read(source, signal);
     if (!observedApplication || current.application !== observedApplication)
       throw new ToolRefusal('The foreground Windows application changed. Observe it again before acting.');
   };
@@ -809,13 +817,7 @@ function guardedPcActBridge(
     windowTitle,
     checkWindow,
     observe: async (signal) => {
-      const result = await readWindowsObservation(pc, 'uia_snapshot', signal, logger, codexWindowId)
-        .catch((error: unknown) => {
-          // A bound read is refused once another window takes the front, so the prompt cannot follow it there.
-          if (codexWindowId && error instanceof ToolRefusal && error.message === observationNotFound)
-            throw new ToolRefusal('Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.');
-          throw error;
-        });
+      const result = await read('uia_snapshot', signal);
       observedApplication = result.application;
       return result;
     },

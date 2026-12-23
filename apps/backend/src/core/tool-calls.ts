@@ -213,6 +213,12 @@ function confirmFromSignals(tool: string, result: unknown): string | undefined {
   return undefined;
 }
 
+/** A `pc_open` that ran but was not seen to work: Activity and history must not show it as succeeded. */
+export function isOpenedUnverifiedPcResult(tool: string, result: unknown): boolean {
+  const opened = result as { launched?: unknown; verified?: unknown; inFront?: unknown } | null | undefined;
+  return tool === 'pc_open' && opened?.launched === true && (opened.verified === false || opened.inFront === false);
+}
+
 /**
  * The confirmation Jarvis relays about an action (L16). It is derived only from the
  * recorded outcome and result, never from the model's own wording.
