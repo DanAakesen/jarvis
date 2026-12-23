@@ -24,8 +24,8 @@ import "../design/health.css";
 const tabs = [["overview", "Overview"], ["training", "Training"], ["steps", "Steps"], ["sleep", "Sleep"], ["nutrition", "Nutrition"], ["body", "Body"]] as const;
 type Tab = typeof tabs[number][0];
 const spans: [Span, string][] = [["day", "Day"], ["week", "Week"], ["month", "Month"], [7, "7 days"], [30, "30 days"], ["last_month", "Last month"], [90, "90 days"], [365, "Year"]];
-// A link from Home names a measure and a period; the period control here counts days back from today.
-const spanOf = { Day: "day", Week: 7, Month: 30, All: 365 } as const;
+// A link from Home names a measure and a period, which covers the same calendar dates on both pages.
+const spanOf = { Day: "day", Week: "week", Month: "month", All: 365 } as const;
 
 /** Steps through single days while Day is the period. */
 function DayStepper({ today, day, setDay }: { today: string; day: string; setDay: (next: string) => void }) {

@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { change, defaultLayout, move, normalize, reclaimRows, resize, shift, shownItems, span, step, titleOf, widgets } from "../src/home/home-layout.mjs";
 import { addDays, bookedMinutes, countSessions, daysBetween, length, mean, onDay, perDay, periodStart, placeInDay, progress, sessionKind, usageBySource, weekStart } from "../src/home/home-data.mjs";
 import { nearestTheme } from "../src/design/theme.mjs";
+import { windowBounds } from "../src/health/guided-health.mjs";
+import { previousBounds } from "../src/health/health-progress.mjs";
 import { notesViewKey, pinnedNotes, readNotesView, writeNotesView } from "../src/home/home-notes.mjs";
 
 test("the Home Notes list remembers its view per owner and lists every pin in the Notes page's order", () => {
@@ -89,9 +91,23 @@ test("days and periods are local calendar days", () => {
   assert.equal(weekStart("2026-03-01"), "2026-02-23");
   assert.equal(weekStart("2026-02-23"), "2026-02-23");
   assert.deepEqual(daysBetween("2026-02-27", "2026-03-01"), ["2026-02-27", "2026-02-28", "2026-03-01"]);
+});
+
+test("Home's Week and Month are the calendar dates Health shows", () => {
   assert.equal(periodStart("Day", "2026-03-10"), "2026-03-10");
-  assert.equal(periodStart("Week", "2026-03-10"), "2026-03-04");
-  assert.equal(periodStart("Month", "2026-03-10"), "2026-02-09");
+  // Tuesday, Monday, Sunday, the first of a month, the 31st and a week that starts in the year before.
+  for (const [today, week, month] of [["2026-03-10", "2026-03-09", "2026-03-01"], ["2026-03-09", "2026-03-09", "2026-03-01"], ["2026-03-08", "2026-03-02", "2026-03-01"],
+    ["2026-03-01", "2026-02-23", "2026-03-01"], ["2026-03-31", "2026-03-30", "2026-03-01"], ["2027-01-02", "2026-12-28", "2027-01-01"]]) {
+    for (const [period, span, from] of [["Week", "week", week], ["Month", "month", month]]) {
+      assert.equal(periodStart(period, today), from, period + " of " + today);
+      const bounds = windowBounds(today, span);
+      assert.deepEqual([bounds.from, bounds.to], [from, today]);
+      // Both pages compare with the same dates: last week's weekdays or last month's dates, never the previous N days.
+      assert.ok(previousBounds(today, span, from).to < from);
+    }
+  }
+  assert.deepEqual(previousBounds("2026-03-31", "month", "2026-03-01"), { from: "2026-02-01", to: "2026-02-28", name: "Last month" });
+  assert.deepEqual(previousBounds("2027-01-02", "week", "2026-12-28"), { from: "2026-12-21", to: "2026-12-26", name: "Last week" });
 });
 
 test("training sessions follow the server's run and gym rule", () => {

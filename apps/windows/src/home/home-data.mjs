@@ -23,9 +23,10 @@ export function daysBetween(from, to) {
   for (let day = from; day <= to && days.length < 400; day = addDays(day, 1)) days.push(day);
   return days;
 }
-/** First day of a period that ends today: today, the last 7 days or the last 30. @param {"Day"|"Week"|"Month"} period @param {string} today */
+/** First day of a period that ends today, the same calendar dates Health shows: today, this week from Monday or this month.
+ * @param {"Day"|"Week"|"Month"} period @param {string} today */
 export function periodStart(period, today) {
-  return period === "Day" ? today : addDays(today, period === "Week" ? -6 : -29);
+  return period === "Day" ? today : period === "Week" ? weekStart(today) : today.slice(0, 8) + "01";
 }
 
 const activityKey = text => String(text ?? "").trim().toLowerCase().replace(/^hkworkoutactivitytype/, "")
