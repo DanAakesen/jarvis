@@ -12,6 +12,8 @@ import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createMemoryPiSituationStore, createPiSituationService, type PiSituationService } from '../pi/situation.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
 import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './briefing.js';
+import type { HomeHealth } from './health.js';
+import type { ProactiveSettings } from '../proactive/types.js';
 import { homeBriefingInstructionLimit } from './instructions.js';
 
 const signal = new AbortController().signal;
@@ -46,8 +48,9 @@ async function fixture() {
   };
   const budget = vi.fn(async (): Promise<'ok' | 'budget'> => 'ok');
   let saved = 'Use short sentences.';
-  const create = (source: Pick<PiSituationService, 'read'> = situation) => createHomeBriefing({ store, situation: source,
-    settings: () => proactive.settings.read(), instruction: async () => saved, budget, now });
+  const create = (source: Pick<PiSituationService, 'read'> = situation, health?: () => Promise<HomeHealth | null>,
+    settings: () => Promise<ProactiveSettings> = () => proactive.settings.read()) => createHomeBriefing({ store, situation: source,
+    settings, instruction: async () => saved, budget, now, ...(health ? { health } : {}) });
   const service = create();
   const prepare = async (changed = false) => service.prepare(await situation.read(signal), changed, signal);
   const publish = async () => {
@@ -502,6 +505,69 @@ describe('observed source text', () => {
     expect(candidate).toMatchObject({ source: 'health', label: 'training · progress' });
     expect(candidate).not.toHaveProperty('evidence');
     expect(await withheld.service.inspect(signal)).toMatchObject({ starved: false });
+  });
+
+  const today: HomeHealth = {
+    date: '2026-07-14', mealsLogged: 2, caloriesLeft: 662, proteinLeftGrams: 58, steps: { count: 4_730, target: 8_000 },
+    sleep: { date: '2026-07-14', minutes: 370 }, workouts: [{ name: 'Push', muscles: ['chest'], caloriesBurned: 318 }],
+  };
+  const healthRef = (key: string) => `home-health:2026-07-14:${key}`;
+  const offeredHealth = (items: { refId: string; evidence: string }[]) =>
+    Object.fromEntries(items.filter(c => c.refId.startsWith('home-health:')).map(c => [c.refId.split(':')[2], c.evidence]));
+
+  it('offers current health figures beside the rest of the day without repeating the source report of them', async () => {
+    const f = await quietDay('Steps are behind target.');
+    await f.observe('A new walking trail opens tomorrow.');
+    await f.situation.observe('health', health('{"recordedWorkouts":1}', 'training:workouts:2026-07-14'), signal);
+    const offered = candidates(await f.create(f.situation, async () => today).plan(signal));
+    expect(offeredHealth(offered)).toEqual({
+      calories: 'About 650 calories left today after the planned deficit, from 2 logged meals.',
+      protein: 'About 60 g protein still missing today, from 2 logged meals.',
+      steps: 'At least 4,000 steps so far today, target 8,000.',
+      sleep: 'Slept 6 h 10 min last night.',
+      workouts: '1 workout today: Push (chest; about 320 calories burned).',
+    });
+    expect(offered.map((c: { source: string }) => c.source)).toContain('mail');
+    expect(offered.filter((c: { label: string }) => c.label === 'training · progress')).toEqual([]);
+    const review = (await f.create(f.situation, async () => today).prepare(await f.situation.read(signal), false, signal))!;
+    expect(offeredHealth(JSON.parse(review.prompt).health)).toHaveProperty('calories');
+  });
+
+  it('never turns a missing, stale, switched-off or unreadable figure into a fact, and keeps the rest of the day', async () => {
+    const f = await quietDay('');
+    await f.observe('A new walking trail opens tomorrow.');
+    const offered = async (read: () => Promise<HomeHealth | null>, settings?: () => Promise<ProactiveSettings>) =>
+      candidates(await f.create(f.situation, read, settings).plan(signal));
+    expect(offeredHealth(await offered(async () => ({ date: '2026-07-14', mealsLogged: 0, caloriesLeft: 2000,
+      proteinLeftGrams: 160, steps: { count: 0 }, sleep: { date: '2026-07-13', minutes: 420 }, workouts: [] })))).toEqual({});
+    expect(offeredHealth(await offered(async () => ({ ...today, date: '2026-07-13' })))).toEqual({});
+    const settings = await f.proactive.settings.read();
+    expect(Object.keys(offeredHealth(await offered(async () => today,
+      async () => ({ ...settings, sources: { ...settings.sources, nutrition: false } })))))
+      .toEqual(['steps', 'sleep', 'workouts']);
+    const failed = await offered(async () => { throw new Error('fixture'); });
+    expect(offeredHealth(failed)).toEqual({});
+    expect(failed.map((c: { source: string }) => c.source)).toEqual(['mail', 'health']);
+  });
+
+  it('publishes a quiet-day health item, keeps digits off the glance lines and retires it when its figure changes', async () => {
+    const f = await quietDay('');
+    let figures = today;
+    const service = f.create(f.situation, async () => figures);
+    const plan = await service.plan(signal);
+    expect(plan.kind).toBe('run');
+    if (plan.kind !== 'run') return;
+    const item = { headline: 'Room for a solid dinner', body: 'About 650 calories and 60 g protein are left after Push.',
+      highlights: ['protein'], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
+      refIds: [healthRef('calories'), healthRef('protein')] };
+    expect(plan.assessment.stage({ items: [{ ...item, highlights: ['60 g'] }] })).toBe(false);
+    expect(plan.assessment.stage({ items: [{ ...item, refIds: [healthRef('unknown')] }] })).toBe(false);
+    expect(plan.assessment.stage({ items: [item] })).toBe(true);
+    expect(await plan.assessment.publish(signal)).toBe('published');
+    figures = { ...today, caloriesLeft: 640, steps: { count: 9_000 } };
+    expect((await service.read(signal)).items).toHaveLength(1);
+    figures = { ...today, mealsLogged: 3, caloriesLeft: 150, proteinLeftGrams: 10 };
+    expect((await service.read(signal)).items).toEqual([]);
   });
 
   it('keeps mail label-only and offers the newest text after a source reports again', async () => {

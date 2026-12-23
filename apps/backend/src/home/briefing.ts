@@ -5,6 +5,7 @@ import {
   type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
 } from '@jarvis/contracts';
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
+import { homeHealthFacts, homeHealthRefPrefix, type HomeHealth, type HomeHealthFact } from './health.js';
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
@@ -61,6 +62,8 @@ type Options = {
   /** The person's saved Home briefing instruction, verbatim. An empty string is a deliberate empty instruction, never a missing one. */
   instruction(): Promise<string>;
   now(): Date;
+  /** Today's figures from the Health service. A failure or a slow answer leaves health out and keeps the rest of Home. */
+  health?(signal: AbortSignal): Promise<HomeHealth | null>;
   /** Called after a manual request is saved so an independent generator can act at once. It must not throw or block. */
   onRequested?(): void;
 };
@@ -105,18 +108,25 @@ function basisOf(view: PiSituationView, settings: ProactiveSettings, at: number)
 
 // A ref that has only a label is still offered when its source keeps no text (mail, location). For any other source the
 // text is read once per process, so until it arrives the ref cannot be judged and counts as pending, not as quiet.
-function candidatesOf(view: PiSituationView, settings: ProactiveSettings, at: number) {
+type Candidate = {
+  refId: string; source: string; label: string; expiresAt: string | null;
+  facts: string[]; followUps: { text: string; dueAt: string | null }[]; evidence?: string;
+};
+const healthCandidate = ({ refId, source, label, text }: HomeHealthFact): Candidate =>
+  ({ refId, source, label, expiresAt: null, facts: [], followUps: [], evidence: text });
+
+function candidatesOf(view: PiSituationView, settings: ProactiveSettings, at: number, health: readonly HomeHealthFact[] = []) {
   const state = view.state;
   if (!state) return { offered: [], pending: 0 };
-  const offered: {
-    refId: string; source: string; label: string; expiresAt: string | null;
-    facts: string[]; followUps: { text: string; dueAt: string | null }[]; evidence?: string;
-  }[] = [];
+  const offered: Candidate[] = [];
   let pending = 0;
   for (const r of state.refs) {
     if (!refUsable(view, settings, r, at)) continue;
     const facts = state.facts.filter(f => !f.stale && f.refIds.includes(r.id)).map(f => f.text.slice(0, 300));
     const followUps = state.followUps.filter(f => f.refIds.includes(r.id)).map(f => ({ text: f.text.slice(0, 200), dueAt: f.dueAt }));
+    // A current health figure replaces the source's own report of it. Refs that carry working facts stay.
+    if (!facts.length && !followUps.length && (r.source === 'health' || r.source === 'nutrition') &&
+        health.some(h => h.covers.includes(r.identity))) continue;
     const seen = view.observed?.get(r.id);
     const text = seen && seen.materialHash === r.materialHash ? seen.text : undefined;
     if (text === undefined && !facts.length && !followUps.length && view.observed && retainsObservedText(r.source)) {
@@ -185,7 +195,10 @@ function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonN
 
 // Only refs retained by the situation authority and seen in this activation are eligible.
 // Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups retire the copy.
-function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number) {
+function stampsFor(
+  view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number,
+  health: ReadonlyMap<string, HomeHealthFact>,
+) {
   const { item, category, scope, refIds } = entry;
   const state = view.state;
   if (!state || !Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= at ||
@@ -199,18 +212,24 @@ function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Om
   const normalized = normalizeEvidence(text);
   const identifiers = [
     ...state.refs.flatMap(r => [r.id, r.identity, r.materialHash]),
-    ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id),
+    ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id), ...health.keys(),
   ];
   if (identifiers.some(id => id && containsIdentifier(text, normalized, id))) return;
   // A copied subject remains private even if the draft cites a different source.
   if (view.evidence && copiesSubject(normalized, view.evidence.values())) return;
   const opposite = oppositeScope(settings);
   if (opposite && suggestionScopeWord(text, opposite)) return;
-  const sources = refIds.map(id => state.refs.find(r => r.id === id)?.source);
+  const sources = refIds.map(id => health.get(id)?.source ?? state.refs.find(r => r.id === id)?.source);
   if ((sources.includes('weather') || category === 'weather') &&
       (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
   if (sources.includes('travel') && !settings.categories.travel) return;
   for (const id of refIds) {
+    const figure = health.get(id);
+    if (figure) {
+      if (glance.some(value => /\d/u.test(value))) return;
+      stamps.push(digest([id, figure.text]));
+      continue;
+    }
     const ref = state.refs.find(r => r.id === id);
     if (!ref || !refUsable(view, settings, ref, at)) return;
     const facts = state.facts.filter(f => f.refIds.includes(id)).map(f => f.text);
@@ -236,6 +255,16 @@ async function boundedRead<T>(signal: AbortSignal, read: () => Promise<T>): Prom
 
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
+  async function readHealth(settings: ProactiveSettings, signal: AbortSignal) {
+    if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) return [];
+    try {
+      const bounded = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+      return homeHealthFacts(await boundedRead(bounded, () => options.health!(bounded)), dayKey(now()), settings);
+    } catch {
+      signal.throwIfAborted();
+      return [];
+    }
+  }
   async function snapshot(signal: AbortSignal, activation?: PiSituationView) {
     const settings = await options.settings(signal);
     if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
@@ -243,8 +272,17 @@ export function createHomeBriefing(options: Options) {
     signal.throwIfAborted();
     const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
     const at = now().getTime();
+    // Read only when something needs it: a stored item that cites a figure, or an assessment about to be made.
+    const health = new Map<string, HomeHealthFact>();
+    let healthRead = false;
+    const loadHealth = async () => {
+      if (!healthRead) for (const figure of await readHealth(settings, signal)) health.set(figure.refId, figure);
+      healthRead = true;
+      return [...health.values()];
+    };
+    if (state.entries.some(e => e.refIds.some(id => id.startsWith(homeHealthRefPrefix)))) await loadHealth();
     const valid = (entry: Entry) => {
-      const stamps = stampsFor(view, settings, entry, at);
+      const stamps = stampsFor(view, settings, entry, at, health);
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
         !suppressed(state, entry);
     };
@@ -252,7 +290,7 @@ export function createHomeBriefing(options: Options) {
     const current = homeBriefingSchema.parse({
       state: entries.length ? 'ready' : 'empty', generatedAt: state.generatedAt, items: entries.map(e => e.item),
     });
-    return { current, state, entries, settings, valid, view, save: (next: Document) => {
+    return { current, state, entries, settings, valid, view, health, loadHealth, save: (next: Document) => {
       signal.throwIfAborted();
       return store.save(row?.revision ?? null, next, signal);
     } };
@@ -315,7 +353,10 @@ export function createHomeBriefing(options: Options) {
     const instruction = await options.instruction();
     signal.throwIfAborted();
     const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
-    return build(snap, view, wake, JSON.stringify({ instruction: instructionData(instruction), prior }));
+    const health = (await snap.loadHealth()).map(healthCandidate).map(({ refId, evidence }) => ({ refId, evidence }));
+    signal.throwIfAborted();
+    return build(snap, view, wake, JSON.stringify({ instruction: instructionData(instruction), prior,
+      ...(health.length ? { health } : {}) }));
   }
   function build(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, view: PiSituationView, wake: string | BriefingEvidence, prompt: string): BriefingAssessment {
     const { state, settings } = snap;
@@ -336,7 +377,7 @@ export function createHomeBriefing(options: Options) {
           // Catch pasted correspondence in the supplied wake without reading or retaining another copy of a mailbox.
           if (evidence.matches(copy.headline, copy.body)) return false;
           const data = { item: item.data, refIds, category, scope };
-          const stamps = stampsFor(view, settings, data, at.getTime());
+          const stamps = stampsFor(view, settings, data, at.getTime(), snap.health);
           if (!stamps || suppressed(state, { ...data, stamps }) ||
               entries.some(e => evidenceKey(e.stamps) === evidenceKey(stamps) || copyKey(e.item) === copyKey(data.item))) return false;
           entries.push({ ...data, stamps });
@@ -348,7 +389,11 @@ export function createHomeBriefing(options: Options) {
         if (!staged) return 'skipped';
         for (let attempt = 0; attempt < 4; attempt++) {
           if (publicationSignal.aborted) return 'skipped';
-          const latest = await boundedRead(publicationSignal, () => snapshot(publicationSignal)).catch(error => {
+          const latest = await boundedRead(publicationSignal, async () => {
+            const current = await snapshot(publicationSignal);
+            if (staged!.some(e => e.refIds.some(id => id.startsWith(homeHealthRefPrefix)))) await current?.loadHealth();
+            return current;
+          }).catch(error => {
             if (publicationSignal.aborted) return null;
             throw error;
           });
@@ -417,11 +462,15 @@ export function createHomeBriefing(options: Options) {
       : state.basis !== undefined && changed && atMs - previous.getTime() >= 15 * minute ? 'material'
       : undefined;
     if (!trigger) return { kind: 'skip', reason: 'idle' };
-    const { offered: candidates, pending } = candidatesOf(view, settings, atMs);
+    const health = await snap.loadHealth();
+    signal.throwIfAborted();
+    const { offered, pending } = candidatesOf(view, settings, atMs, health);
+    // Health goes last, so the size bound drops it before anything else about the day.
+    const candidates = [...offered, ...health.map(healthCandidate)];
     const requestedAt = manual ? state.requestedAt : 0;
+    // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
+    if (!offered.length && (!view.freshSources.length || pending)) return { kind: 'skip', reason: 'waiting_for_sources' };
     if (!candidates.length) {
-      // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
-      if (!view.freshSources.length || pending) return { kind: 'skip', reason: 'waiting_for_sources' };
       // Sources are fresh but offer nothing worth saying: publish that fact without a model call.
       const assessment = build(snap, view, '', '');
       assessment.stage({ items: [] });
