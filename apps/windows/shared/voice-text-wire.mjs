@@ -15,7 +15,8 @@
 //               `visual:{source, turnId, frameId, capturedAt}`, exactly those four keys. A retry repeats the same block and uploads
 //               nothing. A frame that cannot be uploaded, or whose share or call changed since it was sampled, sends nothing at all,
 //               and the typed words stay in the box. `429 {code:"frame_rate_limited", retryAfterMs}` alone is waited out (up to 5 s)
-//               and the identical upload made once more; `daily_limit`, `budget_exhausted` and a lost answer never are.
+//               and the identical upload made once more, if Dan is still where he pressed Send; `daily_limit`, `budget_exhausted` and
+//               a lost answer never are.
 //   client      `{type:"jarvis.voice.input_text", clientMessageId:<UUID>, text, windowsOrigin?, windowsTabGrant?, mailSelection?, microphoneSuspended?:true, visual?}`
 //               Up to 4000 UTF-16 units, not blank; the server trims the outer whitespace. The origin, grant and Mail selection
 //               only on the frame that binds the call (the first frame of any kind), with the same meaning as on the first audio.

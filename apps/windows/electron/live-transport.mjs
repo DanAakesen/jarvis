@@ -187,8 +187,9 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
    * for that source, and it throws with nothing sent when that fails, or the share or the call changed meanwhile.
    * The host's `429 frame_rate_limited` is waited out and the identical upload made once more, within the same `frameWait`; dropping the frame ends that wait at once.
    * Nothing else is retried: another answer is final, and after a lost one the frame may already be there.
+   * `left()` is asked when that wait ends: it names why the message may no longer go from where Dan is now, and then nothing is uploaded again.
    */
-  async function upload(current, turnId, view) {
+  async function upload(current, turnId, view, left) {
     if (!frames || !validView(view)) throw new Error(refusals.view);
     const share = current.bound.get(view.source);
     if (!share || share.generation !== view.generation) throw new Error(refusals.view);
@@ -197,6 +198,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const cancel = after(frameWait, () => aborter.abort());
     const dropped = new Promise((_, reject) => aborter.signal.addEventListener("abort", () => reject(new Error()), { once: true }));
     const running = () => !aborter.signal.aborted && live() === current && current.phase === "live" && current.binding === binding && current.bound.get(view.source) === share;
+    let refusal = refusals.view;
     try {
       const body = { sessionId: binding.jarvisSessionId, frame: view.frame, turnId, mode: "handle", liveShareId: share.shareId };
       const post = () => Promise.race([dropped, Promise.resolve(frames(body, aborter.signal)).then(async response => ({ status: response.status, answer: await response.json() }))]);
@@ -206,13 +208,15 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
         let stopWaiting;
         try { await Promise.race([dropped, new Promise(resolve => { stopWaiting = after(delay, resolve); })]); } finally { stopWaiting(); }
         if (!running()) throw new Error();
+        const gone = left();
+        if (gone) { refusal = gone; throw new Error(); }
         ({ answer } = await post());
       }
       const visual = visualRef(view.source, turnId, answer);
       if (!visual || !running()) throw new Error();
       return visual;
     } catch {
-      throw new Error(refusals.view);
+      throw new Error(refusal);
     } finally {
       cancel();
       current.viewing = undefined;
@@ -259,8 +263,10 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const now = place?.at();
     const at = earlier ? earlier.at : now ?? undefined;
     if (crossed && place && at !== undefined && at !== now) throw new Error(now === null ? refusals.reconnecting : refusals.movedRetry);
+    // `placeHeld` refuses a message Dan has left behind, so the host gets no second frame for one either.
+    const left = () => (!place ? undefined : now === null ? refusals.reconnecting : place.at() !== now ? refusals.moved : undefined);
     // A retry repeats the view its first frame carried and never takes another.
-    const visual = earlier ? earlier.visual : view && current.acceptsVisualFrame ? await upload(current, clientMessageId, view) : undefined;
+    const visual = earlier ? earlier.visual : view && current.acceptsVisualFrame ? await upload(current, clientMessageId, view, left) : undefined;
     if (place && (crossed || (visual && !earlier))) await placeHeld(current, ws, now, place);
     try { ws.send(JSON.stringify(withView(frame, visual))); } catch { throw new Error(refusals.reconnecting); }
     return new Promise(resolve => {

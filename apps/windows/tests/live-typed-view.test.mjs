@@ -434,6 +434,7 @@ const web = { surface: "browser", tabId: "web-1b2c3d4e-1111-4222-8333-4444555566
 function placedCall() {
   const handlers = {}, sent = [], uploads = [], event = {};
   let listeners, peerResult, conversation = 41, here = app, frames = answer, generation, gate, following = false;
+  const timers = [];
   const say = frame => listeners.message({ data: JSON.stringify(frame) });
   const until = async ready => { for (let turn = 0; turn < 100 && !ready(); turn++) await tick(); assert.ok(ready()); };
   const call = (name, ...args) => handlers[`owner:live-${name}`](event, ...args);
@@ -455,7 +456,7 @@ function placedCall() {
       place: () => JSON.stringify([here.surface, here.tabId ?? null]), revoke: () => {}, holds: () => false,
     },
     transport: { connect: () => { const on = listeners = {}; return { readyState: 1, addEventListener: (type, listener) => { on[type] = listener; }, send: data => sent.push(JSON.parse(data)), close() {} }; } },
-    after: () => () => {},
+    after: (ms, run) => { timers.push({ ms, run }); return () => {}; },
   });
   const offers = () => sent.filter(frame => frame.type === "jarvis.live.offer").length;
   const join = async () => {
@@ -477,6 +478,7 @@ function placedCall() {
     stop: () => call("control", { kind: "share", source: "screen", state: "stopped" }),
     hold: () => { following = false; let release; gate = new Promise(resolve => { release = resolve; }); return release; },
     following: () => following,
+    waits: () => timers.filter(timer => timer.ms === 3000),
     go: next => { here = next; },
     upload: next => { frames = next; },
     drop: () => listeners.close({ code: 1006 }),
@@ -510,6 +512,40 @@ test("Moving while the frame uploads sends nothing, and the next press takes a n
   void call.send();
   await call.until(() => call.typed().length === 1);
   assert.equal(call.uploads.length, 2);
+});
+
+test("A page or tab change during the rate-limit wait uploads and sends nothing more, and the draft stays", async () => {
+  const otherTab = { ...web, tabId: "web-9f8e7d6c-1111-4222-8333-444455556666" };
+  for (const [name, from, to] of [["page", app, web], ["tab", web, otherTab]]) {
+    const call = placedCall();
+    await call.join();
+    call.go(from);
+    call.upload(limited());
+    const page = await sharingCall({ send: call.send });
+    page.bind();
+    const pressed = page.control.sendText(id, "What is this?", page.look);
+    await call.until(() => call.waits().length === 1);
+    call.go(to);
+    call.waits()[0].run();
+    assert.deepEqual(await pressed, { status: "refused", message: refusals.moved }, name);
+    assert.deepEqual([call.uploads.length, call.typed().length], [1, 0], name);
+  }
+});
+
+test("On the same tab the rate-limit wait ends in one more upload and one message", async () => {
+  const call = placedCall();
+  await call.join();
+  call.go(web);
+  const replies = [limited(), answer];
+  call.upload(body => replies.shift()(body));
+  const sending = call.send();
+  await call.until(() => call.waits().length === 1);
+  call.waits()[0].run();
+  await call.until(() => call.typed().length === 1);
+  assert.deepEqual([call.uploads.length, call.uploads[1]], [2, call.uploads[0]]);
+  assert.deepEqual(call.wire().map(frame => frame.type), ["jarvis.live.windows.context", "jarvis.voice.input_text"]);
+  call.receipt("accepted", { messageId: "9" });
+  assert.deepEqual(await sending, { status: "accepted", messageId: "9" });
 });
 
 test("Stop while the host is still being told the place sends nothing, though the frame was already uploaded", async () => {
