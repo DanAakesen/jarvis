@@ -9,6 +9,7 @@ import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { coreModule } from './index.js';
+import { pcTurn } from '../pc/pc-tools.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule, type ConversationModuleOptions } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
@@ -387,6 +388,24 @@ describe('Windows pane operations', () => {
     expect(shared.filter(({ kind }) => kind === 'act').map(({ action }) => action)).toEqual(['click', 'scroll']);
     expect(shared.every(({ tabId, grant: frameGrant }) => tabId === older && frameGrant === grant)).toBe(true);
     expect(chrome).not.toHaveBeenCalled();
+
+    // Once a later request has had the PC, a plain open leaves the selected tab to it: a new tab, or nothing.
+    const overtaken = (origin: WindowsTurnOrigin, windows: string[], shared?: { id: string; grant: string }) => {
+      show(windows);
+      return pcTurn.run({ overtaken: () => true }, () => run(origin, open, shared));
+    };
+    await overtaken(hidden, ['notes', selected, older]);
+    const [late, lateRead] = sent();
+    expect(late).toEqual({ kind: 'open', tabId: expect.stringMatching(/^web-/u), grant: undefined, create: true });
+    expect([older, selected, foreignTab]).not.toContain(late!.tabId);
+    expect(lateRead).toEqual({ kind: 'inspect', tabId: late!.tabId, grant: undefined });
+    // Not overtaken still reuses, and a tab the turn already has stays its own, shared or not.
+    await pcTurn.run({ overtaken: () => false }, () => run(hidden, open));
+    expect(sent()[0]).toEqual({ kind: 'open', tabId: selected, grant: undefined, create: false });
+    await overtaken({ ...hidden, surface: 'browser', tabId: older }, ['notes', selected, older]);
+    expect(sent()[0]).toEqual({ kind: 'open', tabId: older, grant: undefined, create: false });
+    await overtaken({ ...hidden, surface: 'browser', tabId: older, grant }, ['notes', selected, older], { id: older, grant });
+    expect(sent()[0]).toEqual({ kind: 'open', tabId: older, grant, create: false });
     broker.dispose();
   });
 

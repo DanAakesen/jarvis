@@ -1548,10 +1548,12 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         // A plain open from a turn with no tab of its own reuses the tab Dan last selected in the same app, unshared, and
         // creates a tab only when that app shows none or Dan asked for a new one (#2553). The tab comes from the app's own
         // snapshot, never from the model, and an unavailable tab is refused by the app rather than silently duplicated.
+        // A request a later one has overtaken gets a new tab too: the selected one may now hold the newer page.
         let creating = false;
         let tabId = origin.tabId ?? panel!.turnTabId;
+        const fresh = panel!.fresh === true || (!tabId && pcTurn.getStore()?.overtaken?.() === true);
         if (!tabId && input.url) {
-          const selected = panel!.fresh ? null : broker.windowsWebTab(origin);
+          const selected = fresh ? null : broker.windowsWebTab(origin);
           if (selected === undefined) {
             throw new ToolRefusal('Dan’s Windows app has not reported its internal browser tabs, so nothing was opened. Try again in a moment.');
           }
@@ -1568,7 +1570,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
           }
           const openStartedAt = performance.now();
           const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal,
-            panel!.fresh ? { freshTab: true } : undefined);
+            fresh ? { freshTab: true } : undefined);
           if (progress) {
             progress.inFlight = undefined;
             progress.openMs = performance.now() - openStartedAt;
