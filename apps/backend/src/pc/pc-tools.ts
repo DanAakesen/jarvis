@@ -60,8 +60,9 @@ const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
 // `unnamed`: opened without a window id, which only an older PC app is excused for.
 // `carried`: the window an earlier request used, which a follow-up is held to.
+// `shown`: what an opened window showed. It holds follow-ups only; the opening turn goes on with the window.
 type TurnTarget =
-  | { windowId: string; document?: PcDocument; carried?: true }
+  | { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument }
   // `held`: what the turn was on before an open that was refused, which it stays on.
   | { unconfirmed: true; held?: PcWindowUse }
   | { unnamed: true };
@@ -91,7 +92,8 @@ export function startPcUse(): void {
 function heldWindow(target: TurnTarget | undefined): PcWindowUse {
   if (!target || 'unnamed' in target) return {};
   if ('unconfirmed' in target) return { ...target.held };
-  return { windowId: target.windowId, ...(target.document ? { document: target.document } : {}) };
+  const document = target.document ?? target.shown;
+  return { windowId: target.windowId, ...(document ? { document } : {}) };
 }
 
 function markActed(): void {
@@ -522,6 +524,17 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         used.windowId = result.windowId;
         // A new target: whatever tab or document was used before it no longer applies.
         delete used.document;
+      }
+      // Only an app open or a window switch can land in a Chrome window that was already showing tabs.
+      const mayBeChrome = result.activated === true ||
+        (typeof result.app === 'string' && /chrom(?:e|ium)/iu.test(result.app));
+      if ('windowId' in opened && mayBeChrome && result.inFront !== false && pc.namesWindows()) {
+        const shown = await readShownTab(pc, opened.windowId, signal, logger);
+        if (shown && targets.get() === opened) {
+          opened.shown = shown;
+          recordUse(use, heldWindow(opened));
+          if (used?.windowId === opened.windowId && !used.document) used.document = shown;
+        }
       }
     }
     return result;
@@ -981,6 +994,34 @@ async function readBrowserTarget(
   for (const match of matches) refuseGmailComputerAccess(match.url, match.title);
   if (!target.url) throw new ToolRefusal('The current Chrome site cannot be verified.');
   return { ...target, alone: listedAll && matches.length === 1 };
+}
+
+/** The Chrome tab an opened window shows, or undefined when the window in front is not one showing tabs. */
+async function readShownTab(
+  pc: PcDispatcher,
+  windowId: string,
+  signal: AbortSignal,
+  logger: PcTimingLogger,
+): Promise<PcDocument | undefined> {
+  const until = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+  let title: string;
+  try {
+    const front = await pc.execute({ name: 'active_window', arguments: {} }, until, logger);
+    // The open stands, and input to this window is refused while another one is in front.
+    if (front.windowId !== windowId || typeof front.title !== 'string') return undefined;
+    title = front.title;
+  } catch {
+    return { unverified: true };
+  }
+  // The PC finds the tab in front by this same title, which may be cut off at its 200 character limit.
+  if (!/ - (?:Google Chrome|Chromium)/u.test(title) && title.length < 200) return undefined;
+  try {
+    const tab = await readBrowserTarget(pc, undefined, until, logger, true);
+    if (tab.alone) return { tabId: tab.id, url: tab.url };
+  } catch {
+    // Without the tab, the title still shows a switch.
+  }
+  return { title: documentTitle(title) };
 }
 
 async function readWindowsObservation(

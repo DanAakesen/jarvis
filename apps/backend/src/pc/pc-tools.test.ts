@@ -479,24 +479,30 @@ describe('follow-on input of the same request', () => {
   });
 
   it('rechecks and captures that window, and enters nothing once it has left the front', async () => {
-    const { app, run, sent, open, lastArguments } = setup();
+    const { app, run, sent, lastArguments } = setup();
     const windowId = randomUUID();
-    await open('101', { target: 'window', value: 'Notes' }, { type: 'result', result: { activated: true, windowId } });
-    const typing = rejection(run('101', 'pc_act', goal));
+    const opening = run('101', 'pc_open', { target: 'window', value: 'Notes' });
+    await sent(1);
+    app.answer({ type: 'result', result: { activated: true, windowId } });
+    // A window switch also reads what is in front, to know whether it shows Chrome tabs.
     await sent(2);
-    app.answer({ type: 'result', result: noteField() });
+    app.answer({ type: 'result', result: { title: 'Notes', windowId } });
+    await opening;
+    const typing = rejection(run('101', 'pc_act', goal));
     await sent(3);
+    app.answer({ type: 'result', result: noteField() });
+    await sent(4);
     expect(lastArguments()).toEqual({ windowId });
     app.answer({ type: 'error', error: 'not_found' });
     expect((await typing).message).toBe(moved);
 
     // A sparse tree takes the picture path, which names the same window.
     const looking = rejection(run('101', 'pc_act', goal));
-    await sent(4);
-    app.answer({ type: 'result', result: { ...noteField(), elements: [] } });
     await sent(5);
-    app.answer({ type: 'result', result: noteField() });
+    app.answer({ type: 'result', result: { ...noteField(), elements: [] } });
     await sent(6);
+    app.answer({ type: 'result', result: noteField() });
+    await sent(7);
     expect(commands(app.frames).at(-1)).toBe('window_capture');
     expect(lastArguments()).toEqual({ windowId });
     app.answer({ type: 'error', error: 'not_found' });
@@ -713,7 +719,9 @@ describe('a pc_act run keeps to the window it started in', () => {
         after.focus?.();
         return { activated: true, windowId: args.windowId ?? front.windowId };
       }
-      if (command === 'open_app') return { opened: true, app: 'Codex', windowId: front.windowId };
+      if (command === 'open_app') {
+        return { opened: true, app: front.application === 'chrome' ? 'Google Chrome' : 'Codex', windowId: front.windowId };
+      }
       if (command === 'window_capture') return { ...capture(), application: front.application };
       if (command === 'uia_snapshot') {
         const snapshot = {
@@ -892,6 +900,74 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(await act()).toMatchObject({ status: 'completed' });
     expect(turn.used).toEqual(held);
     expect(pc.inputs()).toBe(1);
+  });
+
+  /** A turn that only opened a Chrome window showing tab 1, and a follow-up held to what that turn left. */
+  const openedChrome = async (
+    target: 'window' | 'app', shown: { tabs?: string[] } = {},
+    ...operations: Parameters<typeof scripted>
+  ) => {
+    const pc = scripted(...(operations.length ? operations : ['type', 'done'] as const));
+    const windowId = randomUUID();
+    Object.assign(pc.front, { application: 'chrome', windowId, title: 'Notes - Google Chrome' }, shown);
+    await pc.named();
+    const turn: PcTurn = {};
+    await pcTurn.run(turn, () => pc.call('pc_open', { target, value: target === 'app' ? 'Google Chrome' : 'Notes' }));
+    const followUp: PcTurn = { target: { ...turn.used!, windowId, carried: true } };
+    const type = () => pcTurn.run(followUp, () => pc.call('pc_act', { goal: 'Type "hello"' }));
+    return { pc, windowId, turn, type };
+  };
+
+  it.each(['window', 'app'] as const)(
+    'types nothing into a tab Dan switched to after a Chrome %s open', async (target) => {
+      const { pc, windowId, turn, type } = await openedChrome(target);
+      pc.front.tabs = ['tab-2'];
+      pc.front.title = 'Mail draft - Google Chrome';
+
+      expect((await rejection(type())).message).toContain('another tab or document');
+      expect(pc.inputs()).toBe(0);
+      expect(turn.used).toEqual({ windowId, document: { tabId: 'tab-1', url: 'https://example.com/' } });
+    });
+
+  it('types in a follow-up while the opened tab is still showing', async () => {
+    const { pc, type } = await openedChrome('window');
+
+    expect(await type()).toMatchObject({ status: 'completed' });
+    expect(pc.inputs()).toBe(1);
+  });
+
+  it('holds an opened tab it cannot tell apart to the window title', async () => {
+    // The refused attempt uses up its planned step, so the retry has its own.
+    const { pc, windowId, turn, type } = await openedChrome(
+      'window', { tabs: ['tab-1', 'tab-2'] }, 'type', 'type', 'done');
+    expect(turn.used).toEqual({ windowId, document: { title: 'Notes - Google Chrome' } });
+
+    pc.front.title = 'Mail draft - Google Chrome';
+    expect((await rejection(type())).message).toContain('another tab or document');
+    expect(pc.inputs()).toBe(0);
+    pc.front.title = 'Notes - Google Chrome';
+    expect(await type()).toMatchObject({ status: 'completed' });
+    expect(pc.inputs()).toBe(1);
+  });
+
+  it('keeps the turn that opened Chrome on the window, and records the tab for a direct control call', async () => {
+    const pc = scripted('type', 'done');
+    const windowId = randomUUID();
+    Object.assign(pc.front, { application: 'chrome', windowId, title: 'Notes - Google Chrome' });
+    await pc.named();
+    const used: PcWindowUse = {};
+    await pcUsedWindow.run(used, () => pc.call('pc_open', { target: 'window', value: 'Notes' }));
+    expect(used).toEqual({ windowId, document: { tabId: 'tab-1', url: 'https://example.com/' } });
+
+    const turn: PcTurn = {};
+    await pcTurn.run(turn, async () => {
+      await pc.call('pc_open', { target: 'window', value: 'Notes' });
+      // The page redirects while it loads; the same request still types into it.
+      pc.front.url = 'https://example.com/signed-in';
+      expect(await pc.call('pc_act', { goal: 'Type "hello"' })).toMatchObject({ status: 'completed' });
+    });
+    expect(pc.inputs()).toBe(1);
+    expect(turn.used).toEqual({ windowId, document: { tabId: 'tab-1', url: 'https://example.com/signed-in' } });
   });
 
   it.each<[string, ('done' | 'click')]>([
