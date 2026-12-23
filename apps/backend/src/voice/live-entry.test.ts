@@ -7392,6 +7392,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       }],
       ['sharing the tab ended', async ({ app, shared }: Awaited<ReturnType<typeof pcTurnCall>>) => {
         app.workspaceCommands.windowsBrowser.revokeGrant(shared.grant);
+        // Many later shares end too: none of them may bring this one back.
+        for (let ended = 0; ended < 300; ended += 1) app.workspaceCommands.windowsBrowser.revokeGrant(randomUUID());
       }],
     ] as const;
 

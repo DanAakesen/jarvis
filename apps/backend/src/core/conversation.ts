@@ -856,8 +856,10 @@ return {
       const visualTurnKey = visualContext?.turnId ?? visualContext?.frameId;
       const sourceItemId = visualTurnKey === undefined ? undefined
         : `screen:chat:${createHash('sha256').update(`${sessionId}:${visualTurnKey}`).digest('hex')}`;
+      // As in Live: a share that ends leaves this turn no Windows access, never the access an unshared turn has.
       const turnWindowsOrigin = origin && sharedTab && origin.tabId === sharedTab.id
-        ? { ...origin, grant: sharedTab.grant }
+        ? { ...origin, grant: sharedTab.grant,
+          held: () => !app.workspaceCommands.windowsBrowser.isRevoked(sharedTab.grant) }
         : origin;
       const turnSubmission = session.runtimeTest ? undefined : submission;
       const activeTurn: ActiveChatTurn = {
