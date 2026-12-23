@@ -12,6 +12,7 @@ import {
   type DesktopPcChannel, type DesktopPcStatus,
 } from '../core/desktop-pc.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
+import { isJevFailure } from '../core/jev.js';
 import { currentConfirmationTurn } from '../core/owner-interactions.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { windowsTurn, windowsUnboundTurn } from '../core/windows-origin.js';
@@ -760,17 +761,45 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
           const held = target && 'windowId' in target ? target : undefined;
-          const guarded = guardedPcActBridge(pc, request.log, held,
+          let guarded = guardedPcActBridge(pc, request.log, held,
             held?.carried ? carriedWindowMoved : held?.document ? startedWindowMoved : openedWindowMoved);
+          // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
+          // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
+          let observed = false;
+          let switched: ToolRefusal | undefined;
           // Holds the rest of this request, and a hand-off back to Voice, to what this run worked in.
           const keepTarget = (document: PcDocument | undefined): void => {
             const windowId = guarded.usedWindow();
             // A pc_open that ran meanwhile has named a new target.
-            if (!windowId || !document || targets.get() !== target) return;
+            if (switched || !windowId || !document || targets.get() !== target) return;
             targets.set({ windowId, document, ...(target && 'carried' in target ? { carried: true } : {}) });
           };
+          const noteActed = (): void => {
+            if (!switched && guarded.sent()) markActed();
+          };
+          const recordKept = (): void => {
+            const kept = heldWindow(targets.get());
+            recordUse(use, kept);
+            if (kept.windowId) recordUse(pcUsedWindow.getStore(), kept);
+          };
           const bridge: PcActBridge = {
-            ...guarded,
+            observe: async (commandSignal) => {
+              let snapshot;
+              try {
+                snapshot = await guarded.observe(commandSignal);
+              } catch (error) {
+                if (observed || !held?.carried || !(error instanceof ToolRefusal) ||
+                    (error.message !== carriedWindowMoved && error.message !== documentMoved)) throw error;
+                switched = error;
+                guarded = guardedPcActBridge(pc, request.log);
+                snapshot = await guarded.observe(commandSignal);
+              }
+              observed = true;
+              return snapshot;
+            },
+            windowTitle: (commandSignal) => guarded.windowTitle!(commandSignal),
+            browserContext: (commandSignal) => guarded.browserContext!(commandSignal),
+            act: (action, commandSignal) => guarded.act(action, commandSignal),
             capture: async (commandSignal) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
               const result = await guarded.captureWindow(commandSignal);
@@ -811,10 +840,19 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               );
             },
           };
+          const planner: PcActPlanner = {
+            decide: async (choice, commandSignal) => {
+              const decision = await options.pcActPlanner!.decide(choice, commandSignal);
+              if (switched && decision && !isJevFailure(decision) &&
+                  !['scroll_up', 'scroll_down', 'wait'].includes(decision.operation) &&
+                  !(decision.operation === 'done' && guarded.sent())) throw switched;
+              return decision;
+            },
+          };
           let acted;
           try {
             acted = await runPcAct(input, request, signal, bridge, {
-              planner: options.pcActPlanner!,
+              planner,
               ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
               visionDeployment: settings.roles.vision.model,
               ...(options.runRequested ? { runRequested: options.runRequested } : {}),
@@ -823,13 +861,15 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           } catch (error) {
             // A retry or a follow-up must not move on to whatever tab is showing by then.
             keepTarget(guarded.boundTab());
-            const kept = heldWindow(targets.get());
-            recordUse(use, kept);
-            if (kept.windowId) recordUse(pcUsedWindow.getStore(), kept);
-            if (guarded.sent()) markActed();
+            recordKept();
+            noteActed();
             throw error;
           }
-          if (guarded.sent()) markActed();
+          noteActed();
+          if (switched) {
+            recordKept();
+            return acted;
+          }
           const usedWindow = guarded.usedWindow();
           if (usedWindow) {
             const document = await guarded.usedDocument(signal);

@@ -657,9 +657,12 @@ describe('a pc_act run keeps to the window it started in', () => {
 
   it('types nothing into the window in front when a follow-up is held to another one', async () => {
     const carried = randomUUID();
-    const { acting, sent, app, inputs } = pcTurn.run({ target: { windowId: carried, carried: true } }, () => start(true));
+    const { acting, sent, reply, app, inputs } = pcTurn.run({ target: { windowId: carried, carried: true } }, () => start(true));
     expect(await sent('uia_snapshot')).toEqual({ windowId: carried });
     app.answer({ type: 'error', error: 'not_found' });
+    // Dan may have moved there himself, so the run looks, but the click its decision picks is not sent.
+    await reply('active_window', { title: 'Sheet', windowId: randomUUID() });
+    await reply('uia_snapshot', field());
 
     const refused = await acting;
     expect(refused.message).toContain('The window Jarvis last used for Dan is not in front');
@@ -683,7 +686,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   /** A PC that answers from what is in front now, for runs where the order of reads does not matter. */
-  function scripted(...operations: ('click' | 'type' | 'wait' | 'done')[]) {
+  function scripted(...operations: ('click' | 'type' | 'scroll_down' | 'wait' | 'done')[]) {
     const front = {
       application: 'Notepad', windowId: undefined as string | undefined, tabs: ['tab-1'],
       title: 'Notes', url: 'https://example.com/', unreadable: false, bindsReads: false, holdsFocus: false, refusesFocus: false,
@@ -750,7 +753,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       after.decide?.();
       return {
         operation, confidence: 1,
-        ...(operation === 'click' || operation === 'type' ? { targetIndex: 0 } : {}),
+        ...(operation === 'click' || operation === 'type' || operation === 'scroll_down' ? { targetIndex: 0 } : {}),
         ...(operation === 'type' ? { text: 'hello' } : {}),
       };
     };
@@ -861,8 +864,8 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   /** A follow-up held to tab A, while tab B of the same Chrome window is in front. */
-  const heldToTabA = async () => {
-    const pc = scripted('click', 'done', 'click', 'done');
+  const heldToTabA = async (...operations: Parameters<typeof scripted>) => {
+    const pc = scripted(...(operations.length ? operations : ['click', 'done', 'click', 'done'] as const));
     const windowId = randomUUID();
     Object.assign(pc.front, { application: 'chrome', windowId });
     await pc.named();
@@ -889,6 +892,28 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(await act()).toMatchObject({ status: 'completed' });
     expect(turn.used).toEqual(held);
     expect(pc.inputs()).toBe(1);
+  });
+
+  it.each<[string, ('done' | 'click')]>([
+    ['finishes', 'done'],
+    ['is refused a click after it', 'click'],
+  ])('scrolls the tab Dan switched to, %s, and stays held where it was', async (_case, then) => {
+    const { pc, held, turn, act } = await heldToTabA('scroll_down', then);
+
+    if (then === 'done') expect(await act()).toMatchObject({ status: 'completed' });
+    else expect((await rejection(act())).message).toContain('another tab or document');
+    expect(pc.inputs()).toBe(1);
+    expect(turn.used).toEqual(held);
+    expect(turn.acted).toBeUndefined();
+  });
+
+  it('scrolls nothing when the tab Dan switched to changes again while it decides', async () => {
+    const { pc, held, turn, act } = await heldToTabA('scroll_down', 'done');
+    pc.after.decide = () => { pc.front.tabs = ['tab-3']; };
+
+    expect((await rejection(act())).message).toContain('no longer showing');
+    expect(pc.inputs()).toBe(0);
+    expect(turn.used).toEqual(held);
   });
 
   it('reports the held tab while input is still pending', async () => {

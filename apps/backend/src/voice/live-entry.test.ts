@@ -7288,12 +7288,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => outputs().length === 2, 'the PI answer');
     });
 
-    it.each([
-      ['PI', 'the same tab', false, ['milk', 'eggs']],
-      ['PI', 'another tab of that window', true, ['milk']],
-      ['the quick control', 'the same tab', false, ['milk', 'eggs']],
-      ['the quick control', 'another tab of that window', true, ['milk']],
-    ])('types a spoken follow-up handled by %s only into the Chrome tab PI worked in, with %s in front', async (by, _name, switched, typed) => {
+    /** A call in which PI has just typed "milk" into the Chrome tab in front, for Dan's next spoken words. */
+    const typedMilkInChrome = async () => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
       const { app, service, store, provider, sessionId } = await startTrialCall({
@@ -7302,9 +7298,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
           pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
           pc.attach();
         },
-        pcTools: { pcActPlanner: { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length === 0
-          ? { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 }
-          : { operation: 'done', confidence: 1 } } },
+        pcTools: { pcActPlanner: { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
+          ? { operation: 'done', confidence: 1 }
+          : goal.startsWith('Scroll')
+            ? { operation: 'scroll_down', targetIndex: 1, confidence: 1 }
+            : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } } },
         reflexClassifier: {
           classify: async (text, targets) => {
             const found = targets.find(({ choice }) => choice === 'pc_app_act');
@@ -7334,15 +7332,30 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(await tool(first, 'pc_act', { goal: 'Type "milk" into the search bar' })).toMatchObject({ outcome: 'ok' });
       first.finish('Typed milk.');
       await until(() => outputs().length === 1, 'the first answer');
-
-      if (switched) {
+      const heldToFirstTab = { target: {
+        windowId: expect.any(String), document: { tabId: pc.tabs[0]!.id, url: pc.tabs[0]!.url }, carried: true,
+      } };
+      const switchTab = () => {
         pc.tabs[0]!.focused = false;
         pc.tabs[1]!.focused = true;
-      }
+      };
+      const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
+      return { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab };
+    };
+
+    it.each([
+      ['PI', 'the same tab', false, ['milk', 'eggs']],
+      ['PI', 'another tab of that window', true, ['milk']],
+      ['the quick control', 'the same tab', false, ['milk', 'eggs']],
+      ['the quick control', 'another tab of that window', true, ['milk']],
+    ])('types a spoken follow-up handled by %s only into the Chrome tab PI worked in, with %s in front', async (by, _name, switched, typed) => {
+      const { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab } = await typedMilkInChrome();
+
+      if (switched) switchTab();
       if (by === 'the quick control') {
         say(2, 5_000, 'Now type "eggs" there too.', 'control_windows');
         await until(() => outputs().length === 2, 'the command receipt');
-        expect(JSON.parse((outputs()[1]!.item as { output: string }).output)).toMatchObject({ status: switched ? 'refused' : 'completed' });
+        expect(receipt(1)).toMatchObject({ status: switched ? 'refused' : 'completed' });
         expect(pc.typed).toEqual(typed);
         expect(provider.runs).toHaveLength(1);
         return;
@@ -7350,9 +7363,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       say(2, 5_000, 'Now type "eggs" there too.');
       await until(() => provider.runs.length === 2, 'the follow-up');
       const second = provider.runs[1]!;
-      expect(second.pcTurn).toEqual({ target: {
-        windowId: expect.any(String), document: { tabId: pc.tabs[0]!.id, url: pc.tabs[0]!.url }, carried: true,
-      } });
+      expect(second.pcTurn).toEqual(heldToFirstTab);
       const answer = await tool(second, 'pc_act', { goal: 'Type "eggs" into the search bar' });
       if (switched) {
         expect(answer).toMatchObject({ outcome: 'refused' });
@@ -7362,6 +7373,36 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       second.finish(switched ? 'The tab changed.' : 'Typed eggs.');
       await until(() => outputs().length === 2, 'the second answer');
     });
+
+    it.each(['PI', 'the quick control'])(
+      'scrolls the tab Dan switched to when %s handles his words, and still types only into the one PI worked in', async (by) => {
+        const { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab } = await typedMilkInChrome();
+        const scrolls = () => pc.commands.filter(({ command, arguments: args }) => command === 'uia_act' && args.action === 'scroll_down');
+        switchTab();
+
+        if (by === 'the quick control') {
+          say(2, 5_000, 'Scroll down.', 'control_windows');
+          await until(() => outputs().length === 2, 'the scroll receipt');
+          expect(receipt(1)).toMatchObject({ status: 'completed' });
+          say(3, 9_000, 'Now type "eggs" there too.', 'control_windows');
+          await until(() => outputs().length === 3, 'the typing receipt');
+          expect(receipt(2)).toMatchObject({ status: 'refused' });
+        } else {
+          say(2, 5_000, 'Scroll down.');
+          await until(() => provider.runs.length === 2, 'the scroll turn');
+          expect(await tool(provider.runs[1]!, 'pc_act', { goal: 'Scroll down' })).toMatchObject({ outcome: 'ok' });
+          provider.runs[1]!.finish('Scrolled.');
+          await until(() => outputs().length === 2, 'the scroll answer');
+          say(3, 9_000, 'Now type "eggs" there too.');
+          await until(() => provider.runs.length === 3, 'the follow-up');
+          expect(provider.runs[2]!.pcTurn).toEqual(heldToFirstTab);
+          expect(await tool(provider.runs[2]!, 'pc_act', { goal: 'Type "eggs" into the search bar' })).toMatchObject({ outcome: 'refused' });
+          provider.runs[2]!.finish('The tab changed.');
+          await until(() => outputs().length === 3, 'the second answer');
+        }
+        expect(scrolls()).toHaveLength(1);
+        expect(pc.typed).toEqual(['milk']);
+      });
 
     it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {
       const commands: Array<Record<string, unknown>> = [];
