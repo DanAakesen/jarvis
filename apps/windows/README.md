@@ -29,6 +29,10 @@ source. It is needed once after installing dependencies; repeated runs reuse it.
 `npm run build` also builds the .NET helpers in `pc-host/` and `browser-host/`, so it needs the .NET 10 SDK. The PC
 that runs Jarvis needs the .NET 10 Desktop Runtime and the Microsoft Edge WebView2 Runtime (part of Windows 11).
 
+The PC helper reads the installed apps when it starts and keeps the list, so opening an app does not wait for that
+reading. A changed Start menu file or registered package makes the next open read again, a name that matches nothing
+is checked against a new reading, and each open is followed by a refresh in the background.
+
 Run `dotnet test pc-host/Tests/Jarvis.PcHost.Tests.csproj -c Release` for window switching and the
 shared-window prototype. The tests use a synthetic desktop and synthetic Windows accessibility controls. The prototype limits each snapshot to 40 controls,
 checks the foreground window and invalidates stale references locally. It is disconnected from live sessions.

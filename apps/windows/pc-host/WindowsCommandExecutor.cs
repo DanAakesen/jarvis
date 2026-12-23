@@ -9,6 +9,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Jarvis.PcHost.Core;
+using Microsoft.Win32;
 
 namespace Jarvis.PcHost;
 
@@ -34,6 +35,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private readonly IWindowSystem _windows;
     private readonly WindowSwitcher _switcher;
     private readonly Func<IReadOnlyList<InstalledApp>> _installedApps;
+    private readonly InstalledAppCache _openableApps;
     private readonly ProcessCache _processes =
         new(ReadStarted, id => (ReadName(id), ReadAppId(id), ReadImagePath(id)));
     // The window each kind of observation named, so input based on it is held to the same target.
@@ -49,6 +51,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         IWindowCaptureProvider? capture = null)
     {
         _installedApps = installedApps ?? FindInstalledApps;
+        _openableApps = new InstalledAppCache(InstalledAppsFingerprint, _installedApps);
         _uiAutomation = new UiAutomationExecutor(uiAutomation ?? new WindowsUiAutomationProvider());
         _windowCapture = new WindowCaptureExecutor(capture ?? this);
         _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider());
@@ -58,6 +61,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     internal WindowSwitcher Switcher => _switcher;
+
+    /// <summary>Reads the installed apps ahead of the first open, which would otherwise wait for them.</summary>
+    public void WarmInstalledApps() => _ = _openableApps.Load();
 
     public async Task<object> ExecuteAsync(BridgeCommand command, CancellationToken cancellationToken)
     {
@@ -437,8 +443,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private async Task<object> OpenAppAsync(string app, bool windowIdentity, CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
-        var installed = _installedApps();
+        var installed = await _openableApps.Load().WaitAsync(cancellationToken).ConfigureAwait(false);
         var matches = InstalledAppMatcher.FindBestMatches(app, installed);
+        if (matches.Count == 0)
+        {
+            // A kept list is never why an app is reported missing.
+            installed = await _openableApps.Load(fresh: true).WaitAsync(cancellationToken).ConfigureAwait(false);
+            matches = InstalledAppMatcher.FindBestMatches(app, installed);
+        }
         if (matches.Count == 0) throw new CommandRefusedException("not_found");
         if (matches.Count > 1)
             return new { opened = false, candidates = matches.Select(match => match.Name).ToArray() };
@@ -459,6 +471,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             if (process is not null) _ = AllowSetForegroundWindow((uint)process.Id);
             return Task.CompletedTask;
         }, remaining < AppTimeout ? remaining : AppTimeout, AppSettle, cancellationToken).ConfigureAwait(false);
+        _ = _openableApps.Refresh();
         return OpenedResult(match.Name, result, windowIdentity);
     }
 
@@ -910,16 +923,33 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private static IReadOnlyList<InstalledApp> FindInstalledApps() =>
         RunOnStaThread(FindInstalledAppsOnSta);
 
+    private static string[] StartMenuRoots() =>
+    [
+        Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
+    ];
+
+    // What the installed apps are read from: the Start menu's files and the user's registered packages.
+    private static string InstalledAppsFingerprint()
+    {
+        var state = new StringBuilder();
+        var files = new EnumerationOptions
+        {
+            RecurseSubdirectories = true, MaxRecursionDepth = 6, AttributesToSkip = FileAttributes.ReparsePoint,
+        };
+        foreach (var root in StartMenuRoots().Where(Directory.Exists))
+            foreach (var file in new DirectoryInfo(root).EnumerateFiles("*", files))
+                state.AppendLine($"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}");
+        using var packages = Registry.CurrentUser.OpenSubKey(
+            @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages");
+        return state.AppendJoin('\n', packages?.GetSubKeyNames() ?? []).ToString();
+    }
+
     private static IReadOnlyList<InstalledApp> FindInstalledAppsOnSta()
     {
         var apps = new List<InstalledApp>();
-        var roots = new[]
-        {
-            Environment.GetFolderPath(Environment.SpecialFolder.Programs),
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
-        };
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var root in roots.Where(Directory.Exists))
+        foreach (var root in StartMenuRoots().Where(Directory.Exists))
         {
             var pending = new Queue<(string Path, int Depth)>();
             pending.Enqueue((root, 0));

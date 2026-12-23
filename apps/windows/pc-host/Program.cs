@@ -70,6 +70,7 @@ sealed class HostContext : ApplicationContext
             extensionPort: _extension, keyboardExecutor: keyboard,
             focusedWindow: WindowsCommandExecutor.IdentifyForeground);
         _commands = new WindowsCommandExecutor(keyboard, _dispatcher);
+        _ = Task.Run(_commands.WarmInstalledApps);
         _ = Task.Run(ReadAsync);
         _ = Task.Run(WorkAsync);
         _ = Task.Run(WatchAsync);
