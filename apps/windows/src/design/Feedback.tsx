@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bell, CheckCircle, WarningCircle, X } from "@phosphor-icons/react";
 import type { Library } from "../library/useLibrary";
 
@@ -25,6 +25,19 @@ export function notify(message: string, options: Omit<Notice, "message"> = {}) {
 /** Removes the shown notice with this tag. The bell keeps its record. */
 export function withdraw(tag: string) {
   notices.dispatchEvent(new CustomEvent("withdraw", { detail: tag }));
+}
+
+/** Recovery callbacks can change every render. Only a new failure should ring the bell. */
+export function useFailureNotice(tag: string, message: string | null | undefined, reconnect?: (() => void) | null) {
+  const latest = useRef(reconnect);
+  const canReconnect = !!reconnect;
+  useEffect(() => { latest.current = reconnect; }, [reconnect]);
+  useEffect(() => {
+    if (!message) return;
+    notify(message, { tag, error: true, action: canReconnect
+      ? { label: "Reconnect", run: () => latest.current?.() } : undefined });
+    return () => withdraw(tag);
+  }, [tag, message, canReconnect]);
 }
 
 type Entry=Notice & {id:string;at:number};

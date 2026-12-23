@@ -1,4 +1,4 @@
-import {notify as notifyReply} from "./design/Feedback";
+import {Feedback, notify as notifyReply, useFailureNotice} from "./design/Feedback";
 import {EventDraft} from "./chat/EventDraft";
 import {MapDrafts} from "./ui/MapDrafts";
 import { useAppearance, useTheme } from "./ui/useAppearance";
@@ -627,6 +627,9 @@ export function App() {
     openDestination("tasks");
     return true;
   },()=>openDestination("factory"),()=>{if(fullApp)openDestination("chat");else openChat();});
+  // One owner across page changes, Voice and the widget. A composer can remount during a call.
+  useFailureNotice("chat", chat.error, chat.retrySync);
+  useFailureNotice("attachments", chat.attachments.error);
   const panelTabs = usePanelTabs(workspace, account);
   const [chatMode, setChatMode] = useChatMode();
   useNoteRecents(workspace.control, library, openDestination);
@@ -1095,6 +1098,7 @@ export function App() {
             {renderSection(true)}
           </FullChatApp>
         )}
+        {!fullApp && <Feedback feed={attention} alerts={{...attention.alerts, popups:attention.alerts.popups.filter(p=>p.tag==="chat"||p.tag==="attachments"||p.tag==="visual-share")}} key={account} library={library}/>}
         {library.error && <div className="jv window-error" role="alert"><WarningCircle size={16} aria-hidden="true" /><span>{library.error}</span><button type="button" className="jv-btn jv-btn--sm" onClick={library.refresh}>Refresh library</button></div>}
         {windowError && (
           <div className="jv window-error" role="alert">

@@ -5,7 +5,7 @@ import { edge, measure, rest, step, still } from "./composer-lights.mjs";
 type Props = {
   id: string;
   field: RefObject<HTMLTextAreaElement | null>; bind: (element: HTMLTextAreaElement | null) => void;
-  text: string; busy: boolean; live: boolean; dictating: boolean;
+  text: string; voiceStarting?: boolean; busy: boolean; live: boolean; dictating: boolean;
   /** During Ask Jarvis dictation the trailing button is Send: it finishes the dictation and sends the final text. */
   dictationSend?: boolean; slot: "stop" | "send" | "voice"; sendLabel: string;
   more: boolean; setMore: (open: boolean) => void; plus: RefObject<HTMLButtonElement | null>; menu: RefObject<HTMLDivElement | null>;
@@ -163,7 +163,7 @@ export function ComposerDock(p: Props) {
   }, [p.busy]);
 
   const label = p.slot === "stop" ? "Stop reply" : p.slot === "send" ? p.sendLabel : "Voice";
-  return <form ref={form} aria-label="Chat with Jarvis" data-busy={p.busy}
+  return <form ref={form} aria-label="Chat with Jarvis" aria-busy={p.voiceStarting} data-busy={p.busy}
     className={"jv-float jv-dock" + (focused ? " is-focus" : "") + (p.busy ? " is-busy" : "") + (p.more ? " is-open" : "") + (has ? " has-text" : "") + (sending ? " is-sending" : "")}
     onFocus={() => setFocused(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
     onSubmit={event => { event.preventDefault(); p.send(); }}

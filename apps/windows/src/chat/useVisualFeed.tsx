@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
-import { AppWindow, Camera, Monitor, X } from "@phosphor-icons/react";
-import { Button, IconButton } from "../design/Buttons";
-import { notify } from "../design/Feedback";
+import { AppWindow, Camera, Monitor } from "@phosphor-icons/react";
+import { Button } from "../design/Buttons";
+import { useFailureNotice } from "../design/Feedback";
 import { devicePreferences } from "../ui/device-preferences";
 import { capturedMatches } from "../../shared/capture-source.mjs";
 import { captureHeld, captureState, currentCall, holdCapture, publishFeed, watchCallEnd, watchCaptures, watchStopAll } from "./live-video";
@@ -61,6 +61,7 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
   const [starting, setStarting] = useState(false);
   const [paused, setPaused] = useState(false);
   const [error, setError] = useState("");
+  useFailureNotice("visual-share", feed ? "" : error);
 
   function cancel() {
     attempt.current++;
@@ -178,7 +179,6 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
         stop();
         const message = "Sharing stopped: " + picked.label + " is no longer available.";
         setError(message);
-        notify(message, { error: true, tag: "visual-share" });
       };
       track.onmute = () => { if (live.current === picked) setPaused(true); };
       track.onunmute = () => { if (live.current === picked) setPaused(false); };
@@ -277,7 +277,7 @@ export function VisualShareProvider({ chat, children }: { chat?: PreviewChat; ch
 
 /** The composer's line about the share: what is shared, whether it has been sent, and Stop. The picture is the floating preview's alone. */
 export function ShareStatus() {
-  const { starting, cancel, feed, sent, stop, error, setError } = useVisualFeed();
+  const { starting, cancel, feed, sent, stop } = useVisualFeed();
   const Icon = feed && shareIcons[feed.kind];
   return <>
     {starting && <div className="visual-feed" role="status"><span>Starting preview…</span><Button variant="quiet" onClick={cancel}>Cancel</Button></div>}
@@ -285,7 +285,6 @@ export function ShareStatus() {
       <Icon size={15} aria-hidden="true" /><strong>{feed.label}</strong><small>{sent}</small>
       <Button variant="quiet" onClick={stop}>Stop sharing</Button>
     </div>}
-    {!feed && error && <div className="visual-feed" role="alert"><span>{error}</span><IconButton label="Dismiss" onClick={() => setError("")}><X size={14} /></IconButton></div>}
   </>;
 }
 
