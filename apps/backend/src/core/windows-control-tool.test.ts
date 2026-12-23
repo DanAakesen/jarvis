@@ -794,6 +794,62 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
   });
 
+  it('gives a Chat follow-up the current choices and acts only on what the redrawn screen offers', async () => {
+    const screens: string[] = [];
+    const receipts: Array<Record<string, unknown>> = [];
+    const h = createHarness({
+      // Decision picks the listed control PI's resolved request names.
+      onDecision: (body) => {
+        const { text, windows_app: app } = (body as unknown as {
+          state: { text: string; windows_app: { targets: Array<{ id: string; label: string }> } };
+        }).state;
+        const wanted = text.replace(/^Open /u, '');
+        const target = app.targets.find((entry) => entry.label.startsWith(wanted))!.id;
+        return new Response(JSON.stringify(makeDecisionResponse(body, {
+          target: choice('main_agent', 0.99),
+          win_app_route: choice('control', 0.99),
+          win_app_control_target: choice(target, 0.99),
+          win_app_control_action: choice(wanted === text ? 'select' : 'open', 0.99),
+        })), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+      // A scripted PI that resolves each follow-up only from the screen note it was handed.
+      async *piStream(input, { callTool }) {
+        const screen = input.windowsScreen!;
+        screens.push(screen);
+        const request = input.text === 'Actually, go back'
+          ? /"(Back to [^"]+ page in Jarvis)"/u.exec(screen)![1]!
+          : `Open ${input.text === 'No, the other one' ? /"(Budget \d{4})" ref=/u.exec(screen)![1]! : 'Budget 2025'}`;
+        receipts.push((await callTool('control_windows', { request })).body);
+        yield 'Done.';
+      },
+    });
+    const draw = (revision: string, selected?: string) => h.publishV2Snapshot({
+      controlContext: {
+        version: 2, revision, surface: 'notes', recent: [],
+        targets: [
+          ...['2025', '2026'].map((year) => ({
+            ref: `${revision}-${year}`, label: `Budget ${year}${selected === year ? ' (selected)' : ''}`, actions: ['open'],
+          })),
+          { ref: `${revision}-back`, label: 'Back to Tasks page in Jarvis', actions: ['select'] },
+        ],
+      },
+    } as unknown as Partial<WorkspaceSnapshot>);
+
+    for (const [text, revision, selected] of [
+      ['Open the budget note', 'first'], ['No, the other one', 'second', '2025'], ['Actually, go back', 'third', '2026'],
+    ] as const) {
+      draw(revision, selected);
+      expect((await h.sendChat(text)).statusCode).toBe(200);
+    }
+
+    expect(screens[1]).toContain('"Budget 2025 (selected)" ref=second-2025');
+    expect(screens[1]).toContain('"Budget 2026" ref=second-2026');
+    expect(receipts).toMatchObject(Array(3).fill({ outcome: 'ok', result: { status: 'completed', dispatched: true } }));
+    expect(h.workspaceDispatches.map((command) => [(command as { ref?: string }).ref, (command as { action?: string }).action]))
+      .toEqual([['first-2025', 'open'], ['second-2026', 'open'], ['third-back', 'select']]);
+    expect(h.piInputs.map((input) => input.sessionId)).toEqual(['101', '101', '101']);
+  });
+
   it('rejects stale/mismatched shared-browser grant on control_windows and keeps ordinary /steer at 0 Decision calls', async () => {
     let releaseTurn: (() => void) | undefined;
     let turnStarted: (() => void) | undefined;

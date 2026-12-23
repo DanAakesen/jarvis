@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
-import { startWindowsVoiceFastPath } from '../core/reflex.js';
+import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { PiVoiceAgent, PiVoiceTurn, PiVoiceTurnResult } from './pi-voice.js';
 import { createPiVoiceTurns } from './pi-voice.js';
@@ -153,6 +153,29 @@ describe('Voice tool execution boundary', () => {
     expect(fx.piRuns[0]).not.toHaveProperty('windowsOrigin');
     expect(fx.phoneVoiceOrigin).toHaveBeenCalledWith('owner-1', 'owner-session-1', true);
     expect(second).toMatchObject({ kind: 'output', output: { status: 'already_executed', doNotRetry: true } });
+  });
+
+  it('hands a spoken follow-up the choices on screen, the voice conversation and the answer Jarvis already gave', async () => {
+    const actual = await vi.importActual<typeof import('../core/reflex.js')>('../core/reflex.js');
+    vi.mocked(rememberFastPathAnswer).mockImplementationOnce(actual.rememberFastPathAnswer);
+    vi.mocked(takeFastPathAnswer).mockImplementationOnce(actual.takeFastPathAnswer);
+    const answerNote = '[Jarvis told Dan: "Opened Budget 2025."]';
+    vi.mocked(startWindowsVoiceFastPath).mockResolvedValue(
+      { terminalStatus: 'completed', reply: 'Opened Budget 2025.', answerNote } as never);
+    const fx = fixture({ voiceScope: 'windows' });
+    Object.assign(fx.host.app.workspaceCommands, { windowsScreen: () => 'CHOICES ON SCREEN' });
+    fx.host.formatVoiceConversationContext = () => 'Dan: Open the budget note';
+    const executor = createVoiceToolExecutor(fx.host);
+    const spoken = { sessionId: 'follow-up-session', windowsOrigin };
+
+    await executor.execute(run(fx, request({ ...spoken, tool: VOICE_TOOL_CONTROL_WINDOWS, text: 'Open the budget note' })).run);
+    await executor.execute(run(fx, request({ ...spoken, turnId: 'turn-2', messageId: 'message-2', text: 'No, the other one' })).run);
+
+    expect(fx.piRuns).toHaveLength(1);
+    expect(fx.piRuns[0]).toMatchObject({
+      text: 'No, the other one', windowsScreen: 'CHOICES ON SCREEN',
+      voiceConversationContext: 'Dan: Open the budget note', fastPath: { note: answerNote },
+    });
   });
 
   it('routes a Windows-origin turn to Windows and never names a phone', async () => {
