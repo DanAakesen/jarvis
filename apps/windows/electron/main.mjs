@@ -52,7 +52,9 @@ import {
   widgetLayout,
   EDGES,
 } from "../shared/geometry.mjs";
+import {useSoftwareVideoEncoder} from "./video-encoding.mjs";
 protocol.registerSchemesAsPrivileged([artifactScheme]);
+useSoftwareVideoEncoder(app);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const development = !app.isPackaged && process.env.JARVIS_WINDOWS_DEV === "1";
 // Keep the existing preview profile (including Mini/Orb preference) when branding the app.
