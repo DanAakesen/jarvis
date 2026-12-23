@@ -34,46 +34,59 @@ afterAll(async () => {
   await administrator.close();
 });
 
-it('shares one sleep goal with Chat and progress without overwriting other profile fields', async () => {
-  const owner = randomUUID();
-  const request = { server: { ownerObjectId: owner }, principal: { objectId: owner } } as unknown as FastifyRequest;
-  const settings = SleepTargetStore.forRequest(pool, request);
-  const chat = SqlHealthCoachStore.forRequest(pool, request);
-  const profile = async () => (await chat.profile(signal)).profile!;
-  const progress = async () => (await createHealthProgress(pool, owner).read({ period: 'day' }, signal)).targets.sleepHours;
-
-  await expect(settings.read(signal)).resolves.toEqual({ sleepHours: null, updatedAt: null });
-  await expect(settings.write(7, signal)).rejects.toThrow(/coach profile is configured/);
-  await expect(progress()).resolves.toBeNull();
-
-  await pool.request().input('owner', sql.UniqueIdentifier, owner).query(`INSERT daily.coach_profiles
+const profiled = async (owner: string) => pool.request().input('owner', sql.UniqueIdentifier, owner).query(`INSERT daily.coach_profiles
     (owner_object_id,display_name,primary_goal,current_phase,date_of_birth,deficit_rate,protein_minimum_grams,protein_per_kg,
       sleep_target_hours,steps_target,gym_target_weekly,run_target_weekly,coaching_intensity,profanity_preference,created_at,updated_at)
     VALUES(@owner,'Synthetic','Synthetic goal','base','1990-01-01',0.2,150,1.8,7.25,11000,4,2,'steady','none',
       '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z');`);
+
+const session = () => {
+  const owner = randomUUID();
+  const request = { server: { ownerObjectId: owner }, principal: { objectId: owner } } as unknown as FastifyRequest;
+  return {
+    owner,
+    settings: SleepTargetStore.forRequest(pool, request),
+    chat: SqlHealthCoachStore.forRequest(pool, request),
+    progress: async () => (await createHealthProgress(pool, owner).read({ period: 'day' }, signal)).targets.sleepHours,
+  };
+};
+const rows = async (owner: string) => (await pool.request().input('key', sql.NVarChar(128), `daily.sleep.${owner}.target-hours`)
+  .query<{ value: string }>('SELECT value FROM dbo.settings WHERE [key]=@key;')).recordset;
+
+it('saves a first sleep goal without a coach profile and once under concurrent saves', async () => {
+  const { owner, settings, progress } = session();
+  const other = session();
+
+  await expect(settings.read(signal)).resolves.toEqual({ sleepHours: null, updatedAt: null });
+  await expect(progress()).resolves.toBeNull();
+
+  const values = [6, 6.5, 7, 7.5, 8, 8.5];
+  await Promise.all(values.map(value => settings.write(value, signal)));
+  const stored = await rows(owner);
+  expect(stored).toHaveLength(1);
+  expect(values).toContain(Number(stored[0]!.value));
+  await expect(progress()).resolves.toBe(Number(stored[0]!.value));
+
+  await expect(settings.write(0, signal)).resolves.toMatchObject({ sleepHours: 0 });
+  await expect(progress()).resolves.toBe(0);
+  await expect(other.settings.read(signal)).resolves.toEqual({ sleepHours: null, updatedAt: null });
+  await expect(other.progress()).resolves.toBeNull();
+});
+
+it('keeps an older coach value until the first save and never changes the coach profile', async () => {
+  const { owner, settings, chat, progress } = session();
+  await profiled(owner);
+  const profile = async () => (await chat.profile(signal)).profile!;
   const before = await profile();
 
-  await expect(settings.write(6.75, signal)).resolves.toMatchObject({ sleepHours: 6.75 });
-  const saved = await profile();
-  expect(saved).toEqual({ ...before, sleepTargetHours: 6.75, revision: '2', updatedAt: saved.updatedAt });
-  await expect(progress()).resolves.toBe(6.75);
-  await settings.write(6.75, signal);
-  expect((await profile()).revision).toBe('2');
+  await expect(settings.read(signal)).resolves.toEqual({ sleepHours: 7.25, updatedAt: '2026-01-01T00:00:00.000Z' });
+  await expect(progress()).resolves.toBe(7.25);
 
-  // Chat still holds revision 1, so it cannot put an old sleep goal back.
-  await expect(chat.updateProfile({ sleepTargetHours: 9 }, 1n, signal)).rejects.toThrow(/changed/);
-  await chat.updateProfile({ sleepTargetHours: 0, primaryGoal: 'Changed in Chat' }, 2n, signal);
-  await expect(settings.read(signal)).resolves.toMatchObject({ sleepHours: 0 });
-  await expect(progress()).resolves.toBe(0);
-
-  const [chatResult] = await Promise.allSettled([
-    chat.updateProfile({ displayName: 'Changed while saving' }, 3n, signal),
-    settings.write(8.5, signal),
+  await Promise.all([
+    settings.write(6.75, signal),
+    chat.updateProfile({ displayName: 'Changed while saving' }, 1n, signal),
   ]);
+  await expect(progress()).resolves.toBe(6.75);
   const after = await profile();
-  expect(after).toMatchObject({ sleepTargetHours: 8.5, primaryGoal: 'Changed in Chat', stepsTarget: before.stepsTarget });
-  expect(after.displayName).toBe(chatResult.status === 'fulfilled' ? 'Changed while saving' : 'Synthetic');
-
-  await Promise.all([settings.write(7.5, signal), settings.write(8, signal)]);
-  expect([7.5, 8]).toContain((await settings.read(signal)).sleepHours);
+  expect(after).toEqual({ ...before, displayName: 'Changed while saving', revision: '2', updatedAt: after.updatedAt });
 });

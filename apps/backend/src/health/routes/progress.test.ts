@@ -15,7 +15,7 @@ describe('health progress routes', () => {
   const saved = {
     restingKcal: 2000, deficitKcal: 400, proteinGrams: null as number | null,
     dailySteps: null as number | null, gym: null as number | null, runs: null as number | null,
-    sleepHours: 7.5 as number | null,
+    sleepHours: null as number | null, coachHours: 7.5 as number | null,
   };
   const defaults = { ...saved };
   const reads: Record<string, unknown>[] = [];
@@ -27,7 +27,14 @@ describe('health progress routes', () => {
         cancel: () => {},
         query: async (command: string) => {
           if (fail) throw new Error('database detail');
-          const profile = () => saved.sleepHours === null ? [] : [{ sleep_target_hours: saved.sleepHours, updated_at: '2026-03-01T08:00:00Z' }];
+          if (command.includes('AS coach_hours')) {
+            if (command.startsWith('MERGE')) saved.sleepHours = JSON.parse(String(inputs.value)) as number;
+            return { recordset: [{
+              saved_hours: saved.sleepHours === null ? null : String(saved.sleepHours),
+              saved_at: saved.sleepHours === null ? null : new Date('2026-03-02T09:00:00Z'),
+              coach_hours: saved.coachHours, coach_at: saved.coachHours === null ? null : '2026-03-01T08:00:00Z',
+            }] };
+          }
           if (command.includes('dbo.settings')) {
             return { recordset: [saved.restingKcal, saved.deficitKcal, saved.proteinGrams].flatMap((value, index) =>
               value === null ? [] : [{ key: String(inputs[`key${index}`]), value: String(value), updated_at: null }]) };
@@ -36,13 +43,8 @@ describe('health progress routes', () => {
             const row = { gym_sessions_per_week: saved.gym, run_sessions_per_week: saved.runs, daily_steps: saved.dailySteps, updated_at: null };
             return { recordset: [saved.gym, saved.runs, saved.dailySteps].every(value => value === null) ? [] : [row] };
           }
-          if (command.startsWith('UPDATE daily.coach_profiles')) {
-            if (saved.sleepHours !== null) saved.sleepHours = inputs.hours as number;
-            return { recordset: profile() };
-          }
-          if (command.startsWith('SELECT sleep_target_hours, updated_at')) return { recordset: profile() };
           reads.push(inputs);
-          return { recordsets: [[], [], [], [], [], [], profile()] };
+          return { recordsets: [[], [], [], [], [], []] };
         },
       };
       return request;
@@ -91,7 +93,7 @@ describe('health progress routes', () => {
   it('follows each goal as Settings changes it and invents none when unset', async () => {
     Object.assign(saved, { restingKcal: 1850, deficitKcal: 650, proteinGrams: 165, dailySteps: 12_500, gym: 5, runs: 1 });
     const read = await saveSleep({ sleepHours: 6.75 });
-    expect(read.json()).toMatchObject({ targets: { sleepHours: 6.75 }, missing: [], updatedAt: '2026-03-01T08:00:00.000Z' });
+    expect(read.json()).toMatchObject({ targets: { sleepHours: 6.75 }, missing: [], updatedAt: '2026-03-02T09:00:00.000Z' });
     expect((await get('/health/sleep-target')).json()).toMatchObject({ targets: { sleepHours: 6.75 } });
     expect((await get('/health/progress?period=week')).json().targets).toEqual({
       restingKcal: 1850, deficitKcal: 650, proteinGrams: 165, steps: 12_500, sleepHours: 6.75, gymSessionsPerWeek: 5, runsPerWeek: 1,
@@ -103,14 +105,30 @@ describe('health progress routes', () => {
       targets: { proteinGrams: 140, steps: 9_000, sleepHours: 8.25 },
     });
 
-    Object.assign(saved, { restingKcal: null, deficitKcal: null, proteinGrams: null, dailySteps: null, gym: null, runs: null, sleepHours: null });
+    Object.assign(saved, {
+      restingKcal: null, deficitKcal: null, proteinGrams: null, dailySteps: null, gym: null, runs: null, sleepHours: null, coachHours: null,
+    });
     expect((await get('/health/progress?period=week')).json().targets).toEqual({
       restingKcal: null, deficitKcal: null, proteinGrams: null, steps: null, sleepHours: null, gymSessionsPerWeek: null, runsPerWeek: null,
     });
     expect((await get('/health/sleep-target')).json()).toMatchObject({ targets: { sleepHours: null }, missing: ['sleepHours'], updatedAt: null });
-    const unconfigured = await saveSleep({ sleepHours: 7 });
-    expect(unconfigured.statusCode).toBe(400);
-    expect(unconfigured.json()).toEqual({ error: 'The sleep goal cannot be saved until the coach profile is configured.' });
+    Object.assign(saved, defaults);
+  });
+
+  it('saves a first sleep goal without a coach profile and keeps an older coach value untouched', async () => {
+    saved.coachHours = null;
+    const first = await saveSleep({ sleepHours: 7 });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ targets: { sleepHours: 7 }, missing: [] });
+    expect((await get('/health/progress?period=day')).json().targets.sleepHours).toBe(7);
+
+    Object.assign(saved, defaults);
+    expect((await get('/health/sleep-target')).json()).toMatchObject({
+      targets: { sleepHours: 7.5 }, updatedAt: '2026-03-01T08:00:00.000Z',
+    });
+    await saveSleep({ sleepHours: 6 });
+    expect((await get('/health/progress?period=day')).json().targets.sleepHours).toBe(6);
+    expect(saved.coachHours).toBe(7.5);
     Object.assign(saved, defaults);
   });
 
@@ -120,7 +138,7 @@ describe('health progress routes', () => {
     }
     expect((await saveSleep({ sleepHours: 7 }, 'agent')).statusCode).toBe(403);
     expect((await get('/health/sleep-target', 'none')).statusCode).toBe(403);
-    expect(saved.sleepHours).toBe(7.5);
+    expect(saved).toEqual(defaults);
   });
 
   it('serves the last seven completed days as the weekly assessment', async () => {
@@ -150,6 +168,6 @@ describe('health progress routes', () => {
       expect(response.statusCode).toBe(503);
       expect(response.json()).toEqual({ error });
     }
-    expect(saved.sleepHours).toBe(7.5);
+    expect(saved).toEqual(defaults);
   });
 });

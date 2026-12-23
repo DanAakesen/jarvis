@@ -3,6 +3,7 @@ import type sql from 'mssql';
 import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
 import { copenhagenDate } from '../nutrition/model.js';
 import { NutritionTargetsStore } from '../nutrition/targets-store.js';
+import { SleepTargetStore } from '../sleep-target.js';
 import { TrainingTargetsStore } from '../training/targets-store.js';
 import { addDays, buildProgress, isCalendarDate, progressRanges, weeklyFacts } from './model.js';
 import { readProgressRows } from './store.js';
@@ -24,24 +25,26 @@ export function createHealthProgress(pool: sql.ConnectionPool, ownerObjectId: st
   now: () => string = () => new Date().toISOString()): HealthProgressReader {
   const nutritionTargets = NutritionTargetsStore.forOwner(pool, ownerObjectId);
   const trainingTargets = TrainingTargetsStore.forOwner(pool, ownerObjectId);
+  const sleepTarget = SleepTargetStore.forOwner(pool, ownerObjectId);
   const owner = ownerObjectId.toLowerCase();
 
   const assemble = async (period: HealthProgressPeriod, date: string, today: string, at: string, signal: AbortSignal) => {
     const { current, previous } = progressRanges(period, date, today);
     try {
-      const [read, nutrition, training] = await Promise.all([
+      const [rows, nutrition, training, sleep] = await Promise.all([
         readProgressRows(pool, owner, { from: previous.from, to: current.to, today }, signal),
         nutritionTargets.read(signal),
         trainingTargets.read(signal),
+        sleepTarget.read(signal),
       ]);
       return buildProgress({
-        period, date, today, now: at, rows: read.rows,
+        period, date, today, now: at, rows,
         targets: {
           restingKcal: nutrition.targets.restingKcal,
           deficitKcal: nutrition.targets.deficitKcal,
           proteinGrams: nutrition.targets.proteinGrams,
           steps: training.targets.dailySteps,
-          sleepHours: read.sleepTargetHours,
+          sleepHours: sleep.sleepHours,
           gymSessionsPerWeek: training.targets.gymSessionsPerWeek,
           runsPerWeek: training.targets.runSessionsPerWeek,
         },

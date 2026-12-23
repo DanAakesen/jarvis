@@ -35,10 +35,10 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   only the supplied fields; null clears a field. The `daily.health.training-targets`
   query is read-only.
 - `GET` and `PATCH /health/sleep-target` are the Settings routes for the sleep
-  goal in hours (0–24, decimals allowed). It is the coach profile's
-  `sleep_target_hours`, so Settings, the coach and progress share one value. It is
-  null when no coach profile exists, which also refuses a save; it cannot be
-  cleared.
+  goal in hours (0–24, decimals allowed). It is saved in `dbo.settings` under an
+  owner key and needs no coach profile, so it can be set on first use. An older
+  coach profile value counts until the first save, and saving never changes the
+  profile. Settings, Chat and progress read this one value; it cannot be cleared.
 - `GET /health/progress` and `/health/progress/weekly` are owner-only reads of
   [`progress/`](progress/model.ts): one SQL batch per selected period, the
   nutrition budget rule and the workout matcher that monthly training history
