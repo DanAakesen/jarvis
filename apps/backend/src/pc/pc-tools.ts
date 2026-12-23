@@ -63,7 +63,7 @@ export type PcCommand =
   | { name: 'open_folder'; arguments: { relativePath: string } }
   | { name: 'open_file'; arguments: { relativePath: string } }
   | { name: 'active_window'; arguments: Record<string, never> }
-  | { name: 'focus_window'; arguments: { title: string } }
+  | { name: 'focus_window'; arguments: { title: string } | { windowId: string } }
   | { name: 'uia_snapshot'; arguments: Record<string, never> }
   | {
     name: 'uia_act';
@@ -456,7 +456,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const after = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
           if (after.application !== before.application || typeof result.title !== 'string')
             throw new ToolRefusal('The foreground Windows application cannot be verified.');
-          return { title: result.title };
+          return { title: result.title, ...(typeof result.windowId === 'string' ? { windowId: result.windowId } : {}) };
         },
       },
       {
@@ -1000,7 +1000,8 @@ async function runPcOpen(
     }
     case 'window':
       if (!isValidWindowTitle(input.value)) throw new ToolRefusal('Provide an exact window title no longer than 200 characters.');
-      command = { name: 'focus_window', arguments: { title: input.value } };
+      // A window id from an earlier result still finds the window after its title changes.
+      command = { name: 'focus_window', arguments: isWindowId(input.value) ? { windowId: input.value } : { title: input.value } };
       break;
     default:
       throw new ToolRefusal('That PC action is not supported.');
@@ -1027,14 +1028,17 @@ async function runCodexPrompt(
   // A prompt the PC goal rules refuse must not leave Codex open.
   checkPcActGoal({ goal }, request);
 
+  let opened: Record<string, unknown>;
   try {
-    await runPcOpen(pc, { target: 'app', value: 'Codex' }, signal, request.log);
+    opened = await runPcOpen(pc, { target: 'app', value: 'Codex' }, signal, request.log);
   } catch (error) {
     if (error instanceof ToolRefusal && error.message === 'No installed app matched that name; nothing was launched.') {
       throw new ToolRefusal('The Codex desktop app is not installed or could not be found; no prompt was entered.');
     }
     throw error;
   }
+  // Acting now would type the prompt into whichever other app is in front.
+  if (opened.inFront === false) throw new ToolRefusal('Codex did not come to the front; no prompt was entered.');
 
   const completedActions = new Set<PcActOperation>();
   const result = await runPcAct({ goal }, request, signal, guardedPcActBridge(pc, request.log), {
@@ -1068,6 +1072,11 @@ function handleAppOpen(result: Record<string, unknown>): Record<string, unknown>
       throw new ToolRefusal(`More than one installed app matches. Choose one: ${choices.join(', ')}.`);
     }
     throw new ToolRefusal('More than one installed app matched; please provide a more specific name.');
+  }
+  if (result.foreground === false) {
+    // The app started or was found, but Windows did not put it in front: that is not "opened".
+    const { app, windowId } = result;
+    return { launched: true, inFront: false, app, ...(windowId ? { windowId } : {}) };
   }
   return result;
 }
@@ -1153,15 +1162,15 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
     // Accept the older note too; the program on the PC updates separately from the backend.
     return value.opened === true && typeof value.note === 'string' && BROWSER_FALLBACK_NOTES.has(value.note);
   }
-  if (command === 'open_app' && Object.keys(value).length === 2) {
-    if (value.opened === true) {
-      return typeof value.app === 'string' &&
-        value.app.length > 0 && value.app.length <= 128 && !hasControlCharacters(value.app);
-    }
-    return value.opened === false && Array.isArray(value.candidates) &&
-      value.candidates.length > 0 && value.candidates.length <= 8 &&
-      value.candidates.every(candidate => typeof candidate === 'string' &&
-        candidate.length > 0 && candidate.length <= 128 && !hasControlCharacters(candidate));
+  if (command === 'open_app' && value.opened === false) {
+    return Object.keys(value).length === 2 && Array.isArray(value.candidates) &&
+      value.candidates.length > 0 && value.candidates.length <= 8 && value.candidates.every(isAppName);
+  }
+  if (command === 'open_app' && Object.keys(value).length > 1) {
+    const { opened, app, windowId, foreground, ...rest } = value;
+    return opened === true && isAppName(app) && Object.keys(rest).length === 0 &&
+      (windowId === undefined || isWindowId(windowId)) &&
+      (foreground === undefined || foreground === false);
   }
   if (command === 'media') {
     return Object.keys(value).length === 2 && value.controlled === true &&
@@ -1179,9 +1188,9 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
     return Object.keys(value).length === 1 && value.opened === true;
   }
   if (command === 'active_window') {
-    return Object.keys(value).length === 1 && typeof value.title === 'string' && value.title.length <= 200;
+    return typeof value.title === 'string' && value.title.length <= 200 && hasOptionalWindowId(value);
   }
-  if (command === 'focus_window') return Object.keys(value).length === 1 && value.activated === true;
+  if (command === 'focus_window') return value.activated === true && hasOptionalWindowId(value);
   if (command === 'uia_snapshot') return validUiAutomationSnapshot(value);
   if (command === 'uia_act') return validUiAutomationAction(value);
   if (command === 'window_capture') return validWindowCapture(value);
@@ -1195,6 +1204,19 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
   if (command === 'clipboard_read') return isClipboardReadResult(value);
   if (command === 'clipboard_write') return isClipboardWriteResult(value);
   return false;
+}
+
+function isAppName(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 && !hasControlCharacters(value);
+}
+
+function isWindowId(value: unknown): value is string {
+  return typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(value);
+}
+
+/** A one-field result that may also carry the window's id. */
+function hasOptionalWindowId(value: Record<string, unknown>): boolean {
+  return Object.keys(value).length === 1 || (Object.keys(value).length === 2 && isWindowId(value.windowId));
 }
 
 function validWindowCapture(value: Record<string, unknown>): boolean {

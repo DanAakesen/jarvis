@@ -39,7 +39,7 @@ describe('where a PC command goes', () => {
     const pc = new PcDispatcher({ desktop: app.channel, legacyBridge: () => tray });
 
     const muted = pc.execute(mute, live(), logger);
-    expect(app.frames.at(-1)).toMatchObject({ event: 'pc-command', data: { command: 'media', arguments: { action: 'mute' } } });
+    expect(app.frames.at(-1)).toMatchObject({ event: 'pc-command', data: { command: 'media', arguments: { action: 'mute' }, windowIdentity: true } });
     app.answer({ type: 'result', result: { controlled: true, action: 'mute' } });
     expect(await muted).toEqual({ controlled: true, action: 'mute' });
     expect(tray.execute).not.toHaveBeenCalled();
@@ -101,6 +101,54 @@ describe('the wake word listener in the app', () => {
   });
 });
 
+describe('window identity', () => {
+  const windowId = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
+
+  function setup() {
+    const app = desktopApp(['apps', 'windows']);
+    const tool = createPcModule({ desktop: app.channel }).tools.find((candidate) => candidate.name === 'pc_open')!;
+    const open = (input: Record<string, unknown>) =>
+      tool.execute(input, { log: logger } as unknown as FastifyRequest, live()) as Promise<unknown>;
+    const sent = () => app.frames.at(-1)!.data as { command: string; arguments: Record<string, unknown> };
+    return { app, open, sent };
+  }
+
+  it('does not call an app opened when Windows left it behind, and returns to it by id', async () => {
+    const { app, open, sent } = setup();
+    const opening = open({ target: 'app', value: 'Spotify' });
+    app.answer({ type: 'result', result: { opened: true, app: 'Spotify', foreground: false, windowId } });
+    expect(await opening).toEqual({ launched: true, inFront: false, app: 'Spotify', windowId });
+
+    const returning = open({ target: 'window', value: windowId });
+    expect(sent()).toMatchObject({ command: 'focus_window', arguments: { windowId } });
+    app.answer({ type: 'result', result: { activated: true, windowId } });
+    expect(await returning).toEqual({ activated: true, windowId });
+
+    const byTitle = open({ target: 'window', value: 'Spotify Premium' });
+    expect(sent().arguments).toEqual({ title: 'Spotify Premium' });
+    app.answer({ type: 'result', result: { activated: true } });
+    await byTitle;
+  });
+
+  it('reads window ids from the PC and rejects malformed ones', async () => {
+    const { app } = setup();
+    const pc = new PcDispatcher({ desktop: app.channel });
+    const reading = pc.execute({ name: 'active_window', arguments: {} }, live(), logger);
+    app.answer({ type: 'result', result: { title: 'Notes', windowId } });
+    expect(await reading).toEqual({ title: 'Notes', windowId });
+
+    for (const result of [
+      { opened: true, app: 'Spotify', windowId: '42' },
+      { opened: true, app: 'Spotify', foreground: true },
+      { opened: true, windowId },
+    ]) {
+      const asked = rejection(pc.execute(openSpotify, live(), logger));
+      app.answer({ type: 'result', result });
+      expect(await asked).toBeInstanceOf(ToolFailure);
+    }
+  });
+});
+
 describe('codex_prompt', () => {
   const owner = '11111111-2222-4333-8444-555555555555';
   const request = { log: logger, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
@@ -116,6 +164,15 @@ describe('codex_prompt', () => {
     const { codex, app } = setup();
     expect(await rejection(codex.execute({ prompt: 'What are the key goals for 2026?' }, request, live()) as Promise<unknown>)).toBeInstanceOf(ToolRefusal);
     expect(app.frames).toEqual([]);
+  });
+
+  it('enters no prompt when Codex does not come to the front', async () => {
+    const { codex, app } = setup();
+    const running = rejection(codex.execute({ prompt: 'Summarise the open pull requests in dan/jarvis' }, request, live()) as Promise<unknown>);
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app']));
+    app.answer({ type: 'result', result: { opened: true, app: 'Codex', foreground: false } });
+    expect((await running).message).toBe('Codex did not come to the front; no prompt was entered.');
+    expect(commands(app.frames)).toEqual(['open_app']);
   });
 
   it('opens Codex first for a prompt that passes', async () => {

@@ -15,7 +15,7 @@ import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js'
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { coreModule } from './index.js';
-import { createJevReflexClassifier, startWindowsVoiceFastPath, type ReflexClassifier } from './reflex.js';
+import { createJevReflexClassifier, pcAppTerminal, startWindowsVoiceFastPath, type ReflexClassifier } from './reflex.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
 import type { RegisteredTool } from './tool-registry.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
@@ -1396,6 +1396,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       stop.abort();
       expect((await pending).terminalStatus).not.toBe('completed');
       expect(h.pc.cancelled).toHaveLength(1);
+    });
+
+    it('does not tell Dan an app opened when Windows left it behind', () => {
+      expect(pcAppTerminal('pc_open', 'ok', { launched: true, inFront: false, app: 'Notepad' }))
+        .toEqual({ status: 'unverified', reply: 'Started Notepad, but Windows did not bring it to the front.' });
     });
 
     it('presses nothing once Stop arrives while pc_act is choosing', async () => {
