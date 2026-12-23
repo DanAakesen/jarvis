@@ -15,12 +15,13 @@ const color = {type:["string","null"],pattern:"^#[0-9a-fA-F]{6}$"};
 // The profile shown without an account, when the page runs outside the app.
 const preview: AppearanceProfile = {
   appearance:{theme:"dark"},
-  effective:{ theme:"dark", accent:"#FFB45C", "accent-secondary":"#5F9FF9", gradient:85, frost:60, glass:48, glow:1, radius:24, background:"living-aurora", motion:"full", density:"cosy",
+  effective:{ theme:"dark", accent:"#FFB45C", "accent-secondary":"#5F9FF9", gradient:85, frost:60, glass:48, glow:1, radius:24, background:"living-aurora", backdrop:"dots", "backdrop-color":null, "backdrop-image":null, motion:"full", density:"cosy",
     "app-icon":"orange","card-glow":"primary","card-glow-color":"#FFB45C","background-motion":true,"opening-screen":true,themes:[],"theme-id":null },
   options:{ orbPresets:[["orange","Orange","#FFB45C"],["red","Red","#F66E5D"],["teal","Teal","#14CBA5"],["blue","Blue","#629DFD"]].map(([id,label,primary])=>({id,label,primary})),
     fields:{ theme:{type:"string",enum:["light","dark","system"]},"app-icon":{type:"string",enum:["orange","red","teal","blue"]},accent:color,"accent-secondary":color,
       "card-glow":{type:"string",enum:["primary","secondary","custom"]},"card-glow-color":color,gradient:material,frost:material,glass:material,
       glow:{type:"number",minimum:0,maximum:1},radius:{type:"integer",minimum:0,maximum:48},background:{type:"string",enum:["living-aurora","daylight-studio"]},
+      backdrop:{type:"string",enum:["dots","color","image"]},"backdrop-color":color,"backdrop-image":{type:["string","null"],pattern:"^[0-9a-f]{32}$"},
       motion:{type:"string",enum:["full","calm","reduced"]},density:{type:"string",enum:["compact","cosy","standard","spacious"]},"opening-screen":{type:"boolean"},"background-motion":{type:"boolean"},
       themes:{type:"array"},"theme-id":{type:["string","null"]} }}
 };

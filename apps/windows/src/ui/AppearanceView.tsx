@@ -4,13 +4,15 @@ import { useThemes } from "../design/useThemes";
 import { cleanThemes, lookKeys, lookOf, sameLook, themeChange, themeId, themeInUse, themeList, withTheme, withoutTheme, type Theme } from "../design/themes.mjs";
 import { Check, ArrowCounterClockwise, ArrowsClockwise, Plus, WarningCircle } from "@phosphor-icons/react";
 import type { AppearanceController } from "./useAppearance";
+import { BackdropSettings, BackdropUnavailable } from "./BackdropSettings";
 import { Range, Row, Section, Toggle } from "../settings/parts";
 import { FactoryColours } from "./FactoryColours";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import "../design/settings.css";
 
 const labels:Record<string,string>={accent:"Primary colour","accent-secondary":"Secondary colour", theme:"Display mode","card-glow":"Card glow","card-glow-color":"Custom glow colour",
-  "opening-screen":"Opening screen","background-motion":"Background motion",radius:"Corner radius","theme-id":"Theme"};
+  "opening-screen":"Opening screen","background-motion":"Background motion",radius:"Corner radius","theme-id":"Theme",
+  backdrop:"Backdrop","backdrop-color":"Backdrop colour","backdrop-image":"Backdrop picture"};
 const human=(key:string)=>labels[key] || key.replace(/-/g," ").replace(/^./,x=>x.toUpperCase());
 // One line saying what a setting changes, so nobody has to guess.
 const what:Record<string,string>={
@@ -24,6 +26,7 @@ const what:Record<string,string>={
   motion:"Full: as designed. Calm: slower, and nothing drifts or slides in. Reduced: no animation.",
   "background-motion":"A fine dot grid drifting slowly behind the panels.",
   "opening-screen":"Open Jarvis with the orb before the first page.",
+  backdrop:"Dots is the designed page. A colour or a picture follows you to your other devices.",
 };
 /** The app icon in a theme's colour: the orb at rest, drawn by the same code as the live orb, on the dark tile of the icon. */
 function ThemeIcon({colour, size}: {colour: unknown; size: number}) {
@@ -66,6 +69,8 @@ export function AppearanceView({controller:c,embedded=false}:{controller:Appeara
   const clashes=c.conflicts(changes,c.baseline,profile?.appearance??{});
   const values={...profile?.effective,...changes};
   const fields=profile?.options.fields ?? {};
+  // A server that does not list the three Backdrop fields would refuse them as unknown settings. Its Backdrop controls are shown unavailable, nothing is sent for them and the page stays dots.
+  const backdropOffered=!!(fields.backdrop&&fields["backdrop-color"]&&fields["backdrop-image"]);
   // The theme in use: the one just picked, the one chosen before, or the designed theme whose colour is in use.
   const picked=changes["theme-id"];
   const activeId=typeof picked==="string"?picked:themeInUse(saved,profile?.effective.accent);
@@ -156,7 +161,7 @@ export function AppearanceView({controller:c,embedded=false}:{controller:Appeara
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Reset "+label} title={"Reset "+label} onClick={()=>edit({[key]:null})}><ArrowCounterClockwise/></button></Row>;
   }
   const count=Object.keys(changes).length;
-  const shown=(v:AppearanceValue)=><>{isHex(v)&&<i style={{backgroundColor:v}}/>}{v===null?"Default":String(v)}</>;
+  const shown=(v:AppearanceValue)=><>{isHex(v)&&<i style={{backgroundColor:v}}/>}{v===null?"Default":/^[a-f0-9]{32}$/.test(String(v))?"Picture":String(v)}</>;
   const content=<div className="jv-settings__form jv-appearance-page">
       <div className="jv-settings__body appearance-page">
         {embedded&&<div className="jv-sethead"><h2>Appearance</h2></div>}
@@ -199,6 +204,7 @@ export function AppearanceView({controller:c,embedded=false}:{controller:Appeara
               {["theme","accent","accent-secondary"].map(field)}
             </Section>
             <Section title="Presentation">{["background","motion","background-motion","opening-screen"].map(field)}</Section>
+            {backdropOffered?<BackdropSettings values={{...values,theme:profile.effective.theme}} saved={profile.appearance} changes={changes} edit={edit}/>:<BackdropUnavailable/>}
             <Section title="Density" note={fields.density?"Applied at once. Compact or comfortable follows you to your other devices; the finer step is kept on this PC.":"Kept on this PC and applied at once."}>
               <Row plain label="Rows and padding" help="How tall table rows are and how much room panels leave around their content.">
                 <div className="jv-seg" role="group" aria-label="Density">{densities.map(([id,name])=><button type="button" key={id} aria-pressed={density===id} onClick={()=>void chooseDensity(id)}>{name}</button>)}</div></Row>

@@ -66,6 +66,26 @@ html[data-motion=reduced] .desktop-call > .jv-vbar, html[data-motion=reduced] .d
 html[data-background=daylight-studio] .jv-window-backdrop { background: radial-gradient(110% 70% at 50% 0%, color-mix(in srgb, var(--ink) 7%, transparent), transparent 70%), var(--page); }
 html[data-motion=reduced] .jv-window-backdrop::before { animation: none; }
 @media (prefers-reduced-motion: reduce) { .jv-window-backdrop::before { animation: none; } }
+/* Backdrop in Appearance. A colour or a picture replaces the dot grid, the drifting colour and the darkened corners, so what sits
+   behind the text is only what design/backdrop.mjs worked out to be readable. The colour is already adjusted. A picture is drawn to fill
+   the page without stretching, under a cover of the page colour whose strength follows the picture: strong where it is as bright as
+   the text, none where it is dark enough already. */
+html[data-background] .jv-window-backdrop[data-backdrop=color] { background: var(--jv-backdrop-color, var(--page)); }
+html[data-background] .jv-window-backdrop[data-backdrop=image] { background: var(--page); container-type: size; }
+.jv-window-backdrop[data-backdrop=color]::before, .jv-window-backdrop[data-backdrop=image]::before, .jv-window-backdrop[data-backdrop=color]::after, .jv-window-backdrop[data-backdrop=image]::after { display: none; }
+/* The box has the picture's own proportions (--ar, width over height) and is at least as large as the page in both directions, so the
+   picture fills the page the way `cover` does. The veil is drawn over exactly this box, so each cell of it covers the part of the
+   picture it was measured on. */
+.jv-window-backdrop__cover { position: absolute; left: 50%; top: 50%; width: max(100cqw, calc(100cqh * var(--ar))); height: max(100cqh, calc(100cqw / var(--ar))); transform: translate(-50%, -50%); animation: jv-backdrop-in .45s ease-out both; }
+/* The grey is what the app flattens a transparent picture onto, so a picture with transparency looks as it will once it is stored. */
+.jv-window-backdrop__picture { position: absolute; inset: 0; display: block; width: 100%; height: 100%; background: #808080; }
+/* The veil reaches 1 px past the picture so that a picture box at a fractional position never leaves an edge column of the picture less covered than its text needs. */
+.jv-window-backdrop__veil { position: absolute; inset: -1px; opacity: var(--jv-backdrop-scrim, 1); background: var(--page); }
+/* The measured veil is a small mask scaled smoothly to the box; without it, the uniform cover that is safe for any picture stays. */
+.jv-window-backdrop__veil[data-measured=yes] { opacity: 1; -webkit-mask: var(--jv-backdrop-mask) 0 0 / 100% 100% no-repeat; mask: var(--jv-backdrop-mask) 0 0 / 100% 100% no-repeat; }
+@keyframes jv-backdrop-in { from { opacity: 0; } }
+html[data-motion=reduced] .jv-window-backdrop__cover { animation: none; }
+@media (prefers-reduced-motion: reduce) { .jv-window-backdrop__cover { animation: none; } }
 
 /* Title bar: the app's menus, back and forward, the command palette and the window buttons. */
 .full-chat-app .window-titlebar.jv { background: var(--surface-sunken); border-bottom: 1px solid var(--line); font-size: 12px; line-height: 16px; }
