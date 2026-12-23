@@ -866,7 +866,8 @@ extension View {
 // MARK: - Floating bar
 
 /// The floating bar at the bottom of a page (`.jv-pfl`): 46 pt, round ends, surface-raised letting the page
-/// through and blurred, a strong inset ring and the float shadow. It holds the page's tabs or actions, then a
+/// through and blurred (over a personal backdrop the card's mix instead, `JarvisFloatingFill`), a strong inset ring
+/// and the float shadow. It holds the page's tabs or actions, then a
 /// separator and Search. `isHug` centres a bar that only holds a few items. Search turns the bar into the field.
 struct JarvisFloatingBar<Content: View>: View {
     var isHug = false
