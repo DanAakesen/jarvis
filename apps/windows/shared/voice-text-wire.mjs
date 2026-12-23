@@ -9,10 +9,12 @@
 //               and answers the unknown key with an `invalid` receipt, so the key is never sent without it, and never across a reconnect.
 //               `acceptsVisualFrame:true` says a typed message of this call may carry `visual` below; without it the message is text alone.
 //   view        Live only, while the call is sharing: one JPEG of the already shared track is sampled on Send and uploaded with
-//               `POST /screen/frames {sessionId:<jarvisSessionId>, frame:<base64>, turnId:<clientMessageId>, mode:"handle"}`, which
-//               answers `{frameId, capturedAt, turnId}`. The message then carries `visual:{source, turnId, frameId, capturedAt}`,
-//               exactly those four keys. A retry repeats the same block and uploads nothing. A frame that cannot be uploaded, or
-//               whose share or call changed meanwhile, sends nothing at all, and the typed words stay in the box.
+//               `POST /screen/frames {sessionId:<jarvisSessionId>, frame:<base64>, turnId:<clientMessageId>, mode:"handle",
+//               liveShareId}`, the shareId of the running share's `jarvis.live.share.bound` (live-transport.mjs). It answers
+//               `{frameId, capturedAt, turnId}` with a 32-character frameId, or 409 `share_ended`. The message then carries
+//               `visual:{source, turnId, frameId, capturedAt}`, exactly those four keys. A retry repeats the same block and uploads
+//               nothing. A frame that cannot be uploaded, or whose share or call changed since it was sampled, sends nothing at all,
+//               and the typed words stay in the box.
 //   client      `{type:"jarvis.voice.input_text", clientMessageId:<UUID>, text, windowsOrigin?, windowsTabGrant?, mailSelection?, microphoneSuspended?:true, visual?}`
 //               Up to 4000 UTF-16 units, not blank; the server trims the outer whitespace. The origin, grant and Mail selection
 //               only on the frame that binds the call (the first frame of any kind), with the same meaning as on the first audio.
@@ -64,7 +66,7 @@ export const validView = view => (view?.source === "camera" || view?.source === 
   && typeof view.frame === "string" && view.frame.length <= 1_400_000 && jpeg.test(view.frame);
 /** The message's `visual` block from the server's answer to the frame upload, or null when that answer is not for this message. */
 export function visualRef(source, turnId, answer) {
-  return answer?.turnId === turnId && typeof answer.frameId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(answer.frameId)
+  return answer?.turnId === turnId && typeof answer.frameId === "string" && /^[A-Za-z0-9_-]{32}$/.test(answer.frameId)
     && typeof answer.capturedAt === "string" && Number.isFinite(Date.parse(answer.capturedAt))
     ? { source, turnId, frameId: answer.frameId, capturedAt: answer.capturedAt } : null;
 }

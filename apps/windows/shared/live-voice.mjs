@@ -395,7 +395,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   /** `briefing` is the Home message `{id, revision}` Dan opened the call from, handed to main untouched: main checks it, and the host decides whether it is still the card. */
   async function start(briefing) {
     if (run) return "busy";
-    const mine = latest = run = { stream: null, peer: null, live: false, ready: false, looks: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
+    const mine = latest = run = { stream: null, peer: null, live: false, ready: false, looks: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null, bound: new Map() };
     video?.began?.();
     callbacks.error("");
     callbacks.began?.();
@@ -700,7 +700,10 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     return ask(mine, subject, () => (item.executor === "provider" && !item.kept ? live.stopWork(item.delegationId) : live.stopRetained(item.callId)), item);
   }
 
-  /** `look` reads one frame `{source, frame}` from the page's preview of what is shared. It is asked at once on Send, only when the call takes a view and is sharing; nothing new is captured. */
+  /**
+   * `look` reads one frame `{source, frame}` from the page's preview of what is shared. It is asked at once on Send, only when the call takes a view and is sharing; nothing new is captured.
+   * The frame is stamped with the running share's generation (`live.share.bound`), so main refuses it once that share has ended.
+   */
   async function sendText(clientMessageId, text, look) {
     const mine = run;
     const refused = message => ({ status: "refused", message });
@@ -708,10 +711,15 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     if (mine.between) return refused(refusals.reconnecting);
     if (!mine.ready) return refused(refusals.waiting);
     let view;
+    // A share still being started has no view to take yet, and the words alone would be answered without the view Dan is choosing.
+    const starting = mine.starting;
+    if (look && mine.looks && starting && !starting.ended && !mine.revoked.has(starting.feed.source)) return refused(refusals.view);
     if (look && mine.looks && mine.share?.state === "running") {
       // The preview must be of the very feed this call is sending: a sharing call never sends a message without it unsaid.
       try { if (video?.current() === mine.feed) view = look(); } catch { /* refused below */ }
-      if (view?.source !== mine.share.source) return refused(refusals.view);
+      const generation = mine.bound.get(mine.share.source);
+      if (view?.source !== mine.share.source || generation === undefined) return refused(refusals.view);
+      view = { ...view, generation };
     }
     try {
       const result = await live.sendText(clientMessageId, text, ...(view ? [view] : []));
@@ -777,6 +785,9 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         return;
       case "live.session.ended":
         sessionEnded(mine, event);
+        return;
+      case "live.share.bound":
+        mine.bound.set(event.source, event.generation);
         return;
       // The host withdrew consent for a source: the capture stops at once, and a new call is the only way to share again.
       case "live.share.revoke":

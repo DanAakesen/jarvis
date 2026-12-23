@@ -11,72 +11,97 @@ import { refusals } from "../shared/voice-text-wire.mjs";
 const id = "0F9C2B7A-1111-4222-8333-AABBCCDDEEFF";
 const view = { source: "screen", frame: "/9j/4AAQSkZJRg==" };
 const capturedAt = "2026-01-02T03:04:05.1234567+00:00";
+const frameId = "Fr4me-handle_0123456789abcdefXYZ";
 const tick = () => new Promise(setImmediate);
-const answer = body => ({ json: async () => ({ frameId: "frame-1", capturedAt, turnId: body.turnId }) });
+const answer = body => ({ json: async () => ({ frameId, capturedAt, turnId: body.turnId }) });
+const stamped = (type, epoch, fields) => ({ type, jarvisSessionId: "42", grantId: "grant", epoch, ...fields });
 
 async function typedCall({ acceptsVisualFrame = true, frames = answer } = {}) {
-  const sent = [], uploads = [], timers = [], late = [];
-  let listeners, conversation = 41;
+  const sent = [], uploads = [], timers = [], events = [];
+  let listeners, conversation = 41, epoch = 0;
   const connect = () => {
     const on = listeners = {};
     return { readyState: 1, addEventListener: (type, listener) => { on[type] = listener; }, send: data => sent.push(JSON.parse(data)), close() {} };
   };
   const transport = createLiveTransport({
     origin: "https://jarvis.invalid", owner: async () => ({ token: "t", ownerId: "o" }), connect,
-    emit: event => { if (event.type === "jarvis.voice.input_text.late") late.push(event); },
+    emit: event => events.push(event),
     frames: async (body, signal) => { uploads.push({ body, signal }); return frames(body, signal); },
     receiptWait: 111, after: (ms, run) => { timers.push({ ms, run }); return () => {}; },
   });
   const say = frame => listeners.message({ data: JSON.stringify(frame) });
+  /** Offers and binds the next epoch, as a first call or a reconnect does. */
+  async function ready() {
+    const offered = transport.offer("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", undefined, "screen");
+    say(stamped("jarvis.live.ready", ++epoch, { jarvisSessionId: String(conversation), sdpAnswer: "v=0", video: true }));
+    await offered;
+    say({ type: "jarvis.voice.input_text.ready", maxChars: 4000, ...(acceptsVisualFrame ? { acceptsVisualFrame: true } : {}) });
+  }
+  /** A new call on a new socket. */
   const join = async () => {
     const entered = transport.start();
     await tick();
     say({ type: "jarvis.live.entry", experimental: true, scope: "windows", maxSdpChars: 1000, shares: ["screen"] });
     await entered;
-    const offered = transport.offer("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", undefined, "screen");
-    say({ type: "jarvis.live.ready", jarvisSessionId: String(++conversation), grantId: "grant", epoch: 1, sdpAnswer: "v=0", video: true });
-    await offered;
-    say({ type: "jarvis.voice.input_text.ready", maxChars: 4000, ...(acceptsVisualFrame ? { acceptsVisualFrame: true } : {}) });
+    conversation += 1;
+    epoch = 0;
+    await ready();
   };
+  /** The host binds a share generation; returns what the renderer was told, or undefined when main took none. */
+  function bind(shareId = "share-screen-000001", source = "screen") {
+    const before = events.length;
+    say(stamped("jarvis.live.share.bound", epoch, { jarvisSessionId: String(conversation), source, shareId }));
+    return events.slice(before).find(event => event.type === "live.share.bound");
+  }
   await join();
-  const reconnect = async () => { listeners.close({ code: 1006 }); await join(); };
+  const shared = bind();
+  const sample = { ...view, generation: shared.generation };
   const typed = () => sent.filter(frame => frame.type === "jarvis.voice.input_text");
   const lapse = () => timers.filter(timer => timer.ms === 111).at(-1).run();
+  const reconnect = async () => { listeners.close({ code: 1006 }); await join(); };
   const receipt = (status, extra) => say({ type: "jarvis.voice.input_text.receipt", clientMessageId: id, status, ...extra });
-  return { transport, uploads, typed, lapse, reconnect, receipt, late };
+  const late = () => events.filter(event => event.type === "jarvis.voice.input_text.late");
+  return { transport, uploads, typed, lapse, say, ready, bind, shared, view: sample, reconnect, receipt, late };
 }
 
 test("A server that does not take a view gets the plain message and no upload", async () => {
   const call = await typedCall({ acceptsVisualFrame: false });
-  void call.transport.sendText(id, "What is this?", view);
+  void call.transport.sendText(id, "What is this?", call.view);
   assert.deepEqual(call.typed(), [{ type: "jarvis.voice.input_text", clientMessageId: id, text: "What is this?" }]);
   assert.equal(call.uploads.length, 0);
 });
 
-test("One frame is uploaded for the message, and a retry repeats the same message without another", async () => {
+test("One frame is uploaded for the running share, its receipt settles it, and a retry repeats the message without another", async () => {
   const call = await typedCall();
-  const first = call.transport.sendText(id, "What is this?", view);
+  assert.deepEqual(call.shared, { type: "live.share.bound", source: "screen", generation: call.shared.generation });
+  const first = call.transport.sendText(id, "What is this?", call.view);
   await tick();
-  assert.deepEqual(call.uploads.map(upload => upload.body), [{ sessionId: "42", frame: view.frame, turnId: id, mode: "handle" }]);
-  assert.deepEqual(call.typed()[0].visual, { source: "screen", turnId: id, frameId: "frame-1", capturedAt });
+  assert.deepEqual(call.uploads.map(upload => upload.body), [{ sessionId: "42", frame: view.frame, turnId: id, mode: "handle", liveShareId: "share-screen-000001" }]);
+  assert.deepEqual(call.typed()[0].visual, { source: "screen", turnId: id, frameId, capturedAt });
   call.lapse();
   assert.deepEqual(await first, { status: "unconfirmed" });
-  void call.transport.sendText(id, "What is this?");
+  // Stop and a reconnect later: the retry is the same message with the same handle, so no new picture leaves.
+  void call.transport.share("screen", "stopped");
+  call.say(stamped("jarvis.live.session.ended", 1, { reason: "provider", reconnectable: true, retainedCallIds: [] }));
+  await call.ready();
+  const retry = call.transport.sendText(id, "What is this?");
   await tick();
   assert.deepEqual(call.typed()[1], call.typed()[0]);
   assert.equal(call.uploads.length, 1);
+  call.say({ type: "jarvis.voice.input_text.receipt", clientMessageId: id, status: "accepted", messageId: "7" });
+  assert.deepEqual(await retry, { status: "accepted", messageId: "7" });
 });
 
 test("After a reconnect the same id, words and view go out again, and only 'accepted' settles them", async () => {
   const call = await typedCall();
-  const first = call.transport.sendText(id, "What is this?", view);
+  const first = call.transport.sendText(id, "What is this?", call.view);
   await tick();
   await call.reconnect();
   assert.deepEqual(await first, { status: "unconfirmed" });
 
   // A conflict or a busy call says nothing about whether the first one was stored.
   for (const reason of ["conflict", "busy"]) {
-    const again = call.transport.sendText(id, "What is this?", view);
+    const again = call.transport.sendText(id, "What is this?", call.view);
     await tick();
     call.receipt("rejected", { reason });
     assert.deepEqual(await again, { status: "unconfirmed" }, reason);
@@ -86,45 +111,79 @@ test("After a reconnect the same id, words and view go out again, and only 'acce
   call.lapse();
   await silent;
   call.receipt("rejected", { reason: "conflict" });
-  assert.deepEqual([call.late, call.transport.doubtIds()], [[], [id]]);
+  assert.deepEqual([call.late(), call.transport.doubtIds()], [[], [id]]);
 
   assert.equal(call.typed().length, 4);
   for (const frame of call.typed()) assert.deepEqual(frame, call.typed()[0]);
   assert.equal(call.uploads.length, 1);
 
   call.receipt("accepted", { messageId: "7" });
-  assert.deepEqual([call.late.map(event => event.status), call.transport.doubtIds()], [["accepted"], []]);
+  assert.deepEqual([call.late().map(event => event.status), call.transport.doubtIds()], [["accepted"], []]);
 });
 
 test("A frame the server does not keep sends nothing, and the next press goes through", async () => {
-  for (const bad of [() => Promise.reject(new Error("503")), body => ({ json: async () => ({ frameId: "frame-1", capturedAt, turnId: body.turnId.toLowerCase() }) })]) {
+  const ended = () => ({ json: async () => ({ error: "That share ended", code: "share_ended" }) });
+  const short = body => ({ json: async () => ({ frameId: "frame-1", capturedAt, turnId: body.turnId }) });
+  const otherTurn = body => ({ json: async () => ({ frameId, capturedAt, turnId: body.turnId.toLowerCase() }) });
+  for (const bad of [() => Promise.reject(new Error("503")), ended, short, otherTurn]) {
     let failing = true;
     const call = await typedCall({ frames: body => (failing ? bad(body) : answer(body)) });
-    await assert.rejects(call.transport.sendText(id, "What is this?", view), { message: refusals.view });
-    assert.deepEqual(call.typed(), []);
-    failing = false;
-    void call.transport.sendText(id, "What is this?", view);
+    const refused = assert.rejects(call.transport.sendText(id, "What is this?", call.view), { message: refusals.view });
     await tick();
-    assert.equal(call.typed()[0].visual.frameId, "frame-1");
+    assert.deepEqual(call.typed(), []);
+    await refused;
+    failing = false;
+    void call.transport.sendText(id, "What is this?", call.view);
+    await tick();
+    assert.equal(call.typed()[0].visual.frameId, frameId);
   }
 });
 
-test("Stop sharing and End abandon a frame still uploading, and its message never leaves", async () => {
-  for (const stop of [transport => transport.share("screen", "stopped"), transport => transport.end()]) {
+test("Stop sharing, a restart and End abandon a frame still uploading, and its message never leaves", async () => {
+  const restart = transport => { void transport.share("screen", "stopped"); return transport.share("screen", "started"); };
+  for (const stop of [transport => transport.share("screen", "stopped"), restart, transport => transport.end()]) {
     let release;
     const call = await typedCall({ frames: body => new Promise(resolve => { release = () => resolve(answer(body)); }) });
-    const sending = call.transport.sendText(id, "What is this?", view);
+    const refused = assert.rejects(call.transport.sendText(id, "What is this?", call.view), { message: refusals.view });
     await tick();
     void stop(call.transport);
-    await assert.rejects(sending, { message: refusals.view });
     assert.equal(call.uploads[0].signal.aborted, true);
+    await refused;
     release();
     await tick();
     assert.deepEqual(call.typed(), []);
   }
 });
 
-async function sharingCall({ takesViews = true, send } = {}) {
+test("A frame that arrives after its share ended, or for a source that is not shared, is never uploaded", async () => {
+  const stopped = async call => { void call.transport.share("screen", "stopped"); assert.equal(call.bind(), undefined); };
+  const revoked = async call => { call.say(stamped("jarvis.live.share.revoke", 1, { source: "screen", reason: "settings" })); assert.equal(call.bind(), undefined); };
+  const reconnecting = async call => { call.say(stamped("jarvis.live.session.ended", 1, { reason: "provider", reconnectable: true, retainedCallIds: [] })); await call.ready(); };
+  const restarted = async call => { void call.transport.share("screen", "stopped"); void call.transport.share("screen", "started"); call.bind("share-screen-000002"); };
+  const camera = async call => { call.view.source = "camera"; };
+  for (const [name, change] of Object.entries({ stopped, revoked, reconnecting, restarted, camera })) {
+    const call = await typedCall();
+    await change(call);
+    const refused = assert.rejects(call.transport.sendText(id, "What is this?", call.view), { message: refusals.view }, name);
+    await tick();
+    assert.deepEqual([call.uploads.length, call.typed().length], [0, 0], name);
+    await refused;
+  }
+});
+
+test("A share started again is read under its own generation and handle", async () => {
+  const call = await typedCall();
+  void call.transport.share("screen", "stopped");
+  void call.transport.share("screen", "started");
+  const next = call.bind("share-screen-000002");
+  assert.notEqual(next.generation, call.shared.generation);
+  void call.transport.sendText(id, "What is this?", { ...view, generation: next.generation });
+  await tick();
+  assert.equal(call.uploads[0].body.liveShareId, "share-screen-000002");
+  assert.equal(call.typed()[0].visual.frameId, frameId);
+});
+
+async function sharingCall({ takesViews = true, send, share = async () => ({ status: "applied" }) } = {}) {
   const sent = [], looks = [];
   const feed = { source: "screen", label: "Shared window", stream: {}, stop() {} };
   let current = feed;
@@ -132,7 +191,7 @@ async function sharingCall({ takesViews = true, send } = {}) {
     live: {
       providePeer() {},
       start: async () => ({ status: "started", mode: "live", video: true, share: "screen" }),
-      share: async () => ({ status: "applied" }),
+      share,
       state: async () => ({ mode: "idle" }),
       stop: async () => {},
       settleFromHistory: async () => ({ verdicts: [], answers: [] }),
@@ -140,14 +199,14 @@ async function sharingCall({ takesViews = true, send } = {}) {
     },
     prepareMicrophone: async () => null,
     openMicrophone: async () => ({ getTracks: () => [] }),
-    createPeer: () => ({ close() {} }),
+    createPeer: () => ({ close() {}, attachVideo: async () => {} }),
     video: { current: () => current },
     callbacks: { patch() {}, status() {}, error() {}, ended() {} },
   });
   assert.equal(await control.start(), "live");
   control.receive({ type: "jarvis.voice.input_text.ready", maxChars: 4000, ...(takesViews ? { acceptsVisualFrame: true } : {}) });
   const look = () => { looks.push(1); return view; };
-  return { control, sent, looks, look, switchFeed: () => { current = { ...feed }; } };
+  return { control, sent, looks, look, feed, bind: () => control.receive({ type: "live.share.bound", source: "screen", generation: 3 }), switchFeed: () => { current = { ...feed }; } };
 }
 
 // The main-process wiring, from IPC to the socket: a Live call bound to the surface Dan was on, whose next workspace snapshot has not reached it yet.
@@ -157,7 +216,7 @@ const web = { surface: "browser", tabId: "web-1b2c3d4e-1111-4222-8333-4444555566
 
 function placedCall() {
   const handlers = {}, sent = [], uploads = [], event = {};
-  let listeners, peerResult, conversation = 41, here = app, frames = answer;
+  let listeners, peerResult, conversation = 41, here = app, frames = answer, generation, gate, following = false;
   const say = frame => listeners.message({ data: JSON.stringify(frame) });
   const until = async ready => { for (let turn = 0; turn < 100 && !ready(); turn++) await tick(); assert.ok(ready()); };
   const call = (name, ...args) => handlers[`owner:live-${name}`](event, ...args);
@@ -165,6 +224,7 @@ function placedCall() {
     ipcMain: { handle: (name, run) => { handlers[name] = run; }, on: (name, run) => { peerResult = run; } },
     owns: () => true,
     send: (channel, message) => {
+      if (message.type === "live.share.bound") generation = message.generation;
       if (channel !== "owner:live-peer" || message.op === "close") return;
       queueMicrotask(() => peerResult(event, { id: message.id, ok: true, ...(message.op === "offer" ? { sdp: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n", share: "screen" } : {}) }));
     },
@@ -174,7 +234,7 @@ function placedCall() {
     realtime: { start: async () => {}, stop: async () => {}, sendText: async () => {} },
     frames: async body => { uploads.push(body); return frames(body); },
     windows: {
-      shared: () => undefined, resolve: async () => ({ origin: { sessionId: session, ...here } }), follow: async () => ({ sessionId: session, ...here }),
+      shared: () => undefined, resolve: async () => ({ origin: { sessionId: session, ...here } }), follow: async () => { following = true; await gate; return { sessionId: session, ...here }; },
       place: () => JSON.stringify([here.surface, here.tabId ?? null]), revoke: () => {}, holds: () => false,
     },
     transport: { connect: () => { const on = listeners = {}; return { readyState: 1, addEventListener: (type, listener) => { on[type] = listener; }, send: data => sent.push(JSON.parse(data)), close() {} }; } },
@@ -190,12 +250,16 @@ function placedCall() {
     say({ type: "jarvis.live.ready", jarvisSessionId: String(++conversation), grantId: "grant", epoch: 1, sdpAnswer: "v=0", video: true });
     assert.equal((await started).status, "started");
     say({ type: "jarvis.voice.input_text.ready", maxChars: 4000, acceptsVisualFrame: true });
+    say(stamped("jarvis.live.share.bound", 1, { jarvisSessionId: String(conversation), source: "screen", shareId: "share-screen-000001" }));
   };
   const wire = () => sent.filter(frame => frame.type === "jarvis.live.windows.context" || frame.type === "jarvis.voice.input_text");
   return {
     join, wire, uploads, until,
     typed: () => sent.filter(frame => frame.type === "jarvis.voice.input_text"),
-    send: () => call("text", id, "What is this?", view),
+    send: () => call("text", id, "What is this?", { ...view, generation }),
+    stop: () => call("control", { kind: "share", source: "screen", state: "stopped" }),
+    hold: () => { following = false; let release; gate = new Promise(resolve => { release = resolve; }); return release; },
+    following: () => following,
     go: next => { here = next; },
     upload: next => { frames = next; },
     drop: () => listeners.close({ code: 1006 }),
@@ -211,7 +275,7 @@ test("The host is told the active surface before it gets the typed message and i
   await call.until(() => call.typed().length === 1);
   assert.deepEqual(call.wire().map(frame => frame.type), ["jarvis.live.windows.context", "jarvis.voice.input_text"]);
   assert.deepEqual(call.wire()[0].windowsOrigin, { sessionId: session, ...web });
-  assert.equal(call.typed()[0].visual.frameId, "frame-1");
+  assert.equal(call.typed()[0].visual.frameId, frameId);
 });
 
 test("Moving while the frame uploads sends nothing, and the next press takes a new frame", async () => {
@@ -229,6 +293,24 @@ test("Moving while the frame uploads sends nothing, and the next press takes a n
   void call.send();
   await call.until(() => call.typed().length === 1);
   assert.equal(call.uploads.length, 2);
+});
+
+test("Stop while the host is still being told the place sends nothing, though the frame was already uploaded", async () => {
+  const call = placedCall();
+  await call.join();
+  const release = call.hold();
+  call.go(web);
+  const sending = call.send();
+  sending.catch(() => {});
+  await call.until(() => call.uploads.length === 1 && call.following());
+  await tick();
+  void call.stop();
+  await tick();
+  release();
+  await tick();
+  await tick();
+  assert.deepEqual(call.typed(), []);
+  await assert.rejects(sending, { message: refusals.reconnecting });
 });
 
 test("A retry in a later call goes only from the surface it was first sent from, verbatim", async () => {
@@ -256,8 +338,9 @@ test("A retry in a later call goes only from the surface it was first sent from,
 
 test("The preview is read once on Send, and only while the call takes a view and shares that feed", async () => {
   const taking = await sharingCall();
+  taking.bind();
   await taking.control.sendText(id, "What is this?", taking.look);
-  assert.deepEqual([taking.sent, taking.looks.length], [[[id, "What is this?", view]], 1]);
+  assert.deepEqual([taking.sent, taking.looks.length], [[[id, "What is this?", { ...view, generation: 3 }]], 1]);
   await taking.control.stopVideo();
   await taking.control.sendText(id, "And now?", taking.look);
   assert.deepEqual([taking.sent.at(-1), taking.looks.length], [[id, "And now?"], 1]);
@@ -292,9 +375,29 @@ test("A Live press keeps its id after the call, a Realtime one only on its own c
 
 test("A sharing call whose view cannot be read says so and sends nothing", async () => {
   const notReady = () => { throw new Error("Wait for the preview or stop sharing."); };
-  for (const [name, prepare] of [["preview not ready", call => [call, notReady]], ["another feed selected", call => { call.switchFeed(); return [call, call.look]; }]]) {
-    const [call, look] = prepare(await sharingCall());
+  const cases = [
+    ["preview not ready", call => { call.bind(); return notReady; }],
+    ["another feed selected", call => { call.bind(); call.switchFeed(); return call.look; }],
+    ["share not bound by the host yet", call => call.look],
+  ];
+  for (const [name, prepare] of cases) {
+    const call = await sharingCall();
+    const look = prepare(call);
     assert.deepEqual(await call.control.sendText(id, "What is this?", look), { status: "refused", message: refusals.view }, name);
     assert.deepEqual(call.sent, [], name);
   }
+});
+
+test("A question typed while a share is still starting keeps the draft instead of going without the view", async () => {
+  let applied;
+  const call = await sharingCall({ share: (source, state) => (state === "started" ? new Promise(resolve => { applied = () => resolve({ status: "applied" }); }) : Promise.resolve({ status: "applied" })) });
+  call.bind();
+  await call.control.stopVideo();
+  const starting = call.control.startVideo(call.feed);
+  assert.deepEqual(await call.control.sendText(id, "What is this?", call.look), { status: "refused", message: refusals.view });
+  assert.deepEqual([call.sent, call.looks.length], [[], 0]);
+  applied();
+  await starting;
+  await call.control.sendText(id, "What is this?", call.look);
+  assert.equal(call.sent[0][2].generation, 3);
 });

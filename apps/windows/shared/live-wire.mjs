@@ -49,6 +49,8 @@ export const liveTypes = Object.freeze({
   workFinished: "jarvis.live.work.finished",
   workEffect: "jarvis.live.work.effect",
   shareRevoke: "jarvis.live.share.revoke",
+  // The server's handle for one running share (backend `9a8943c95`); a typed message's frame upload names it.
+  shareBound: "jarvis.live.share.bound",
   windowsUnshare: "jarvis.live.windows.unshare",
   windowsUnshared: "jarvis.live.windows.unshared",
   windowsContext: "jarvis.live.windows.context",
@@ -210,6 +212,10 @@ export function validBroker(frame) {
     case liveTypes.shareRevoke:
       return ["camera", "screen"].includes(frame.source) && typeof frame.reason === "string" && frame.reason.length <= 64
         ? { type: frame.type, binding, source: frame.source, reason: frame.reason } : null;
+    case liveTypes.shareBound:
+      // Main keeps the handle; it is never forwarded by `publicEvent`.
+      return ["camera", "screen"].includes(frame.source) && typeof frame.shareId === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(frame.shareId)
+        ? { type: frame.type, binding, source: frame.source, shareId: frame.shareId } : null;
     default:
       return null;
   }

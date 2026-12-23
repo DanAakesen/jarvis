@@ -298,12 +298,15 @@ takes one frame per spoken request, a sent message takes one frame, and a Live c
 takes the track itself. Windows can show its capture indicator while sharing.
 A message typed during a sharing Live call also carries one frame of the preview, when
 the server offers `acceptsVisualFrame`: it is read on Send, uploaded once to
-`/screen/frames` and referenced by the message. A retry of any unconfirmed Live message,
-with or without a view, also in a later call, repeats the same id, words and reference and
-uploads nothing. After a
-reconnect only an accepted receipt or History settles it, never a new id. The held
-reference lives in memory, so a restarted app sends the words as a new message.
-If the preview cannot be read or the upload fails, nothing is sent and the draft stays
+`/screen/frames` and referenced by the message. The frame is uploaded only for the share
+the server bound (`jarvis.live.share.bound`) that is still running, so one read before
+Stop, a withdrawal, a restart, a reconnect or End never leaves this PC, even if it
+reaches the app late. A retry of any unconfirmed Live message, with or without a view,
+also in a later call, repeats the same id, words and reference and uploads nothing. After
+a reconnect only an accepted receipt or History settles it, never a new id. The held
+reference lives in memory, so a restarted app sends the words as a new message. If the
+share is not ready yet, the preview cannot be read or the upload fails, nothing is sent
+and the draft stays
 under "View not included"; **Stop sharing** then lets Send go without the view. A server
 without the capability gets the plain message. In a call that began with an origin, the
 message goes only while the host holds the surface or tab that was active at Send: main
