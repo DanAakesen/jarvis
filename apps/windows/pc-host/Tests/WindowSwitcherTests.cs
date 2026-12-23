@@ -1366,36 +1366,56 @@ public sealed class WindowSwitcherTests
         }
     }
 
-    [Fact]
-    public async Task OpenInEditor_NeverTakesAFileThatExtendsTheName()
+    // None of these files exist: only the title can tell them apart.
+    [Theory]
+    [InlineData(@"C:\Repo\jarvis\README.md", @"C:\Repo\jarvis\README.md - backup.md - jarvis - Visual Studio Code")]
+    [InlineData(@"C:\Repo\jarvis\README.md", @"C:\Repo\jarvis\README.md - backup.md - Visual Studio Code")]
+    [InlineData(@"C:\Repo\jarvis\README.md", @"● C:\Repo\jarvis\README.md - backup.md")]
+    [InlineData(@"C:\Repo\jarvis", @"a.cs - C:\Repo\jarvis - backup - Visual Studio Code")]
+    // A folder called "jarvis - Repo", not the folder jarvis inside Repo.
+    [InlineData(@"C:\Repo\jarvis", @"a.cs - C:\Repo\jarvis - Repo - Visual Studio Code")]
+    [InlineData(@"C:\Repo\jarvis", @"C:\Repo\jarvis\README.md - jarvis - Visual Studio Code")]
+    public async Task OpenInEditor_NeverTakesAPathThatOnlyStartsTheName(string path, string title)
     {
-        var folder = Directory.CreateTempSubdirectory("pc-host-");
-        try
+        var (result, _) = await OpenInEditor(path,
+            () => _desktop.Foreground = _desktop.Add(2, title, "code"));
+
+        Assert.Equal(Unverified, result);
+    }
+
+    [Theory]
+    [InlineData(@"C:\Repo\jarvis\README.md", @"C:\Repo\jarvis\README.md - Visual Studio Code")]
+    [InlineData(@"C:\Repo\jarvis\README.md", @"● C:\Repo\jarvis\README.md - Repo - Visual Studio Code")]
+    [InlineData(@"C:\Repo\jarvis\README.md",
+        @"C:\Repo\jarvis\README.md - C:\Repo\jarvis - Visual Studio Code [Administrator]")]
+    [InlineData(@"C:\Repo\jarvis", @"C:\Repo\jarvis\README.md - C:\Repo\jarvis - Visual Studio Code")]
+    [InlineData(@"C:\Repo\jarvis", @"C:\Repo\jarvis - Visual Studio Code")]
+    public async Task OpenInEditor_ConfirmsTheTitlesVsCodeWrites(string path, string title)
+    {
+        var (result, _) = await OpenInEditor(path,
+            () => _desktop.Foreground = _desktop.Add(2, title, "code"));
+
+        Assert.StartsWith("""{"opened":true,"windowId":""", result);
+    }
+
+    // VS Code opens a file in its last window, whatever folder that has.
+    [Theory]
+    [InlineData(@"C:\Repo\notes\todo.md - notes - Visual Studio Code", true)]
+    // No document inside "notes", so it could as well be a part of the file's name.
+    [InlineData("todo.md - notes - Visual Studio Code", false)]
+    [InlineData(@"C:\Repo\jarvis\todo.md - notes - Visual Studio Code", false)]
+    public async Task OpenInEditor_TakesAnotherFolderOnlyWhenTheWindowWasShownToHaveIt(string before, bool opened)
+    {
+        const string path = @"C:\Repo\jarvis\README.md";
+        var editor = _desktop.Add(2, before, "code");
+
+        var (result, _) = await OpenInEditor(path, () =>
         {
-            var path = Path.Combine(folder.FullName, "README.md");
-            File.WriteAllText(path, "");
-            File.WriteAllText(path + " - backup.md", "");
-            var title = path + " - jarvis - Visual Studio Code";
-            var backup = path + " - backup.md - jarvis - Visual Studio Code";
-            var editor = _desktop.Add(2, backup, "code");
+            _desktop.Foreground = editor;
+            _desktop.Rename(editor, path + " - notes - Visual Studio Code");
+        });
 
-            var (result, _) = await OpenInEditor(path, () => _desktop.Foreground = editor);
-            Assert.Equal(Unverified, result);
-
-            (result, _) = await OpenInEditor(path, () => _desktop.Rename(editor, title));
-            var windowId = JsonDocument.Parse(result).RootElement.GetProperty("windowId").GetString()!;
-            _desktop.Rename(editor, "● " + title);
-            Assert.NotNull(_switcher.FindById(windowId));
-
-            // The other tab counts for nothing, also when its file was not there to be seen at the open.
-            File.Delete(path + " - backup.md");
-            _desktop.Rename(editor, backup);
-            Assert.Null(_switcher.FindById(windowId));
-        }
-        finally
-        {
-            folder.Delete(true);
-        }
+        Assert.Equal(opened, result != Unverified);
     }
 
     [Fact]
@@ -1594,7 +1614,8 @@ public sealed class WindowSwitcherTests
         string path, Action launch, bool windowIdentity = true, WindowSwitcher? switcher = null)
     {
         var started = _desktop.Now;
-        var result = await WindowsCommandExecutor.OpenInEditorAsync(switcher ?? _switcher, path, windowIdentity, () =>
+        var result = await WindowsCommandExecutor.OpenInEditorAsync(
+            switcher ?? _switcher, path, Path.HasExtension(path), windowIdentity, () =>
         {
             launch();
             return Task.CompletedTask;

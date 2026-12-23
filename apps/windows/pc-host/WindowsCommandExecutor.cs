@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Jarvis.PcHost.Core;
 
@@ -500,7 +501,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         (appId.Contains("_crx_", StringComparison.OrdinalIgnoreCase) || appId.Length > process.Length &&
             appId.StartsWith(process, StringComparison.OrdinalIgnoreCase) && appId[process.Length] != '.');
 
-    // A VS Code window with this folder, file or path as a whole part of its title.
+    // A VS Code window with this folder or file name as a whole part of its title.
     private static Func<DesktopWindow, bool> CodeWindowNaming(string name)
     {
         var segment = $" - {name} - ";
@@ -508,20 +509,53 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             $" - {window.Title.TrimStart('●', ' ')} - ".Contains(segment, StringComparison.OrdinalIgnoreCase);
     }
 
-    // A VS Code window showing exactly this path. A file or folder beside it can be called "<name> - …", and its
-    // title then carries this path as a part too.
-    private static Func<DesktopWindow, bool> CodeWindowShowing(string path)
+    // What a VS Code title says before the app's own name.
+    private static string CodeTitleBody(string title) =>
+        CodeAppName.Replace(title.TrimStart('●', ' '), string.Empty);
+
+    private static readonly Regex CodeAppName = new(
+        @" - Visual Studio Code(?: \[[^\]]+\])?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    // The folders above this path, as ${rootPath} and ${rootName} write them.
+    private static IEnumerable<string> FoldersAbove(string path)
     {
-        var folder = Path.GetDirectoryName(path);
-        var prefix = Path.GetFileName(path) + " - ";
-        var longer = Directory.Exists(folder)
-            ? Directory.EnumerateFileSystemEntries(folder)
-                .Where(entry => Path.GetFileName(entry).StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                .ToArray()
-            : [];
-        var names = CodeWindowNaming(path);
-        return window => names(window) &&
-            !longer.Any(other => window.Title.Contains(other, StringComparison.OrdinalIgnoreCase));
+        for (var folder = Path.GetDirectoryName(path); folder is not null; folder = Path.GetDirectoryName(folder))
+        {
+            yield return folder;
+            if (Path.GetFileName(folder) is { Length: > 0 } name) yield return name;
+        }
+    }
+
+    // A window showing a document inside the folder its title names after it has that folder open.
+    private static string? CodeFolderShown(string title)
+    {
+        var body = CodeTitleBody(title);
+        var split = body.LastIndexOf(" - ", StringComparison.Ordinal);
+        if (split < 0) return null;
+        var (document, folder) = (body[..split], body[(split + 3)..]);
+        return Path.IsPathFullyQualified(document) &&
+            FoldersAbove(document).Contains(folder, StringComparer.OrdinalIgnoreCase) ? folder : null;
+    }
+
+    // A VS Code window showing exactly this path. A title joins its parts with " - ", which a name may hold too
+    // ("README.md - backup.md"), so only what is known to follow the path counts: nothing, or for a file a folder
+    // the window has open. The start needs no such care, because no name holds a drive's colon.
+    private static Func<DesktopWindow, bool> CodeWindowShowing(
+        string path, bool file, IReadOnlyDictionary<WindowIdentity, string> open)
+    {
+        var above = file ? FoldersAbove(path).ToHashSet(StringComparer.OrdinalIgnoreCase) : [];
+        return window =>
+        {
+            if (window.ProcessName != "code") return false;
+            var body = CodeTitleBody(window.Title);
+            var at = body.LastIndexOf(path, StringComparison.OrdinalIgnoreCase);
+            if (at < 0 || at > 0 && !body[..at].EndsWith(" - ", StringComparison.Ordinal)) return false;
+            var after = body[(at + path.Length)..];
+            if (after.Length == 0) return true;
+            if (!file || !after.StartsWith(" - ", StringComparison.Ordinal)) return false;
+            return above.Contains(after[3..]) || open.TryGetValue(window.Identity, out var folder) &&
+                after[3..].Equals(folder, StringComparison.OrdinalIgnoreCase);
+        };
     }
 
     private static DesktopWindow? OnlyOne(IEnumerable<DesktopWindow> windows) =>
@@ -920,7 +954,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var start = new ProcessStartInfo(code) { UseShellExecute = false };
         start.ArgumentList.Add(fullPath);
         InvalidateSnapshots();
-        return await OpenInEditorAsync(_switcher, fullPath, windowIdentity, () =>
+        return await OpenInEditorAsync(_switcher, fullPath, expectFile, windowIdentity, () =>
         {
             using var process = Process.Start(start);
             // Best-effort as for open_app; the confirmed window decides the result.
@@ -931,13 +965,17 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     // "opened" needs a VS Code title carrying the whole path. The default titles carry only the leaf name, which a
     // namesake shares, so they report no more than the launch.
-    internal static async Task<object> OpenInEditorAsync(WindowSwitcher switcher, string fullPath,
+    internal static async Task<object> OpenInEditorAsync(WindowSwitcher switcher, string fullPath, bool file,
         bool windowIdentity, Func<Task> launch, CancellationToken cancellationToken)
     {
         var path = Path.TrimEndingDirectorySeparator(fullPath);
-        var proves = CodeWindowShowing(path);
         var names = CodeWindowNaming(Path.GetFileName(path));
         var editors = switcher.Find(window => window.ProcessName == "code");
+        // Read before the launch, while the windows still show the documents that prove their folders.
+        var folders = editors.Select(window => (window.Identity, Folder: CodeFolderShown(window.Title)))
+            .Where(window => window.Folder is not null)
+            .ToDictionary(window => window.Identity, window => window.Folder!);
+        var proves = CodeWindowShowing(path, file, folders);
         var namesakes = editors.Where(names).Select(window => window.Identity).ToHashSet();
         var result = await switcher.OpenAsync(
             window => proves(window) || names(window),
