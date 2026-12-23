@@ -42,6 +42,7 @@ import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToo
 import { scrollMotionAtCue } from '../core/reflex.js';
 import { createVoiceCorrections } from './correction.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
+import { handOffToPi } from './tool-policy.js';
 import { createVoiceHistory, VOICE_PROACTIVE_CONTEXT_MS } from './voice-context.js';
 import {
   buildRealtimeSessionMutableUpdate,
@@ -185,7 +186,12 @@ interface PendingToolCallSlot {
   dispatched: boolean;
   effectSent: boolean;
   settled: boolean;
+  /** A control call that went on to PI. From then on it is a lookup: announced, stoppable and not cut by talking over Jarvis. */
+  handedToPi?: boolean;
 }
+
+const isLookupSlot = (slot: PendingToolCallSlot): boolean =>
+  slot.entry.name === VOICE_TOOL_ASK_JARVIS || slot.handedToPi === true;
 
 interface ActiveToolBatch {
   readonly responseId: string;
@@ -850,6 +856,7 @@ function registerVoiceRoute(
     const syncRealtimeSessionConfig = (force = false): void => {
       if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
       const windowsControlAvailable = Boolean(windowsOrigin);
+      const pcAppsAvailable = windowsOrigin !== undefined && app.workspaceCommands.desktopPc.opensAppsFor(windowsOrigin);
       const boundUiSession = getActiveUiNavSession();
       const uiNavigationAvailable = Boolean(boundUiSession);
       const uiNavigationCapabilities = boundUiSession
@@ -871,7 +878,7 @@ function registerVoiceRoute(
       const greetingKey = startupGreetingNote
         ? `${startupGreetingNote.completed ? 'done' : 'cut'}:${startupGreetingNote.sources.join(',')}`
         : 'nogreet';
-      const key = `${requireBriefingTurn}:${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}:${greetingKey}`;
+      const key = `${requireBriefingTurn}:${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}${pcAppsAvailable ? '+apps' : ''}:${uiCapKey}:${proactiveRevision}:${greetingKey}`;
       if (!force && key === lastSessionConfigKey) return;
       lastSessionConfigKey = key;
       const options = {
@@ -879,6 +886,7 @@ function registerVoiceRoute(
         carPlay,
         requireBriefingTurn,
         windowsControlAvailable,
+        pcAppsAvailable,
         uiNavigationAvailable,
         ...(uiNavigationCapabilities ? { uiNavigationCapabilities } : {}),
         voiceSettings: toRealtimeVoiceSettings(resolvedVoiceSettings.effective),
@@ -1819,16 +1827,20 @@ function registerVoiceRoute(
         ...(origin.tabId ? { tabId: origin.tabId } : {}),
       });
       if (!bound.grant) return stripGrant(bound);
+      // A share that ends before or during the request leaves it no Windows access, as in Chat and Live, never the
+      // access an unshared request has.
+      const startingGrant = bound.grant;
+      const held = () => !app.workspaceCommands.windowsBrowser.isRevoked(startingGrant);
       const live = windowsOrigin;
       if (!live || live.ownerId !== bound.ownerId || live.clientId !== bound.clientId) {
-        return stripGrant(bound);
+        return { ...stripGrant(bound), held };
       }
       const boundGrantValid =
         live.grant === bound.grant &&
         live.surface === bound.surface &&
         live.tabId === bound.tabId &&
-        !app.workspaceCommands.windowsBrowser.isRevoked(bound.grant);
-      return boundGrantValid ? bound : stripGrant(bound);
+        held();
+      return { ...(boundGrantValid ? bound : stripGrant(bound)), held };
     };
 
     const wakeTranscriptionWaiters = (group: InputGroup) => {
@@ -2056,7 +2068,7 @@ function registerVoiceRoute(
     // can still be doing. A control that acts on the screen is tied to what Dan was looking at when he spoke, and a request
     // still waiting for its transcript was never confirmed, so both stop when he talks over Jarvis.
     const survivesPlaybackInterrupt = (batch: ActiveToolBatch): boolean =>
-      batch.slots.some(slot => slot.dispatched && slot.entry.name === VOICE_TOOL_ASK_JARVIS);
+      batch.slots.some(slot => slot.dispatched && isLookupSlot(slot));
 
     // Work Dan can interrupt by speaking or typing: what is playing, queued or being created, and any control batch. A lookup or
     // draft is not part of it.
@@ -2591,7 +2603,7 @@ function registerVoiceRoute(
     const publishWork = (): void => {
       if (!workStopAllowed || !providerReady || controller.signal.aborted || !termination.isActive) return;
       const work = [...activeToolBatches].flatMap(batch => batch.slots
-        .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS && !slot.settled)
+        .filter(slot => isLookupSlot(slot) && !slot.settled)
         .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId })));
       const signature = JSON.stringify(work);
       if (signature === announcedWork) return;
@@ -2605,7 +2617,7 @@ function registerVoiceRoute(
       activeToolBatches.delete(batch);
       if (batch.slots.some(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS)) windowsControlTiming.supersedeActive();
       for (const slot of batch.slots) {
-        if (slot.entry.name === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(slot.entry.callId);
+        if (isLookupSlot(slot)) piTurns.cancel(slot.entry.callId);
       }
       settleSupersededToolBatch(batch);
       publishWork();
@@ -2626,7 +2638,7 @@ function registerVoiceRoute(
           (target.responseId === undefined || (batch.responseId === target.responseId && (slot.entry.responseId ?? batch.responseId) === target.responseId)) &&
           (target.delegationId === undefined || slot.entry.callId === target.delegationId));
       const matches = (batch: ActiveToolBatch): boolean =>
-        batch.slots.some(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS && names(batch, slot));
+        batch.slots.some(slot => isLookupSlot(slot) && names(batch, slot));
       const stopped = new Set<ActiveToolBatch>();
       for (const batch of [...activeToolBatches]) {
         if (!matches(batch)) continue;
@@ -2644,7 +2656,7 @@ function registerVoiceRoute(
 
     const activeWork = (): VoiceWorkTarget[] =>
       [...new Set([...activeToolBatches, ...owedResumes])].flatMap(batch => batch.slots
-        .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS)
+        .filter(isLookupSlot)
         .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId, delegationId: slot.entry.callId })));
 
     /**
@@ -2765,7 +2777,7 @@ function registerVoiceRoute(
       return saved();
     };
 
-    const toolExecutor = createVoiceToolExecutor({
+    const toolExecutor = handOffToPi(createVoiceToolExecutor({
       app,
       request,
       log,
@@ -2785,7 +2797,7 @@ function registerVoiceRoute(
       refreshProactiveContext,
       formatVoiceConversationContext,
       voiceConversationMessageIds,
-    });
+    }));
 
     const runCompletedToolBatch = async (
       batch: ActiveToolBatch,
@@ -2876,15 +2888,17 @@ function registerVoiceRoute(
         // The identity this slot was issued under. A Realtime call carries its call id and response id and no outer delegation id.
         const issuedIdentity = voiceToolIdentity({ callId: call.callId, responseId: call.responseId ?? batch.responseId });
         // The lookup is held while it runs, with the Mail selection it started with: a typed correction is checked against it.
-        const untrackCorrections = call.name === VOICE_TOOL_ASK_JARVIS
-          ? corrections.track({
+        let untrackCorrections: (() => void) | undefined;
+        const trackCorrections = (): void => {
+          untrackCorrections = corrections.track({
             rootMessageId: message.id,
             callId: call.callId,
             responseId: batch.responseId,
             sessionId: message.sessionId,
             mail: ownerGroup.mail,
-          })
-          : undefined;
+          });
+        };
+        if (call.name === VOICE_TOOL_ASK_JARVIS) trackCorrections();
         const settlement = await toolExecutor.execute({
           request: {
             tool: call.name,
@@ -2906,6 +2920,11 @@ function registerVoiceRoute(
             slot.effectSent = true;
             if (call.name === VOICE_TOOL_ASK_JARVIS || call.name === VOICE_TOOL_CONTROL_WINDOWS) ownerGroup.ranRequest = call.requestText ?? '';
             maiCounters.dispatches += 1;
+          },
+          handedToPi: () => {
+            slot.handedToPi = true;
+            trackCorrections();
+            publishWork();
           },
           ...(briefing ? {
             resolveBriefing: async (captureSignal: AbortSignal) => {
@@ -3984,8 +4003,8 @@ function registerVoiceRoute(
     /**
      * A later Windows context for this call (#2553): what Dan now shares or looks at, sent on share, unshare and surface or
      * tab change once the first audio bound the call to a Windows app. Context changes apply to the next utterance; an
-     * in-flight utterance keeps its starting surface and tab and only revalidates its starting grant at dispatch so
-     * revoked, dropped, or replaced grants are never used. A grant it drops, replaces or that comes with a refused update
+     * in-flight utterance keeps its starting surface and tab, and loses all Windows access once its starting grant is
+     * revoked, dropped or replaced. A grant it drops, replaces or that comes with a refused update
      * is revoked at once, also for reads and actions already waiting under it. A duplicate, reordered or early update
      * changes nothing, and none of it ever reaches the audio provider, a model or a log.
      */
@@ -4017,8 +4036,8 @@ function registerVoiceRoute(
         mail = undefined;
         revokeWindowsGrant(current.grant);
         if (isWindowsClientId(grant)) revokeWindowsGrant(grant);
-        windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface,
-          ...(current.tabId ? { tabId: current.tabId } : {}) };
+        // Dan may have moved on, so no tab from before is kept; the next words never act on the old one.
+        windowsOrigin = { clientId: current.clientId, ownerId: current.ownerId, surface: current.surface };
         answer(false, 'refused');
         return;
       }

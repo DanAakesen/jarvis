@@ -25,6 +25,8 @@ export function withConfirmationTurn<T>(
   return confirmationTurnContext.run(messageId, action);
 }
 
+export const currentConfirmationTurn = (): string | undefined => confirmationTurnContext.getStore();
+
 export function withPhoneConfirmationSession<T>(
   sessionId: string,
   action: () => Promise<T>,

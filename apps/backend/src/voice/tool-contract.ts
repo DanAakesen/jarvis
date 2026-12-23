@@ -1,3 +1,4 @@
+import type { VisualContext } from '../core/visual-context.js';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
@@ -76,6 +77,11 @@ export interface VoiceToolRequest extends VoiceToolIdentity {
   readonly turnId: string;
   /** Dan's own final words, never the model's paraphrase and never partial text. */
   readonly text: string;
+  /**
+   * Set by an adapter whose `text` can end before Dan's sentence does (GPT-Live's transcript up to the delegation). Read once, as
+   * a handed-off control request reaches PI: the sentence with what he has said since, or nothing when there is no more.
+   */
+  readonly wholeWords?: () => string | undefined;
   /** The stored owner message of this utterance. */
   readonly messageId: string;
   readonly sessionId: string;
@@ -109,6 +115,8 @@ export interface VoiceToolRun {
   isCurrent(): boolean;
   /** Called exactly where an effect may first exist, so an interruption after it is reported as uncertain, never as "not started". */
   dispatched(): void;
+  /** A control call is going on to PI, so the host may treat it as a lookup from here: stoppable and not cut by talking over Jarvis. */
+  handedToPi?(): void;
   /** PI's words before its first tool, for a host that can say them while the work runs. Never part of the answer. */
   progress?(note: string): void;
   /**
@@ -116,6 +124,16 @@ export interface VoiceToolRun {
    * Resolves the turn's briefing, or 'abandon' when the adapter has ended the turn itself.
    */
   resolveBriefing?(signal: AbortSignal): Promise<BriefingTurn | 'abandon'>;
+  /**
+   * The picture Dan's typed turn was sent with (Live), already captured. It replaces the host's own screen capture for this turn and
+   * resolves to an explicit unavailable context, never to a different frame.
+   */
+  resolveVisual?(signal: AbortSignal): Promise<VisualContext>;
+  /**
+   * Asked as that picture is handed to the Jarvis turn: what may still be handed, which is unavailable once its share has ended
+   * or when the caller withholds it.
+   */
+  confirmVisual?(context: VisualContext, withheld?: boolean): VisualContext;
 }
 
 export type VoiceToolOutput = Readonly<Record<string, unknown>>;
@@ -128,12 +146,16 @@ export interface VoiceToolOutputSettlement {
   readonly output: VoiceToolOutput;
   /** A visual on Dan's screen was the whole answer, so the model has nothing to say. */
   readonly visualAnswer: boolean;
+  /** Set only on a control call that did nothing and is owed to PI; `handOffToPi` consumes it, so no adapter sends it. */
+  readonly handOff?: typeof VOICE_TOOL_ASK_JARVIS;
 }
 
 export type VoiceToolSettlement = VoiceToolOutputSettlement | { readonly kind: 'abandoned' };
 
 export interface VoiceToolExecutor {
   execute(run: VoiceToolRun): Promise<VoiceToolSettlement>;
+  /** Told of a request before a lane makes it wait, so it keeps its place and what it was said about. */
+  arrive?(run: VoiceToolRun): void;
 }
 
 export type VoiceToolRefusal = 'invalid_arguments' | 'unsupported_tool';

@@ -1899,6 +1899,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       grant = activation.grant;
       // The owner's own words decide the language of a result told from its receipt; the model's text, when there is any, always wins.
       grant.language = ownerLanguage;
+      if (input.pcTurn) grant.pcTurn = input.pcTurn;
       if (input.onToolActivity) grant.onToolRun = toolRun;
       if (input.onWriteReceipts) {
         const notifyWriteReceipts = input.onWriteReceipts;
