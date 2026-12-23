@@ -76,6 +76,44 @@ export function homeHealthFromProgress(
   };
 }
 
+/** The part of the Health service's weekly assessment that Home uses. */
+export type HomeHealthWeek = {
+  facts: readonly { key: string; text: string; change: number | null }[];
+};
+
+// The smallest week-on-week change worth a line on Home. The full comparison is on the Health page.
+const notable: Record<string, number> = {
+  fatMass: 0.5, leanBodyMass: 0.5, muscleMass: 0.5, weight: 0.5,
+  activeKcal: 100, protein: 15, steps: 1_000, sleep: 0.5, gymSessions: 1, runs: 1,
+};
+
+function changesFromWeek({ facts }: HomeHealthWeek): NonNullable<HomeHealth['changes']> {
+  return facts
+    // No change means nothing to compare. A count of zero may only mean nothing was logged.
+    .filter(({ key, text, change }) => change !== null && Math.abs(change) >= (notable[key] ?? Infinity) &&
+      !text.startsWith('0 '))
+    .slice(0, 2)
+    .map(({ key, text }) => ({ key: key.toLowerCase(), source: key === 'protein' ? 'nutrition' : 'health', text }));
+}
+
+export type HomeHealthReader = {
+  read(query: { period: 'day' }, signal: AbortSignal): Promise<HomeHealthProgress>;
+  weeklyAssessment(signal: AbortSignal): Promise<HomeHealthWeek>;
+};
+
+/** Home's health port over the Health service. Today's figures do not wait for, or fail with, the weekly read. */
+export function homeHealthSource(reader: HomeHealthReader) {
+  return async (signal: AbortSignal): Promise<HomeHealth> => {
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
+    const late = new Promise<null>(resolve => bounded.addEventListener('abort', () => resolve(null), { once: true }));
+    const [day, week] = await Promise.all([
+      reader.read({ period: 'day' }, signal),
+      Promise.race([reader.weeklyAssessment(bounded), late]).catch(() => null),
+    ]);
+    return { ...homeHealthFromProgress(day), changes: week ? changesFromWeek(week) : null };
+  };
+}
+
 // The first one present leads. Headlines and highlights carry no numbers, because a Lock Screen shows them.
 const leads = [
   ['calories', "Today's calorie budget", 'calorie budget'],

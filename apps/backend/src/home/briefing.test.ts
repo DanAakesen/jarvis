@@ -12,7 +12,7 @@ import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createMemoryPiSituationStore, createPiSituationService, type PiSituationService } from '../pi/situation.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
 import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './briefing.js';
-import { homeHealthFromProgress, type HomeHealth, type HomeHealthProgress } from './health.js';
+import { homeHealthFromProgress, homeHealthSource, type HomeHealth, type HomeHealthProgress } from './health.js';
 import type { ProactiveSettings } from '../proactive/types.js';
 import { homeBriefingInstructionLimit } from './instructions.js';
 
@@ -656,6 +656,32 @@ describe('observed source text', () => {
       sleep: { date: '2026-07-14', minutes: 390 },
       workouts: [{ name: 'chest, triceps', muscles: [], caloriesBurned: null }],
     });
+  });
+
+  it('adds only notable weekly changes to today\'s figures, and keeps those when the weekly read is unavailable', async () => {
+    const progress: HomeHealthProgress = {
+      today: '2026-07-14', days: [],
+      todayBudget: { kcal: { remainingKcal: null }, protein: { state: 'unknown', remainingGrams: null } },
+      targets: { steps: null }, training: { current: { sessions: [] } },
+    };
+    const facts = [
+      { key: 'fatMass', change: null, text: 'Fat mass 18 kg, not comparable with the week before.' },
+      { key: 'weight', change: -0.2, text: 'Weight 81 kg, down 0.2 kg.' },
+      { key: 'gymSessions', change: -3, text: '0 gym sessions, 3 the week before.' },
+      { key: 'protein', change: 20, text: 'Protein 130 g per logged day, up 20 g.' },
+      { key: 'sleep', change: -0.7, text: 'Sleep 6.4 h per night, down 0.7 h.' },
+      { key: 'runs', change: 2, text: '2 runs, 0 the week before.' },
+    ];
+    const read = async () => progress;
+    const figures = await homeHealthSource({ read, weeklyAssessment: async () => ({ facts }) })(signal);
+    expect(figures.changes).toEqual([
+      { key: 'protein', source: 'nutrition', text: facts[3]!.text },
+      { key: 'sleep', source: 'health', text: facts[4]!.text },
+    ]);
+    for (const weeklyAssessment of [async () => { throw new Error('fixture'); }, () => new Promise<never>(() => {})]) {
+      expect(await homeHealthSource({ read, weeklyAssessment })(signal))
+        .toEqual({ ...homeHealthFromProgress(progress), changes: null });
+    }
   });
 
   it('keeps mail label-only and offers the newest text after a source reports again', async () => {
