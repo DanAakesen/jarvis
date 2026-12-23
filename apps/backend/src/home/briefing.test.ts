@@ -17,6 +17,13 @@ import {
 } from './health.js';
 import { composeHomeHealth } from './health-composition.js';
 import { nutritionTargetKey } from '../health/nutrition/targets.js';
+import { NutritionTargetsStore } from '../health/nutrition/targets-store.js';
+import type { HealthData } from '../health/query.js';
+import { SleepTargetStore } from '../health/sleep-target.js';
+import { healthSourceTools } from '../health/tools/source-tools.js';
+import { TrainingTargetsStore } from '../health/training/targets-store.js';
+import sql from 'mssql';
+import type { FastifyRequest } from 'fastify';
 import type { ProactiveSettings } from '../proactive/types.js';
 import { homeBriefingInstructionLimit } from './instructions.js';
 
@@ -770,27 +777,44 @@ describe('observed source text', () => {
   });
 
   // Production's wiring over fake SQL: the real Health service reads stored rows and Home builds its card from them.
-  const sqlDay = (rows: { metrics?: [string, number][]; meal?: boolean; fail?: boolean }) => {
-    const query = vi.fn(async (command: string) => {
+  const sqlDay = (rows: { metrics?: [string, number][]; meal?: boolean; sleepHours?: number; fail?: boolean }) => {
+    // What Settings has saved. There is no coach profile.
+    let sleepGoal: string | null = null;
+    let training: Record<string, unknown> | null = null;
+    const query = vi.fn(async (command: string, inputs: Record<string, unknown>) => {
       if (rows.fail) throw new Error('fixture');
+      if (command.includes('AS coach_hours')) {
+        if (command.startsWith('MERGE')) sleepGoal = String(inputs.value);
+        return { recordset: [{ saved_hours: sleepGoal, saved_at: null, coach_hours: null, coach_at: null }] };
+      }
       if (command.includes('dbo.settings')) return { recordset: ([['deficitKcal', 500], ['restingKcal', 2_100],
         ['proteinGrams', 160]] as const).map(([field, value]) =>
         ({ key: nutritionTargetKey(owner, field), value: String(value), updated_at: null })) };
-      if (command.includes('daily.training_targets')) return { recordset: [] };
+      if (command.includes('daily.training_targets')) {
+        if (/^(?:INSERT|UPDATE)/u.test(command)) training = {
+          gym_sessions_per_week: inputs.gym, run_sessions_per_week: inputs.run, daily_steps: inputs.steps, updated_at: null,
+        };
+        return { recordset: training ? [training] : [] };
+      }
       const metrics = (rows.metrics ?? []).map(([metric_name, value]) => ({ metric_name, metric_date: '2026-07-14',
-        unit: 'kcal', value, sample_count: 1, start_at: '2026-07-13T22:00:00Z', end_at: '2026-07-14T05:00:00Z',
-        ingestion_id: 'ios-fixture', updated_at: '2026-07-14T05:10:00Z', merged: 'true' }));
+        unit: metric_name === 'step_count' ? 'count' : 'kcal', value, sample_count: 1, start_at: '2026-07-13T22:00:00Z',
+        end_at: '2026-07-14T05:00:00Z', ingestion_id: 'ios-fixture', updated_at: '2026-07-14T05:10:00Z', merged: 'true' }));
+      const sleep = rows.sleepHours ? [{ day: '2026-07-14', hours: rows.sleepHours }] : [];
       const meals = rows.meal
         ? [{ day: '2026-07-14', energy_kcal: 900, protein_grams: 60, deleted_at: null }] : [];
-      return { recordsets: [metrics, [], meals, [], [], [], []] };
+      return { recordsets: [metrics, sleep, meals, [], [], []] };
     });
     const pool = { request: () => {
-      const request = { input: () => request, cancel: () => {}, query };
+      const inputs: Record<string, unknown> = {};
+      const request = {
+        input: (name: string, _type: unknown, value: unknown) => { inputs[name] = value; return request; },
+        cancel: () => {}, query: (command: string) => query(command, inputs),
+      };
       return request;
     } } as unknown as Parameters<typeof composeHomeHealth>[1];
     const port = (healthEnabled?: boolean) => composeHomeHealth(
       { healthEnabled, auth: { ownerObjectId: owner } }, pool, () => '2026-07-14T05:30:00Z').health;
-    return { query, port };
+    return { query, port, pool };
   };
   const both: [string, number][] = [['resting_energy', 1_043.4], ['active_energy', 465.2]];
   const cardBody = async (port: (() => Promise<HomeHealth | null>) | undefined) => {
@@ -813,6 +837,41 @@ describe('observed source text', () => {
       '1,165 calories left today after the planned deficit, from 1 logged meal. 100 g protein still missing today. ' +
       '1,509 calories burned so far today (as of 07:00), workouts included.');
     expect(sql.query).toHaveBeenCalled();
+  });
+
+  it('shows Home the sleep and step goals that Settings and Chat save, without a coach profile', async () => {
+    const stored = sqlDay({ metrics: [['step_count', 4_730]], sleepHours: 7.5 });
+    const request = {
+      agentPrincipal: { kind: 'jarvis-agent' },
+      server: { ownerObjectId: owner, ownerInteractions: {
+        runRequested: async (_kind: string, _summary: string, run: () => Promise<unknown>) => run(),
+      } },
+    } as unknown as FastifyRequest;
+    const settings = {
+      sleepTarget: () => SleepTargetStore.forRequest(stored.pool, request),
+      trainingTargets: () => TrainingTargetsStore.forRequest(stored.pool, request),
+    };
+    const coach = healthSourceTools(settings as unknown as HealthData, () => ({}) as never,
+      () => ({ profile: async () => ({ status: 'not_configured', profile: null }) }) as never, Date.now,
+      () => NutritionTargetsStore.forRequest(stored.pool, request))
+      .find(tool => tool.name === 'health_coach_status')!;
+    const home = () => cardBody(stored.port(true));
+    expect(await home()).toBe('Slept 7 h 30 min last night.');
+
+    vi.spyOn(sql.Transaction.prototype, 'begin').mockImplementation(async () => ({}) as sql.Transaction);
+    vi.spyOn(sql.Transaction.prototype, 'commit').mockImplementation(async () => {});
+    vi.spyOn(sql.Transaction.prototype, 'request').mockImplementation(() => stored.pool.request());
+    try {
+      await settings.sleepTarget().write(7, signal);
+      await settings.trainingTargets().write({ dailySteps: 8_000 }, signal);
+      expect(await home()).toBe('Slept 7 h 30 min last night, target 7 h 0 min. 4,730 steps recorded so far today, target 8,000.');
+
+      await coach.execute({ operation: 'update_coach_profile', patch: { sleepTargetHours: 8.5, stepsTarget: 12_000 } },
+        request, signal);
+      expect(await home()).toBe('Slept 7 h 30 min last night, target 8 h 30 min. 4,730 steps recorded so far today, target 12,000.');
+      expect(await coach.execute({ operation: 'get_coach_profile' }, request, signal))
+        .toMatchObject({ settingsGoals: { sleepHours: 8.5, steps: 12_000 } });
+    } finally { vi.restoreAllMocks(); }
   });
 
   it('leaves out what stored data lacks and keeps the rest of Home when the Health read fails', async () => {
