@@ -366,6 +366,38 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
+  it('keeps only the closed goal and reason of a dropped Home goal, and no goal on other events', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const privateFields = {
+      reqId: '28d1efca-d8d7-4090-8822-9105c58652ad', route: '/private', value: 'private', err: new Error('private'),
+    };
+    for (const goal of ['nutrition', 'training', 'sleep']) {
+      for (const reason of ['failed', 'timeout']) {
+        logger.warn({ ...privateFields, goal, reason }, 'health.home_goal_unavailable');
+        expect(JSON.parse(records.at(-1)!)).toEqual({
+          level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'health.home_goal_unavailable', goal, reason,
+        });
+        expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({
+          message: 'health.home_goal_unavailable', properties: { service: 'jarvis-backend', goal, reason },
+        }));
+      }
+    }
+    logger.warn({ goal: 'private weight goal', reason: 'private timeout text' }, 'health.home_goal_unavailable');
+    logger.warn({ goal: ['sleep', 'private'], reason: { private: true } }, 'health.home_goal_unavailable');
+    for (const record of records.slice(-2)) {
+      expect(JSON.parse(record)).toEqual({
+        level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'health.home_goal_unavailable',
+      });
+    }
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+    for (const msg of ['daily.gym_log', 'request.failed', 'backend.event']) {
+      expect(safeHistoricalLogFields({ msg, goal: 'sleep' })).not.toHaveProperty('goal');
+    }
+  });
+
   it('exports only allowlisted fields for reminder planning logs', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
