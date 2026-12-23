@@ -119,8 +119,9 @@ public sealed class BrowserExecutor : IDisposable
                 var extensionForegroundTitle = _focusedWindowTitle();
                 return new
                 {
+                    // Titles repeat: only the extension knows which tab is selected, only Windows what is in front.
                     tabs = extensionPage.Tabs.Select(tab =>
-                        tab with { Focused = IsFocused(tab.Title, extensionForegroundTitle) }).ToArray(),
+                        tab with { Focused = tab.Focused && IsFocused(tab.Title, extensionForegroundTitle) }).ToArray(),
                     nextOffset = extensionPage.NextOffset,
                 };
             }
@@ -133,12 +134,15 @@ public sealed class BrowserExecutor : IDisposable
         var pageTargets = targets.Where(target => target.Type == "page").Take(5000).ToArray();
         RemoveClosedSessions(pageTargets);
         var foregroundTitle = _focusedWindowTitle();
+        // The debugging port does not say which tab is selected, so a repeated title marks none.
+        var matches = pageTargets.Where(target => IsFocused(target.Title, foregroundTitle)).Take(2).ToArray();
+        var focusedId = matches is [var match] ? match.Id : null;
         var page = pageTargets.Skip(offset).Take(TabsPerPage).ToArray();
         var tabs = page.Select(target => new BrowserTab(
             target.Id,
             Limit(target.Title, 300),
             Limit(target.Url, 2048),
-            IsFocused(target.Title, foregroundTitle))).ToArray();
+            target.Id == focusedId)).ToArray();
         int? nextOffset = offset + tabs.Length < pageTargets.Length ? offset + tabs.Length : null;
         return new { tabs, nextOffset };
     }
@@ -256,12 +260,14 @@ public sealed class BrowserExecutor : IDisposable
             {
                 if (!_isEnabled()) throw new BrowserActionRefusedException("browser_off");
                 if (_keyboardExecutor is null) throw new BrowserActionRefusedException("not_allowed");
-                // Read before the title check, so input can only reach the window that passed it.
+                // Read before the tab check, so input can only reach the window that passed it.
                 if (_focusedWindow?.Invoke() is not { } window ||
-                    !IsFocused(target.Title, _focusedWindowTitle()) ||
-                    await IsSensitiveFocusedAsync(session, cancellationToken).ConfigureAwait(false))
+                    await IsSensitiveFocusedAsync(session, cancellationToken).ConfigureAwait(false) ||
+                    !await IsTabInFrontAsync(tabId, cancellationToken).ConfigureAwait(false))
                     throw new BrowserActionRefusedException("blocked");
-                return _keyboardExecutor.Execute(action, arguments, window, cancellationToken);
+                // Asked again after the provider's slow field check: a tab switch keeps the same window.
+                return _keyboardExecutor.Execute(action, arguments, window, cancellationToken,
+                    () => IsTabInFrontAsync(tabId, cancellationToken).GetAwaiter().GetResult());
             }
 
             var observed = snapshot.Elements[index];
@@ -344,10 +350,12 @@ public sealed class BrowserExecutor : IDisposable
         TargetSession session,
         CancellationToken cancellationToken)
     {
+        // The installed extension accepts only this evaluate shape; a boolean still comes back by value.
         using var response = await session.SendAsync("Runtime.evaluate", new
         {
             expression = FocusedSensitiveExpression,
-            returnByValue = true,
+            objectGroup = $"jarvis-{Guid.NewGuid():D}",
+            returnByValue = false,
             awaitPromise = false,
         }, cancellationToken).ConfigureAwait(false);
         var result = response.RootElement.GetProperty("result");
@@ -355,6 +363,32 @@ public sealed class BrowserExecutor : IDisposable
         return !result.TryGetProperty("result", out var value) ||
             !value.TryGetProperty("value", out var sensitive) ||
             sensitive.ValueKind != JsonValueKind.False;
+    }
+
+    /// <summary>Whether this tab alone is both selected and titled like the window in front.</summary>
+    private async Task<bool> IsTabInFrontAsync(string tabId, CancellationToken cancellationToken)
+    {
+        var tabs = new List<BrowserTab>();
+        if (_extensionPort?.IsConnected == true)
+        {
+            for (var offset = 0; offset < 5000; offset += TabsPerPage)
+            {
+                var page = await _extensionPort.ListTabsAsync(offset, TabsPerPage, cancellationToken)
+                    .ConfigureAwait(false);
+                tabs.AddRange(page.Tabs);
+                if (page.NextOffset is null) break;
+            }
+        }
+        else
+        {
+            tabs.AddRange((await GetTargetsAsync(cancellationToken).ConfigureAwait(false))
+                .Where(target => target.Type == "page")
+                .Select(target => new BrowserTab(target.Id, target.Title, target.Url, true)));
+        }
+
+        var title = _focusedWindowTitle();
+        return tabs.Where(tab => tab.Focused && IsFocused(tab.Title, title)).Take(2).ToArray() is [var only] &&
+            only.Id == tabId;
     }
 
     private async Task<CdpTarget> FindTargetAsync(string id, CancellationToken cancellationToken)
@@ -526,7 +560,7 @@ public sealed class BrowserExecutor : IDisposable
 
     private const string FocusedSensitiveExpression = """
         (() => {
-          const e = document.activeElement;
+          const e = Array.from(document.querySelectorAll(':focus')).pop() || document.activeElement;
           if (!e || e.tagName === 'IFRAME') return true;
           const text = [e.type, e.autocomplete, e.name, e.id, e.getAttribute('aria-label'),
             e.getAttribute('placeholder'), e.labels && Array.from(e.labels).map(label => label.textContent).join(' ')].join(' ');

@@ -92,7 +92,9 @@ async function handleRequest(request) {
       // Only the active tab of the last-focused window is Dan's focused tab (L107).
       let focusedWindowId;
       try {
-        focusedWindowId = (await chrome.windows.getLastFocused()).id;
+        const lastFocused = await chrome.windows.getLastFocused();
+        // Behind another app or Chrome profile, no tab is in front, even if a title there matches.
+        focusedWindowId = lastFocused.focused === false ? chrome.windows.WINDOW_ID_NONE : lastFocused.id;
       } catch {
         focusedWindowId = undefined;
       }

@@ -51,7 +51,8 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
         }
     }
 
-    public void SendKeys(IReadOnlyList<string> sequence, WindowIdentity target, CancellationToken cancellationToken)
+    public void SendKeys(IReadOnlyList<string> sequence, WindowIdentity target, CancellationToken cancellationToken,
+        Func<bool>? stillTargeted = null)
     {
         var events = new List<NativeInput>();
         foreach (var chord in sequence)
@@ -68,10 +69,11 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
             events.Add(KeyEvent(keyCode, KeyEventKeyUp));
             foreach (var modifier in down.AsEnumerable().Reverse()) events.Add(KeyEvent(modifier, KeyEventKeyUp));
         }
-        SendEvents(events, target, cancellationToken);
+        SendEvents(events, target, cancellationToken, stillTargeted);
     }
 
-    public void TypeFocused(string text, WindowIdentity target, CancellationToken cancellationToken)
+    public void TypeFocused(string text, WindowIdentity target, CancellationToken cancellationToken,
+        Func<bool>? stillTargeted = null)
     {
         var events = new List<NativeInput>(text.Length * 2);
         foreach (var character in text)
@@ -80,13 +82,15 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
             events.Add(UnicodeEvent(character, 0));
             events.Add(UnicodeEvent(character, KeyEventKeyUp));
         }
-        SendEvents(events, target, cancellationToken);
+        SendEvents(events, target, cancellationToken, stillTargeted);
     }
 
-    private void SendEvents(IReadOnlyList<NativeInput> events, WindowIdentity target, CancellationToken cancellationToken)
+    private void SendEvents(IReadOnlyList<NativeInput> events, WindowIdentity target, CancellationToken cancellationToken,
+        Func<bool>? stillTargeted)
     {
         if (IsSensitiveFieldFocused(cancellationToken)) throw new UiAutomationRefusedException("blocked");
-        // The sensitive-field check is slow, so the window is checked after it, right before the input.
+        if (stillTargeted?.Invoke() == false) throw new UiAutomationRefusedException("blocked");
+        // The checks above are slow, so the window is checked after them, right before the input.
         if (_foreground() != target.Handle || _identify(target.Handle) != target)
             throw new UiAutomationRefusedException("stale");
         cancellationToken.ThrowIfCancellationRequested();
