@@ -493,6 +493,7 @@ export class WorkspaceCommandBroker {
   }
 
   private originatingConnection(origin: WindowsTurnOrigin) {
+    if (origin.held?.() === false) return undefined;
     const matches = [...(this.connections.get(origin.ownerId)?.values() ?? [])].filter(c => c.windowsClientId === origin.clientId);
     return matches.length === 1 ? matches[0] : undefined;
   }
@@ -1040,6 +1041,7 @@ export class WorkspaceCommandBroker {
       return { ok: true, value: undefined };
     }
     if (
+      activeOrigin.held?.() === false ||
       origin &&
       (activeOrigin.ownerId !== origin.ownerId ||
         activeOrigin.clientId !== origin.clientId ||
@@ -1072,6 +1074,7 @@ export class WorkspaceCommandBroker {
       return { ok: true, value: undefined };
     }
     if (
+      activeOrigin.held?.() === false ||
       activeOrigin.ownerId !== binding.ownerId ||
       activeOrigin.clientId !== binding.clientId ||
       activeOrigin.surface !== binding.originSurface ||
@@ -1272,6 +1275,7 @@ export class WorkspaceCommandBroker {
       );
     }
     if (
+      activeOrigin.held?.() === false ||
       activeOrigin.ownerId !== binding.ownerId ||
       activeOrigin.clientId !== binding.clientId ||
       activeOrigin.surface !== binding.originSurface ||

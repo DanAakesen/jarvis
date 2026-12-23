@@ -244,6 +244,8 @@ describe('Windows pane operations', () => {
       [{ goal: 'x', url: 'https://www.youtube.com/', newTab: true, surface: 'chrome' }, shared, /needs the Jarvis app on the PC/u],
       [{ goal: 'x', url: 'https://www.youtube.com/', newTab: true }, { ownerId: owner, clientId, surface: 'widget' }, /compact Windows widget/u],
       [{ goal: 'x', url: 'https://www.youtube.com/', newTab: true }, undefined, /needs the Jarvis app on the PC/u],
+      // Access lost mid-turn stays lost on the fresh origin the new tab runs under.
+      [{ goal: 'x', url: 'https://www.youtube.com/', newTab: true }, { ...shared, held: () => false }, /tab is unavailable/u],
     ] as const) {
       await expect(windowsTurn.run(origin, () => browserDo.execute(input, request, signal))).rejects.toThrow(message);
     }

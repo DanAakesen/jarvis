@@ -3306,7 +3306,9 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             }
             refuseGmailComputerAccess(input.goal, input.url, input.tabTitle);
             const vision = await visionSettings(request);
-            const fresh: WindowsTurnOrigin = { clientId: origin.clientId, ownerId: origin.ownerId, surface: 'desktop' };
+            const fresh: WindowsTurnOrigin = {
+              clientId: origin.clientId, ownerId: origin.ownerId, surface: 'desktop', ...(origin.held ? { held: origin.held } : {}),
+            };
             return windowsTurn.run(fresh, () => panelTask.run({ navigated: false, fresh: true }, () =>
               agent.runTask({ goal: input.goal as string, url: input.url as string }, request, signal, vision)));
           }

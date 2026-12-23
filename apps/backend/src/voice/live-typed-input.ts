@@ -1122,7 +1122,8 @@ export function createLiveTypedWorkspace(options: {
       if (send.cancelled) return null;
       const { origin, expectedMotion, call } = send;
       if (!origin || !inCall(send) || shareEnded(send)) return run;
-      const windowsOrigin = call ? options.named?.(origin, call) ?? origin : origin;
+      // The call or its tab share can end after this check, while Jarvis is still preparing or running the turn.
+      const windowsOrigin = { ...(call ? options.named?.(origin, call) ?? origin : origin), held: () => inCall(send) && !shareEnded(send) };
       return { ...run, request: { ...run.request, windowsOrigin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) } };
     };
     if (!send.decision) return bound();

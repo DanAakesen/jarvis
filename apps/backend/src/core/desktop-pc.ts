@@ -103,8 +103,9 @@ export class DesktopPcChannel {
   }
 
   /** True only when the PC host is the very Windows app a Windows turn came from. */
-  isOriginHost(origin: { readonly ownerId: string; readonly clientId: string }): boolean {
-    return this.host?.client === origin.clientId && this.host.owner.toLowerCase() === origin.ownerId.toLowerCase();
+  isOriginHost(origin: { readonly ownerId: string; readonly clientId: string; readonly held?: () => boolean }): boolean {
+    return origin.held?.() !== false && this.host?.client === origin.clientId &&
+      this.host.owner.toLowerCase() === origin.ownerId.toLowerCase();
   }
 
   onChange(listener: () => void): () => void {

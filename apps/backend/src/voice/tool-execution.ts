@@ -134,7 +134,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         message: `Skipped Windows control because this turn is already owned by ${claim.existingOwner}.`,
       });
     }
-    if (!request.windowsOrigin) {
+    if (!request.windowsOrigin || request.windowsOrigin.held?.() === false) {
       log.info({ callId: request.callId, outcome: 'unbound_surface', language }, 'voice.control_windows_denied');
       return output({
         ok: false,
@@ -286,10 +286,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const iphoneCapture = !dispatchOrigin && host.iphoneVision
         ? await host.iphoneVision.capture(request.turnId, request.text, captureSignal, { typed: request.typed })
         : undefined;
-      const windowsCapture = dispatchOrigin
+      const windowsCapture = dispatchOrigin && dispatchOrigin.held?.() !== false
         ? await host.captureWindowsScreen(captureSignal, request.text)
         : undefined;
-      const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
       const turnProactiveContext = await proactivePromise;
       if (!run.isCurrent()) return abandoned;
       let homeBriefing: BriefingTurn | undefined;
@@ -304,8 +303,11 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       if (!run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);
-      const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
-      const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
+      // Access lost while preparing leaves a Windows turn unbound: Jarvis still answers, with no screen or device authority.
+      const windowsOrigin = dispatchOrigin?.held?.() === false ? undefined : dispatchOrigin;
+      const visualContext = dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
+      const screenNote = windowsOrigin ? app.workspaceCommands.windowsScreen(windowsOrigin) : undefined;
+      const turnOrigin = voiceTurnOrigin(host, { windowsOrigin, carPlay: request.carPlay });
       run.dispatched();
       piRunStarted = true;
       const result = await piTurns.run({
@@ -318,8 +320,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         delegationId: request.delegationId ?? request.callId,
         ...(run.progress ? { onAcknowledgment: (note: string) => run.progress?.(note) } : {}),
         ...turnOrigin,
-        ...(dispatchOrigin ? { windowsOwnerRequest: ownerRequest } : {}),
-        ...(dispatchOrigin && request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
+        ...(windowsOrigin ? { windowsOwnerRequest: ownerRequest } : {}),
+        ...(windowsOrigin && request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
         ...(homeBriefing ? { homeBriefing } : {}),
         ...(request.mail ? { mail: request.mail } : {}),
         ...(screenNote ? { windowsScreen: screenNote } : {}),

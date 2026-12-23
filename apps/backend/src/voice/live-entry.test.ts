@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp } from '../app.js';
+import { createPiAuth } from '../auth/pi-credential.js';
 import { AuthenticationDenied, type TokenVerifier } from '../auth/verify.js';
 import { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
@@ -15,6 +16,9 @@ import { loadConfig } from '../config.js';
 import { registerUsageRoutes, type UsageStore } from '../core/usage.js';
 import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
+import type { DesktopPcFrame } from '../core/desktop-pc.js';
+import { createPcModule } from '../pc/pc-tools.js';
+import { coreModule } from '../core/index.js';
 import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
@@ -4289,7 +4293,7 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     expect(harness.started[0]!.request).toMatchObject({ typed: true, text: 'Read me the first paragraph.' });
     expect(harness.started[0]!.request.windowsOrigin).toEqual({
       clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant,
-      liveWork: named(expect.stringMatching(/^typed_/), device.binding()!.grantId),
+      liveWork: named(expect.stringMatching(/^typed_/), device.binding()!.grantId), held: expect.any(Function),
     });
 
     // The second one waits behind the first, and is bound again when its turn comes.
@@ -4343,6 +4347,7 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     expect(harness.started[3]!.request.windowsOrigin).toEqual({
       clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne,
       liveWork: { liveGrantId: device.binding()!.grantId, epoch: 2, callId: expect.stringMatching(/^typed_/) },
+      held: expect.any(Function),
     });
     expect(device.closedWith()).toBeUndefined();
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"outcome":"unshared"'))).toHaveLength(2);
@@ -5655,7 +5660,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   });
 
   /** A connected Windows desktop on the app's own workspace channel, which acknowledges each command as the client does. */
-  function connectWindowsApp(app: ReturnType<typeof buildApp>, options: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab }) {
+  function connectWindowsApp(app: ReturnType<typeof buildApp>, options: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab; readonly pcFrames?: DesktopPcFrame[] }) {
     const lease = randomUUID();
     const connection: { sessionId: string } = app.workspaceCommands.connect(ownerId, (event, data) => {
       if (event === 'workspace-command' && 'command' in data) {
@@ -5664,6 +5669,16 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       }
       return true;
     }, false, lease);
+    const pcFrames = options.pcFrames;
+    if (pcFrames) {
+      // The same app is Dan's PC.
+      app.workspaceCommands.desktopPc.connect(ownerId, connection.sessionId, frame => {
+        pcFrames.push(frame);
+        if (frame.event === 'pc-command') setImmediate(() => app.workspaceCommands.desktopPc.receipt(ownerId, connection.sessionId, frame.data.id, { type: 'result', result: { opened: true } }));
+        return true;
+      }, lease);
+      app.workspaceCommands.desktopPc.updateStatus(ownerId, connection.sessionId, { controlPaused: false, wakeWord: false, capabilities: ['apps'] });
+    }
     const shared = options.shared;
     app.workspaceCommands.updateSnapshot(ownerId, connection.sessionId, {
       device: { kind: 'desktop' }, windows: shared ? [{ viewId: shared.tabId, title: 'News', state: 'open' }] : [], contextPanelOpen: false, view: { page: 'home' },
@@ -5715,8 +5730,10 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly modelCatalogue?: NonNullable<Parameters<typeof buildApp>[2]>['modelCatalogue'];
     readonly backendDeployment?: string;
     /** A connected Windows app that the Windows offer names (its desktop, or the shared tab); it receives and acknowledges each command. */
-    readonly windowsApp?: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab };
+    readonly windowsApp?: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab; readonly pcFrames?: DesktopPcFrame[] };
     readonly reflexClassifier?: ReflexClassifier;
+    /** Signs PI in to the tool route and adds the core and PC tools. */
+    readonly piAuth?: ReturnType<typeof createPiAuth>;
   } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
@@ -5738,9 +5755,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ...(options.reflexClassifier ? { reflexClassifier: options.reflexClassifier } : {}),
       // A device action is audited before it is sent, as in production.
       ...(options.windowsApp ? { toolCallStore: { record: async () => undefined } as never } : {}),
+      ...(options.piAuth ? { piAuth: options.piAuth } : {}),
       modules: [
+        ...(options.piAuth ? [coreModule, createPcModule()] : []),
         // The app's own workspace and browser tools, as production registers them, so a Windows call's fast path has its targets.
-        ...(options.windowsApp ? [
+        ...(options.windowsApp && !options.piAuth ? [
           { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
           createBrowserAgentModule(createBrowserAgent(
             { decide: async () => ({ operation: 'done' as const, confidence: 1 }) },
@@ -6826,6 +6845,81 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await quiet();
       expect(held.provider.runs).toEqual([]);
       expect(messages(held)).toEqual([['dan', 'Open the first result.']]);
+    });
+
+    /** A typed Windows trial call whose app is also Dan's PC, with PI calling tools as the running turn does. */
+    async function pcTurnCall() {
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const commands: Array<Record<string, unknown>> = [];
+      const pcFrames: DesktopPcFrame[] = [];
+      const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
+      let release: (() => void) | undefined;
+      let pause = false;
+      let reading = false;
+      const trial = await startTrialCall({
+        scope: 'windows', windowsApp: { commands, shared, pcFrames }, piAuth,
+        proactiveRead: () => pause ? new Promise(resolve => { reading = true; release = () => resolve(undefined); }) : Promise.resolve(undefined),
+      });
+      // The tool route reads the turn's owner message before it runs a tool.
+      trial.store.store.getHistory = async () => ({ messages: trial.store.messages }) as never;
+      const tool = async (messageId: string, name: string, payload: object) => (await trial.app.inject({
+        method: 'POST', url: `/tools/${name}`, payload,
+        headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': messageId, 'x-jarvis-pi': 'turn' },
+      })).json() as Record<string, unknown>;
+      const openApp = (messageId: string) => tool(messageId, 'pc_open', { target: 'app', value: 'spotify' });
+      const openNotes = (messageId: string) => tool(messageId, 'workspace_command', { commandId: `notes-${randomUUID()}`, operation: 'navigate', page: 'notes' });
+      const pcCommands = () => pcFrames.flatMap(frame => frame.event === 'pc-command' ? [frame.data.command] : []);
+      await trial.device.waitFor(() => trial.device.typed.view().ready, 'typed ready');
+      return {
+        ...trial, shared, commands, openApp, openNotes, pcCommands,
+        pauseProactive: () => { pause = true; },
+        readingProactive: () => reading,
+        resumeProactive: () => release?.(),
+      };
+    }
+    const lostAccess = [
+      ['the call reconnected', async ({ device, windows }: Awaited<ReturnType<typeof pcTurnCall>>) => {
+        device.offer(offerSdp(2), windows!.context);
+        await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+      }],
+      ['sharing the tab ended', async ({ app, shared }: Awaited<ReturnType<typeof pcTurnCall>>) => {
+        app.workspaceCommands.windowsBrowser.revokeGrant(shared.grant);
+      }],
+    ] as const;
+
+    it.each(lostAccess)('gives PI no Windows authority if %s while it prepared a typed turn, and keeps the ordinary answer', async (_name, interrupt) => {
+      const call = await pcTurnCall();
+      call.pauseProactive();
+      call.device.sendTyped('Open Spotify.');
+      await until(() => call.readingProactive(), 'the typed turn preparing');
+      await interrupt(call);
+      call.resumeProactive();
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      const run = call.provider.runs[0]!;
+      expect(isWindowsScopeUnboundForMessage(ownerId, run.messageId)).toBe(true);
+      expect((await call.openApp(run.messageId)).outcome).not.toBe('ok');
+      expect((await call.openNotes(run.messageId)).outcome).not.toBe('ok');
+      expect(call.pcCommands()).toEqual([]);
+      expect(call.commands).toEqual([]);
+      run.finish('I could not open it on your PC.');
+      await until(() => call.store.messages.length === 2, 'the stored answer');
+      expect(call.store.messages.map(message => [message.role, message.text])).toEqual([['dan', 'Open Spotify.'], ['jarvis', 'I could not open it on your PC.']]);
+    });
+
+    it.each(lostAccess)('refuses a running typed turn\'s PC and app actions once %s', async (_name, interrupt) => {
+      const call = await pcTurnCall();
+      call.device.sendTyped('Open Spotify, then my notes.');
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      const run = call.provider.runs[0]!;
+      expect(await call.openApp(run.messageId)).toMatchObject({ outcome: 'ok' });
+      expect(call.pcCommands()).toEqual(['open_app']);
+      await interrupt(call);
+      expect((await call.openApp(run.messageId)).outcome).not.toBe('ok');
+      expect((await call.openNotes(run.messageId)).outcome).not.toBe('ok');
+      expect(call.pcCommands()).toEqual(['open_app']);
+      expect(call.commands).toEqual([]);
+      run.finish('Spotify is open.');
+      await until(() => call.store.messages.length === 2, 'the stored answer');
     });
 
     it('lists typed actions before Decision, and Dan\'s Stop cancels the one deciding and the one waiting behind it for good', async () => {
