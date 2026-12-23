@@ -94,7 +94,8 @@ const ENTRY_TESTKIT = "apps/backend/src/voice/live-entry-client.testkit.ts";
 const TYPED_TESTKIT = { "apps/backend/src/voice/live-typed-client.testkit.ts": { commit: "a04ce632a", blob: "a15e016c370eda1cacd9a65f4f1758e92ee50640" }, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "c74e7717c", blob: "c1202f80572d2eefc097d0a58ef560dd4d92ad74" } };
 // Merged main's Foundry fake also takes the Responses `reasoning` and `text` settings (#2738) and answers a send-only video offer receive-only (#2744).
 const CURRENT_TESTKITS = { [ENTRY_TESTKIT]: { commit: "87c538ea4", blob: "622a8f12c335a6174dbc082406b1bc98ad5d3091" }, ...TYPED_TESTKIT, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "7250c3988", blob: "c71205d892a116595d878f7221fe99204ad5b01c" } };
-// Thirteen oracles. The three newest share the current testkits and differ in the host: 357058864 (and 40acedd09) advertise `windowsUnshare` and `windowsContextUpdates`, 059cd5086 (main) does neither, and only 357058864 puts `held()` on every spoken Windows origin,
+// Fifteen oracles. The five newest share the current testkits and differ in the host: 60cdee5e2 (the PC control round: the same live-entry.ts, live-webrtc.ts, live-typed-input.ts and contracts as 357058864, only its own live-entry.test.ts differs), 357058864 and 40acedd09 advertise `windowsUnshare` and `windowsContextUpdates`,
+// a157f071c (main) and 059cd5086 (main before it) do neither, and only 357058864 and 60cdee5e2 put `held()` on every spoken Windows origin,
 // which turns false when the call ends or reconnects, or the share the request carried is revoked (`held: true`, LIVE_CLIENT_HELD=1); the fixture requires that exact key on such a host and no such key on every older one.
 // The ten older ones exist because the entry client testkit changed with the host that takes the Windows origin on the first offer (1247e32a5), that host's entry frame says so only from b871710ab on (`windowsContext: true`), only from d6ba0e83d does it
 // also let Dan take the shared tab back (`windowsUnshare: true`; its testkits are unchanged from b871710ab's, only its own live-entry.test.ts differs), 2b0cd93e3 (the merge of the video host) advertises `shares` and takes video (its entry testkit and its own test differ),
@@ -103,6 +104,20 @@ const CURRENT_TESTKITS = { [ENTRY_TESTKIT]: { commit: "87c538ea4", blob: "622a8f
 // a revision is judged against the oracle named by its own commit first, and otherwise against the first whose testkits it carries byte for byte, newest first. `context` and `unshare` are what the host's entry frame advertises (LIVE_CLIENT_CONTEXT=1 and
 // LIVE_CLIENT_UNSHARE=1 run the fixture's shared-tab tests; the others prove that the client then sends nothing new, and says so to Dan), `strict` is a host that ENDS a call for an offer key it does not know (LIVE_CLIENT_STRICT=1 runs the fixture's proof of why none is sent).
 const oracles = [
+  {
+    name: "60cdee5e2",
+    commit: "60cdee5e2",
+    context: true,
+    unshare: true,
+    shares: true,
+    reserve: true,
+    briefing: true,
+    strict: false,
+    held: true,
+    testkits: CURRENT_TESTKITS,
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "2bd72b2a63dffa064e1c45241e77a0890e3d2a9a" },
+    knownHostDefects: [],
+  },
   {
     name: "357058864",
     commit: "357058864",
@@ -128,6 +143,19 @@ const oracles = [
     strict: false,
     testkits: CURRENT_TESTKITS,
     host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "9601204e5c83cd42558ae7c19e28490992414329" },
+    knownHostDefects: [],
+  },
+  {
+    name: "a157f071c",
+    commit: "a157f071c",
+    context: true,
+    unshare: false,
+    shares: true,
+    reserve: true,
+    briefing: true,
+    strict: false,
+    testkits: CURRENT_TESTKITS,
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "4110f920b995ee05480f8de36af0f29d1308c62a" },
     knownHostDefects: [],
   },
   {
