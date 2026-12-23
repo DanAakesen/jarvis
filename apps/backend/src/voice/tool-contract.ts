@@ -1,3 +1,4 @@
+import type { VisualContext } from '../core/visual-context.js';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
@@ -116,6 +117,16 @@ export interface VoiceToolRun {
    * Resolves the turn's briefing, or 'abandon' when the adapter has ended the turn itself.
    */
   resolveBriefing?(signal: AbortSignal): Promise<BriefingTurn | 'abandon'>;
+  /**
+   * The picture Dan's typed turn was sent with (Live), already captured. It replaces the host's own screen capture for this turn and
+   * resolves to an explicit unavailable context, never to a different frame.
+   */
+  resolveVisual?(signal: AbortSignal): Promise<VisualContext>;
+  /**
+   * Asked as that picture is handed to the Jarvis turn: what may still be handed, which is unavailable once its share has ended
+   * or when the caller withholds it.
+   */
+  confirmVisual?(context: VisualContext, withheld?: boolean): VisualContext;
 }
 
 export type VoiceToolOutput = Readonly<Record<string, unknown>>;

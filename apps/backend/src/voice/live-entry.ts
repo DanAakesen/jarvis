@@ -27,6 +27,7 @@ import {
   type LiveStopLinkFactory,
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import {
   answeredFromTransport,
   createLiveTypedInput,
@@ -40,6 +41,7 @@ import {
   type LiveTypedTurn,
   type LiveTypedUndispatched,
 } from './live-typed-input.js';
+import { createLiveTypedVisuals, type LiveTypedVisuals } from './live-typed-visual.js';
 import {
   createLiveTransport,
   LIVE_PROGRESS_EVENT_PREFIX,
@@ -100,7 +102,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
  * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
  * to `persist`) and BEFORE any model or tool effect, and only a `stored` result may dispatch. The press hashes the context both
- * transports share (`voicePressContext`: the Windows origin and Mail selection exactly as sent, never a grant, call or epoch), and
+ * transports share (`voicePressContext`: the Windows origin and Mail selection, and a typed Send's picture handle, exactly as sent,
+ * never a grant, call or epoch), and
  * the broker's `bindContext` still revalidates the current tab grant on every frame. A `saved` result (the same press, same
  * conversation) proves STORAGE only: it is acknowledged with `existing: true` and the message it saved, nothing is dispatched,
  * pinned or voiced for it, and it is never read as acceptance, dispatch, completion, speech or permission to replay. A definitive
@@ -241,8 +244,11 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * never an instruction, W4a) is disabled: this host does not set it, because it has no proven production caller and nothing here
  * handles a refused write, so a refusal would be lost without a trace.
  * What the model perceives in the video, and whether it acts on it, are Foundry's and cannot be observed here: the backend never
- * receives a frame, and an `ask_jarvis` call with no spoken request stays `uncorrelated` ("please repeat"), never a stop, whatever is
- * shared. The shared-view tool `report_observation` needs no spoken words, and a call it makes still carries no authority.
+ * receives a frame from the media track, and an `ask_jarvis` call with no spoken request stays `uncorrelated` ("please repeat"), never a
+ * stop, whatever is shared. The shared-view tool `report_observation` needs no spoken words, and a call it makes still carries no authority.
+ * A typed Send is Jarvis's alone to answer, so its client may name the picture it shows at Send (`input_text.visual`): a `/screen/frames`
+ * handle that is captioned once for that message, while the same share runs, and handed to the turn as text (live-typed-visual.ts, only when
+ * the host has `vision`). Nothing is captured or kept without that Send.
  *
  * Ending a share in mid-call. `jarvis.live.windows.unshare {requestId?}` on the entry socket (the owner's authenticated session; it is
  * not a control, so it names no grant or epoch and is never ignored as stale) revokes the ONE shared tab the host verified for this
@@ -384,6 +390,11 @@ export interface LiveEntryHostOptions {
   readonly bounds?: LiveBounds;
   /** `answered` (default): saved text becomes one `ask_jarvis` turn on the broker's lane. `unsupported`: no typed input; it is never announced. */
   readonly typed?: 'answered' | 'unsupported';
+  /**
+   * Reads the picture a typed Send names (`input_text.visual`, live-typed-visual.ts): the app's `/screen/frames` captioner that Chat and
+   * Voice use. Absent: typed input never advertises or accepts a picture.
+   */
+  readonly vision?: VoiceFrameCaptioner;
   readonly newId?: () => string;
   /**
    * Records each call's provider-reported seconds and closure once per provider session, so the Usage report can show them next to
@@ -655,6 +666,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // The Live usage hook for this call's grant. Its writes outlive the call (a close receipt and an orphan close arrive after it).
     let usageRecorder: ReturnType<typeof createLiveUsageRecorder> | undefined;
     let typed: LiveTypedInput | undefined;
+    // The pictures this grant's typed Sends name, and which share each belongs to.
+    let visuals: LiveTypedVisuals | undefined;
     let grant: LiveCallGrant | undefined;
     let conversation: Promise<string> | undefined;
     let teardown: Promise<void> = Promise.resolve();
@@ -724,8 +737,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return { kind: 'final', words: { ...owner.words, windowsOrigin: namedOrigin(origin, liveWorkName(call)) } };
     };
 
-    // What a press means besides its words, in the one shape both transports hash (`voicePressContext`): the Windows origin and the
-    // Mail selection exactly as the client sent them. The tab grant is a per-connection authorization that `bindContext` revalidates
+    // What a press means besides its words, in the one shape both transports hash (`voicePressContext`): the Windows origin, the Mail
+    // selection and the picture handle exactly as the client sent them. The tab grant is a per-connection authorization that `bindContext` revalidates
     // on every frame, so it is neither part of the press nor of its hash (neither are grant, call or epoch). A context the host's
     // `bindContext` let through but that is not that shape is `malformed`, never silently dropped from the press's identity.
     const pressContext = (context: LiveTypedContext): VoicePressContext | undefined | 'malformed' => {
@@ -743,6 +756,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return voicePressContext({
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(mailSelection ? { mailSelection } : {}),
+        ...(context.visual ? { visual: context.visual } : {}),
       });
     };
 
@@ -998,6 +1012,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const lifecycle = (event: LiveLifecycleEvent) => {
       logEpoch(event);
       if (finished) return;
+      // Recorded at once, never held: a typed Send checks its picture against the share running now.
+      visuals?.lifecycle(event);
       // Only these two end the whole call at once. Every other end of an epoch leaves it open for a new offer.
       if (event.kind === 'ended' && (event.reason === 'hangup' || event.reason === 'content')) {
         const reason = event.reason;
@@ -1336,6 +1352,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           onError: (error, where) => { log.warn({ where, failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });
         transport = created;
+        if (options.vision?.openShare && typedMode === 'answered') {
+          visuals = createLiveTypedVisuals({
+            captioner: options.vision,
+            ownerObjectId,
+            sessionId: jarvisSessionId,
+            grantId: minted.grantId,
+            snapshot: () => transport?.snapshot(),
+            signal: abort.signal,
+            announce: frame => { hold(() => { send({ ...frame }); }); },
+            record: (messageId, visualContext) => store.setVisualContext?.({ sessionId: jarvisSessionId, messageId, visualContext }),
+            log: (outcome, captionMs) => { log.info({ outcome, ...(captionMs !== undefined ? { captionMs } : {}) }, 'voice.live_entry.typed_picture'); },
+            onError: error => { log.warn({ where: 'typed_picture', failure: safeFailure(error) }, 'voice.live_entry.error'); },
+          });
+        }
         // ONE stop binding for this grant, before the first connect so no receipt can arrive earlier. It lives until the grant ends
         // (`finish`); a reconnect of the same grant keeps it. A receipt reaches only this transport.
         if (options.stopLink) {
@@ -1351,6 +1381,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // is dropped when its run settles. The broker settles a stopped lookup after it has called `stopRunningWork`, so a stop finds it.
         const answered: typeof answeredTurn = {
           ...answeredTurn,
+          ...(visuals ? { visual: visuals.resolve, confirmVisual: visuals.confirm } : {}),
           run: (request, onDispatched, hold) => {
             const callId = `${TYPED_CALL_PREFIX}${request.messageId}`;
             if (typedTurns.has(callId)) return answeredTurn.run(request, onDispatched, hold);

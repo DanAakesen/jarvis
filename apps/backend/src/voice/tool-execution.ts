@@ -19,6 +19,7 @@ import {
   type VoiceToolOutputSettlement,
   type VoiceToolRun,
 } from './tool-contract.js';
+import { whenAborted } from './tool-policy.js';
 import type { createWindowsVoiceControlTiming } from './windows-control-timing.js';
 
 type VoiceApp = Parameters<BackendModule['registerRoutes']>[0];
@@ -283,12 +284,20 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const proactivePromise = host.refreshProactiveContext();
       void proactivePromise.catch(() => {});
       const captureSignal = AbortSignal.any([signal, host.sessionSignal]);
-      const iphoneCapture = !dispatchOrigin && host.iphoneVision
+      const iphoneCapture = !run.resolveVisual && !dispatchOrigin && host.iphoneVision
         ? await host.iphoneVision.capture(request.turnId, request.text, captureSignal, { typed: request.typed })
         : undefined;
-      const windowsCapture = dispatchOrigin && dispatchOrigin.held?.() !== false
+      const windowsCapture = !run.resolveVisual && dispatchOrigin && dispatchOrigin.held?.() !== false
         ? await host.captureWindowsScreen(captureSignal, request.text)
         : undefined;
+      let typedVisual: VisualContext | undefined;
+      if (run.resolveVisual) {
+        // A stopped lookup gives up its place at once; the caption belongs to Dan's message and finishes on its own.
+        const aborting = whenAborted(captureSignal);
+        const seen = await Promise.race([run.resolveVisual(captureSignal), aborting.aborted]).finally(aborting.stop);
+        if (seen === true) return abandoned;
+        typedVisual = seen;
+      }
       const turnProactiveContext = await proactivePromise;
       if (!run.isCurrent()) return abandoned;
       let homeBriefing: BriefingTurn | undefined;
@@ -306,13 +315,15 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // Access lost while preparing: Jarvis still answers, with no screen or owner authority. The turn keeps the lost origin,
       // so every Windows action is refused as it is when access ends during the run.
       const windowsOrigin = dispatchOrigin?.held?.() === false ? undefined : dispatchOrigin;
-      const visualContext = dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
+      const visualContext = run.resolveVisual ? typedVisual : dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
       const screenNote = windowsOrigin ? app.workspaceCommands.windowsScreen(windowsOrigin) : undefined;
       const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
+      // The last synchronous look before the handoff: Dan may have stopped sharing while the awaits above ran.
+      const handedVisual = visualContext && run.confirmVisual ? run.confirmVisual(visualContext) : visualContext;
       run.dispatched();
       piRunStarted = true;
       const result = await piTurns.run({
-        ...(visualContext ? { visualContext } : {}),
+        ...(handedVisual ? { visualContext: handedVisual } : {}),
         text: request.text,
         messageId: request.messageId,
         sessionId: request.sessionId,

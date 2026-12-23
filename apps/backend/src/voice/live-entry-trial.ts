@@ -4,6 +4,7 @@ import { scrollMotionAtCue } from '../core/reflex.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
+import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, systemLiveClock, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveSpeechCues } from './live-motion-cues.js';
@@ -53,6 +54,8 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *    vision to the backend (the camera and screen share is WebRTC video sent to Foundry, which the documented contract describes
  *    only as audio input, so what the model perceives is unproven), so those inputs are no-ops
  *    here. The iPhone's origin needs no frame: the executor derives it on the server (`phoneVoiceOrigin`).
+ *    The one exception is a typed Send that names the picture Dan's client uploaded at that moment (`input_text.visual`,
+ *    `live-typed-visual.ts`): it is captioned once, for that message only, when the host has `vision`. Speech still gets no picture.
  *  - A Mail selection on any request: it needs a revisioned update frame that does not exist yet. It stays absent; a request that
  *    needs it is marked unbound, never guessed.
  *
@@ -115,6 +118,8 @@ export interface LiveTrialSettings {
 export interface LiveTrialModuleOptions {
   readonly trial: LiveTrialSettings;
   readonly ports: LiveFoundryTrialPorts;
+  /** The app's `/screen/frames` captioner, so a typed Send can name what it shows. Absent: typed input stays words only. */
+  readonly vision?: VoiceFrameCaptioner;
   readonly clock?: LiveClock;
   readonly bounds?: LiveBounds;
 }
@@ -546,6 +551,7 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         sessionConfig: sessionBody,
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.bounds ? { bounds: options.bounds } : {}),
+        ...(options.vision ? { vision: options.vision } : {}),
         bind: context => bindLiveWork(app, context, { deployment: options.trial.deployment, clock: options.clock ?? systemLiveClock }),
         // The database-backed usage store records each call's provider-reported seconds and closure (migration 0158); absent without a database.
         ...(app.usageStore ? { usage: app.usageStore } : {}),

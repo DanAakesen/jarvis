@@ -288,6 +288,34 @@ describe('Voice tool execution boundary', () => {
     expect(fx.events).not.toContain('dispatched');
   });
 
+  it('answers a typed Send from the picture it named, never from a new capture, and drops it if stopped while reading', async () => {
+    const captureWindowsScreen = vi.fn();
+    const visual = { source: 'screen' as const, description: 'A spreadsheet', capturedAt: '2026-05-01T10:00:00.000Z' };
+    const fx = fixture({ voiceScope: 'windows' });
+    const executor = createVoiceToolExecutor({ ...fx.host, captureWindowsScreen });
+
+    await executor.execute(run(fx, request({ typed: true, windowsOrigin }), { resolveVisual: () => Promise.resolve(visual) }).run);
+    expect(fx.piRuns[0]).toMatchObject({ visualContext: visual });
+    expect(captureWindowsScreen).not.toHaveBeenCalled();
+
+    const stopped = run(fx, request({ typed: true, turnId: 'turn-2', callId: 'call-2' }), {
+      resolveVisual: () => { stopped.supersede(); return Promise.resolve(visual); },
+    });
+    expect(await executor.execute(stopped.run)).toEqual({ kind: 'abandoned' });
+    expect(fx.piRuns).toHaveLength(1);
+  });
+
+  it('takes a last look at the picture at the handoff to PI, after the settings wait', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const visual = { source: 'screen' as const, description: 'A spreadsheet', capturedAt: '2026-05-01T10:00:00.000Z' };
+    const withdrawn = { ...visual, description: 'Shared frame unavailable for this request.' };
+    const prepared = run(fx, request({ typed: true }), { resolveVisual: () => Promise.resolve(visual) }).run;
+
+    await createVoiceToolExecutor(fx.host).execute({ ...prepared, confirmVisual: seen => (seen === visual ? withdrawn : seen) });
+
+    expect(fx.piRuns[0]).toMatchObject({ visualContext: withdrawn });
+  });
+
   it('never hands off a result that arrives after its identity ended, and cleans up', async () => {
     const fx = fixture({ holdPi: true });
     const executor = createVoiceToolExecutor(fx.host);

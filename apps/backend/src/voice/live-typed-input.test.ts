@@ -26,6 +26,8 @@ import {
   type LiveTypedTurn,
   type LiveTypedUndispatched,
 } from './live-typed-input.js';
+import type { VisualContext } from '../core/visual-context.js';
+import type { LiveTypedVisualTurn } from './live-typed-visual.js';
 import type { LiveAnswerHold, LiveContextOutcome, LiveLifecycleEvent, LiveTransport, LiveTransportSnapshot } from './live-webrtc.js';
 import type { VoiceToolRun, VoiceToolSettlement } from './tool-contract.js';
 
@@ -457,6 +459,7 @@ function rig(config: {
   readonly mode?: 'answered' | 'unsupported';
   readonly bounds?: Partial<LiveTypedBounds>;
   readonly options?: Partial<LiveTypedInputOptions>;
+  readonly visual?: (turn: LiveTypedVisualTurn) => Promise<VisualContext>;
 } = {}) {
   const frames: Array<{ frame: Frame; epoch: number | undefined; grantId: string | undefined }> = [];
   const closes: Array<[number, string]> = [];
@@ -498,6 +501,7 @@ function rig(config: {
           grantId: () => (world.epoch === undefined ? undefined : world.grantId),
           newEventId: () => `ev-${++world.ids}`,
           ...(config.bounds ? { bounds: config.bounds } : {}),
+          ...(config.visual ? { visual: config.visual } : {}),
           run: (request: LiveTypedAnswerRequest, dispatch: () => void) => new Promise<LiveTypedAnswer>((resolve, reject) => {
             asks.push({ request, dispatch, resolve, reject });
           }),
@@ -959,6 +963,75 @@ describe('typed input host', () => {
       r.host.receive(input(ID(1), 'read it'));
       expect(r.receipts()).toEqual([accepted(ID(1), 'm-8'), accepted(ID(1), 'm-8'), accepted(ID(1), 'm-8')]);
       expect(r.closes).toEqual([]);
+    });
+  });
+
+  describe('a Send that names the picture it was made with', () => {
+    const visual = (turnId: string, extra: Frame = {}): Frame => ({
+      source: 'camera', turnId, frameId: 'A'.repeat(32), capturedAt: '2026-05-01T10:00:00.000Z', ...extra,
+    });
+    const described = (turn: LiveTypedVisualTurn): VisualContext => ({
+      source: turn.visual.source, capturedAt: turn.visual.capturedAt, turnId: turn.visual.turnId, description: `seen for ${turn.messageId}`,
+    });
+    const seeing = (scope: LiveTypedScope = 'iphone') => {
+      const read: LiveTypedVisualTurn[] = [];
+      const r = rig({ scope, visual: turn => { read.push(turn); return Promise.resolve(described(turn)); } });
+      r.host.lifecycle(ready(1));
+      return { r, read };
+    };
+
+    it('is advertised only when the host reads pictures; otherwise the key is invalid and nothing is saved', () => {
+      expect(seeing().r.frames[0]!.frame).toMatchObject({ type: 'jarvis.voice.input_text.ready', acceptsVisualFrame: true });
+      const blind = rig();
+      blind.host.lifecycle(ready(1));
+      expect(blind.frames[0]!.frame).not.toHaveProperty('acceptsVisualFrame');
+      blind.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1)) }));
+      expect(blind.receipts()).toEqual([rejected(ID(1), 'invalid')]);
+      expect(blind.saves).toHaveLength(0);
+    });
+
+    it.each(['iphone', 'windows'] as const)('saves it with the %s press and gives it to that one turn only', async scope => {
+      const { r, read } = seeing(scope);
+      r.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1)) }));
+      r.host.receive(input(ID(2), 'and now'));
+      expect(r.saves[0]!.turn.context).toEqual({ visual: visual(ID(1)) });
+      expect(r.saves[1]!.turn.context).toEqual({});
+      expect(read).toEqual([]);
+      r.saves[0]!.resolve('m-1');
+      r.saves[1]!.resolve('m-2');
+      await settle();
+      expect(read).toEqual([{ visual: visual(ID(1)), messageId: 'm-1', text: 'what is this', epoch: 1, grantId: 'grant-1' }]);
+      await expect(r.asks[0]!.request.resolveVisual!()).resolves.toMatchObject({ description: 'seen for m-1' });
+      expect(r.asks[1]!.request).not.toHaveProperty('resolveVisual');
+      expect(r.receipts()).toEqual([accepted(ID(1), 'm-1'), accepted(ID(2), 'm-2')]);
+    });
+
+    it.each([
+      ['uploaded for another message', visual(ID(2))],
+      ['with an extra key', visual(ID(1), { description: 'a cat' })],
+      ['with no capture time', { source: 'camera', turnId: ID(1), frameId: 'A'.repeat(32) }],
+      ['from an unknown source', visual(ID(1), { source: 'photos' })],
+      ['that is not an object', 'camera'],
+    ])('refuses a picture %s, saving and reading nothing', (_label, named) => {
+      const { r, read } = seeing();
+      r.host.receive(input(ID(1), 'what is this', { visual: named }));
+      expect(r.receipts()).toEqual([rejected(ID(1), 'invalid')]);
+      expect(r.saves).toHaveLength(0);
+      expect(read).toEqual([]);
+    });
+
+    it('never reads a retry again, and refuses one that names another picture', async () => {
+      const { r, read } = seeing();
+      r.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1)) }));
+      r.saves[0]!.resolve('m-1');
+      await settle();
+      r.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1)) }));
+      r.host.receive(input(ID(1), 'what is this'));
+      r.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1), { frameId: 'B'.repeat(32) }) }));
+      expect(r.receipts()).toEqual([accepted(ID(1), 'm-1'), accepted(ID(1), 'm-1'), accepted(ID(1), 'm-1'), rejected(ID(1), 'conflict')]);
+      expect(r.saves).toHaveLength(1);
+      expect(r.asks).toHaveLength(1);
+      expect(read).toHaveLength(1);
     });
   });
 
