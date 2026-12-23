@@ -19,7 +19,7 @@
 // The Windows context is a second port: `windows: { shared(), resolve(), revoke(tabId, grant), holds(tabId, grant) }`. `shared()` says, synchronously and
 // before anything else, which tab the press shared (`{ tabId, title }`), or nothing. With no share the offer names only where Dan is (`windowsOrigin`, never a grant), and only to a host that advertised
 // `windowsContext`: it is what lets Live move the app, as Realtime does, and it gives no control of a page. An origin that cannot be resolved is left out, and one the host denies is offered once more
-// without it, so it never costs Dan the call. A share is named only when this call's entry frame advertised `windowsContext: true` (b871710ab) AND `windowsUnshare: true` (d6ba0e83d, a share Dan can
+// without it, so it never costs Dan the call; the started result then says `windows: "unavailable"`, because Live cannot move the app in this call and Dan is told. A share is named only when this call's entry frame advertised `windowsContext: true` (b871710ab) AND `windowsUnshare: true` (d6ba0e83d, a share Dan can
 // take back; shared/live-wire.mjs `validEntry`, the host's own signals). Nothing else grants a tab: a video share, `screen` included, is Dan's picture and gives Jarvis no control of the browser, so a host that did not advertise both gets the ordinary call
 // with exactly the offer it knew before (a `screen` video is still declared, with no origin and no grant), and the result says `sharing: "unavailable"` so Dan is told that Live
 // cannot use the tab. The context is resolved once per call, from the capture of the press (never from the current focus), after the entry and the peer's offer and before the offer;
@@ -124,6 +124,8 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     if (ending) return leave({ status: "ended", mode: "starting" });
 
     let context;
+    // The host takes an origin and this call starts without one, so Live cannot move the app: Dan is told.
+    let unplaced = false;
     // "unavailable": Dan shared a tab and this host cannot take it (it advertised no `windowsContext`), cannot let him take it back (no `windowsUnshare`, whatever video is declared), or this port cannot tell
     // when the panel stops it. The call is the ordinary one and Dan is told.
     const takesTab = entry.windowsContext === true && entry.windowsUnshare === true && typeof windows?.holds === "function";
@@ -138,7 +140,7 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
       if (!context) return leave({ status: "refused", reason: windowsContextRefusal });
     } else if (!shared && entry.windowsContext === true) {
       let named;
-      try { named = await windows?.resolve?.(); } catch { named = undefined; }
+      try { named = await windows?.resolve?.(); } catch { unplaced = true; }
       if (ending) return leave({ status: "ended", mode: "starting" });
       if (named?.origin && !named.grant) context = { windowsOrigin: named.origin };
     }
@@ -149,6 +151,7 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
       // Only an origin with no share is dropped after a denial: a denied share stays refused.
       if (context && !context.windowsTabGrant && answer.status === "denied" && answer.reason === windowsContextRefusal && !ending) {
         context = undefined;
+        unplaced = true;
         answer = await transport.offer(sdp, context, share, reserveVideo, briefing);
       }
     } catch { return leave({ status: "refused", reason: "offer_refused" }); }
@@ -163,7 +166,7 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
       }
       if (ending) return leave({ status: "ended", mode: "starting" });
       mode = "live";
-      return { status: "started", mode: "live", video: answer.video, ...(share ? { share } : {}), ...(reserveVideo && answer.video === true ? { reserved: [...entry.shares] } : {}), ...(context?.windowsTabGrant && !unshared ? { sharing: "taken" } : sharing ? { sharing } : {}) };
+      return { status: "started", mode: "live", video: answer.video, ...(share ? { share } : {}), ...(reserveVideo && answer.video === true ? { reserved: [...entry.shares] } : {}), ...(context?.windowsTabGrant && !unshared ? { sharing: "taken" } : sharing ? { sharing } : {}), ...(unplaced ? { windows: "unavailable" } : {}) };
     }
     closePeer();
     if (answer.status === "denied") return leave({ status: "refused", reason: answer.reason });

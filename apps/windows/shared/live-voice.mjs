@@ -36,6 +36,7 @@ export const liveMessages = Object.freeze({
   microphone: "Live needs the microphone.",
   context: "Live could not use the shared page. Share it again, or stop sharing and start Live without it.",
   sharingUnavailable: "Live cannot use the page you shared with this host.",
+  windowsUnavailable: "Live cannot control the app in this call. Start Live again to retry.",
   unshare: "Live ended because Jarvis could not confirm it stopped using the page you shared.",
   videoUnavailable: "This Jarvis host does not take that video.",
   videoNotTaken: "Jarvis did not take the video, so nothing is shared.",
@@ -429,6 +430,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         // The row is shown only for what the host took: "taken" is the host's own acceptance of the offer that named the tab, and the title is the page's own words.
         if (result.sharing === "taken" && tab && typeof tab.id === "string" && typeof tab.title === "string") { mine.shared = true; callbacks.shared?.({ id: tab.id, title: tab.title }); }
         else if (result.sharing === "unavailable") callbacks.patch({ liveNote: liveMessages.sharingUnavailable });
+        if (result.windows === "unavailable") callbacks.patch({ liveNote: liveMessages.windowsUnavailable });
         mine.reserved = reservedBy(result);
         shareBegan(mine, result, picture);
         publishShare(mine);

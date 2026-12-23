@@ -60,7 +60,7 @@
 // never appended, so it is not read aloud. That the live model SPEAKS the appended answer is the host's unverified assumption (W13): this rig sees the frame at the fake Foundry, never audio.
 // The shared tab (the last describes): Dan can refer to the browser tab he explicitly shared in a Live call without losing the conversation, and can stop sharing it without losing the call. The FIRST offer may carry `windowsOrigin {sessionId, surface, tabId?}` and
 // `windowsTabGrant`, and only when the host's own entry frame said it takes the origin (`windowsContext: true`, b871710ab) AND lets Dan take the tab back (`windowsUnshare: true`, d6ba0e83d; the runner sets LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1 for those hosts only)
-// AND Dan shared a tab for this press. A video share (`screen` included) is no grant of the browser and never names a tab on its own. A press that shared nothing names at most where Dan is (`windowsOrigin`, never a grant), and only to a host that says `windowsContext`, so Live can move the app; an unshared origin the host denies is offered once more without it. Everything else is exactly `{type, sdp}` (plus `share` on a video offer): a share on a host that did not advertise that is an ordinary call that says
+// AND Dan shared a tab for this press. A video share (`screen` included) is no grant of the browser and never names a tab on its own. A press that shared nothing names at most where Dan is (`windowsOrigin`, never a grant), and only to a host that says `windowsContext`, so Live can move the app; an unshared origin the host denies is offered once more without it, and the result says `windows: "unavailable"`. Everything else is exactly `{type, sdp}` (plus `share` on a video offer): a share on a host that did not advertise that is an ordinary call that says
 // `sharing: "unavailable"` (cb339f209 ends the call for any extra key, LIVE_CLIENT_STRICT=1; 1247e32a5 takes the fields but never says so; b871710ab takes the origin but cannot end the share, so a grant is never given to it). The grant is the browser panel's own for Dan's
 // Share, fresh per call (releasing it mints the tab's next), released once at every exit of the call. A reconnect repeats the same context or names none and never another (refused before the wire); a shared context the host cannot verify is its own `denied`
 // (`windows_context_unavailable`), never retried without it.
@@ -3264,6 +3264,13 @@ describe('Windows Live client: the shared tab on the first offer is the host\'s 
     await w.trial.stop();
   }, TEST_MS);
 
+  it('an origin the feed cannot name is left out: the call starts and the result says Live cannot move the app', async () => {
+    const w = await world({}, undefined, { shared: () => undefined, resolve: async () => { throw new Error('Windows is reconnecting.'); }, revoke() {} });
+    await enterLive(w, hostAdvertises ? { windows: 'unavailable' } : {});
+    expect(Object.keys(w.tap.sent[0]!)).toEqual(['type', 'sdp']);
+    await w.trial.stop();
+  }, TEST_MS);
+
   it.each([
     ['says nothing', silent, false, false],
     ['says it does not', { windowsContext: false, windowsUnshare: false }, false, false],
@@ -3484,6 +3491,12 @@ describe('Windows Live trial: the page shows the shared tab only when the host t
     expect(unavailable.shared).toEqual([]);
     expect(unavailable.patches.filter(values => 'liveNote' in values).at(-1)?.liveNote).toBe(liveMessages.sharingUnavailable);
     expect(unavailable.errors).toEqual([]);
+
+    // A call that started without Dan's Windows origin says that Live cannot control the app.
+    const unplaced = page({ status: 'started', mode: 'live', video: false, windows: 'unavailable' });
+    expect(await unplaced.controller.start()).toBe('live');
+    expect(unplaced.patches.filter(values => 'liveNote' in values).at(-1)?.liveNote).toBe(liveMessages.windowsUnavailable);
+    expect(unplaced.errors).toEqual([]);
 
     const refused = page({ status: 'refused', reason: 'windows_context_unavailable' });
     expect(await refused.controller.start()).toBe('failed');
@@ -4120,11 +4133,11 @@ describe.skipIf(!hostShares)('Windows Live client: the shared tab against a host
     expect(press.revoked).toEqual([]);
   }, TEST_MS);
 
-  it('an unshared origin the host cannot verify never costs Dan the call: the host is offered once more without it', async () => {
+  it('an unshared origin the host cannot verify never costs Dan the call: the host is offered once more without it, and the result says Live cannot move the app', async () => {
     const { w, press } = await originWorld();
     press.shared = undefined;
     press.resolve = async () => originNamed('2e6b0b64-8f1d-4c53-a7e9-4d0a6c1b9e32');
-    await enterLive(w);
+    await enterLive(w, { windows: 'unavailable' });
     expect(offersSent(w).map(frame => Object.keys(frame))).toEqual([['type', 'sdp', 'windowsOrigin'], ['type', 'sdp']]);
     expect(w.tap.received.filter(frame => frame.type === 'jarvis.live.refused')).toHaveLength(1);
     expect(nothingMade(w)).toEqual([1, 1, 1]);
