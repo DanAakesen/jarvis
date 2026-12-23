@@ -68,13 +68,17 @@ export function createVoiceHistory(options: { readonly storedOrder?: boolean } =
       while (history.length > MAX_VOICE_HISTORY_ENTRIES) history.shift();
     },
     stored(role, id, messageId) {
-      const index = history.findIndex(other => other.id === id && other.role === role);
-      const entry = history[index];
+      const entry = history.find(other => other.id === id && other.role === role);
       if (!entry) return;
       entry.messageId = messageId;
       if (!options.storedOrder || role !== 'dan') return;
-      const later = history.findIndex(other => other.role === 'dan' && storedAfter(other.messageId, messageId));
-      if (later >= 0 && later < index) history.splice(later, 0, ...history.splice(index, 1));
+      // Every stored turn of his is placed again, not only this one: an earlier message's id can be named before a later one's.
+      for (let index = 0; index < history.length; index += 1) {
+        const turn = history[index]!;
+        if (turn.role !== 'dan' || turn.messageId === undefined) continue;
+        const later = history.findIndex(other => other.role === 'dan' && storedAfter(other.messageId, turn.messageId!));
+        if (later >= 0 && later < index) history.splice(later, 0, ...history.splice(index, 1));
+      }
     },
     format(excludeOwnerId) {
       const turns = quoted(excludeOwnerId);
