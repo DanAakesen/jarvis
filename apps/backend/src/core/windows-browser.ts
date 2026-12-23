@@ -25,6 +25,7 @@ type Pending = {
   kind: WindowsBrowserRequest['kind'];
   grant?: string;
   continuousScrollStart?: boolean;
+  overtaken?: () => boolean;
   settle: (success: boolean, value?: unknown, ended?: Ended) => void;
   cancel: () => void;
 };
@@ -755,7 +756,8 @@ export class WindowsBrowserChannel {
 
   /**
    * `work` names the Live call the command runs for: a continuous scroll it starts is then reported by `observeMotions` against
-   * that call. It is never taken from the app, and without it the motion is simply not tied to any call.
+   * that call. It is never taken from the app, and without it the motion is simply not tied to any call. `overtaken` turns true
+   * once a later request has had the PC; a newer open is then sent although this command is still pending on the tab.
    */
   async request(
     owner: string,
@@ -764,6 +766,7 @@ export class WindowsBrowserChannel {
     signal: AbortSignal,
     grant?: string,
     work?: LiveWorkName,
+    overtaken?: () => boolean,
   ): Promise<unknown> {
     assertWindowsActionsAllowed(owner);
     signal.throwIfAborted();
@@ -774,7 +777,8 @@ export class WindowsBrowserChannel {
     if (connection?.owner !== owner) throw new ToolRefusal('The originating internal browser is disconnected.');
     if (this.pending.size >= 16) throw new BrowserTabBusyRefusal('The internal browser is busy.');
     for (const existing of this.pending.values()) {
-      if (existing.session === session && existing.tabId === request.tabId) {
+      // The app gives a tab to the newer address (or queues it behind a read), so an overtaken command never blocks an open.
+      if (existing.session === session && existing.tabId === request.tabId && !(request.kind === 'open' && existing.overtaken?.())) {
         throw new BrowserTabBusyRefusal(existing.kind === 'open'
           ? 'This internal browser tab is still loading. Wait for navigation to finish before starting another action.'
           : 'This internal browser tab is busy with another operation. Wait for it to finish and try again.');
@@ -908,6 +912,7 @@ export class WindowsBrowserChannel {
         tabId: request.tabId,
         kind: request.kind,
         ...(grant ? { grant } : {}),
+        ...(overtaken ? { overtaken } : {}),
         ...(continuousScrollStart ? { continuousScrollStart: true } : {}),
         settle,
         cancel: revoke,

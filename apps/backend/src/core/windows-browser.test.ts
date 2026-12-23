@@ -389,24 +389,47 @@ describe('Windows pane operations', () => {
     expect(shared.every(({ tabId, grant: frameGrant }) => tabId === older && frameGrant === grant)).toBe(true);
     expect(chrome).not.toHaveBeenCalled();
 
-    // Once a later request has had the PC, a plain open leaves the selected tab to it: a new tab, or nothing.
-    const overtaken = (origin: WindowsTurnOrigin, windows: string[], shared?: { id: string; grant: string }) => {
-      show(windows);
-      return pcTurn.run({ overtaken: () => true }, () => run(origin, open, shared));
-    };
-    await overtaken(hidden, ['notes', selected, older]);
-    const [late, lateRead] = sent();
-    expect(late).toEqual({ kind: 'open', tabId: expect.stringMatching(/^web-/u), grant: undefined, create: true });
-    expect([older, selected, foreignTab]).not.toContain(late!.tabId);
-    expect(lateRead).toEqual({ kind: 'inspect', tabId: late!.tabId, grant: undefined });
-    // Not overtaken still reuses, and a tab the turn already has stays its own, shared or not.
-    await pcTurn.run({ overtaken: () => false }, () => run(hidden, open));
-    expect(sent()[0]).toEqual({ kind: 'open', tabId: selected, grant: undefined, create: false });
-    await overtaken({ ...hidden, surface: 'browser', tabId: older }, ['notes', selected, older]);
-    expect(sent()[0]).toEqual({ kind: 'open', tabId: older, grant: undefined, create: false });
-    await overtaken({ ...hidden, surface: 'browser', tabId: older, grant }, ['notes', selected, older], { id: older, grant });
-    expect(sent()[0]).toEqual({ kind: 'open', tabId: older, grant, create: false });
+    // Once a later request has had the PC, this one changes no page: no open in the selected, focused or shared tab, so the
+    // newer page stays in view and the next plain open reuses it. An explicit new tab still opens.
+    const overtaken = (origin: WindowsTurnOrigin, input: Record<string, unknown>, shared?: { id: string; grant: string }) =>
+      pcTurn.run({ overtaken: () => true }, () => run(origin, input, shared));
+    await expect(overtaken(hidden, open)).rejects.toThrow(/later request has since used the PC/u);
+    await expect(overtaken({ ...hidden, surface: 'browser', tabId: older }, open)).rejects.toThrow(/later request/u);
+    await expect(overtaken({ ...hidden, surface: 'browser', tabId: older, grant }, open, { id: older, grant })).rejects.toThrow(/later request/u);
+    expect(sent()).toEqual([]);
+    await overtaken(hidden, { ...open, newTab: true });
+    expect(sent()[0]).toEqual({ kind: 'open', tabId: expect.stringMatching(/^web-/u), grant: undefined, create: true });
+    // Overtaken after the page was read: no click follows on the tab that may hold the newer page.
+    let late = false;
+    decide.mockImplementationOnce(async () => { late = true; return { operation: 'click', targetIndex: 0, confidence: 1 } as never; });
+    await expect(pcTurn.run({ overtaken: () => late }, () =>
+      run({ ...hidden, surface: 'browser', tabId: older, grant }, { goal: 'Click More videos' }, { id: older, grant })))
+      .rejects.toThrow(/later request/u);
+    expect(sent().map(({ kind }) => kind)).toEqual(['inspect']);
     broker.dispose();
+  });
+
+  it('sends a newer open past a pending command of an overtaken turn, and of no other', async () => {
+    const channel = new WindowsBrowserChannel();
+    const frames: Array<WindowsBrowserFrame | { id: string; kind: 'cancel' }> = [];
+    channel.connect('owner', 'session', (frame) => { frames.push(frame); return true; });
+    const signal = new AbortController().signal;
+    const tabId = 'web-' + randomUUID();
+    const open = { kind: 'open' as const, tabId, url: 'https://example.com/', create: false };
+    let late = false;
+    const older = channel.request('owner', 'session', open, signal, undefined, undefined, () => late);
+    older.catch(() => {});
+    await expect(channel.request('owner', 'session', open, signal)).rejects.toThrow(/still loading/u);
+    late = true;
+    // Only an open passes: the app gives it the tab, while a read or action would just wait behind the older load.
+    await expect(channel.request('owner', 'session', { kind: 'inspect', tabId }, signal)).rejects.toThrow(/still loading/u);
+    const newer = channel.request('owner', 'session', open, signal, undefined, undefined, () => false);
+    expect(frames.map(({ kind }) => kind)).toEqual(['open', 'open']);
+    await expect(channel.request('owner', 'session', open, signal)).rejects.toThrow(/still loading/u);
+    channel.receipt('owner', 'session', frames[0]!.id, tabId, false, { reason: 'superseded' });
+    channel.receipt('owner', 'session', frames[1]!.id, tabId, true, { tabId });
+    await expect(older).rejects.toThrow(/did not confirm navigation/u);
+    await expect(newer).resolves.toEqual({ tabId });
   });
 
   it('marks failed and timed-out internal open and act receipts as outcomeUnknown while keeping inspect failures plain', async () => {

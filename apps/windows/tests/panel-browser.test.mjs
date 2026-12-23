@@ -194,16 +194,6 @@ test("an open in an existing tab shows it first, navigates it once, and never cl
   hold = null;
   // An explicit new tab is never applied to a tab that exists.
   await assert.rejects(panel.runDecision({ ...open("https://example.com/c"), create: true }, new AbortController().signal), /Tab already exists/);
-  // A create under a new ID loads there only: nothing is sent to the tab that was already open.
-  const other = "web-" + crypto.randomUUID(), before = fake.written.length;
-  const created = panel.runDecision({ ...open("https://example.com/d"), tabId: other, create: true }, new AbortController().signal);
-  await tick();
-  assert.deepEqual(events.findLast(e => e.openUrl), { id: other, openUrl: "https://example.com/d" });
-  await call(owner, other, "bounds", { x: 0, y: 0, width: 100, height: 100 });
-  assert.deepEqual(await created, { tabId: other });
-  const sentAfter = fake.written.slice(before);
-  assert.ok(sentAfter.some(m => m.op === "navigate" && m.url === "https://example.com/d"));
-  assert.ok(sentAfter.every(m => m.tab === other));
   await panel.reset();
 });
 

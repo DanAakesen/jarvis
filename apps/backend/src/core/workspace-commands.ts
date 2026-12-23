@@ -323,7 +323,8 @@ export class WorkspaceCommandBroker {
    * `freshTab` marks an open Dan explicitly asked to put in a new tab; any other create is allowed only when the
    * originating app's snapshot verifies it has no internal browser tab (#2553).
    */
-  requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal, options: { freshTab?: true } = {}) {
+  requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal,
+    options: { freshTab?: true; overtaken?: (() => boolean) | undefined } = {}) {
     const connection = this.originatingConnection(origin);
     if (!connection?.snapshot || (origin.tabId && request.tabId !== origin.tabId)) {
       throw new ToolRefusal('The originating internal browser tab is unavailable.');
@@ -343,7 +344,7 @@ export class WorkspaceCommandBroker {
     } else if (request.kind === 'open' && request.create) {
       throw new ToolRefusal('A new internal browser tab is opened only when Dan asks for one or has none, fresh and without another tab’s share, so nothing was opened.');
     }
-    return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant, origin.liveWork);
+    return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant, origin.liveWork, options.overtaken);
   }
 
   windowsBrowserScrollState(origin: WindowsTurnOrigin | undefined, tabId: string): SharedTabScrollState | undefined {

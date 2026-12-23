@@ -1503,6 +1503,17 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
   const origin = panel ? windowsTurn.getStore() : undefined;
   if (origin) {
     const broker = request.server.workspaceCommands;
+    // Lets the broker send a newer open past a command of this turn once a later request has had the PC.
+    const turnOptions = () => {
+      const overtaken = pcTurn.getStore()?.overtaken;
+      return overtaken && { overtaken };
+    };
+    // A later request's page may be in the tab or in view now, so an overtaken turn no longer changes either.
+    const assertNotOvertaken = () => {
+      if (pcTurn.getStore()?.overtaken?.() === true) {
+        throw new ToolRefusal('A later request has since used the PC, so Jarvis did not change the internal browser for this one. Tell Dan; do not retry unless he asks again.');
+      }
+    };
     const snapshot = async (tabId: string, signal: AbortSignal) => {
       if (origin.tabId && tabId !== origin.tabId) {
         throw new ToolRefusal(origin.grant
@@ -1515,7 +1526,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
       if (!origin.grant && !panel!.navigated) {
         throw new ToolRefusal('This internal browser tab is not shared with this turn. Ask Dan to share the tab first.');
       }
-      const result = await broker.requestWindowsBrowser(origin, { kind: 'inspect', tabId }, signal);
+      const result = await broker.requestWindowsBrowser(origin, { kind: 'inspect', tabId }, signal, turnOptions());
       if (!validateSnapshot(result, tabId) || !safeUrl(result.url)) throw new ToolFailure('The internal browser tab did not return a readable page.');
       if (origin.grant && origin.tabId === tabId) {
         broker.recordWindowsBrowserSnapshot?.(origin, tabId, {
@@ -1548,12 +1559,10 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         // A plain open from a turn with no tab of its own reuses the tab Dan last selected in the same app, unshared, and
         // creates a tab only when that app shows none or Dan asked for a new one (#2553). The tab comes from the app's own
         // snapshot, never from the model, and an unavailable tab is refused by the app rather than silently duplicated.
-        // A request a later one has overtaken gets a new tab too: the selected one may now hold the newer page.
         let creating = false;
         let tabId = origin.tabId ?? panel!.turnTabId;
-        const fresh = panel!.fresh === true || (!tabId && pcTurn.getStore()?.overtaken?.() === true);
         if (!tabId && input.url) {
-          const selected = fresh ? null : broker.windowsWebTab(origin);
+          const selected = panel!.fresh ? null : broker.windowsWebTab(origin);
           if (selected === undefined) {
             throw new ToolRefusal('Dan’s Windows app has not reported its internal browser tabs, so nothing was opened. Try again in a moment.');
           }
@@ -1564,13 +1573,15 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         if (input.url) {
           const url = safeUrl(input.url);
           if (!url) throw new ToolRefusal('Choose an HTTP or HTTPS address.');
+          // A tab Dan asked for as new takes nothing from another request.
+          if (!panel!.fresh) assertNotOvertaken();
           if (progress) {
             progress.phase = 'opening';
             if (!signal.aborted) progress.inFlight = 'open';
           }
           const openStartedAt = performance.now();
           const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal,
-            fresh ? { freshTab: true } : undefined);
+            panel!.fresh ? { freshTab: true, ...turnOptions() } : turnOptions());
           if (progress) {
             progress.inFlight = undefined;
             progress.openMs = performance.now() - openStartedAt;
@@ -1608,6 +1619,8 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         if ((input.action === 'type' || input.action === 'select') && !origin.grant) {
           throw new ToolRefusal('Typing and selecting in the internal browser only work in a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
         }
+        // Stopping a scroll has its own check, and waiting changes nothing.
+        if (input.action !== 'wait' && !(input.action === 'scroll' && 'mode' in input && input.mode === 'stop')) assertNotOvertaken();
         if (input.action === 'scroll' && 'mode' in input) {
           if (!origin.grant || origin.tabId !== input.tabId) {
             throw new ToolRefusal('Continuous scrolling only works on the shared Windows internal browser tab for this turn.');
