@@ -294,11 +294,16 @@ function sensitiveText(value: string): boolean {
   return sensitiveGoal(value);
 }
 
+/** The PC host's rule for an observed application: "notepad++" is the only name with a plus sign. */
+export function isObservedApplication(value: unknown): value is string {
+  return typeof value === 'string' && (/^[\p{L}\p{N}_.-]{1,128}$/u.test(value) || /^notepad\+\+$/iu.test(value));
+}
+
 function validSnapshot(value: unknown): value is PcActSnapshot {
   return isRecord(value) && Object.keys(value).length === 3 &&
     typeof value.snapshotId === 'string' &&
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
-    typeof value.application === 'string' && /^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) &&
+    isObservedApplication(value.application) &&
     Array.isArray(value.elements) && value.elements.length <= 100 &&
     value.elements.every((element, index) => isRecord(element) &&
       Object.keys(element).length === 3 && element.index === index &&
@@ -320,8 +325,7 @@ function readCapture(value: unknown): PcActCapture | undefined {
   if (!isRecord(value) || Object.keys(value).length !== 5 ||
       typeof value.snapshotId !== 'string' ||
       !/^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) ||
-      typeof value.application !== 'string' ||
-      !/^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) ||
+      !isObservedApplication(value.application) ||
       !Number.isInteger(value.width) || (value.width as number) < 1 || (value.width as number) > 1280 ||
       !Number.isInteger(value.height) || (value.height as number) < 1 || (value.height as number) > 720 ||
       typeof value.png !== 'string' || value.png.length === 0 ||
@@ -401,7 +405,7 @@ function approvalSummary(
     ? 'VS Code'
     : application === 'explorer'
       ? 'File Explorer'
-      : application.replace(/[^\p{L}\p{N} ._-]/gu, ' ').slice(0, 80);
+      : application.replace(/[^\p{L}\p{N} ._+-]/gu, ' ').slice(0, 80);
   const targetName = target.name.replace(/[^\p{L}\p{N} .,:'/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 80);
   const description = targetName ? `${target.role} "${targetName}"` : target.role;
   return operation === 'type'

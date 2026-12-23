@@ -23,6 +23,7 @@ import {
 } from '../core/keyboard-actions.js';
 import {
   checkPcActGoal,
+  isObservedApplication,
   runPcAct,
   type PcActBridge,
   type PcActOptions,
@@ -42,6 +43,8 @@ const captureNotFound = 'The foreground Windows window is unavailable.';
 const unconfirmedOpen = 'The app or window this request opened was not confirmed in front, so nothing was clicked or typed. Open or switch to it with pc_open first.';
 const openedWindowMoved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
 const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
+// The PC matches app names loosely, so only the name in its receipt says that this is Codex.
+const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
 type TurnTarget = { windowId: string } | { application: 'chrome' | 'vscode' } | { unconfirmed: true };
@@ -411,11 +414,15 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     },
   });
   const targets = createTurnTargets();
-  const open = async (input: unknown, signal: AbortSignal, logger: PcTimingLogger) => {
+  const open = async (
+    input: unknown, signal: AbortSignal, logger: PcTimingLogger,
+    accepts: (result: Record<string, unknown>) => boolean = () => true,
+  ) => {
     // Until this open is confirmed, follow-on input must not fall back to whatever is in front.
     targets.set({ unconfirmed: true });
     const result = await runPcOpen(pc, input, signal, logger);
-    targets.set(openedTarget(input, result));
+    // Another app than the caller asked for never becomes the target of follow-on input.
+    if (accepts(result)) targets.set(openedTarget(input, result));
     return result;
   };
   return {
@@ -1083,7 +1090,10 @@ function openedTarget(input: unknown, result: Record<string, unknown>): TurnTarg
 
 async function runCodexPrompt(
   pc: PcDispatcher,
-  open: (input: unknown, signal: AbortSignal, logger: PcTimingLogger) => Promise<Record<string, unknown>>,
+  open: (
+    input: unknown, signal: AbortSignal, logger: PcTimingLogger,
+    accepts: (result: Record<string, unknown>) => boolean,
+  ) => Promise<Record<string, unknown>>,
   input: unknown,
   request: FastifyRequest,
   signal: AbortSignal,
@@ -1100,14 +1110,20 @@ async function runCodexPrompt(
   // A prompt the PC goal rules refuse must not leave Codex open.
   checkPcActGoal({ goal }, request);
 
+  const isCodex = (result: Record<string, unknown>) =>
+    typeof result.app === 'string' && codexAppName.test(result.app);
   let opened: Record<string, unknown>;
   try {
-    opened = await open({ target: 'app', value: 'Codex' }, signal, request.log);
+    opened = await open({ target: 'app', value: 'Codex' }, signal, request.log, isCodex);
   } catch (error) {
     if (error instanceof ToolRefusal && error.message === 'No installed app matched that name; nothing was launched.') {
       throw new ToolRefusal('The Codex desktop app is not installed or could not be found; no prompt was entered.');
     }
     throw error;
+  }
+  if (typeof opened.app === 'string' && !isCodex(opened)) {
+    throw new ToolRefusal(
+      `The PC opened ${JSON.stringify(opened.app.slice(0, 60))} instead of the Codex desktop app; no prompt was entered.`);
   }
   // Acting now would type the prompt into whichever other app is in front.
   if (opened.inFront === false) throw new ToolRefusal('Codex did not come to the front; no prompt was entered.');
@@ -1308,7 +1324,7 @@ function validWindowCapture(value: Record<string, unknown>): boolean {
   return Object.keys(value).length === 5 &&
     typeof value.snapshotId === 'string' &&
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
-    typeof value.application === 'string' && /^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) &&
+    isObservedApplication(value.application) &&
     Number.isInteger(value.width) && (value.width as number) >= 1 && (value.width as number) <= 1280 &&
     Number.isInteger(value.height) && (value.height as number) >= 1 && (value.height as number) <= 720 &&
     typeof value.png === 'string' && value.png.length >= 12 && value.png.length <= 1_000_000 &&
@@ -1325,7 +1341,7 @@ function validUiAutomationSnapshot(value: Record<string, unknown>): boolean {
   return Object.keys(value).length === 3 &&
     typeof value.snapshotId === 'string' &&
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
-    typeof value.application === 'string' && /^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) &&
+    isObservedApplication(value.application) &&
     Array.isArray(value.elements) && value.elements.length <= 100 &&
     value.elements.every((element, index) => isRecord(element) && Object.keys(element).length === 3 &&
       element.index === index && typeof element.role === 'string' && element.role.length <= 64 &&

@@ -288,8 +288,22 @@ describe('codex_prompt', () => {
   function setup(planner: { decide: () => Promise<unknown> } = { decide: async () => { throw new Error('unused'); } }) {
     const app = desktopApp(['apps', 'windows']);
     const module = createPcModule({ desktop: app.channel, pcActPlanner: planner as never });
-    return { codex: module.tools.find((tool) => tool.name === 'codex_prompt')!, app };
+    const tool = (name: string) => module.tools.find((candidate) => candidate.name === name)!;
+    return { codex: tool('codex_prompt'), act: tool('pc_act'), app };
   }
+
+  it.each(['MyCodex', 'Codec'])('enters nothing when the PC opened %s instead of Codex, then or later in that request', async (name) => {
+    const { codex, act, app } = setup();
+    const running = rejection(withConfirmationTurn('301', async () =>
+      codex.execute({ prompt: 'Summarise the open pull requests in dan/jarvis' }, request, live())));
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app']));
+    app.answer({ type: 'result', result: { opened: true, app: name, windowId: randomUUID() } });
+    expect((await running).message).toBe(`The PC opened "${name}" instead of the Codex desktop app; no prompt was entered.`);
+    const typing = rejection(withConfirmationTurn('301', async () =>
+      act.execute({ goal: 'Type "hello" into the prompt' }, request, live())));
+    expect((await typing).message).toMatch(/nothing was clicked or typed/u);
+    expect(commands(app.frames)).toEqual(['open_app']);
+  });
 
   it('refuses a prompt the PC goal rules refuse before it opens Codex', async () => {
     const { codex, app } = setup();
@@ -319,12 +333,12 @@ describe('codex_prompt', () => {
     expect(await running).toBeInstanceOf(ToolFailure);
   });
 
-  it('reads only the verified Codex window and stops when another app takes the front', async () => {
+  it.each(['Codex', 'Codex (Beta)', 'OpenAI Codex'])('reads only the verified %s window and stops when another app takes the front', async (name) => {
     const { codex, app } = setup();
     const windowId = randomUUID();
     const running = rejection(codex.execute({ prompt: 'Summarise the open pull requests in dan/jarvis' }, request, live()) as Promise<unknown>);
     await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app']));
-    app.answer({ type: 'result', result: { opened: true, app: 'Codex', windowId } });
+    app.answer({ type: 'result', result: { opened: true, app: name, windowId } });
     await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot']));
     expect(app.frames.at(-1)).toMatchObject({ data: { arguments: { windowId } } });
     app.answer({ type: 'error', error: 'not_found' });
@@ -356,12 +370,12 @@ describe('follow-on input of the same request', () => {
   const notepad = { target: 'app', value: 'Notepad' };
   const noteField = () => ({ snapshotId: randomUUID(), application: 'Notepad', elements: [{ index: 0, role: 'edit', name: 'Note' }] });
 
-  function setup() {
+  function setup(locateElements: () => Promise<never[]> = async () => []) {
     const app = desktopApp(['apps', 'windows', 'chrome']);
     const module = createPcModule({
       desktop: app.channel,
       pcActPlanner: { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1, text: 'milk' }) } as never,
-      pcActVisionModel: { locateElements: async () => [] },
+      pcActVisionModel: { locateElements },
     });
     const run = (turn: string, name: string, input: unknown) => withConfirmationTurn(turn, async () =>
       module.tools.find((tool) => tool.name === name)!.execute(input, request, live()));
@@ -376,6 +390,34 @@ describe('follow-on input of the same request', () => {
     const lastArguments = () => (app.frames.at(-1)!.data as { arguments: unknown }).arguments;
     return { app, run, sent, open, lastArguments };
   }
+
+  it('reads the Notepad++ window it opened, and no other name with a plus', async () => {
+    const locate = vi.fn(async () => [] as never[]);
+    const { app, run, sent, open } = setup(locate);
+    const view = (application: string) => ({ ...noteField(), application, elements: [] });
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+    await open('101', { target: 'app', value: 'Notepad++' },
+      { type: 'result', result: { opened: true, app: 'Notepad++', windowId: randomUUID() } });
+
+    const looking = rejection(run('101', 'pc_act', goal));
+    for (const [count, result] of [
+      [2, view('notepad++')],
+      [3, view('notepad++')],
+      [4, { snapshotId: randomUUID(), application: 'notepad++', width: 1, height: 1, png }],
+      [5, view('notepad++')],
+    ] as const) {
+      await sent(count);
+      app.answer({ type: 'result', result });
+    }
+    expect((await looking).message).toBe('No safe visual controls were found. Please clarify the target or change the window.');
+    expect(locate).toHaveBeenCalledOnce();
+
+    const other = rejection(run('101', 'pc_act', goal));
+    await sent(6);
+    app.answer({ type: 'result', result: view('g++') });
+    expect(await other).toBeInstanceOf(ToolFailure);
+    expect(commands(app.frames)).toHaveLength(6);
+  });
 
   it('observes only the window pc_open confirmed, so a focus switch before the snapshot stops it', async () => {
     const { app, run, sent, open, lastArguments } = setup();
