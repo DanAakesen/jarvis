@@ -27,7 +27,10 @@ function subscribe(fn:()=>void){
 }
 type SleepTarget={targets:{sleepHours:number|null}};
 const noServer=():SleepTarget=>({targets:{sleepHours:null}});
-const sleepReport=(value:SleepTarget)=>!!value?.targets&&typeof value.targets==="object";
+const sleepReport=(value:SleepTarget)=>{
+  const hours=value?.targets?.sleepHours;
+  return hours===null||typeof hours==="number"&&hours>=0&&hours<=24;
+};
 
 /** The sleep goal Jarvis holds, so every device measures against the same one. */
 function useSavedSleepGoal(account:string|null){
@@ -47,12 +50,15 @@ function useSavedSleepGoal(account:string|null){
 function useSleepSources(account:string|null){
   const local=useSyncExternalStore(subscribe,()=>read("Sleep")),saved=useSavedSleepGoal(account);
   const useLocal=saved.unsaved||saved.failed||!window.jarvisWindow||!account;
-  return {local,saved,value:saved.value??(useLocal?local:null)};
+  const value=saved.value??(useLocal?local:null);
+  // Unavailable is not unset: Jarvis could not be read and this PC holds no goal either.
+  return {local,saved,value,unavailable:value===null&&saved.failed};
 }
 export const useSleepGoal=(account:string|null)=>useSleepSources(account).value;
+export const useSleepTarget=(account:string|null)=>useSleepSources(account);
 
 /** `current` is the value in force, or null when unset; the field follows it until the owner types. `clear` unsets it. */
-function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid}:{goal:Goal;current:number|null;note?:string;unsaved?:boolean;write:(value:number,enter:boolean)=>Promise<void>|void;clear?:()=>void;begin?:()=>void;invalid?:string}){
+function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid,empty="Unset"}:{goal:Goal;current:number|null;note?:string;unsaved?:boolean;write:(value:number,enter:boolean)=>Promise<void>|void;clear?:()=>void;begin?:()=>void;invalid?:string;empty?:string}){
   const [draft,setDraft]=useState<string|null>(null),[error,setError]=useState("");
   const shown=current===null?"":String(current);
   async function save(enter:boolean){
@@ -75,7 +81,7 @@ function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid}:{goal:G
   }
   // The unit is also on the label as data, so Settings can show it outside the field.
   return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
-    <input aria-label={goal+" goal"} inputMode="decimal" placeholder="Unset" value={draft??shown}
+    <input aria-label={goal+" goal"} inputMode="decimal" placeholder={empty} value={draft??shown}
       aria-invalid={!!error} onChange={e=>{if(draft===null)begin?.();setDraft(e.target.value);setError("");}} onBlur={()=>void save(false)}
       onKeyDown={e=>{
         if(e.key==="Enter"){e.preventDefault();void save(true);}
@@ -98,18 +104,17 @@ function GoalField({goal}:{goal:Goal}){
   return <GoalInput goal={goal} current={useSyncExternalStore(subscribe,()=>read(goal))} write={value=>keep(goal,value)} clear={()=>forget(goal)}/>;
 }
 function SleepField({account}:{account:string|null}){
-  const {local,saved,value:current}=useSleepSources(account);
+  const {local,saved,value:current,unavailable}=useSleepSources(account);
   const api=window.jarvisWindow;
   const seen=useRef<number|null>(null),warned=useRef<number|null>(null);
   const begin=()=>{seen.current=saved.value;warned.current=null;};
   async function write(value:number,enter:boolean){
     if(!api||!account){keep("Sleep",value);return;}
-    const failed="Not saved to Jarvis. Check the connection and try again.";
     // An untouched value is only offered while Jarvis holds no goal.
     if(enter&&saved.unsaved&&warned.current===null)seen.current=null;
     let shared:number|null;
     try{shared=(await api.workspace<SleepTarget>("sleepTarget",{})).targets.sleepHours;}
-    catch{throw new Error(failed);}
+    catch{throw new Error("Not saved. Jarvis's sleep goal is unavailable right now; try again.");}
     // A goal set elsewhere in the meantime is replaced only after the owner has read about it and pressed Enter.
     if(sleepGoalConflict(seen.current,shared,value)&&!(enter&&warned.current===shared)){
       warned.current=shared;
@@ -117,7 +122,8 @@ function SleepField({account}:{account:string|null}){
       throw new Error("Jarvis now has "+number(shared!)+" h, set elsewhere. Press Enter to replace it.");
     }
     try{await api.workspace("saveSleepTarget",{sleepHours:value});}
-    catch{throw new Error(failed);}
+    // Jarvis's own reason matters: it refuses the goal until the coach profile exists.
+    catch(e){throw new Error("Not saved to Jarvis. "+(e instanceof Error?e.message:"Try again."));}
     window.dispatchEvent(new CustomEvent("sleep-goal",{detail:value}));
     seen.current=value;
     keep("Sleep",value);
@@ -125,7 +131,7 @@ function SleepField({account}:{account:string|null}){
   const offered=saved.unsaved&&local!==null;
   const note=!api||!account?undefined:offered?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal"+(local===null?".":"; showing this PC's."):undefined;
   // Jarvis keeps a shared goal once set, so only a goal saved on this PC alone can be emptied.
-  return <GoalInput goal="Sleep" current={current} unsaved={offered} note={note} write={write} begin={begin}
+  return <GoalInput goal="Sleep" current={current} empty={unavailable?"Unavailable":"Unset"} unsaved={offered} note={note} write={write} begin={begin}
     clear={saved.value===null?()=>forget("Sleep"):undefined} invalid="Use a number from 0 to 24. A shared goal cannot be cleared."/>;
 }
 export function ChartGoals({metric,account}:{metric?:"sleep"|"nutrition";account:string|null}){

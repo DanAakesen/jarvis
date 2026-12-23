@@ -50,5 +50,6 @@ test("health progress and the sleep goal reach only their own owner routes", () 
   assert.throws(() => workspaceRequest("healthProgress", { period: "year" }));
   assert.throws(() => workspaceRequest("healthProgress", { period: "day", date: "yesterday" }));
   assert.deepEqual(workspaceRequest("saveSleepTarget", { sleepHours: 7.5 }), { method: "PATCH", path: "/health/sleep-target", body: { sleepHours: 7.5 } });
-  for (const input of [{ sleepHours: 25 }, { sleepHours: "8" }, { sleepHours: 8, extra: 1 }]) assert.throws(() => workspaceRequest("saveSleepTarget", input));
+  assert.deepEqual(workspaceRequest("saveSleepTarget", { sleepHours: 0 }).body, { sleepHours: 0 });
+  for (const input of [{ sleepHours: null }, { sleepHours: 25 }, { sleepHours: "8" }, { sleepHours: 8, extra: 1 }]) assert.throws(() => workspaceRequest("saveSleepTarget", input));
 });

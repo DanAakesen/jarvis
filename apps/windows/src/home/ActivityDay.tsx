@@ -10,7 +10,7 @@ import { sleepPercent } from "../health/health-math.mjs";
 const whole = (value: number) => Math.round(value).toLocaleString();
 const or = (value: number | null | undefined, format = whole) => typeof value === "number" ? format(value) : "–";
 
-export type DayGoal = { value: number | null; target: number | null; note: ReactNode };
+export type DayGoal = { value: number | null; target: number | null; note: ReactNode; targetUnavailable?: boolean };
 
 function Goal({ id, icon, label, value, share, tone: stands, foot, open }: {
   id: string; icon: ReactNode; label: string; value: ReactNode; share: number | null; tone: Tone | null; foot: ReactNode; open: () => void;
@@ -75,7 +75,7 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, burnedUnr
           foot={steps.value === null ? steps.note : steps.target === null ? "No step target" : whole(steps.value) + " of " + whole(steps.target)} />}
         {show("sleep") && <Goal id="sleep" icon={<Moon size={15} aria-hidden="true" />} label="Sleep" open={() => openHealth({ metric: "sleep", period: "Day" })}
           value={sleep.value === null ? "–" : hoursText(sleep.value)} share={sleepPercent(sleep.value, sleep.target)} tone={standing(sleep.value, sleep.target, { near: .85 })}
-          foot={sleep.value === null ? sleep.note : short === null ? "No sleep target" : short > 0 ? hoursText(short / 60) + " short of " + hoursText(sleep.target!) : "Target of " + hoursText(sleep.target!) + " met"} />}
+          foot={sleep.value === null ? sleep.note : short === null ? (sleep.targetUnavailable ? "Sleep target unavailable" : "No sleep target") : short > 0 ? hoursText(short / 60) + " short of " + hoursText(sleep.target!) : "Target of " + hoursText(sleep.target!) + " met"} />}
       </div>
     </div>
     {(show("gym") || show("run")) && <div className="jv-day__foot">

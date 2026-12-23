@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { calorieBudget, catchUp, dayEnergy, dayTotals, liftsByExercise, parseSleepGoal, periodBurn, sessionsOf, sleepGoalConflict, sleepPercent, sleepShare, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
+import { calorieBudget, catchUp, dayBudgets, dayEnergy, dayTotals, liftsByExercise, parseSleepGoal, periodBurn, sessionsOf, sleepGoalConflict, sleepPercent, sleepShare, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
 
 test("the calorie budget follows the Nutrition targets and is unknown when one is unset", () => {
   assert.equal(calorieBudget(2100, 400, 500), 2000);
@@ -21,6 +21,19 @@ test("a sleep goal of zero is a goal, blank text is none and nothing is divided 
   assert.equal(sleepPercent(9, 8), 100);
   assert.equal(sleepPercent(6, null), null);
   assert.equal(sleepPercent(null, 8), null);
+});
+
+test("a shared 6.75 h goal is replaced by a 7,5 h one typed either way, and an unset goal by the first save", () => {
+  for (const text of ["7,5", "7.5"]) assert.equal(parseSleepGoal(text), 7.5);
+  assert.equal(parseSleepGoal("6,75"), 6.75);
+  assert.equal(sleepGoalConflict(6.75, 6.75, parseSleepGoal("7,5")), false);
+  assert.equal(sleepGoalConflict(null, null, parseSleepGoal("7,5")), false, "absent goal");
+});
+
+test("the progress budget wins over a locally worked out one, including an unknown one", () => {
+  const year = ["d1", "d2", "d3", "d4"];
+  const served = [{ date: "d2", budgetKcal: 1900 }, { date: "d3", budgetKcal: null }];
+  assert.deepEqual(dayBudgets(year, [400, 400, 400, null], served, 2100, 500), [2000, 1900, null, null]);
 });
 
 test("saving never silently replaces a shared sleep goal set elsewhere", () => {

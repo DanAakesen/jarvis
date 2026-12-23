@@ -8,7 +8,7 @@ import { Loading } from "../design/Loading";
 import { useChartGoal, useSleepGoal } from "../ui/ChartGoals";
 import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
 import { muscleGroups, type Lift, type Row } from "../chat/health-data";
-import { calorieBudget, catchUp, dayEnergy, dayTotals, liftsByExercise, periodBurn, sleepShare, streaks, weeksOf, workoutTypes, zoneMinutes } from "./health-math.mjs";
+import { catchUp, dayBudgets, dayEnergy, dayTotals, liftsByExercise, periodBurn, sleepShare, streaks, weeksOf, workoutTypes, zoneMinutes } from "./health-math.mjs";
 import { progressQuery } from "./health-progress.mjs";
 import { heartRate, useHealth, useLifts, useMetric, useNutritionTargets, useRows, useTrainingTargets, useStored, valuesOf, yearOf } from "./health-read";
 import { useHealthProgress } from "./progress-data";
@@ -36,7 +36,7 @@ export function useEnergy() {
   const eaten = nutrient("energy_kcal");
   const restingTarget = targets.data?.targets.restingKcal ?? null, deficitTarget = targets.data?.targets.deficitKcal ?? null;
   return { year, ...energy, eaten, nutrient, deficit: year.map((_, i) => energy.burned[i] === null || eaten[i] === null ? null : energy.burned[i]! - eaten[i]!),
-    budget: energy.active.map(kcal => calorieBudget(restingTarget, kcal, deficitTarget)),
+    budget: dayBudgets(year, energy.active, served, restingTarget, deficitTarget),
     /** The server's burned total for the selected period; null where it does not cover it (90 days and a year). */
     periodServed: query && query.period !== "day" ? read(selected.data)?.energyBurned.current ?? null : null,
     deficitTarget, proteinTarget: targets.data?.targets.proteinGrams ?? null, reads: [active, basal, days, targets] };

@@ -82,6 +82,15 @@ export function calorieBudget(resting, active, deficit) {
   return resting === null || active === null || deficit === null ? null : resting + active - deficit;
 }
 
+/** Each day's calorie budget: the server's progress budget where it has read the day, unknown included, otherwise
+ *  worked out from the Nutrition targets.
+ * @param {string[]} year @param {(number|null)[]} active @param {readonly {date:string,budgetKcal:number|null}[]} served
+ * @param {number|null} resting @param {number|null} deficit */
+export function dayBudgets(year, active, served, resting, deficit) {
+  const byDay = new Map(served.map(day => [day.date, day.budgetKcal]));
+  return year.map((date, i) => byDay.has(date) ? byDay.get(date) ?? null : calorieBudget(resting, active[i] ?? null, deficit));
+}
+
 /** The day totals the server would count: an iPhone row that is not a merged Apple Health day total may hold only part of
  *  the day, and another unit is not energy in kcal.
  * @param {readonly any[]|undefined} rows */

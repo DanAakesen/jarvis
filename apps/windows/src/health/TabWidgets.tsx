@@ -13,6 +13,7 @@ import { HealthReadings } from "../chat/HealthReadings";
 import { filterWorkoutLog } from "./guided-health.mjs";
 import { activityName, rolling, streaks, weeksOf } from "./health-math.mjs";
 import { useHealth, useLifts, useMetric, useReport, useRows, valuesOf } from "./health-read";
+import { useHealthProgress } from "./progress-data";
 import { Chart, DayGrid, Legend, Split, fixed, tone, whole } from "./health-charts";
 import { Panel, Stat, Stats, Stepper, average, dayText, known, lastKnown, mondays, signed, sum, takeMusclePick, useBody, useMusclePick, useTraining, useWindow, type Session } from "./HealthParts";
 import { sizeOf, usePanelPlace } from "../design/PanelLayout";
@@ -335,7 +336,11 @@ export function OnLoggedDays() {
 }
 
 export function BudgetToday() {
-  const report = useReport<Budget>("nutritionBudget", {}, sampleBudget, budgetReport), data = report.data;
+  const report = useReport<Budget>("nutritionBudget", {}, sampleBudget, budgetReport);
+  const { today } = useHealth(), progress = useHealthProgress({ period: "day" });
+  // Today's figures are the progress budget, the same as on Home.
+  const served = progress.data?.today === today ? progress.data.todayBudget : null;
+  const data = report.data && { ...report.data, kcal: served?.kcal ?? report.data.kcal, protein: served?.protein ?? report.data.protein };
   const kcal = (value: number | null) => value === null || value === undefined ? "–" : whole(value) + " kcal";
   return <Panel title="Energy budget" sub={data ? dayText(data.localDate, true) : undefined} w={3} loading="tiles" reads={[report]}>{() => data && <>
     <Stat lower tone={standing(data.kcal.eatenKcal, data.kcal.allowanceKcal, { lower: true, near: .9 })} label={data.kcal.remainingKcal !== null && data.kcal.remainingKcal < 0 ? "Over the allowance" : "Remaining"} value={data.kcal.remainingKcal === null ? null : whole(Math.abs(data.kcal.remainingKcal))} unit="kcal" />

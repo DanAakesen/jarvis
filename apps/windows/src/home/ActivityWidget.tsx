@@ -9,7 +9,7 @@ import type { HealthProgress } from "@jarvis/contracts";
 import { progressReport } from "../health/progress-data";
 import { sampleProgress } from "../health/progress-sample";
 import { ActivityDay } from "./ActivityDay";
-import { useSleepGoal } from "../ui/ChartGoals";
+import { useSleepTarget } from "../ui/ChartGoals";
 import { sleepPercent } from "../health/health-math.mjs";
 import { changeWay, standing, standingWord, weekStanding, type Tone } from "../design/standing.mjs";
 import { addDays, countSessions, daysBetween, hoursText, latest, mean, perDay, periodStart, progress, sessionsOf, sessionsPerDay, tileGrid, weekStart } from "./home-data.mjs";
@@ -111,7 +111,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const health = useHomeRead<HealthProgress>(account, "healthProgress", { period: "day" }, useCallback(() => sampleProgress({ period: "day" }, today), [today]), progressReport);
   // The server's burned and eaten per day for the Week and Month deficits.
   const history = useHomeRead<HealthProgress>(account, "healthProgress", { period: "30d" }, useCallback(() => sampleProgress({ period: "30d" }, today), [today]), progressReport);
-  const sleepTarget = useSleepGoal(account);
+  const { value: sleepTarget, unavailable: sleepTargetUnavailable } = useSleepTarget(account);
 
   // The tiles fill the widget: its size decides the columns, and a tile with room draws its trend large.
   const [box, setBox] = useState({ width: 0, height: 0 });
@@ -225,7 +225,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
     : dayView ? <ActivityDay show={show} kcal={kcal} restingBurned={burnNow?.restingKcal ?? null} activeBurned={burnNow?.activeKcal ?? null} burnedUnread={burnNow ? undefined : text(health, "Not read today")}
         budgetNote={budgetNote ?? (typeof kcal?.remainingKcal === "number" ? null : text(budget, "Not enough data today"))} protein={todayRead?.todayBudget.protein ?? budget.data?.protein}
         steps={{ value: serverDay ? serverDay.steps : todayOf(steps, "metric_date", stepOf), target: stepTarget, note: serverDay ? "No steps synced today" : text(steps, "No steps synced today") }}
-        sleep={{ value: serverDay ? serverDay.sleepHours : todayOf(sleep, "sleep_date", sleepValue), target: sleepTarget, note: serverDay ? "No sleep synced for last night" : text(sleep, "No sleep synced for last night") }}
+        sleep={{ value: serverDay ? serverDay.sleepHours : todayOf(sleep, "sleep_date", sleepValue), target: sleepTarget, targetUnavailable: sleepTargetUnavailable, note: serverDay ? "No sleep synced for last night" : text(sleep, "No sleep synced for last night") }}
         workouts={todaySessions} log={logMap} openHealth={openHealth} openTargets={openTargets} />
     : <div className={"jv-kpis jv-kpis--fit" + (roomy ? " jv-kpis--roomy" : "") + tight + (tiles.tileWidth < 130 ? " jv-kpis--narrow" : "")} ref={watch} style={{ "--cols": tiles.columns } as React.CSSProperties}>
       {!tileParts.some(show) && <p className="jv-note-line">Protein is shown in the Day view.</p>}
@@ -238,7 +238,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
         more={big("steps", "Steps", series(steps, "metric_date", stepOf, window), window, "steps", "Steps per day, " + span, stepTarget, whole, series(steps, "metric_date", stepOf, before(window)))} />}
       {show("sleep") && <Tile numbers={numbers} icon={<Moon size={size} />} id="sleep" colour={widget.colours.sleep} label="Sleep" value={sleepNow === null ? null : hoursText(sleepNow)} unit={sleepTarget === null ? "a night" : "/ " + hoursText(sleepTarget).replace(" 00", "")}
         bar={sleepPercent(sleepNow, sleepTarget)} tone={standing(sleepNow, sleepTarget, { near: .85 })} better="up" open={() => openHealth({ metric: "sleep", period })} delta={changed(sleep, "sleep_date", sleepValue, window)}
-        foot={sleepNow === null ? text(sleep, "No sleep synced") : short === null ? "Avg · no target" : "Avg · " + (short > 0 ? short + " min short" : short < 0 ? -short + " min over" : "on target")}
+        foot={sleepNow === null ? text(sleep, "No sleep synced") : short === null ? (sleepTargetUnavailable ? "Avg · target unavailable" : "Avg · no target") : "Avg · " + (short > 0 ? short + " min short" : short < 0 ? -short + " min over" : "on target")}
         spark={<Spark data={sleepValues} mark={markOf("sleep")} label={"Sleep per night, " + span} />}
         more={big("sleep", "Asleep", series(sleep, "sleep_date", sleepValue, window), window, "h", "Sleep per night, " + span, sleepTarget, one, series(sleep, "sleep_date", sleepValue, before(window)))} />}
       {show("active") && <Tile numbers={numbers} icon={<Fire size={size} />} id="active" colour={widget.colours.active} label="Active" value={activeTotal === null ? null : whole(activeTotal)} unit={"kcal in " + activeList.length + " days"}
