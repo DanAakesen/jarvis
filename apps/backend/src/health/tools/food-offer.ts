@@ -93,23 +93,27 @@ const volumeUnit = /(?:l|liters?|litres?)$/iu;
 const hedgeBefore = String.raw`(?:(?:ca\.?|cirka|omkring|about|~)\s*)?$`;
 // "for" must open a phrase or follow the calories, so "protein står for 90 g" is not a portion.
 const portionLead = new RegExp(String.raw`(?:(?:^\s*|[.,!?:;(\n/]\s*|(?:kcal|calories)\s+)(?:[-•]\s*)?for|` +
-  String.raw`(?<![\p{L}])(?:portion(?:en|sstørrelse)?|serving)(?:\s+size)?(?:\s+(?:på|of))?)\s*[:=(]?\s*(?:(?:a|an|the|en|et)\s+)?` +
+  String.raw`(?<![\p{L}])(?:portion(?:en|sstørrelse)?|serving)(?:\s+size)?(?:\s+(?:på|of))?)\s*[:=(|]?\s*(?:(?:a|an|the|en|et)\s+)?` +
   hedgeBefore, 'iu');
-// A volume is what was eaten or drunk, not a nutrient amount, so ordinary wording before it is enough.
-const volumeLead = new RegExp(String.raw`(?:\(|(?<![\p{L}])(?:på|for|of|a|an|en|et)\s)\s*${hedgeBefore}`, 'iu');
-const water = /^\s*(?:(?:of|af)\s+)?(?:vand|water)(?![\p{L}])/iu;
+// Water or fluid intake named just before or after an amount: "vand på 2 l", "Vand (2 l)", "2 l flaske vand".
+const water = String.raw`(?:(?:poste|dansk|kilde|mineral)?vand(?:et|flasken?|indtag(?:et)?)?|water(?:\s+intake)?|` +
+  String.raw`væske(?:n|indtag(?:et)?)?|fluids?(?:\s+intake)?)(?![\p{L}])`;
+const waterBefore = new RegExp(String.raw`(?<![\p{L}])${water}(?:\s*(?:(?:i\s+dag|i\s+alt|in\s+total|today|på|of|er|is|` +
+  String.raw`ca\.?|cirka|omkring|about|around|approx\.?)(?![\p{L}])|[:=(|~≈–—-]))*\s*$`, 'iu');
+const waterAfter = new RegExp(
+  String.raw`^\s*(?:(?!(?:og|and|med|with|i|in|til|to|plus)(?![\p{L}]))\p{L}+\s+){0,2}\(?${water}`, 'iu');
 const headingLead = new RegExp(String.raw`(?:^|\n)\s*(?:(?:[-•*>]|#{1,6})\s*)?${hedgeBefore}`, 'iu');
 const headingEnd = /^\s*(?::|[–—-]\s)/u;
 // The figure opens a line as a heading, and calories follow in the same paragraph.
 const headsEstimate = (before: string, after: string) => headingLead.test(before) && headingEnd.test(after) &&
   energyTextPattern.test(after.replace(headingEnd, '').trimStart().split(/\n\s*\n/u)[0]!);
-// Grams can be a nutrient amount and water carries no calories, so a portion needs wording that presents it as one.
+// A volume is the portion unless it is water. Grams can be a nutrient amount, so they must be introduced or headed as one.
 const statesPortion = (text: string, nutrients = nutrientFigures(text)) => Array.from(text.matchAll(massOrVolume))
   .some(({ 0: figure, index }) => {
     const before = text.slice(0, index);
     const after = text.slice(index + figure.length);
-    return !nutrients.has(index) && !water.test(after) && (portionLead.test(before) || headsEstimate(before, after) ||
-      volumeUnit.test(figure) && volumeLead.test(before));
+    return !nutrients.has(index) && !waterBefore.test(before) && !waterAfter.test(after) &&
+      (volumeUnit.test(figure) || portionLead.test(before) || headsEstimate(before, after));
   });
 
 // Where the cited excerpt states this quantity. The interpreter associates that excerpt with a nutrient.
@@ -147,6 +151,11 @@ const lastIndex = <T>(items: readonly T[], matches: (item: T) => boolean) =>
 // Reads that put recorded totals or targets, rather than the pictured meal, into a reply.
 const diaryReads = new Set(['health_query', 'health_show', 'health_nutrition_targets', 'health_nutrition_suggest']);
 
+const showsPicture = (message: OfferMessage) => uploadedImages(message).length > 0 || !!seenCameraLook(message);
+// A reply to a picture turn has its cited figures checked for fit, whether or not it states a portion.
+const answersPicture = (offer: ConversationMessage, prior: readonly OfferMessage[]) =>
+  prior.some(message => message.id === offer.replyToTurnId && showsPicture(message));
+
 // The picture behind Jarvis's latest estimate. The reply must answer that turn, which read no recorded figures, and state a
 // portion beside the calories; nothing newer may have been uploaded or looked at since.
 function estimatedPhoto(source: OfferMessage, prior: readonly OfferMessage[]) {
@@ -154,10 +163,9 @@ function estimatedPhoto(source: OfferMessage, prior: readonly OfferMessage[]) {
   const offer = prior[at];
   const before = prior.slice(0, Math.max(at, 0));
   const turn = before[lastIndex(before, message => message.role === 'dan')];
-  if (!offer || !turn || !uploadedImages(turn).length && !seenCameraLook(turn) ||
-      offer.replyToTurnId !== turn.id || !statesPortion(plain(offer.text)) ||
+  if (!offer || !turn || !showsPicture(turn) || offer.replyToTurnId !== turn.id || !statesPortion(plain(offer.text)) ||
       turn.toolCalls?.some(call => call.outcome === 'ok' && diaryReads.has(call.tool)) ||
-      prior.slice(at + 1).some(message => message.role === 'dan' && (uploadedImages(message).length || seenCameraLook(message))) ||
+      prior.slice(at + 1).some(message => message.role === 'dan' && showsPicture(message)) ||
       uploadedImages(source).length) return null;
   // Only words about this meal may name it: nothing up to an earlier estimate.
   return { offerId: offer.id, turn, words: prior.slice(lastIndex(before, showsCalories) + 1, at + 1) };
@@ -240,18 +248,19 @@ export async function resolveFoodOffer({ source, history, draft, model, describe
     const offer = prior.find(message => message.id === answer.offerMessageId && message.role === 'jarvis');
     // A food name must come from the conversation or the picture. A picture estimate nothing names gets a neutral label.
     let mealName: string | null = null;
-    let check: 'bound' | 'consistent' | null = null;
+    let spoken = false;
     if (offer && answer.food) {
       const name = answer.food.mealName;
       if (photo?.offerId === offer.id) {
-        const spoken = mentions(photo.words.map(message => message.text), name);
+        spoken = mentions(photo.words.map(message => message.text), name);
         mealName = spoken || mentions([pictured ?? ''], name) ? name : unnamedPhotoMeal;
-        // Food the conversation names keeps its wording freedom; only the picture-only path must prove each figure.
-        check = spoken ? 'consistent' : 'bound';
       } else if (mentions(prior.filter(message => BigInt(message.id) <= BigInt(offer.id)).map(message => message.text), name)) {
         mealName = name;
+        spoken = true;
       }
     }
+    // Food the conversation names keeps its wording freedom; only a picture-only name must prove each figure.
+    const check = offer && answersPicture(offer, prior) ? spoken ? 'consistent' : 'bound' : null;
     const numbers = mealName ? quotedNumbers(offer!, answer.food!, check) : null;
     let meal: Nutrients & { mealName: string; mealType: string | null };
     let originalTime: Date;

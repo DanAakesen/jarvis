@@ -320,6 +320,53 @@ describe('approving an estimate of a photo', () => {
     expect((await resolve([seen, { ...shown, text }], 'proteindrik', undefined, answer)).result).toEqual({ status: 'unanswered' });
   });
 
+  it.each([
+    'Flaske: 220 ml\nKalorier: 101 kcal\nProtein: 24 g\nFedt: 0 g',
+    '## 220 ml\n101 kcal, 24 g protein, 0 g fedt',
+    '| Mængde | 220 ml |\n|---|---|\n| Kalorier | 101 kcal |\n| Protein | 24 g |\n| Fedt | 0 g |',
+    '| Portion | 220 g |\n| Kalorier | 101 kcal |\n| Protein | 24 g |\n| Fedt | 0 g |',
+    'Jeg vurderer 220 ml til 101 kcal, 24 g protein og 0 g fedt.',
+    'Flasken rummer 220 ml: 101 kcal, 24 g protein, 0 g fedt',
+    'Indhold 220 ml. 101 kcal, 24 g protein, 0 g fedt',
+    'Den 220 ml store flaske har 101 kcal, 24 g protein og 0 g fedt.',
+    '🥤 220 ml proteindrik – 101 kcal, 24 g protein, 0 g fedt',
+    'Cirka 220 ml, 101 kcal, 24 g protein, 0 g fedt',
+    'En 220 ml shake med vand: 101 kcal, 24 g protein, 0 g fedt',
+    'En flaske proteinvand (220 ml): 101 kcal, 24 g protein, 0 g fedt',
+  ])('saves an unnamed picture estimate laid out as "%s"', async text => {
+    expect((await resolve([uploaded, { ...shown, text }], 'skyr', async () => null)).result).toMatchObject(saved('Photo meal'));
+  });
+
+  it.each([
+    'I dag: 1800 kcal og vand på 2 l.',
+    'I dag: 1800 kcal. Vand (2 l)',
+    'I dag: 1800 kcal og en 2 l flaske vand.',
+    '| Kalorier | 1800 kcal |\n| Vand | 2 l |',
+    'I dag: 1800 kcal. Vandindtaget er ca. 2 l.',
+    'I dag: 1800 kcal og 2 liter koldt postevand.',
+    'Today: 1800 kcal. Water intake: 2 liters',
+  ])('does not count water as the portion in "%s"', async text => {
+    const answer = output('proteindrik');
+    Object.assign(answer.food, { energyKcal: { value: 1800, quote: '1800 kcal' }, proteinGrams: null, fatGrams: null });
+    expect((await resolve([seen, { ...shown, text }], 'proteindrik', undefined, answer)).result).toEqual({ status: 'unanswered' });
+  });
+
+  it('checks units for named food in a picture reply that states no portion', async () => {
+    const named = { ...uploaded, text: 'Min shake med 300 ml vand' };
+    const offer = { ...shown, text: 'Anslået for hele shaken, rørt op med 300 ml vand: 101 kcal, 24 g protein og 0 g fedt.' };
+    expect((await resolve([named, offer], 'shake')).result).toMatchObject(saved('shake'));
+    for (const mixedUp of [
+      { proteinGrams: { value: 300, quote: '300 ml' } },
+      { energyKcal: { value: 24, quote: '24 g' } },
+      { carbohydratesGrams: { value: 101, quote: '101 kcal' } },
+      { proteinGrams: null, carbohydratesGrams: { value: 24, quote: '24 g' } },
+    ]) {
+      const answer = output('shake');
+      Object.assign(answer.food, mixedUp);
+      expect((await resolve([named, offer], 'shake', undefined, answer)).result).toEqual({ status: 'unanswered' });
+    }
+  });
+
   it('still requires the shown numbers', async () => {
     const answer = output('proteindrik');
     answer.food.energyKcal = { value: 202, quote: '202 kcal' };
