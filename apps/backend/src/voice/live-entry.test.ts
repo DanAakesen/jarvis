@@ -7188,6 +7188,34 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       }
     });
 
+    it('a line lost after a typed stop reached the PC, before its receipt, does not record it as never dispatched', async () => {
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const { app, store, provider, device, windows } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [], shared },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            const stop = text === 'Stop scrolling.';
+            return { addressed: true, intent: stop ? 'action' : 'question', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: stop ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null };
+          },
+        },
+      });
+      await windows!.scroll!();
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      device.sendTyped('Who organized yesterday\'s meeting?');
+      await until(() => provider.runs.length === 1, 'the working lookup');
+      await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
+
+      // The PC gets the stop and never answers it.
+      vi.spyOn(app.workspaceCommands.windowsBrowser, 'receipt').mockReturnValue(false);
+      device.sendTyped('Stop scrolling.');
+      await until(() => shared.frames.length === 2, 'the stop sent to the PC');
+      device.close();
+      await quiet();
+      expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(['continuous', 'stop']);
+      expect(store.marks).toEqual([]);
+    });
+
     it('acts where Dan was when he began to speak, and on the surface he has since moved to for the next request', async () => {
       const commands: Array<Record<string, unknown>> = [];
       const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };

@@ -123,7 +123,8 @@ import { whenAborted } from './tool-policy.js';
  *     id is forgotten so the same id without `joins` is an ordinary press, the call stays open and nothing runs. This is the relay's
  *     own `pressFailed`. A `persist` that rejects is still an unknown outcome and closes the socket (1011).
  *  T19 `onUndispatched` names a press ONLY when this input was its first writer (`persist` returned a new message) and no Jarvis turn
- *     was dispatched for it or ever will be. `run` calls `onDispatched` before anything reaches Jarvis, and the host calls
+ *     was dispatched for it or ever will be. `run` calls `onDispatched` before anything reaches Jarvis (and, for a typed stop
+ *     that was all Dan asked, when that stop is sent to his PC), and the host calls
  *     `closeSocket` (hangup, End, revoke, lost socket) only after the call's authority is gone. So it is named when the save finished
  *     after the socket closed, when the socket closed while the turn still waited to be dispatched, or when `run` settled it
  *     `abandoned` without dispatching it (replaced or ended call, Dan's Stop, no longer current). It is called at most once per
@@ -1141,7 +1142,7 @@ export function createLiveTypedWorkspace(options: {
   };
 
   // Resolves to the reply when the stop was all Dan asked, and to `undefined` when the message still belongs to Jarvis.
-  const stopAtSend = (turn: LiveTypedAnswerRequest, send: TypedSend): Promise<string | undefined> | undefined => {
+  const stopAtSend = (turn: LiveTypedAnswerRequest, send: TypedSend, onDispatched: () => void): Promise<string | undefined> | undefined => {
     const { request } = options;
     const classifier = request?.server.reflexClassifier;
     const { origin, expectedMotion } = send;
@@ -1156,6 +1157,8 @@ export function createLiveTypedWorkspace(options: {
       expectedMotion,
       stillWanted: () => mayStop(send),
       onStopChosen: wholeRequest => { whole = wholeRequest; },
+      // A stop that was all Dan asked is now going to his PC, so this press is not one that never ran (T19).
+      timingHooks: { now: Date.now, onDispatchStart: () => { if (whole) onDispatched(); } },
     }).then(
       result => {
         if (result.status === 'not_stopped') return whole ? lostStop(send) : undefined;
@@ -1210,7 +1213,7 @@ export function createLiveTypedWorkspace(options: {
           return Promise.resolve({ status: 'abandoned' as const });
         }
         send.call = { grantId: turn.grantId, epoch: turn.epoch, messageId: turn.messageId };
-        const stopping = stopAtSend(turn, send);
+        const stopping = stopAtSend(turn, send, onDispatched);
         if (stopping) {
           send.decision = stopping.then(reply => {
             if (reply === undefined) return undefined;
