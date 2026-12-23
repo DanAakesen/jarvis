@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { calorieBudget, catchUp, liftsByExercise, sessionsOf, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
+import { calorieBudget, catchUp, liftsByExercise, parseSleepGoal, sessionsOf, sleepGoalConflict, sleepPercent, sleepShare, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
 
 test("the calorie budget follows the Nutrition targets and is unknown when one is unset", () => {
   assert.equal(calorieBudget(2100, 400, 500), 2000);
@@ -8,6 +8,28 @@ test("the calorie budget follows the Nutrition targets and is unknown when one i
   assert.equal(calorieBudget(null, 400, 500), null);
   assert.equal(calorieBudget(2100, null, 500), null);
   assert.equal(calorieBudget(2100, 400, null), null);
+});
+
+test("a sleep goal of zero is a goal, blank text is none and nothing is divided by zero", () => {
+  assert.equal(parseSleepGoal("0"), 0);
+  assert.equal(parseSleepGoal(" 8,25 "), 8.25);
+  assert.equal(parseSleepGoal("24"), 24);
+  for (const text of ["", "  ", null, undefined, "-1", "25", "eight"]) assert.equal(parseSleepGoal(text), null, String(text));
+  assert.equal(sleepShare(6, 8), .75);
+  assert.equal(sleepShare(0, 0), 1);
+  assert.equal(sleepPercent(6, 0), 100);
+  assert.equal(sleepPercent(9, 8), 100);
+  assert.equal(sleepPercent(6, null), null);
+  assert.equal(sleepPercent(null, 8), null);
+});
+
+test("saving never silently replaces a shared sleep goal set elsewhere", () => {
+  assert.equal(sleepGoalConflict(null, null, 7.5), false, "first save");
+  assert.equal(sleepGoalConflict(8, 8, 7.5), false, "replacing the goal that was shown");
+  assert.equal(sleepGoalConflict(8, 7, 7.5), true, "changed while typing");
+  assert.equal(sleepGoalConflict(null, 7, 8), true, "set while this PC believed none existed");
+  assert.equal(sleepGoalConflict(8, 7, 7), false, "already the typed value");
+  assert.equal(sleepGoalConflict(8, 0, 8), true, "a shared zero is a goal too");
 });
 
 test("a slow day raises what the rest of the week needs", () => {

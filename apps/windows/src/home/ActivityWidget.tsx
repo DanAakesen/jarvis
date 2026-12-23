@@ -10,6 +10,7 @@ import { progressReport } from "../health/progress-data";
 import { sampleProgress } from "../health/progress-sample";
 import { ActivityDay } from "./ActivityDay";
 import { useSleepGoal } from "../ui/ChartGoals";
+import { sleepPercent } from "../health/health-math.mjs";
 import { changeWay, standing, standingWord, weekStanding, type Tone } from "../design/standing.mjs";
 import { addDays, countSessions, daysBetween, hoursText, latest, mean, perDay, periodStart, progress, sessionsOf, sessionsPerDay, tileGrid, weekStart } from "./home-data.mjs";
 import { useHomeRead } from "./useHomeRead";
@@ -237,7 +238,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
         spark={<Spark data={stepValues} mark={markOf("steps")} label={"Steps per day, " + span} />}
         more={big("steps", "Steps", series(steps, "metric_date", stepOf, window), window, "steps", "Steps per day, " + span, stepTarget, whole, series(steps, "metric_date", stepOf, before(window)))} />}
       {show("sleep") && <Tile numbers={numbers} icon={<Moon size={size} />} id="sleep" colour={widget.colours.sleep} label="Sleep" value={sleepNow === null ? null : hoursText(sleepNow)} unit={sleepTarget === null ? "a night" : "/ " + hoursText(sleepTarget).replace(" 00", "")}
-        bar={progress(sleepNow, sleepTarget)} tone={standing(sleepNow, sleepTarget, { near: .85 })} better="up" open={() => openHealth({ metric: "sleep", period })} delta={changed(sleep, "sleep_date", sleepValue, window)}
+        bar={sleepPercent(sleepNow, sleepTarget)} tone={standing(sleepNow, sleepTarget, { near: .85 })} better="up" open={() => openHealth({ metric: "sleep", period })} delta={changed(sleep, "sleep_date", sleepValue, window)}
         foot={sleepNow === null ? text(sleep, "No sleep synced") : short === null ? "Avg · no target" : "Avg · " + (short > 0 ? short + " min short" : short < 0 ? -short + " min over" : "on target")}
         spark={<Spark data={sleepValues} mark={markOf("sleep")} label={"Sleep per night, " + span} />}
         more={big("sleep", "Asleep", series(sleep, "sleep_date", sleepValue, window), window, "h", "Sleep per night, " + span, sleepTarget, one, series(sleep, "sleep_date", sleepValue, before(window)))} />}

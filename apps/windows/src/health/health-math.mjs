@@ -82,6 +82,23 @@ export function calorieBudget(resting, active, deficit) {
   return resting === null || active === null || deficit === null ? null : resting + active - deficit;
 }
 
+/** A sleep goal in hours typed or stored as text. Zero is a goal; empty or unusable text is none. @param {string|null|undefined} text */
+export function parseSleepGoal(text) {
+  const typed = (text ?? "").trim().replace(",", "."), hours = Number(typed);
+  return typed && hours >= 0 && hours <= 24 ? hours : null;
+}
+
+/** The share of the goal slept. A goal of zero is already reached, so nothing is divided by zero.
+ *  @param {number} asleep @param {number} goal */
+export const sleepShare = (asleep, goal) => goal > 0 ? asleep / goal : 1;
+
+/** The same share as a 0 to 100 fill for Home; null without a reading or a goal. @param {number|null} asleep @param {number|null} goal */
+export const sleepPercent = (asleep, goal) => asleep === null || goal === null ? null : Math.min(100, 100 * sleepShare(asleep, goal));
+
+/** Whether saving `value` would replace a shared goal the owner did not see when they started typing.
+ *  @param {number|null} seen @param {number|null} current @param {number} value */
+export const sleepGoalConflict = (seen, current, value) => current !== null && current !== seen && current !== value;
+
 /** Sessions per week against the two weekly targets. `met` is null when no target is set.
  * @param {{kind:string,day:string,minutes:number|null}[]} sessions @param {string[]} mondays
  * @param {number|null} gymTarget @param {number|null} runTarget */

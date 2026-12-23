@@ -5,6 +5,7 @@ import { Dial } from "../design/charts";
 import { dayPace, standing, standingWord, type Tone } from "../design/standing.mjs";
 import { sessionName, type Budget, type HealthRoute, type Workout } from "../chat/health-data";
 import { hoursText, progress, type sessionsOf } from "./home-data.mjs";
+import { sleepPercent } from "../health/health-math.mjs";
 
 const whole = (value: number) => Math.round(value).toLocaleString();
 const or = (value: number | null | undefined, format = whole) => typeof value === "number" ? format(value) : "–";
@@ -73,7 +74,7 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNot
           share={progress(steps.value, steps.target)} tone={standing(steps.value, steps.target, { pace: dayPace() })}
           foot={steps.value === null ? steps.note : steps.target === null ? "No step target" : whole(steps.value) + " of " + whole(steps.target)} />}
         {show("sleep") && <Goal id="sleep" icon={<Moon size={15} aria-hidden="true" />} label="Sleep" open={() => openHealth({ metric: "sleep", period: "Day" })}
-          value={sleep.value === null ? "–" : hoursText(sleep.value)} share={progress(sleep.value, sleep.target)} tone={standing(sleep.value, sleep.target, { near: .85 })}
+          value={sleep.value === null ? "–" : hoursText(sleep.value)} share={sleepPercent(sleep.value, sleep.target)} tone={standing(sleep.value, sleep.target, { near: .85 })}
           foot={sleep.value === null ? sleep.note : short === null ? "No sleep target" : short > 0 ? hoursText(short / 60) + " short of " + hoursText(sleep.target!) : "Target of " + hoursText(sleep.target!) + " met"} />}
       </div>
     </div>

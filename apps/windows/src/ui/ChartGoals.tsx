@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState,useSyncExternalStore} from "react";
 import {number} from "../chat/health-data";
+import {parseSleepGoal,sleepGoalConflict} from "../health/health-math.mjs";
 import {useHomeRead} from "../home/useHomeRead";
 
 // Calories and protein come from Settings → Nutrition targets, so only goals without a server target live here.
@@ -10,14 +11,15 @@ const spec={
 };
 type Goal=keyof typeof spec;
 const key=(goal:Goal)=>"jarvis.chart-goal."+goal;
-const valid=(goal:Goal,value:number)=>value>0&&value<=spec[goal].max;
+/** Only sleep may be zero; the others are cleared by emptying the field. */
+function parse(goal:Goal,text:string|null){
+  if(goal==="Sleep")return parseSleepGoal(text);
+  const value=Number((text??"").trim().replace(",","."));
+  return value>0&&value<=spec[goal].max?value:null;
+}
 /** A goal the owner saved on this PC; null when never set. */
 function read(goal:Goal):number|null{
-  try{
-    const value=Number(localStorage.getItem(key(goal)));
-    if(valid(goal,value))return value;
-  }catch{}
-  return null;
+  try{return parse(goal,localStorage.getItem(key(goal)));}catch{return null;}
 }
 function subscribe(fn:()=>void){
   window.addEventListener("chart-goal",fn);
@@ -40,35 +42,41 @@ function useSavedSleepGoal(account:string|null){
   useEffect(()=>setWritten(undefined),[read.data]);
   return {value:written??read.data?.targets.sleepHours??null,unsaved:written===undefined&&read.data?.targets.sleepHours===null,failed:!!read.error&&!read.data};
 }
-/** Jarvis's sleep goal; unset is no target. Only the browser preview has no Jarvis and uses this PC's value. */
-export function useSleepGoal(account:string|null){
-  const local=useSyncExternalStore(subscribe,()=>read("Sleep")),saved=useSavedSleepGoal(account).value;
-  return window.jarvisWindow?saved:local;
+/** The one sleep goal every chart and the Settings field use: Jarvis's when it holds one. This PC's saved goal applies
+ *  only while Jarvis holds none or cannot be read, and in the browser preview, which has no Jarvis. */
+function useSleepSources(account:string|null){
+  const local=useSyncExternalStore(subscribe,()=>read("Sleep")),saved=useSavedSleepGoal(account);
+  const useLocal=saved.unsaved||saved.failed||!window.jarvisWindow||!account;
+  return {local,saved,value:saved.value??(useLocal?local:null)};
 }
+export const useSleepGoal=(account:string|null)=>useSleepSources(account).value;
 
 /** `current` is the value in force, or null when unset; the field follows it until the owner types. `clear` unsets it. */
-function GoalInput({goal,current,note,unsaved,write,clear}:{goal:Goal;current:number|null;note?:string;unsaved?:boolean;write:(value:number)=>Promise<void>|void;clear?:()=>void}){
+function GoalInput({goal,current,note,unsaved,write,clear,begin,invalid}:{goal:Goal;current:number|null;note?:string;unsaved?:boolean;write:(value:number,enter:boolean)=>Promise<void>|void;clear?:()=>void;begin?:()=>void;invalid?:string}){
   const [draft,setDraft]=useState<string|null>(null),[error,setError]=useState("");
   const shown=current===null?"":String(current);
   async function save(enter:boolean){
     // Enter also saves an untouched value that Jarvis does not have yet; leaving the field does not.
     if(draft===null&&!(enter&&unsaved))return;
-    const typed=(draft??shown).trim(),value=Number(typed.replace(",","."));
+    const typed=(draft??shown).trim(),value=parse(goal,typed);
     if(!typed&&(clear||current===null)){
       try{clear?.();setDraft(null);setError("");}
       catch(e){setError(e instanceof Error?e.message:"Could not save this goal.");}
       return;
     }
-    if(!valid(goal,value)){setError("Use a positive number up to "+number(spec[goal].max)+".");return;}
+    if(value===null){setError(invalid??"Use a positive number up to "+number(spec[goal].max)+".");return;}
     try{
-      await write(value);
+      await write(value,enter);
       setDraft(now=>now===draft?null:now);setError("");
-    }catch(e){setError(e instanceof Error?e.message:"Could not save this goal.");}
+    }catch(e){
+      // The typed value stays in the field, so a refused save can be confirmed or retried.
+      setDraft(now=>now??typed);setError(e instanceof Error?e.message:"Could not save this goal.");
+    }
   }
   // The unit is also on the label as data, so Settings can show it outside the field.
   return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
     <input aria-label={goal+" goal"} inputMode="decimal" placeholder="Unset" value={draft??shown}
-      aria-invalid={!!error} onChange={e=>{setDraft(e.target.value);setError("");}} onBlur={()=>void save(false)}
+      aria-invalid={!!error} onChange={e=>{if(draft===null)begin?.();setDraft(e.target.value);setError("");}} onBlur={()=>void save(false)}
       onKeyDown={e=>{
         if(e.key==="Enter"){e.preventDefault();void save(true);}
         if(e.key==="Escape"){e.stopPropagation();setDraft(null);setError("");}
@@ -90,19 +98,35 @@ function GoalField({goal}:{goal:Goal}){
   return <GoalInput goal={goal} current={useSyncExternalStore(subscribe,()=>read(goal))} write={value=>keep(goal,value)} clear={()=>forget(goal)}/>;
 }
 function SleepField({account}:{account:string|null}){
-  const local=useSyncExternalStore(subscribe,()=>read("Sleep")),saved=useSavedSleepGoal(account);
+  const {local,saved,value:current}=useSleepSources(account);
   const api=window.jarvisWindow;
-  async function write(value:number){
+  const seen=useRef<number|null>(null),warned=useRef<number|null>(null);
+  const begin=()=>{seen.current=saved.value;warned.current=null;};
+  async function write(value:number,enter:boolean){
     if(!api||!account){keep("Sleep",value);return;}
+    const failed="Not saved to Jarvis. Check the connection and try again.";
+    // An untouched value is only offered while Jarvis holds no goal.
+    if(enter&&saved.unsaved&&warned.current===null)seen.current=null;
+    let shared:number|null;
+    try{shared=(await api.workspace<SleepTarget>("sleepTarget",{})).targets.sleepHours;}
+    catch{throw new Error(failed);}
+    // A goal set elsewhere in the meantime is replaced only after the owner has read about it and pressed Enter.
+    if(sleepGoalConflict(seen.current,shared,value)&&!(enter&&warned.current===shared)){
+      warned.current=shared;
+      window.dispatchEvent(new CustomEvent("sleep-goal",{detail:shared}));
+      throw new Error("Jarvis now has "+number(shared!)+" h, set elsewhere. Press Enter to replace it.");
+    }
     try{await api.workspace("saveSleepTarget",{sleepHours:value});}
-    catch{throw new Error("Not saved to Jarvis. Check the connection and try again.");}
+    catch{throw new Error(failed);}
     window.dispatchEvent(new CustomEvent("sleep-goal",{detail:value}));
+    seen.current=value;
     keep("Sleep",value);
   }
-  // A value only this PC has is offered for saving, never drawn on the charts.
   const offered=saved.unsaved&&local!==null;
   const note=!api||!account?undefined:offered?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal"+(local===null?".":"; showing this PC's."):undefined;
-  return <GoalInput goal="Sleep" current={saved.value??(saved.unsaved||saved.failed||!api||!account?local:null)} unsaved={offered} note={note} write={write}/>;
+  // Jarvis keeps a shared goal once set, so only a goal saved on this PC alone can be emptied.
+  return <GoalInput goal="Sleep" current={current} unsaved={offered} note={note} write={write} begin={begin}
+    clear={saved.value===null?()=>forget("Sleep"):undefined} invalid="Use a number from 0 to 24. A shared goal cannot be cleared."/>;
 }
 export function ChartGoals({metric,account}:{metric?:"sleep"|"nutrition";account:string|null}){
   return <section className="chart-goals">
