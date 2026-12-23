@@ -300,6 +300,11 @@ The widget's call view has no composer: share before the call, or expand to the 
 window. Offline checks use simulated devices: `scripts/check-visual-input.cjs`.
 `npx electron scripts/check-live-view-delivery.cjs` captures a hidden fixture window of
 synthetic pages and checks at the far end of a loopback call that each new page arrives.
+The app encodes shared video in software (`electron/video-encoding.mjs`): the Snapdragon
+hardware H.264 encoder sent a broken-up picture after page changes, while the local preview
+stayed right. It costs some processor time and frame rate during a share.
+`npx electron scripts/check-live-page-delivery.cjs` runs the built app in an off-screen
+window and compares the received H.264 picture with the window on each page.
 
 The attachment retracts once the row expands, leaving a closed floating frame. Thin orange border fronts travel from both sides of the orb and meet opposite the header (at the top for bottom docking), then fade completely. Opening or changing views replays this finite cue; reduced motion draws the fronts at once instead of travelling. The selected option uses label weight without a filled tile. Collapsing in Orb only mode restores the resting attachment; Mini bar retains its floating header at the dock.
 
