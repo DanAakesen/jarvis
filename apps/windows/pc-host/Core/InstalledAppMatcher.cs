@@ -11,15 +11,31 @@ public sealed record InstalledApp(
 
 public static class InstalledAppMatcher
 {
+    // The names the backend accepts as the Codex desktop app (codexAppName in pc-tools.ts).
+    private static readonly Regex CodexApp = new(
+        @"^(?:openai )?codex(?: \((?:beta|preview)\))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     public static IReadOnlyList<InstalledApp> FindBestMatches(string requestedName, IEnumerable<InstalledApp> apps)
     {
         if (Normalize(requestedName).Length == 0) return [];
         // An explicit qualifier ("Chrome (Work)") is never dropped to settle for the plain app.
         var qualifiers = Regex.Matches(requestedName, @"\(([^()]*)\)")
-            .Select(match => Normalize(match.Groups[1].Value)).ToArray();
+            .Select(match => Normalize(match.Groups[1].Value)).ToList();
+
+        // "Codex" means the desktop app alone, which is a Windows package: "Code", "Codex CLI" or a shortcut of
+        // the same name never stands in for it.
+        var words = Words(requestedName.ToLowerInvariant()).Where(word => word.Length > 0).ToArray();
+        var codex = words.Except(["the", "openai", "desktop", "app", "beta", "preview"]).SequenceEqual(["codex"]);
+        if (codex)
+        {
+            var channels = words.Intersect(["beta", "preview"]).ToArray();
+            qualifiers.AddRange(channels);
+            requestedName = string.Join(' ', ["codex", .. channels]);
+        }
 
         var scored = apps
             .Where(app => !string.IsNullOrWhiteSpace(app.Name) && !IsEdge(app))
+            .Where(app => !codex || app.IsPackaged && app.Target.Contains('!') && CodexApp.IsMatch(app.Name))
             .Where(app => qualifiers.All(Normalize(app.Name).Contains))
             .GroupBy(app => Normalize(app.Name), StringComparer.Ordinal)
             .Select(group => (App: group.First(), Score: Score(requestedName, group.First().Name)))
@@ -89,9 +105,11 @@ public static class InstalledAppMatcher
 
     private const string SymbolWords = "plus|sharp";
 
+    private static string[] Words(string text) => Regex.Split(text, @"[^\p{L}\p{N}+#]+");
+
     private static bool HasWords(string text, string part)
     {
-        var words = Regex.Split(text, @"[^\p{L}\p{N}+#]+");
+        var words = Words(text);
         return Enumerable.Range(0, words.Length).Any(first =>
             Enumerable.Range(first + 1, words.Length - first).Any(end =>
                 Expand(Normalize(string.Concat(words[first..end]))) == part));

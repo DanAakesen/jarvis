@@ -677,17 +677,26 @@ public sealed class WindowSwitcherTests
     public async Task Codex_NeverMeansAnotherAppThatOnlyLooksLikeIt()
     {
         static IReadOnlyList<InstalledApp> Find(string wanted, string name) =>
-            InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(name, name)]);
+            InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(name, $"{name}_x!App", true)]);
+
+        // A shortcut or listed program of that name is not the desktop app's package.
+        Assert.Empty(InstalledAppMatcher.FindBestMatches("Codex",
+            [new("Codex", "Codex.lnk"), new("OpenAI Codex", @"C:\Tools\codex.exe", true)]));
 
         foreach (var (wanted, other) in new[]
         {
             ("Codex", "MyCodex"), ("Codex", "xCodex"), ("MyCodex", "Codex"), ("Codex", "Code"), ("Code", "Codex"),
             ("Codex", "Codec"), ("Codex", "CodexBar"), ("Word", "WordPad"),
+            ("Codex", "Codex CLI"), ("Codex", "Uninstall Codex"), ("OpenAI Codex", "OpenAI"),
+            ("Codex Beta", "Codex"), ("Codex (Preview)", "Codex (Beta)"),
         })
             Assert.Empty(Find(wanted, other));
-        Assert.Single(Find("Codex", "OpenAI Codex"));
-        Assert.Single(Find("Codex", "Codex (Beta)"));
-        Assert.Single(Find("Codex app", "Codex"));
+        foreach (var wanted in new[] { "Codex", "codex app", "the Codex desktop app", "OpenAI Codex" })
+            foreach (var name in new[] { "Codex", "OpenAI Codex", "Codex (Beta)", "Codex (Preview)" })
+                Assert.Single(Find(wanted, name));
+        Assert.Single(Find("Codex Beta", "OpenAI Codex (Beta)"));
+        Assert.Single(Find("Codex app (Preview)", "Codex (Preview)"));
+        Assert.Single(Find("Codex CLI", "Codex CLI"));
         Assert.Single(Find("code", "VS Code"));
         Assert.Single(Find("studio code", "Visual Studio Code"));
         // A longer name that is only misspelt is still found.
@@ -698,6 +707,40 @@ public sealed class WindowSwitcherTests
             Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
                 () => Close("Codex", installed: installed))).Code);
         Assert.Empty(_desktop.CloseRequests);
+    }
+
+    [Fact]
+    public async Task OpenApp_ForCodex_OpensNothingWhenOnlyLookAlikesAreInstalled()
+    {
+        // The targets do not exist, so a wrong match could not start anything.
+        InstalledApp[] installed =
+        [
+            .. new[] { "Code", "Visual Studio Code", "Codec", "MyCodex", "CodexBar", "Codex CLI", "Codex", "OpenAI" }
+                .Select(name => new InstalledApp(name, $@"C:\jarvis-test-missing\{name}.lnk")),
+        ];
+        _desktop.Add(2, "codex - Visual Studio Code", "code");
+        _desktop.Add(3, "Codex", "codex");
+        var executor = new WindowsCommandExecutor(null, null, _desktop, () => installed);
+
+        // Refused, so there is no window id for follow-on input to use.
+        foreach (var app in new[] { "Codex", "OpenAI Codex", "Codex app" })
+            Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(() => executor.ExecuteAsync(
+                new BridgeCommand("1", "command", "open_app", JsonSerializer.SerializeToElement(new { app }), true),
+                CancellationToken.None))).Code);
+        Assert.Empty(_desktop.Activations);
+    }
+
+    [Fact]
+    public void Codex_IsPreferredOverItsChannelsAndItsLookAlikes()
+    {
+        InstalledApp stable = new("Codex", "OpenAI.Codex_x!App", true);
+        InstalledApp[] installed =
+        [
+            new("Visual Studio Code", "Code.lnk"), new("Codex CLI", "Cli.lnk"),
+            new("Codex (Beta)", "OpenAI.CodexBeta_x!App", true), stable,
+        ];
+        foreach (var wanted in new[] { "Codex", "Codex app", "OpenAI Codex" })
+            Assert.Equal(stable, Assert.Single(InstalledAppMatcher.FindBestMatches(wanted, installed)));
     }
 
     [Fact]
