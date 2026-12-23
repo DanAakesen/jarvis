@@ -442,8 +442,11 @@ final class JarvisChatModel: ObservableObject {
             (turnRecovery?.hasPendingSubmissionRecovery(epoch: sessionEpoch) ?? false)
     }
 
+    /// While this model shows the running reply, Send adds to it, also before the server has accepted the request. A
+    /// recreated model that is only waiting for that acceptance still sends nothing.
     var canSend: Bool {
-        isSessionValid && composerDraft.hasMessage && !fixtureTurnUnavailable && !hasActiveSharedPreAckSubmission
+        isSessionValid && composerDraft.hasMessage && !fixtureTurnUnavailable
+            && (!hasActiveSharedPreAckSubmission || isSending)
     }
 
     var fixtureTurnUnavailable: Bool { fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled && fixtureTurnUsed }
@@ -1269,12 +1272,14 @@ final class JarvisChatModel: ObservableObject {
         liveFrame = nil
     }
 
-    /// Send, Enter and the Home and Search hand-offs all end here. While a reply runs, whoever started it, this posts
-    /// nothing and consumes nothing: the whole draft (text, attachments, frame) stays, and `busyDraftNotice` says so
-    /// for as long as it is true. Steering the reply is the separate, explicit `steerReply`.
+    /// Send, Enter and the Home and Search hand-offs all end here. While a reply runs, whoever started it, the typed
+    /// text is added to that reply (`addToRunningReply`).
     func send(visualFrame: PendingVisualFrame? = nil) {
         guard canSend else { return }
-        if isSending { return }
+        if isSending {
+            addToRunningReply()
+            return
+        }
         if composerCarriesRefusedRequest, failedTurn?.visualFrame != nil, visualFrame == nil {
             // The refused request carried a live frame and the share is gone: Send would drop it without a word.
             actionError = chatCopy(.retryFrameUnavailable)
@@ -1310,40 +1315,19 @@ final class JarvisChatModel: ObservableObject {
         return id
     }
 
-    /// The running reply the explicit "Steer this reply" action is offered for, mine or another device's: the turn
-    /// whose id is known, the same one Stop acts on. The screen pins it when it draws the button.
-    var shownReplyMessageID: String? {
-        guard isSessionValid, lifecycle.isSending else { return nil }
-        return activeMessageID
-    }
-
-    /// Why the draft is still here while a reply runs. It follows the reply, so it is gone the moment the reply ends
-    /// and is never a stale notice; Send itself only holds the draft and never writes it. An empty composer says
-    /// nothing for this device's own reply and still names another device's.
-    var busyDraftNotice: String? {
-        guard isSessionValid, lifecycle.isSending else { return nil }
-        if foreignRunningTurnMessageID != nil { return chatCopy(.foreignTurnRunning) }
-        return composerDraft.hasMessage ? chatCopy(.sendHeldUntilReplyEnds) : nil
-    }
-
-    /// Steers the reply the owner was looking at when they pressed the button, and only that one: text without
-    /// attachments, into exactly `shownTurnMessageID`. Send never does this by itself. If that reply is no longer the
-    /// running one nothing is posted and the draft stays; a steer that loses its reply after it was queued comes back
-    /// to the composer and is never started as a request of its own.
-    func steerReply(shownTurnMessageID: String) {
-        guard isSessionValid, composerDraft.hasMessage else { return }
+    /// Adds the typed text to the reply that is running, mine or another device's: the turn shown now, or, before the
+    /// server has accepted this phone's own request, that request's turn. The text leaves the composer at once, so a
+    /// second press has nothing to repeat. A reply that ends or changes first gives the text back; it is never started
+    /// as a request of its own.
+    private func addToRunningReply() {
         switch ChatSteeringContinuationPolicy.steerAvailability(
-            shownTurnMessageID: shownTurnMessageID,
-            activeTurnMessageID: shownReplyMessageID,
-            hasText: composerDraft.hasMessage,
             composerCarriesRefusedRequest: composerCarriesRefusedRequest,
             hasPendingAttachments: !pendingAttachments.isEmpty
         ) {
-        case .steer(let turnMessageID):
-            steer(intent: .steerRunningTurn, explicitTurnMessageID: turnMessageID)
-        case .replyChanged:
+        case .steer:
             actionError = nil
-            turnNotice = chatCopy(.steerReplyChanged)
+            dismissTurnNotice()
+            steer(intent: .steerRunningTurn, explicitTurnMessageID: activeMessageID)
         case .needsOwnText:
             // Replaces the refusal text, which would otherwise hide this guidance. Retry stays available.
             actionError = nil
@@ -1599,10 +1583,10 @@ final class JarvisChatModel: ObservableObject {
         actionError = nil
     }
 
-    /// Everything the banner above the composer says: the reason that matters most (an error, a notice, or why the draft
-    /// is held), then why Retry waits, then why a request is kept apart. Nil when there is nothing to say.
+    /// Everything the banner above the composer says: the reason that matters most (an error or a notice), then why
+    /// Retry waits, then why a request is kept apart. Nil when there is nothing to say.
     var composerBannerText: String? {
-        let lead = actionError ?? turnNotice ?? busyDraftNotice
+        let lead = actionError ?? turnNotice
         let kept = keptRequestNotice
         let behind = keptBehindNotice
         guard lead != nil || kept != nil || behind != nil else { return nil }
@@ -1917,10 +1901,10 @@ final class JarvisChatModel: ObservableObject {
         sendTask = task
     }
 
-    /// The composer stays active while Jarvis answers, but nothing joins the running turn unless the owner chose to
-    /// steer it. A steer always carries `explicitTurnMessageID`, the exact reply the owner was looking at when they
-    /// chose it, mine or another device's. It posts only while that turn is still the one running and is never
-    /// restarted as a request of its own: its text goes back to the composer instead.
+    /// The composer stays active while Jarvis answers, and Send adds to the running turn. A steer carries
+    /// `explicitTurnMessageID`, the reply that was running at the press, mine or another device's; before this phone's
+    /// own request is accepted there is none yet and the steer waits for it. It posts only while that turn is still
+    /// the one running and is never restarted as a request of its own: its text goes back to the composer instead.
     /// A new request the server confirmed as a busy collision uses `.newTurnAfterRunningTurn`: it never posts to the
     /// steering endpoint and starts its own turn after the running one, so it is never a correction.
     private func steer(
@@ -2000,6 +1984,25 @@ final class JarvisChatModel: ObservableObject {
                     isSessionValid: self.isSessionValid
                 ), !self.steeringQueue.originalTurnFailedWithAuthInvalidation else {
                     self.removeMessages(ids: [followUpID])
+                    return
+                }
+                if rootID == nil, intent == .steerRunningTurn {
+                    // The request this was typed to was never accepted. Let its own failure settle first, and keep its
+                    // notice.
+                    await originalTurn?.value
+                    guard ChatSteeringContinuationPolicy.canContinue(
+                        taskCancelled: Task.isCancelled,
+                        isSessionValid: self.isSessionValid
+                    ), !self.steeringQueue.originalTurnFailedWithAuthInvalidation else {
+                        self.removeMessages(ids: [followUpID])
+                        return
+                    }
+                    self.removeMessages(ids: [followUpID])
+                    let placement = self.restoreUnsentFollowUp(
+                        text: text, attachments: attachments, visualFrame: visualFrame,
+                        draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent, press: held
+                    )
+                    if self.actionError == nil { self.actionError = self.followUpUnavailableCopy(placement) }
                     return
                 }
                 guard let rootID, let currentSessionID = self.sessionID else { throw JarvisChatClientError.streamEnded }

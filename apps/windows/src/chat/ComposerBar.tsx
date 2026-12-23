@@ -1,11 +1,13 @@
-import { ArrowBendUpRight, Microphone, StopCircle, X } from "@phosphor-icons/react";
+import { Microphone, StopCircle, X } from "@phosphor-icons/react";
 import { ComposerGo } from "./ComposerDock";
 
 type Props = {
   bind: (element: HTMLTextAreaElement | null) => void;
   text: string; voiceStarting?: boolean; busy: boolean; live: boolean; dictating: boolean; slot: "stop" | "send" | "voice"; sendLabel: string;
-  send: () => void; steer?: () => void; stop: () => void; voice: () => void; toggleDictation: () => void; cancelDictation: () => void;
+  send: () => void; stop: () => void; voice: () => void; toggleDictation: () => void; cancelDictation: () => void;
   draft: (text: string) => void; placeholder?: string;
+  /** A reply runs and the field has text: Stop stays beside Send. */
+  stopBeside?: boolean;
 };
 
 /** The ask field of the widget's mini bar: one line, dictation and one trailing button. ChatComposer owns the behaviour.
@@ -22,12 +24,12 @@ export function ComposerBar(p: Props) {
         // Escape gives the field back before it folds the widget.
         else if (event.key === "Escape" && p.dictating) { event.preventDefault(); event.stopPropagation(); p.cancelDictation(); }
       }} />
-    {p.steer && <button type="button" className="jv-icon-btn" aria-label="Steer this reply" title="Steer this reply with your text. Enter and Send do not change it." onClick={p.steer}><ArrowBendUpRight size={16} aria-hidden="true" /></button>}
     {p.dictating && <button type="button" className="jv-icon-btn" aria-label="Cancel dictation" title="Cancel dictation" onClick={p.cancelDictation}><X size={15} aria-hidden="true" /></button>}
     <button type="button" className={"jv-icon-btn" + (p.dictating ? " is-on" : "")} aria-pressed={p.dictating} disabled={p.busy}
       aria-label={p.dictating ? "Use dictation text" : p.live ? "Start dictation" : "Start dictation preview"}
       title={p.busy ? "Stop the reply before dictating" : p.dictating ? "Finish dictation" : "Dictate a message"} onClick={p.toggleDictation}>
       {p.dictating ? <StopCircle size={17} aria-hidden="true" /> : <Microphone size={17} aria-hidden="true" />}</button>
+    {p.stopBeside && <ComposerGo slot="stop" label="Stop reply" title="Stop reply" onClick={p.stop} />}
     <ComposerGo slot={p.slot} label={label} title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : label}
       disabled={p.dictating && p.slot !== "stop"} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined} />
   </form>;

@@ -1236,16 +1236,15 @@ public enum ChatSteeringContinuationPolicy {
         return .refreshed
     }
 
-    /// Why text joins the composer's follow-up path while a turn runs. Plain Send is neither: while a reply runs it holds
-    /// the draft and posts nothing.
+    /// Why text joins the composer's follow-up path while a turn runs.
     public enum FollowUpIntent: Equatable, Sendable {
-        /// The owner chose "Steer this reply" for the exact running turn that was on screen when they chose it.
+        /// The owner pressed Send while a reply ran; the text joins that exact turn.
         case steerRunningTurn
         /// A new request that only waits for the running turn to end and then starts its own turn.
         case newTurnAfterRunningTurn
 
-        /// Only a whole request may start its own turn when nothing was posted. A steer the owner chose for one reply
-        /// that is gone or changed goes back to the composer: it is never turned into a Send they did not press.
+        /// Only a whole request may start its own turn when nothing was posted. A steer for a reply that is gone or
+        /// changed goes back to the composer: it is never turned into a new request.
         public var mayStartAsNewRequest: Bool { self == .newTurnAfterRunningTurn }
     }
 
@@ -1259,32 +1258,23 @@ public enum ChatSteeringContinuationPolicy {
         restoredRevision == composerRevision && composerText == requestText
     }
 
-    /// What the explicit "Steer this reply" action may do. Whose reply it is does not matter, only that it is the exact
-    /// one the button was drawn for.
+    /// Whether Send, pressed while a reply runs, may add the composer's text to it.
     public enum SteerAvailability: Equatable, Sendable {
-        /// Post the text into exactly this turn.
-        case steer(turnMessageID: String)
-        /// The reply the button was drawn for is no longer the running one, or none runs. Nothing is posted and the
-        /// draft stays; it is never sent as a new message.
-        case replyChanged
-        /// There is no text of its own to steer with: the composer is empty or still holds the refused request, which
-        /// Retry would send a second time.
+        /// Post the text into the running turn.
+        case steer
+        /// The composer still holds the refused request, which Retry would send a second time.
         case needsOwnText
         /// Steering carries text only and would split the request from its files.
         case needsTextOnly
     }
 
     public static func steerAvailability(
-        shownTurnMessageID: String,
-        activeTurnMessageID: String?,
-        hasText: Bool,
         composerCarriesRefusedRequest: Bool,
         hasPendingAttachments: Bool
     ) -> SteerAvailability {
-        guard activeTurnMessageID == shownTurnMessageID else { return .replyChanged }
-        guard hasText, !composerCarriesRefusedRequest else { return .needsOwnText }
+        guard !composerCarriesRefusedRequest else { return .needsOwnText }
         guard !hasPendingAttachments else { return .needsTextOnly }
-        return .steer(turnMessageID: shownTurnMessageID)
+        return .steer
     }
 
     /// Where text that Home or Search hands to Chat goes. An unsent draft and its attachments belong to the owner

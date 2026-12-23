@@ -925,13 +925,6 @@ struct JarvisChatScreen: View {
                             accessibilityTitle: retryAccessibilityTitle
                         ) { model.retryFailedTurn() }
                     }
-                    if let shownReply = model.shownReplyMessageID, model.composerDraft.hasMessage {
-                        JarvisLabelledButton(
-                            title: copy(.steerReply),
-                            isDisabled: model.isCancelling,
-                            accessibilityTitle: "Steer the reply that is running with this message"
-                        ) { model.steerReply(shownTurnMessageID: shownReply) }
-                    }
                     if model.actionError != nil || model.turnNotice != nil || model.retryCandidateIsKept {
                         JarvisLabelledButton(
                             title: "Dismiss",
@@ -987,6 +980,7 @@ struct JarvisChatScreen: View {
                     leading: { plusMenu },
                     actions: {
                         dictateButton
+                        if sendsIntoRunningReply { stopButton }
                         trailingButton
                     }
                 )
@@ -1078,41 +1072,53 @@ struct JarvisChatScreen: View {
         }
     }
 
+    /// A reply is running and there is something to add to it, so the ring is Send and Stop moves beside it.
+    private var sendsIntoRunningReply: Bool {
+        model.isSending && (model.canSend || dictation.isListening || dictation.isSendRequested)
+    }
+
     /// One ring, one slot: Voice while the field is empty, Send once there is text or while dictating, Stop while
-    /// Jarvis answers. It is one button whose slot changes, so the icons swap inside the ring instead of a new button
-    /// replacing it. Stop stays while a reply runs even with a draft in the field, so Send is never what interrupts or
-    /// steers it. Send during dictation waits for the transcript, then sends once like a typed message; if a reply
-    /// started meanwhile, that send is held like any other and the transcript stays in the draft.
+    /// Jarvis answers and there is nothing to add. It is one button whose slot changes, so the icons swap inside the
+    /// ring instead of a new button replacing it. During a reply Send adds the text to that reply and never stops it.
+    /// Send during dictation waits for the transcript, then sends once like a typed message.
     private var trailingButton: some View {
-        let stops = isTurnBusy
+        let stops = isTurnBusy && !sendsIntoRunningReply
         let sendsAfterDictation = dictation.isSendRequested && !stops
         let slot: JarvisComposerTrailingButton.Slot = stops ? .stop
             : ((model.canSend || dictation.isListening || sendsAfterDictation) ? .send : .voice)
+        if slot == .stop { return stopButton }
         let sends = slot == .send
-        let stopDisabledByFixture = model.fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled
-        let stopTitle = model.isCancelling
-            ? "Cancelling turn"
-            : (model.isAwaitingSharedSubmission ? "Reconnecting turn" : "Stop response")
         return JarvisComposerTrailingButton(
             slot: slot,
-            title: stops ? stopTitle : copy(sendsAfterDictation ? .sendingDictation : (sends ? .sendMessage : .voiceMode)),
-            identifier: stops ? "chat.stop" : (sends ? "chat.send" : "chat.mode"),
-            hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : (model.busyDraftNotice ?? ""))
-                : (dictation.isListening ? copy(.sendDictationHint) : (sends ? sendHint : "")),
-            isDisabled: sendsAfterDictation
-                || (stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission)),
-            isBusy: sendsAfterDictation || (stops && (model.isCancelling || model.isAwaitingSharedSubmission)),
+            title: copy(sendsAfterDictation ? .sendingDictation : (sends ? .sendMessage : .voiceMode)),
+            identifier: sends ? "chat.send" : "chat.mode",
+            hint: dictation.isListening ? copy(.sendDictationHint) : (sends ? sendHint : ""),
+            isDisabled: sendsAfterDictation,
+            isBusy: sendsAfterDictation,
             action: {
-                // Read the state at the tap, as the two buttons did before.
-                if isTurnBusy {
-                    Task { await model.cancel() }
-                } else if dictation.isListening || (dictation.isTranscribing && model.canSend) {
+                // A tap on Send never stops a reply, even one that started after the ring was drawn.
+                if dictation.isListening || (dictation.isTranscribing && model.canSend) {
                     dictation.finishAndSend()
                 } else {
                     dictation.stop()
-                    if model.canSend { sendMessage() } else { openVoice() }
+                    if model.canSend { sendMessage() } else if !isTurnBusy { openVoice() }
                 }
             }
+        )
+    }
+
+    private var stopButton: JarvisComposerTrailingButton {
+        let disabledByFixture = model.fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled
+        return JarvisComposerTrailingButton(
+            slot: .stop,
+            title: model.isCancelling
+                ? "Cancelling turn"
+                : (model.isAwaitingSharedSubmission ? "Reconnecting turn" : "Stop response"),
+            identifier: "chat.stop",
+            hint: disabledByFixture ? "Cancellation is disabled with fixture data." : "",
+            isDisabled: disabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission,
+            isBusy: model.isCancelling || model.isAwaitingSharedSubmission,
+            action: { Task { await model.cancel() } }
         )
     }
 
@@ -1219,9 +1225,11 @@ struct JarvisChatScreen: View {
 
     private func sendMessage() {
         guard model.canSend else { return }
-        // While a reply runs nothing is sent, so dictation keeps listening and its words still join the held draft.
+        // While a reply runs only the text joins it, without a live frame, and dictation keeps listening.
         if model.isSending {
             model.send()
+            // A refused addition leaves the text in the field and gets no send moment.
+            if !model.composerDraft.hasMessage { sendRevision += 1 }
             return
         }
         dictation.stop()

@@ -47,11 +47,10 @@ type Press={kind:"turn"|"steer";id:string;text:string;raw:string;ids:string[];ke
 /** One unconfirmed Send or Steer as the composer lists it, oldest first: enough to tell it apart from the others (its words, its files, the Home or Mail message it named), and whether it can be sent again right now or why not. */
 export type KeptRequest={id:string;kind:"turn"|"steer";text:string;files:string[];context:string|null;canRetry:boolean;why:string};
 const keptExcerpt=(raw:string)=>{const flat=raw.replace(/\s+/g," ").trim();return flat.length>90?flat.slice(0,89).trimEnd()+"…":flat;};
-/** Enter and Send never change a running reply. Nothing is posted and the whole draft stays, so the owner chooses: steer that
- *  reply by name, or send again once it has finished. Naming a device would claim more than the transport knows. */
-export const busyNotice="A reply is still running. Your text is still here and was not sent. Choose Steer this reply to add it to that reply, or send it again when the reply has finished.";
-export const startingNotice="A reply is still starting. Your text is still here and was not sent. Send it again when the reply has finished.";
+/** A held message is never posted into a reply that runs now; it waits for that reply to finish. Naming a device would claim more than the transport knows. */
+export const busyNotice="A reply is still running. Your text is still here and was not sent. Send it again when the reply has finished.";
 export const staleReply="That reply changed or finished. Your text is still here and was not sent.";
+const shareSteerRefusal="Wait for this reply to finish or stop sharing before steering.";
 /** The server already holds this draft revision, so nothing was posted again: either it is this very message (also after a lost
  *  answer), or a newer version of the draft was sent and this text was never stored. */
 export const alreadySentNotice="Jarvis already received this message, so nothing was sent again.";
@@ -103,7 +102,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // A reply that was told to stop and is still unwinding. Steer is not offered on it: the server refuses it (turn_stopping).
   const [stopping,setStopping]=useState(false);
   // The reply running now, as the composer shows it: its id, and whether this app started it (`own`) or only follows it.
-  // Plain Send never steers either kind; only the explicit action below does, and only for this exact id.
+  // Send while it runs adds to this exact reply, whichever device started it.
   const runningRef=useRef<{id:string;own:boolean}|null>(null);
   const [running,setRunning]=useState<{id:string;own:boolean}|null>(null);
   const markActive=(id:string|null,own?:boolean)=>{
@@ -173,6 +172,10 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     latest.current===mine.ticket&&typedEdits.current===mine.edits
     &&attachments.items.length===mine.keys.length&&attachments.items.every((item,at)=>item.key===mine.keys[at]);
   const proving=useRef(false),proveRef=useRef<()=>void>(()=>{});
+  // The words of the latest press, and a follow-up pressed before it could be posted (see `followUp`).
+  const lastPress=useRef(""),queued=useRef<{text:string;target:string|null}|null>(null);
+  // A queued follow-up is posted after the next render, so it reads the composer's files as they are then.
+  const [drainTick,setDrainTick]=useState(0),drain=()=>{if(queued.current)setDrainTick(tick=>tick+1);};
   const shared=useSharedDraft(owner,renderDraft);
   const sharedRef=useRef(shared);sharedRef.current=shared;
   const loaded=useRef(false), reading=useRef(false), again=useRef(false);
@@ -218,6 +221,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   useEffect(()=>{
     if(!api)return;
     again.current=loaded.current=reading.current=false;turn.current=null;markActive(null);checkpoint.current=null;
+    queued.current=null;lastPress.current="";
     reduce({type:"native-reset",owner});forgetFollowUp();acceptedTurn.current=null;presses.clear();askedAt.current.clear();unsent.current=null;live.current=null;held.current=[];record.current=0;latest.current=0;setHeldCount(0);setStopping(false);voiceSending.current=false;setTools([]);setInsights(emptyInsightsStore());setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
     if(!owner)return;
     let active=true;
@@ -323,8 +327,10 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         }
         setInsights(prev=>completeInsightTurn(prev,{error:errText}));
         setError(errText);
+        queued.current=null;
         reduce({type:"native-patch",patch:{phase:"idle"}});
       }
+      drain();
     });
     void history();
     recover();
@@ -622,6 +628,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     const generation=owner;
     if(recovery){reconnect.current();return;}
     sending.current=true;setError("");chatSends.current++;let selected=0,posted=false,mine:Press|null=null;
+    if(!replay)lastPress.current=text;
     const ticket=replay?replay.ticket:++tickets.current;
     try{
       const words=replay?replay.raw:text;
@@ -636,10 +643,11 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       const expectedTurn=turn.current;
       // The revision a retry names is the one its press consumed, and only while the box has not changed since the press was made. The server answers a press it already stores by its id first.
       const revision=replay?(boxChanges.current===replay.box?replay.revision:undefined):saved?.text===words?saved.revision:undefined;
-      if(steer&&visual)throw Error("Wait for this reply to finish or stop sharing before steering.");
-      // Only the explicit action steers, and only the exact reply Dan chose, if it is still the one running.
+      if(steer&&visual)throw Error(shareSteerRefusal);
+      // A follow-up only goes to the exact reply it was pressed for, if that one is still running.
       if(steer&&explicitTarget!==expectedTurn)throw new Error(staleReply);
-      if(steer&&!replay&&attachments.items.length)throw new Error("Send attachments after the active reply finishes.");
+      // A follow-up carries words only; files and a Home message wait for the next message.
+      if(steer&&!replay&&(attachments.items.length||followUpRef(owner)))throw new Error("Send attachments after the active reply finishes.");
       if(steer){
         posted=true;
         mine=replay??mint("steer",text,[],[],0,{target:explicitTarget,ticket,...stamp,revision});
@@ -673,7 +681,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         posted=true;
         mailTurnSubmitted("chat");const sent=await api.sendChat(mine.raw,revision,mine.ids,mine.visual,mine.brief?undefined:mine.mail,mine.brief,mine.id);
         if(activeOwner.current!==generation)return;
-        const clearPending=()=>{pending.current=null;live.current=null;attachmentBatch.current=[];reduce({type:"native-patch",patch:{phase:"idle"}});};
+        const clearPending=()=>{pending.current=null;live.current=null;queued.current=null;attachmentBatch.current=[];reduce({type:"native-patch",patch:{phase:"idle"}});};
         if(sent&&"draftAlreadySent" in sent){clearPending();alreadySent(sent.draftAlreadySent,ticket,generation,words,keys);return;}
         if(sent&&"draftSuperseded" in sent){clearPending();alreadySent(sent.draftSuperseded,ticket,generation,words,keys,mine);return;}
         if(sent&&"submissionReceived" in sent){clearPending();alreadyReceived(sent.submissionReceived,mine,keys);return;}
@@ -692,9 +700,39 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(unconfirmed&&posted)hold(mine);
       settle(ticket,"released",generation);
       if(stoppingRefusal.test(raw))setStopping(true);
+      queued.current=null;
       setError(reason);if(isBriefingChatRefusal(raw))forgetFollowUp(selected);if(!steer)reduce({type:"native-patch",patch:{phase:"idle"}});pending.current=null;live.current=null;}}
-    finally{sending.current=false;}
+    finally{sending.current=false;drain();}
   };
+  // The one way words reach a running reply, this app's own or one it follows. It names that reply and is refused if another one is
+  // running by then. Voice never reaches it.
+  const steerReply=(target:string,text=conversation.current.draft,visual?:VisualFrame)=>{
+    if(!api||!owner)return;
+    void sendLive(text,true,visual,undefined,target);
+  };
+  // Send while a reply runs adds the words to it. A press that cannot be posted yet (the reply has no id yet, or an earlier press is still on
+  // its way) waits, and goes only if the box still holds exactly those words.
+  const followUp=(text:string,visual?:VisualFrame)=>{
+    if(!api||!owner||!text.trim())return;
+    if(visual){setError(shareSteerRefusal);return;}
+    const target=runningRef.current?.id??null,busySending=sending.current||pending.current!==null;
+    if(busySending||!target){
+      // The box still holding the message that is on its way is a second press of it, not a second message.
+      if(!(busySending&&text===lastPress.current))queued.current={text,target};
+      return;
+    }
+    steerReply(target,text);
+  };
+  useEffect(()=>{
+    const next=queued.current,target=runningRef.current?.id;
+    if(!next||!target||sending.current||pending.current!==null)return;
+    queued.current=null;
+    // Typed on since the press: the words stay in the box for the next Send.
+    if(boxText.current!==next.text)return;
+    // A follow-up is never moved to another reply than the one it was pressed for.
+    if(next.target&&next.target!==target){setError(staleReply);return;}
+    steerReply(target,next.text);
+  },[drainTick]);
   const dispatch=(event:{type:string;text?:string;[key:string]:unknown})=>{
     if(event.type==="capture"&&event.input==="dictation"&&!dictation.current){
       selection.current=event.selection as Insertion|undefined;
@@ -716,14 +754,14 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     if(event.type==="draft"){typedEdits.current++;shared.edit(String(event.text??""));return;}
     if(event.type==="send"){
       if(state.voice){void sendVoice(String(event.text??state.draft));return;}
-      // Enter and Send never steer, even a reply this app started: while one is running nothing is posted and the draft stays as it is.
-      if(isBusy(state.phase)){setError(runningRef.current?busyNotice:startingNotice);return;}
+      if(isBusy(state.phase)){followUp(String(event.text??state.draft),event.visual as VisualFrame|undefined);return;}
       void sendLive(String(event.text??state.draft),false,event.visual as Parameters<typeof sendLive>[2],(event.mailSelection??getMailSelection()??undefined) as Parameters<typeof sendLive>[3]);return;
     }
     // Stop belongs to a typed Chat turn. Voice has its own End control and is never stopped from here. Once the server took the stop, that reply is
-    // unwinding: Steer is not offered on it, because the server refuses it.
+    // unwinding, and the server refuses a follow-up to it.
     if(event.type==="stop"){
       if(!isBusy(state.phase))return;
+      queued.current=null;
       const stopped=runningRef.current?.id;
       void api.stopChat().then(()=>{if(runningRef.current?.id===stopped)setStopping(true);}).catch(e=>setError(e.message));return;
     }
@@ -748,12 +786,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     }
     reduce(event);
   };
-  // The one way to steer a running reply, this app's own or one it follows. It names the reply the composer shows when it is
-  // pressed and is refused if another one is running by then. Voice and ordinary Send never reach it.
-  const steerReply=(target:string)=>{
-    if(!api||!owner)return;
-    void sendLive(conversation.current.draft,true,undefined,undefined,target);
-  };
   // The one way to post an unconfirmed Send or Steer again: the held press the owner chose, same id, exactly as it was made. It is never the result of
   // Send or Enter, which always make a new message, so identical words sent on purpose stay a second message. A held Send waits for the running
   // reply to finish, a held Steer only goes to the reply it was meant for, and a press that was posted in another conversation is refused by the
@@ -761,7 +793,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const retryHeld=(id:string)=>{
     const mine=held.current.find(old=>old.id===id);
     if(!api||!owner||!mine||mine.apart||state.voice||sending.current)return;
-    if(mine.kind==="turn"&&isBusy(state.phase)){setError(runningRef.current?busyNotice:startingNotice);return;}
+    if(mine.kind==="turn"&&isBusy(state.phase)){setError(busyNotice);return;}
     void sendLive(mine.raw,mine.kind==="steer",undefined,undefined,mine.target,mine);
   };
   // The owner's explicit decision to stop tracking one held press. Nothing is posted and nothing else changes: another held press stays, and the box, the
@@ -825,8 +857,14 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   }, [state.input]);
   // A typed Chat turn and a Voice call are separate. Only `phase` (the typed turn) may be steered or stopped.
   const turnBusy = isBusy(state.phase);
-  // The refusal to send during a reply describes that reply only; once it has finished the words can simply be sent.
-  useEffect(()=>{if(!turnBusy)setError(current=>current===busyNotice||current===startingNotice?"":current);},[turnBusy]);
+  // The refusal to send during a reply describes that reply only; once it has finished the words can simply be sent. A follow-up still waiting
+  // for a reply that ended is never turned into a new message: it stays in the box and Dan sends it himself.
+  useEffect(()=>{
+    if(turnBusy)return;
+    const waiting=queued.current;queued.current=null;
+    if(waiting&&boxText.current===waiting.text)setError(staleReply);
+    else setError(current=>current===busyNotice?"":current);
+  },[turnBusy]);
   const voicePhase = api ? state.voicePhase : state.phase;
   const voiceBusy = state.voice && isBusy(voicePhase);
   const busy = turnBusy || voiceBusy;
