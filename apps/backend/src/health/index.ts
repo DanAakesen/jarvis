@@ -13,6 +13,7 @@ import { healthNutritionTargetsTool } from './tools/nutrition-targets.js';
 import { healthNutritionSuggestTool } from './tools/nutrition-suggest.js';
 import { nutritionTargetsRoutes } from './routes/nutrition-targets.js';
 import { trainingTargetsRoutes } from './routes/training-targets.js';
+import { sleepTargetRoutes } from './routes/sleep-target.js';
 import type { NutritionSuggestionSources } from './nutrition/suggestion-adapter.js';
 import type { NutritionTargetsAccess } from './nutrition/targets-store.js';
 import type { TrainingTargetsAccess } from './training/targets-store.js';
@@ -68,6 +69,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
         }
         if (nutritionTargets) await app.register(nutritionTargetsRoutes(nutritionTargets, nutritionSuggestions));
         if (trainingTargets) await app.register(trainingTargetsRoutes(trainingTargets));
+        if (data.sleepTarget) await app.register(sleepTargetRoutes(data.sleepTarget));
         if (internalNutrition) await app.register(manualMealRoutes(internalNutrition, data.mealPhotoEstimate));
         if (data.lifts) await app.register(liftRoutes(data.lifts, data.healthTextModel));
         if (data.workouts) await app.register(workoutRoutes(data.workouts));

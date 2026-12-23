@@ -2,7 +2,9 @@ import Fastify from 'fastify';
 import type sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHealthProgress } from '../progress/service.js';
+import { SleepTargetStore } from '../sleep-target.js';
 import { progressRoutes } from './progress.js';
+import { sleepTargetRoutes } from './sleep-target.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
 
@@ -10,7 +12,12 @@ describe('health progress routes', () => {
   const app = Fastify();
   let now = '2026-03-28T23:30:00Z';
   let fail = false;
-  let goals = { deficitKcal: '400', sleepHours: 7.5 };
+  const saved = {
+    restingKcal: 2000, deficitKcal: 400, proteinGrams: null as number | null,
+    dailySteps: null as number | null, gym: null as number | null, runs: null as number | null,
+    sleepHours: 7.5 as number | null,
+  };
+  const defaults = { ...saved };
   const reads: Record<string, unknown>[] = [];
   const pool = {
     request: () => {
@@ -20,13 +27,22 @@ describe('health progress routes', () => {
         cancel: () => {},
         query: async (command: string) => {
           if (fail) throw new Error('database detail');
+          const profile = () => saved.sleepHours === null ? [] : [{ sleep_target_hours: saved.sleepHours, updated_at: '2026-03-01T08:00:00Z' }];
           if (command.includes('dbo.settings')) {
-            return { recordset: [['restingKcal', '2000'], ['deficitKcal', goals.deficitKcal]].map(([field, value]) =>
-              ({ key: String(inputs[`key${['restingKcal', 'deficitKcal'].indexOf(field!)}`]), value, updated_at: null })) };
+            return { recordset: [saved.restingKcal, saved.deficitKcal, saved.proteinGrams].flatMap((value, index) =>
+              value === null ? [] : [{ key: String(inputs[`key${index}`]), value: String(value), updated_at: null }]) };
           }
-          if (command.includes('daily.training_targets')) return { recordset: [] };
+          if (command.includes('daily.training_targets')) {
+            const row = { gym_sessions_per_week: saved.gym, run_sessions_per_week: saved.runs, daily_steps: saved.dailySteps, updated_at: null };
+            return { recordset: [saved.gym, saved.runs, saved.dailySteps].every(value => value === null) ? [] : [row] };
+          }
+          if (command.startsWith('UPDATE daily.coach_profiles')) {
+            if (saved.sleepHours !== null) saved.sleepHours = inputs.hours as number;
+            return { recordset: profile() };
+          }
+          if (command.startsWith('SELECT sleep_target_hours, updated_at')) return { recordset: profile() };
           reads.push(inputs);
-          return { recordsets: [[], [], [], [], [], [], [{ sleep_target_hours: goals.sleepHours }]] };
+          return { recordsets: [[], [], [], [], [], [], profile()] };
         },
       };
       return request;
@@ -40,10 +56,13 @@ describe('health progress routes', () => {
       if (request.headers.authorization === 'agent') Object.assign(request, { agentPrincipal: { kind: 'jarvis-agent' } });
     });
     await app.register(progressRoutes(createHealthProgress(pool, owner, () => now)));
+    await app.register(sleepTargetRoutes(request => SleepTargetStore.forRequest(pool, request)));
   });
   afterAll(() => app.close());
 
   const get = (url: string, authorization = 'owner') => app.inject({ url, headers: { authorization } });
+  const saveSleep = (payload: unknown, authorization = 'owner') =>
+    app.inject({ method: 'PATCH', url: '/health/sleep-target', headers: { authorization }, payload: payload as object });
   const day = (value: unknown) => (value as Date).toISOString().slice(0, 10);
 
   it('reads both periods in one batch for the Copenhagen date', async () => {
@@ -62,10 +81,45 @@ describe('health progress routes', () => {
   });
 
   it('keeps a goal of zero instead of treating it as unset', async () => {
-    goals = { deficitKcal: '0', sleepHours: 0 };
+    Object.assign(saved, { deficitKcal: 0, sleepHours: 0 });
     const response = await get('/health/progress?period=day');
     expect(response.json()).toMatchObject({ targets: { deficitKcal: 0, sleepHours: 0 } });
-    goals = { deficitKcal: '400', sleepHours: 7.5 };
+    Object.assign(saved, defaults);
+  });
+
+  it('follows each goal as Settings changes it and invents none when unset', async () => {
+    Object.assign(saved, { restingKcal: 1850, deficitKcal: 650, proteinGrams: 165, dailySteps: 12_500, gym: 5, runs: 1 });
+    const read = await saveSleep({ sleepHours: 6.75 });
+    expect(read.json()).toMatchObject({ targets: { sleepHours: 6.75 }, missing: [], updatedAt: '2026-03-01T08:00:00.000Z' });
+    expect((await get('/health/sleep-target')).json()).toMatchObject({ targets: { sleepHours: 6.75 } });
+    expect((await get('/health/progress?period=week')).json().targets).toEqual({
+      restingKcal: 1850, deficitKcal: 650, proteinGrams: 165, steps: 12_500, sleepHours: 6.75, gymSessionsPerWeek: 5, runsPerWeek: 1,
+    });
+
+    Object.assign(saved, { proteinGrams: 140, dailySteps: 9_000 });
+    await saveSleep({ sleepHours: 8.25 });
+    expect((await get('/health/progress?period=week')).json()).toMatchObject({
+      targets: { proteinGrams: 140, steps: 9_000, sleepHours: 8.25 },
+    });
+
+    Object.assign(saved, { restingKcal: null, deficitKcal: null, proteinGrams: null, dailySteps: null, gym: null, runs: null, sleepHours: null });
+    expect((await get('/health/progress?period=week')).json().targets).toEqual({
+      restingKcal: null, deficitKcal: null, proteinGrams: null, steps: null, sleepHours: null, gymSessionsPerWeek: null, runsPerWeek: null,
+    });
+    expect((await get('/health/sleep-target')).json()).toMatchObject({ targets: { sleepHours: null }, missing: ['sleepHours'], updatedAt: null });
+    const unconfigured = await saveSleep({ sleepHours: 7 });
+    expect(unconfigured.statusCode).toBe(400);
+    expect(unconfigured.json()).toEqual({ error: 'The sleep goal cannot be saved until the coach profile is configured.' });
+    Object.assign(saved, defaults);
+  });
+
+  it('accepts only an owner sleep goal within one day', async () => {
+    for (const payload of [{}, { sleepHours: null }, { sleepHours: '7' }, { sleepHours: 25 }, { sleepHours: -1 }, { sleepHours: 7, extra: 1 }]) {
+      expect((await saveSleep(payload)).statusCode).toBe(400);
+    }
+    expect((await saveSleep({ sleepHours: 7 }, 'agent')).statusCode).toBe(403);
+    expect((await get('/health/sleep-target', 'none')).statusCode).toBe(403);
+    expect(saved.sleepHours).toBe(7.5);
   });
 
   it('serves the last seven completed days as the weekly assessment', async () => {

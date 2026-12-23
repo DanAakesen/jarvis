@@ -1,5 +1,6 @@
 import sql from 'mssql';
 import { databaseReadRequest } from '../../database/wake-retry.js';
+import { parseSleepHours } from '../sleep-target.js';
 import {
   addDays, bodyContextDays, bodyFatMetric, leanMassMetric, muscleMassMetrics, progressMetricNames, weightMetrics,
   type ProgressEntryRow, type ProgressLiftRow, type ProgressMetricRow, type ProgressRows, type ProgressWorkoutRow,
@@ -65,10 +66,9 @@ export async function readProgressRows(pool: sql.ConnectionPool, owner: string,
       ProgressMetricRow[], ProgressRows['sleep'], ProgressRows['meals'], ProgressWorkoutRow[],
       ProgressEntryRow[], ProgressLiftRow[], { sleep_target_hours: number }[],
     ];
-    const hours = profile[0]?.sleep_target_hours;
     return {
       rows: { metrics, sleep, meals, workouts, entries, lifts },
-      sleepTargetHours: typeof hours === 'number' && Number.isFinite(hours) && hours >= 0 ? hours : null,
+      sleepTargetHours: parseSleepHours(profile[0]?.sleep_target_hours),
     };
   } finally { signal.removeEventListener('abort', cancel); }
 }
