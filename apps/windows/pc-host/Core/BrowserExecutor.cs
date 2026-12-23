@@ -117,11 +117,13 @@ public sealed class BrowserExecutor : IDisposable
             {
                 var extensionPage = await _extensionPort.ListTabsAsync(offset, TabsPerPage, cancellationToken).ConfigureAwait(false);
                 var extensionForegroundTitle = _focusedWindowTitle();
+                // The other pages can hold a second match, so a candidate is checked against all of them.
+                var frontId = extensionPage.Tabs.Any(tab => tab.Focused && IsFocused(tab.Title, extensionForegroundTitle))
+                    ? await FrontTabIdAsync(cancellationToken).ConfigureAwait(false)
+                    : null;
                 return new
                 {
-                    // Titles repeat: only the extension knows which tab is selected, only Windows what is in front.
-                    tabs = extensionPage.Tabs.Select(tab =>
-                        tab with { Focused = tab.Focused && IsFocused(tab.Title, extensionForegroundTitle) }).ToArray(),
+                    tabs = extensionPage.Tabs.Select(tab => tab with { Focused = tab.Id == frontId }).ToArray(),
                     nextOffset = extensionPage.NextOffset,
                 };
             }
@@ -263,11 +265,11 @@ public sealed class BrowserExecutor : IDisposable
                 // Read before the tab check, so input can only reach the window that passed it.
                 if (_focusedWindow?.Invoke() is not { } window ||
                     await IsSensitiveFocusedAsync(session, cancellationToken).ConfigureAwait(false) ||
-                    !await IsTabInFrontAsync(tabId, cancellationToken).ConfigureAwait(false))
+                    await FrontTabIdAsync(cancellationToken).ConfigureAwait(false) != tabId)
                     throw new BrowserActionRefusedException("blocked");
                 // Asked again after the provider's slow field check: a tab switch keeps the same window.
                 return _keyboardExecutor.Execute(action, arguments, window, cancellationToken,
-                    () => IsTabInFrontAsync(tabId, cancellationToken).GetAwaiter().GetResult());
+                    () => FrontTabIdAsync(cancellationToken).GetAwaiter().GetResult() == tabId);
             }
 
             var observed = snapshot.Elements[index];
@@ -365,8 +367,8 @@ public sealed class BrowserExecutor : IDisposable
             sensitive.ValueKind != JsonValueKind.False;
     }
 
-    /// <summary>Whether this tab alone is both selected and titled like the window in front.</summary>
-    private async Task<bool> IsTabInFrontAsync(string tabId, CancellationToken cancellationToken)
+    /// <summary>The only tab that is both selected and titled like the window in front, or null.</summary>
+    private async Task<string?> FrontTabIdAsync(CancellationToken cancellationToken)
     {
         var tabs = new List<BrowserTab>();
         if (_extensionPort?.IsConnected == true)
@@ -387,8 +389,9 @@ public sealed class BrowserExecutor : IDisposable
         }
 
         var title = _focusedWindowTitle();
-        return tabs.Where(tab => tab.Focused && IsFocused(tab.Title, title)).Take(2).ToArray() is [var only] &&
-            only.Id == tabId;
+        return tabs.Where(tab => tab.Focused && IsFocused(tab.Title, title)).Take(2).ToArray() is [var only]
+            ? only.Id
+            : null;
     }
 
     private async Task<CdpTarget> FindTargetAsync(string id, CancellationToken cancellationToken)

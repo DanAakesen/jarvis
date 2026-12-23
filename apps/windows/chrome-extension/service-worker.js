@@ -96,7 +96,10 @@ async function handleRequest(request) {
         // Behind another app or Chrome profile, no tab is in front, even if a title there matches.
         focusedWindowId = lastFocused.focused === false ? chrome.windows.WINDOW_ID_NONE : lastFocused.id;
       } catch {
-        focusedWindowId = undefined;
+        // Chrome could not name the window: take the one that reports focus itself, never every window.
+        const windows = await chrome.windows.getAll().catch(() => []);
+        const focused = windows.filter((window) => window.focused);
+        focusedWindowId = focused.length === 1 ? focused[0].id : chrome.windows.WINDOW_ID_NONE;
       }
       const allTabs = tabs.slice(0, MAX_TABS).flatMap((tab) =>
         Number.isSafeInteger(tab.id)
@@ -104,7 +107,7 @@ async function handleRequest(request) {
               id: `tab_${tab.id}`,
               title: (tab.title || "").slice(0, 300),
               url: (tab.url || "").slice(0, 2048),
-              focused: Boolean(tab.active) && (focusedWindowId === undefined || tab.windowId === focusedWindowId),
+              focused: Boolean(tab.active) && tab.windowId === focusedWindowId,
             }]
           : []);
       const result = allTabs.slice(request.offset, request.offset + request.limit);

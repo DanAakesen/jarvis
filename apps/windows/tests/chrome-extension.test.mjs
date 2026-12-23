@@ -6,9 +6,11 @@ import vm from "node:vm";
 const read = path => readFile(new URL(path, import.meta.url), "utf8");
 const [worker, executor] = await Promise.all([read("../chrome-extension/service-worker.js"), read("../pc-host/Core/BrowserExecutor.cs")]);
 
-// Runs the real service worker against a fake Chrome and returns its answer to one native request.
-async function ask(request, { windowFocused = true } = {}) {
-  const event = { addListener() {} }, tab = (id, active) => ({ id, windowId: 7, active, title: "Budget", url: "https://example.com/" + id });
+// Runs the real service worker against a fake Chrome with two windows showing same-titled tabs.
+// A null lastFocused or windows makes that Chrome call fail.
+async function ask(request, { lastFocused = { id: 7, focused: true }, windows = [] } = {}) {
+  const event = { addListener() {} }, tab = (id, windowId, active) => ({ id, windowId, active, title: "Budget", url: "https://example.com/" + id });
+  const known = value => async () => { if (!value) throw new Error("No window"); return value; };
   let receive, answer;
   const answered = new Promise(resolve => { answer = resolve; });
   vm.runInNewContext(worker, {
@@ -16,8 +18,8 @@ async function ask(request, { windowFocused = true } = {}) {
     chrome: {
       runtime: { onStartup: event, onInstalled: event, connectNative: () => ({
         onMessage: { addListener: listener => { receive = listener; } }, onDisconnect: event, postMessage: answer }) },
-      tabs: { onRemoved: event, query: async () => [tab(1, false), tab(2, true)] },
-      windows: { WINDOW_ID_NONE: -1, getLastFocused: async () => ({ id: 7, focused: windowFocused }) },
+      tabs: { onRemoved: event, query: async () => [tab(1, 7, false), tab(2, 7, true), tab(3, 8, true)] },
+      windows: { WINDOW_ID_NONE: -1, getLastFocused: known(lastFocused), getAll: known(windows) },
       debugger: { onDetach: event, attach: async () => {}, detach: async () => {}, sendCommand: async () => ({}) },
       scripting: { executeScript: async () => {} },
       alarms: { onAlarm: event, create() {} },
@@ -27,12 +29,23 @@ async function ask(request, { windowFocused = true } = {}) {
   return JSON.parse(JSON.stringify(await answered));
 }
 
+const focused = async (options, offset = 0, limit = 20) => (await ask({ type: "list_tabs", offset, limit }, options))
+  .result.tabs.filter(tab => tab.focused).map(tab => tab.id);
+
 test("only the selected tab of the window that is in front is reported focused", async () => {
-  const focused = async options => (await ask({ type: "list_tabs", offset: 0, limit: 20 }, options))
-    .result.tabs.filter(tab => tab.focused).map(tab => tab.id);
   assert.deepEqual(await focused(), ["tab_2"]);
+  assert.deepEqual(await focused({ lastFocused: { id: 8, focused: true } }), ["tab_3"]);
   // Another app or Chrome profile is in front, even if it happens to show the same title.
-  assert.deepEqual(await focused({ windowFocused: false }), []);
+  assert.deepEqual(await focused({ lastFocused: { id: 7, focused: false } }), []);
+});
+
+test("an unreadable last-focused window never leaves several tabs focused", async () => {
+  const windows = (...ids) => ({ lastFocused: null, windows: [7, 8].map(id => ({ id, focused: ids.includes(id) })) });
+  assert.deepEqual(await focused(windows(8)), ["tab_3"]);
+  assert.deepEqual([...await focused(windows(8), 0, 2), ...await focused(windows(8), 2, 2)], ["tab_3"]);
+  assert.deepEqual(await focused(windows()), []);
+  assert.deepEqual(await focused(windows(7, 8)), []);
+  assert.deepEqual(await focused({ lastFocused: null, windows: null }), []);
 });
 
 test("the desktop's focused-field check is one the extension runs", async () => {

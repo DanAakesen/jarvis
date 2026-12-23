@@ -27,10 +27,7 @@ public sealed class BrowserTabIdentityTests : IDisposable
     [Fact]
     public async Task SameTitledTabs_OnlyTheSelectedOneIsFocusedAndReceivesKeys()
     {
-        var listed = JsonSerializer.SerializeToElement(await Run("browser_tabs", new { }));
-        Assert.Equal(["tab_2"], listed.GetProperty("tabs").EnumerateArray()
-            .Where(tab => tab.GetProperty("Focused").GetBoolean())
-            .Select(tab => tab.GetProperty("Id").GetString()));
+        Assert.Equal(["tab_2"], await FocusedTabs());
 
         Assert.Equal("blocked", Code(await Record.ExceptionAsync(() => PressTab("tab_1"))));
         Assert.Equal(0, _sent);
@@ -62,16 +59,47 @@ public sealed class BrowserTabIdentityTests : IDisposable
     }
 
     [Fact]
-    public async Task SeveralSelectedTabsWithTheSameTitle_SendNothing()
+    public async Task SeveralSelectedTabsWithTheSameTitle_NoneIsFocusedAndOnlyExplicitElementActionsRun()
     {
-        // The extension reports every window's active tab when it cannot read the last-focused window.
+        // An extension not yet reloaded reports every window's active tab when it cannot read the last-focused one.
         _extension.Select("tab_1", "tab_2");
 
+        Assert.Empty(await FocusedTabs());
         Assert.Equal("blocked", Code(await Record.ExceptionAsync(() => PressTab("tab_2"))));
         Assert.Equal(0, _sent);
+
+        var snapshot = (BrowserSnapshot)await Run("browser_snapshot", new { tabId = "tab_1" });
+        Assert.Null(Code(await Record.ExceptionAsync(() => Run("browser_act", new
+        {
+            tabId = "tab_1",
+            snapshotId = snapshot.SnapshotId,
+            action = "click",
+            elementIndex = 0,
+            confirmed = false,
+        }))));
+        Assert.Equal(["tab_1"], _extension.Clicked);
+    }
+
+    [Theory]
+    [InlineData("tab_23", "tab_23")]
+    [InlineData("tab_2,tab_23", "")]
+    public async Task AcrossPages_AtMostOneSameTitledTabIsFocused(string selected, string focused)
+    {
+        _extension.TabCount = 25;
+        _extension.Select(selected.Split(','));
+
+        Assert.Equal(focused, string.Join(',', [.. await FocusedTabs(0), .. await FocusedTabs(20)]));
     }
 
     public void Dispose() => _browser.Dispose();
+
+    private async Task<string[]> FocusedTabs(int offset = 0)
+    {
+        var listed = JsonSerializer.SerializeToElement(await Run("browser_tabs", new { offset }));
+        return [.. listed.GetProperty("tabs").EnumerateArray()
+            .Where(tab => tab.GetProperty("Focused").GetBoolean())
+            .Select(tab => tab.GetProperty("Id").GetString()!)];
+    }
 
     private static string? Code(Exception? exception) => exception switch
     {
@@ -103,6 +131,8 @@ public sealed class BrowserTabIdentityTests : IDisposable
         private HashSet<string> _selected = ["tab_2"];
 
         public Action DuringPageCheck { get; set; } = () => { };
+        public int TabCount { get; set; } = 2;
+        public List<string> Clicked { get; } = [];
         public bool IsConnected => true;
         public event Action<string>? TabRemoved { add { } remove { } }
 
@@ -113,18 +143,28 @@ public sealed class BrowserTabIdentityTests : IDisposable
         public Task<BrowserTabPage> ListTabsAsync(int offset, int limit, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            BrowserTab[] tabs = [.. new[] { "tab_1", "tab_2" }.Select(id =>
-                new BrowserTab(id, "Budget", "https://example.com/" + id, _selected.Contains(id)))];
-            return Task.FromResult(new BrowserTabPage(tabs, null));
+            BrowserTab[] tabs = [.. Enumerable.Range(1, TabCount).Skip(offset).Take(limit).Select(number =>
+                new BrowserTab($"tab_{number}", "Budget", $"https://example.com/{number}",
+                    _selected.Contains($"tab_{number}")))];
+            var next = offset + tabs.Length;
+            return Task.FromResult(new BrowserTabPage(tabs, next < TabCount ? next : null));
         }
 
         public Task<JsonDocument> SendCommandAsync(
             string tabId, string method, JsonElement parameters, CancellationToken cancellationToken)
         {
+            if (method == "Runtime.callFunctionOn") Clicked.Add(tabId);
             var result = method switch
             {
                 "Runtime.evaluate" => Evaluate(parameters),
-                "Runtime.getProperties" => """{"result":[]}""",
+                "Runtime.getProperties" when parameters.GetProperty("objectId").GetString() == "elements" =>
+                    """{"result":[{"name":"0","value":{"objectId":"button"}}]}""",
+                "Runtime.getProperties" => """
+                    {"result":[{"name":"node","value":{"objectId":"node"}},{"name":"role","value":{"value":"button"}},
+                    {"name":"name","value":{"value":"Save"}},{"name":"value","value":{"value":""}},
+                    {"name":"fingerprint","value":{"value":"save"}},{"name":"sensitive","value":{"value":false}}]}
+                    """,
+                "Runtime.callFunctionOn" => """{"result":{"type":"object","value":{"status":"acted"}}}""",
                 _ => "{}",
             };
             return Task.FromResult(JsonDocument.Parse($$"""{"id":1,"result":{{result}}}"""));
