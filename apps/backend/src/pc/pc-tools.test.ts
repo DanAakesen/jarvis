@@ -8,7 +8,7 @@ import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { windowsTurn } from '../core/windows-origin.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
-import { createPcModule, PcDispatcher, type LegacyPcHost } from './pc-tools.js';
+import { createPcModule, PcDispatcher, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn } from './pc-tools.js';
 
 const logger = { info: () => undefined };
 const live = () => new AbortController().signal;
@@ -449,6 +449,23 @@ describe('follow-on input of the same request', () => {
     expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot']);
   });
 
+  it('lets pc_open replace the window a follow-up was held to, and reports the new one', async () => {
+    const { app, run, sent, open, lastArguments } = setup();
+    const held: PcTurn = { target: { windowId: randomUUID(), carried: true } };
+    const used: { windowId?: string } = {};
+    const windowId = randomUUID();
+    await pcUsedWindow.run(used, () => pcTurn.run(held, () =>
+      open('101', notepad, { type: 'result', result: { opened: true, app: 'Notepad', windowId } })));
+    expect(held.target).toEqual({ windowId });
+    expect(used).toEqual({ windowId });
+
+    const acting = rejection(pcTurn.run(held, () => run('101', 'pc_act', goal)));
+    await sent(2);
+    expect(lastArguments()).toEqual({ windowId });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await acting).message).toBe(moved);
+  });
+
   it('observes only the VS Code window the PC proved has the folder', async () => {
     const { app, run, sent, open, lastArguments } = setup();
     const windowId = randomUUID();
@@ -637,6 +654,18 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(inputs()).toEqual([]);
   });
 
+  it('types nothing into the window in front when a follow-up is held to another one', async () => {
+    const carried = randomUUID();
+    const { acting, sent, app, inputs } = pcTurn.run({ target: { windowId: carried, carried: true } }, () => start(true));
+    expect(await sent('uia_snapshot')).toEqual({ windowId: carried });
+    app.answer({ type: 'error', error: 'not_found' });
+
+    const refused = await acting;
+    expect(refused.message).toContain('The window Jarvis last used for Dan is not in front');
+    expect(refused).not.toHaveProperty('outcomeUnknown', true);
+    expect(inputs()).toEqual([]);
+  });
+
   it.each([
     ['the same app', 'Notepad', ['window_capture'], 'did not identify the window'],
     ['another app', 'Calculator', [], 'application changed'],
@@ -704,6 +733,17 @@ describe('a pc_act run keeps to the window it started in', () => {
     };
     return { front, after, planned, named, run, inputs: () => inputs };
   }
+
+  it('reports the window it worked in, for the next follow-up', async () => {
+    const pc = scripted('done');
+    const windowId = randomUUID();
+    pc.front.windowId = windowId;
+    await pc.named();
+    const used: { windowId?: string } = {};
+
+    expect(await pcUsedWindow.run(used, pc.run)).toMatchObject({ status: 'completed' });
+    expect(used).toEqual({ windowId });
+  });
 
   it('keeps going in Chrome without a window id while only one tab can be the one in front', async () => {
     const pc = scripted('click', 'click', 'done');

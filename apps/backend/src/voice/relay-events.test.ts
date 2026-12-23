@@ -1585,37 +1585,30 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           reflexClassifier: {
             classify: async (_text, targets) => {
               decisionStep += 1;
-              if (decisionStep === 1) {
+              if (decisionStep <= 3) {
+                return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                  target: null, terminalCommand: (['missing', 'unsupported', 'ambiguous'] as const)[decisionStep - 1]! };
+              }
+              const step = decisionStep - 3;
+              if (step === 1) {
                 return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
                   target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
               }
-              if (decisionStep === 2) {
+              if (step === 2) {
                 return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
                   target: targets.find(({ choice }) => choice === 'open_web_orca_new_tab') ?? null };
               }
-              if (decisionStep === 3) {
+              if (step === 3) {
                 return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
                   target: targets.find(({ choice }) => choice === 'browser_shared_page') ?? null };
               }
-              if (decisionStep === 4) {
+              if (step === 4) {
                 return { addressed: true, intent: 'action', confidence: 0.98, needsConfirmation: false, wholeRequest: true,
                   completeCommand: true,
                   target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null };
               }
-              if (decisionStep === 5) {
-                return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-                  target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null };
-              }
-              if (decisionStep === 6) {
-                return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-                  target: null, terminalCommand: 'missing' };
-              }
-              if (decisionStep === 7) {
-                return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-                  target: null, terminalCommand: 'ambiguous' };
-              }
               return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-                target: null, terminalCommand: 'unsupported' };
+                target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null };
             },
           },
           toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
@@ -1695,6 +1688,21 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         return functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)!.payload;
       };
 
+      // Terminal no-exec statuses with no earlier action to refer to -> clear spoken message, 0 frames/workspace commands/PI.
+      // `ambiguous` comes last: it asks Dan to specify, so words Decision cannot place after it would be his answer.
+      for (const [id, label, expectedStatus] of [
+        ['call_missing', 'Click the missing thing', 'missing'],
+        ['call_unsup', 'Do unsupported action', 'unsupported'],
+        ['call_ambig', 'Open the item', 'ambiguous'],
+      ] as const) {
+        const out = await invokeTool(id, VOICE_TOOL_CONTROL_WINDOWS, label);
+        expect(out).toMatchObject({ ok: false, status: expectedStatus });
+        expect(out.message).toEqual(expect.any(String));
+      }
+      expect(frames).toHaveLength(0);
+      expect(workspaceSent).toHaveLength(0);
+      expect(inputs).toHaveLength(0);
+
       // 1. Open in shared tab -> 1 open + 1 inspect, 0 PI
       const outYt = await invokeTool('call_yt', VOICE_TOOL_CONTROL_WINDOWS, 'Open YouTube');
       expect(outYt).toMatchObject({ ok: true, status: 'completed' });
@@ -1752,22 +1760,6 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(outNav.message).toContain('Opened Notes.');
       expect(workspaceSent.slice(beforeNav)).toEqual([expect.objectContaining({ operation: 'navigate', page: 'notes' })]);
       expect(inputs).toHaveLength(0);
-
-      // 6-8. Terminal no-exec statuses -> clear spoken message, 0 frames/workspace commands/PI
-      const beforeNoExecFrames = frames.length;
-      const beforeNoExecWs = workspaceSent.length;
-      for (const [id, label, expectedStatus] of [
-        ['call_missing', 'Click the missing thing', 'missing'],
-        ['call_ambig', 'Open the item', 'ambiguous'],
-        ['call_unsup', 'Do unsupported action', 'unsupported'],
-      ] as const) {
-        const out = await invokeTool(id, VOICE_TOOL_CONTROL_WINDOWS, label);
-        expect(out).toMatchObject({ ok: false, status: expectedStatus });
-        expect(out.message).toEqual(expect.any(String));
-      }
-      expect(frames).toHaveLength(beforeNoExecFrames);
-      expect(workspaceSent).toHaveLength(beforeNoExecWs);
-      expect(inputs).toHaveLength(0);
       expect(decisionStep).toBe(8);
 
       // 9. Personal/current data & follow-up via ask_jarvis -> PI directly with ZERO Jev/Decision calls!
@@ -1780,7 +1772,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         .map(line => JSON.parse(line) as Record<string, unknown>)
         .filter(({ msg }) => msg === 'voice.fast_path_turn');
       expect(fastPathLogs.map(({ terminalStatus }) => terminalStatus))
-        .toEqual(['completed', 'completed', 'completed', 'completed', 'completed', 'missing', 'ambiguous', 'unsupported']);
+        .toEqual(['missing', 'unsupported', 'ambiguous', 'completed', 'completed', 'completed', 'completed', 'completed']);
     }, 30_000);
 
     it('gives PI a spoken compound request once from its control call, announced as stoppable work, with no second attempt', async () => {

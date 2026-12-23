@@ -496,6 +496,8 @@ function simulatedProvider() {
     /** The History messages PI was told those earlier turns are. */
     readonly earlierTurnIds: readonly string[] | undefined;
     readonly visualContext: VisualContext | undefined;
+    /** The PC window a follow-up's tools are held to. */
+    readonly pcTurn: unknown;
     readonly aborted: boolean;
     /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
     readonly homeBriefing: BriefingTurn | undefined;
@@ -533,6 +535,7 @@ function simulatedProvider() {
         earlierTurns: input.voiceConversationContext,
         earlierTurnIds: input.voiceConversationMessageIds,
         visualContext: input.visualContext,
+        pcTurn: input.pcTurn,
         get aborted() { return signal.aborted; },
         homeBriefing: input.homeBriefing,
         carried: [],
@@ -7197,6 +7200,48 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(pc.commands).toEqual([]);
       expect(commands).toEqual([]);
       expect(device.state()).toBe('live');
+    });
+
+    it.each([
+      ['during a screen share', true],
+      ['on an audio-only call', false],
+    ])('gives PI a spoken correction once %s, held to the window the call\'s last command used', async (_name, video) => {
+      let pc!: FakePc;
+      const { service, provider, device, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, reserveVideo: video,
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        pcTools: {},
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            const app = /^Open (Notepad)\.$/u.exec(text)?.[1];
+            const found = app ? targets.find(({ choice }) => choice === 'pc_app_open') : undefined;
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: found ? { ...found, arguments: { ...found.arguments, value: app! } } : null };
+          },
+        },
+      });
+      const call = (turn: number, offset: number, words: string) => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+
+      expect(device.of('jarvis.live.ready')[0]).toMatchObject({ video });
+      call(1, 1_000, 'Open Notepad.');
+      await until(() => outputs().length === 1, 'the command receipt');
+      call(2, 5_000, 'No, the other one.');
+      await until(() => provider.runs.length === 1, 'the PI turn');
+
+      expect(provider.runs[0]!.text).toBe('No, the other one.');
+      expect(provider.runs[0]!.pcTurn).toEqual({ target: { windowId: expect.any(String), carried: true } });
+      expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+      provider.runs[0]!.finish('Which one do you mean?');
+      await until(() => outputs().length === 2, 'the PI answer');
     });
 
     it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {

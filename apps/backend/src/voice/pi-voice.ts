@@ -62,6 +62,8 @@ export interface PiVoiceTurn {
   readonly expectedMotion?: import('../core/work-context.js').StopMotion | null;
   /** The iPhone this Voice turn came from; its tools answer on that phone only, bound for this message and released when the turn ends. */
   readonly phoneOrigin?: PhoneTurnOrigin;
+  /** Where PI keeps the PC window this turn's screen actions act on. Set for a control request handed to PI. */
+  readonly pcTurn?: import('../pc/pc-tools.js').PcTurn;
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /** Foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
@@ -439,6 +441,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
             ? { windowsScreen:[turn.windowsScreen,turn.mail ? mailNote : undefined].filter(Boolean).join('\n') } : {}),
           ...(turn.uiNavigationContext ? { uiNavigationContext: turn.uiNavigationContext } : {}),
           ...(fastPathNote ? { fastPathNote } : {}),
+          ...(turn.pcTurn ? { pcTurn: turn.pcTurn } : {}),
           ...(turn.homeBriefing ? { homeBriefing: turn.homeBriefing } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
           ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),

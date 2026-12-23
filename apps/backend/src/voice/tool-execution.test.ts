@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
+import { pcUsedWindow } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { PiVoiceAgent, PiVoiceTurn, PiVoiceTurnResult } from './pi-voice.js';
 import { createPiVoiceTurns } from './pi-voice.js';
@@ -12,7 +13,7 @@ import {
   type VoiceToolRequest,
   type VoiceToolRun,
 } from './tool-contract.js';
-import { createVoiceToolExecutor, type VoiceToolHost } from './tool-execution.js';
+import { createVoiceToolExecutor, followUpWindowMs, type VoiceToolHost } from './tool-execution.js';
 import { handOffToPi } from './tool-policy.js';
 
 vi.mock('../core/reflex.js', async (importOriginal) => ({
@@ -269,6 +270,73 @@ describe('Voice tool execution boundary', () => {
 
       expect(fx.piRuns).toHaveLength(0);
     });
+
+  const pcOrigin = (clientId: string) => ({ appId: 'windows-app', clientId }) as unknown as WindowsTurnOrigin;
+  /** Speaks one control_windows utterance and says whether the fast path was offered it as a follow-up. */
+  function speaker(fx: Fixture) {
+    const executor = handOffToPi(createVoiceToolExecutor(fx.host));
+    let turn = 0;
+    return async (
+      outcome: Record<string, unknown>,
+      { session = 'session-1', client = 'pc-1', usedWindowId = '' } = {},
+    ) => {
+      vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
+        if (usedWindowId) pcUsedWindow.getStore()!.windowId = usedWindowId;
+        return outcome as never;
+      });
+      turn += 1;
+      await executor.execute(run(fx, request({
+        tool: VOICE_TOOL_CONTROL_WINDOWS, callId: `call-${turn}`, turnId: `turn-${turn}`, messageId: `message-${turn}`,
+        sessionId: session, windowsOrigin: pcOrigin(client),
+      })).run);
+      return (vi.mocked(startWindowsVoiceFastPath).mock.lastCall![6] as { followUp?: true }).followUp === true;
+    };
+  }
+
+  it('treats a command as a follow-up only for a fresh confirmed action in the same session on the same computer', async () => {
+    let now = 0;
+    const fx = fixture({ voiceScope: 'windows' });
+    fx.host.clock = { now: () => now } as VoiceToolHost['clock'];
+    const speak = speaker(fx);
+    const done = { terminalStatus: 'completed', reply: 'Opened.' };
+
+    expect(await speak({ terminalStatus: 'rejected' })).toBe(false);
+    expect(await speak(done)).toBe(false);
+    expect(await speak({ terminalStatus: 'rejected' })).toBe(true);
+    expect(await speak(done, { session: 'session-2' })).toBe(false);
+    expect(await speak(done)).toBe(false);
+    expect(await speak(done, { client: 'pc-2' })).toBe(false);
+    expect(await speak({ terminalStatus: 'ambiguous', reply: 'Which one?' }, { client: 'pc-2' })).toBe(true);
+    expect(await speak({ terminalStatus: 'unverified' }, { client: 'pc-2' })).toBe(true);
+    expect(await speak(done, { client: 'pc-2' })).toBe(false);
+    now += followUpWindowMs + 1;
+    expect(await speak(done, { client: 'pc-2' })).toBe(false);
+    expect(fx.piRuns).toHaveLength(0);
+  });
+
+  it('pins a handed-off follow-up to the window the earlier command used, and only while PI confirms it', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    let piOutcome: PiVoiceTurnResult = okTurn;
+    fx.host.piTurns.run = async (turn) => { fx.piRuns.push(turn); return piOutcome; };
+    const speak = speaker(fx);
+    const followUp = { piHandOff: true, followUpHandOff: true };
+
+    await speak({ terminalStatus: 'completed', reply: 'Clicked.' }, { usedWindowId: 'w-1' });
+    expect(await speak(followUp)).toBe(true);
+    expect(await speak(followUp)).toBe(true);
+    piOutcome = { ...okTurn, outcome: 'failed' };
+    expect(await speak({ piHandOff: true })).toBe(true);
+    expect(await speak(followUp)).toBe(false);
+
+    await speak({ terminalStatus: 'completed', reply: 'Clicked.' });
+    fx.host.piTurns.run = async () => { throw new Error('PI stopped'); };
+    await expect(speak(followUp)).rejects.toThrow('PI stopped');
+    expect(await speak({ terminalStatus: 'rejected' })).toBe(false);
+
+    const carried = { target: { windowId: 'w-1', carried: true } };
+    // A compound request names its own target, so it is never pinned.
+    expect(fx.piRuns.map((turn) => turn.pcTurn)).toEqual([carried, carried, {}, {}]);
+  });
 
   it.each([
     { name: 'nothing scrolling', cue: null },

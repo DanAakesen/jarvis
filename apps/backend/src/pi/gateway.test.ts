@@ -589,6 +589,21 @@ describe('PI gateway', () => {
     expect(activity).toHaveLength(4);
   });
 
+  it('holds a turn\'s PC tools to the window Voice handed over', async () => {
+    let grant: PiTurnGrant | undefined;
+    const { gateway, registry } = setup([call => {
+      grant = registry.resolve(turnOf(call))!;
+      return sse(delta('Which one?'), completed(5, 0, 5));
+    }]);
+    const pcTurn = { target: { windowId: 'window-1', carried: true as const } };
+    const chunks: ConversationAgentChunk[] = [];
+    for await (const chunk of gateway.stream(
+      { messageId: '42', sessionId: '7', text: 'No, the other one', pcTurn }, 'Bearer x', new AbortController().signal,
+    )) chunks.push(chunk);
+    expect(chunks).toContain('Which one?');
+    expect(grant!.pcTurn).toBe(pcTurn);
+  });
+
   it('reads the provider\'s own report of reach servers: listed tools and call results, with plain labels only', async () => {
     const logs: Array<[string, Record<string, unknown>]> = [];
     const listed = frame({ type: 'response.output_item.done', item: { type: 'mcp_list_tools', server_label: 'github', tools: [{}, {}, {}] } });

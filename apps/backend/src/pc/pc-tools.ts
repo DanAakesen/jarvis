@@ -45,6 +45,7 @@ const captureNotFound = 'The foreground Windows window is unavailable.';
 const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
 const openedWindowMoved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
 const startedWindowMoved = 'The window this task started in is not in front, so Jarvis stopped. Check it before continuing.';
+const carriedWindowMoved = 'The window Jarvis last used for Dan is not in front, so nothing was clicked or typed. If he means another window, switch to it with pc_open target window first; otherwise ask him.';
 const applicationChanged = 'The foreground Windows application changed. Observe it again before acting.';
 const tabChanged = 'The page this task started on is no longer showing, so Jarvis stopped. Check it before continuing.';
 const unprovenWindow = 'This PC app did not identify the window, so Jarvis stopped before another step. Updating the Jarvis Windows app may help.';
@@ -56,11 +57,14 @@ const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
 // `unnamed`: opened without a window id, which only an older PC app is excused for.
-type TurnTarget = { windowId: string } | { unconfirmed: true } | { unnamed: true };
+// `carried`: the window an earlier request used, which a follow-up is held to.
+type TurnTarget = { windowId: string; carried?: true } | { unconfirmed: true } | { unnamed: true };
 const forgottenOpen = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
 /** A live turn's own window. Its owner holds it, so it lasts exactly as long as the turn, however many others run. */
 export type PcTurn = { target?: TurnTarget };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
+/** Where a direct control call records the window its PC action used. */
+export const pcUsedWindow = new AsyncLocalStorage<{ windowId?: string }>();
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -438,7 +442,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     targets.set({ unconfirmed: true });
     const result = await runPcOpen(pc, input, signal, logger);
     // Another app than the caller asked for never becomes the target of follow-on input.
-    if (accepts(result)) targets.set(openedTarget(result));
+    if (accepts(result)) {
+      targets.set(openedTarget(result));
+      const used = pcUsedWindow.getStore();
+      if (used && isWindowId(result.windowId)) used.windowId = result.windowId;
+    }
     return result;
   };
   return {
@@ -659,8 +667,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
-          const guarded = guardedPcActBridge(pc, request.log, target && 'windowId' in target ? target : undefined);
-          return runPcAct(input, request, signal, {
+          const guarded = guardedPcActBridge(pc, request.log, target && 'windowId' in target ? target : undefined,
+            target && 'windowId' in target && target.carried ? carriedWindowMoved : openedWindowMoved);
+          const acted = await runPcAct(input, request, signal, {
             ...guarded,
             capture: async (commandSignal) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
@@ -708,6 +717,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             ...(options.runRequested ? { runRequested: options.runRequested } : {}),
             ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
           });
+          const used = pcUsedWindow.getStore();
+          const usedWindow = guarded.usedWindow();
+          if (used && usedWindow) used.windowId = usedWindow;
+          return acted;
         },
       }] : []),
       ...(options.pcActPlanner ? [{
@@ -851,6 +864,7 @@ function guardedPcActBridge(
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
   captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
   sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
+  usedWindow: () => string | undefined;
 } {
   // Proof between steps needs window ids. An older PC app has none, so it keeps the application check alone.
   const strict = () => pc.namesWindows();
@@ -907,6 +921,7 @@ function guardedPcActBridge(
     }
   };
   return {
+    usedWindow: () => windowId,
     windowTitle: async (signal) => (await activeWindow(signal)).title,
     checkWindow,
     sendInput,

@@ -1564,25 +1564,32 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           .toEqual(new Set([JSON.stringify([url, model, `Bearer ${token}`])]));
       });
 
+    /** The real Decision wiring for one provider, over a scripted endpoint: `answer` changes or fails the replies. */
+    function providerClassifier(
+      provider: 'jev' | 'microsoft', answer: () => Record<string, unknown> | 'outage',
+    ): ReflexClassifier {
+      const decisions = createDecisionResolver({
+        getProvider: async () => provider,
+        getJevApiKey: async () => 'jev-key',
+        microsoft: {
+          hosts: ['https://foundry.invalid'], deployment: microsoftDecisionDeployment, getToken: async () => 'entra-token',
+        },
+        fetcher: (async (_url: unknown, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body)) as DecisionBody;
+          const overrides = answer();
+          if (overrides === 'outage') return new Response('', { status: 500 });
+          const reply = await pcDecision('pc_app_open', 'Notepad')(body).json() as { answers: Record<string, unknown> };
+          return new Response(JSON.stringify({ answers: { ...reply.answers, ...overrides } }),
+            { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as typeof fetch,
+      });
+      return createJevReflexClassifier(decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch);
+    }
+
     it.each(['jev', 'microsoft'] as const)(
       'marks only a compound spoken request with nothing sent for PI, with the %s provider', async (provider) => {
         let overrides: Record<string, unknown> = {};
-        const decisions = createDecisionResolver({
-          getProvider: async () => provider,
-          getJevApiKey: async () => 'jev-key',
-          microsoft: {
-            hosts: ['https://foundry.invalid'], deployment: microsoftDecisionDeployment, getToken: async () => 'entra-token',
-          },
-          fetcher: (async (_url: unknown, init?: RequestInit) => {
-            const body = JSON.parse(String(init?.body)) as DecisionBody;
-            const answered = pcDecision('pc_app_open', 'Notepad')(body);
-            const reply = await answered.json() as { answers: Record<string, unknown> };
-            return new Response(JSON.stringify({ answers: { ...reply.answers, ...overrides } }),
-              { status: 200, headers: { 'content-type': 'application/json' } });
-          }) as typeof fetch,
-        });
-        const classifier = createJevReflexClassifier(
-          decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch);
+        const classifier = providerClassifier(provider, () => overrides);
         const h = pcHarness({ reflexClassifier: classifier, async *piStream() {} });
         const origin: WindowsTurnOrigin = { ownerId: h.owner, clientId: h.lease, surface: 'desktop' };
         const speak = (text: string, signal = new AbortController().signal) =>
@@ -1615,6 +1622,31 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2));
         cancel.abort();
         expect(await sent).not.toHaveProperty('piHandOff');
+      });
+
+    it.each(['jev', 'microsoft'] as const)(
+      'gives PI words it cannot place only as a follow-up with nothing sent, with the %s provider', async (provider) => {
+        const unplaced = { target: choice('main_agent', 0.99) };
+        let overrides: Record<string, unknown> | 'outage' = unplaced;
+        const classifier = providerClassifier(provider, () => overrides);
+        const h = pcHarness({ reflexClassifier: classifier, async *piStream() {} });
+        const origin: WindowsTurnOrigin = { ownerId: h.owner, clientId: h.lease, surface: 'desktop' };
+        const speak = (followUp?: true, text = 'No, the other one') => startWindowsVoiceFastPath(voiceRequest(h),
+          classifier, text, randomUUID(), origin, new AbortController().signal, followUp ? { followUp } : {});
+
+        expect(await speak(true)).toMatchObject({ piHandOff: true, followUpHandOff: true });
+        expect(await speak()).not.toHaveProperty('piHandOff');
+        for (const refused of [
+          { addressed: noul(0.01) }, { needs_confirmation: noul(0.99) }, 'outage' as const,
+        ]) {
+          overrides = refused === 'outage' ? refused : { ...unplaced, ...refused };
+          expect(await speak(true)).not.toHaveProperty('piHandOff');
+        }
+        expect(h.pc.commands).toEqual([]);
+
+        overrides = {};
+        expect(await speak(true, 'Open Notepad')).not.toHaveProperty('piHandOff');
+        expect(h.pc.commands.map(({ command }) => command)).toEqual(['open_app']);
       });
 
     it.each(['voice', 'chat'] as const)(

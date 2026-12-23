@@ -3,6 +3,7 @@ import type { BackendModule } from '../modules.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { VisualContext } from '../core/visual-context.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer, type WindowsVoiceFastPathOptions } from '../core/reflex.js';
+import { pcUsedWindow, type PcTurn } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { IphoneVoiceVision } from './iphone-vision.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
@@ -80,6 +81,9 @@ const output = (value: VoiceToolOutput, visualAnswer = false): Outcome => ({
 });
 const abandoned = { kind: 'abandoned' } as const;
 
+// A spoken correction follows its result closely; later words Decision cannot place keep their ordinary spoken refusal.
+export const followUpWindowMs = 2 * 60_000;
+
 export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor {
   const { app, request: ownerRequest, log, clock, language, ownerId, piTurns } = host;
   // One spoken utterance runs PI at most once, even when a resumed response brings a new call ID.
@@ -87,7 +91,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   // Same for Windows control: one spoken utterance reaches the Windows app at most once, keyed by the stable utterance.
   const windowsStartedTurns = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
   // The control call of an utterance that was handed to PI, by utterance: that one call may go on as `ask_jarvis`.
-  const handOffTurns = new Map<string, string>();
+  const handOffTurns = new Map<string, { callId: string; pcTurn: PcTurn }>();
+  // The last control a device confirmed or Jarvis asked Dan to clarify: what "No, the other one" refers to.
+  let lastControl: { sessionId: string; clientId: string; at: number; windowId?: string } | undefined;
   // UI navigation keeps no such ledger: repeating it within its own utterance is allowed, and only a competing tool kind is refused.
 
   const navigateUi = async (run: VoiceToolRun): Promise<Outcome> => {
@@ -177,22 +183,29 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     try {
       // The cue travels as the caller captured it, never re-read here: `null` (known idle) is passed as `null`, and only an unknown cue
       // leaves the option out.
+      const { clientId } = request.windowsOrigin;
+      const previous = lastControl && lastControl.sessionId === request.sessionId && lastControl.clientId === clientId &&
+        clock.now() - lastControl.at <= followUpWindowMs ? lastControl : undefined;
       const options: WindowsVoiceFastPathOptions = {
         mode: 'final',
         turnId: request.turnId,
         turnLedger: app.windowsAppTurnLedger,
         ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
         ...(request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
+        ...(previous ? { followUp: true as const } : {}),
       };
-      const fastPath = await startWindowsVoiceFastPath(
+      const used: { windowId?: string } = {};
+      const { reflexClassifier } = app;
+      const windowsOrigin = request.windowsOrigin;
+      const fastPath = await pcUsedWindow.run(used, () => startWindowsVoiceFastPath(
         ownerRequest,
-        app.reflexClassifier,
+        reflexClassifier,
         request.text,
         request.messageId,
-        request.windowsOrigin,
+        windowsOrigin,
         signal,
         options,
-      );
+      ));
       if (!run.isCurrent()) {
         timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
         return abandoned;
@@ -205,7 +218,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         windowsRun.state = 'settled';
         windowsRun.uncertain = true;
         windowsRun.status = 'handed_to_pi';
-        handOffTurns.set(request.turnId, request.callId);
+        // A follow-up keeps PI's screen actions on the window the earlier command used, unless PI opens another itself.
+        const pcTurn: PcTurn = fastPath.followUpHandOff && previous?.windowId
+          ? { target: { windowId: previous.windowId, carried: true } } : {};
+        handOffTurns.set(request.turnId, { callId: request.callId, pcTurn });
         return {
           kind: 'output',
           output: { ok: false, status: 'handed_to_pi', doNotRetry: true, message: 'Jarvis is passing this request to PI.' },
@@ -228,6 +244,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       windowsRun.state = 'settled';
       windowsRun.uncertain = uncertainEffect;
       windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
+      if (uncertainEffect) {
+        lastControl = undefined;
+      } else if (fastPath?.terminalStatus === 'completed' || (fastPath?.terminalStatus === 'ambiguous' && fastPath.reply)) {
+        const windowId = used.windowId ?? (fastPath.terminalStatus === 'ambiguous' ? previous?.windowId : undefined);
+        lastControl = { sessionId: request.sessionId, clientId, at: clock.now(), ...(windowId ? { windowId } : {}) };
+      }
       return output({
         ok: fastPath?.terminalStatus === 'completed',
         status: fastPath?.terminalStatus ?? 'no_action',
@@ -251,7 +273,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     const { request, signal } = run;
     const dispatchOrigin = request.windowsOrigin;
     // A handed-off control call keeps the turn it already owns; every other call has to claim it.
-    const handedOff = handOffTurns.get(request.turnId) === request.callId;
+    const handOff = handOffTurns.get(request.turnId);
+    const handedOff = handOff?.callId === request.callId;
     const piClaim = handedOff ? undefined : app.uiNavigation.claimTurnExecution(ownerId, request.turnId, 'ask_jarvis');
     if (piClaim && !piClaim.allowed) {
       return output({
@@ -344,6 +367,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const handedVisual = visualContext && run.confirmVisual ? run.confirmVisual(visualContext) : visualContext;
       run.dispatched();
       piRunStarted = true;
+      const controlBefore = lastControl;
       const result = await piTurns.run({
         ...(handedVisual ? { visualContext: handedVisual } : {}),
         text: request.text,
@@ -364,8 +388,23 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         ...(voiceConversationContext ? { voiceConversationContext } : {}),
         ...(voiceConversationMessageIds?.length ? { voiceConversationMessageIds } : {}),
+        ...(handedOff && windowsOrigin ? { pcTurn: handOff.pcTurn } : {}),
         startedAt,
+      }).catch((error: unknown) => {
+        // PI may have acted before it failed, so the earlier action is no longer what a follow-up refers to.
+        if (handedOff && lastControl === controlBefore) lastControl = undefined;
+        throw error;
       });
+      // PI's handed-off control is what the next follow-up refers to, unless a newer direct command already replaced it.
+      if (handedOff && windowsOrigin && lastControl === controlBefore) {
+        const target = handOff.pcTurn.target;
+        lastControl = result.outcome === 'ok' && run.isCurrent()
+          ? {
+              sessionId: request.sessionId, clientId: windowsOrigin.clientId, at: clock.now(),
+              ...(target && 'windowId' in target ? { windowId: target.windowId } : {}),
+            }
+          : undefined;
+      }
       let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
       if (draftCommitToken) {
         draftCommitSettled = true;
