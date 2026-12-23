@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { refuseGmailComputerAccess } from '../core/gmail-access-policy.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
@@ -54,6 +55,10 @@ const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
 type TurnTarget = { windowId: string } | { unconfirmed: true };
+const forgottenOpen = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
+/** A live turn's own window. Its owner holds it, so it lasts exactly as long as the turn, however many others run. */
+export type PcTurn = { target?: TurnTarget };
+export const pcTurn = new AsyncLocalStorage<PcTurn>();
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -1102,17 +1107,29 @@ async function runPcOpen(
 
 function createTurnTargets() {
   const targets = new Map<string, TurnTarget>();
+  // Message ids only grow, so any turn up to this one may have lost its entry to the cap.
+  let forgotten = 0n;
   return {
     get: (): TurnTarget | undefined => {
       const turn = currentConfirmationTurn();
-      return turn ? targets.get(turn) : undefined;
+      if (!turn) return undefined;
+      const held = pcTurn.getStore();
+      const target = held?.target ?? targets.get(turn);
+      // Without a turn of its own to ask, "not found" must not mean "use whatever is in front".
+      if (!target && !held && BigInt(turn) <= forgotten) throw new ToolRefusal(forgottenOpen);
+      return target;
     },
-    set: (target: TurnTarget | undefined): void => {
+    set: (target: TurnTarget): void => {
       const turn = currentConfirmationTurn();
       if (!turn) return;
+      const held = pcTurn.getStore();
+      if (held) held.target = target;
       targets.delete(turn);
-      if (target) targets.set(turn, target);
-      if (targets.size > maxTurnTargets) targets.delete(targets.keys().next().value!);
+      targets.set(turn, target);
+      if (targets.size <= maxTurnTargets) return;
+      const oldest = targets.keys().next().value!;
+      targets.delete(oldest);
+      if (BigInt(oldest) > forgotten) forgotten = BigInt(oldest);
     },
   };
 }

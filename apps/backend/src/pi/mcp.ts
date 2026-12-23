@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { piMcpPath, type PiAuth } from '../auth/pi-credential.js';
 import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
 import { ChatTravel, chatTravel } from '../core/chat-travel.js';
+import { pcTurn } from '../pc/pc-tools.js';
 import { readOnlyTools } from '../core/tool-effects.js';
 import { movesOwnerScreen, toolCancel } from '../core/windows-origin.js';
 import {
@@ -1014,7 +1015,7 @@ export function createPiMcpRoutes(options: {
         try {
           const travel = channelOf(grant) === 'chat' ? (grant.chatTravel ??= new ChatTravel()) : undefined;
           const response = await toolCancel.run(movesOwnerScreen(tool) ? abort : undefined,
-            () => calendarDiscovery.run(grant.calendarDiscovery, () => chatTravel.run(travel, async () => app.inject({
+            () => calendarDiscovery.run(grant.calendarDiscovery, () => pcTurn.run(grant.pcTurn ??= {}, () => chatTravel.run(travel, async () => app.inject({
             method: 'POST',
             url: `/tools/${tool.name}`,
             headers: {
@@ -1031,7 +1032,7 @@ export function createPiMcpRoutes(options: {
             },
             payload: JSON.stringify(input.arguments),
             signal: abort,
-          }))));
+          })))));
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
           if (response.statusCode !== 200) {
             const mayHaveRun = response.statusCode >= 500 && response.statusCode !== 503;

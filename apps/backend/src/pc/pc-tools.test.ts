@@ -535,6 +535,26 @@ describe('follow-on input of the same request', () => {
     }
     expect(commands(app.frames)).toHaveLength(5);
   });
+
+  it('never falls back to the front window for a request whose window it had to forget', async () => {
+    const { app, run, sent, open, lastArguments } = setup();
+    const forgotten = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
+    const reply = () => ({ type: 'result', result: { opened: true, app: 'Notepad', windowId: randomUUID() } });
+    await open('101', notepad, reply());
+    await open('102', notepad, { type: 'result', result: { opened: true, app: 'Notepad' } });
+    for (let turn = 103; turn <= 203; turn += 1) await open(String(turn), notepad, reply());
+
+    for (const turn of ['101', '102']) {
+      expect((await rejection(run(turn, 'pc_act', goal))).message).toBe(forgotten);
+    }
+    expect(commands(app.frames)).toHaveLength(103);
+
+    const standalone = rejection(run('204', 'pc_act', goal));
+    await sent(104);
+    expect(lastArguments()).toEqual({});
+    app.answer({ type: 'error', error: 'not_found' });
+    await standalone;
+  });
 });
 
 describe('a pc_act run keeps to the window it started in', () => {
