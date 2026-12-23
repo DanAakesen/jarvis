@@ -247,11 +247,12 @@ LiveTransportOptions,
 | 'onOrphanSettled' | 'onError'
 > & {
   /**
-   * Every event this grant's Foundry sideband delivers, seen just before the broker reads it, for a join that must keep the provider's
-   * transcript of Dan's audio (the only record of his spoken words). Observation only: it cannot answer, stop or send, and a throw is
-   * logged and never reaches the broker. Orphan closes attach their own sideband and are not observed.
+   * Every event this grant's Foundry sideband delivers, seen just before the broker reads it, with the provider session it came from,
+   * for a join that must keep the provider's transcript of Dan's audio (the only record of his spoken words). Observation only: it
+   * cannot answer, stop or send, and a throw is logged and never reaches the broker. Orphan closes attach their own sideband and are
+   * not observed.
    */
-  readonly observeProvider?: (event: Readonly<Record<string, unknown>>) => void;
+  readonly observeProvider?: (event: Readonly<Record<string, unknown>>, sessionId: string) => void;
   /**
    * Every lifecycle event of this grant's transport (share started, stopped or revoked, an epoch ended, the call ended), seen after
    * the host's own handling, for a join that keeps state tied to the shared source. Observation only: a throw is logged and goes no
@@ -1205,7 +1206,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             ...handlers,
             event: event => {
               if (observeProvider) {
-                try { observeProvider(event); } catch (error) { log.warn({ where: 'observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+                try { observeProvider(event, sessionId); } catch (error) { log.warn({ where: 'observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
               }
               try { typed?.providerEvent(event); } catch (error) { log.warn({ where: 'typed_observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
               handlers.event(event);

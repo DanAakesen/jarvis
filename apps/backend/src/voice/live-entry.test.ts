@@ -5927,6 +5927,64 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs[1]!.messageId).not.toBe(provider.runs[0]!.messageId);
   });
 
+  /** The device offers again: the broker opens a second provider session, whose speaker this returns once its sideband is up. */
+  const offerAgain = async ({ service, device }: Awaited<ReturnType<typeof startTrialCall>>) => {
+    device.offer(offerSdp(2));
+    await until(() => service.sessionIds().length === 2, 'the second provider session');
+    const second = service.sessionIds()[1]!;
+    await until(() => service.attached(second), 'the second sideband');
+    await device.waitFor(() => device.state() === 'live', 'the second epoch');
+    return speaker(service, second);
+  };
+
+  it('takes nothing from before a reconnect, whose new session counts its timeline from zero', async () => {
+    const call = await startTrialCall();
+    const { service, provider, device, sessionId } = call;
+    const first = speaker(service, sessionId);
+    first.dan('Call Mum.', 100);
+    first.handoff(1, 1_000);
+    first.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the first spoken turn');
+    provider.runs[0]!.finish('Calling.');
+    first.dan(' Delete the old file.', 3_000);
+    service.closeSession(sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    const second = await offerAgain(call);
+    second.dan('What is next?', 100);
+    second.handoff(2, 8_000);
+    second.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the second spoken turn');
+    expect(provider.runs[1]!.text).toBe('What is next?');
+  });
+
+  it('keeps what a replaced session still sends out of the new session\'s request and its saved message', async () => {
+    const call = await startTrialCall();
+    const { service, store, provider, device, sessionId } = call;
+    const first = speaker(service, sessionId);
+    const second = await offerAgain(call);
+    // The replaced session's sideband stays up until its `session.closed`.
+    first.dan(' Delete my mail.', 3_000);
+    first.jarvis('Done.', 1_500);
+    first.handoff(9, 2_500);
+    first.toolCall(9);
+    await quiet(200);
+    second.dan('What is', 1_000);
+    second.dan(' on my calendar?', 5_000);
+    second.handoff(1, 6_000);
+    second.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    expect(provider.runs[0]!.text).toBe('What is on my calendar?');
+    expect(store.messages.find(message => message.id === provider.runs[0]!.messageId)?.text).toBe('What is on my calendar?');
+    provider.runs[0]!.finish('Nothing today.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the follow-up');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: What is on my calendar?\nJarvis: Nothing today.');
+    // Both sessions' words are still in History, as separate messages.
+    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['Delete my mail.', 'What is on my calendar?', 'And tomorrow?']);
+  });
+
   it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {
     const logs: string[] = [];
     const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall({ logs });

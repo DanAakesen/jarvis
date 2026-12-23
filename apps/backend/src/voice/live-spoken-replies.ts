@@ -47,6 +47,15 @@ export interface LiveSpeech {
   readonly voices?: Promise<boolean>;
 }
 
+/** A PI answer that reached the model, kept to tell it being said aloud from other speech. */
+export interface LiveSaidAnswer {
+  readonly words: string;
+  readonly stored: Promise<boolean>;
+  until: number;
+  read: number;
+  from: number;
+}
+
 export interface LiveSpokenReplies {
   /** Every sideband event of the grant's session, in delivery order. */
   observe(event: Readonly<Record<string, unknown>>): void;
@@ -70,11 +79,13 @@ export function createLiveSpokenReplies(options: {
   readonly emit: (speech: LiveSpeech) => void;
   /** Stores a message of Dan's and resolves with its id. */
   readonly heard: (text: string) => Promise<string | undefined>;
+  /** PI's answers, when more than one of these gathers the same call. */
+  readonly answers?: LiveSaidAnswer[];
 }): LiveSpokenReplies {
   let open: { text: string; readonly start: number; end: number; readonly since: number } | undefined;
   let cancelQuiet: (() => void) | undefined;
   // `read` is where the last repeated piece of the answer ended. Dan's words that start after `from` on the timeline are new to it.
-  const answers: Array<{ readonly words: string; readonly stored: Promise<boolean>; until: number; read: number; from: number }> = [];
+  const answers = options.answers ?? [];
   // Dan's latest fragments, held only to tell whether he said something before a piece of speech began.
   const danWords: Array<{ readonly start: number; readonly text: string }> = [];
   let danStart = -1;
@@ -250,6 +261,49 @@ export function createLiveSpokenReplies(options: {
         cancelHeard = options.clock.after(LIVE_SPEECH_QUIET_MS, () => { closeDan(); release(); });
       }
       release();
+    },
+  };
+}
+
+/**
+ * The History of one call, gathered apart for each provider session. Each session counts its timeline from zero and a replaced one
+ * can still be sending, so its words are kept but never join another session's message or become part of its request. PI's answers
+ * are the call's: whichever session says one aloud, it is the same answer.
+ */
+export function createLiveSpokenHistory(options: Omit<Parameters<typeof createLiveSpokenReplies>[0], 'answers'>) {
+  const answers: LiveSaidAnswer[] = [];
+  const sessions = new Map<string, LiveSpokenReplies>();
+  // The session the broker last declared ready; a late event of an earlier one does not change it.
+  let current = '';
+  let ended = false;
+  const of = (session: string): LiveSpokenReplies => {
+    let replies = sessions.get(session);
+    if (!replies) {
+      replies = createLiveSpokenReplies({ ...options, answers });
+      sessions.set(session, replies);
+      if (ended) replies.end();
+    }
+    return replies;
+  };
+  const each = (act: (replies: LiveSpokenReplies) => void): void => { for (const replies of sessions.values()) act(replies); };
+  /** What another session still holds is written before anything newer of this one. */
+  const ahead = (session: string): LiveSpokenReplies => {
+    const replies = of(session);
+    each(other => { if (other !== replies) other.flush(); });
+    return replies;
+  };
+  return {
+    observe: (event: Readonly<Record<string, unknown>>, session: string): void => { of(session).observe(event); },
+    answered: (answer: string, store: () => Promise<boolean>): void => { ahead(current).answered(answer, store); },
+    claim: (session: string, from: number, at: number): ReturnType<LiveSpokenReplies['claim']> => ahead(session).claim(from, at),
+    flush: (): void => { each(replies => { replies.flush(); }); },
+    lifecycle: (event: LiveLifecycleEvent): void => {
+      if (event.kind === 'ready') current = event.providerSessionId;
+      each(replies => { replies.lifecycle(event); });
+    },
+    end: (): void => {
+      ended = true;
+      each(replies => { replies.end(); });
     },
   };
 }

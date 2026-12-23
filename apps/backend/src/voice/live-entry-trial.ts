@@ -7,7 +7,7 @@ import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, sys
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
-import { createLiveSpokenReplies, type LiveSpeech } from './live-spoken-replies.js';
+import { createLiveSpokenHistory, type LiveSpeech } from './live-spoken-replies.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
 import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
@@ -401,7 +401,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     writes = write;
     return write;
   };
-  const replies = createLiveSpokenReplies({ clock: speech.clock, emit: storeSpeech, heard: storeHeard });
+  const replies = createLiveSpokenHistory({ clock: speech.clock, emit: storeSpeech, heard: storeHeard });
   context.signal.addEventListener('abort', () => { replies.end(); }, { once: true });
   if (context.signal.aborted) replies.end();
   // One stored message per delegation: a second call of the same utterance, or a concurrent one, shares the first write.
@@ -410,7 +410,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     const view = context.acceptRequest();
     // When History already takes these words in a message of Dan's, that message is the request: never a second copy.
     const span = transcript.window(delegationId);
-    const claimed = span && replies.claim(span.from, span.at);
+    const claimed = span && replies.claim(span.session, span.from, span.at);
     const pending = (async (): Promise<SpokenRequest> => {
       const held = await claimed?.stored;
       if (claimed && held !== undefined) {
@@ -456,7 +456,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
       if (tool === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(identity.delegationId ?? identity.callId);
     },
-    observeProvider: event => { transcript.observe(event); replies.observe(event); diagnostics.provider(event); },
+    observeProvider: (event, session) => { transcript.observe(event, session); replies.observe(event, session); diagnostics.provider(event); },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
