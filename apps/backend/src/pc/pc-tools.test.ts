@@ -686,14 +686,15 @@ describe('a pc_act run keeps to the window it started in', () => {
   function scripted(...operations: ('click' | 'type' | 'wait' | 'done')[]) {
     const front = {
       application: 'Notepad', windowId: undefined as string | undefined, tabs: ['tab-1'],
-      title: 'Notes', url: 'https://example.com/', unreadable: false,
+      title: 'Notes', url: 'https://example.com/', unreadable: false, bindsReads: false, holdsFocus: false, refusesFocus: false,
     };
     const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void; focus?: () => void } = {};
+    const lateReceipts: (() => void)[] = [];
     const planned: string[] = [];
     let inputs = 0;
     const channel = new DesktopPcChannel();
     const session = randomUUID();
-    const answer = (command: string, args: { offset?: number; action?: string }): Record<string, unknown> => {
+    const answer = (command: string, args: { offset?: number; action?: string; windowId?: string }): Record<string, unknown> => {
       const offset = args.offset ?? 0;
       if (command === 'active_window') {
         return { title: front.title, ...(front.windowId ? { windowId: front.windowId } : {}) };
@@ -707,7 +708,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       if (command === 'media') return { controlled: true, action: 'mute' };
       if (command === 'focus_window') {
         after.focus?.();
-        return { activated: true, windowId: front.windowId };
+        return { activated: true, windowId: args.windowId ?? front.windowId };
       }
       if (command === 'open_app') return { opened: true, app: 'Codex', windowId: front.windowId };
       if (command === 'window_capture') return { ...capture(), application: front.application };
@@ -725,11 +726,20 @@ describe('a pc_act run keeps to the window it started in', () => {
     channel.connect('owner', session, (frame) => {
       if (frame.event !== 'pc-command') return true;
       const { id, command, arguments: args } = frame.data as {
-        id: string; command: string; arguments: { offset?: number; action?: string };
+        id: string; command: string; arguments: { offset?: number; action?: string; windowId?: string };
       };
-      queueMicrotask(() => channel.receipt('owner', session, id, front.unreadable && command === 'uia_snapshot'
-        ? { type: 'error', error: 'not_found' }
-        : { type: 'result', result: answer(command, args) }));
+      const send = () => {
+        const result = answer(command, args);
+        // Opt in: as the real host does, refuse a read bound to a window that is not in front.
+        const elsewhere = front.bindsReads && !!args.windowId && args.windowId !== front.windowId;
+        const hidden = command === 'uia_snapshot' && (front.unreadable || elsewhere);
+        channel.receipt('owner', session, id,
+          hidden || (front.refusesFocus && command === 'focus_window')
+            ? { type: 'error', error: 'not_found' }
+            : { type: 'result', result });
+      };
+      if (front.holdsFocus && command === 'focus_window') lateReceipts.push(send);
+      else queueMicrotask(send);
       return true;
     });
     channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['apps', 'media', 'windows', 'chrome'] });
@@ -754,7 +764,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       await channel.request('active_window', {}, live());
       front.windowId = current;
     };
-    return { front, after, planned, named, run, call, inputs: () => inputs };
+    return { front, after, lateReceipts, planned, named, run, call, inputs: () => inputs };
   }
 
   it.each<[string, Partial<ReturnType<typeof scripted>['front']>, PcWindowUse['document']]>([
@@ -917,6 +927,52 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(await act()).toMatchObject({ status: 'completed' });
     expect(turn.used).toEqual({ windowId, document: { tabId: 'tab-2', url: 'https://example.com/' } });
     expect(pc.inputs()).toBe(1);
+  });
+
+  it('stays with the latest open when an earlier one finishes after it', async () => {
+    const pc = scripted('click', 'done', 'click', 'done');
+    const [first, second] = [randomUUID(), randomUUID()];
+    pc.front.windowId = first;
+    pc.front.bindsReads = true;
+    await pc.named();
+    const turn: PcTurn = {};
+    const used: PcWindowUse = {};
+    const use = (name: string, input: unknown) => pcUsedWindow.run(used, () => pcTurn.run(turn, () => pc.call(name, input)));
+    const act = () => use('pc_act', { goal: 'Click the note' });
+
+    pc.front.holdsFocus = true;
+    const earlier = use('pc_open', { target: 'window', value: first });
+    await vi.waitFor(() => expect(pc.lateReceipts).toHaveLength(1));
+    pc.front.holdsFocus = false;
+    await use('pc_open', { target: 'window', value: second });
+    pc.lateReceipts[0]!();
+    expect(await earlier).toMatchObject({ windowId: first });
+    expect(turn.used).toEqual({ windowId: second });
+    expect(used).toEqual({ windowId: second });
+
+    // The earlier window came to the front late; input still belongs to the later one.
+    await rejection(act());
+    expect(pc.inputs()).toBe(0);
+    pc.front.windowId = second;
+    expect(await act()).toMatchObject({ status: 'completed' });
+    expect(used.windowId).toBe(second);
+    expect(pc.inputs()).toBe(1);
+  });
+
+  it.each<[string, (windowId: string) => string, boolean]>([
+    ['by id, which it may answer after raising the window', (windowId) => windowId, false],
+    ['by title, which it answers before touching anything', () => 'Chrome', true],
+  ])('keeps the held tab only if nothing can have moved, when the PC does not find a window %s', async (_case, value, kept) => {
+    const { pc, windowId, held, turn, use, act } = await heldToTabA();
+    pc.front.refusesFocus = true;
+    pc.after.focus = () => { pc.front.windowId = randomUUID(); };
+
+    const refused = await rejection(use('pc_open', { target: 'window', value: value(windowId) }));
+    expect(refused).toBeInstanceOf(kept ? ToolRefusal : ToolFailure);
+    expect(turn.used).toEqual(kept ? held : {});
+    await rejection(act());
+    expect(turn.used).toEqual(kept ? held : {});
+    expect(pc.inputs()).toBe(0);
   });
 
   it('keeps a direct call on the tab its refused run started on', async () => {

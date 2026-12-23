@@ -445,6 +445,11 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
     if (error === 'not_found' && name.startsWith('browser_')) throw new ToolRefusal('Chrome or the requested local tab is unavailable.');
     if (error === 'not_found' && name === 'close_app') throw new ToolRefusal('No open window of that app was found; nothing was closed.');
     if (error === 'not_found' && name === 'open_app') throw new ToolRefusal('No installed app matched that name; nothing was launched.');
+    // By id the PC also answers this after raising the window, when the id no longer names what it then shows.
+    if (error === 'not_found' && command.name === 'focus_window' && 'windowId' in command.arguments) throw new ToolFailure(
+      'The PC could not confirm that window. It may have closed, or come to the front showing something else.',
+      mayHaveHappened,
+    );
     if (error === 'not_found') throw new ToolRefusal(
       name === 'window_capture'
         ? captureNotFound
@@ -496,6 +501,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       }
       throw error;
     }
+    // A later open of this turn has replaced this one, so this receipt no longer says where follow-on input goes.
+    const current = targets.get();
+    if (current && current !== pending) return result;
     // Another app than the caller asked for never becomes the target of follow-on input.
     if (accepts(result)) {
       const opened = openedTarget(result);
