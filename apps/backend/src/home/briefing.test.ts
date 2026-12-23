@@ -684,6 +684,28 @@ describe('observed source text', () => {
     }
   });
 
+  it('follows changed Settings goals on the next read and names none once they are cleared', async () => {
+    // What the Health service returns as Dan changes his step goal and his budgets.
+    let goals: { steps: number | null; kcal: number | null; protein: number | null } = { steps: 11_500, kcal: 400, protein: 85 };
+    const source = homeHealthSource({
+      read: async () => ({
+        today: '2026-07-14', days: [{ date: '2026-07-14', mealsLogged: 2, steps: 6_300, sleepHours: 6 }],
+        todayBudget: { kcal: { remainingKcal: goals.kcal }, protein: { state: 'known', remainingGrams: goals.protein } },
+        targets: { steps: goals.steps }, training: { current: { sessions: [] } },
+      }),
+      weeklyAssessment: async () => ({ facts: [] }),
+    });
+    const { service } = await quietFeed(() => source(signal));
+    const body = async () => (await service.read(signal)).items[0]!.body;
+    expect(await body()).toBe('About 400 calories left today after the planned deficit, from 2 logged meals. ' +
+      'About 85 g protein still missing today. Slept 6 h 0 min last night. At least 6,000 steps so far today, target 11,500.');
+    goals = { steps: 13_000, kcal: -150, protein: -5 };
+    expect(await body()).toBe("About 150 calories over today's budget after the planned deficit, from 2 logged meals. " +
+      'Protein target reached today. Slept 6 h 0 min last night. At least 6,000 steps so far today, target 13,000.');
+    goals = { steps: null, kcal: null, protein: null };
+    expect(await body()).toBe('Slept 6 h 0 min last night.');
+  });
+
   it('keeps mail label-only and offers the newest text after a source reports again', async () => {
     const f = await quietDay();
     await f.observe('A new walking trail opens tomorrow.');
