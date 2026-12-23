@@ -297,6 +297,8 @@ export interface HealthProgressDay {
   readonly eatenKcal: number | null;
   readonly mealsLogged: number;
   readonly proteinGrams: number | null;
+  /** Meals without a protein value; above zero, `proteinGrams` is an undercount. */
+  readonly unknownProteinMeals: number;
   readonly budgetKcal: number | null;
   readonly leftKcal: number | null;
   readonly steps: number | null;
@@ -325,6 +327,8 @@ export interface HealthProgressSummary {
 /** Calorie totals over days that have logged meals and a known budget. */
 export interface HealthProgressLoggedBudget {
   readonly days: number;
+  /** The days all three totals are summed over. */
+  readonly dates: readonly string[];
   readonly budgetKcal: number | null;
   readonly eatenKcal: number | null;
   readonly leftKcal: number | null;
@@ -403,10 +407,14 @@ export interface HealthProgressStrength {
 }
 export interface HealthProgress {
   readonly period: HealthProgressPeriod;
+  /** `week` and `month` are calendar periods; `7d` and `30d` are rolling. */
+  readonly periodKind: 'day' | 'calendar' | 'rolling';
   readonly date: string;
   readonly today: string;
   readonly timeZone: 'Europe/Copenhagen';
   readonly asOf: string;
+  /** Past days' budgets use today's nutrition targets, not the ones in force then. */
+  readonly targetsBasis: 'current';
   readonly current: HealthProgressRange;
   readonly previous: HealthProgressRange;
   readonly days: readonly HealthProgressDay[];
@@ -421,11 +429,28 @@ export interface HealthProgress {
 export type HealthWeeklyFactKey =
   | 'fatMass' | 'leanBodyMass' | 'muscleMass' | 'weight' | 'activeKcal' | 'protein'
   | 'steps' | 'sleep' | 'gymSessions' | 'runs' | 'strength';
+export interface HealthWeeklyFact {
+  readonly key: HealthWeeklyFactKey;
+  /** Ready-made en-US line; use the fields below to write it in another language. */
+  readonly text: string;
+  readonly unit: 'kg' | 'kcal' | 'g' | 'steps' | 'h' | 'sessions' | 'lifts';
+  /** Daily or per-measurement average, or a session count. Null for strength. */
+  readonly current: number | null;
+  readonly previous: number | null;
+  readonly change: number | null;
+  /** Days with data behind `current` and `previous`; null for session counts and strength, whose coverage is unknown. */
+  readonly currentDays: number | null;
+  readonly previousDays: number | null;
+  /** `no_previous` is missing data, not `unchanged`; `mixed` is only for lifts. */
+  readonly comparison: 'up' | 'down' | 'unchanged' | 'mixed' | 'no_previous' | 'not_comparable';
+  /** Only on the strength fact: exercises compared at the same reps. */
+  readonly lifts?: { readonly heavier: number; readonly unchanged: number; readonly lighter: number };
+}
 /** `GET /health/progress/weekly`: the last 7 completed days against the 7 before. */
 export interface HealthWeeklyAssessment {
   readonly current: HealthProgressRange;
   readonly previous: HealthProgressRange;
-  readonly facts: readonly { readonly key: HealthWeeklyFactKey; readonly text: string; readonly change: number | null }[];
+  readonly facts: readonly HealthWeeklyFact[];
   /** Keys with no data in the current week. */
   readonly missing: readonly HealthWeeklyFactKey[];
 }

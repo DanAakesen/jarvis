@@ -10,6 +10,7 @@ describe('health progress routes', () => {
   const app = Fastify();
   let now = '2026-03-28T23:30:00Z';
   let fail = false;
+  let goals = { deficitKcal: '400', sleepHours: 7.5 };
   const reads: Record<string, unknown>[] = [];
   const pool = {
     request: () => {
@@ -20,12 +21,12 @@ describe('health progress routes', () => {
         query: async (command: string) => {
           if (fail) throw new Error('database detail');
           if (command.includes('dbo.settings')) {
-            return { recordset: [['restingKcal', '2000'], ['deficitKcal', '400']].map(([field, value]) =>
+            return { recordset: [['restingKcal', '2000'], ['deficitKcal', goals.deficitKcal]].map(([field, value]) =>
               ({ key: String(inputs[`key${['restingKcal', 'deficitKcal'].indexOf(field!)}`]), value, updated_at: null })) };
           }
           if (command.includes('daily.training_targets')) return { recordset: [] };
           reads.push(inputs);
-          return { recordsets: [[], [], [], [], [], [], [{ sleep_target_hours: 7.5 }]] };
+          return { recordsets: [[], [], [], [], [], [], [{ sleep_target_hours: goals.sleepHours }]] };
         },
       };
       return request;
@@ -58,6 +59,13 @@ describe('health progress routes', () => {
     expect(reads).toHaveLength(1);
     expect([day(reads[0]!.from), day(reads[0]!.to), day(reads[0]!.today)]).toEqual(['2026-03-16', '2026-03-29', '2026-03-29']);
     expect(reads[0]!.owner).toBe(owner);
+  });
+
+  it('keeps a goal of zero instead of treating it as unset', async () => {
+    goals = { deficitKcal: '0', sleepHours: 0 };
+    const response = await get('/health/progress?period=day');
+    expect(response.json()).toMatchObject({ targets: { deficitKcal: 0, sleepHours: 0 } });
+    goals = { deficitKcal: '400', sleepHours: 7.5 };
   });
 
   it('serves the last seven completed days as the weekly assessment', async () => {

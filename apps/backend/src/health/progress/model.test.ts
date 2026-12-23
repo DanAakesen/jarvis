@@ -118,8 +118,12 @@ describe('daily figures and totals', () => {
     expect(progress.summaries.steps.current).toEqual({ total: 9000, average: 9000, recordedDays: 1 });
     expect(progress.summaries.steps.averageChange).toBeNull();
     expect(progress.summaries.weightKg.current).toEqual({ total: null, average: 80.5, recordedDays: 2 });
-    expect(progress.loggedDayBudget.current).toEqual({ days: 2, budgetKcal: 3900, eatenKcal: 2300, leftKcal: 1600 });
-    expect(progress.loggedDayBudget.previous).toEqual({ days: 1, budgetKcal: 2100, eatenKcal: 1800, leftKcal: 300 });
+    expect(progress.loggedDayBudget.current).toEqual({
+      days: 2, dates: ['2026-05-11', '2026-05-13'], budgetKcal: 3900, eatenKcal: 2300, leftKcal: 1600,
+    });
+    expect(progress.loggedDayBudget.previous).toEqual({ days: 1, dates: ['2026-05-04'], budgetKcal: 2100, eatenKcal: 1800, leftKcal: 300 });
+    expect(monday!.unknownProteinMeals).toBe(1);
+    expect(progress).toMatchObject({ periodKind: 'calendar', targetsBasis: 'current' });
   });
 
   it('uses the nutrition budget for today even when a past date is selected', () => {
@@ -204,10 +208,30 @@ describe('weekly facts', () => {
     expect(assessment.current).toEqual({ from: '2026-05-04', to: '2026-05-10', days: 7 });
     expect(assessment.previous).toEqual({ from: '2026-04-27', to: '2026-05-03', days: 7 });
     const facts = Object.fromEntries(assessment.facts.map(fact => [fact.key, fact]));
-    expect(facts.fatMass).toMatchObject({ change: -0.9, text: 'Fat mass 16 kg on average (1 measurement), down 0.9 kg from the week before.' });
-    expect(facts.steps).toMatchObject({ change: null, text: 'Steps 9,500 per day (1 of 7 days), no data the week before.' });
-    expect(facts.runs).toMatchObject({ change: 1, text: '1 run, 0 the week before.' });
+    expect(facts.fatMass).toMatchObject({
+      change: -0.9, unit: 'kg', comparison: 'down', currentDays: 1, previousDays: 1,
+      text: 'Fat mass 16 kg on average (1 measurement), down 0.9 kg from the week before.',
+    });
+    expect(facts.steps).toMatchObject({
+      change: null, current: 9500, previous: null, comparison: 'no_previous',
+      text: 'Steps 9,500 per day (1 of 7 days), no data the week before.',
+    });
+    expect(facts.runs).toMatchObject({ change: 1, comparison: 'up', currentDays: null, text: '1 run, 0 the week before.' });
     expect(assessment.missing).toEqual(['leanBodyMass', 'muscleMass', 'activeKcal', 'sleep', 'strength']);
     expect(facts.muscleMass).toBeUndefined();
+  });
+
+  it('keeps missing data apart from an unchanged value', () => {
+    const week = { period: '7d', date: '2026-05-10', today: '2026-05-11', now: '2026-05-11T06:00:00Z' } as const;
+    const silent = weeklyFacts(build({}, week));
+    expect(silent.facts).toEqual([]);
+    expect(silent.missing).toEqual(expect.arrayContaining(['gymSessions', 'runs', 'strength']));
+
+    const assessment = weeklyFacts(build({
+      metrics: [metric('2026-05-04', 'step_count', 9000, 'count'), metric('2026-04-27', 'step_count', 9000, 'count')],
+      lifts: [lift('Row', 60, 8, '2026-05-05')],
+    }, week));
+    expect(assessment.facts.map(fact => [fact.key, fact.comparison])).toEqual([['steps', 'unchanged'], ['strength', 'no_previous']]);
+    expect(assessment.facts[1]!.lifts).toEqual({ heavier: 0, unchanged: 0, lighter: 0 });
   });
 });

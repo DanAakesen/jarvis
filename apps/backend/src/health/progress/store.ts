@@ -68,7 +68,7 @@ export async function readProgressRows(pool: sql.ConnectionPool, owner: string,
     const hours = profile[0]?.sleep_target_hours;
     return {
       rows: { metrics, sleep, meals, workouts, entries, lifts },
-      sleepTargetHours: typeof hours === 'number' && Number.isFinite(hours) && hours > 0 ? hours : null,
+      sleepTargetHours: typeof hours === 'number' && Number.isFinite(hours) && hours >= 0 ? hours : null,
     };
   } finally { signal.removeEventListener('abort', cancel); }
 }

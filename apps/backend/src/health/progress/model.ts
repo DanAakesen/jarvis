@@ -88,6 +88,10 @@ const range = (from: string, to: string): HealthProgressRange =>
 const datesIn = ({ from, days }: HealthProgressRange) => Array.from({ length: days }, (_, index) => addDays(from, index));
 const earlier = (left: string, right: string) => left < right ? left : right;
 
+const periodKinds: Readonly<Record<HealthProgressPeriod, HealthProgress['periodKind']>> = {
+  day: 'day', week: 'calendar', month: 'calendar', '7d': 'rolling', '30d': 'rolling',
+};
+
 /**
  * Calendar periods (Monday week, month) stop at today and compare with the same number of days at the start of
  * the previous week or month. Rolling periods compare with the days immediately before.
@@ -232,6 +236,7 @@ export function buildDays(rows: ProgressRows, period: HealthProgressRange, conte
       eatenKcal: unlogged ? null : figures.kcal.eatenKcal,
       mealsLogged: totals.meals,
       proteinGrams: unlogged || totals.meals > 0 && totals.unknownProteinMeals === totals.meals ? null : totals.countedProteinGrams,
+      unknownProteinMeals: totals.unknownProteinMeals,
       budgetKcal: figures.kcal.allowanceKcal,
       leftKcal: unlogged ? null : figures.kcal.remainingKcal,
       steps: stepCount(dayMetrics),
@@ -275,10 +280,10 @@ export function summarize(current: readonly HealthProgressDay[], previous: reado
 
 export function loggedBudget(days: readonly HealthProgressDay[]): HealthProgressLoggedBudget {
   const logged = days.filter(day => day.mealsLogged > 0 && day.budgetKcal !== null && day.eatenKcal !== null);
-  if (!logged.length) return { days: 0, budgetKcal: null, eatenKcal: null, leftKcal: null };
+  if (!logged.length) return { days: 0, dates: [], budgetKcal: null, eatenKcal: null, leftKcal: null };
   const budgetKcal = round2(logged.reduce((total, day) => total + day.budgetKcal!, 0));
   const eatenKcal = round2(logged.reduce((total, day) => total + day.eatenKcal!, 0));
-  return { days: logged.length, budgetKcal, eatenKcal, leftKcal: round2(budgetKcal - eatenKcal) };
+  return { days: logged.length, dates: logged.map(day => day.date), budgetKcal, eatenKcal, leftKcal: round2(budgetKcal - eatenKcal) };
 }
 
 const timestamp = (value: Date | string | null): number | null => {
@@ -449,7 +454,8 @@ export function buildProgress({ period, date, today, now, targets, rows }: Build
   const todayFigures = dayBudget(rows.metrics.filter(row => row.metric_date === today),
     rows.meals.filter(row => row.day === today), today, context).figures;
   return {
-    period, date, today, timeZone: 'Europe/Copenhagen', asOf: now,
+    period, periodKind: periodKinds[period], date, today, timeZone: 'Europe/Copenhagen', asOf: now,
+    targetsBasis: 'current',
     current, previous, days, previousDays,
     summaries: summarize(days, previousDays),
     loggedDayBudget: { current: loggedBudget(days), previous: loggedBudget(previousDays) },
@@ -462,24 +468,32 @@ export function buildProgress({ period, date, today, now, targets, rows }: Build
 
 const number = (value: number, digits = 0) => new Intl.NumberFormat('en-US', { maximumFractionDigits: digits }).format(value);
 const direction = (change: number) => change > 0 ? 'up' : change < 0 ? 'down' : 'unchanged';
+type WeeklyFact = HealthWeeklyAssessment['facts'][number];
 
 /** Factual lines only, built from a `7d` progress that ends yesterday. No advice and no model. */
 export function weeklyFacts(progress: HealthProgress): HealthWeeklyAssessment {
-  const facts: HealthWeeklyAssessment['facts'][number][] = [];
+  const facts: WeeklyFact[] = [];
   const missing: HealthWeeklyFactKey[] = [];
   const { current, previous, summaries, training, strength } = progress;
 
-  const measured = (key: HealthWeeklyFactKey, metric: HealthProgressMetric, label: string, unit: string, digits: number,
+  const measured = (key: HealthWeeklyFactKey, metric: HealthProgressMetric, label: string, unit: WeeklyFact['unit'], digits: number,
     basis: (recorded: number) => string) => {
     const summary = summaries[metric];
     if (summary.current.average === null) { missing.push(key); return; }
     const change = summary.averageChange;
     const shown = change === null ? null : Number(change.toFixed(digits));
-    const comparison = shown === null ? summary.previous.average === null ? 'no data the week before' : 'not comparable with the week before'
-      : shown === 0 ? 'unchanged from the week before'
-        : `${direction(shown)} ${number(Math.abs(shown), digits)} ${unit} from the week before`.replace('  ', ' ');
-    const value = `${number(summary.current.average, digits)} ${unit}`.trim();
-    facts.push({ key, change: shown, text: `${label} ${value} ${basis(summary.current.recordedDays)}, ${comparison}.` });
+    const comparison = shown === null ? summary.previous.average === null ? 'no_previous' : 'not_comparable' : direction(shown);
+    const suffix = unit === 'steps' ? '' : ` ${unit}`;
+    const compared = comparison === 'no_previous' ? 'no data the week before'
+      : comparison === 'not_comparable' ? 'not comparable with the week before'
+        : comparison === 'unchanged' ? 'unchanged from the week before'
+          : `${comparison} ${number(Math.abs(shown!), digits)}${suffix} from the week before`;
+    facts.push({
+      key, change: shown, unit, comparison,
+      current: summary.current.average, previous: summary.previous.average,
+      currentDays: summary.current.recordedDays, previousDays: summary.previous.recordedDays,
+      text: `${label} ${number(summary.current.average, digits)}${suffix} ${basis(summary.current.recordedDays)}, ${compared}.`,
+    });
   };
   const weighed = (count: number) => `on average (${count} ${count === 1 ? 'measurement' : 'measurements'})`;
   measured('fatMass', 'fatMassKg', 'Fat mass', 'kg', 1, weighed);
@@ -488,28 +502,38 @@ export function weeklyFacts(progress: HealthProgress): HealthWeeklyAssessment {
   measured('weight', 'weightKg', 'Weight', 'kg', 1, weighed);
   measured('activeKcal', 'activeKcal', 'Active energy', 'kcal', 0, count => `per day (${count} of ${current.days} days)`);
   measured('protein', 'proteinGrams', 'Protein', 'g', 0, count => `per logged day (${count} of ${current.days} days)`);
-  measured('steps', 'steps', 'Steps', '', 0, count => `per day (${count} of ${current.days} days)`);
+  measured('steps', 'steps', 'Steps', 'steps', 0, count => `per day (${count} of ${current.days} days)`);
   measured('sleep', 'sleepHours', 'Sleep', 'h', 1, count => `per night (${count} of ${current.days} nights)`);
 
+  // With no session of any kind in either week there is nothing to tell "did not train" from "not recorded".
+  const anySession = [training.current, training.previous].some(item => item.gymSessions + item.runs + item.otherSessions > 0);
   const counted = (key: 'gymSessions' | 'runs', one: string, many: string) => {
+    if (!anySession) { missing.push(key); return; }
     const count = training.current[key];
+    const before = training.previous[key];
     facts.push({
-      key, change: count - training.previous[key],
-      text: `${count} ${count === 1 ? one : many}, ${training.previous[key]} the week before.`,
+      key, change: count - before, unit: 'sessions', comparison: direction(count - before),
+      current: count, previous: before, currentDays: null, previousDays: null,
+      text: `${count} ${count === 1 ? one : many}, ${before} the week before.`,
     });
   };
   counted('gymSessions', 'gym session', 'gym sessions');
   counted('runs', 'run', 'runs');
 
-  const matched = strength.filter(item => item.changeKg !== null);
-  if (matched.length) {
+  if (strength.length) {
+    const matched = strength.filter(item => item.changeKg !== null);
     const heavier = matched.filter(item => item.changeKg! > 0).length;
     const lighter = matched.filter(item => item.changeKg! < 0).length;
+    const comparison = !matched.length ? 'no_previous' : heavier && lighter ? 'mixed' : direction(heavier - lighter);
     facts.push({
-      key: 'strength', change: null,
-      text: `Lifts compared at the same reps: ${heavier} heavier, ${matched.length - heavier - lighter} unchanged, ${lighter} lighter.`,
+      key: 'strength', change: null, unit: 'lifts', comparison,
+      current: null, previous: null, currentDays: null, previousDays: null,
+      lifts: { heavier, unchanged: matched.length - heavier - lighter, lighter },
+      text: matched.length
+        ? `Lifts compared at the same reps: ${heavier} heavier, ${matched.length - heavier - lighter} unchanged, ${lighter} lighter.`
+        : 'No lift was logged at the same reps in both weeks.',
     });
-  } else if (!strength.length) missing.push('strength');
+  } else missing.push('strength');
 
   return { current, previous, facts, missing };
 }
