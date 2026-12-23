@@ -200,56 +200,86 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
-    public void OpenApp_PicksOnlyAnUnambiguousWindow()
+    public void OpenApp_IdentifiesTheAppByItsProcessBeforeItsTitle()
     {
-        var (wanted, running) = WindowsCommandExecutor.WindowsOf(
-            new InstalledApp("Notepad", @"C:\Windows\notepad.exe"));
-        var word = WindowsCommandExecutor.WindowsOf(new InstalledApp("Word", @"C:\Office\WINWORD.EXE")).Wanted;
-        DesktopWindow Window(string title, string process) => new(default, title, process);
+        var notepad = WindowsCommandExecutor.WindowsOf(new InstalledApp("Notepad", @"C:\Windows\notepad.exe"));
+        var word = WindowsCommandExecutor.WindowsOf(new InstalledApp("Word", @"C:\Office\WINWORD.EXE"));
+        var codex = WindowsCommandExecutor.WindowsOf(new InstalledApp("Codex", "OpenAI.Codex_x!App", true));
+        DesktopWindow Window(string title, string process, string appId = "") => new(default, title, process, appId);
         var titled = Window("Untitled - Notepad", "applicationframehost");
-        var other = Window("Old - Notepad", "applicationframehost");
-        var own = Window("Draft", "notepad");
 
-        Assert.True(wanted(titled));
-        Assert.True(word(Window("Budget - Word", "winword")));
-        Assert.False(wanted(Window("Notepad tips - Chat", "chat")));
-        Assert.False(wanted(Window("Notepad", "chrome")));
-        Assert.False(word(Window("Passwords", "1password")));
-        Assert.Same(titled, running([titled]));
-        Assert.Null(running([titled, other]));
-        Assert.Same(own, running([titled, other, own]));
+        Assert.True(notepad.Wanted(titled));
+        Assert.False(notepad.Own(titled));
+        Assert.True(notepad.Own(Window("Draft", "notepad")));
+        Assert.True(word.Own(Window("Budget - Word", "winword")));
+        Assert.True(codex.Own(Window("New chat", "renderer", "openai.codex_x!app")));
+        Assert.False(codex.Own(Window("B - Codex", "renderer", "Other_y!App")));
+        Assert.False(notepad.Wanted(Window("Notepad tips - Chat", "chat")));
+        Assert.False(notepad.Wanted(Window("Notepad", "chrome")));
+        Assert.False(codex.Wanted(Window("B - Codex", "windowsterminal")));
+        Assert.False(word.Wanted(Window("Passwords", "1password")));
         Assert.True(WindowsCommandExecutor.WindowsOf(new InstalledApp("Music", @"C:\Chrome\chrome_proxy.exe"))
             .Wanted(Window("Music", "chrome")));
     }
 
     [Fact]
-    public async Task Open_WithSeveralPossibleWindows_PicksNoneUnlessOneIsAlreadyInFront()
+    public async Task OpenApp_NeverAcceptsALookalikeTitleThatWasAlreadyOpen()
     {
-        var first = _desktop.Add(2, "Chat | Teams", "other-process");
-        _desktop.Add(3, "Meeting | Teams", "other-process");
-        var (wanted, running) = WindowsCommandExecutor.WindowsOf(new InstalledApp("Teams", @"C:\Apps\launcher.exe"));
-        Task<SwitchResult> Run() => _switcher.OpenAsync(wanted, running, () => Task.CompletedTask,
-            TimeSpan.FromSeconds(8), TimeSpan.FromMilliseconds(600), CancellationToken.None);
+        var lookalike = _desktop.Add(2, "Draft - Codex", "editor");
+        Task<SwitchResult> Run(Action launch) => OpenApp("Codex", @"C:\Apps\Codex.exe", launch);
 
-        Assert.False((await Run()).InFront);
+        // The real app never shows: neither the lookalike's title change nor its being in front counts.
+        foreach (var front in new[] { _chat, lookalike })
+        {
+            _desktop.Foreground = front;
+            var missed = await Run(() => _desktop.After(300, () => _desktop.Rename(lookalike, "B - Codex")));
+            Assert.Equal(default, missed);
+        }
+        Assert.Empty(_desktop.Activations);
+
+        _desktop.Foreground = lookalike;
+        var opened = await Run(() => _desktop.After(3000, () => _desktop.Add(3, "Codex", "codex")));
+        Assert.True(opened.InFront);
+        Assert.Equal((IntPtr)3, _desktop.Foreground);
+
+        // The launch raising an open window is still a match when only the title can tell.
+        _desktop.Close(3);
+        _desktop.Foreground = _chat;
+        var raised = await Run(() => _desktop.After(300, () => _desktop.Foreground = lookalike));
+        Assert.True(raised.InFront);
+        Assert.Equal(lookalike, _switcher.FindById(raised.WindowId!));
+    }
+
+    [Fact]
+    public async Task OpenApp_PicksNoneOfTwoGenuineWindowsUnlessOneIsInFront()
+    {
+        var first = _desktop.Add(2, "Chat | Teams", "teams");
+        var second = _desktop.Add(3, "Meeting | Teams", "teams");
+        Task<SwitchResult> Run() => OpenApp("Teams", @"C:\Apps\Teams.exe", () => { });
+
+        Assert.Equal(default, await Run());
         Assert.Empty(_desktop.Activations);
 
         _desktop.Foreground = first;
         Assert.True((await Run()).InFront);
         Assert.Empty(_desktop.Activations);
+
+        // A dialog is not a second window.
+        _desktop.Owners[second] = first;
+        _desktop.Foreground = _chat;
+        Assert.True((await Run()).InFront);
+        Assert.Equal([first], _desktop.Activations);
     }
 
     [Fact]
     public async Task Open_WithTwoNewTitleMatches_ConfirmsOnlyOneThatTakesTheFront()
     {
-        var (wanted, running) = WindowsCommandExecutor.WindowsOf(new InstalledApp("Teams", @"C:\Apps\launcher.exe"));
-        Task<SwitchResult> Run(int first, bool secondComesForward) => _switcher.OpenAsync(wanted, running, () =>
+        Task<SwitchResult> Run(int first, bool secondComesForward) => OpenApp("Teams", @"C:\Apps\launcher.exe", () =>
         {
             _desktop.Add(first, "Chat | Teams", "other-process");
             var second = _desktop.Add(first + 1, "Meeting | Teams", "other-process");
             if (secondComesForward) _desktop.After(1000, () => _desktop.Foreground = second);
-            return Task.CompletedTask;
-        }, TimeSpan.FromSeconds(8), TimeSpan.FromMilliseconds(600), CancellationToken.None);
+        });
 
         Assert.False((await Run(2, false)).InFront);
         var opened = await Run(4, true);
@@ -485,6 +515,13 @@ public sealed class WindowSwitcherTests
         return (JsonSerializer.Serialize(result), _desktop.Now - started);
     }
 
+    private Task<SwitchResult> OpenApp(string name, string target, Action launch) =>
+        _switcher.OpenAppAsync(WindowsCommandExecutor.WindowsOf(new InstalledApp(name, target)), () =>
+        {
+            launch();
+            return Task.CompletedTask;
+        }, TimeSpan.FromSeconds(8), TimeSpan.FromMilliseconds(600), CancellationToken.None);
+
     private Task<SwitchResult> Open(Action launch) => _switcher.OpenAsync(Notepad, TopMost, () =>
     {
         launch();
@@ -502,6 +539,7 @@ public sealed class WindowSwitcherTests
         public IntPtr Foreground { get; set; }
         public Action<IntPtr>? Activated { get; set; }
         public Action? Enumerated { get; set; }
+        public Dictionary<IntPtr, IntPtr> Owners { get; } = [];
         public List<IntPtr> Activations { get; } = [];
 
         public IntPtr Add(int number, string title, string process, uint? processId = null)
@@ -522,7 +560,7 @@ public sealed class WindowSwitcherTests
 
         public void After(int milliseconds, Action run) => _events.Add((Now + milliseconds, run));
 
-        public IntPtr RootOwner(IntPtr handle) => handle;
+        public IntPtr RootOwner(IntPtr handle) => Owners.GetValueOrDefault(handle, handle);
 
         public IReadOnlyList<IntPtr> Windows()
         {

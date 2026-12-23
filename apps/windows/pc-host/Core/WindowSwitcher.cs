@@ -3,7 +3,13 @@ namespace Jarvis.PcHost.Core;
 // Tells two windows apart even after Windows reuses a handle. None of this leaves the PC.
 public readonly record struct WindowIdentity(IntPtr Handle, uint ProcessId, long ProcessStartTicks);
 
-public sealed record DesktopWindow(WindowIdentity Identity, string Title, string ProcessName);
+public sealed record DesktopWindow(WindowIdentity Identity, string Title, string ProcessName, string AppId = "");
+
+// Own: the window's process says it is the app. Named: its whole title is the app's name.
+public sealed record AppWindows(
+    Func<DesktopWindow, bool> Wanted,
+    Func<DesktopWindow, bool> Own,
+    Func<DesktopWindow, bool> Named);
 
 public interface IWindowSystem
 {
@@ -79,9 +85,31 @@ public sealed class WindowSwitcher(IWindowSystem system)
     /// Launches, then confirms that the new window is in front. When none shows up within <paramref name="settle"/>,
     /// <paramref name="running"/> picks which already open window was meant, or none.
     /// </summary>
-    public async Task<SwitchResult> OpenAsync(
+    public Task<SwitchResult> OpenAsync(
         Func<DesktopWindow, bool> wanted,
         Func<IReadOnlyList<DesktopWindow>, DesktopWindow?> running,
+        Func<Task> launch,
+        TimeSpan timeout,
+        TimeSpan settle,
+        CancellationToken cancellationToken) =>
+        LaunchAsync(wanted, running, null, launch, timeout, settle, cancellationToken);
+
+    /// <summary>
+    /// The same for an installed app: windows its process identifies win over matching titles, and between
+    /// several of them only one that takes the front counts.
+    /// </summary>
+    public Task<SwitchResult> OpenAppAsync(
+        AppWindows app,
+        Func<Task> launch,
+        TimeSpan timeout,
+        TimeSpan settle,
+        CancellationToken cancellationToken) =>
+        LaunchAsync(app.Wanted, OnlyMainWindow, app, launch, timeout, settle, cancellationToken);
+
+    private async Task<SwitchResult> LaunchAsync(
+        Func<DesktopWindow, bool> wanted,
+        Func<IReadOnlyList<DesktopWindow>, DesktopWindow?> running,
+        AppWindows? app,
         Func<Task> launch,
         TimeSpan timeout,
         TimeSpan settle,
@@ -91,6 +119,7 @@ public sealed class WindowSwitcher(IWindowSystem system)
         var previous = system.Foreground;
         var previousTitle = system.Describe(previous)?.Title;
         var before = Matching(wanted).Select(window => window.Identity).ToHashSet();
+        var existed = app is null ? [] : Matching(_ => true).Select(window => window.Identity).ToHashSet();
         cancellationToken.ThrowIfCancellationRequested();
         await launch().ConfigureAwait(false);
         var settled = system.Now + (long)Math.Min(settle.TotalMilliseconds, timeout.TotalMilliseconds * 0.8);
@@ -99,6 +128,14 @@ public sealed class WindowSwitcher(IWindowSystem system)
         {
             var matches = Matching(wanted).ToArray();
             var front = system.Foreground;
+            if (app is not null)
+            {
+                var own = matches.Where(app.Own).ToArray();
+                // Another program's "B - Codex" that was open all along is not Codex, unless the launch raised it.
+                matches = own.Length > 0 ? own : matches.Where(window => app.Named(window) ||
+                    !existed.Contains(window.Identity) ||
+                    window.Identity.Handle == front && front != previous).ToArray();
+            }
             var current = matches.FirstOrDefault(window => window.Identity.Handle == front);
             if (current is not null &&
                 (front != previous || !before.Contains(current.Identity) || current.Title != previousTitle))
@@ -156,6 +193,14 @@ public sealed class WindowSwitcher(IWindowSystem system)
 
     private IEnumerable<DesktopWindow> Matching(Func<DesktopWindow, bool> wanted) =>
         system.Windows().Select(system.Describe).OfType<DesktopWindow>().Where(wanted);
+
+    // A dialog is not a second window of the app.
+    private DesktopWindow? OnlyMainWindow(IReadOnlyList<DesktopWindow> windows)
+    {
+        var main = windows.Where(window =>
+            system.RootOwner(window.Identity.Handle) == window.Identity.Handle).ToArray();
+        return (main.Length > 0 ? main : [.. windows]) is [var only] ? only : null;
+    }
 
     // A dialog of the window counts as the window.
     private bool IsInFront(IntPtr target)

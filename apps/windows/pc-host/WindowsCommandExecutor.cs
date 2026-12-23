@@ -24,6 +24,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private static readonly TimeSpan EditorSettle = TimeSpan.FromMilliseconds(1500);
     private static readonly HashSet<string> Browsers =
         new(["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"], StringComparer.OrdinalIgnoreCase);
+    // Like a browser tab, a terminal can be titled anything.
+    private static readonly HashSet<string> Terminals =
+        new(["windowsterminal", "cmd", "conhost", "openconsole", "powershell", "pwsh"], StringComparer.OrdinalIgnoreCase);
     private readonly UiAutomationExecutor _uiAutomation = new(new WindowsUiAutomationProvider());
     private readonly WindowCaptureExecutor _windowCapture;
     private readonly KeyboardExecutor _keyboard;
@@ -31,7 +34,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private readonly IWindowSystem _windows;
     private readonly WindowSwitcher _switcher;
     // Process lookups are slow enough to cache while one command polls the windows.
-    private readonly Dictionary<uint, (string Name, long Started)> _processes = [];
+    private readonly Dictionary<uint, (string Name, long Started, string AppId)> _processes = [];
 
     public WindowsCommandExecutor(KeyboardExecutor? keyboard = null, Control? clipboardDispatcher = null)
         : this(keyboard, clipboardDispatcher, null)
@@ -335,8 +338,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         InvalidateSnapshots();
         // Finding the app can be slow; the wait still has to end inside the command's time limit.
         var remaining = TimeSpan.FromSeconds(12) - Stopwatch.GetElapsedTime(started);
-        var (wanted, running) = WindowsOf(match);
-        var result = await _switcher.OpenAsync(wanted, running, () =>
+        var result = await _switcher.OpenAppAsync(WindowsOf(match), () =>
         {
             using var process = Process.Start(start);
             // The app has launched at this point; foreground permission is best-effort because the
@@ -358,10 +360,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             : new { opened = true, app, foreground = false, windowId = result.WindowId };
     }
 
-    // The app's own process wins. A title that is or ends with the app's name ("Untitled - Notepad")
-    // only counts for an already open window when exactly one has it.
-    internal static (Func<DesktopWindow, bool> Wanted, Func<IReadOnlyList<DesktopWindow>, DesktopWindow?> Running)
-        WindowsOf(InstalledApp app)
+    // The app's own process (name or packaged app id) identifies its window. Without it, a title that is or
+    // ends with the app's name ("Untitled - Notepad") is the only other clue.
+    internal static AppWindows WindowsOf(InstalledApp app)
     {
         var suffix = app.Name.IndexOf(" (", StringComparison.Ordinal);
         var name = suffix > 0 ? app.Name[..suffix] : app.Name;
@@ -374,20 +375,24 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
         bool Own(DesktopWindow window)
         {
+            if (app.IsPackaged && window.AppId.Equals(app.Target, StringComparison.OrdinalIgnoreCase)) return true;
             var process = InstalledAppMatcher.Normalize(window.ProcessName);
-            return process.Length > 0 && (process == executable || InstalledAppMatcher.Expand(process) == wanted ||
+            return process.Length > 0 && (process == executable || InstalledAppMatcher.IsProcessOf(process, wanted) ||
                 wanted.Length >= 5 && process.EndsWith(wanted, StringComparison.Ordinal));
         }
 
-        // A browser tab can have any title; only an installed web app is allowed to be a browser window.
-        bool Titled(DesktopWindow window) =>
-            (executable is "chromeproxy" or "msedgeproxy" || !Browsers.Contains(window.ProcessName)) &&
-            (window.Title.Equals(name, StringComparison.OrdinalIgnoreCase) ||
-                new[] { " - ", " – ", " — ", " | " }.Any(separator =>
-                    window.Title.EndsWith(separator + name, StringComparison.OrdinalIgnoreCase)));
+        // Only an installed web app is allowed to be a browser window.
+        bool MayBeNamed(DesktopWindow window) => !Terminals.Contains(window.ProcessName) &&
+            (executable is "chromeproxy" or "msedgeproxy" || !Browsers.Contains(window.ProcessName));
 
-        return (window => Own(window) || Titled(window),
-            windows => windows.FirstOrDefault(Own) ?? OnlyOne(windows.Where(Titled)));
+        bool Named(DesktopWindow window) =>
+            MayBeNamed(window) && window.Title.Equals(name, StringComparison.OrdinalIgnoreCase);
+
+        bool Suffixed(DesktopWindow window) =>
+            MayBeNamed(window) && new[] { " - ", " – ", " — ", " | " }.Any(separator =>
+                window.Title.EndsWith(separator + name, StringComparison.OrdinalIgnoreCase));
+
+        return new(window => Own(window) || Named(window) || Suffixed(window), Own, Named);
     }
 
     // A VS Code window with this folder, file or path as a whole part of its title.
@@ -467,8 +472,29 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         if (title.Length == 0) return null;
         _ = GetWindowThreadProcessId(handle, out var processId);
         if (!_processes.TryGetValue(processId, out var process))
-            _processes[processId] = process = ReadProcess(processId);
-        return new DesktopWindow(new WindowIdentity(handle, processId, process.Started), title, process.Name);
+        {
+            var (name, started) = ReadProcess(processId);
+            _processes[processId] = process = (name, started, ReadAppId(processId));
+        }
+        return new DesktopWindow(new WindowIdentity(handle, processId, process.Started), title, process.Name,
+            process.AppId);
+    }
+
+    // The id of a packaged app's process; empty for every other process.
+    private static string ReadAppId(uint processId)
+    {
+        var process = OpenProcess(0x1000, false, processId);
+        if (process == IntPtr.Zero) return string.Empty;
+        try
+        {
+            var length = 130u;
+            var id = new StringBuilder((int)length);
+            return GetApplicationUserModelId(process, ref length, id) == 0 ? id.ToString() : string.Empty;
+        }
+        finally
+        {
+            _ = CloseHandle(process);
+        }
     }
 
     void IWindowSystem.Activate(IntPtr handle) => BringToFront(handle);
@@ -867,6 +893,16 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     private delegate bool EnumWindowsCallback(IntPtr handle, IntPtr state);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint processId);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder id);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();

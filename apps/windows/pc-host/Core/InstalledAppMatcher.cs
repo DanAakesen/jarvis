@@ -31,6 +31,29 @@ public static class InstalledAppMatcher
             .ToArray();
     }
 
+    // Process names that differ from what the app is called.
+    private static readonly Dictionary<string, string[]> ProcessAliases = new(StringComparer.Ordinal)
+    {
+        ["winword"] = ["word", "microsoftword"],
+        ["excel"] = ["microsoftexcel"],
+        ["powerpnt"] = ["powerpoint", "microsoftpowerpoint"],
+        ["code"] = ["visualstudiocode"],
+        ["chrome"] = ["googlechrome"],
+        ["msedge"] = ["edge", "microsoftedge"],
+        ["firefox"] = ["mozillafirefox"],
+        ["msteams"] = ["teams", "microsoftteams"],
+        ["olk"] = ["outlook", "microsoftoutlook"],
+        ["outlook"] = ["microsoftoutlook"],
+        ["windowsterminal"] = ["terminal"],
+        ["mspaint"] = ["paint"],
+        ["explorer"] = ["fileexplorer"],
+    };
+
+    // Both names are already normalized.
+    public static bool IsProcessOf(string process, string wanted) =>
+        process.Length > 0 && (process == wanted || Expand(process) == wanted ||
+            ProcessAliases.TryGetValue(process, out var names) && names.Contains(wanted));
+
     private static int Score(string query, string name)
     {
         query = Expand(query);
