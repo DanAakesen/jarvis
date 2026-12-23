@@ -105,14 +105,16 @@ const otherNutrientMassPattern = new RegExp(
   'giu',
 );
 
-const nutrientNamePattern = new RegExp(`(?<![\\p{L}])(?:${
-  [...macroFields.map(field => macroNames[field]), otherNutrientNames].map(names => `(${names})`).join('|')
-})(?![\\p{L}])`, 'giu');
-// A figure after a nutrient name; one stated in another unit is not that nutrient's amount.
+// Also inflected and compound names: "proteiner", "Proteinindhold", "valleprotein".
+const nutrientNamePattern = new RegExp(`(?<![\\p{L}])(?:\\p{L}*?(?:${
+  macroFields.map(field => `(${macroNames[field]})`).join('|')
+})|(${otherNutrientNames}))(?:erne|er|en|et|s|indhold(?:et)?)?(?![\\p{L}])`, 'giu');
+// A figure after a nutrient name, past any hedge; one stated in another unit is not that nutrient's amount.
+const hedge = String.raw`(?:(?:ca\.?|cirka|omkring|about|around|approx\.?|på|er|is|of)\s*|[~≈(]\s*)*`;
 const namedFigure = (lead: string) => new RegExp(
-  `^${lead}\\s*(?:ca\\.?\\s*|~\\s*)?(${num})(?![\\d.,]*\\s*(?:kcal|calories|cal|kj|kilojoules?|kg|ml|cl|dl|liters?|litres?|l)(?![\\p{L}]))`, 'diu');
+  `^${lead}\\s*${hedge}(${num})(?![\\d.,]*\\s*(?:kcal|calories|cal|kj|kilojoules?|kg|ml|cl|dl|liters?|litres?|l)(?![\\p{L}]))`, 'diu');
 const labelledFigure = namedFigure(String.raw`\s*[:=|]`);
-const looselyLabelledFigure = namedFigure(String.raw`(?:[^\d.;,\n]{0,12}?[:=|])?`);
+const looselyLabelledFigure = namedFigure(String.raw`(?:[^\d.;,\n]{0,12}?(?:[:=|]|(?<=\s)[–—-](?=\s)))?`);
 const figureBeforeName = new RegExp(`(?<![\\d.,])(${num})\\s*(?:(?:g|grams?|gram|mg)\\s*)?(?:(?:of|af)\\s+)?$`, 'diu');
 
 /** Which nutrient the words beside each figure name, keyed by where the figure starts. */

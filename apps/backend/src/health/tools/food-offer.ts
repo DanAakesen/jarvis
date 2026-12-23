@@ -90,18 +90,27 @@ const energyFigure = /^[\d.,]*(?![\d.,]|\s*(?:kj|kilojoules?|kg|g|grams?|gram|mg
 const gramFigure = /^[\d.,]*(?![\d.,]|\s*(?:kcal|calories|cal|kj|kilojoules?|kg|mg|ml|cl|dl|liters?|litres?|l|%)(?![\p{L}]))/iu;
 const massOrVolume = new RegExp(bareMassOrVolPattern, 'giu');
 const volumeUnit = /(?:l|liters?|litres?)$/iu;
+const hedgeBefore = String.raw`(?:(?:ca\.?|cirka|omkring|about|~)\s*)?$`;
 // "for" must open a phrase or follow the calories, so "protein står for 90 g" is not a portion.
-const portionLead =
-  /(?:(?:^\s*|[.,!?:;(\n]\s*|(?:kcal|calories)\s+)(?:[-•]\s*)?for|(?<![\p{L}])(?:portion(?:en|sstørrelse)?|serving)(?:\s+size)?(?:\s+(?:på|of))?)\s*[:=(]?\s*(?:(?:a|an|the|en|et)\s+)?(?:(?:ca\.?|cirka|about|~)\s*)?$/iu;
-const headingLead = /(?:^|\n)\s*(?:(?:[-•*>]|#{1,6})\s*)?(?:(?:ca\.?|cirka|about|~)\s*)?$/iu;
+const portionLead = new RegExp(String.raw`(?:(?:^\s*|[.,!?:;(\n/]\s*|(?:kcal|calories)\s+)(?:[-•]\s*)?for|` +
+  String.raw`(?<![\p{L}])(?:portion(?:en|sstørrelse)?|serving)(?:\s+size)?(?:\s+(?:på|of))?)\s*[:=(]?\s*(?:(?:a|an|the|en|et)\s+)?` +
+  hedgeBefore, 'iu');
+// A volume is what was eaten or drunk, not a nutrient amount, so ordinary wording before it is enough.
+const volumeLead = new RegExp(String.raw`(?:\(|(?<![\p{L}])(?:på|for|of|a|an|en|et)\s)\s*${hedgeBefore}`, 'iu');
+const water = /^\s*(?:(?:of|af)\s+)?(?:vand|water)(?![\p{L}])/iu;
+const headingLead = new RegExp(String.raw`(?:^|\n)\s*(?:(?:[-•*>]|#{1,6})\s*)?${hedgeBefore}`, 'iu');
 const headingEnd = /^\s*(?::|[–—-]\s)/u;
 // The figure opens a line as a heading, and calories follow in the same paragraph.
 const headsEstimate = (before: string, after: string) => headingLead.test(before) && headingEnd.test(after) &&
   energyTextPattern.test(after.replace(headingEnd, '').trimStart().split(/\n\s*\n/u)[0]!);
-// A volume is never a nutrient amount. Grams can be, so they count only when introduced or headed as the portion.
+// Grams can be a nutrient amount and water carries no calories, so a portion needs wording that presents it as one.
 const statesPortion = (text: string, nutrients = nutrientFigures(text)) => Array.from(text.matchAll(massOrVolume))
-  .some(({ 0: figure, index }) => !nutrients.has(index) && (volumeUnit.test(figure) ||
-    portionLead.test(text.slice(0, index)) || headsEstimate(text.slice(0, index), text.slice(index + figure.length))));
+  .some(({ 0: figure, index }) => {
+    const before = text.slice(0, index);
+    const after = text.slice(index + figure.length);
+    return !nutrients.has(index) && !water.test(after) && (portionLead.test(before) || headsEstimate(before, after) ||
+      volumeUnit.test(figure) && volumeLead.test(before));
+  });
 
 // Where the cited excerpt states this quantity. The interpreter associates that excerpt with a nutrient.
 function quantityPositions(message: string, evidence: z.infer<typeof numericEvidence>, maximum: number): number[] {
@@ -162,17 +171,18 @@ async function photoDescription(turn: OfferMessage, describe: DescribeFoodPhoto 
 const mentions = (texts: readonly string[], name: string) =>
   texts.some(text => text.toLocaleLowerCase().includes(name.toLocaleLowerCase()));
 
-function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extractedFood>, pictured: boolean): Nutrients | null {
+// 'consistent' rejects a figure in another unit or named as another nutrient; 'bound' also requires its own name.
+function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extractedFood>,
+  check: 'bound' | 'consistent' | null): Nutrients | null {
   const fields = ['energyKcal', 'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams'] as const;
   const text = plain(offer.text);
-  const nutrients = pictured ? nutrientFigures(text) : null;
+  const nutrients = check ? nutrientFigures(text) : null;
   const positions = fields.flatMap(field => {
     if (!food[field]) return [];
     const found = quantityPositions(offer.text, food[field], field === 'energyKcal' ? 10000 : 1000);
-    // In a picture estimate a macro stands beside its own name, and calories beside no nutrient's.
     return [nutrients ? found.filter(at => field === 'energyKcal'
       ? !nutrients.has(at) && energyFigure.test(text.slice(at))
-      : nutrients.get(at) === field && gramFigure.test(text.slice(at))) : found];
+      : (nutrients.get(at) ?? (check === 'consistent' ? field : null)) === field && gramFigure.test(text.slice(at))) : found];
   });
   if (positions.some(found => !found.length)) return null;
   return { energyKcal: food.energyKcal.value, proteinGrams: food.proteinGrams?.value ?? null,
@@ -230,15 +240,19 @@ export async function resolveFoodOffer({ source, history, draft, model, describe
     const offer = prior.find(message => message.id === answer.offerMessageId && message.role === 'jarvis');
     // A food name must come from the conversation or the picture. A picture estimate nothing names gets a neutral label.
     let mealName: string | null = null;
+    let check: 'bound' | 'consistent' | null = null;
     if (offer && answer.food) {
       const name = answer.food.mealName;
       if (photo?.offerId === offer.id) {
-        mealName = mentions([...photo.words.map(message => message.text), pictured ?? ''], name) ? name : unnamedPhotoMeal;
+        const spoken = mentions(photo.words.map(message => message.text), name);
+        mealName = spoken || mentions([pictured ?? ''], name) ? name : unnamedPhotoMeal;
+        // Food the conversation names keeps its wording freedom; only the picture-only path must prove each figure.
+        check = spoken ? 'consistent' : 'bound';
       } else if (mentions(prior.filter(message => BigInt(message.id) <= BigInt(offer.id)).map(message => message.text), name)) {
         mealName = name;
       }
     }
-    const numbers = mealName ? quotedNumbers(offer!, answer.food!, photo?.offerId === offer!.id) : null;
+    const numbers = mealName ? quotedNumbers(offer!, answer.food!, check) : null;
     let meal: Nutrients & { mealName: string; mealType: string | null };
     let originalTime: Date;
     const namesDraft = draft && answer.offerMessageId === draft.messageId;
