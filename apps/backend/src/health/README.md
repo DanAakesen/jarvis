@@ -34,6 +34,11 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   owner. Unset weekly gym/run or daily steps targets stay null. A patch changes
   only the supplied fields; null clears a field. The `daily.health.training-targets`
   query is read-only.
+- `GET /health/progress` and `/health/progress/weekly` are owner-only reads of
+  [`progress/`](progress/model.ts): one SQL batch per selected period, the
+  nutrition budget rule and the workout matcher that monthly training history
+  uses. `createHealthProgress` gives Home and the Health briefing the same
+  weekly facts in process, without a request or a model call.
 - [Nutrition](nutrition/README.md) owns the meal ledger and its owner-facing
   tools. [Health upload](health-upload/README.md) owns ingestion and delivery
   receipts. See the [native contract](../../../../docs/ios/integration-contract.md)

@@ -11,6 +11,7 @@ import { AuthenticationDenied } from '../auth/verify.js';
 import { resolveHealthBrowserOwner, resolveHealthOwner } from './owner.js';
 import { HealthReadModel } from './health/read-model.js';
 import type { ReadMealLog } from './routes/meal-log.js';
+import type { HealthProgressReader } from './progress/service.js';
 import { healthDefinitions } from './health/persistence.js';
 import { SqlHealthProcessor } from './health/processor.js';
 import { NutritionStore } from './nutrition/store.js';
@@ -312,6 +313,7 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
 }
 export interface HealthData {
   mealLog?: ReadMealLog;
+  progress?: HealthProgressReader;
   dashboardHistory?: (request: FastifyRequest, kind: Parameters<HealthReadModel['dashboardHistory']>[0], signal: AbortSignal) => Promise<unknown>;
   healthTextModel?: ApprovalModelPort;
   /** Scan meal: one photo in, a structured estimate out. Nothing is stored. */

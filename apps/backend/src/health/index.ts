@@ -21,6 +21,7 @@ import { isLegacyDailyRequest, serveLegacyDailyAlias } from './legacy-alias.js';
 import { gymTools } from './tools/gym.js';
 import { manualMealRoutes } from './routes/manual-meals.js';
 import { mealLogRoutes } from './routes/meal-log.js';
+import { progressRoutes } from './routes/progress.js';
 import { liftRoutes } from './routes/lifts.js';
 import { workoutRoutes } from './routes/workouts.js';
 import { trainingImportRoutes } from './routes/training-import.js';
@@ -52,6 +53,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
       if (data) {
         await app.register(healthQueryRoutes(data.query));
         if (data.mealLog) await app.register(mealLogRoutes(data.mealLog));
+        if (data.progress) await app.register(progressRoutes(data.progress));
         const history = data.dashboardHistory;
         if (history) {
           app.get<{ Params: { kind: 'training' | 'steps' | 'sleep' | 'nutrition' | 'body' } }>('/health/dashboard-history/:kind', {
