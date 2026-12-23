@@ -89,6 +89,15 @@ final class JarvisThemeSpecTests: XCTestCase {
         }
     }
 
+    /// Every view that reads the design holds these by value (TestFlight 309 to 315: stack overflow).
+    func testBothColourSetsStayBehindOneReference() {
+        let selection = JarvisThemeSelection(id: .orange)
+        let modes = JarvisColorModes(selection)
+        XCTAssertEqual(MemoryLayout<JarvisColorModes>.size, MemoryLayout<AnyObject>.size)
+        XCTAssertEqual(modes.dark, selection.colors(.dark))
+        XCTAssertEqual(modes.light, selection.colors(.light))
+    }
+
     private func hue(_ color: JarvisRGBA) -> Double {
         let high = max(color.red, color.green, color.blue), low = min(color.red, color.green, color.blue)
         guard high > low else { return 0 }
