@@ -12,12 +12,14 @@
  * says a client application must use transcript events and its own state to learn what the user wants; it names no rule.
  *
  * The rule here, which is ours and unverified against a real call (G1): Dan's request for a delegation is the input fragments that
- * START at or after the latest earlier turn boundary and BEFORE the delegation's `offset_ms`, in the delegation's own provider
- * session (each one counts its timeline from zero). A turn boundary is the end of the
+ * START at or after the latest earlier turn boundary and BEFORE the delegation's `offset_ms`. A turn boundary is the end of the
  * model's own speech that finished before the delegation, or an earlier delegation's `offset_ms`. A fragment that straddles a
  * boundary, one that starts after the delegation, and one that arrives with an unreadable timeline is not used. Nothing is guessed:
  * with no `offset_ms` for the delegation, or no fragment in that window, the words are `uncorrelated`; with no input fragment at all
  * on this session, the service gave no transcript. Fragments are kept for the life of the grant, which is the call, at most two hours.
+ *
+ * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
+ * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
  */
 
 export type LiveSpokenWordsRead =
@@ -28,11 +30,11 @@ export type LiveSpokenWordsRead =
   | { readonly status: 'no_transcript' };
 
 export interface LiveSpokenWords {
-  /** Every sideband event of the grant, in delivery order, with the provider session it came from. Never throws on an event it does not understand. */
-  observe(event: Readonly<Record<string, unknown>>, session?: string): void;
+  /** Every sideband event of the grant's session, in delivery order. Never throws on an event it does not understand. */
+  observe(event: Readonly<Record<string, unknown>>): void;
   read(delegationId: string): LiveSpokenWordsRead;
-  /** The span of the timeline `read` takes a delegation's words from, and its provider session, when its `offset_ms` is known. */
-  window(delegationId: string): { readonly from: number; readonly at: number; readonly session: string } | undefined;
+  /** The span of the timeline `read` takes a delegation's words from, when its `offset_ms` is known. */
+  window(delegationId: string): { readonly from: number; readonly at: number } | undefined;
 }
 
 export interface LiveFragment {
@@ -54,47 +56,43 @@ export function readLiveFragment(event: Readonly<Record<string, unknown>>): Live
 }
 
 export function createLiveSpokenWords(): LiveSpokenWords {
-  type Heard = LiveFragment & { readonly session: string };
-  const input: Heard[] = [];
-  const output: Heard[] = [];
+  const input: LiveFragment[] = [];
+  const output: LiveFragment[] = [];
   // A redelivered input fragment (same words at the same place) is not said twice.
   const taken = new Set<string>();
   // The first `offset_ms` seen for a delegation stays its offset.
-  const offsets = new Map<string, { readonly at: number; readonly session: string }>();
+  const offsets = new Map<string, number>();
   const window = (delegationId: string) => {
-    const handoff = offsets.get(delegationId);
-    if (!handoff) return undefined;
-    const { at, session } = handoff;
+    const at = offsets.get(delegationId);
+    if (at === undefined) return undefined;
     let from = 0;
-    for (const speech of output) if (speech.session === session && speech.end <= at) from = Math.max(from, speech.end);
-    for (const [id, other] of offsets) if (id !== delegationId && other.session === session && other.at < at) from = Math.max(from, other.at);
-    return { from, at, session };
+    for (const speech of output) if (speech.end <= at) from = Math.max(from, speech.end);
+    for (const [id, offset] of offsets) if (id !== delegationId && offset < at) from = Math.max(from, offset);
+    return { from, at };
   };
   return {
-    observe: (event, session = '') => {
+    observe: event => {
       if (event.type === 'session.input_transcript.delta') {
         const fragment = readLiveFragment(event);
-        const key = fragment && `${session}:${fragment.start}:${fragment.end}:${fragment.text}`;
+        const key = fragment && `${fragment.start}:${fragment.end}:${fragment.text}`;
         if (!fragment || !key || taken.has(key)) return;
         taken.add(key);
-        input.push({ ...fragment, session });
+        input.push(fragment);
       } else if (event.type === 'session.output_transcript.delta') {
         const fragment = readLiveFragment(event);
-        if (fragment) output.push({ ...fragment, session });
+        if (fragment) output.push(fragment);
       } else if (event.type === 'session.delegation.created') {
         const id = record(event.delegation)?.id;
-        const at = millis(event.offset_ms);
-        if (typeof id === 'string' && at !== undefined && !offsets.has(id)) offsets.set(id, { at, session });
+        const offset = millis(event.offset_ms);
+        if (typeof id === 'string' && offset !== undefined && !offsets.has(id)) offsets.set(id, offset);
       }
     },
     window,
     read: delegationId => {
-      const session = offsets.get(delegationId)?.session;
-      const heard = session === undefined ? input : input.filter(fragment => fragment.session === session);
-      if (heard.length === 0) return { status: 'no_transcript' };
+      if (input.length === 0) return { status: 'no_transcript' };
       const span = window(delegationId);
       if (!span) return { status: 'uncorrelated' };
-      const text = heard.filter(fragment => fragment.start >= span.from && fragment.start < span.at).map(fragment => fragment.text).join('').trim();
+      const text = input.filter(fragment => fragment.start >= span.from && fragment.start < span.at).map(fragment => fragment.text).join('').trim();
       return text.length > 0 ? { status: 'words', text } : { status: 'uncorrelated' };
     },
   };
