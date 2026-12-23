@@ -12,6 +12,7 @@ import {
 } from '../core/desktop-pc.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { windowsTurn, windowsUnboundTurn } from '../core/windows-origin.js';
 import { listReadout } from '../core/list-readout.js';
 import type { BackendModule } from '../modules.js';
 import {
@@ -30,6 +31,7 @@ import {
 } from './pc-act.js';
 
 export const DEFAULT_STARTUP_GRACE_MS = 2 * 60_000;
+export const pcNotOriginComputer = 'Jarvis could not confirm that the connected PC is the computer this request came from, so nothing was sent.';
 const controlActions = new Set<PcCommand['name']>([
   'open_url', 'open_app', 'close_app', 'open_folder', 'focus_window', 'uia_act', 'browser_act', 'media',
   'window_capture', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
@@ -305,6 +307,11 @@ export class PcDispatcher {
   }
 
   private async run(host: 'desktop' | 'bridge' | undefined, command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>> {
+    // A request from the Windows app acts only on that computer: never on another PC host or the older tray app.
+    const origin = windowsTurn.getStore();
+    if (windowsUnboundTurn.getStore() || (origin && !this.desktop?.isOriginHost(origin))) {
+      throw new ToolRefusal(this.desktop?.connected || this.legacy?.connected ? pcNotOriginComputer : pcNotOpen);
+    }
     if (host === 'bridge') return this.legacy!.execute(command, signal);
     if (host !== 'desktop') {
       throw new ToolRefusal(this.desktop?.connected ? 'This version of Jarvis on the PC cannot do that yet.' : pcNotOpen);
@@ -424,6 +431,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           required: ['app'],
           additionalProperties: false,
         },
+        reflexSafe: true,
         execute: (input, request, signal) => runPcClose(pc, input, signal, request.log),
       },
       {

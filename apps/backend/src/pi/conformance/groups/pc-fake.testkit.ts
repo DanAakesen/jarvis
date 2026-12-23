@@ -82,7 +82,7 @@ export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab', key: string): str
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-const owner = 'conformance-pc-owner';
+const conformanceOwner = 'conformance-pc-owner';
 const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/gu, '');
 const asString = (value: unknown): string => {
   if (typeof value !== 'string') throw new Refused('not_allowed');
@@ -98,23 +98,32 @@ export class FakePc {
   clipboard = 'Meeting notes: call Anna at 10 about the invoice';
   readonly tabs: ChromeTab[] = initialTabs();
   readonly typed: string[] = [];
+  /** Ids of commands the backend told the PC to abandon. */
+  readonly cancelled: string[] = [];
   private readonly windows: string[] = [...running];
   private foreground = 0;
   private nextTab = 104;
   private close: (() => void) | undefined;
+  private readonly owner: string;
 
-  constructor(private readonly channel: DesktopPcChannel) {}
+  constructor(
+    private readonly channel: DesktopPcChannel,
+    private readonly identity: { readonly owner?: string; readonly client?: string } = {},
+  ) {
+    this.owner = identity.owner ?? conformanceOwner;
+  }
 
   get attached(): boolean { return this.close !== undefined; }
 
   /** Jarvis opens on Dan's PC: the app takes the PC host role on its event stream and says what it serves. */
   attach(): void {
     const session = randomUUID();
-    this.close = this.channel.connect(owner, session, (frame) => {
+    this.close = this.channel.connect(this.owner, session, (frame) => {
       if (frame.event === 'pc-command') this.receive(session, frame.data);
+      if (frame.event === 'pc-cancel') this.cancelled.push(frame.data.id);
       return true;
-    });
-    this.channel.updateStatus(owner, session, {
+    }, this.identity.client);
+    this.channel.updateStatus(this.owner, session, {
       controlPaused: false, wakeWord: false, capabilities: ['apps', 'media', 'clipboard', 'windows', 'chrome'],
     });
   }
@@ -152,7 +161,7 @@ export class FakePc {
         reply = { type: 'error', error: error.code };
       }
     }
-    setImmediate(() => { this.channel.receipt(owner, session, message.id, reply); });
+    setImmediate(() => { this.channel.receipt(this.owner, session, message.id, reply); });
   }
 
   /** An answer the reply check accepts but that is not what was asked: another tab's snapshot, another action's acknowledgement. */

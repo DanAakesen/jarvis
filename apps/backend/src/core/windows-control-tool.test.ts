@@ -6,13 +6,16 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
+import type { PcActPlanner } from '../pc/pc-act.js';
+import { createPcModule, pcNotOriginComputer } from '../pc/pc-tools.js';
+import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { createPiVoiceTurns, type PiVoiceTurnLog } from '../voice/pi-voice.js';
 import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { coreModule } from './index.js';
-import { createJevReflexClassifier, type ReflexClassifier } from './reflex.js';
+import { createJevReflexClassifier, startWindowsVoiceFastPath, type ReflexClassifier } from './reflex.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
 import type { RegisteredTool } from './tool-registry.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
@@ -1286,5 +1289,179 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
     expect(abortHarness.getDecisionCalls()).toBe(1);
     expect(abortHarness.workspaceDispatches).toHaveLength(1);
+  });
+
+  describe('PC app commands run on the computer the turn came from', () => {
+    type DecisionBody = { questions?: Record<string, { type?: string; criteria?: Record<string, string> }> };
+
+    function decisionResponse(body: DecisionBody, overrides: Record<string, unknown> = {}) {
+      return new Response(JSON.stringify(makeDecisionResponse(body, overrides)), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    function pcDecision(route: string, appName?: string, appConfidence = 0.99) {
+      return (body: DecisionBody) => {
+        const overrides: Record<string, unknown> = { target: choice('group_tools', 0.99) };
+        for (const [key, question] of Object.entries(body.questions ?? {})) {
+          if (question.criteria && route in question.criteria) overrides[key] = choice(route, 0.99);
+        }
+        if (appName) {
+          const names = body.questions?.app_name?.criteria ?? {};
+          const id = Object.keys(names).find((key) => names[key] === JSON.stringify(appName));
+          overrides.app_name = choice(id ?? 'none', appConfidence);
+        }
+        return decisionResponse(body, overrides);
+      };
+    }
+
+    function voiceRequest(h: { app: ReturnType<typeof buildApp>; owner: string }): FastifyRequest {
+      return {
+        principal: { objectId: h.owner, tenantId: baseConfig.auth.tenantId, displayName: 'Dan' },
+        routeOptions: { url: '/voice/relay' },
+        headers: {}, log: h.app.log, server: h.app, compileValidationSchema: () => () => true,
+      } as unknown as FastifyRequest;
+    }
+
+    function voiceClassifier(decide: (body: DecisionBody) => Response): ReflexClassifier {
+      return createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        (async (_url: unknown, init?: RequestInit) => decide(JSON.parse(String(init?.body)) as DecisionBody)) as typeof fetch,
+      );
+    }
+
+    function pcHarness(
+      options: Parameters<typeof createHarness>[0] & { pcActPlanner?: PcActPlanner; pcClient?: string },
+    ) {
+      const tools = createPcModule({
+        pcActPlanner: options.pcActPlanner ?? { decide: async () => null },
+      }).tools.map((tool) => ({ ...tool, moduleId: 'pc' }));
+      const h = createHarness({ ...options, extraTools: tools });
+      const pc = new FakePc(h.app.workspaceCommands.desktopPc, { owner: h.owner, client: options.pcClient ?? h.lease });
+      pc.attach();
+      h.publishV2Snapshot();
+      return { ...h, pc };
+    }
+
+    it('opens, acts and closes on the synthetic PC, reporting only what the PC confirmed', async () => {
+      const receipts: Array<Record<string, unknown>> = [];
+      const decisions = [
+        pcDecision('pc_app_open', 'Notepad'),
+        pcDecision('pc_app_act'),
+        pcDecision('pc_app_close', 'Notepad'),
+      ];
+      const decide = vi.fn<PcActPlanner['decide']>()
+        .mockResolvedValueOnce({ operation: 'click', confidence: 0.99, targetIndex: 1 })
+        .mockResolvedValue({ operation: 'done', confidence: 0.99 });
+      const h = pcHarness({
+        pcActPlanner: { decide },
+        onDecision: (body) => decisions.shift()!(body),
+        async *piStream(input, { callTool }) {
+          receipts.push((await callTool('control_windows', { request: input.text })).body);
+          yield 'Checked.';
+        },
+      });
+
+      for (const text of ['Open Notepad', 'Click the File menu', 'Close Notepad']) {
+        expect((await h.sendChat(text)).statusCode).toBe(200);
+      }
+
+      // The window_capture before uia_act is pc_act's existing window recheck.
+      expect(h.pc.commands.map(({ command }) => command))
+        .toEqual(['open_app', 'uia_snapshot', 'window_capture', 'uia_act', 'uia_snapshot', 'close_app']);
+      expect(h.pc.commands[0]!.arguments).toEqual({ app: 'Notepad' });
+      expect(h.pc.commands[3]!.arguments).toMatchObject({ action: 'click', elementIndex: 1 });
+      expect(h.pc.commands[5]!.arguments).toEqual({ app: 'Notepad' });
+      expect(receipts).toMatchObject([
+        { result: { status: 'completed', message: 'Opened Notepad.' } },
+        { result: { status: 'completed', message: 'Done in the app on your PC.' } },
+        { result: { status: 'unverified', message: 'Asked the app to close (1 window); I could not confirm that it closed.' } },
+      ]);
+    });
+
+    it('opens an app from a Live voice turn and cancels the pending PC command on Stop', async () => {
+      const classifier = voiceClassifier(pcDecision('pc_app_open', 'Notepad'));
+      const h = pcHarness({ reflexClassifier: classifier, async *piStream() {} });
+      const origin: WindowsTurnOrigin = { ownerId: h.owner, clientId: h.lease, surface: 'desktop' };
+      const speak = (signal: AbortSignal) =>
+        startWindowsVoiceFastPath(voiceRequest(h), classifier, 'Open Notepad', randomUUID(), origin, signal);
+
+      expect(await speak(new AbortController().signal))
+        .toMatchObject({ terminalStatus: 'completed', reply: 'Opened Notepad.' });
+
+      h.pc.mode = 'silent';
+      const stop = new AbortController();
+      const pending = speak(stop.signal);
+      await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2));
+      stop.abort();
+      expect((await pending).terminalStatus).not.toBe('completed');
+      expect(h.pc.cancelled).toHaveLength(1);
+    });
+
+    it('presses nothing once Stop arrives while pc_act is choosing', async () => {
+      const stop = new AbortController();
+      const decide = vi.fn<PcActPlanner['decide']>(async () => {
+        stop.abort();
+        return { operation: 'click', confidence: 0.99, targetIndex: 1 };
+      });
+      const classifier = voiceClassifier(pcDecision('pc_app_act'));
+      const h = pcHarness({ reflexClassifier: classifier, pcActPlanner: { decide }, async *piStream() {} });
+      const outcome = await startWindowsVoiceFastPath(
+        voiceRequest(h), classifier, 'Click the File menu', randomUUID(),
+        { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, stop.signal,
+      );
+
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(h.pc.commands.map(({ command }) => command)).toEqual(['uia_snapshot']);
+      expect(outcome.terminalStatus).not.toBe('completed');
+    });
+
+    it('never runs a Windows turn on a different computer, and leaves other turns unchanged', async () => {
+      const decisionBodies: DecisionBody[] = [];
+      let direct: Record<string, unknown> | undefined;
+      const h = pcHarness({
+        pcClient: randomUUID(),
+        onDecision: (body) => {
+          decisionBodies.push(body);
+          return decisionResponse(body);
+        },
+        async *piStream(input, { callTool }) {
+          if (input.text === 'Open Notepad') await callTool('control_windows', { request: input.text });
+          else direct = (await callTool('pc_open', { target: 'app', value: 'Notepad' })).body;
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat('Open Notepad');
+      expect(decisionBodies).toHaveLength(1);
+      expect(JSON.stringify(decisionBodies[0])).not.toContain('pc_app_');
+      expect(decisionBodies[0]!.questions).not.toHaveProperty('app_name');
+
+      await h.sendChat('Open the Notepad app');
+      expect(direct).toMatchObject({ outcome: 'refused', result: { refused: pcNotOriginComputer } });
+      expect(h.pc.commands).toHaveLength(0);
+
+      await h.sendChat('Open Notepad on my PC', { windows: false });
+      expect(direct).toMatchObject({ outcome: 'ok' });
+      expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+    });
+
+    it('leaves an app Decision cannot name to PI, which can still open it on the same computer', async () => {
+      let receipt: Record<string, unknown> | undefined;
+      let direct: Record<string, unknown> | undefined;
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        async *piStream(input, { callTool }) {
+          receipt = (await callTool('control_windows', { request: input.text })).body;
+          direct = (await callTool('pc_open', { target: 'app', value: 'Notepad' })).body;
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat('Open that thing I write in');
+      expect(receipt).not.toMatchObject({ result: { status: 'completed' } });
+      expect(direct).toMatchObject({ outcome: 'ok' });
+      expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+    });
   });
 });

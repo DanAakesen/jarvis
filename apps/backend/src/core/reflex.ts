@@ -62,9 +62,12 @@ import {
   DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_DECISION_MAX_REQUEST_BYTES,
   WINDOWS_OWNER_TEXT_MAX_CHARS,
+  PC_APP_TARGET_NOTE,
+  PC_APP_WHOLE_REQUEST_NOTE,
   type ReflexDecisionRequestShape,
   type WindowsAppDecisionChannel,
 } from './windows-app-decision.js';
+import { pcCommandFailed } from './desktop-pc.js';
 
 const defaultRequestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
@@ -129,6 +132,8 @@ const decisionDomainGroupDescription: Readonly<Record<DecisionTargetDomain, stri
 const windowManageOps = new Set(['show', 'focus', 'minimise', 'restore', 'close', 'resize']);
 
 function classifyDecisionTargetDomain(target: ReflexTarget): DecisionTargetDomain {
+  // Apps outside Jarvis: keep them out of the Jarvis screen groups and their missing/ambiguous verdicts.
+  if (target.ownerTextArgument) return 'tools';
   if (target.tool.name === 'workspace_command') {
     const op = target.arguments.operation;
     if (op === 'control') return 'controls';
@@ -245,6 +250,34 @@ function decisionTargetDescription(target: ReflexTarget): string {
   return `${target.description ?? target.tool.name}${state} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
 }
 
+const appNamePunctuation = /^[.,;:!?"'()[\]{}…«»“”‘’]+|[.,;:!?"'()[\]{}…«»“”‘’]+$/gu;
+
+/** The word runs of Dan's message Decision may name as the app, in his own spelling; null when none can be offered. */
+function buildAppNameChoices(text: string, maxChoices: number): {
+  readonly criteria: Readonly<Record<string, string>>;
+  readonly names: ReadonlyMap<string, string>;
+} | null {
+  const words = [...text.matchAll(/\S+/gu)];
+  if (words.length === 0 || words.length > 40) return null;
+  const spans = new Set<string>();
+  for (let start = 0; start < words.length; start += 1) {
+    for (let end = start; end < Math.min(words.length, start + 4); end += 1) {
+      const span = text.slice(words[start]!.index, words[end]!.index + words[end]![0].length)
+        .replace(appNamePunctuation, '');
+      if (span && span.length <= 128 && !/\p{Cc}/u.test(span)) spans.add(span);
+    }
+  }
+  if (spans.size === 0 || spans.size >= maxChoices) return null;
+  const names = new Map([...spans].map((span, index) => [`app_${index + 1}`, span]));
+  return {
+    criteria: Object.fromEntries([
+      ['none', 'Dan names no app to open or close.'],
+      ...[...names].map(([id, span]) => [id, JSON.stringify(span)]),
+    ]) as Record<string, string>,
+    names,
+  };
+}
+
 function buildDecisionTargetLayout(
   targets: readonly ReflexTarget[],
   hasWindowsCommands: boolean,
@@ -283,6 +316,7 @@ function buildDecisionTargetLayout(
   const terminalCriteria = buildDecisionTerminalCriteria(hasWindowsCommands);
   const terminalCount = Object.keys(terminalCriteria).length;
   const flatChoiceCount = 1 + terminalCount + targetEntries.length;
+  const pcAppNote = targets.some((target) => target.ownerTextArgument !== undefined) ? PC_APP_TARGET_NOTE : '';
 
   const flatTargetInstructions = hasWindowsCommands
     ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or an explicitly named external browser such as Chrome or Edge), or any request that includes separately requested analysis beyond app data. ' +
@@ -310,7 +344,7 @@ function buildDecisionTargetLayout(
     }
     return {
       targetChoices,
-      targetInstructions: flatTargetInstructions,
+      targetInstructions: `${flatTargetInstructions}${pcAppNote}`,
       partitions: [],
       domainByGroupChoice: Object.create(null) as Record<string, DecisionTargetDomain>,
     };
@@ -396,7 +430,7 @@ function buildDecisionTargetLayout(
 
   return {
     targetChoices,
-    targetInstructions: partitionedTargetInstructions,
+    targetInstructions: `${partitionedTargetInstructions}${pcAppNote}`,
     partitions,
     domainByGroupChoice,
   };
@@ -477,6 +511,8 @@ export interface ReflexTarget {
   readonly turnStatus?: (outcome: ToolCallOutcome, result: unknown) => WindowsCommandTerminalStatus;
   /** What a turn-ending target does, in words Decision can judge the whole message against (see `whole_request`). */
   readonly turnScope?: string;
+  /** Filled from Dan's own words once Decision picks this target: an app name he said (`value`, `app`) or his whole message (`goal`). */
+  readonly ownerTextArgument?: 'value' | 'app' | 'goal';
 }
 
 export interface WindowsV2ReflexContext {
@@ -947,6 +983,9 @@ export function createJevReflexClassifier(
       }
       const baseLayout = buildDecisionTargetLayout(targets, hasWindowsCommands, maxChoices, baseSpokenState);
       if (!baseLayout && !context?.windowsV2) return { failure: 'invalid_answer' };
+      const offersPcApps = targets.some((target) => target.ownerTextArgument !== undefined);
+      const appNames = targets.some(({ ownerTextArgument }) => ownerTextArgument === 'value' || ownerTextArgument === 'app')
+        ? buildAppNameChoices(text, maxChoices) : null;
 
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       // System One questions execute independently against shared `state` only — never reference `target` or "listed choices".
@@ -1014,7 +1053,16 @@ export function createJevReflexClassifier(
           ...(askWholeRequest ? {
             whole_request: {
               type: 'noul',
-              instructions: wholeRequestInstructions,
+              instructions: offersPcApps
+                ? `${wholeRequestInstructions}${PC_APP_WHOLE_REQUEST_NOTE}`
+                : wholeRequestInstructions,
+            },
+          } : {}),
+          ...(appNames ? {
+            app_name: {
+              type: 'choice',
+              instructions: 'Looking only at state.text, if Dan asks to open or close an app on his PC, choose the exact words that name that app, without the surrounding verb, article or other words. Choose none otherwise.',
+              criteria: appNames.criteria,
             },
           } : {}),
           ...(spokenState ? {
@@ -1719,6 +1767,18 @@ export function createJevReflexClassifier(
               target = candidate;
             }
           }
+        } else if (candidate?.ownerTextArgument === 'goal') {
+          const goal = text.trim();
+          target = /\p{Cc}/u.test(goal) ? null : { ...candidate, arguments: { ...candidate.arguments, goal } };
+        } else if (candidate?.ownerTextArgument) {
+          // Without a confident app name there is nothing to open or close, so the main agent takes the turn.
+          const named = appNames && Object.hasOwn(activeRequest.questions, 'app_name')
+            ? answer(answers, 'app_name', 'choice') : undefined;
+          const app = typeof named?.choice === 'string' ? appNames!.names.get(named.choice) : undefined;
+          if (app && validProbability(named!.confidence) && named!.confidence >= jevChoiceConfidenceThreshold) {
+            confidence = Math.min(confidence, named!.confidence);
+            target = { ...candidate, arguments: { ...candidate.arguments, [candidate.ownerTextArgument]: app } };
+          }
         } else {
           target = candidate;
         }
@@ -1727,7 +1787,9 @@ export function createJevReflexClassifier(
         addressed: addressed >= reflexAddressedThreshold,
         intent,
         confidence,
-        needsConfirmation: validProbability(confirmation) ? confirmation >= reflexConfirmationThreshold : false,
+        // An app action replays no listed control; the PC tool's own approval stays the authority.
+        needsConfirmation: !target?.ownerTextArgument && validProbability(confirmation)
+          ? confirmation >= reflexConfirmationThreshold : false,
         ...(completeCommandScore === undefined ? {} : { completeCommand: completeCommandScore >= reflexCompleteCommandThreshold }),
         ...(validProbability(wholeRequest) ? {
           wholeRequest: wholeRequest >= reflexCompleteCommandThreshold,
@@ -2789,7 +2851,8 @@ function reflexSkipReason(
   const target = classification?.target;
   const partialSafe = target?.tool.name === 'workspace_command' && workspaceReflexSafe(target) ||
     target?.tool.name === 'pause_task' && target.tool.reflexSafe === true ||
-    isSafeAppOpenTarget(target) ||
+    // A PC app command ends the turn, so it waits for Dan's whole sentence.
+    target?.windowsCommand !== true && isSafeAppOpenTarget(target) ||
     target?.tool.name === 'pc_media' && target.tool.reflexSafe === true &&
       ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'].includes(String(target.arguments.action)) ||
     target?.tool.name === 'pc_open' && target.arguments.target === 'url' &&
@@ -2951,6 +3014,11 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
   const extraTargets = origin !== undefined && windows && turnEnding && options.extraWindowsTargets
     ? await options.extraWindowsTargets({ request, origin, sharedTab, workspace, tools, text: browserGoal ?? '', turnEnding })
     : undefined;
+  // PC apps are offered only when the computer this turn came from is the one that would run the command.
+  const desktopPc = request.server.workspaceCommands?.desktopPc;
+  const pcApps = origin !== undefined && windows && turnEnding && desktopPc?.isOriginHost(origin)
+    ? new Set(Object.entries(pcAppRoutes).flatMap(([tool, { command }]) => desktopPc.serves(command) ? [tool] : []))
+    : undefined;
   return createReflexTargets(
     tools, taskIds, browserTarget ? browserGoal : undefined, workspace,
     // Never run hardcoded English/Danish app-name regex scraping on Windows turns.
@@ -2963,6 +3031,7 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
       ...(sharedTabScroll ? { sharedTabScroll } : {}),
       ...(webDestinations.length > 0 ? { webDestinations } : {}),
       ...(extraTargets && extraTargets.length > 0 ? { extraTargets } : {}),
+      ...(pcApps?.size ? { pcApps } : {}),
     } : undefined,
   );
 }
@@ -2985,6 +3054,8 @@ export interface WindowsReflexOptions {
   readonly sharedTabScroll?: SharedTabScrollState;
   /** Additive Windows command targets supplied by future #2563 modules (show-data/edits). */
   readonly extraTargets?: readonly ReflexTarget[];
+  /** PC app tools the originating computer can run now; set only when it is the connected PC. */
+  readonly pcApps?: ReadonlySet<string>;
 }
 
 /**
@@ -3363,6 +3434,69 @@ export function createWorkspaceReflexTargets(
   return targets;
 }
 
+/** PC app tools Decision may pick on a turn from the very computer that will run them. */
+const pcAppRoutes: Readonly<Record<string, {
+  readonly choice: string;
+  /** The PC command the Windows app must serve for this tool to be offered. */
+  readonly command: string;
+  readonly ownerTextArgument: NonNullable<ReflexTarget['ownerTextArgument']>;
+  readonly arguments: Readonly<Record<string, unknown>>;
+  readonly description: string;
+  readonly scope: string;
+}>> = {
+  pc_open: {
+    choice: 'pc_app_open',
+    command: 'open_app',
+    ownerTextArgument: 'value',
+    arguments: { target: 'app' },
+    description: 'Open or switch to an installed app on Dan\'s PC, such as Spotify, Notepad or Word. Not a Jarvis page, window or panel, and not a website.',
+    scope: 'open an installed app on Dan\'s PC',
+  },
+  pc_close: {
+    choice: 'pc_app_close',
+    command: 'close_app',
+    ownerTextArgument: 'app',
+    arguments: {},
+    description: 'Close an open app on Dan\'s PC by asking its windows to close. Not a Jarvis window or panel, and not a browser tab.',
+    scope: 'close an app on Dan\'s PC',
+  },
+  pc_act: {
+    choice: 'pc_app_act',
+    command: 'uia_act',
+    ownerTextArgument: 'goal',
+    arguments: {},
+    description: 'Do one thing inside the app that is in front on Dan\'s PC, such as clicking a control, scrolling, pressing keys or typing text Dan quoted. Not a Jarvis screen control or a website.',
+    scope: 'do one thing in the app in front on Dan\'s PC',
+  },
+};
+
+/** What Dan hears after a fast-path PC app command, from the PC's receipt alone. */
+export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: unknown): WindowsCommandTerminalResolution {
+  const value = record(result);
+  if (outcome === 'refused') {
+    return { status: 'refused', reply: typeof value?.refused === 'string' ? value.refused : 'The PC refused that action.' };
+  }
+  if (outcome === 'error') {
+    const reply = typeof value?.failure === 'string' ? value.failure
+      : typeof value?.error === 'string' ? value.error : pcCommandFailed;
+    return { status: value?.outcomeUnknown === true ? 'unverified' : 'failed', reply };
+  }
+  if (tool === 'pc_open') {
+    return { status: 'completed', reply: `Opened ${typeof value?.app === 'string' ? value.app : 'the app'}.` };
+  }
+  if (tool === 'pc_close') {
+    // The PC only posts the close request; the app may still be showing a save prompt.
+    const count = value?.windows === 1 ? '1 window' : `${String(value?.windows)} windows`;
+    return { status: 'unverified', reply: `Asked the app to close (${count}); I could not confirm that it closed.` };
+  }
+  return {
+    status: 'completed',
+    reply: value?.steps === 1
+      ? 'Nothing was pressed: the app on your PC already showed that done.'
+      : 'Done in the app on your PC.',
+  };
+}
+
 export function createReflexTargets(
   tools: readonly RegisteredTool[],
   taskIds: readonly string[] = [],
@@ -3376,6 +3510,21 @@ export function createReflexTargets(
   for (const tool of tools) {
     if (tool.name === 'workspace_command' && workspace) {
       targets.push(...createWorkspaceReflexTargets(tool, workspace, windows));
+      continue;
+    }
+    const pcApp = windows?.pcApps?.has(tool.name) ? pcAppRoutes[tool.name] : undefined;
+    if (pcApp) {
+      targets.push({
+        choice: pcApp.choice,
+        tool,
+        description: pcApp.description,
+        arguments: pcApp.arguments,
+        ownerTextArgument: pcApp.ownerTextArgument,
+        windowsCommand: true,
+        turnScope: pcApp.scope,
+        turnReply: (outcome, result) => pcAppTerminal(tool.name, outcome, result).reply,
+        turnStatus: (outcome, result) => pcAppTerminal(tool.name, outcome, result).status,
+      });
       continue;
     }
     if (tool.name === 'pc_open') {

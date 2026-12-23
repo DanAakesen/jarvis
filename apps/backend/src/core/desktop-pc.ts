@@ -66,7 +66,7 @@ const wakeTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
  * receipt. Answers are returned raw; the PC tools check and explain them.
  */
 export class DesktopPcChannel {
-  private host: { owner: string; session: string; send: Sender; status?: DesktopPcStatusInput } | undefined;
+  private host: { owner: string; session: string; client?: string; send: Sender; status?: DesktopPcStatusInput } | undefined;
   private readonly pending = new Map<string, Pending>();
   private readonly listeners = new Set<() => void>();
   private readonly activeVoiceSessions = new Set<string>();
@@ -74,10 +74,15 @@ export class DesktopPcChannel {
   constructor(private readonly timeoutMs = defaultTimeoutMs) {}
 
   /** The newest connection that asks to be the PC host wins; commands the older one still owed fail as disconnected. */
-  connect(owner: string, session: string, send: Sender): () => void {
+  connect(owner: string, session: string, send: Sender, client?: string): () => void {
     this.drop();
-    this.host = { owner, session, send };
+    this.host = { owner, session, send, ...(client ? { client } : {}) };
     return () => { if (this.host?.session === session) this.drop(); };
+  }
+
+  /** True only when the PC host is the very Windows app a Windows turn came from. */
+  isOriginHost(origin: { readonly ownerId: string; readonly clientId: string }): boolean {
+    return this.host?.client === origin.clientId && this.host.owner.toLowerCase() === origin.ownerId.toLowerCase();
   }
 
   onChange(listener: () => void): () => void {
