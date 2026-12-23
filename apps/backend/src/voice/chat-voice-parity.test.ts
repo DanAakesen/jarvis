@@ -222,10 +222,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it('S2 Notes: save a note, then find it', async () => {
-      const { rows, chat, chatWorld, voiceWorld } = await runBoth({
+    it('S2 Notes: save a note, then find it, in all three', async () => {
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
         title: 'S2 Notes: "save a note ...", then "find my note about ..."',
-        ...sequence(['Save a note: the dentist is on Thursday at nine.', 'Find my note about the dentist.']),
+        ...sequenceLive(['Save a note: the dentist is on Thursday at nine.', 'Find my note about the dentist.']),
         script: [
           { steps: [
             { say: 'Saving that note.' }, find('save note vault write'),
@@ -238,10 +238,14 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           ] },
         ],
       });
-      expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply']);
-      for (const world of [chatWorld, voiceWorld]) expect(world.daily.vault.files.get('Personal/Dentist.md')?.content).toBe('The dentist is on Thursday at nine.');
+      for (const observation of [chat, voice, live!]) expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply']);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+        expect(world.daily.vault.files.get('Personal/Dentist.md')?.content).toBe('The dentist is on Thursday at nine.');
+        expect(world.store.toolCalls.filter(call => call.tool === 'vault_write')).toHaveLength(1);
+      }
       expectParity(rows);
-    }, 90_000);
+      expectParity(liveRows!, ['voice', 'live']);
+    }, 120_000);
 
     it.each([false, true])('S2a finds and reads a note through both channels (rate limit after read: %s)', async lateRateLimit => {
       const path = 'Personal/Bluebird plan.md';
@@ -276,10 +280,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
-    it('S3 Tasks: create one due tomorrow, complete it, then ask what is due today', async () => {
-      const { rows, chat, chatWorld, voiceWorld } = await runBoth({
+    it('S3 Tasks: create one due tomorrow, complete it, then ask what is due today, in all three', async () => {
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
         title: 'S3 Tasks: "create a task ... due tomorrow", "complete it", "what is due today"',
-        ...sequence(['Create a task to call the dentist, due tomorrow.', 'Complete it.', 'What is due today?']),
+        ...sequenceLive(['Create a task to call the dentist, due tomorrow.', 'Complete it.', 'What is due today?']),
         script: world => [
           { steps: [
             { say: 'Adding that task.' }, find('create task'), call('vault_task_create', { text: 'Call the dentist', due: world.tomorrow }),
@@ -299,15 +303,17 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           ] },
         ],
       });
-      expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply']);
-      for (const world of [chatWorld, voiceWorld]) {
+      for (const observation of [chat, voice, live!]) expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply']);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
         const inbox = world.daily.vault.files.get('Personal/Personal tasks.md')!.content;
         expect(inbox).toMatch(/- \[x\] Call the dentist/u);
         expect(inbox).toContain('- [ ] Pay rent');
+        expect(world.store.toolCalls.filter(call => call.tool === 'vault_task_complete')).toHaveLength(1);
         expect(world.piTurnLogs().map(record => record.channel)).toEqual(world === chatWorld ? ['chat', 'chat', 'chat'] : ['voice', 'voice', 'voice']);
       }
       expectParity(rows);
-    }, 120_000);
+      expectParity(liveRows!, ['voice', 'live']);
+    }, 150_000);
 
     it('S4 Workouts: log a bench press, then ask what was lifted last week', async () => {
       const { rows, chat, chatWorld, voiceWorld } = await runBoth({
