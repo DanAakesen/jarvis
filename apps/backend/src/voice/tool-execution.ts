@@ -111,9 +111,10 @@ function heldAfter(
   if (!use) return previous;
   const { windowId, document } = use;
   if (!windowId) return undefined;
-  if (!acted && previous?.use.windowId === windowId &&
-      JSON.stringify(previous.use.document) === JSON.stringify(document)) return previous;
-  return { use: { windowId, ...(document ? { document } : {}) }, at: now };
+  const kept = !acted && previous?.use.windowId === windowId ? previous : undefined;
+  if (kept && JSON.stringify(kept.use.document) === JSON.stringify(document)) return kept;
+  // Only now seeing which tab or document the held window shows narrows the hold without restarting its time.
+  return { use: { windowId, ...(document ? { document } : {}) }, at: kept && !kept.use.document ? kept.at : now };
 }
 
 // Whether a request has a say over the window: it changed it, or its PC call proved there is none.
@@ -347,7 +348,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         const waiting = window && { use: window.use, at: now };
         remember(now, waiting, setsWindow(previous?.window, waiting, use));
       } else if (claims) {
-        const referredAt = (held?.acted ? undefined : previous?.referredAt) ?? (window ? now : undefined);
+        const referredAt = (held?.acted ? undefined : previous?.referredAt) ?? (window?.at === now ? now : undefined);
         remember(referredAt, window, true);
       }
       return output({

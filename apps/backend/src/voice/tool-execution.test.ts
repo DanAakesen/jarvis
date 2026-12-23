@@ -552,6 +552,31 @@ describe('Voice tool execution boundary', () => {
     expect(say.windows).toEqual(['notepad', 'notepad', 'notepad', undefined, 'notepad', 'notepad', 'notepad']);
   });
 
+  it('narrows a held window to the tab a refused call saw, without restarting its time or making a follow-up', async () => {
+    let now = 0;
+    const fx = fixture({ voiceScope: 'windows' });
+    fx.host.clock = { now: () => now } as VoiceToolHost['clock'];
+    const say = conversation(fx);
+    const tab = { windowId: 'chrome', document: { tabId: 'tab-1', url: 'https://example.com/' } };
+
+    // A confirmed open names a window and no tab, and its turn then failed.
+    await say.ask((pc) => { pc.acted = true; uses('chrome')(pc); return { ...okTurn, outcome: 'failed' }; });
+    now = 100_000;
+    // As a refused pc_act does once its run has seen the tab.
+    vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
+      pcTurn.getStore()!.used = { ...tab };
+      return { terminalStatus: 'refused', reply: 'Not in front.' } as never;
+    });
+    await say.say(VOICE_TOOL_CONTROL_WINDOWS, {}).done;
+    expect(await say.control(completed)).toBe(false);
+    await say.ask();
+    expect(fx.piRuns.at(-1)!.pcTurn!.target).toEqual({ ...tab, carried: true });
+    now = followUpWindowMs + 1;
+    await say.ask();
+
+    expect(say.windows).toEqual([undefined, 'chrome', undefined]);
+  });
+
   it('forgets the window when access is revoked, keeps it held after PI fails, and never gives it to another computer or session', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     const say = conversation(fx);
