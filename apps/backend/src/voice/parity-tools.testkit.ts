@@ -68,6 +68,8 @@ function createFakeVault(today: string): { vault: FakeVault; client: unknown; in
 
 export interface FakeGym {
   readonly lifts: Array<Record<string, unknown>>;
+  /** Every lift store create and history read, counted before the store dedupes. */
+  readonly calls: Array<'create' | 'read'>;
 }
 
 function createFakeGym(): { gym: FakeGym; access: Parameters<typeof gymTools>[0] } {
@@ -76,11 +78,14 @@ function createFakeGym(): { gym: FakeGym; access: Parameters<typeof gymTools>[0]
     { id: '00000000-0000-4000-8000-0000000000a2', exerciseName: 'Deadlift', weightKg: 120, reps: 3, sets: 1, performedAt: '2026-11-17T17:30:00.000Z', deletedAt: null, updatedAt: '2026-11-17T17:30:00.000Z', revision: 1, workoutId: null, vault: 'synced', idempotencyKey: 'seed-2' },
   ];
   const present = (entry: Record<string, unknown>) => Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'idempotencyKey'));
+  const calls: FakeGym['calls'] = [];
   const store = {
     async history({ limit }: { limit: number }) {
+      calls.push('read');
       return { items: [...lifts].sort((a, b) => String(b.performedAt).localeCompare(String(a.performedAt))).slice(0, limit).map(present), next: null };
     },
     async create(value: Record<string, unknown>) {
+      calls.push('create');
       const existing = lifts.find(entry => entry.idempotencyKey === value.idempotencyKey);
       if (existing) return { entry: present(existing), replayed: true };
       const entry = {
@@ -94,10 +99,14 @@ function createFakeGym(): { gym: FakeGym; access: Parameters<typeof gymTools>[0]
     async update() { return null; },
     async delete() { return null; },
   };
-  return { gym: { lifts }, access: { lifts: () => store, workouts: () => ({ ...store, history: async () => ({ items: [] }) }) } as never };
+  return { gym: { lifts, calls }, access: { lifts: () => store, workouts: () => ({ ...store, history: async () => ({ items: [] }) }) } as never };
 }
 
-export interface FactoryFixture { readonly issues: Array<{ title: string; body: string; executor: string; ownerMessage: string }> }
+export interface FactoryFixture {
+  readonly issues: Array<{ title: string; body: string; executor: string; ownerMessage: string }>;
+  /** Every status read and issue request, counted before `create_issue` dedupes. */
+  readonly calls: Array<'status' | 'issue'>;
+}
 export interface Nutrition {
   readonly store: FakeNutrition;
   /** The operation of every `health_food_review` handler run; the tool audit redacts a sensitive tool's arguments. */
@@ -127,7 +136,7 @@ function createNutrition(owner: string): { nutrition: Nutrition; tools: JarvisTo
 }
 
 function fixtureTools(): { tools: JarvisTool[]; factory: FactoryFixture } {
-  const factory: FactoryFixture = { issues: [] };
+  const factory: FactoryFixture = { issues: [], calls: [] };
   const owner = async (request: Parameters<JarvisTool['execute']>[1], signal: AbortSignal) => {
     const message = await readAttachedOwnerMessage(request, signal);
     if (!message) throw new ToolRefusal('A verified Dan message is required for this change.');
@@ -140,12 +149,15 @@ function fixtureTools(): { tools: JarvisTool[]; factory: FactoryFixture } {
       inputSchema: { type: 'object', properties: { query: { type: 'string', minLength: 1, maxLength: 100 }, project: { type: 'string', maxLength: 80 } }, additionalProperties: false },
       execution: { defaultEffect: 'read' },
       readout: workStatusReadout,
-      execute: async () => ({
-        verdict: 'in_progress', project: { id: '1', name: 'Jarvis', repo: 'DanAakesen/jarvis' }, issue: null,
-        tasks: [{ id: '412', issueNumber: null, title: 'Keep chat and voice behaving the same', state: 'Running', activity: null, attemptCount: 1, linked: false }],
-        pullRequests: [{ number: 2004, url: 'https://github.com/DanAakesen/jarvis/pull/2004', state: 'merged', draft: false, merged: true, checks: 'passed', mergeSha: 'a'.repeat(40) }],
-        deployments: [{ sha: 'a'.repeat(40), status: 'pending', source: 'release', url: null }], warnings: [], partial: false,
-      }),
+      execute: async () => {
+        factory.calls.push('status');
+        return {
+          verdict: 'in_progress', project: { id: '1', name: 'Jarvis', repo: 'DanAakesen/jarvis' }, issue: null,
+          tasks: [{ id: '412', issueNumber: null, title: 'Keep chat and voice behaving the same', state: 'Running', activity: null, attemptCount: 1, linked: false }],
+          pullRequests: [{ number: 2004, url: 'https://github.com/DanAakesen/jarvis/pull/2004', state: 'merged', draft: false, merged: true, checks: 'passed', mergeSha: 'a'.repeat(40) }],
+          deployments: [{ sha: 'a'.repeat(40), status: 'pending', source: 'release', url: null }], warnings: [], partial: false,
+        };
+      },
     },
     {
       name: 'create_issue',
@@ -156,6 +168,7 @@ function fixtureTools(): { tools: JarvisTool[]; factory: FactoryFixture } {
       },
       execution: { defaultEffect: 'action' },
       execute: async (input, request, signal) => {
+        factory.calls.push('issue');
         const source = await owner(request, signal);
         const { title, body, executor } = input as { title: string; body: string; executor?: string };
         if (!factory.issues.some(issue => issue.ownerMessage === source.id && issue.title === title)) {

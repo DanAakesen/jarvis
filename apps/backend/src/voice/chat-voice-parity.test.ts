@@ -313,6 +313,9 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(inbox).toMatch(/- \[x\] Call the dentist/u);
         expect(inbox).toContain('- [ ] Pay rent');
         expect(world.store.toolCalls.filter(call => call.tool === 'vault_task_complete')).toHaveLength(1);
+        expect(executed(world)).toEqual(['vault_task_create:ok', 'vault_search:ok', 'vault_task_complete:ok', 'vault_search:ok']);
+        // One write creates the task and one completes it.
+        expect(world.daily.vault.writes.map(write => write.path)).toEqual(['Personal/Personal tasks.md', 'Personal/Personal tasks.md']);
         expect(world.piTurnLogs().map(record => record.channel)).toEqual(world === chatWorld ? ['chat', 'chat', 'chat'] : ['voice', 'voice', 'voice']);
       }
       expectParity(rows);
@@ -1672,6 +1675,9 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
     for (const world of [chatWorld, voiceWorld, liveWorld!]) {
       expect(world.daily.factory.issues).toHaveLength(1);
       expect(world.daily.gym.lifts.filter(entry => entry.exerciseName === 'Bench press')).toHaveLength(1);
+      expect(executed(world)).toEqual(['get_work_status:ok', 'create_issue:ok', 'gym_lifts:ok', 'gym_lifts:ok']);
+      expect(world.daily.factory.calls).toEqual(['status', 'issue']);
+      expect(world.daily.gym.calls).toEqual(['create', 'read']);
     }
     expectParity(rows);
     expectParity(liveRows!, ['voice', 'live']);
