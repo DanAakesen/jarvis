@@ -6867,7 +6867,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>;
       const openApp = (messageId: string) => tool(messageId, 'pc_open', { target: 'app', value: 'spotify' });
-      const openNotes = (messageId: string) => tool(messageId, 'workspace_command', { commandId: `notes-${randomUUID()}`, operation: 'navigate', page: 'notes' });
+      const openNotes = (messageId: string, target?: 'desktop' | 'all') => tool(messageId, 'workspace_command',
+        { commandId: `notes-${randomUUID()}`, operation: 'navigate', page: 'notes', ...(target ? { target } : {}) });
       const pcCommands = () => pcFrames.flatMap(frame => frame.event === 'pc-command' ? [frame.data.command] : []);
       await trial.device.waitFor(() => trial.device.typed.view().ready, 'typed ready');
       return {
@@ -6896,9 +6897,10 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       call.resumeProactive();
       await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
       const run = call.provider.runs[0]!;
-      expect(isWindowsScopeUnboundForMessage(ownerId, run.messageId)).toBe(true);
-      expect((await call.openApp(run.messageId)).outcome).not.toBe('ok');
-      expect((await call.openNotes(run.messageId)).outcome).not.toBe('ok');
+      expect((await call.openApp(run.messageId)).outcome).toBe('refused');
+      for (const target of [undefined, 'desktop', 'all'] as const) {
+        expect((await call.openNotes(run.messageId, target)).outcome).toBe('refused');
+      }
       expect(call.pcCommands()).toEqual([]);
       expect(call.commands).toEqual([]);
       run.finish('I could not open it on your PC.');
@@ -6914,8 +6916,10 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(await call.openApp(run.messageId)).toMatchObject({ outcome: 'ok' });
       expect(call.pcCommands()).toEqual(['open_app']);
       await interrupt(call);
-      expect((await call.openApp(run.messageId)).outcome).not.toBe('ok');
-      expect((await call.openNotes(run.messageId)).outcome).not.toBe('ok');
+      expect((await call.openApp(run.messageId)).outcome).toBe('refused');
+      for (const target of [undefined, 'desktop', 'all'] as const) {
+        expect((await call.openNotes(run.messageId, target)).outcome).toBe('refused');
+      }
       expect(call.pcCommands()).toEqual(['open_app']);
       expect(call.commands).toEqual([]);
       run.finish('Spotify is open.');

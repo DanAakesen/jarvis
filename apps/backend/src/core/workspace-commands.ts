@@ -832,6 +832,11 @@ export class WorkspaceCommandBroker {
     ) {
       assertWindowsActionsAllowed(ownerId);
       if ((command.target ?? 'active') === 'active' && recipientsOnly !== 'browsers') assertImplicitWindowsTargetAllowed(ownerId);
+      // A turn that lost its Windows access reaches no Windows app, also not one picked by naming the desktop or every device.
+      const turn = windowsTurn.getStore();
+      if (recipientsOnly !== 'browsers' && turn?.ownerId === ownerId && turn.held?.() === false) {
+        throw new ToolRefusal('Windows access for this request ended, so nothing was sent.');
+      }
     }
     if (signal.aborted) throw new WorkspaceDispatchError('not_sent', 'cancelled_before_send', 'Workspace command was cancelled before delivery.');
     const ownerConnections = this.connections.get(ownerId);

@@ -303,11 +303,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       if (!run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);
-      // Access lost while preparing leaves a Windows turn unbound: Jarvis still answers, with no screen or device authority.
+      // Access lost while preparing: Jarvis still answers, with no screen or owner authority. The turn keeps the lost origin,
+      // so every Windows action is refused as it is when access ends during the run.
       const windowsOrigin = dispatchOrigin?.held?.() === false ? undefined : dispatchOrigin;
       const visualContext = dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
       const screenNote = windowsOrigin ? app.workspaceCommands.windowsScreen(windowsOrigin) : undefined;
-      const turnOrigin = voiceTurnOrigin(host, { windowsOrigin, carPlay: request.carPlay });
+      const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
       run.dispatched();
       piRunStarted = true;
       const result = await piTurns.run({
