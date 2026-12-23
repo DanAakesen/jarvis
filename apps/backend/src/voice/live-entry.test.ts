@@ -7358,23 +7358,22 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(provider.runs).toHaveLength(2);
     });
 
+    const typesQuoted: PcActPlanner = { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
+      ? { operation: 'done', confidence: 1 }
+      : goal.startsWith('Scroll')
+        ? { operation: 'scroll_down', targetIndex: 1, confidence: 1 }
+        : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } };
+    const opensSpotifyOrActs: NonNullable<NonNullable<CallOptions>['reflexClassifier']> = {
+      classify: async (text, targets) => {
+        const opening = text.startsWith('Open Spotify');
+        const found = targets.find(({ choice }) => choice === (opening ? 'pc_app_open' : 'pc_app_act'));
+        return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+          target: found ? { ...found, arguments: { ...found.arguments, ...(opening ? { value: 'Spotify' } : { goal: text }) } } : null };
+      },
+    };
     /** A call in which PI has just typed "milk" into the Chrome tab in front, for Dan's next spoken words. */
     const typedMilkInChrome = async () => {
-      const { pc, provider, device, say, outputs, receipt, tool } = await spokenPcCall(
-        { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
-          ? { operation: 'done', confidence: 1 }
-          : goal.startsWith('Scroll')
-            ? { operation: 'scroll_down', targetIndex: 1, confidence: 1 }
-            : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
-        {
-          classify: async (text, targets) => {
-            const opening = text.startsWith('Open Spotify');
-            const found = targets.find(({ choice }) => choice === (opening ? 'pc_app_open' : 'pc_app_act'));
-            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
-              target: found ? { ...found, arguments: { ...found.arguments, ...(opening ? { value: 'Spotify' } : { goal: text }) } } : null };
-          },
-        },
-      );
+      const { pc, provider, device, say, outputs, receipt, tool } = await spokenPcCall(typesQuoted, opensSpotifyOrActs);
 
       say(1, 1_000, 'Open Chrome and type "milk" into the search bar.');
       await until(() => provider.runs.length === 1, 'the first PI turn');
@@ -7508,6 +7507,89 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         expect(scrolls()).toHaveLength(1);
         expect(pc.typed).toEqual(['milk']);
       });
+
+    /** A call in which PI has just opened a page in Chrome on a PC that showed no window for it. */
+    const openedPage = async (names: 'the tab' | 'nothing') => {
+      const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(typesQuoted, opensSpotifyOrActs);
+      const fake = pc as unknown as { execute: (command: string, args: Record<string, unknown>) => Record<string, unknown> };
+      const execute = fake.execute.bind(pc);
+      fake.execute = (command, args) => {
+        const result = execute(command, args);
+        return command === 'open_url'
+          ? { ...result, tab: names === 'the tab' ? pc.tabs.find(tab => tab.focused)!.id : 'unknown' } : result;
+      };
+      let turn = 0;
+      /** Speaks to PI, which does `tools`, and waits for its answer. */
+      const askPi = async (words: string, tools: (run: (typeof provider.runs)[number]) => Promise<void>) => {
+        const [runs, answers] = [provider.runs.length, outputs().length];
+        say(++turn, turn * 4_000, words);
+        await until(() => provider.runs.length === runs + 1, 'the PI turn');
+        await tools(provider.runs[runs]!);
+        provider.runs[runs]!.finish('Done.');
+        await until(() => outputs().length === answers + 1, 'the answer');
+      };
+      const open = (words: string, payload: object) =>
+        askPi(words, async run => { await tool(run, 'pc_open', payload); });
+      await open('Open the example page.', { target: 'url', value: 'https://example.org/' });
+      const opened = pc.tabs.at(-1)!.id;
+      const switchTo = (id: string) => { pc.tabs.forEach(tab => { tab.focused = tab.id === id; }); };
+      const follow = 'Now type "eggs" there too.';
+      /** The follow-up on one route, with the target it was held to and whether it typed. */
+      const typeEggs = async (by: string, outcome: 'refused' | 'ok', target: object) => {
+        if (by === 'PI') {
+          return askPi(follow, async run => {
+            expect(run.pcTurn).toEqual({ target });
+            expect(await tool(run, 'pc_act', { goal: 'Type "eggs" into the search bar' })).toMatchObject({ outcome });
+          });
+        }
+        const answers = outputs().length;
+        say(++turn, turn * 4_000, follow, 'control_windows');
+        await until(() => outputs().length === answers + 1, 'the command receipt');
+        expect(receipt(answers)).toMatchObject({ status: outcome === 'ok' ? 'completed' : 'refused' });
+      };
+      return { pc, provider, say, outputs, tool, opened, switchTo, open, typeEggs };
+    };
+
+    it.each(['PI', 'the quick control'])(
+      'types a follow-up %s handles only into the page opened without a window, not a tab Dan switched to', async (by) => {
+        const { pc, opened, switchTo, typeEggs } = await openedPage('the tab');
+        const held = { document: { tabId: opened }, carried: true };
+        switchTo('tab-101');
+
+        await typeEggs(by, 'refused', held);
+        expect(pc.typed).toEqual([]);
+        switchTo(opened);
+        await typeEggs(by, 'ok', held);
+        expect(pc.typed).toEqual(['eggs']);
+      });
+
+    it.each(['PI', 'the quick control'])(
+      'types nothing through %s after a page open that named no tab or window, until Dan opens an app', async (by) => {
+        const { pc, opened, open, typeEggs } = await openedPage('nothing');
+
+        await typeEggs(by, 'refused', { document: { unverified: true }, carried: true });
+        expect(pc.typed).toEqual([]);
+        await open('Open Chrome.', { target: 'app', value: 'Google Chrome' });
+        await typeEggs(by, 'ok', { windowId: expect.any(String), document: { tabId: opened, url: 'https://example.org/' }, carried: true });
+        expect(pc.typed).toEqual(['eggs']);
+      });
+
+    it('keeps a follow-up queued behind a busy turn on the opened page, not the app a faster command opens', async () => {
+      const { pc, provider, say, outputs, tool, opened } = await openedPage('the tab');
+      say(2, 8_000, 'What is new today?');
+      await until(() => provider.runs.length === 2, 'the busy turn');
+      say(3, 12_000, 'Now type "eggs" there too.');
+      say(4, 16_000, 'Open Spotify.', 'control_windows');
+      await until(() => outputs().length === 2, 'the faster command');
+      provider.runs[1]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 3, 'the waiting follow-up');
+
+      expect(provider.runs[2]!.pcTurn).toEqual({ target: { document: { tabId: opened }, carried: true } });
+      expect(await tool(provider.runs[2]!, 'pc_act', { goal: 'Type "eggs" into the search bar' }))
+        .toMatchObject({ outcome: 'refused' });
+      expect(pc.typed).toEqual([]);
+      provider.runs[2]!.finish('Spotify was opened meanwhile.');
+    });
 
     it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {
       const commands: Array<Record<string, unknown>> = [];

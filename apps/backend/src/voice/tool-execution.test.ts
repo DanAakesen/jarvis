@@ -459,6 +459,69 @@ describe('Voice tool execution boundary', () => {
     expect(say.windows).toEqual([undefined, undefined, 'notepad', 'notepad', 'notepad', undefined, undefined]);
   });
 
+  // As pc_open does for a page Chrome had shown no window for: it names the tab, or says it cannot.
+  const openedTab = (document: { tabId: string } | { unverified: true }) => (pc: NonNullable<PiVoiceTurn['pcTurn']>) => {
+    pc.used = { document };
+    pc.target = 'tabId' in document ? { document } : { unconfirmed: true, held: { document } };
+    pc.acted = true;
+    return okTurn;
+  };
+
+  it.each([
+    { name: 'the tab', document: { tabId: 'tab-1' } },
+    { name: 'the unverified document', document: { unverified: true as const } },
+  ])('holds PI and quick follow-ups to $name a page open named without a window', async ({ document }) => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+    const held = { document, carried: true };
+
+    await say.control(completed, 'notepad');
+    await say.ask(openedTab(document));
+    await say.ask();
+    expect(fx.piRuns.at(-1)!.pcTurn!.target).toEqual(held);
+
+    let quick: unknown;
+    vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
+      quick = pcTurn.getStore()!.target;
+      return completed as never;
+    });
+    await say.say(VOICE_TOOL_CONTROL_WINDOWS, {}).done;
+    expect(quick).toEqual(held);
+  });
+
+  it('holds what a quick command opened without naming a window, not the window before it', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+    await say.control(completed, 'notepad');
+    // As opening an app does when it stays in the background and Windows showed no window of it.
+    vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
+      pcUsedWindow.getStore()!.document = { unverified: true };
+      return { terminalStatus: 'unverified', reply: 'Not in front.' } as never;
+    });
+    await say.say(VOICE_TOOL_CONTROL_WINDOWS, {}).done;
+    await say.ask();
+
+    expect(fx.piRuns.at(-1)!.pcTurn!.target).toEqual({ document: { unverified: true }, carried: true });
+  });
+
+  it('does not restart the time of a held tab when a look first shows its window', async () => {
+    let now = 0;
+    const fx = fixture({ voiceScope: 'windows' });
+    fx.host.clock = { now: () => now } as VoiceToolHost['clock'];
+    const say = conversation(fx);
+    const document = { tabId: 'tab-1' };
+
+    await say.ask(openedTab(document));
+    now = followUpWindowMs - 1;
+    await say.ask((pc) => { pc.used = { windowId: 'chrome', document }; return okTurn; });
+    await say.ask();
+    expect(fx.piRuns.at(-1)!.pcTurn!.target).toEqual({ windowId: 'chrome', document, carried: true });
+
+    now = followUpWindowMs + 1;
+    await say.ask();
+    expect(fx.piRuns.at(-1)!.pcTurn).toEqual({});
+  });
+
   it('gives an ordinary ask_jarvis turn a PC turn, and carries what its latest PC call proved until one proves none', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     const say = conversation(fx);
@@ -691,6 +754,21 @@ describe('Voice tool execution boundary', () => {
       await say.ask();
 
       expect(say.windows).toEqual(['notepad', 'notepad', 'spotify']);
+    });
+
+    it('keeps a waiting follow-up on the tab it was said over when a later command opens an app', async () => {
+      const { fx, say } = setup();
+      const document = { tabId: 'tab-1' };
+      await say.ask((pc) => { pc.used = { document }; pc.target = { document }; pc.acted = true; return okTurn; });
+      const finish = await busy(say);
+      const waiting = say.say(VOICE_TOOL_ASK_JARVIS, {});
+      await say.control(completed, 'spotify');
+      await finish();
+      await waiting.done;
+      await say.ask();
+
+      expect(fx.piRuns[2]!.pcTurn!.target).toEqual({ document, carried: true });
+      expect(say.windows.at(-1)).toBe('spotify');
     });
 
     it.each([

@@ -3,7 +3,9 @@ import type { BackendModule } from '../modules.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { VisualContext } from '../core/visual-context.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer, type WindowsVoiceFastPathOptions } from '../core/reflex.js';
-import { pcTurn as pcTurnScope, pcUsedWindow, type PcTurn, type PcWindowUse } from '../pc/pc-tools.js';
+import {
+  pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcTurn, type PcWindowUse,
+} from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { IphoneVoiceVision } from './iphone-vision.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
@@ -88,9 +90,14 @@ export const followUpWindowMs = 2 * 60_000;
 /** A PI turn on Dan's PC, and the turn its PC tools write what they are on to. */
 type PiPcRun = { readonly order: number; readonly sessionId: string; readonly clientId: string; readonly pcTurn: PcTurn };
 
-/** The window, with its tab or document, that a follow-up's PC input is held to, and since when. */
+// A tab an open named before Chrome showed a window is held without one; `unverified` lets no input through.
+type HeldUse =
+  | { readonly windowId: string; readonly document?: PcDocument }
+  | { readonly windowId?: undefined; readonly document: PcDocument };
+
+/** The window with its tab or document, or the tab alone, that a follow-up's PC input is held to, and since when. */
 type HeldWindow = {
-  readonly use: PcWindowUse & { readonly windowId: string };
+  readonly use: HeldUse;
   readonly at: number;
   /** A clarification already restarted the time, so the next one does not. */
   readonly asked?: true;
@@ -127,6 +134,10 @@ const controlOf = (
 ): LastControl | undefined => referredAt === undefined && !window ? undefined
   : { sessionId, clientId, ...(referredAt === undefined ? {} : { referredAt }), ...(window ? { window } : {}) };
 
+// Unset when a PC call left the request on nothing.
+const heldUse = ({ windowId, document }: PcWindowUse): HeldUse | undefined =>
+  windowId ? { windowId, ...(document ? { document } : {}) } : document ? { document } : undefined;
+
 // `use` is what the latest PC call left the request on, unset when none ran; a window and its tab or document are only
 // ever replaced together. Only confirmed input or another window, tab or document renews the time, so refusals, looking
 // and unrelated requests never keep an old window held for longer.
@@ -134,18 +145,21 @@ function heldAfter(
   previous: HeldWindow | undefined, use: PcWindowUse | undefined, acted: boolean, now: number,
 ): HeldWindow | undefined {
   if (!use) return previous;
-  const { windowId, document } = use;
-  if (!windowId) return undefined;
-  const kept = !acted && previous?.use.windowId === windowId ? previous : undefined;
-  if (kept && JSON.stringify(kept.use.document) === JSON.stringify(document)) return kept;
-  // Only now seeing which tab or document the held window shows narrows the hold without restarting its time.
-  const narrowed = { windowId, ...(document ? { document } : {}) };
-  return kept && !kept.use.document ? { ...kept, use: narrowed } : { use: narrowed, at: now };
+  const next = heldUse(use);
+  if (!next) return undefined;
+  const same = previous && (previous.use.windowId
+    ? previous.use.windowId === next.windowId
+    : JSON.stringify(previous.use.document) === JSON.stringify(next.document));
+  const kept = !acted && same ? previous : undefined;
+  if (kept && JSON.stringify(kept.use) === JSON.stringify(next)) return kept;
+  // Only now seeing which tab or document the held window shows, or which window shows the held tab, narrows the hold
+  // without restarting its time.
+  return kept && (!kept.use.document || !kept.use.windowId) ? { ...kept, use: next } : { use: next, at: now };
 }
 
 // Whether a request has a say over the window: it changed it, or its PC call proved there is none.
 const setsWindow = (before: HeldWindow | undefined, after: HeldWindow | undefined, use: PcWindowUse | undefined): boolean =>
-  after !== before || (use !== undefined && !use.windowId);
+  after !== before || (use !== undefined && !heldUse(use));
 
 /** What a follow-up's PC input is held to, whether PI or the direct control performs it. */
 const heldTo = (previous: LastControl | undefined): PcTurn | undefined =>
@@ -382,11 +396,11 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
       if (uncertainEffect) touch(order);
       const now = clock.now();
-      const use = held?.used ?? (used.windowId ? used : undefined);
+      const use = held?.used ?? (heldUse(used) ? used : undefined);
       const window = heldAfter(previous?.window, use, held?.acted === true, now);
       const claims = setsWindow(previous?.window, window, use);
       // A command that finished or may have typed on a window also speaks for it, although it stayed the same.
-      const confirms = claims || use?.windowId !== undefined;
+      const confirms = claims || (use !== undefined && heldUse(use) !== undefined);
       const remember = (referredAt: number | undefined, next: HeldWindow | undefined, claimsWindow: boolean): void =>
         rememberControl(order, request.sessionId, clientId, referredAt, next, claimsWindow);
       if (!run.isCurrent()) {
