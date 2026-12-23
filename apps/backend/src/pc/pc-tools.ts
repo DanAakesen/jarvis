@@ -11,6 +11,7 @@ import {
   type DesktopPcChannel, type DesktopPcStatus,
 } from '../core/desktop-pc.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
+import { currentConfirmationTurn } from '../core/owner-interactions.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { windowsTurn, windowsUnboundTurn } from '../core/windows-origin.js';
 import { listReadout } from '../core/list-readout.js';
@@ -39,6 +40,12 @@ const controlActions = new Set<PcCommand['name']>([
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
 const captureNotFound = 'The foreground Windows window is unavailable.';
+const unconfirmedOpen = 'The app or window this request opened was not confirmed in front, so nothing was clicked or typed. Open or switch to it with pc_open first.';
+const openedWindowMoved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
+const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
+const maxTurnTargets = 100;
+/** Where pc_open said follow-on input of the same turn may go. */
+type TurnTarget = { windowId: string } | { application: 'chrome' } | { unconfirmed: true };
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -401,6 +408,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       return tool.execute(input, request, signal);
     },
   });
+  const targets = createTurnTargets();
+  const open = async (input: unknown, signal: AbortSignal, logger: PcTimingLogger) => {
+    // Until this open is confirmed, follow-on input must not fall back to whatever is in front.
+    targets.set({ unconfirmed: true });
+    const result = await runPcOpen(pc, input, signal, logger);
+    targets.set(openedTarget(input, result));
+    return result;
+  };
   return {
     id: 'pc',
     pc,
@@ -422,7 +437,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           additionalProperties: false,
         },
         sensitive: true,
-        execute: (input, request, signal) => runPcOpen(pc, input, signal, request.log),
+        execute: (input, request, signal) => open(input, signal, request.log),
       },
       {
         name: 'pc_close',
@@ -608,15 +623,17 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         reflexSafe: true,
         sensitive: true,
         execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
+          const target = targets.get();
+          if (target && 'unconfirmed' in target) throw new ToolRefusal(unconfirmedOpen);
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
-          const guarded = guardedPcActBridge(pc, request.log);
+          const guarded = guardedPcActBridge(pc, request.log, target);
           return runPcAct(input, request, signal, {
             ...guarded,
             capture: async (commandSignal) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
-              const result = await pc.execute({ name: 'window_capture', arguments: {} }, commandSignal, request.log);
+              const result = await guarded.captureWindow(commandSignal);
               try {
                 await guarded.checkWindow(commandSignal, 'uia_snapshot');
                 return result;
@@ -674,7 +691,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         },
         sensitive: true,
         execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) =>
-          runCodexPrompt(pc, input, request, signal, options),
+          runCodexPrompt(pc, open, input, request, signal, options),
       }] : []),
     ] as BackendModule['tools']).map(bound),
     registerRoutes: async (app) => {
@@ -789,9 +806,11 @@ async function readWindowsObservation(
 function guardedPcActBridge(
   pc: PcDispatcher,
   logger: PcTimingLogger,
-  codexWindowId?: string,
+  target?: Exclude<TurnTarget, { unconfirmed: true }>,
+  moved = openedWindowMoved,
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
+  captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
 } {
   let observedApplication: string | undefined;
   const windowTitle = async (signal: AbortSignal) => {
@@ -799,14 +818,20 @@ function guardedPcActBridge(
     if (typeof result.title !== 'string') throw new ToolRefusal('The foreground Windows window cannot be verified.');
     return result.title;
   };
-  // A bound read is refused once another window takes the front, so the prompt cannot follow it there.
-  const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) =>
-    readWindowsObservation(pc, source, signal, logger, codexWindowId).catch((error: unknown) => {
-      if (codexWindowId && error instanceof ToolRefusal &&
-          (error.message === observationNotFound || error.message === captureNotFound))
-        throw new ToolRefusal('Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.');
-      throw error;
-    });
+  // A bound read is refused once another window takes the front, so input cannot follow it there.
+  const windowId = target && 'windowId' in target ? target.windowId : undefined;
+  const refuseMoved = (error: unknown): never => {
+    if (windowId && error instanceof ToolRefusal &&
+        (error.message === observationNotFound || error.message === captureNotFound))
+      throw new ToolRefusal(moved);
+    throw error;
+  };
+  const read = async (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) => {
+    const current = await readWindowsObservation(pc, source, signal, logger, windowId).catch(refuseMoved);
+    if (target && 'application' in target && current.application !== target.application)
+      throw new ToolRefusal(moved);
+    return current;
+  };
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
     const current = await read(source, signal);
@@ -816,6 +841,8 @@ function guardedPcActBridge(
   return {
     windowTitle,
     checkWindow,
+    captureWindow: (signal) => pc.execute(
+      { name: 'window_capture', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
     observe: async (signal) => {
       const result = await read('uia_snapshot', signal);
       observedApplication = result.application;
@@ -1023,8 +1050,34 @@ async function runPcOpen(
   return pc.execute(command, signal, logger);
 }
 
+function createTurnTargets() {
+  const targets = new Map<string, TurnTarget>();
+  return {
+    get: (): TurnTarget | undefined => {
+      const turn = currentConfirmationTurn();
+      return turn ? targets.get(turn) : undefined;
+    },
+    set: (target: TurnTarget | undefined): void => {
+      const turn = currentConfirmationTurn();
+      if (!turn) return;
+      targets.delete(turn);
+      if (target) targets.set(turn, target);
+      if (targets.size > maxTurnTargets) targets.delete(targets.keys().next().value!);
+    },
+  };
+}
+
+function openedTarget(input: unknown, result: Record<string, unknown>): TurnTarget | undefined {
+  // A window id is safe even when the open is unconfirmed: the PC only reads that window while it is in front.
+  if (isWindowId(result.windowId)) return { windowId: result.windowId };
+  if (result.inFront === false || result.verified === false) return { unconfirmed: true };
+  // The PC names no window for a page and does not confirm Chrome is in front.
+  return isRecord(input) && input.target === 'url' ? { application: 'chrome' } : undefined;
+}
+
 async function runCodexPrompt(
   pc: PcDispatcher,
+  open: (input: unknown, signal: AbortSignal, logger: PcTimingLogger) => Promise<Record<string, unknown>>,
   input: unknown,
   request: FastifyRequest,
   signal: AbortSignal,
@@ -1043,7 +1096,7 @@ async function runCodexPrompt(
 
   let opened: Record<string, unknown>;
   try {
-    opened = await runPcOpen(pc, { target: 'app', value: 'Codex' }, signal, request.log);
+    opened = await open({ target: 'app', value: 'Codex' }, signal, request.log);
   } catch (error) {
     if (error instanceof ToolRefusal && error.message === 'No installed app matched that name; nothing was launched.') {
       throw new ToolRefusal('The Codex desktop app is not installed or could not be found; no prompt was entered.');
@@ -1054,7 +1107,8 @@ async function runCodexPrompt(
   if (opened.inFront === false) throw new ToolRefusal('Codex did not come to the front; no prompt was entered.');
 
   const completedActions = new Set<PcActOperation>();
-  const bridge = guardedPcActBridge(pc, request.log, isWindowId(opened.windowId) ? opened.windowId : undefined);
+  const bridge = guardedPcActBridge(pc, request.log,
+    isWindowId(opened.windowId) ? { windowId: opened.windowId } : undefined, codexMoved);
   const result = await runPcAct({ goal }, request, signal, bridge, {
     planner: options.pcActPlanner!,
     confirmOverwrites: false,

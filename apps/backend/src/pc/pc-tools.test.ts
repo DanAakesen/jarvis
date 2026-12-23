@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { DesktopPcChannel, type DesktopPcFrame, type PcCapability } from '../core/desktop-pc.js';
+import { withConfirmationTurn } from '../core/owner-interactions.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { createPcModule, PcDispatcher, type LegacyPcHost } from './pc-tools.js';
 
@@ -28,6 +29,10 @@ async function rejection(promise: Promise<unknown>): Promise<Error> {
   try { await promise; } catch (error) { return error as Error; }
   throw new Error('The command did not fail');
 }
+
+const owner = '11111111-2222-4333-8444-555555555555';
+const request = { log: logger, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
+const commands = (frames: DesktopPcFrame[]) => frames.flatMap((frame) => frame.event === 'pc-command' ? [frame.data.command] : []);
 
 describe('where a PC command goes', () => {
   it('goes to the desktop app for what it serves, to the older tray app for the rest, and is refused the same way when neither is there', async () => {
@@ -150,15 +155,11 @@ describe('window identity', () => {
 });
 
 describe('codex_prompt', () => {
-  const owner = '11111111-2222-4333-8444-555555555555';
-  const request = { log: logger, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
-
   function setup(planner: { decide: () => Promise<unknown> } = { decide: async () => { throw new Error('unused'); } }) {
     const app = desktopApp(['apps', 'windows']);
     const module = createPcModule({ desktop: app.channel, pcActPlanner: planner as never });
     return { codex: module.tools.find((tool) => tool.name === 'codex_prompt')!, app };
   }
-  const commands = (frames: DesktopPcFrame[]) => frames.flatMap((frame) => frame.event === 'pc-command' ? [frame.data.command] : []);
 
   it('refuses a prompt the PC goal rules refuse before it opens Codex', async () => {
     const { codex, app } = setup();
@@ -211,5 +212,109 @@ describe('codex_prompt', () => {
     app.answer({ type: 'error', error: 'not_found' });
     expect((await running).message).toBe('Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.');
     expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot', 'window_capture']);
+  });
+});
+
+describe('follow-on input of the same request', () => {
+  const moved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
+  const goal = { goal: 'Type "milk" into the note' };
+  const notepad = { target: 'app', value: 'Notepad' };
+  const noteField = () => ({ snapshotId: randomUUID(), application: 'Notepad', elements: [{ index: 0, role: 'edit', name: 'Note' }] });
+
+  function setup() {
+    const app = desktopApp(['apps', 'windows', 'chrome']);
+    const module = createPcModule({
+      desktop: app.channel,
+      pcActPlanner: { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1, text: 'milk' }) } as never,
+      pcActVisionModel: { locateElements: async () => [] },
+    });
+    const run = (turn: string, name: string, input: unknown) => withConfirmationTurn(turn, async () =>
+      module.tools.find((tool) => tool.name === name)!.execute(input, request, live()));
+    const sent = (count: number) => vi.waitFor(() => expect(commands(app.frames)).toHaveLength(count));
+    const open = async (turn: string, input: unknown, reply: Record<string, unknown>) => {
+      const count = commands(app.frames).length + 1;
+      const opening = run(turn, 'pc_open', input).catch((error: unknown) => error);
+      await sent(count);
+      app.answer(reply);
+      await opening;
+    };
+    const lastArguments = () => (app.frames.at(-1)!.data as { arguments: unknown }).arguments;
+    return { app, run, sent, open, lastArguments };
+  }
+
+  it('observes only the window pc_open confirmed, so a focus switch before the snapshot stops it', async () => {
+    const { app, run, sent, open, lastArguments } = setup();
+    const windowId = randomUUID();
+    await open('101', notepad, { type: 'result', result: { opened: true, app: 'Notepad', windowId } });
+    const acting = rejection(run('101', 'pc_act', goal));
+    await sent(2);
+    expect(lastArguments()).toEqual({ windowId });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await acting).message).toBe(moved);
+    expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot']);
+  });
+
+  it('rechecks and captures that window, and enters nothing once it has left the front', async () => {
+    const { app, run, sent, open, lastArguments } = setup();
+    const windowId = randomUUID();
+    await open('101', { target: 'window', value: 'Notes' }, { type: 'result', result: { activated: true, windowId } });
+    const typing = rejection(run('101', 'pc_act', goal));
+    await sent(2);
+    app.answer({ type: 'result', result: noteField() });
+    await sent(3);
+    expect(lastArguments()).toEqual({ windowId });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await typing).message).toBe(moved);
+
+    // A sparse tree takes the picture path, which names the same window.
+    const looking = rejection(run('101', 'pc_act', goal));
+    await sent(4);
+    app.answer({ type: 'result', result: { ...noteField(), elements: [] } });
+    await sent(5);
+    app.answer({ type: 'result', result: noteField() });
+    await sent(6);
+    expect(commands(app.frames).at(-1)).toBe('window_capture');
+    expect(lastArguments()).toEqual({ windowId });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await looking).message).toBe(moved);
+    expect(commands(app.frames)).not.toContain('uia_act');
+  });
+
+  it('refuses input after an open that was not confirmed and named no window', async () => {
+    const { app, run, open } = setup();
+    const unconfirmed: [string, unknown, Record<string, unknown>][] = [
+      ['101', notepad, { type: 'result', result: { opened: true, app: 'Notepad', foreground: false } }],
+      ['102', { target: 'folder', value: 'jarvis' }, { type: 'result', result: { launched: true, verified: false } }],
+      ['103', { target: 'window', value: 'Notes' }, { type: 'error', error: 'not_found' }],
+    ];
+    for (const [turn, input, reply] of unconfirmed) {
+      await open(turn, input, reply);
+      const count = commands(app.frames).length;
+      expect((await rejection(run(turn, 'pc_act', goal))).message).toMatch(/nothing was clicked or typed/u);
+      expect(commands(app.frames)).toHaveLength(count);
+    }
+  });
+
+  it('requires Chrome in front after opening a page', async () => {
+    const { app, run, sent, open } = setup();
+    await open('101', { target: 'url', value: 'https://example.com' }, { type: 'result', result: { opened: true } });
+    const acting = rejection(run('101', 'pc_act', goal));
+    await sent(2);
+    app.answer({ type: 'result', result: noteField() });
+    expect((await acting).message).toBe(moved);
+    expect(commands(app.frames)).toEqual(['open_url', 'uia_snapshot']);
+  });
+
+  it('binds neither another request nor an open an older PC confirmed without a window id', async () => {
+    const { app, run, sent, open, lastArguments } = setup();
+    await open('101', notepad, { type: 'result', result: { opened: true, app: 'Notepad', windowId: randomUUID() } });
+    await open('103', notepad, { type: 'result', result: { opened: true, app: 'Notepad' } });
+    for (const [turn, count] of [['102', 3], ['103', 4]] as const) {
+      const acting = rejection(run(turn, 'pc_act', goal));
+      await sent(count);
+      expect(lastArguments()).toEqual({});
+      app.answer({ type: 'error', error: 'not_found' });
+      expect((await acting).message).toBe('The foreground Windows app or requested control was not found.');
+    }
   });
 });
