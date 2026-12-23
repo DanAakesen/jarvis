@@ -87,22 +87,54 @@ const rateWordToStrip = [
   new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}(?=\\s+(?:is|has|contains|er|har|indeholder|:|=)\\s+${num}\\s*${energyUnit})`, 'giu'),
 ];
 
-const macroPatterns: ReadonlyArray<readonly [(typeof macroFields)[number], RegExp]> = (
-  [
-    ['proteinGrams', 'protein|prot'],
-    ['carbohydratesGrams', 'carbohydrates?|carbs?|kulhydrater?|kulhydrat'],
-    ['fatGrams', 'fat|fedt'],
-    ['fiberGrams', 'fib(?:er|re)s?|kostfibr(?:er|e)|fibrer'],
-  ] as const
-).map(([field, names]) => [
+const macroNames = {
+  proteinGrams: 'protein|prot',
+  carbohydratesGrams: 'carbohydrates?|carbs?|kulhydrater?|kulhydrat',
+  fatGrams: 'fat|fedt',
+  fiberGrams: 'fib(?:er|re)s?|kostfibr(?:er|e)|fibrer',
+} as const;
+
+const macroPatterns: ReadonlyArray<readonly [(typeof macroFields)[number], RegExp]> = macroFields.map(field => [
   field,
-  new RegExp(`(?:(?<![\\p{L}\\d.,])(${num})\\s*(?:g|grams?|gram)\\s*(?:of\\s+)?(?:${names})\\b|\\b(?:${names})\\s*[:=]?\\s*(${num})\\s*(?:g|grams?|gram)?(?![\\p{L}\\d]))`, 'giu'),
+  new RegExp(`(?:(?<![\\p{L}\\d.,])(${num})\\s*(?:g|grams?|gram)\\s*(?:of\\s+)?(?:${macroNames[field]})\\b|\\b(?:${macroNames[field]})\\s*[:=]?\\s*(${num})\\s*(?:g|grams?|gram)?(?![\\p{L}\\d]))`, 'giu'),
 ]);
 
+const otherNutrientNames = 'sugar|sugars|sukker|sukkerarter|salt|sodium|natrium|saturated|mættede|iron|jern|calcium|kalcium';
 const otherNutrientMassPattern = new RegExp(
-  `(?<![\\p{L}\\d])${num}\\s*(?:g|grams?|gram|mg|µg|ug|mcg)\\s*(?:of\\s+)?(?:sugar|sugars|sukker|sukkerarter|salt|sodium|natrium|saturated|mættede|iron|jern|calcium|kalcium|vitamin\\s*[a-z0-9]*)\\b|\\b(?:sugar|sugars|sukker|sukkerarter|salt|sodium|natrium|saturated|mættede|iron|jern|calcium|kalcium)\\s*[:=]?\\s*${num}\\s*(?:g|grams?|gram|mg)?(?![\\p{L}\\d])`,
+  `(?<![\\p{L}\\d])${num}\\s*(?:g|grams?|gram|mg|µg|ug|mcg)\\s*(?:of\\s+)?(?:${otherNutrientNames}|vitamin\\s*[a-z0-9]*)\\b|\\b(?:${otherNutrientNames})\\s*[:=]?\\s*${num}\\s*(?:g|grams?|gram|mg)?(?![\\p{L}\\d])`,
   'giu',
 );
+
+// Also inflected and compound names: "proteiner", "Proteinindhold", "valleprotein".
+const nutrientNamePattern = new RegExp(`(?<![\\p{L}])(?:\\p{L}*?(?:${
+  macroFields.map(field => `(${macroNames[field]})`).join('|')
+})|(${otherNutrientNames}))(?:erne|er|en|et|s|indhold(?:et)?)?(?![\\p{L}])`, 'giu');
+// A figure after a nutrient name, past any hedge; one stated in another unit is not that nutrient's amount.
+const hedge = String.raw`(?:(?:ca\.?|cirka|omkring|about|around|approx\.?|på|er|is|of)\s*|[~≈(]\s*)*`;
+const namedFigure = (lead: string) => new RegExp(
+  `^${lead}\\s*${hedge}(${num})(?![\\d.,]*\\s*(?:kcal|calories?|cal|kalorier?|kal|kj|kilojoules?|kg|ml|cl|dl|liters?|litres?|l)(?![\\p{L}]))`, 'diu');
+const labelledFigure = namedFigure(String.raw`\s*[:=|]`);
+const looselyLabelledFigure = namedFigure(String.raw`(?:[^\d.;,\n]{0,12}?(?:[:=|]|(?<=\s)[–—-](?=\s)))?`);
+const figureBeforeName = new RegExp(`(?<![\\d.,])(${num})\\s*(?:(?:g|grams?|gram|mg)\\s*)?(?:(?:of|af)\\s+)?$`, 'diu');
+
+/** Which nutrient the words beside each figure name, keyed by where the figure starts. */
+export function nutrientFigures(text: string): Map<number, (typeof macroFields)[number] | 'other'> {
+  const words = text.replace(/[*_]/gu, ' ');
+  const figures = new Map<number, (typeof macroFields)[number] | 'other'>();
+  for (const match of words.matchAll(nutrientNamePattern)) {
+    const end = match.index + match[0].length;
+    const after = words.slice(end);
+    const before = figureBeforeName.exec(words.slice(0, match.index));
+    const tight = labelledFigure.exec(after);
+    const loose = looselyLabelledFigure.exec(after);
+    // "Protein: 24 g" names what follows; otherwise "24 g protein" names what precedes, unless that figure is taken.
+    const at = tight ? end + tight.indices![1]![0]
+      : before && !figures.has(before.indices![1]![0]) ? before.indices![1]![0]
+        : loose ? end + loose.indices![1]![0] : undefined;
+    if (at !== undefined) figures.set(at, macroFields[match.slice(1).findIndex(Boolean)] ?? 'other');
+  }
+  return figures;
+}
 
 const packageNoun = String.raw`(?:tubs?|bøtter?|bøtten|bottles?|flasker?|flasken|packs?|packages?|pakker?|pakken|boxes?|kasser?|kassen|cans?|dåser?|dåsen|bags?|poser?|posen|cartons?|kartoner?|kartonen|jars?|glas|containers?|beholdere?|bægre|bæger(?:et)?)`;
 const servingNoun = String.raw`(?:servings?|portioner|portions?)`;
@@ -903,7 +935,7 @@ function parseBasisPortion(basis: LabelBasis | undefined): RequestedPortion | nu
     : 'invalid';
 }
 
-const bareMassOrVolPattern = new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}(?![\\p{L}\\d])`, 'iu');
+export const bareMassOrVolPattern = new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}(?![\\p{L}\\d])`, 'iu');
 
 function quoteMatchesEvidence(quoted: PortionEvidence, evidence: PortionEvidence, quoteText: string): boolean {
   if (quoted.kind === 'none' && evidence.kind === 'none') {
