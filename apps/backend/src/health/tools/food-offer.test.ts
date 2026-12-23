@@ -189,12 +189,15 @@ describe('approving an estimate of a photo', () => {
   });
 
   const total = { ...shown, text: 'I dag har du spist 1800 kcal.' };
-  const macroTotal = { ...shown, text: 'For 500 g mad i dag: 1800 kcal og 90 g protein.' };
+  const macroTotal = { ...shown, text: 'I dag har du spist 1800 kcal og 90 g protein fra 500 g mad.' };
+  const portionTotal = { ...shown, text: 'For 500 g mad i dag: 1800 kcal og 90 g protein.' };
   const diaryRead = { ...uploaded, toolCalls: [{ id: '1', tool: 'health_query', outcome: 'ok' as const, taskId: null }] };
   it.each<[string, History]>([
     ['a bare daily total', [uploaded, total]],
     ['a total Jarvis read from the diary', [diaryRead, macroTotal]],
     ['a summary that answers no turn', [uploaded, { ...macroTotal, replyToTurnId: undefined }]],
+    ['a total with a stated portion that Jarvis read from the diary', [diaryRead, portionTotal]],
+    ['a total with a stated portion that answers no turn', [uploaded, { ...portionTotal, replyToTurnId: undefined }]],
   ])('does not save %s as the pictured meal', async (_, history) => {
     const answer = output('proteindrik');
     Object.assign(answer.food, { energyKcal: { value: 1800, quote: '1800 kcal' }, proteinGrams: null, fatGrams: null });
@@ -215,7 +218,7 @@ describe('approving an estimate of a photo', () => {
     }
     const equal = output('proteindrik');
     Object.assign(equal.food, { proteinGrams: { value: 10, quote: '10 g' }, fatGrams: { value: 10, quote: '10 g' } });
-    const offer = { ...shown, text: 'For 220 ml: 101 kcal. Protein: 10 g Fedt: 10 g' };
+    const offer = { ...shown, text: '220 ml: 101 kcal. Protein: 10 g Fedt: 10 g' };
     expect((await resolve([seen, offer], 'proteindrik', undefined, equal)).result)
       .toMatchObject({ status: 'approved', food: { proteinGrams: 10, fatGrams: 10 } });
   });
@@ -248,6 +251,7 @@ describe('approving an estimate of a photo', () => {
     'I dag: 1800 kcal. Proteinindholdet er 90 g.',
     'Today you are at 1800 kcal, and your protein came to 90 g.',
     'I dag: 1800 kcal, og proteinen står for 90 g.',
+    'I dag: 1800 kcal.\n90 g: protein',
   ])('does not count a nutrient amount as the portion in "%s"', async text => {
     for (const macros of [{ proteinGrams: amount(90, '90') }, { carbohydratesGrams: amount(90, '90') }, {}]) {
       const answer = output('proteindrik');
@@ -261,6 +265,12 @@ describe('approving an estimate of a photo', () => {
   it.each([
     'For 220 ml anslår jeg: Protein: 24 g Fedt: 0 g Kalorier: ca. 101 kcal',
     'Protein 24 g Fedt 0 g, 101 kcal for 220 ml.',
+    '220 g: 101 kcal, 24 g protein 0 g fedt',
+    '**220 g:**\n\n- Kalorier: 101 kcal\n- Protein: 24 g\n- Fedt: 0 g',
+    '220 g – ca. 101 kcal, 24 g protein, 0 g fedt',
+    'En flaske på 330 ml: ca. 101 kcal, 24 g protein og 0 g fedt.',
+    'Mit bud for 220 ml er 101 kcal, 24 g protein og 0 g fedt.',
+    'En portion på 220 g: 101 kcal, 24 g protein, 0 g fedt',
     '**Portion:** 220 ml\n- *Kalorier*: 101 kcal\n- *Protein*: ca. 24 g\n- *Fedt*: 0 g',
     'Portion: 220 g\nKalorier: 101 kcal\nProtein 24 g\nFedt 0 g',
     'For 220 ml I estimate: Protein: 24 g, Calories: about 101 kcal, Fat: 0 g',

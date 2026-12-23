@@ -85,16 +85,23 @@ const tolerance = (value: number) => Math.max(1, value * 0.02);
 
 const plain = (value: string) => value.replace(/\*\*|__/gu, '');
 
-// The units a picture estimate's figures must carry.
-const energyFigure = /^[\d.,]*(?<![.,])\s*(?:kcal|calories|cal)(?![\p{L}])/iu;
+// A cited figure fits a field only if its unit does.
+const energyFigure = /^[\d.,]*(?![\d.,]|\s*(?:kj|kilojoules?|kg|g|grams?|gram|mg|ml|cl|dl|liters?|litres?|l|%)(?![\p{L}]))/iu;
 const gramFigure = /^[\d.,]*(?![\d.,]|\s*(?:kcal|calories|cal|kj|kilojoules?|kg|mg|ml|cl|dl|liters?|litres?|l|%)(?![\p{L}]))/iu;
 const massOrVolume = new RegExp(bareMassOrVolPattern, 'giu');
-// A figure is a portion only when the words before it say so; an unrecognised gram figure may be a nutrient amount.
-// "for" must open a phrase or follow the calories, so "protein står for 90 g" is not one.
+const volumeUnit = /(?:l|liters?|litres?)$/iu;
+// "for" must open a phrase or follow the calories, so "protein står for 90 g" is not a portion.
 const portionLead =
-  /(?:(?:^\s*|[.,!?:;(\n]\s*|(?:kcal|calories)\s+)(?:[-•]\s*)?for|(?<![\p{L}])(?:portion(?:en|sstørrelse)?|serving)(?:\s+size)?)\s*[:=(]?\s*(?:(?:a|an|the|en|et)\s+)?(?:(?:ca\.?|cirka|about|~)\s*)?$/iu;
+  /(?:(?:^\s*|[.,!?:;(\n]\s*|(?:kcal|calories)\s+)(?:[-•]\s*)?for|(?<![\p{L}])(?:portion(?:en|sstørrelse)?|serving)(?:\s+size)?(?:\s+(?:på|of))?)\s*[:=(]?\s*(?:(?:a|an|the|en|et)\s+)?(?:(?:ca\.?|cirka|about|~)\s*)?$/iu;
+const headingLead = /(?:^|\n)\s*(?:(?:[-•*>]|#{1,6})\s*)?(?:(?:ca\.?|cirka|about|~)\s*)?$/iu;
+const headingEnd = /^\s*(?::|[–—-]\s)/u;
+// The figure opens a line as a heading, and calories follow in the same paragraph.
+const headsEstimate = (before: string, after: string) => headingLead.test(before) && headingEnd.test(after) &&
+  energyTextPattern.test(after.replace(headingEnd, '').trimStart().split(/\n\s*\n/u)[0]!);
+// A volume is never a nutrient amount. Grams can be, so they count only when introduced or headed as the portion.
 const statesPortion = (text: string, nutrients = nutrientFigures(text)) => Array.from(text.matchAll(massOrVolume))
-  .some(({ index }) => !nutrients.has(index) && portionLead.test(text.slice(0, index)));
+  .some(({ 0: figure, index }) => !nutrients.has(index) && (volumeUnit.test(figure) ||
+    portionLead.test(text.slice(0, index)) || headsEstimate(text.slice(0, index), text.slice(index + figure.length))));
 
 // Where the cited excerpt states this quantity. The interpreter associates that excerpt with a nutrient.
 function quantityPositions(message: string, evidence: z.infer<typeof numericEvidence>, maximum: number): number[] {
@@ -162,7 +169,7 @@ function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extracte
   const positions = fields.flatMap(field => {
     if (!food[field]) return [];
     const found = quantityPositions(offer.text, food[field], field === 'energyKcal' ? 10000 : 1000);
-    // In a picture estimate calories carry their unit and a macro stands beside its own name.
+    // In a picture estimate a macro stands beside its own name, and calories beside no nutrient's.
     return [nutrients ? found.filter(at => field === 'energyKcal'
       ? !nutrients.has(at) && energyFigure.test(text.slice(at))
       : nutrients.get(at) === field && gramFigure.test(text.slice(at))) : found];
