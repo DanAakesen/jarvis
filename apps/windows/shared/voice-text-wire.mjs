@@ -2,12 +2,18 @@
 // nowhere else. A typed message travels on the call's own authenticated socket, never as a separate Chat turn, and never
 // touches the microphone. Contract pin: backend 9939d831f, additive `microphoneSuspended` from 28fea0668 (docs/ios/integration-contract.md, "Windows Voice typed input").
 //
-//   capability  server `{type:"jarvis.voice.input_text.ready", maxChars:4000, interruptResponse?:boolean, acceptsMicrophoneSuspended?:boolean}`,
+//   capability  server `{type:"jarvis.voice.input_text.ready", maxChars:4000, interruptResponse?:boolean, acceptsMicrophoneSuspended?:boolean, acceptsVisualFrame?:boolean}`,
 //               sent once the provider and session are ready. `interruptResponse:true` says a typed message may cancel the reply
 //               in progress (the same path as speaking over it); absent or false, a message sent while Jarvis answers is `busy`.
 //               `acceptsMicrophoneSuspended:true` says this relay understands `microphoneSuspended` below; an older relay omits it
 //               and answers the unknown key with an `invalid` receipt, so the key is never sent without it, and never across a reconnect.
-//   client      `{type:"jarvis.voice.input_text", clientMessageId:<UUID>, text, windowsOrigin?, windowsTabGrant?, mailSelection?, microphoneSuspended?:true}`
+//               `acceptsVisualFrame:true` says a typed message of this call may carry `visual` below; without it the message is text alone.
+//   view        Live only, while the call is sharing: one JPEG of the already shared track is sampled on Send and uploaded with
+//               `POST /screen/frames {sessionId:<jarvisSessionId>, frame:<base64>, turnId:<clientMessageId>, mode:"handle"}`, which
+//               answers `{frameId, capturedAt, turnId}`. The message then carries `visual:{source, turnId, frameId, capturedAt}`,
+//               exactly those four keys. A retry repeats the same block and uploads nothing. A frame that cannot be uploaded, or
+//               whose share or call changed meanwhile, sends nothing at all, and the typed words stay in the box.
+//   client      `{type:"jarvis.voice.input_text", clientMessageId:<UUID>, text, windowsOrigin?, windowsTabGrant?, mailSelection?, microphoneSuspended?:true, visual?}`
 //               Up to 4000 UTF-16 units, not blank; the server trims the outer whitespace. The origin, grant and Mail selection
 //               only on the frame that binds the call (the first frame of any kind), with the same meaning as on the first audio.
 //               After a typed binding the first audio carries only `timingVersion`: a grant or selection there closes the call.
@@ -20,8 +26,9 @@
 //               reply is queued while the cancelled one ends. A `conflict` after an accepted receipt is ignored.
 //   dedup       Per connection. The same id and text after an accepted receipt replays it. The same id with other text while
 //               the first is unanswered closes the call (1008), so this client never sends that.
-//   unknown     A socket that drops before the receipt leaves the outcome unknown. The id and text are never sent again on
-//               another connection; History decides what happened.
+//   unknown     A socket that drops before the receipt leaves the outcome unknown and History decides what happened. Realtime never sends that id
+//               and text on another connection. Live repeats the same id, text and `visual` on Dan's next Send, also after a reconnect; there only
+//               `accepted` answers it, because a stored press conflicts in the new conversation and `busy`/`not_ready` come before the id is looked up.
 //   unanswered  server `{type:"jarvis.voice.reply.unavailable", messageId, reason:"timeout"|"ambiguous"}`: additive, once per
 //               accepted typed message, after its accepted receipt, when the server finally gives up on a reply (never on an
 //               interruption, rejection, interim retry, completed reply or unconfirmed disconnect). `messageId` is the
@@ -43,11 +50,25 @@ export const validClientMessageId = value => typeof value === "string" && uuid.t
 export const validText = value => typeof value === "string" && value.trim().length > 0 && value.length <= maxText && !loneSurrogate.test(value);
 export const validReady = event => event?.type === inputTextReadyType && event.maxChars === maxText
   && (event.interruptResponse === undefined || typeof event.interruptResponse === "boolean")
-  && (event.acceptsMicrophoneSuspended === undefined || typeof event.acceptsMicrophoneSuspended === "boolean");
+  && (event.acceptsMicrophoneSuspended === undefined || typeof event.acceptsMicrophoneSuspended === "boolean")
+  && (event.acceptsVisualFrame === undefined || typeof event.acceptsVisualFrame === "boolean");
 /** Interrupting is on only when the server says so with exactly `true`. */
 export const interruptsResponse = event => event?.interruptResponse === true;
 /** `microphoneSuspended` is understood only when the server says so with exactly `true`. */
 export const acceptsSuspendedMicrophone = event => event?.acceptsMicrophoneSuspended === true;
+/** `visual` is understood only when the server says so with exactly `true`. */
+export const acceptsVisualFrames = event => event?.acceptsVisualFrame === true;
+
+const jpeg = /^\/9j\/[A-Za-z0-9+/]+={0,2}$/;
+export const validView = view => (view?.source === "camera" || view?.source === "screen")
+  && typeof view.frame === "string" && view.frame.length <= 1_400_000 && jpeg.test(view.frame);
+/** The message's `visual` block from the server's answer to the frame upload, or null when that answer is not for this message. */
+export function visualRef(source, turnId, answer) {
+  return answer?.turnId === turnId && typeof answer.frameId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(answer.frameId)
+    && typeof answer.capturedAt === "string" && Number.isFinite(Date.parse(answer.capturedAt))
+    ? { source, turnId, frameId: answer.frameId, capturedAt: answer.capturedAt } : null;
+}
+export const withView = (frame, visual) => (visual ? { ...frame, visual } : frame);
 
 /** @returns {object|null} the frame, or null when the id or text is not one the server would take */
 export function inputTextFrame(clientMessageId, text, binding, mailSelection, microphoneSuspended) {
@@ -87,6 +108,9 @@ export const refusals = Object.freeze({
   briefing: "A call about a Home message is voice only. Your message is still here.",
   pending: "Jarvis is still confirming your last message. Your message is still here.",
   invalid: "Enter a message of up to 4,000 characters to send in a call.",
+  view: "View not included. Your message is still here. Send again, or stop sharing to send it without the view.",
+  moved: "You changed page while sending, so nothing was sent. Your message is still here. Send again.",
+  movedRetry: "You're on a different page from when you first sent this. Go back to it and send again, or check History.",
   attachments: "Attachments cannot go into a call. Remove them or end the call to send them in Chat.",
   followup: "A Home follow-up cannot go into a call. Clear it or end the call to send it in Chat.",
   changed: "The signed-in account changed. Your message was not sent.",

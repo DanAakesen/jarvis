@@ -1559,7 +1559,7 @@ describe('Windows Live client: a lost socket, a revoked session and a stopping h
     expect(w.realtime.start).not.toHaveBeenCalled();
   }, TEST_MS);
 
-  it('a lost socket keeps Dan\'s correction in doubt and his newer draft: the next socket is another conversation under a new grant, the correction keeps its identity and is never sent again, the draft goes out as its own press, and nothing of the old call carries over', async () => {
+  it('a lost socket keeps Dan\'s correction in doubt and his newer draft: the next socket is another conversation under a new grant, the correction keeps its identity and a retry resends only that very press, the draft goes out as its own press, and nothing of the old call carries over', async () => {
     const w = await world();
     const composer = composerFor(w, 1);
     const first = await enterLive(w);
@@ -1606,12 +1606,14 @@ describe('Windows Live client: a lost socket, a revoked session and a stopping h
     expect(w.trial.doubtIds()).toEqual([id(1)]);
     expect(composer.state()).toMatchObject({ draft: newer, held: undefined, sendState: null });
 
-    // The newer draft is its own press with a new id on the new conversation; the correction is refused before the socket and stays in doubt.
+    // The newer draft is its own press with a new id on the new conversation.
     expect(await composer.send()).toMatchObject({ status: 'accepted', messageId: '2' });
     expect(secondFrames().at(-1)).toEqual({ type: TYPED, clientMessageId: id(2), text: newer });
     expect(composer.state().draft).toBe('');
-    await expect(w.trial.sendText(id(1), correction)).rejects.toThrow(refusals.unknown);
-    expect(secondFrames().filter(frame => frame.type === TYPED)).toHaveLength(1);
+    // A retry of the correction is the very same frame; the host refuses it for the other conversation, so it is saved once and stays in doubt.
+    expect(await w.trial.sendText(id(1), correction)).toEqual({ status: 'unconfirmed' });
+    expect(secondFrames().filter(frame => frame.type === TYPED)).toEqual([{ type: TYPED, clientMessageId: id(2), text: newer }, { type: TYPED, clientMessageId: id(1), text: correction }]);
+    expect(w.tap.received.filter(frame => frame.type === receiptType && frame.clientMessageId === id(1) && frame.status === 'rejected')).toEqual([{ type: receiptType, clientMessageId: id(1), status: 'rejected', reason: 'conflict' }]);
     expect(danRows(w).map(stored)).toEqual([
       [first.grant.jarvisSessionId, ownerId.toLowerCase(), id(1), 'voice', correction],
       [second.grant.jarvisSessionId, ownerId.toLowerCase(), id(2), 'voice', newer],
@@ -1759,7 +1761,7 @@ describe('Windows Live client: typed text and the press that is not known to hav
     expectOnContract(w.tap);
   }, TEST_MS);
 
-  it('a press whose acknowledgement is lost with the call is stored but never dispatched; Dan\'s later edit and a repeat on a new call leave it in doubt, it is never sent again, and only a row with its own id settles it', async () => {
+  it('a press whose acknowledgement is lost with the call is stored but never dispatched; Dan\'s later edit and a repeat on a new call leave it in doubt, a retry resends only that very press, and only a row with its own id settles it', async () => {
     const w = await world();
     const noted = vi.spyOn(w.harness.app.workContext, 'noteRequest');
     const composer = composerFor(w, 1);
@@ -1793,15 +1795,13 @@ describe('Windows Live client: typed text and the press that is not known to hav
     ]);
     expect(w.trial.doubtIds()).toEqual([id(1)]);
 
-    // The doubt is never resent on another call: the client refuses it before the socket. A client that bypassed it would be refused by the host as a conflict (a rejected receipt, the call stays open).
+    // A retry on another call resends the very frame under the same id. The host refuses it as a conflict and the call stays open; the client keeps it unknown.
     const sent = w.tap.sent.length;
-    await expect(w.trial.sendText(id(1), words)).rejects.toThrow(refusals.unknown);
-    expect(w.tap.sent).toHaveLength(sent);
-    w.tap.forge({ type: TYPED, clientMessageId: id(1), text: words });
-    await until(() => w.tap.received.some(frame => frame.type === receiptType && frame.clientMessageId === id(1) && frame.status === 'rejected'), 'the conflict receipt');
+    expect(await w.trial.sendText(id(1), words)).toEqual({ status: 'unconfirmed' });
+    expect(w.tap.sent.slice(sent)).toEqual([{ type: TYPED, clientMessageId: id(1), text: words }]);
     expect(w.tap.received.filter(frame => frame.type === receiptType && frame.clientMessageId === id(1))).toEqual([{ type: receiptType, clientMessageId: id(1), status: 'rejected', reason: 'conflict' }]);
     await quiet();
-    // The refusal is on the call that is running now, and that call is still Dan's; the late receipt is not the client's to act on (the press was never sent on this call).
+    // The refusal is on the call that is running now, and that call is still Dan's.
     expect(w.ended).toEqual(['failed']);
     expect(w.trial.mode()).toBe('live');
     expect(loggedAll(w, 'voice.live_entry.typed_refused', '"outcome":"conflict"', '"reason":"conversation"')).toBe(1);
@@ -2061,7 +2061,7 @@ async function lostPress(c: Chain, n: number, text: string) {
 }
 
 describe('Windows Live trial: the main and preload binding', () => {
-  it('keeps every unresolved correction through a lost socket: 17 ids, earliest first and none evicted; the next call is another conversation, the old press is refused before the wire, and the earliest settles only from History read in main', async () => {
+  it('keeps every unresolved correction through a lost socket: 17 ids, earliest first and none evicted; the next call is another conversation, a retry of an old press is the same frame and saves nothing twice, and the earliest settles only from History read in main', async () => {
     const c = await chain();
     const { w } = c;
     const first = await enterChained(c, 1);
@@ -2083,9 +2083,9 @@ describe('Windows Live trial: the main and preload binding', () => {
     w.clock.advance(receiptWaitMs * 4);
     await quiet();
     expect(w.tap.sent.slice(before).map(frame => String(frame.type))).toEqual(['jarvis.live.offer']);
-    // The first press, as the old call's screen still holds it, is refused before the socket and is not saved twice.
-    await expect(c.live.sendText(wanted[0]!, 'Correction 1.')).rejects.toThrow(refusals.unknown);
-    expect(w.tap.sent.slice(before).filter(frame => frame.type === TYPED)).toEqual([]);
+    // The first press, as the old call's screen still holds it, is retried as the same frame and is not saved twice.
+    expect(await c.live.sendText(wanted[0]!, 'Correction 1.')).toEqual({ status: 'unconfirmed' });
+    expect(w.tap.sent.slice(before).filter(frame => frame.type === TYPED)).toEqual([{ type: TYPED, clientMessageId: wanted[0], text: 'Correction 1.' }]);
     expect(danRows(w)).toHaveLength(17);
 
     // The earliest settles when History, read by main as Dan, holds its whole binding. The other 16 stay.

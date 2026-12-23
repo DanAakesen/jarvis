@@ -13,8 +13,9 @@
 // exists (every package); it is exercised offline with a fake RTCPeerConnection and has not run in Chromium.
 //
 // A provider switch is End, then the other start. What survives it is Dan's: the typed draft lives with the composer, and a message whose outcome is unknown
-// stays unknown. It is sent again only on the provider that has it in doubt, and only on that connection (each transport enforces that); the other provider
-// refuses it, because a second send there could save it twice. It is NOT one conversation: a Live call opens its own conversation on the host.
+// stays unknown. It is sent again only on the provider that has it in doubt; the other provider refuses it, because a second send there could save it twice.
+// Realtime repeats it only on that connection; Live also after a reconnect or in a later call, exactly as first sent (each transport enforces that). It is NOT
+// one conversation: a Live call opens its own conversation on the host.
 //
 // The Windows context is a second port: `windows: { shared(), resolve(), follow?(), revoke(tabId, grant), holds(tabId, grant) }`. `shared()` says, synchronously and
 // before anything else, which tab the press shared (`{ tabId, title }`), or nothing. With no share the offer names only where Dan is (`windowsOrigin`, never a grant), and only to a host that advertised
@@ -28,7 +29,8 @@
 // one for the tab that stays shared, so no call, and no later one, reuses another's grant. `sharing: "taken"` on a started call says only that the host accepted the offer that named it.
 //
 // During a call that began with an origin, `contextChanged()` (owner-service, on each workspace snapshot) reads where Dan is now through `windows.follow()` and the transport tells a host that takes updates
-// (`windowsContextUpdates`). Only the place moves: no grant is sent again, and a tab he shared stays the only tab the call may act on.
+// (`windowsContextUpdates`). Only the place moves: no grant is sent again, and a tab he shared stays the only tab the call may act on. A typed message with a view, or one sent again in a later call,
+// goes only while the host holds the place `windows.place()` named at Send, so the frame and the active window never belong to different pages.
 //
 // Dan can take the tab back and keep the call: the browser panel's own stop (or closing the tab) is reported by owner-service as `shareChanged()`, and a tab whose grant the panel no longer holds (`windows.holds`,
 // which is also false for a share that was ended and started again: a share is one call's) is unshared. The local stop comes first and is immediate: the held grant is dropped and released in the same
@@ -225,11 +227,13 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     return { status: "idle" };
   }
 
-  async function sendText(id, text) {
+  async function sendText(id, text, view) {
     const provider = mode === "live" ? transport : mode === "realtime" ? realtime : undefined;
     if (!provider) throw new Error(refusals.idle);
     if (suspect.has(id) && suspect.get(id) !== provider) throw new Error(refusals.unknown);
-    const result = await provider.sendText(id, text);
+    // A call that told the host where Dan is also checks that it still holds the place he pressed Send in.
+    const place = provider === transport && placed && typeof windows?.place === "function" ? { at: () => windows.place(), settled: contextChanged } : undefined;
+    const result = await provider.sendText(id, text, view, ...(place ? [place] : []));
     if (result?.status === "unconfirmed") suspect.set(id, provider);
     else suspect.delete(id);
     return result;

@@ -17,7 +17,7 @@
 // the only mute (`mute`): it disables the outgoing track on this device and nothing else, so Jarvis's voice keeps playing, typing keeps reaching the call and no work is touched.
 import { deviceEffects, executorOf } from "./live-wire.mjs";
 import { briefingCallNotices, briefingCallRefusals } from "./home-briefing-wire.mjs";
-import { lateReceiptType, refusals, validReady, validReplyUnavailable } from "./voice-text-wire.mjs";
+import { acceptsVisualFrames, lateReceiptType, refusals, validReady, validReplyUnavailable } from "./voice-text-wire.mjs";
 
 export const liveMessages = Object.freeze({
   failed: "That didn't work.",
@@ -395,7 +395,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   /** `briefing` is the Home message `{id, revision}` Dan opened the call from, handed to main untouched: main checks it, and the host decides whether it is still the card. */
   async function start(briefing) {
     if (run) return "busy";
-    const mine = latest = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
+    const mine = latest = run = { stream: null, peer: null, live: false, ready: false, looks: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
     video?.began?.();
     callbacks.error("");
     callbacks.began?.();
@@ -700,16 +700,23 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     return ask(mine, subject, () => (item.executor === "provider" && !item.kept ? live.stopWork(item.delegationId) : live.stopRetained(item.callId)), item);
   }
 
-  async function sendText(clientMessageId, text) {
+  /** `look` reads one frame `{source, frame}` from the page's preview of what is shared. It is asked at once on Send, only when the call takes a view and is sharing; nothing new is captured. */
+  async function sendText(clientMessageId, text, look) {
     const mine = run;
     const refused = message => ({ status: "refused", message });
     if (!mine?.live) return refused(mine ? refusals.connecting : refusals.idle);
     if (mine.between) return refused(refusals.reconnecting);
     if (!mine.ready) return refused(refusals.waiting);
+    let view;
+    if (look && mine.looks && mine.share?.state === "running") {
+      // The preview must be of the very feed this call is sending: a sharing call never sends a message without it unsaid.
+      try { if (video?.current() === mine.feed) view = look(); } catch { /* refused below */ }
+      if (view?.source !== mine.share.source) return refused(refusals.view);
+    }
     try {
-      const result = await live.sendText(clientMessageId, text);
-      // The call ended or another began while it waited: nothing here may claim the message arrived.
-      if (run !== mine) return { status: "unconfirmed", stale: true };
+      const result = await live.sendText(clientMessageId, text, ...(view ? [view] : []));
+      // The call ended or another began while it waited: only the server's own receipt may still say what happened to the message.
+      if (run !== mine) return result?.status === "accepted" || result?.status === "rejected" ? { ...result, stale: true } : { status: "unconfirmed", stale: true };
       if (result?.status === "unconfirmed") void settle();
       return result;
     } catch (error) {
@@ -742,7 +749,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     if (!mine) return;
     switch (event.type) {
       case "jarvis.voice.input_text.ready":
-        if (validReady(event)) { mine.ready = true; if (mine.live && !mine.between) callbacks.patch({ voiceText: "ready" }); }
+        if (validReady(event)) { mine.ready = true; mine.looks = acceptsVisualFrames(event); if (mine.live && !mine.between) callbacks.patch({ voiceText: "ready" }); }
         return;
       case "live.phase":
         if (event.phase === "between") { mine.between = true; mine.ready = false; mine.interrupted = false; if (mine.live) { callbacks.patch({ voiceText: "reconnecting" }); callbacks.status("Reconnecting…"); } }

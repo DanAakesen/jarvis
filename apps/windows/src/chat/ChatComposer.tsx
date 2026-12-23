@@ -145,7 +145,7 @@ export function ChatComposer({
   }, [open, monitors, setMenu]);
   const submit = (value: string) => {
     if ((busy && !chat.live) || !value.trim()) return;
-    if(inVoice){dispatch({type:"send",text:value});onSend?.();return;}
+    if(inVoice){dispatch({type:"send",text:value,look:visual.sample});onSend?.();return;}
     if(visual.starting)return;
     try{
       const frame=visual.sample();
