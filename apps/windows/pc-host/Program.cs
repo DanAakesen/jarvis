@@ -172,7 +172,7 @@ sealed class HostContext : ApplicationContext
                     value = await _commands.OpenInBrowserAsync(
                         () => _browser.OpenUrlAsync(command.Arguments.GetProperty("url").GetString()!,
                             _commands.OpenUrlInDefaultBrowser, cancelled),
-                        cancelled).ConfigureAwait(false);
+                        cancelled, command.TabIdentity).ConfigureAwait(false);
                 }
                 else if (command.Command.StartsWith("browser_", StringComparison.Ordinal))
                 {
@@ -184,6 +184,9 @@ sealed class HostContext : ApplicationContext
                 else
                 {
                     value = await _commands.ExecuteAsync(command, cancelled).ConfigureAwait(false);
+                    if (command.TabIdentity && command.Command is "open_app" or "focus_window")
+                        value = await _commands.NameShownTabAsync(value, _browser.ShownTabIdAsync, cancelled)
+                            .ConfigureAwait(false);
                 }
                 response = new BridgeResponse(command.Id, "result", value);
             }

@@ -10,7 +10,9 @@ public sealed record BridgeCommand(
     [property: JsonPropertyName("command")] string Command,
     [property: JsonPropertyName("arguments")] JsonElement Arguments,
     // Set by a backend that accepts window ids and `foreground: false`; older backends get the old result shapes.
-    [property: JsonPropertyName("windowIdentity")] bool WindowIdentity = false);
+    [property: JsonPropertyName("windowIdentity")] bool WindowIdentity = false,
+    // Set by a backend that accepts `tab` in open, app and window-switch receipts.
+    [property: JsonPropertyName("tabIdentity")] bool TabIdentity = false);
 
 public sealed record BridgeResponse(
     [property: JsonPropertyName("id")] string Id,

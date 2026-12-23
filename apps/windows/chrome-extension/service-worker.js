@@ -119,7 +119,9 @@ async function handleRequest(request) {
     }
 
     if (request.type === "open_url") {
-      if (!hasOnlyKeys(request, ["id", "type", "url"]) ||
+      // identify asks for the created tab's id; hosts that do not send it accept only the two-field reply.
+      const identify = request.identify === true;
+      if (!hasOnlyKeys(request, identify ? ["id", "type", "url", "identify"] : ["id", "type", "url"]) ||
           typeof request.url !== "string" || request.url.length > 2048 ||
           /[\u0000-\u001f\u007f]/.test(request.url)) {
         throw new Error("not_allowed");
@@ -137,7 +139,8 @@ async function handleRequest(request) {
       const tab = await chrome.tabs.create({ url: url.href, active: true });
       if (!Number.isSafeInteger(tab.windowId)) throw new Error("failed");
       await chrome.windows.update(tab.windowId, { focused: true, drawAttention: true });
-      post({ id: request.id, type: "result", result: { opened: true, focused: true } });
+      post({ id: request.id, type: "result", result: { opened: true, focused: true,
+        ...(identify && Number.isSafeInteger(tab.id) ? { tabId: `tab_${tab.id}` } : {}) } });
       return;
     }
 

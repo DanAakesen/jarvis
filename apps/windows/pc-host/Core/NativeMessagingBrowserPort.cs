@@ -43,23 +43,41 @@ public sealed class NativeMessagingBrowserPort : IExtensionBrowserPort, IAsyncDi
     public bool IsConnected => _connection?.IsConnected == true;
     public event Action<string>? TabRemoved;
 
-    public async Task OpenUrlAsync(string url, CancellationToken cancellationToken)
+    public async Task<string?> OpenUrlAsync(string url, CancellationToken cancellationToken)
     {
         if (!CommandPolicy.TryNormalizeUrl(url, out var normalized))
             throw new BrowserActionRefusedException("not_allowed");
 
-        using var response = await RequestAsync(new { type = "open_url", url = normalized }, cancellationToken)
+        var identify = true;
+        var response = await RequestAsync(new { type = "open_url", url = normalized, identify }, cancellationToken)
             .ConfigureAwait(false);
-        ThrowIfError(response.RootElement);
-        if (response.RootElement.GetProperty("type").GetString() != "result" ||
-            !response.RootElement.TryGetProperty("result", out var result) ||
-            result.ValueKind != JsonValueKind.Object ||
-            result.EnumerateObject().Count() != 2 ||
-            !result.TryGetProperty("opened", out var opened) || opened.ValueKind != JsonValueKind.True ||
-            !result.TryGetProperty("focused", out var focused) || focused.ValueKind != JsonValueKind.True)
+        try
         {
-            throw new BrowserActionRefusedException("failed");
+            // An extension Chrome has not reloaded yet refuses the new field before it creates any tab.
+            if (response.RootElement.GetProperty("type").GetString() == "error" &&
+                ReadError(response.RootElement) == "not_allowed")
+            {
+                response.Dispose();
+                identify = false;
+                response = await RequestAsync(new { type = "open_url", url = normalized }, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            ThrowIfError(response.RootElement);
+            if (response.RootElement.GetProperty("type").GetString() != "result" ||
+                !response.RootElement.TryGetProperty("result", out var result) ||
+                result.ValueKind != JsonValueKind.Object ||
+                !result.TryGetProperty("opened", out var opened) || opened.ValueKind != JsonValueKind.True ||
+                !result.TryGetProperty("focused", out var focused) || focused.ValueKind != JsonValueKind.True)
+            {
+                throw new BrowserActionRefusedException("failed");
+            }
+            var tabId = identify && result.TryGetProperty("tabId", out var tab) && tab.ValueKind == JsonValueKind.String &&
+                IsExtensionTabId(tab.GetString()!) ? tab.GetString() : null;
+            if (result.EnumerateObject().Count() != (tabId is null ? 2 : 3))
+                throw new BrowserActionRefusedException("failed");
+            return tabId;
         }
+        finally { response.Dispose(); }
     }
 
     // Activates Dan's open Jarvis tab (same origin as webUrl) or opens webUrl; returns whether a tab was opened.

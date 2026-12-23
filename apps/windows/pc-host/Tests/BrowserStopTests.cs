@@ -7,7 +7,7 @@ namespace Jarvis.PcHost.Tests;
 
 public sealed class BrowserStopTests
 {
-    private static async Task<NamedPipeClientStream> ConnectRelayAsync(
+    internal static async Task<NamedPipeClientStream> ConnectRelayAsync(
         NativeMessagingBrowserPort port, string pipeName, CancellationToken cancellationToken)
     {
         var relay = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);

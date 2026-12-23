@@ -91,6 +91,50 @@ public sealed class BrowserTabIdentityTests : IDisposable
         Assert.Equal(focused, string.Join(',', [.. await FocusedTabs(0), .. await FocusedTabs(20)]));
     }
 
+    [Theory]
+    [InlineData(false, "tab_41")]
+    [InlineData(true, null)]
+    public async Task OpeningAnAddress_NamesItsTab_AndOpensOnceWithAnExtensionNotYetReloaded(bool old, string? tabId)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var name = $"jarvis-test-{Guid.NewGuid():N}";
+        await using var port = new NativeMessagingBrowserPort(name);
+        await using var relay = await BrowserStopTests.ConnectRelayAsync(port, name, limit.Token);
+        var opens = 0;
+
+        var opening = port.OpenUrlAsync("https://example.com/", limit.Token);
+        await Answer(request => old
+            ? new { id = request.GetProperty("id").GetString(), type = "error", error = "not_allowed" }
+            : Opened(request, "tab_41"));
+        if (old) await Answer(request => Opened(request, null));
+
+        Assert.Equal(tabId, await opening);
+        Assert.Equal(1, opens);
+
+        object Opened(JsonElement request, string? tab)
+        {
+            opens++;
+            Assert.Equal(tab is not null, request.TryGetProperty("identify", out _));
+            return new
+            {
+                id = request.GetProperty("id").GetString(),
+                type = "result",
+                result = tab is null
+                    ? (object)new { opened = true, focused = true }
+                    : new { opened = true, focused = true, tabId = tab },
+            };
+        }
+
+        async Task Answer(Func<JsonElement, object> reply)
+        {
+            using var request = JsonDocument.Parse(
+                (await NativeMessagingBrowserPort.ReadFrameAsync(relay, limit.Token))!);
+            var payload = JsonSerializer.SerializeToUtf8Bytes(reply(request.RootElement));
+            await relay.WriteAsync(BitConverter.GetBytes(payload.Length), limit.Token);
+            await relay.WriteAsync(payload, limit.Token);
+        }
+    }
+
     public void Dispose() => _browser.Dispose();
 
     private async Task<string[]> FocusedTabs(int offset = 0)
@@ -138,7 +182,7 @@ public sealed class BrowserTabIdentityTests : IDisposable
 
         public void Select(params string[] tabIds) => _selected = [.. tabIds];
 
-        public Task OpenUrlAsync(string url, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<string?> OpenUrlAsync(string url, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<BrowserTabPage> ListTabsAsync(int offset, int limit, CancellationToken cancellationToken)
         {

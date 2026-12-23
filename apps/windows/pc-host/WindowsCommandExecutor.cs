@@ -14,6 +14,7 @@ namespace Jarvis.PcHost;
 public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSystem, IPointDesktop
 {
     private const string RepoRoot = @"C:\Repo";
+    private static readonly JsonSerializerOptions BridgeJson = new(JsonSerializerDefaults.Web);
     private const int MaxCapturePngBytes = 750_000;
     private const string BrowserFallbackNote =
         "Opened in Chrome directly because the Jarvis Chrome extension isn't connected.";
@@ -91,15 +92,17 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     /// <summary>Opens a web address and replies once Chrome is in front, or after a short wait when it is not.</summary>
-    public async Task<object> OpenInBrowserAsync(Func<Task<object>> open, CancellationToken cancellationToken)
+    public async Task<object> OpenInBrowserAsync(
+        Func<Task<object>> open, CancellationToken cancellationToken, bool tabIdentity = false)
     {
         _processes.Clear();
         InvalidateSnapshots();
         object? result = null;
+        SwitchResult switched = default;
         try
         {
             // A web app or another channel is not the Chrome that got the address.
-            _ = await _switcher.OpenAsync(
+            switched = await _switcher.OpenAsync(
                 window => window.ProcessName == "chrome" && !IsAnotherBrowserApp("chrome", window.AppId),
                 windows => windows.FirstOrDefault(),
                 async () => result = await open().ConfigureAwait(false),
@@ -109,7 +112,59 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         {
             // The address is already open; only the wait for Chrome was cut short.
         }
-        return result!;
+        return result switch
+        {
+            // The tab id proves the target wherever Dan has gone since; the window is where input to it is tried.
+            OpenedTab tab when tabIdentity && switched.WindowId is { } windowId =>
+                new { opened = true, tab = tab.TabId, windowId },
+            OpenedTab => new { opened = true },
+            OpenedWithoutExtension direct when tabIdentity && switched is { InFront: true, WindowId: { } windowId } =>
+                new { opened = true, note = direct.Note, tab = UnknownTab, windowId },
+            _ => result!,
+        };
+    }
+
+    // A tab lookup is a few local messages; a slow or missing extension must not hold up the receipt.
+    private static readonly TimeSpan TabLookupTimeout = TimeSpan.FromMilliseconds(1_500);
+    private const string UnknownTab = "unknown", NoTab = "none";
+
+    /// <summary>
+    /// Adds what an app open or window switch landed on: the proven Chrome tab, "unknown" for a Chrome window
+    /// whose tab cannot be proven, or "none" for any other app. A window not in front gets nothing.
+    /// </summary>
+    internal async Task<object> NameShownTabAsync(
+        object result, Func<CancellationToken, Task<string?>> shownTab, CancellationToken cancellationToken)
+    {
+        var receipt = JsonSerializer.SerializeToNode(result, BridgeJson)!.AsObject();
+        if (receipt.ContainsKey("foreground") || receipt["windowId"]?.GetValue<string>() is not { } windowId ||
+            _switcher.FindById(windowId) is not { } identity || _windows.Describe(identity.Handle) is not { } window)
+        {
+            return result;
+        }
+        string tab = NoTab;
+        if (window.ProcessName == "chrome")
+        {
+            tab = UnknownTab;
+            using var until = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            until.CancelAfter(TabLookupTimeout);
+            try
+            {
+                // The window in front before and after the lookup, so another one's tab is never named.
+                if (_switcher.IsInFront(windowId) &&
+                    await shownTab(until.Token).ConfigureAwait(false) is { } tabId &&
+                    _switcher.IsInFront(windowId))
+                {
+                    tab = tabId;
+                }
+            }
+            catch (Exception exception) when (exception is OperationCanceledException or BrowserActionRefusedException
+                or IOException or InvalidOperationException)
+            {
+                // The switch happened; only its tab stays unproven.
+            }
+        }
+        receipt["tab"] = tab;
+        return receipt;
     }
 
     // A follow-up that names its window must not read another one.
@@ -363,7 +418,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         start.ArgumentList.Add(url);
         using var process = Process.Start(start);
         AllowForeground(process);
-        return new { opened = true, note = BrowserFallbackNote };
+        return new OpenedWithoutExtension(true, BrowserFallbackNote);
     }
 
     private async Task<object> OpenAppAsync(string app, bool windowIdentity, CancellationToken cancellationToken)

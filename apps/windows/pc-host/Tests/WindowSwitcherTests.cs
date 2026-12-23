@@ -850,6 +850,78 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
+    public async Task OpenUrl_NamesTheCreatedTabAndTheChromeWindowItUsed()
+    {
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        var browser = _desktop.Add(4, "Budget - Google Chrome", "chrome", appId: "Chrome");
+        async Task<JsonElement> OpenUrl(object opened, bool tabIdentity = true) => JsonSerializer.SerializeToElement(
+            await executor.OpenInBrowserAsync(() => Task.FromResult(opened), CancellationToken.None, tabIdentity),
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        var named = await OpenUrl(new OpenedTab("tab_9"));
+        Assert.Equal("tab_9", named.GetProperty("tab").GetString());
+        var windowId = named.GetProperty("windowId").GetString();
+        Assert.True(executor.Switcher.IsInFront(windowId!));
+        // The tab id stays good proof even when Chrome would not come forward.
+        _desktop.Foreground = _chat;
+        _desktop.Activated = _ => { };
+        Assert.Equal(windowId, (await OpenUrl(new OpenedTab("tab_9"))).GetProperty("windowId").GetString());
+
+        Assert.Equal("""{"opened":true}""", (await OpenUrl(new OpenedTab("tab_9"), tabIdentity: false)).GetRawText());
+        // Without the extension no tab is known, and a window that is not in front proves nothing.
+        var direct = new OpenedWithoutExtension(true, "Opened directly.");
+        Assert.Equal("""{"opened":true,"note":"Opened directly."}""", (await OpenUrl(direct)).GetRawText());
+        _desktop.Activated = null;
+        var unnamed = await OpenUrl(direct);
+        Assert.Equal("unknown", unnamed.GetProperty("tab").GetString());
+        Assert.Equal(windowId, unnamed.GetProperty("windowId").GetString());
+        Assert.Equal(browser, _desktop.Foreground);
+    }
+
+    [Theory]
+    [InlineData("tab_3", "tab_3")]
+    [InlineData(null, "unknown")]
+    [InlineData("timeout", "unknown")]
+    [InlineData("switched", "unknown")]
+    public async Task AWindowSwitch_NamesTheChromeTabOnlyWhileItsWindowStaysInFront(string? shown, string tab)
+    {
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        var browser = _desktop.Add(4, "Budget - Google Chrome", "chrome", appId: "Chrome");
+        _desktop.Foreground = browser;
+        var windowId = executor.Switcher.Remember(_desktop.Describe(browser)!.Identity)!;
+
+        var named = JsonSerializer.SerializeToElement(await executor.NameShownTabAsync(
+            new { focused = true, windowId },
+            async token =>
+            {
+                if (shown == "timeout") await Task.Delay(Timeout.Infinite, token);
+                if (shown == "switched") _desktop.Foreground = _chat;
+                return shown;
+            },
+            CancellationToken.None));
+
+        Assert.Equal(tab, named.GetProperty("tab").GetString());
+        Assert.Equal(windowId, named.GetProperty("windowId").GetString());
+    }
+
+    [Fact]
+    public async Task AWindowSwitch_AsksChromeNothingForAnotherAppOrAWindowNotInFront()
+    {
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        var editor = _desktop.Add(2, "Draft - Editor", "editor");
+        _desktop.Foreground = editor;
+        var windowId = executor.Switcher.Remember(_desktop.Describe(editor)!.Identity)!;
+        Task<string?> Never(CancellationToken _) => throw new InvalidOperationException("Chrome was asked.");
+
+        var named = JsonSerializer.SerializeToElement(
+            await executor.NameShownTabAsync(new { focused = true, windowId }, Never, CancellationToken.None));
+        Assert.Equal("none", named.GetProperty("tab").GetString());
+
+        object waiting = new { opened = true, app = "Editor", windowId, foreground = false };
+        Assert.Same(waiting, await executor.NameShownTabAsync(waiting, Never, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task OpenUrl_NeverRaisesAWebAppOrAnotherChromeChannel()
     {
         var executor = new WindowsCommandExecutor(null, null, _desktop);

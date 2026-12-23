@@ -9,6 +9,12 @@ namespace Jarvis.PcHost.Core;
 
 public sealed record BrowserTab(string Id, string Title, string Url, bool Focused);
 
+// An address opened in a tab the extension created and named.
+public sealed record OpenedTab(string TabId);
+
+// An address handed to a browser on this PC without the extension, so no tab is known.
+public sealed record OpenedWithoutExtension(bool Opened, string Note);
+
 public sealed record BrowserElement(int Index, string Role, string Name, string Value);
 
 public sealed record BrowserSnapshot(
@@ -105,9 +111,15 @@ public sealed class BrowserExecutor : IDisposable
         if (extension?.IsConnected != true) return openInDefaultBrowser(normalized);
         if (!_isEnabled()) throw new BrowserActionRefusedException("browser_off");
 
-        await extension.OpenUrlAsync(normalized, cancellationToken).ConfigureAwait(false);
-        return new { opened = true };
+        var tabId = await extension.OpenUrlAsync(normalized, cancellationToken).ConfigureAwait(false);
+        return tabId is null ? new { opened = true } : new OpenedTab(tabId);
     }
+
+    /// <summary>The one selected tab of the Chrome window in front, or null when the extension cannot prove one.</summary>
+    public async Task<string?> ShownTabIdAsync(CancellationToken cancellationToken) =>
+        _isEnabled() && _extensionPort?.IsConnected == true
+            ? await FrontTabIdAsync(cancellationToken).ConfigureAwait(false)
+            : null;
 
     private async Task<object> ListTabsAsync(int offset, CancellationToken cancellationToken)
     {

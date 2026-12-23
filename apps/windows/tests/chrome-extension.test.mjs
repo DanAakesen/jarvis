@@ -8,7 +8,7 @@ const [worker, executor] = await Promise.all([read("../chrome-extension/service-
 
 // Runs the real service worker against a fake Chrome with two windows showing same-titled tabs.
 // A null lastFocused or windows makes that Chrome call fail.
-async function ask(request, { lastFocused = { id: 7, focused: true }, windows = [] } = {}) {
+async function ask(request, { lastFocused = { id: 7, focused: true }, windows = [], created = [] } = {}) {
   const event = { addListener() {} }, tab = (id, windowId, active) => ({ id, windowId, active, title: "Budget", url: "https://example.com/" + id });
   const known = value => async () => { if (!value) throw new Error("No window"); return value; };
   let receive, answer;
@@ -18,8 +18,9 @@ async function ask(request, { lastFocused = { id: 7, focused: true }, windows = 
     chrome: {
       runtime: { onStartup: event, onInstalled: event, connectNative: () => ({
         onMessage: { addListener: listener => { receive = listener; } }, onDisconnect: event, postMessage: answer }) },
-      tabs: { onRemoved: event, query: async () => [tab(1, 7, false), tab(2, 7, true), tab(3, 8, true)] },
-      windows: { WINDOW_ID_NONE: -1, getLastFocused: known(lastFocused), getAll: known(windows) },
+      tabs: { onRemoved: event, query: async () => [tab(1, 7, false), tab(2, 7, true), tab(3, 8, true)],
+        create: async ({ url }) => { created.push(url); return { id: 40, windowId: 8, url }; } },
+      windows: { WINDOW_ID_NONE: -1, getLastFocused: known(lastFocused), getAll: known(windows), update: async () => {} },
       debugger: { onDetach: event, attach: async () => {}, detach: async () => {}, sendCommand: async () => ({}) },
       scripting: { executeScript: async () => {} },
       alarms: { onAlarm: event, create() {} },
@@ -46,6 +47,17 @@ test("an unreadable last-focused window never leaves several tabs focused", asyn
   assert.deepEqual(await focused(windows()), []);
   assert.deepEqual(await focused(windows(7, 8)), []);
   assert.deepEqual(await focused({ lastFocused: null, windows: null }), []);
+});
+
+test("an open names the tab it created only when the desktop asks", async () => {
+  const created = [], open = { type: "open_url", url: "https://example.com/" };
+  const named = await ask({ ...open, identify: true }, { created });
+  assert.deepEqual(named.result, { opened: true, focused: true, tabId: "tab_40" });
+  // A desktop app from before this asks without the field and accepts only these two.
+  assert.deepEqual((await ask(open, { created })).result, { opened: true, focused: true });
+  assert.equal(created.length, 2);
+  assert.equal((await ask({ ...open, identify: "yes" }, { created })).error, "not_allowed");
+  assert.equal(created.length, 2);
 });
 
 test("the desktop's focused-field check is one the extension runs", async () => {
