@@ -12,6 +12,7 @@ import {
   normalizeAppleWorkoutType,
   type CountedWorkoutCategory,
 } from './workout-type.js';
+import { matchWorkouts } from './workout-match.js';
 import type { MealLogRange } from '../routes/meal-log.js';
 
 type HistoryKind = 'metrics' | 'sleep' | 'workouts';
@@ -90,21 +91,18 @@ interface HistoricalWorkout {
 interface ClassifiedWorkout {
   row: HistoricalWorkout;
   category: CountedWorkoutCategory;
+  startedMs: number | null;
 }
-
-const workoutMatchWindow = 2 * 60 * 60 * 1000;
 
 /** Count each synced gym/run workout once, matching the nearest compatible unused manual log within two hours. */
 export function monthlyTraining(rows: HistoricalWorkout[]) {
   const months = new Map<string, { days: Set<string>; total: number; kcal: number; measured: number }>();
-  const manual = new Map<number, ClassifiedWorkout[]>();
-  const used = new Set<ClassifiedWorkout>();
   const classified: ClassifiedWorkout[] = [];
   for (const row of rows) {
     const category = row.manual
       ? classifyManualWorkout({ sessionType: row.kind, title: row.title })
       : classifySyncedWorkout(row.kind, row.activityIdentifier);
-    if (category) classified.push({ row, category });
+    if (category) classified.push({ row, category, startedMs: row.started?.getTime() ?? null });
   }
   function count(day: string, activeKcal: number | null) {
     const key = day.slice(0, 7);
@@ -117,31 +115,10 @@ export function monthlyTraining(rows: HistoricalWorkout[]) {
     }
     months.set(key, month);
   }
-  for (const item of classified) {
-    if (!item.row.manual || !item.row.started) continue;
-    const bucket = Math.floor(item.row.started.getTime() / workoutMatchWindow);
-    const group = manual.get(bucket) ?? [];
-    group.push(item);
-    manual.set(bucket, group);
-  }
-  for (const item of classified) {
-    if (item.row.manual) continue;
-    if (!item.row.started) { count(item.row.day, item.row.activeKcal); continue; }
-    const start = item.row.started.getTime(), bucket = Math.floor(start / workoutMatchWindow);
-    let nearest: ClassifiedWorkout | undefined;
-    let distance = Number.POSITIVE_INFINITY;
-    for (const key of [bucket - 1, bucket, bucket + 1]) {
-      for (const candidate of manual.get(key) ?? []) {
-        const delta = Math.abs(candidate.row.started!.getTime() - start);
-        if (!used.has(candidate) && candidate.category === item.category && delta < workoutMatchWindow && delta < distance) {
-          nearest = candidate;
-          distance = delta;
-        }
-      }
-    }
-    if (nearest) used.add(nearest);
-    count(nearest?.row.day ?? item.row.day, item.row.activeKcal);
-  }
+  const synced = classified.filter(item => !item.row.manual);
+  const matches = matchWorkouts(synced, classified.filter(item => item.row.manual));
+  const used = new Set(matches.values());
+  for (const item of synced) count(matches.get(item)?.row.day ?? item.row.day, item.row.activeKcal);
   for (const item of classified) {
     if (item.row.manual && !used.has(item)) count(item.row.day, item.row.activeKcal);
   }

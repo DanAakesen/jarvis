@@ -1355,25 +1355,36 @@ async function resolveSteps(
     .filter((row) => isValidDateKey(row.date) && row.date >= startDate && row.date <= endDate && row.value !== null)
     .sort((left, right) => left.date.localeCompare(right.date));
 
+  // Days whose rows are stored but cannot be read as a day total; they are unknown, not missing.
+  const unknownDays = new Set(items
+    .filter((row) => row.dailyTotal === 'unknown')
+    .map((row) => (typeof row.metric_date === 'string' ? row.metric_date.slice(0, 10) : ''))
+    .filter((date) => isValidDateKey(date) && date >= startDate && date <= endDate));
+
   if (period === 'today') {
     const todayRows = observations.filter((row) => row.date === todayKey);
     const latest = todayRows.at(-1);
     if (!latest || latest.value === null) {
-      return { command, answer: `No retained Apple Health step records for today (${todayKey}) yet.` };
+      return { command, answer: unknownDays.has(todayKey)
+        ? `Today's step total (${todayKey}) is unknown: the retained Apple Health upload is incomplete.`
+        : `No retained Apple Health step records for today (${todayKey}) yet.` };
     }
     return { command, answer: `Today (${todayKey}): ${formatInteger(latest.value)} steps in retained Apple Health records.` };
   }
 
   const label = topicPeriodLabel('steps', period);
+  const leftOut = unknownDays.size
+    ? ` ${unknownDays.size} day${unknownDays.size === 1 ? ' has' : 's have'} an incomplete upload and an unknown total.`
+    : '';
   if (observations.length === 0) {
-    return { command, answer: `No retained Apple Health step records found for ${label} (${startDate} to ${endDate}).` };
+    return { command, answer: `No ${unknownDays.size ? 'complete' : 'retained'} Apple Health step records found for ${label} (${startDate} to ${endDate}).${leftOut}` };
   }
   const total = observations.reduce((sum, row) => sum + row.value!, 0);
   const avg = total / observations.length;
   const latest = observations.at(-1)!;
   return {
     command,
-    answer: `Steps over ${label} (${startDate} to ${endDate}, retained Apple Health records): ${formatInteger(total)} total across ${observations.length} day${observations.length === 1 ? '' : 's'} (avg ${formatInteger(avg)}/day, latest ${latest.date}: ${formatInteger(latest.value!)}).`,
+    answer: `Steps over ${label} (${startDate} to ${endDate}, retained Apple Health records): ${formatInteger(total)} total across ${observations.length} day${observations.length === 1 ? '' : 's'} (avg ${formatInteger(avg)}/day, latest ${latest.date}: ${formatInteger(latest.value!)}).${leftOut}`,
   };
 }
 

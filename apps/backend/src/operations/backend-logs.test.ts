@@ -1,7 +1,9 @@
+import { Writable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
+import { createLogger } from '../logging.js';
 import { createBackendLogsModule } from './backend-logs.js';
 
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
@@ -61,6 +63,26 @@ describe('backend request diagnosis', () => {
       await expect(tool.execute(bad, {} as never, new AbortController().signal)).rejects.toThrow();
     }
     expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it('reads back which Home goal was dropped and why from the line the logger wrote', async () => {
+    const lines: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { lines.push(chunk.toString()); done(); } });
+    createLogger({ logLevel: 'info' }, undefined, output)
+      .warn({ goal: 'sleep', reason: 'timeout', detail: 'private-text' }, 'health.home_goal_unavailable');
+    // A stored line is untrusted, so the reader must filter it again.
+    const hostile = JSON.stringify({ ...JSON.parse(lines[0]!), goal: 'private-goal', reason: 'private-reason', token: 'private-token' });
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ tables: [{
+      name: 'PrimaryResult', columns: ['TimeGenerated', 'IngestedAt', 'ContainerAppName_s', 'Log_s'].map(name => ({ name })),
+      rows: [lines[0]!, hostile].map(line => ['2026-11-22T23:06:43Z', '2026-11-22T23:07:43Z', target.appName, line]),
+    }] }));
+    const tool = createBackendLogsModule({ config: target, now, fetch, getToken: async () => 'test' }).tools[0]!;
+    const result = await tool.execute({ severity: 'warning' }, {} as never, new AbortController().signal);
+    expect(result).toMatchObject({ status: 'ok', records: [
+      { event: 'health.home_goal_unavailable', fields: { goal: 'sleep', reason: 'timeout' } },
+      { event: 'health.home_goal_unavailable', fields: {} },
+    ] });
+    expect(JSON.stringify(result)).not.toContain('private-');
   });
 
   it('keeps delayed, partial or inaccessible evidence distinct from success', async () => {

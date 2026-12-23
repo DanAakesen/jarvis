@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { healthkitDailyTotalMetrics } from '../health/normalize.js';
 
 /** Wire contract of `POST /health/sync`, sent by the iPhone app. */
 export interface DeviceSample { id: string; metric: string; unit: string; start: string; end: string; value: number; source: string | null; aggregation?: 'daily_total' }
@@ -70,7 +71,7 @@ export function parseDeviceSync(body: unknown): DeviceSyncParse {
       return { ok: false, reason: 'Invalid Health sample.' };
     }
     if (row.aggregation !== undefined && (row.aggregation !== 'daily_total' ||
-        !['step_count', 'active_energy_burned', 'active_energy', 'apple_exercise_time'].includes(row.metric) ||
+        !healthkitDailyTotalMetrics.includes(row.metric) ||
         row.value < 0)) return { ok: false, reason: 'Invalid daily activity total.' };
     samples.push({ id: row.id, metric: row.metric, unit: row.unit, ...times, value: row.value, source,
       ...(row.aggregation === 'daily_total' ? { aggregation: 'daily_total' as const } : {}) });

@@ -54,7 +54,7 @@ and when this file no longer matches the registry.
 | 12 | `health_saved_food` | 489 | 489 | 686 |
 | 13 | `health_nutrition_history` | 447 | 447 | 686 |
 | 14 | `message_dan` | 444 | 444 | 880 |
-| 15 | `health_query` | 391 | 391 | 1182 |
+| 15 | `health_query` | 391 | 391 | 1209 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
 
@@ -128,7 +128,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `github_write` | factory | chat and voice | action | ok | "merge pull requesten" (da, #2) | ok (13 calls) | 590 |  |
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
 | `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 279 |  |
-| `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 204 |  |
+| `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (7 calls, 1 typed refusals or failures proven) | 204 |  |
 | `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (10 calls, 1 typed refusals or failures proven) | 690 |  |
 | `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 972 |  |
 | `health_nutrition_history` | health | chat and voice | unclassified | ok | "correct the burger in my food log" (en, #3) | ok (5 calls, 1 typed refusals or failures proven) | 447 |  |

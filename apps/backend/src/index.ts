@@ -284,6 +284,7 @@ import { createHomeBriefing } from './home/briefing.js';
 import {
   createHomeGenerationStore, createHomeGenerator, type HomeGenerator, type HomeModel,
 } from './home/generation.js';
+import { composeHomeHealth } from './home/health-composition.js';
 import { createFoundryHomeModel } from './home/model.js';
 import { createSqlHomeBackend } from './database/home-generation-store.js';
 import { registerBriefingRoutes } from './home/briefing-routes.js';
@@ -1531,6 +1532,7 @@ try {
       // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
       budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',
       onRequested: () => homeGenerator?.wake(),
+      ...composeHomeHealth(config, database.pool, logger),
     }) : undefined;
   if (briefing && database && homeModel) {
     homeGenerator = createHomeGenerator({
