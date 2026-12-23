@@ -10,7 +10,7 @@ const CAPTURE_TIMEOUT_MS = 14_000;
 const MAX_BUFFERED_TURN_FRAMES = 4;
 const MAX_UNAVAILABLE_TURNS = 8;
 const VALID_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
-const UNAVAILABLE_DESCRIPTION = 'Shared frame unavailable for this request.';
+export const UNAVAILABLE_DESCRIPTION = 'Shared frame unavailable for this request.';
 
 export type VoiceVisualReason =
   | 'image_accepted'
@@ -32,6 +32,8 @@ export interface VoiceFrameCaptioner {
     readonly messageId?: string;
     readonly question?: string;
     readonly capturedAt?: Date;
+    // Refuse (404) a frame the server received before this time, or one it cannot date.
+    readonly notBefore?: number;
     readonly signal: AbortSignal;
   }): Promise<{ readonly description: string; readonly capturedAt: string; readonly captionMs: number }>;
   discardFrame?(input: {
@@ -43,7 +45,7 @@ export interface VoiceFrameCaptioner {
 }
 
 export function createVoiceFrameCaptioner(dependencies: {
-  readonly frameStore: Pick<FrameStore, 'bind' | 'consume' | 'discard'>;
+  readonly frameStore: Pick<FrameStore, 'bind' | 'consume' | 'discard'> & Partial<Pick<FrameStore, 'metadata'>>;
   readonly screenVision: Pick<ScreenVisionService, 'caption'>;
   readonly readVisionSettings: () => Promise<{
     readonly model: string;
@@ -61,6 +63,10 @@ export function createVoiceFrameCaptioner(dependencies: {
       };
       if (!dependencies.frameStore.bind(input.frameId, identity)) {
         throw new ScreenVisionError(404, 'Frame unavailable');
+      }
+      if (input.notBefore !== undefined) {
+        const storedAt = dependencies.frameStore.metadata?.(input.frameId, identity)?.capturedAt;
+        if (storedAt === undefined || storedAt < input.notBefore) throw new ScreenVisionError(404, 'Frame unavailable');
       }
       const image = dependencies.frameStore.consume(input.frameId, identity);
       if (!image) throw new ScreenVisionError(404, 'Frame unavailable');

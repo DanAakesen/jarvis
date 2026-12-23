@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
-import { voiceInputTextMaxChars } from '@jarvis/contracts';
+import { voiceInputTextMaxChars, voiceInputVisualSchema, type VoiceInputVisual } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import { rememberFastPathAnswer, scrollMotionAtCue } from '../core/reflex.js';
 import { stopSharedScrollForTurn } from '../core/scroll-stop.js';
+import type { VisualContext } from '../core/visual-context.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { StopMotion } from '../core/work-context.js';
+import type { LiveTypedVisualTurn } from './live-typed-visual.js';
 import { lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
 import { whenAborted } from './tool-policy.js';
@@ -131,6 +133,12 @@ import { whenAborted } from './tool-policy.js';
  *     Mail selection than the first send (`mailSelection: null` against a stored selection, or a malformed one, included) is a
  *     `conflict`, or a close while that id's save is pending; a retry that names neither asserts nothing and is the same press. The
  *     pieces are compared as sent (object keys sorted), never rebound, rewritten or forwarded again. Only the first send is bound.
+ *  T21 A frame may name the picture of the running camera or screen share that Dan saw at Send (`visual`, live-typed-visual.ts), only when
+ *     the host can read it (`answered.visual`), which is what `ready.acceptsVisualFrame` advertises; otherwise the key is `invalid`.
+ *     `visual.turnId` is that frame's `clientMessageId`. It is part of the press (saved with it, and a retry naming another picture is a
+ *     `conflict` as in T20) and is read once, as soon as the message is saved, for that message's one Jarvis turn. A picture that cannot
+ *     be used reaches the turn as unavailable; the answer, receipt and speech are otherwise unchanged. A frame without `visual` carries
+ *     no picture claim at all.
  * Every bound is a PROPOSAL (`PROPOSED_LIVE_TYPED_BOUNDS`): proposed and not confirmed by the owner, yet it IS what a typed Send uses
  * (`maxSpokenChars` and `maxTurns` below) unless a host passes `answered.bounds`; `index.ts` passes none.
  *
@@ -170,11 +178,13 @@ export type LiveTypedBounds = { -readonly [K in keyof typeof PROPOSED_LIVE_TYPED
 export type LiveTypedScope = 'windows' | 'iphone';
 export type LiveTypedRejection = 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict';
 
-/** The only context a Windows frame may carry (iPhone: none). The host interprets it; this module only passes it on. */
+/** The only context a frame may carry (iPhone: `visual` alone). The host interprets it; this module only passes it on. */
 export interface LiveTypedContext {
   readonly windowsOrigin?: Readonly<Record<string, unknown>>;
   readonly windowsTabGrant?: string;
   readonly mailSelection?: unknown;
+  /** Validated here and only present when the host reads pictures (T21). */
+  readonly visual?: VoiceInputVisual;
 }
 
 export interface LiveTypedTurn {
@@ -323,6 +333,8 @@ export interface LiveTypedAnswerRequest {
   readonly jarvisSessionId: string;
   readonly epoch: number;
   readonly grantId: string;
+  /** Present when the message named a picture (T21): the description, or that it is unavailable. */
+  readonly resolveVisual?: () => Promise<VisualContext>;
 }
 
 /**
@@ -427,6 +439,8 @@ export interface LiveTypedInputOptions {
     readonly store: (reply: LiveTypedStoredReply) => Promise<LiveTypedStoreResult>;
     /** `broker.appendSpoken`. Never "heard" (W13). */
     readonly speak: (content: string, eventId: string) => LiveContextOutcome;
+    /** Reads the picture a message named (T21). Never rejects. Only with it does `ready` carry `acceptsVisualFrame` and `visual` pass. */
+    readonly visual?: (turn: LiveTypedVisualTurn) => Promise<VisualContext>;
   };
   /** Each transition of a stored answer's spoken append and the provider-transcript evidence for it (T12). Never awaited; a throw goes to `onError`. */
   readonly onOutcome?: (outcome: LiveTypedOutcome) => void;
@@ -458,8 +472,13 @@ const piece = (value: unknown): string =>
     inner !== null && typeof inner === 'object' && !Array.isArray(inner)
       ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
       : inner);
-// A retry naming another Windows origin or Mail selection than the first send is not that press (T20); one naming neither is.
-const retryChangesContext = (frame: Readonly<Record<string, unknown>>, known: { readonly origin?: string; readonly mail?: string }): boolean => {
+// A retry naming another Windows origin, Mail selection or picture than the first send is not that press (T20, T21); one naming
+// none is.
+const retryChangesContext = (
+  frame: Readonly<Record<string, unknown>>,
+  known: { readonly origin?: string; readonly mail?: string; readonly picture?: VoiceInputVisual },
+): boolean => {
+  if (frame.visual !== undefined && piece(frame.visual) !== piece(known.picture)) return true;
   if (frame.windowsOrigin !== undefined && piece(frame.windowsOrigin) !== known.origin) return true;
   if (frame.mailSelection === null) return known.mail !== undefined;
   return frame.mailSelection !== undefined && piece(frame.mailSelection) !== known.mail;
@@ -480,6 +499,8 @@ interface Turn {
   /** The Windows origin and Mail selection the first send named, canonical: a retry that names another is a conflict (T20). */
   readonly origin?: string;
   readonly mail?: string;
+  /** The picture the first send named (T21). */
+  readonly picture?: VoiceInputVisual;
   /** The live epoch and grant the turn was accepted under: a Send with neither is `not_ready`, so a turn always has both. */
   readonly epoch: number;
   readonly grantId: string;
@@ -513,6 +534,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
   // `joins` is allowed only when the host's store takes it (T17).
   const allowedKeys = new Set(KEYS[options.scope]);
   if (options.acceptsJoins === true) allowedKeys.add('joins');
+  if (answered?.visual) allowedKeys.add('visual');
   let socketOpen = true;
   let readySent = 0;
   let unreceipted = 0;
@@ -656,6 +678,14 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     ran.add(turn.messageId as string);
     let pending: Promise<LiveTypedAnswer>;
     try {
+      // The frame is short-lived and the ask lane may be busy, so it is read now, once, for this message only (T21).
+      const picture = turn.picture && answered.visual?.({
+        visual: turn.picture,
+        messageId: turn.messageId as string,
+        text: turn.text,
+        epoch: turn.epoch,
+        grantId: turn.grantId,
+      });
       pending = answered.run({
         clientMessageId: turn.clientMessageId,
         messageId: turn.messageId as string,
@@ -663,6 +693,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         jarvisSessionId: options.jarvisSessionId,
         epoch: turn.epoch,
         grantId: turn.grantId,
+        ...(picture ? { resolveVisual: () => picture } : {}),
       }, () => {
         if (turn.reply === 'asked') turn.reply = 'running';
       }, text => store(turn, text));
@@ -786,6 +817,12 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         return reject(rawId, 'invalid');
       }
       const joins = named as string | undefined;
+      // The picture is this message's own: the handle must have been uploaded under its clientMessageId (T21).
+      const picture = frame.visual === undefined ? undefined : voiceInputVisualSchema.safeParse(frame.visual).data;
+      if (frame.visual !== undefined && picture?.turnId !== rawId) {
+        if (awaiting) return closeSession(1008, 'Invalid voice event');
+        return reject(rawId, 'invalid');
+      }
       const trimmed = text.trim();
       const hash = createHash('sha256').update(trimmed).digest('hex');
       if (known) {
@@ -814,13 +851,13 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
       if (epoch === undefined || grantId === undefined) return reject(rawId, 'not_ready');
       if (options.busy?.({ captureSuspended: frame.microphoneSuspended === true })) return reject(rawId, 'busy');
       if (turns.size >= bounds.maxTurns) return reject(rawId, 'unavailable');
-      const context: LiveTypedContext = {
+      const bindable: LiveTypedContext = {
         ...(frame.windowsOrigin !== undefined ? { windowsOrigin: frame.windowsOrigin as Readonly<Record<string, unknown>> } : {}),
         ...(frame.windowsTabGrant !== undefined ? { windowsTabGrant: frame.windowsTabGrant as string } : {}),
         ...(frame.mailSelection !== undefined ? { mailSelection: frame.mailSelection } : {}),
       };
-      if (Object.keys(context).length > 0) {
-        const refusal = options.bindContext?.(context);
+      if (Object.keys(bindable).length > 0) {
+        const refusal = options.bindContext?.(bindable);
         if (refusal !== undefined) return closeSession(1008, refusal);
       }
       accept({
@@ -831,6 +868,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         ...(joins !== undefined ? { joins } : {}),
         ...(frame.windowsOrigin !== undefined ? { origin: piece(frame.windowsOrigin) } : {}),
         ...(frame.mailSelection !== undefined && frame.mailSelection !== null ? { mail: piece(frame.mailSelection) } : {}),
+        ...(picture ? { picture } : {}),
         epoch,
         grantId,
         state: 'saving',
@@ -838,7 +876,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         reply: 'none',
         handoff: 'none',
         noReplyFrame: 'none',
-      }, context);
+      }, picture ? { ...bindable, visual: picture } : bindable);
     },
 
     lifecycle(event) {
@@ -853,6 +891,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
           maxChars: voiceInputTextMaxChars,
           interruptResponse: false,
           ...(options.acceptsMicrophoneSuspended ? { acceptsMicrophoneSuspended: true } : {}),
+          ...(answered.visual ? { acceptsVisualFrame: true } : {}),
         }, event.epoch, lastGrant);
         return;
       }
@@ -969,6 +1008,7 @@ export function createLiveTypedAnswer(options: {
       signal: options.signal,
       isCurrent: options.isCurrent,
       dispatched: onDispatched,
+      ...(request.resolveVisual ? { resolveVisual: request.resolveVisual } : {}),
     }, keep && (async held => {
       // The lane runs this after the answer and before it frees the lane, so a spoken follow-up behind this turn sees the stored answer.
       const answer = answerOf(held);

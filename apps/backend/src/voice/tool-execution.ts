@@ -283,12 +283,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const proactivePromise = host.refreshProactiveContext();
       void proactivePromise.catch(() => {});
       const captureSignal = AbortSignal.any([signal, host.sessionSignal]);
-      const iphoneCapture = !dispatchOrigin && host.iphoneVision
+      const iphoneCapture = !run.resolveVisual && !dispatchOrigin && host.iphoneVision
         ? await host.iphoneVision.capture(request.turnId, request.text, captureSignal, { typed: request.typed })
         : undefined;
-      const windowsCapture = dispatchOrigin && dispatchOrigin.held?.() !== false
+      const windowsCapture = !run.resolveVisual && dispatchOrigin && dispatchOrigin.held?.() !== false
         ? await host.captureWindowsScreen(captureSignal, request.text)
         : undefined;
+      const typedVisual = run.resolveVisual ? await run.resolveVisual(captureSignal) : undefined;
       const turnProactiveContext = await proactivePromise;
       if (!run.isCurrent()) return abandoned;
       let homeBriefing: BriefingTurn | undefined;
@@ -306,7 +307,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // Access lost while preparing: Jarvis still answers, with no screen or owner authority. The turn keeps the lost origin,
       // so every Windows action is refused as it is when access ends during the run.
       const windowsOrigin = dispatchOrigin?.held?.() === false ? undefined : dispatchOrigin;
-      const visualContext = dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
+      const visualContext = run.resolveVisual ? typedVisual : dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
       const screenNote = windowsOrigin ? app.workspaceCommands.windowsScreen(windowsOrigin) : undefined;
       const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
       run.dispatched();

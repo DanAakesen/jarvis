@@ -1724,6 +1724,7 @@ try {
     modules.push(createLiveTrialModule({
       trial: config.liveTrial,
       ports: createLiveTrialPorts({ projectEndpoint: config.foundryProjectEndpoint, credential }),
+      ...(voiceVision ? { vision: voiceVision } : {}),
     }));
   }
   const budgetAlertStore = alertActivityStore;
