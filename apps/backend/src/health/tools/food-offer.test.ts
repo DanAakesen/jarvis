@@ -189,7 +189,7 @@ describe('approving an estimate of a photo', () => {
   });
 
   const total = { ...shown, text: 'I dag har du spist 1800 kcal.' };
-  const macroTotal = { ...shown, text: 'I dag har du spist 1800 kcal og 90 g protein fra 500 g mad.' };
+  const macroTotal = { ...shown, text: 'For 500 g mad i dag: 1800 kcal og 90 g protein.' };
   const diaryRead = { ...uploaded, toolCalls: [{ id: '1', tool: 'health_query', outcome: 'ok' as const, taskId: null }] };
   it.each<[string, History]>([
     ['a bare daily total', [uploaded, total]],
@@ -215,7 +215,7 @@ describe('approving an estimate of a photo', () => {
     }
     const equal = output('proteindrik');
     Object.assign(equal.food, { proteinGrams: { value: 10, quote: '10 g' }, fatGrams: { value: 10, quote: '10 g' } });
-    const offer = { ...shown, text: '220 ml: 101 kcal. Protein: 10 g Fedt: 10 g' };
+    const offer = { ...shown, text: 'For 220 ml: 101 kcal. Protein: 10 g Fedt: 10 g' };
     expect((await resolve([seen, offer], 'proteindrik', undefined, equal)).result)
       .toMatchObject({ status: 'approved', food: { proteinGrams: 10, fatGrams: 10 } });
   });
@@ -229,6 +229,8 @@ describe('approving an estimate of a photo', () => {
     ['a volume as energy', shown.text, { energyKcal: amount(220, '220 ml') }],
     ['repeated protein as carbohydrates', `${shown.text}. I alt 24 g protein.`, { carbohydratesGrams: amount(24, '24 g') }],
     ['protein only as carbohydrates', shown.text, { proteinGrams: null, carbohydratesGrams: amount(24, '24 g') }],
+    ['an amount no label binds as carbohydrates', 'For 220 ml anslår jeg: Proteinindhold på 24 g, ca. 101 kcal.',
+      { proteinGrams: null, fatGrams: null, carbohydratesGrams: amount(24, '24 g') }],
   ])('does not save %s', async (_, text, mixedUp) => {
     const answer = output('proteindrik');
     Object.assign(answer.food, mixedUp);
@@ -240,10 +242,16 @@ describe('approving an estimate of a photo', () => {
     'I dag har du spist 1800 kcal. Protein i alt: 90 g',
     'I dag: 1800 kcal, 90 g of protein og 40 g sukker.',
     '| Kalorier | 1800 kcal |\n| Protein | 90 g |',
+    'I dag har du spist 1800 kcal og proteinen er på 90 g.',
+    'I dag: 1800 kcal og 90 g proteiner.',
+    'I dag har du spist 1800 kcal, og protein i dag er 90 g.',
+    'I dag: 1800 kcal. Proteinindholdet er 90 g.',
+    'Today you are at 1800 kcal, and your protein came to 90 g.',
+    'I dag: 1800 kcal, og proteinen står for 90 g.',
   ])('does not count a nutrient amount as the portion in "%s"', async text => {
-    for (const proteinGrams of [amount(90, '90'), null]) {
+    for (const macros of [{ proteinGrams: amount(90, '90') }, { carbohydratesGrams: amount(90, '90') }, {}]) {
       const answer = output('proteindrik');
-      Object.assign(answer.food, { energyKcal: amount(1800, '1800 kcal'), proteinGrams, fatGrams: null });
+      Object.assign(answer.food, { energyKcal: amount(1800, '1800 kcal'), proteinGrams: null, fatGrams: null }, macros);
       const { result, asked } = await resolve([seen, { ...shown, text }], 'proteindrik', undefined, answer);
       expect(result).toEqual({ status: 'unanswered' });
       expect(asked.every(entry => entry.photo === undefined)).toBe(true);
@@ -253,8 +261,10 @@ describe('approving an estimate of a photo', () => {
   it.each([
     'For 220 ml anslår jeg: Protein: 24 g Fedt: 0 g Kalorier: ca. 101 kcal',
     'Protein 24 g Fedt 0 g, 101 kcal for 220 ml.',
-    '220 g: 101 kcal, 24 g protein 0 g fedt',
     '**Portion:** 220 ml\n- *Kalorier*: 101 kcal\n- *Protein*: ca. 24 g\n- *Fedt*: 0 g',
+    'Portion: 220 g\nKalorier: 101 kcal\nProtein 24 g\nFedt 0 g',
+    'For 220 ml I estimate: Protein: 24 g, Calories: about 101 kcal, Fat: 0 g',
+    'Serving size: 220 g. 101 kcal, 24 g protein, 0 g fat.',
   ])('still saves the estimate written as "%s"', async text => {
     expect((await resolve([seen, { ...shown, text }], 'proteindrik')).result).toMatchObject(saved('proteindrik'));
   });

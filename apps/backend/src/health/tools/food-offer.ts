@@ -85,13 +85,16 @@ const tolerance = (value: number) => Math.max(1, value * 0.02);
 
 const plain = (value: string) => value.replace(/\*\*|__/gu, '');
 
-// A cited figure fits a field only if its unit does and no other nutrient is named beside it.
-const energyFigure = /^[\d.,]*(?![\d.,]|\s*(?:kj|kilojoules?|kg|g|grams?|gram|mg|ml|cl|dl|liters?|litres?|l|%)(?![\p{L}]))/iu;
+// The units a picture estimate's figures must carry.
+const energyFigure = /^[\d.,]*(?<![.,])\s*(?:kcal|calories|cal)(?![\p{L}])/iu;
 const gramFigure = /^[\d.,]*(?![\d.,]|\s*(?:kcal|calories|cal|kj|kilojoules?|kg|mg|ml|cl|dl|liters?|litres?|l|%)(?![\p{L}]))/iu;
 const massOrVolume = new RegExp(bareMassOrVolPattern, 'giu');
-// Mass or volume figures no nutrient is named beside: how much was pictured, rather than what is in it.
-const portionFigures = (text: string, nutrients = nutrientFigures(text)) =>
-  Array.from(text.matchAll(massOrVolume), match => match.index).filter(at => !nutrients.has(at));
+// A figure is a portion only when the words before it say so; an unrecognised gram figure may be a nutrient amount.
+// "for" must open a phrase or follow the calories, so "protein står for 90 g" is not one.
+const portionLead =
+  /(?:(?:^\s*|[.,!?:;(\n]\s*|(?:kcal|calories)\s+)(?:[-•]\s*)?for|(?<![\p{L}])(?:portion(?:en|sstørrelse)?|serving)(?:\s+size)?)\s*[:=(]?\s*(?:(?:a|an|the|en|et)\s+)?(?:(?:ca\.?|cirka|about|~)\s*)?$/iu;
+const statesPortion = (text: string, nutrients = nutrientFigures(text)) => Array.from(text.matchAll(massOrVolume))
+  .some(({ index }) => !nutrients.has(index) && portionLead.test(text.slice(0, index)));
 
 // Where the cited excerpt states this quantity. The interpreter associates that excerpt with a nutrient.
 function quantityPositions(message: string, evidence: z.infer<typeof numericEvidence>, maximum: number): number[] {
@@ -106,10 +109,6 @@ function quantityPositions(message: string, evidence: z.infer<typeof numericEvid
     statedNumber(literal, evidence.value) && starts.some(start => index >= start && index + literal.length <= start + quote.length)
       ? [index] : []);
 }
-
-// Whether every quantity can have a figure of its own.
-const ownFigures = (positions: readonly number[][], used: readonly number[] = []): boolean => !positions.length ||
-  positions[0]!.some(at => !used.includes(at) && ownFigures(positions.slice(1), [...used, at]));
 
 /** Whether Jarvis actually showed this energy total in one of these messages. */
 export function showsEnergy(history: readonly ConversationMessage[], energyKcal: number): boolean {
@@ -140,7 +139,7 @@ function estimatedPhoto(source: OfferMessage, prior: readonly OfferMessage[]) {
   const before = prior.slice(0, Math.max(at, 0));
   const turn = before[lastIndex(before, message => message.role === 'dan')];
   if (!offer || !turn || !uploadedImages(turn).length && !seenCameraLook(turn) ||
-      offer.replyToTurnId !== turn.id || !portionFigures(plain(offer.text)).length ||
+      offer.replyToTurnId !== turn.id || !statesPortion(plain(offer.text)) ||
       turn.toolCalls?.some(call => call.outcome === 'ok' && diaryReads.has(call.tool)) ||
       prior.slice(at + 1).some(message => message.role === 'dan' && (uploadedImages(message).length || seenCameraLook(message))) ||
       uploadedImages(source).length) return null;
@@ -163,11 +162,12 @@ function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extracte
   const positions = fields.flatMap(field => {
     if (!food[field]) return [];
     const found = quantityPositions(offer.text, food[field], field === 'energyKcal' ? 10000 : 1000);
-    return [nutrients ? found.filter(at => (nutrients.get(at) ?? field) === field &&
-      (field === 'energyKcal' ? energyFigure : gramFigure).test(text.slice(at))) : found];
+    // In a picture estimate calories carry their unit and a macro stands beside its own name.
+    return [nutrients ? found.filter(at => field === 'energyKcal'
+      ? !nutrients.has(at) && energyFigure.test(text.slice(at))
+      : nutrients.get(at) === field && gramFigure.test(text.slice(at))) : found];
   });
-  // A picture estimate also keeps one figure for the portion, so the portion cannot double as a nutrient.
-  if (positions.some(found => !found.length) || nutrients && !ownFigures([...positions, portionFigures(text, nutrients)])) return null;
+  if (positions.some(found => !found.length)) return null;
   return { energyKcal: food.energyKcal.value, proteinGrams: food.proteinGrams?.value ?? null,
     carbohydratesGrams: food.carbohydratesGrams?.value ?? null, fatGrams: food.fatGrams?.value ?? null,
     fiberGrams: food.fiberGrams?.value ?? null };
