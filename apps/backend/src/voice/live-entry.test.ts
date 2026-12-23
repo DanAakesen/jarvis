@@ -7316,8 +7316,63 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>);
       const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
-      return { pc, provider, device, say, outputs, receipt, tool };
+      return { app, pc, provider, device, say, outputs, receipt, tool };
     };
+
+    it.each(['has closed it', 'is still closing it'])(
+      'keeps words queued behind a busy PI turn out of what comes to the front once a faster command %s', async (state) => {
+        const { app, pc, provider, say, outputs, tool } = await spokenPcCall(
+          { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
+            ? { operation: 'done', confidence: 1 }
+            : { operation: 'type', targetIndex: 2, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+          {
+            classify: async (text, targets) => {
+              const closing = text.startsWith('Close');
+              const found = targets.find(({ choice }) => choice === (closing ? 'pc_app_close' : 'pc_app_act'));
+              return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+                target: found
+                  ? { ...found, arguments: { ...found.arguments, ...(closing ? { app: 'Visual Studio Code' } : { goal: text }) } }
+                  : null };
+            },
+          },
+        );
+        // The PC closes at once; in one case its receipt is held back, so the command is still at work.
+        const channel = app.workspaceCommands.desktopPc;
+        const deliver = channel.receipt.bind(channel);
+        let answerClose = () => {};
+        vi.spyOn(channel, 'receipt').mockImplementation((owner, session, id, reply) => {
+          if (state === 'has closed it' || !JSON.stringify(reply).includes('"closing"')) return deliver(owner, session, id, reply);
+          answerClose = () => { deliver(owner, session, id, reply); };
+          return true;
+        });
+        const status = (turn: number) => {
+          const sent = outputs().map(frame => frame.item as { call_id?: string; output: string })
+            .find(item => item.call_id === `call-${turn}`);
+          return sent && (JSON.parse(sent.output) as { status?: string }).status;
+        };
+
+        say(1, 1_000, 'What is new today?');
+        await until(() => provider.runs.length === 1, 'the first PI turn');
+        say(2, 5_000, 'Type "hello".');
+        say(3, 9_000, 'Close Visual Studio Code.', 'control_windows');
+        await until(() => pc.commands.some(({ command }) => command === 'close_app'), 'the close reaching the PC');
+        if (state === 'has closed it') await until(() => status(3) === 'unverified', 'the close receipt');
+        provider.runs[0]!.finish('Nothing much.');
+        await until(() => provider.runs.length === 2, 'the queued words');
+
+        expect(await tool(provider.runs[1]!, 'pc_act', { goal: 'Type "hello"' })).toMatchObject({ outcome: 'refused' });
+        expect(pc.typed).toEqual([]);
+        provider.runs[1]!.finish('An app was closed meanwhile.');
+        await until(() => outputs().length === (state === 'has closed it' ? 3 : 2), 'both answers');
+
+        // Words said after the close are not held back by it, whether or not its receipt is in.
+        say(4, 13_000, 'Type "world".', 'control_windows');
+        await until(() => status(4) !== undefined, 'the fresh command');
+        expect(status(4)).toBe('completed');
+        expect(pc.typed).toEqual(['world']);
+        answerClose();
+        await until(() => status(3) === 'unverified', 'the close receipt');
+      });
 
     it('keeps words queued behind a busy PI turn out of an app a faster command opens meanwhile', async () => {
       const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(

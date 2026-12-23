@@ -262,8 +262,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   // meant, so its input waits for an explicit switch.
   const unheldTurn = (order: number): PcTurn => {
     let own: PcTurn['target'];
+    // A later command still at work counts from its first PC call: a close names no target, yet changes what is in front.
     const overtaken = (): boolean => windowBy > order || touchedBy > order || [...atWork].some(later =>
-      later.order > order && later.pcTurn.target !== undefined && !('carried' in later.pcTurn.target));
+      later.order > order && later.pcTurn.used !== undefined);
     return {
       get target() { return own ?? (overtaken() ? { unconfirmed: true as const } : undefined); },
       set target(value) { own = value; },
