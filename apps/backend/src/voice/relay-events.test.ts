@@ -1286,6 +1286,11 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         contextPanelOpen: false,
       }, lease);
 
+      // The same app is Dan's PC, so the Windows tool also says it can open and close apps.
+      const desktopPc = winRelay.app.workspaceCommands.desktopPc;
+      desktopPc.connect(winRelay.owner, connection.sessionId, () => true, lease);
+      desktopPc.updateStatus(winRelay.owner, connection.sessionId, { controlPaused: false, wakeWord: false, capabilities: ['apps'] });
+
       const updatesBefore = sessionUpdates(winRelay.upstreamEvents).length;
       winRelay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
       winRelay.browser.send(JSON.stringify({
@@ -1295,8 +1300,11 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         windowsTabGrant: grant,
       }));
       await until(() => sessionUpdates(winRelay.upstreamEvents).length > updatesBefore, 'post-binding session.update');
-      const boundTools = sessionUpdates(winRelay.upstreamEvents).at(-1)?.session.tools?.map(t => t.name) ?? [];
-      expect(boundTools).toEqual([VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS]);
+      const bound = sessionUpdates(winRelay.upstreamEvents).at(-1)!.session;
+      expect(bound.tools?.map(t => t.name)).toEqual([VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS]);
+      expect(bound.instructions).toContain('opening or closing an installed app on this PC');
+      expect(JSON.stringify(bound.tools)).toContain('open or close an installed app on this PC, such as Spotify');
+      expect(sessionUpdates(winRelay.upstreamEvents)[0]!.session.instructions).not.toContain('installed app on this PC');
       expect(JSON.stringify(winRelay.upstreamEvents)).not.toContain(grant);
       expect(JSON.stringify(winRelay.upstreamEvents)).not.toContain(connection.sessionId);
     });
@@ -1498,7 +1506,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       });
       relay.sendUpstream(completedToolResponse('call_heard', VOICE_TOOL_ASK_JARVIS, { request: 'Request heard' }));
       await until(() => inputs.length === 2, 'heard utterance dispatched');
-      expect(bound[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: first });
+      expect(bound[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: first, held: expect.any(Function) });
+      expect(bound[1]!.held!()).toBe(false);
       expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
 
       // Next utterance picks up `second` + `next`.
@@ -1524,6 +1533,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       await expect(read(first, third)).rejects.toThrow(/Sharing ended/u);
       expect(await update(6, tab(first), 'not-a-grant')).toEqual(result(6, false));
       expect(await update(7, { sessionId: foreign.sessionId, surface: 'browser', tabId: first }, crypto.randomUUID())).toEqual(result(7, false));
+      // A refused move never leaves the next words on the tab from before.
+      expect((await askTurn('refused')).origin).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser' });
       expect(await update(8, { sessionId: connection.sessionId, surface: 'desktop' })).toEqual(result(8, true));
       expect((await askTurn('desktop')).origin).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'desktop' });
 
@@ -1574,37 +1585,30 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           reflexClassifier: {
             classify: async (_text, targets) => {
               decisionStep += 1;
-              if (decisionStep === 1) {
+              if (decisionStep <= 3) {
+                return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
+                  target: null, terminalCommand: (['missing', 'unsupported', 'ambiguous'] as const)[decisionStep - 1]! };
+              }
+              const step = decisionStep - 3;
+              if (step === 1) {
                 return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
                   target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
               }
-              if (decisionStep === 2) {
+              if (step === 2) {
                 return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
                   target: targets.find(({ choice }) => choice === 'open_web_orca_new_tab') ?? null };
               }
-              if (decisionStep === 3) {
+              if (step === 3) {
                 return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
                   target: targets.find(({ choice }) => choice === 'browser_shared_page') ?? null };
               }
-              if (decisionStep === 4) {
+              if (step === 4) {
                 return { addressed: true, intent: 'action', confidence: 0.98, needsConfirmation: false, wholeRequest: true,
                   completeCommand: true,
                   target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null };
               }
-              if (decisionStep === 5) {
-                return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-                  target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null };
-              }
-              if (decisionStep === 6) {
-                return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-                  target: null, terminalCommand: 'missing' };
-              }
-              if (decisionStep === 7) {
-                return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-                  target: null, terminalCommand: 'ambiguous' };
-              }
               return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: true,
-                target: null, terminalCommand: 'unsupported' };
+                target: targets.find(({ arguments: a }) => a.operation === 'navigate' && a.page === 'notes') ?? null };
             },
           },
           toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
@@ -1684,6 +1688,21 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         return functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)!.payload;
       };
 
+      // Terminal no-exec statuses with no earlier action to refer to -> clear spoken message, 0 frames/workspace commands/PI.
+      // `ambiguous` comes last: it asks Dan to specify, so words Decision cannot place after it would be his answer.
+      for (const [id, label, expectedStatus] of [
+        ['call_missing', 'Click the missing thing', 'missing'],
+        ['call_unsup', 'Do unsupported action', 'unsupported'],
+        ['call_ambig', 'Open the item', 'ambiguous'],
+      ] as const) {
+        const out = await invokeTool(id, VOICE_TOOL_CONTROL_WINDOWS, label);
+        expect(out).toMatchObject({ ok: false, status: expectedStatus });
+        expect(out.message).toEqual(expect.any(String));
+      }
+      expect(frames).toHaveLength(0);
+      expect(workspaceSent).toHaveLength(0);
+      expect(inputs).toHaveLength(0);
+
       // 1. Open in shared tab -> 1 open + 1 inspect, 0 PI
       const outYt = await invokeTool('call_yt', VOICE_TOOL_CONTROL_WINDOWS, 'Open YouTube');
       expect(outYt).toMatchObject({ ok: true, status: 'completed' });
@@ -1741,22 +1760,6 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(outNav.message).toContain('Opened Notes.');
       expect(workspaceSent.slice(beforeNav)).toEqual([expect.objectContaining({ operation: 'navigate', page: 'notes' })]);
       expect(inputs).toHaveLength(0);
-
-      // 6-8. Terminal no-exec statuses -> clear spoken message, 0 frames/workspace commands/PI
-      const beforeNoExecFrames = frames.length;
-      const beforeNoExecWs = workspaceSent.length;
-      for (const [id, label, expectedStatus] of [
-        ['call_missing', 'Click the missing thing', 'missing'],
-        ['call_ambig', 'Open the item', 'ambiguous'],
-        ['call_unsup', 'Do unsupported action', 'unsupported'],
-      ] as const) {
-        const out = await invokeTool(id, VOICE_TOOL_CONTROL_WINDOWS, label);
-        expect(out).toMatchObject({ ok: false, status: expectedStatus });
-        expect(out.message).toEqual(expect.any(String));
-      }
-      expect(frames).toHaveLength(beforeNoExecFrames);
-      expect(workspaceSent).toHaveLength(beforeNoExecWs);
-      expect(inputs).toHaveLength(0);
       expect(decisionStep).toBe(8);
 
       // 9. Personal/current data & follow-up via ask_jarvis -> PI directly with ZERO Jev/Decision calls!
@@ -1769,8 +1772,72 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         .map(line => JSON.parse(line) as Record<string, unknown>)
         .filter(({ msg }) => msg === 'voice.fast_path_turn');
       expect(fastPathLogs.map(({ terminalStatus }) => terminalStatus))
-        .toEqual(['completed', 'completed', 'completed', 'completed', 'completed', 'missing', 'ambiguous', 'unsupported']);
+        .toEqual(['missing', 'unsupported', 'ambiguous', 'completed', 'completed', 'completed', 'completed', 'completed']);
     }, 30_000);
+
+    it('gives PI a spoken compound request once from its control call, announced as stoppable work, with no second attempt', async () => {
+      const inputs: ConversationAgentInput[] = [];
+      let classified = 0;
+      const relay = await startRelay(
+        storeFor('72059'),
+        { async *stream(input) {
+          inputs.push(input);
+          // As pc_open does with the window it put in front.
+          if (inputs.length === 1 && input.pcTurn) {
+            input.pcTurn.used = { windowId: 'w-1' };
+            input.pcTurn.target = { windowId: 'w-1' };
+          }
+          yield 'Typed hello in Notepad.';
+        } },
+        undefined,
+        {
+          headers: { 'x-jarvis-voice-scope': 'windows' },
+          reflexClassifier: {
+            classify: async () => {
+              classified += 1;
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: false, target: null };
+            },
+          },
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        },
+      );
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      const lease = crypto.randomUUID();
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId,
+        { device: { kind: 'desktop' }, windows: [], contextPanelOpen: false }, lease);
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'first audio forwarded');
+
+      const control = async (callId: string) => {
+        relay.sendUpstream(completedToolResponse(callId, VOICE_TOOL_CONTROL_WINDOWS, { request: 'Open Notepad and type hello' }));
+        await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === callId), `tool output ${callId}`);
+        return functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)!.payload;
+      };
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_compound' });
+      await relay.commitTurn('item_compound');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Open Notepad and type hello' });
+
+      expect(await control('call_compound')).toMatchObject({ ok: true, answer: 'Typed hello in Notepad.' });
+      expect(inputs.map(({ text }) => text)).toEqual(['Open Notepad and type hello']);
+      expect(relay.received.filter(e => e.type === 'jarvis.voice.work.active').map(e => e.work)).toContainEqual(
+        [expect.objectContaining({ callId: 'call_compound' })]);
+      // The relay ties an utterance to one response, so a repeated call cannot run either path again.
+      expect(await control('call_resumed')).toMatchObject({ ok: false, status: 'uncorrelated_turn' });
+      expect(inputs).toHaveLength(1);
+      expect(classified).toBe(1);
+
+      // The next words come through the other tool and stay on the window PI opened.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_back' });
+      await relay.commitTurn('item_back');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Actually go back' });
+      relay.sendUpstream(completedToolResponse('call_back', VOICE_TOOL_ASK_JARVIS, { request: 'Actually go back' }));
+      await until(() => inputs.length === 2, 'PI got the follow-up');
+      expect(inputs[1]!.pcTurn?.target).toEqual({ windowId: 'w-1', carried: true });
+    });
 
     it('proves real /voice relay Windows v2 Decision integration: v2 control, show-data, safe PC tool, single-attempt failure receipts (429/404/bad JSON -> 1 POST, 0 PI), mid-utterance grant revocation, replay ledger, and cancellation (#2563)', async () => {
       const choiceAnswer = (choice: string, confidence = 0.99) => ({ type: 'choice' as const, choice, confidence });
@@ -1935,8 +2002,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         return functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)!.payload;
       };
 
-      // 1. Mid-utterance grant revocation before control_windows dispatch -> pinned surface 'browser', grant stripped,
-      //    1 Decision POST, 1 workspace command, 0 PI, recorded in windowsAppTurnLedger by call_id!
+      // 1. The share of the tab Dan spoke on ends before control_windows dispatch -> that request has no Windows
+      //    access at all: no Decision POST, no workspace command, no PI fallback.
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_rev_1' });
       await relay.commitTurn('item_rev_1');
       relay.sendMai({
@@ -1973,18 +2040,26 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
       };
+      relay.sendUpstream(completedToolResponse('call_v2_ended', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v2_ended'), 'ended share output');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_v2_ended')!.payload)
+        .toMatchObject({ ok: false, status: 'unavailable' });
+      expect(decisionFetchCalls).toBe(0);
+      expect(workspaceCommandsSent).toHaveLength(0);
+      expect(piInputs).toHaveLength(0);
+
+      // The next words are heard under the new desktop context and work: recorded in windowsAppTurnLedger once.
       const claimSpy = vi.spyOn(relay.app.uiNavigation, 'claimTurnExecution');
-      relay.sendUpstream(completedToolResponse('call_v2_ctrl_1', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
-      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v2_ctrl_1'), 'v2 control output');
+      expect(await runControl('call_v2_ctrl_1', 'Turn on Dark mode')).toMatchObject({ ok: true });
       expect(decisionFetchCalls).toBe(1);
-      expect(decisionBodies[0]!.state.windows_surface).toBe('browser');
+      expect(decisionBodies[0]!.state.windows_surface).toBe('desktop');
       expect(decisionBodies[0]!.state.windows_tab_shared).toBe(false);
       expect(workspaceCommandsSent).toHaveLength(1);
       expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
       expect(piInputs).toHaveLength(0);
 
       // Verify turn ledger recorded call_v2_ctrl_1 for once-only replay protection
-      const pinnedOrigin: WindowsTurnOrigin = { clientId: lease, ownerId: relay.owner, surface: 'browser', tabId };
+      const pinnedOrigin: WindowsTurnOrigin = { clientId: lease, ownerId: relay.owner, surface: 'desktop' };
       const fakeReq = { principal: { objectId: relay.owner }, server: relay.app } as unknown as Parameters<typeof lookupSequentialWindowsAppDecisionOutcome>[0];
       // The ledger is keyed by the stable spoken-utterance group, not by the provider call ID.
       const utteranceGroupId = claimSpy.mock.calls.find(call => call[2] === 'control_windows')![1];
@@ -8605,13 +8680,17 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       live.relay!.owner, live.sessionId!, { kind: 'inspect', tabId }, new AbortController().signal, grant,
     );
     const bound: Array<WindowsTurnOrigin | undefined> = [];
-    const pi = lookups({ 'What is on this tab?': 'I could not read the tab any more.' }, {
-      'What is on this tab?': async input => {
-        bound.push(windowsOriginForMessage(live.relay!.owner, input.messageId));
-        await expect(read()).rejects.toThrow(/Sharing ended/u);
-      },
+    const pi = lookups({ 'What is on this tab?': 'I could not read the tab any more.', 'And now?': 'A forecast.' }, {
+      'What is on this tab?': async () => { await expect(read()).rejects.toThrow(/Sharing ended/u); },
     });
-    const relay = await startRelay(storeFor('wk4'), pi.agent, undefined, { workControl: work.host });
+    // The origin as the turn was started with it, which is what its tools check for the rest of the run.
+    const agent: PiVoiceAgent = {
+      stream: (input, instructions, signal) => {
+        bound.push(windowsOriginForMessage(live.relay!.owner, input.messageId));
+        return pi.agent.stream(input, instructions, signal);
+      },
+    };
+    const relay = await startRelay(storeFor('wk4'), agent, undefined, { workControl: work.host });
     live.relay = relay;
     micOn(relay);
     const lease = crypto.randomUUID();
@@ -8631,16 +8710,29 @@ describe('work that keeps running when Dan interrupts the audio', () => {
     await until(() => pi.ran.length === 1, 'lookup started');
     await speaks(relay, 'item_cut', 'Hold on');
     expect(pi.aborted('What is on this tab?')).toBe(false);
+    expect(bound[0]!.held?.()).not.toBe(false);
 
     // Dan stops sharing the tab: access ends at once, the lookup itself is not cancelled and reports what happened.
     relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision: 2, windowsOrigin: origin }));
     await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.revision === 2 && e.applied === true), 'tab unshared');
     await expect(read()).rejects.toThrow(/Sharing ended/u);
     expect(pi.aborted('What is on this tab?')).toBe(false);
+    // Nor PC apps or Notes: the running turn does not fall back to what an unshared request may do.
+    expect(bound[0]!.held?.()).toBe(false);
     pi.finish('What is on this tab?');
     await until(() => outputOf(relay, 'tab') !== undefined, 'lookup answered');
     expect(outputOf(relay, 'tab')).toEqual({ ok: true, outcome: 'ok', answer: 'I could not read the tab any more.' });
     expect(bound[0]).toMatchObject({ tabId, grant });
+
+    const shared = crypto.randomUUID();
+    relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision: 3, windowsOrigin: origin, windowsTabGrant: shared }));
+    await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.revision === 3 && e.applied === true), 'tab shared again');
+    await ask(relay, 'again', 'And now?');
+    await until(() => pi.ran.length === 2, 'next lookup started');
+    expect(bound[1]).toMatchObject({ tabId, grant: shared });
+    expect(bound[1]!.held?.()).not.toBe(false);
+    expect(bound[0]!.held?.()).toBe(false);
+    pi.finish('And now?');
   });
 
   it('ends every running lookup when the call ends, and delivers nothing afterwards', async () => {

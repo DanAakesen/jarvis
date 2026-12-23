@@ -250,6 +250,22 @@ function quotedValues(goal: string): string[] {
   return [...new Set(quoted.filter(value => value.length > 0 && !hasControlCharacters(value)))].slice(0, 8);
 }
 
+/** An input that left for the PC without a definite answer, so it may or may not have been applied. */
+export class UnconfirmedInput extends ToolFailure {
+  constructor(message: string) {
+    super(message, { outcomeUnknown: true });
+  }
+}
+
+/** Once input reached the app, a later stop must not read as "nothing happened": a repeat could send twice. */
+function afterInput(error: unknown, usedApp: boolean): unknown {
+  if (!usedApp || !(error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown))) {
+    return error;
+  }
+  const note = 'Jarvis had already sent typing or a press to the app, so check it before trying again.';
+  return new ToolFailure(`${error.message.slice(0, 499 - note.length)} ${note}`, { outcomeUnknown: true });
+}
+
 function hasLuhnCardNumber(value: string): boolean {
   for (const match of value.matchAll(/(?:\d[ -]?){13,19}/gu)) {
     const digits = match[0].replace(/\D/gu, '');
@@ -285,11 +301,16 @@ function sensitiveText(value: string): boolean {
   return sensitiveGoal(value);
 }
 
+/** The PC host's rule for an observed application: "notepad++" is the only name with a plus sign. */
+export function isObservedApplication(value: unknown): value is string {
+  return typeof value === 'string' && (/^[\p{L}\p{N}_.-]{1,128}$/u.test(value) || /^notepad\+\+$/iu.test(value));
+}
+
 function validSnapshot(value: unknown): value is PcActSnapshot {
   return isRecord(value) && Object.keys(value).length === 3 &&
     typeof value.snapshotId === 'string' &&
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
-    typeof value.application === 'string' && /^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) &&
+    isObservedApplication(value.application) &&
     Array.isArray(value.elements) && value.elements.length <= 100 &&
     value.elements.every((element, index) => isRecord(element) &&
       Object.keys(element).length === 3 && element.index === index &&
@@ -311,8 +332,7 @@ function readCapture(value: unknown): PcActCapture | undefined {
   if (!isRecord(value) || Object.keys(value).length !== 5 ||
       typeof value.snapshotId !== 'string' ||
       !/^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) ||
-      typeof value.application !== 'string' ||
-      !/^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) ||
+      !isObservedApplication(value.application) ||
       !Number.isInteger(value.width) || (value.width as number) < 1 || (value.width as number) > 1280 ||
       !Number.isInteger(value.height) || (value.height as number) < 1 || (value.height as number) > 720 ||
       typeof value.png !== 'string' || value.png.length === 0 ||
@@ -392,7 +412,7 @@ function approvalSummary(
     ? 'VS Code'
     : application === 'explorer'
       ? 'File Explorer'
-      : application.replace(/[^\p{L}\p{N} ._-]/gu, ' ').slice(0, 80);
+      : application.replace(/[^\p{L}\p{N} ._+-]/gu, ' ').slice(0, 80);
   const targetName = target.name.replace(/[^\p{L}\p{N} .,:'/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 80);
   const description = targetName ? `${target.role} "${targetName}"` : target.role;
   return operation === 'type'
@@ -641,19 +661,50 @@ export function checkPcActGoal(input: unknown, request: FastifyRequest): asserts
   refuseGmailComputerAccess(input.goal);
 }
 
+/** What the actions prove. No Windows snapshot carries a field's contents, so a submission is never verified. */
+export interface PcActResult {
+  /** `unverified` once something was pressed after typing, because the app may have sent the text. */
+  readonly status: 'completed' | 'unverified';
+  readonly steps: number;
+  readonly textEntered: boolean;
+  /** `unverified` once a control or key was pressed after any typing, even if more was typed afterwards. */
+  readonly submission: 'not_attempted' | 'unverified';
+  readonly result: string;
+}
+
+function pcActResult(steps: number, textEntered: boolean, maySend: boolean, pressedSinceTyping: boolean): PcActResult {
+  const result = !textEntered
+    ? 'Jev marked the requested goal complete from the current Windows controls.' +
+      (pressedSinceTyping ? ' Jarvis cannot verify that anything was sent.' : '')
+    : maySend
+      ? 'Jarvis typed the text and pressed a control or key. It cannot verify what was sent; check the app.'
+      : 'Jarvis typed the text and pressed nothing after it, so it was not sent.';
+  return {
+    status: maySend ? 'unverified' : 'completed',
+    steps,
+    textEntered,
+    submission: maySend || pressedSinceTyping ? 'unverified' : 'not_attempted',
+    result,
+  };
+}
+
 export async function runPcAct(
   input: unknown,
   request: FastifyRequest,
   signal: AbortSignal,
   bridge: PcActBridge,
   options: PcActOptions,
-): Promise<{ status: 'completed'; steps: number; result: string }> {
+): Promise<PcActResult> {
   checkPcActGoal(input, request);
   const runRequested: NonNullable<PcActOptions['runRequested']> = options.runRequested ??
     (async (_summary, action, actionSignal) => { actionSignal.throwIfAborted(); return action(); });
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(maxRunMs)]);
   const goal = input.goal.trim();
   const previousActions: string[] = [];
+  let textEntered = false;
+  let pressed = false;
+  let pressedSinceTyping = false;
+  let maySend = false;
   for (let step = 1; step <= maxSteps; step += 1) {
     if (deadline.aborted) break;
     let operation: PcActOperation = 'blocked';
@@ -724,11 +775,7 @@ export async function runPcAct(
       }
       if (operation === 'done') {
         logStep(options.onStep, step, operation, 'completed');
-        return {
-          status: 'completed',
-          steps: step,
-          result: 'Jev marked the requested goal complete from the current Windows controls.',
-        };
+        return pcActResult(step, textEntered, maySend, pressedSinceTyping);
       }
       if (operation === 'wait') {
         await wait(250, deadline);
@@ -838,6 +885,14 @@ export async function runPcAct(
         await runRequested(error.summary, () => action(true), deadline);
       }
 
+      if (operation === 'type' || operation === 'type_focused') {
+        textEntered = true;
+        pressedSinceTyping = false;
+      } else if (operation === 'click' || operation === 'keys') {
+        pressed = true;
+        pressedSinceTyping = true;
+        maySend ||= textEntered;
+      }
       logStep(options.onStep, step, operation, 'completed');
       previousActions.push(operation === 'type' || operation === 'type_focused'
         ? 'entered the user-provided text'
@@ -846,15 +901,22 @@ export async function runPcAct(
           : `${operation} on observed ${target!.role}`);
     } catch (error) {
       logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
-      if (signal.aborted) throw new ToolRefusal('PC task stopped before completion.');
-      if (deadline.aborted) throw new ToolRefusal('PC task reached its 30-second time limit before completion.');
-      throw error;
+      // Scrolling sends nothing, so only an unanswered type or press leaves the outcome open.
+      const unconfirmed = error instanceof UnconfirmedInput && !operation.startsWith('scroll');
+      throw afterInput(
+        signal.aborted ? new ToolRefusal('PC task stopped before completion.')
+          : deadline.aborted ? new ToolRefusal('PC task reached its 30-second time limit before completion.')
+            : error,
+        textEntered || pressed || unconfirmed,
+      );
     }
   }
 
-  if (signal.aborted) throw new ToolRefusal('PC task stopped before completion.');
-  if (deadline.aborted) throw new ToolRefusal('PC task reached its 30-second time limit before completion.');
-  throw new ToolRefusal('PC task stopped after 20 steps without Jev confirming completion.');
+  throw afterInput(new ToolRefusal(
+    signal.aborted ? 'PC task stopped before completion.'
+      : deadline.aborted ? 'PC task reached its 30-second time limit before completion.'
+        : 'PC task stopped after 20 steps without Jev confirming completion.',
+  ), textEntered || pressed);
 }
 
 class ConfirmationNeeded extends Error {

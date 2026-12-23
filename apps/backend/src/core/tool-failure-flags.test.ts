@@ -127,6 +127,8 @@ function returnedStatusLiterals(): { where: string; status: string }[] {
       const line = lines[index]!;
       if (/^\s*(?:\/\/|\*|type\b|interface\b|readonly\s+status\s*:)/u.test(line)) continue;
       for (const match of line.matchAll(pattern)) {
+        // `LiveTypedAnswer` is how a typed turn ended, not a tool result. Any other status word there is still checked.
+        if (normalized === 'voice/live-typed-input.ts' && ['text', 'silent', 'abandoned'].includes(match[2]!)) continue;
         hits.push({ where: `${normalized}:${index + 1}`, status: match[2]! });
       }
     }

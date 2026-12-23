@@ -37,7 +37,7 @@ const probe=`window.__p={
   text:needle=>document.body.innerText.split(needle).length-1,
   // What still says Jarvis is working (not speaking, listening or muted): "Thinking", "Working…" in the activity line, the reply status or the Interactive voice band, and "Sending to Jarvis…".
   spin:()=>[...document.querySelectorAll(".chat-activity,.jv-thinking,.jv-reply[role=status],.jv-ic-voice__state")].map(e=>e.textContent.trim()).filter(t=>/Thinking|Working/.test(t)).concat(document.body.innerText.includes("Sending to Jarvis")?["Sending to Jarvis"]:[]),
-  alert:()=>[...document.querySelectorAll(".jv-chat .composer-sync,.jv-chat [role=alert]")].map(e=>e.textContent.trim()).filter(Boolean),
+  alert:()=>[...document.querySelectorAll(".jv-feedback [role=alert],.jv-chat [role=alert]")].map(e=>e.textContent.trim()).filter(Boolean),
   theme:value=>{document.documentElement.dataset.theme=value;return true;},
 };true`;
 
@@ -118,7 +118,8 @@ function run(options,scenario){
   if(options.artifacts)require("electron").protocol.registerSchemesAsPrivileged([{scheme:"jarvis-artifact",privileges:{standard:true,secure:true}}]);
   const temp=mkdtempSync(join(tmpdir(),"jarvis-"+name+"-"));
   app.setPath("userData",temp);
-  app.disableHardwareAcceleration();
+  // `capturable` builds a real window that a window capture can read (an offscreen or hidden one has nothing to capture); it keeps the GPU as the app does.
+  if(!options.capturable)app.disableHardwareAcceleration();
   // Electron's main process fires no 'exit' event under app.exit, so the code is written synchronously just before it; the launcher's own WaitForExit/ExitCode says how the process really ended.
   const finish=code=>{try{rmSync(temp,{recursive:true,force:true});}catch{}try{writeSync(2,name+" exit requested "+code+"\n");}catch{/* No stderr. */}app.exit(code);};
   setTimeout(()=>{console.error(name+" check timed out");finish(1);},timeout).unref();
@@ -169,7 +170,7 @@ function run(options,scenario){
         try{created.setBackgroundThrottling(false);}catch{/* A webview. */}
       });
     }
-    const w=new BrowserWindow(options.native
+    const w=new BrowserWindow(options.capturable?{...options.capturable(),webPreferences:{sandbox:true,backgroundThrottling:false,preload}}:options.native
       ?{width,height,show:false,focusable:false,skipTaskbar:true,frame:false,resizable:false,minimizable:false,maximizable:false,fullscreenable:false,paintWhenInitiallyHidden:true,backgroundColor:"#f2efe9",webPreferences:{sandbox:true,backgroundThrottling:false,preload}}
       :{show:false,width,height,webPreferences:{sandbox:true,offscreen:true,backgroundThrottling:false,preload}});
     if(options.native){

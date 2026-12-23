@@ -15,10 +15,26 @@ interface StoredFrame extends FrameIdentity {
   resolved?: boolean;
   readonly capturedAt?: number;
   readonly question?: string;
+  readonly shareId?: string;
+}
+
+/** One generation of a Live share: a stop, switch, revoke, reconnect or the end of the call ends it, and a restart is a new one. */
+export interface FrameShare {
+  readonly shareId: string;
+  readonly ownerObjectId: string;
+  readonly sessionId: string;
+  readonly grantId: string;
+  readonly epoch: number;
+  readonly source: 'camera' | 'screen';
+  /** Aborted the moment this generation ends. */
+  readonly signal: AbortSignal;
+  /** Aborts the signal and zeroes every frame uploaded for this generation. */
+  end(): void;
 }
 
 export class FrameStore {
   private readonly frames = new Map<string, StoredFrame>();
+  private readonly shares = new Map<string, FrameShare>();
   private closed = false;
   private pending = 0;
 
@@ -33,8 +49,30 @@ export class FrameStore {
     }
   }
 
-  async put(input: FrameIdentity & { readonly image: Buffer; readonly capturedAt?: number; readonly question?: string }): Promise<string> {
+  openShare(input: Omit<FrameShare, 'shareId' | 'signal' | 'end'>): FrameShare {
+    const controller = new AbortController();
+    const shareId = randomBytes(18).toString('base64url');
+    const share: FrameShare = { ...input, shareId, signal: controller.signal, end: () => {
+      this.shares.delete(shareId);
+      controller.abort();
+      for (const [id, frame] of this.frames) if (frame.shareId === shareId) this.remove(id);
+    } };
+    if (this.closed) controller.abort();
+    else this.shares.set(shareId, share);
+    return share;
+  }
+
+  /** The running generation named by a client, only for the owner and conversation it was opened for. */
+  share(shareId: string, identity: Pick<FrameIdentity, 'ownerObjectId' | 'sessionId'>): FrameShare | undefined {
+    const share = this.shares.get(shareId);
+    return share && share.ownerObjectId.toLowerCase() === identity.ownerObjectId.toLowerCase() &&
+      share.sessionId === identity.sessionId ? share : undefined;
+  }
+
+  async put(input: FrameIdentity & { readonly image: Buffer; readonly capturedAt?: number; readonly question?: string;
+    readonly share?: FrameShare }): Promise<string> {
     if (this.closed) throw new Error('Private frame store closed');
+    if (input.share?.signal.aborted) throw new Error('Private frame share ended');
     if (this.pending >= 8) throw new Error('Private frame preprocessing busy');
     this.pending++;
     let image: Buffer;
@@ -46,6 +84,10 @@ export class FrameStore {
     if (this.closed) {
       image.fill(0);
       throw new Error('Private frame store closed');
+    }
+    if (input.share?.signal.aborted) {
+      image.fill(0);
+      throw new Error('Private frame share ended');
     }
     if (image.length > 1_000_000) {
       image.fill(0);
@@ -69,6 +111,7 @@ export class FrameStore {
       ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
       ...(input.capturedAt === undefined ? {} : { capturedAt: input.capturedAt }),
       ...(input.question === undefined ? {} : { question: input.question }),
+      ...(input.share === undefined ? {} : { shareId: input.share.shareId }),
       image, expiresAt, timer });
     return frameId;
   }
@@ -96,12 +139,13 @@ export class FrameStore {
   }
 
   metadata(frameId: string, identity: FrameIdentity & { readonly messageId: string }):
-    { readonly capturedAt?: number; readonly question?: string } | undefined {
+    { readonly capturedAt?: number; readonly question?: string; readonly shareId?: string } | undefined {
     const frame = this.authorized(frameId, identity);
     if (!frame || frame.messageId !== identity.messageId) return undefined;
     return {
       ...(frame.capturedAt === undefined ? {} : { capturedAt: frame.capturedAt }),
       ...(frame.question === undefined ? {} : { question: frame.question }),
+      ...(frame.shareId === undefined ? {} : { shareId: frame.shareId }),
     };
   }
 
@@ -112,11 +156,13 @@ export class FrameStore {
   }
 
   forgetSession(sessionId: string): void {
+    for (const share of this.shares.values()) if (share.sessionId === sessionId) share.end();
     for (const [id, frame] of this.frames) if (frame.sessionId === sessionId) this.remove(id);
   }
 
   close(): void {
     this.closed = true;
+    for (const share of this.shares.values()) share.end();
     for (const id of this.frames.keys()) this.remove(id);
   }
 

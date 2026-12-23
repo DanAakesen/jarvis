@@ -7,8 +7,9 @@ enum JarvisSettingsLayout {
     static let dot: CGFloat = 6
     static let optionHeight: CGFloat = 36
     static let valueWidth: CGFloat = 44
-    static let sliderMinimum: CGFloat = 72
-    static let choiceMaximum: CGFloat = 220
+    static let sliderMinimum: CGFloat = 100
+    /// The least width a filling control gets beside the label.
+    static let fillingMinimum: CGFloat = 140
     static let hueHeight: CGFloat = 8
     static let hueThumb: CGFloat = 20
     static let hexWidth: CGFloat = 96
@@ -16,7 +17,7 @@ enum JarvisSettingsLayout {
     static let editorMinimum: CGFloat = 96
     static let insetOutline: CGFloat = 1.5
     static let backdropSample: CGFloat = 112
-    /// The narrowest a note is squeezed to before a control that must stay whole moves below it.
+    /// The narrowest a note is squeezed to before the control moves below it.
     static let noteBesideControl: CGFloat = 150
 }
 
@@ -32,8 +33,8 @@ struct JarvisSettingsDot: View {
     }
 }
 
-/// One row: a title with an optional note and dot, then the control on its right (below it at large text sizes, and,
-/// for a control that must stay whole, whenever it does not fit beside the label).
+/// One row: a title with an optional note and dot, then the control on its right. The control goes below the label at
+/// accessibility text sizes and whenever it does not fit beside it, so nothing is squeezed or pushed off the screen.
 struct JarvisSettingsRow<Trailing: View>: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -44,15 +45,21 @@ struct JarvisSettingsRow<Trailing: View>: View {
     var error: String?
     var trailingFills = false
     var showsDivider = true
-    var keepsTrailingWhole = false
+    /// Keeps the control below the label, for a row whose note can change while the control is being dragged.
+    var stacksControl = false
     @ViewBuilder let trailing: () -> Trailing
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-            if keepsTrailingWhole && !dynamicTypeSize.isAccessibilitySize {
-                besideOrBelow
-            } else {
-                stackedByTextSize
+            JarvisSettingsRowLayout(
+                stacksAlways: stacksControl || dynamicTypeSize.isAccessibilitySize,
+                trailingFills: trailingFills,
+                spacing: theme.spacing.medium,
+                stackSpacing: theme.spacing.xSmall,
+                glyphWidth: theme.size.touchTarget
+            ) {
+                label
+                HStack(spacing: theme.spacing.small) { trailing() }
             }
             if let error {
                 Text(error)
@@ -68,33 +75,7 @@ struct JarvisSettingsRow<Trailing: View>: View {
         .accessibilityElement(children: .contain)
     }
 
-    private var stackedByTextSize: some View {
-        let stacked = dynamicTypeSize.isAccessibilitySize
-        let layout = stacked
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.xSmall))
-            : AnyLayout(HStackLayout(spacing: theme.spacing.medium))
-        return layout {
-            label().layoutPriority(1)
-            if !stacked && !trailingFills { Spacer(minLength: theme.spacing.xSmall) }
-            trailing()
-        }
-    }
-
-    private var besideOrBelow: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: theme.spacing.medium) {
-                label(noteIdealWidth: JarvisSettingsLayout.noteBesideControl)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                trailing().fixedSize(horizontal: true, vertical: false)
-            }
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                label()
-                trailing()
-            }
-        }
-    }
-
-    private func label(noteIdealWidth: CGFloat? = nil) -> some View {
+    private var label: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
             HStack(spacing: theme.spacing.xSmall) {
                 Text(title)
@@ -108,9 +89,73 @@ struct JarvisSettingsRow<Trailing: View>: View {
                     .font(JarvisFont.font(size: 12))
                     .foregroundStyle(design.palette.inkMuted)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(idealWidth: noteIdealWidth, alignment: .leading)
+                    .frame(idealWidth: JarvisSettingsLayout.noteBesideControl, alignment: .leading)
             }
         }
+    }
+}
+
+/// Places a row's label and control side by side, or the control below the label. Both views stay the same ones in
+/// either arrangement, so a field keeps its focus and a drag keeps going when it changes. A control no wider than a
+/// touch target (a chevron or an icon button) stays beside a label that wraps.
+private struct JarvisSettingsRowLayout: Layout {
+    var stacksAlways: Bool
+    var trailingFills: Bool
+    var spacing: CGFloat
+    var stackSpacing: CGFloat
+    var glyphWidth: CGFloat
+
+    private struct Arrangement {
+        var size: CGSize
+        var label: (origin: CGPoint, proposal: ProposedViewSize)
+        var trailing: (origin: CGPoint, proposal: ProposedViewSize)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(width: proposal.width, subviews: subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let arrangement = arrange(width: bounds.width, subviews: subviews)
+        for (index, part) in [arrangement.label, arrangement.trailing].enumerated() {
+            subviews[index].place(at: CGPoint(x: bounds.minX + part.origin.x, y: bounds.minY + part.origin.y),
+                                  proposal: part.proposal)
+        }
+    }
+
+    private func arrange(width proposed: CGFloat?, subviews: Subviews) -> Arrangement {
+        let label = subviews[0], trailing = subviews[1]
+        let labelIdeal = label.sizeThatFits(.unspecified).width
+        let needed = trailingFills
+            ? max(trailing.sizeThatFits(ProposedViewSize(width: 0, height: nil)).width, JarvisSettingsLayout.fillingMinimum)
+            : trailing.sizeThatFits(.unspecified).width
+        let width = proposed.flatMap { $0.isFinite ? $0 : nil } ?? labelIdeal + spacing + needed
+
+        if JarvisSettingsRowPlacement.isBeside(labelWidth: labelIdeal, controlWidth: needed, rowWidth: width,
+                                               spacing: spacing, glyphWidth: glyphWidth, stacksAlways: stacksAlways) {
+            let labelProposal = ProposedViewSize(width: max(0, width - spacing - needed), height: nil)
+            let labelSize = label.sizeThatFits(labelProposal)
+            let trailingProposal = trailingFills
+                ? ProposedViewSize(width: max(needed, width - spacing - labelSize.width), height: nil)
+                : .unspecified
+            let trailingSize = trailing.sizeThatFits(trailingProposal)
+            let height = max(labelSize.height, trailingSize.height)
+            return Arrangement(
+                size: CGSize(width: width, height: height),
+                label: (CGPoint(x: 0, y: (height - labelSize.height) / 2), labelProposal),
+                trailing: (CGPoint(x: width - trailingSize.width, y: (height - trailingSize.height) / 2), trailingProposal)
+            )
+        }
+
+        let full = ProposedViewSize(width: width, height: nil)
+        let labelHeight = label.sizeThatFits(full).height
+        let trailingHeight = trailing.sizeThatFits(full).height
+        let top = labelHeight + (trailingHeight > 0 ? stackSpacing : 0)
+        return Arrangement(
+            size: CGSize(width: width, height: top + trailingHeight),
+            label: (CGPoint.zero, full),
+            trailing: (CGPoint(x: 0, y: top), full)
+        )
     }
 }
 
@@ -192,7 +237,7 @@ struct JarvisSettingsNavRow: View {
                         Text(value)
                             .font(JarvisFont.font(size: 12))
                             .foregroundStyle(palette.inkMuted)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if showsChevron {
                         JarvisIcon(.chevronRight)
@@ -212,7 +257,8 @@ struct JarvisSettingsNavRow: View {
     }
 }
 
-/// The choice row for up to four short options, as a segmented control beside the title.
+/// The choice row for up to four short options: a segmented control beside the title, below it when there is no room,
+/// and one option per line when the options do not fit the row. It never scrolls.
 struct JarvisSettingsChoiceRow: View {
     @Environment(\.jarvisTheme) private var theme
     let title: String
@@ -231,9 +277,9 @@ struct JarvisSettingsChoiceRow: View {
                 title: title,
                 identifierPrefix: identifier,
                 items: options.map { JarvisTabItem(tag: $0.value, title: $0.title, identifier: "\(identifier).\($0.value)") },
-                selection: Binding(get: { selection }, set: { onSelect($0) })
+                selection: Binding(get: { selection }, set: { onSelect($0) }),
+                stacksWhenNarrow: true
             )
-            .frame(maxWidth: JarvisSettingsLayout.choiceMaximum)
             .disabled(isDisabled)
         }
     }
@@ -270,9 +316,7 @@ struct JarvisSettingsDropdownRow: View {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
         VStack(spacing: 0) {
-            JarvisSettingsRow(
-                title: title, note: note, isUnsaved: isUnsaved, showsDivider: showsDivider, keepsTrailingWhole: true
-            ) {
+            JarvisSettingsRow(title: title, note: note, isUnsaved: isUnsaved, showsDivider: showsDivider) {
                 Button {
                     isOpen.toggle()
                 } label: {
@@ -591,7 +635,7 @@ struct JarvisSettingsTextRow: View {
             if isKept {
                 JarvisStatusMark(kind: .caution, title: JarvisSettingsCopy.keptNotice(title))
                     .font(JarvisFont.font(size: 12))
-                HStack(spacing: theme.spacing.small) {
+                JarvisFlowChips {
                     Button(JarvisSettingsCopy.emptyNow, action: onEmptyNow)
                         .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
                     Button(JarvisSettingsCopy.dismissNotice, action: onDismissKept)
@@ -649,7 +693,7 @@ struct JarvisSettingsNumberRow: View {
         JarvisSettingsRow(title: title, note: note, isUnsaved: isUnsaved, error: typingError, trailingFills: false,
                           showsDivider: showsDivider) {
             JarvisSettingsTextEntry(text: $text, hasError: typingError != nil, identifier: identifier, focus: $focused)
-                .frame(maxWidth: JarvisSettingsLayout.hexWidth)
+                .frame(width: JarvisSettingsLayout.hexWidth)
                 .keyboardType(isInteger ? .numberPad : .decimalPad)
                 .disabled(isDisabled)
                 .accessibilityLabel(title)
@@ -812,6 +856,7 @@ struct JarvisSettingsHueStrip: View {
             )
         }
         .frame(height: theme.size.touchTarget)
+        .frame(minWidth: JarvisSettingsLayout.sliderMinimum)
         // A cancelled drag (the system or a scroll view takes the touch) skips .onEnded: wait one turn so a real
         // release has finished, then drop the live colour so the old one shows again.
         .onChange(of: isDragging) { _, dragging in
