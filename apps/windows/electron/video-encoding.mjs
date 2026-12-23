@@ -1,5 +1,7 @@
-// The Qualcomm hardware H.264 encoder sends a broken-up picture once the shared screen changes (Live then sees "black" while the local
-// preview stays right, #2763). Chromium hands most H.264 profiles to it and Live's provider picks the profile, so encode in software.
-export function useSoftwareVideoEncoder(app) {
-  app.commandLine.appendSwitch("disable-accelerated-video-encode");
+// On Snapdragon the local preview stays clear while the H.264 receiver gets broken-up
+// frames after page changes. Chromium selects its encoder before the app is ready.
+export function useSoftwareVideoEncoder(app, platform = process.platform, arch = process.arch) {
+  if (platform === "win32" && arch === "arm64") {
+    app.commandLine.appendSwitch("disable-accelerated-video-encode");
+  }
 }

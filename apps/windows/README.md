@@ -300,7 +300,7 @@ The widget's call view has no composer: share before the call, or expand to the 
 window. Offline checks use simulated devices: `scripts/check-visual-input.cjs`.
 `npx electron scripts/check-live-view-delivery.cjs` captures a hidden fixture window of
 synthetic pages and checks at the far end of a loopback call that each new page arrives.
-The app encodes shared video in software (`electron/video-encoding.mjs`): the Snapdragon
+On Windows ARM64 the app encodes outgoing video in software (`electron/video-encoding.mjs`): the Snapdragon
 hardware H.264 encoder sent a broken-up picture after page changes, while the local preview
 stayed right. It costs some processor time and frame rate during a share.
 `npx electron scripts/check-live-page-delivery.cjs` runs the built app in an off-screen
