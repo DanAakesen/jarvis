@@ -221,6 +221,14 @@ class DesignGuardTests(unittest.TestCase):
             file.write_text("Text(\"x\").glassEffect() // design-guard: allow glassEffect — shared transition\n", encoding="utf-8")
             self.assertEqual(guard.scan(root), {})
 
+    def test_settings_choices_never_scroll_sideways(self):
+        # #2685: the segmented control's scrolling fallback showed only the first Backdrop choice.
+        screens = guard.ROOT / "apps/ios/Jarvis"
+        for file in screens.glob("JarvisSettings*.swift"):
+            self.assertNotRegex(file.read_text(encoding="utf-8"), r"ScrollView\(\s*\.horizontal|JarvisTabStrip", file.name)
+        rows = (screens / "JarvisSettingsRows.swift").read_text(encoding="utf-8")
+        self.assertEqual(rows.count("JarvisSegmentedBar("), rows.count("stacksWhenNarrow: true"))
+
     def test_existing_count_cannot_increase(self):
         before = {"Feature.swift": {"ButtonStyle": 2}}
         self.assertEqual(guard.compare({"Feature.swift": {"ButtonStyle": 1}}, before), [])

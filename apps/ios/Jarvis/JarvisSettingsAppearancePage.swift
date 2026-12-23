@@ -239,32 +239,47 @@ struct JarvisSettingsAppearancePage: View {
                 .jarvisType(.caption).foregroundStyle(design.palette.inkFaint)
                 .fixedSize(horizontal: false, vertical: true)
                 .jarvisPadding(.horizontal, .medium)
-            HStack(spacing: theme.spacing.small) {
-                Button(JarvisSettingsCopy.save) { saveTheme() }
-                    .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
-                    .disabled(!canEdit || trimmed.isEmpty || isFull)
-                    .accessibilityIdentifier("settings.appearance.theme.save")
-                if current.id != nil, current.builtIn == nil {
-                    Button(JarvisSettingsCopy.delete) { deleteTheme() }
-                        .buttonStyle(JarvisDesignButtonStyle(.danger, isSmall: true))
-                        .disabled(!canEdit)
-                        .accessibilityIdentifier("settings.appearance.theme.delete")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: theme.spacing.small) {
+                    editorActions(current, saveDisabled: !canEdit || trimmed.isEmpty || isFull)
+                    Spacer(minLength: 0)
+                    editorCancel
                 }
-                if current.builtIn != nil, current.hasOverride {
-                    Button(JarvisSettingsCopy.resetToOriginal) { resetBuiltIn() }
-                        .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
-                        .disabled(!canEdit)
-                        .accessibilityIdentifier("settings.appearance.theme.reset")
+                JarvisFlowChips {
+                    editorActions(current, saveDisabled: !canEdit || trimmed.isEmpty || isFull)
+                    editorCancel
                 }
-                Spacer(minLength: 0)
-                Button(JarvisSettingsCopy.cancel) { editor = nil }
-                    .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                    .accessibilityIdentifier("settings.appearance.theme.cancel")
             }
             .jarvisPadding(.medium)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.appearance.theme.editor")
+    }
+
+    @ViewBuilder
+    private func editorActions(_ current: ThemeDraft, saveDisabled: Bool) -> some View {
+        Button(JarvisSettingsCopy.save) { saveTheme() }
+            .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
+            .disabled(saveDisabled)
+            .accessibilityIdentifier("settings.appearance.theme.save")
+        if current.id != nil, current.builtIn == nil {
+            Button(JarvisSettingsCopy.delete) { deleteTheme() }
+                .buttonStyle(JarvisDesignButtonStyle(.danger, isSmall: true))
+                .disabled(!canEdit)
+                .accessibilityIdentifier("settings.appearance.theme.delete")
+        }
+        if current.builtIn != nil, current.hasOverride {
+            Button(JarvisSettingsCopy.resetToOriginal) { resetBuiltIn() }
+                .buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
+                .disabled(!canEdit)
+                .accessibilityIdentifier("settings.appearance.theme.reset")
+        }
+    }
+
+    private var editorCancel: some View {
+        Button(JarvisSettingsCopy.cancel) { editor = nil }
+            .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+            .accessibilityIdentifier("settings.appearance.theme.cancel")
     }
 
     private func editorColour(_ title: String, hex: String, onChange: @escaping (String) -> Void) -> some View {
@@ -431,7 +446,7 @@ struct JarvisSettingsAppearancePage: View {
             if backdropChoice == "color" && backdropCandidate == nil {
                 JarvisSettingsRow(
                     title: JarvisSettingsCopy.backdropColour, note: backdropAdjustment,
-                    isUnsaved: isUnsaved("backdrop-color"), trailingFills: true
+                    isUnsaved: isUnsaved("backdrop-color"), trailingFills: true, stacksControl: true
                 ) {
                     HStack(spacing: theme.spacing.small) {
                         JarvisSettingsHueStrip(title: JarvisSettingsCopy.backdropColour, hex: backdropColour,
@@ -449,9 +464,9 @@ struct JarvisSettingsAppearancePage: View {
                 JarvisSettingsRow(
                     title: JarvisSettingsCopy.backdropCandidate,
                     note: isUploading ? JarvisSettingsCopy.backdropUploading : JarvisSettingsCopy.backdropCandidateNote,
-                    error: backdropFailure, trailingFills: true
+                    error: backdropFailure
                 ) {
-                    HStack(spacing: theme.spacing.small) {
+                    JarvisFlowChips {
                         JarvisLabelledButton(
                             title: JarvisSettingsCopy.backdropUse, identifier: "settings.appearance.backdrop.use",
                             isBusy: isUploading, isDisabled: !canEditBackdrop, isCompact: true, role: .primary
@@ -468,9 +483,9 @@ struct JarvisSettingsAppearancePage: View {
                     title: JarvisSettingsCopy.backdropPicture,
                     note: backdropUpload == .reading ? JarvisSettingsCopy.backdropReading
                         : isLost ? JarvisSettingsCopy.backdropNotLoaded : JarvisSettingsCopy.backdropPictureNote,
-                    isUnsaved: isUnsaved("backdrop-image"), error: backdropFailure, trailingFills: true
+                    isUnsaved: isUnsaved("backdrop-image"), error: backdropFailure
                 ) {
-                    HStack(spacing: theme.spacing.small) {
+                    JarvisFlowChips {
                         JarvisLabelledButton(
                             title: savedBackdropPicture == nil ? JarvisSettingsCopy.backdropChoose : JarvisSettingsCopy.backdropReplace,
                             systemImage: "photo", identifier: "settings.appearance.backdrop.choose",
