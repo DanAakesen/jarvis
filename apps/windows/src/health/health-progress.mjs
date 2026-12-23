@@ -13,6 +13,8 @@ export function previousBounds(today, span, from) {
     const month = calendarLastMonth(from);
     start = month.from;
     end = span === "month" ? month.month + today.slice(7) : month.to;
+    // The server compares as many days as the month it is compared with.
+    if (span === "last_month") end = addDays(start, Number(addDays(today.slice(0, 8) + "01", -1).slice(8)) - 1);
     if (end > month.to) end = month.to;
     name = span === "month" ? "Last month" : "The month before";
   } else if (span === 365) return null;

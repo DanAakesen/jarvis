@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState,useSyncExternalStore} from "react";
 import {number} from "../chat/health-data";
-import {parseSleepGoal,sleepGoalConflict} from "../health/health-math.mjs";
+import {parseSleepGoal,readSleepGoal,saveSleepGoal,sleepGoalConflict} from "../health/health-math.mjs";
 import {useHomeRead} from "../home/useHomeRead";
 
 // Calories and protein come from Settings → Nutrition targets, so only goals without a server target live here.
@@ -113,20 +113,20 @@ function SleepField({account}:{account:string|null}){
     // An untouched value is only offered while Jarvis holds no goal.
     if(enter&&saved.unsaved&&warned.current===null)seen.current=null;
     let shared:number|null;
-    try{shared=(await api.workspace<SleepTarget>("sleepTarget",{})).targets.sleepHours;}
+    try{shared=await readSleepGoal(api);}
     catch{throw new Error("Not saved. Jarvis's sleep goal is unavailable right now; try again.");}
     // A goal set elsewhere in the meantime is replaced only after the owner has read about it and pressed Enter.
     if(sleepGoalConflict(seen.current,shared,value)&&!(enter&&warned.current===shared)){
       warned.current=shared;
       window.dispatchEvent(new CustomEvent("sleep-goal",{detail:shared}));
-      throw new Error("Jarvis now has "+number(shared!)+" h, set elsewhere. Press Enter to replace it.");
+      throw new Error("Jarvis now has "+shared+" h, set elsewhere. Press Enter to replace it.");
     }
-    try{await api.workspace("saveSleepTarget",{sleepHours:value});}
-    // Jarvis's own reason matters: it refuses the goal until the coach profile exists.
-    catch(e){throw new Error("Not saved to Jarvis. "+(e instanceof Error?e.message:"Try again."));}
-    window.dispatchEvent(new CustomEvent("sleep-goal",{detail:value}));
-    seen.current=value;
-    keep("Sleep",value);
+    // Already stored, such as an unconfirmed save that did arrive: nothing to send.
+    const {hours,message}=shared===value?{hours:value,message:undefined}:await saveSleepGoal(api,value);
+    if(hours!==undefined)window.dispatchEvent(new CustomEvent("sleep-goal",{detail:hours}));
+    if(message)throw new Error(message);
+    seen.current=hours!;
+    keep("Sleep",hours!);
   }
   const offered=saved.unsaved&&local!==null;
   const note=!api||!account?undefined:offered?"Not saved to Jarvis yet. Press Enter to save it.":saved.failed?"Could not read Jarvis's goal"+(local===null?".":"; showing this PC's."):undefined;

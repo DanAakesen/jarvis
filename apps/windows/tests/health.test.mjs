@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { calorieBudget, catchUp, dayBudgets, dayEnergy, dayTotals, liftsByExercise, parseSleepGoal, periodBurn, sessionsOf, sleepGoalConflict, sleepPercent, sleepShare, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
+import { calorieBudget, catchUp, dayBudgets, dayEnergy, dayTotals, liftsByExercise, parseSleepGoal, periodBurn, saveSleepGoal, sessionsOf, sleepGoalConflict, sleepPercent, sleepShare, weeksOf, zoneMinutes } from "../src/health/health-math.mjs";
 
 test("the calorie budget follows the Nutrition targets and is unknown when one is unset", () => {
   assert.equal(calorieBudget(2100, 400, 500), 2000);
@@ -43,6 +43,30 @@ test("saving never silently replaces a shared sleep goal set elsewhere", () => {
   assert.equal(sleepGoalConflict(null, 7, 8), true, "set while this PC believed none existed");
   assert.equal(sleepGoalConflict(8, 7, 7), false, "already the typed value");
   assert.equal(sleepGoalConflict(8, 0, 8), true, "a shared zero is a goal too");
+});
+
+test("an unconfirmed sleep goal save is read back fresh and never sent twice", async () => {
+  async function save(value, patch, stored) {
+    const calls = [];
+    const workspace = async (operation, input) => {
+      calls.push(operation);
+      if (operation === "saveSleepTarget") { if (patch) throw new Error(patch); return { targets: { sleepHours: input.sleepHours } }; }
+      assert.deepEqual(input, { fresh: true });
+      if (stored instanceof Error) throw stored;
+      return { targets: { sleepHours: stored } };
+    };
+    return { ...await saveSleepGoal({ workspace }, value), calls };
+  }
+  const readBack = ["saveSleepTarget", "sleepTarget"], unconfirmed = "Jarvis returned HTTP 503.";
+  assert.deepEqual(await save(0, null), { hours: 0, calls: ["saveSleepTarget"] });
+  assert.deepEqual(await save(6.75, unconfirmed, 6.75), { hours: 6.75, calls: readBack }, "it did arrive");
+  assert.deepEqual(await save(7.5, unconfirmed, 6.75), { hours: 6.75, message: "Not saved. Jarvis still has 6.75 h. Press Enter to retry.", calls: readBack });
+  assert.match((await save(7.5, unconfirmed, null)).message, /Jarvis has no sleep goal/);
+  const unread = await save(7.5, "The server could not confirm the change. Refresh before retrying.", new Error("offline"));
+  assert.equal("hours" in unread, false);
+  assert.match(unread.message, /could not confirm the save/);
+  assert.match((await save(7.5, "Coach profile first.", null)).message, /Not saved to Jarvis\. Coach profile first\./);
+  assert.deepEqual(await save(7.5, "Jarvis returned HTTP 404."), { message: "Not saved. Jarvis's sleep goal is unavailable.", calls: ["saveSleepTarget"] });
 });
 
 test("a slow day raises what the rest of the week needs", () => {

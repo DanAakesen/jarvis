@@ -17,6 +17,10 @@ test("periods: Day, the calendar week and month so far, and what each is compare
   assert.deepEqual(previousBounds(today, "month", "2026-03-01"), { from: "2026-02-01", to: "2026-02-18", name: "Last month" });
   assert.deepEqual(previousBounds("2026-03-31", "month", "2026-03-01"), { from: "2026-02-01", to: "2026-02-28", name: "Last month" });
   assert.deepEqual(previousBounds(today, "week", "2026-03-16"), { from: "2026-03-09", to: "2026-03-11", name: "Last week" });
+  // A whole month is compared with as many days as it has, as the server compares it.
+  assert.deepEqual(previousBounds("2026-12-05", "last_month", "2026-11-01"), { from: "2026-10-01", to: "2026-10-30", name: "The month before" });
+  assert.deepEqual(previousBounds(today, "last_month", "2026-02-01"), { from: "2026-01-01", to: "2026-01-28", name: "The month before" });
+  assert.equal(previousBounds("2026-04-02", "last_month", "2026-03-01").to, "2026-02-28");
   assert.equal(previousBounds(today, 365, windowBounds(today, 365).from), null);
 });
 

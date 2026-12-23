@@ -131,6 +131,30 @@ export function parseSleepGoal(text) {
   return typed && hours >= 0 && hours <= 24 ? hours : null;
 }
 
+/** The goal Jarvis holds right now. `fresh` keeps the offline copy from standing in for it.
+ * @param {{workspace:(operation:string,input:Record<string,unknown>)=>Promise<any>}} api @returns {Promise<number|null>} */
+export const readSleepGoal = async api => (await api.workspace("sleepTarget", { fresh: true })).targets.sleepHours;
+
+/** Sends the shared sleep goal. A write that was not confirmed is read back and never repeated here. No `message` means
+ *  `hours` is stored; `hours` is absent when what Jarvis holds could not be read.
+ * @param {{workspace:(operation:string,input:Record<string,unknown>)=>Promise<any>}} api @param {number} value
+ * @returns {Promise<{hours?:number|null,message?:string}>} */
+export async function saveSleepGoal(api, value) {
+  try { return { hours: (await api.workspace("saveSleepTarget", { sleepHours: value })).targets.sleepHours }; }
+  catch (error) {
+    const reason = error instanceof Error ? error.message : "Try again.";
+    if (/HTTP 404/.test(reason)) return { message: "Not saved. Jarvis's sleep goal is unavailable." };
+    let hours;
+    try { hours = await readSleepGoal(api); }
+    catch { return { message: "Jarvis could not confirm the save. Press Enter to check it and retry." }; }
+    if (hours === value) return { hours };
+    // A refusal carries Jarvis's own reason, such as a missing coach profile.
+    return { hours, message: /HTTP 5\d\d|could not confirm/.test(reason)
+      ? "Not saved. Jarvis " + (hours === null ? "has no sleep goal" : "still has " + hours + " h") + ". Press Enter to retry."
+      : "Not saved to Jarvis. " + reason };
+  }
+}
+
 /** The share of the goal slept. A goal of zero is already reached, so nothing is divided by zero.
  *  @param {number} asleep @param {number} goal */
 export const sleepShare = (asleep, goal) => goal > 0 ? asleep / goal : 1;

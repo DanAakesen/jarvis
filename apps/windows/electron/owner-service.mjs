@@ -442,7 +442,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       : operation==="cancelReminder" ? [400,404,409,503] : operation==="saveXAllowance" ? [400,404,409,422,503] : operation==="saveProactive" ? [400,404,409,422,503]
       // Only a 503 that says the linked write failed or a 409 that carries the linked message is an answer; anything else stays the generic failure below.
       : linkedFeedbackOperations.has(operation) ? [409,503] : operation==="runProactive" ? [409,503] : null;
-    const remember=method==="GET"&&cachedReads.has(operation)&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
+    const remember=method==="GET"&&cachedReads.has(operation)&&!input?.fresh&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
     let response;
     try{
       if(operation==="preferences") await preferences.retry();
@@ -485,7 +485,8 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       return {url:artifacts.image(bytes,type)};
     }
     const value=response.status===204?null:await response.json();
-    if(remember)void cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
+    // A saved sleep goal is also the offline copy, so an offline read cannot bring the replaced one back.
+    if(remember||operation==="saveSleepTarget")void cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
     return value;
   });
   // The sealed Backdrop picture is kept only while it is the picture saved to the account. It is deleted when the account no longer
