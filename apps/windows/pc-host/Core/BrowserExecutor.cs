@@ -770,6 +770,8 @@ public sealed class BrowserExecutor : IDisposable
                 var payload = JsonSerializer.SerializeToUtf8Bytes(new { id, method, @params = parameters }, JsonOptions);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                // The linked token can hear of a Stop late; the command's own token says so at once.
+                cancellationToken.ThrowIfCancellationRequested();
                 await _socket.SendAsync(payload, WebSocketMessageType.Text, true, timeout.Token).ConfigureAwait(false);
                 var buffer = new byte[8192];
                 using var message = new MemoryStream();

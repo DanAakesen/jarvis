@@ -178,7 +178,15 @@ public sealed class NativeMessagingBrowserPort : IExtensionBrowserPort, IAsyncDi
             {
                 if (!ReferenceEquals(connection, _connection) || !connection.IsConnected)
                     throw new BrowserActionRefusedException("not_found");
-                await WriteFrameAsync(connection, payload, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                try { await WriteFrameAsync(connection, payload, cancellationToken).ConfigureAwait(false); }
+                catch (OperationCanceledException)
+                {
+                    // Half a frame would swallow the next command, so an interrupted write ends the connection.
+                    try { connection.Disconnect(); }
+                    catch (Exception exception) when (exception is InvalidOperationException or IOException) { }
+                    throw;
+                }
             }
             finally
             {
