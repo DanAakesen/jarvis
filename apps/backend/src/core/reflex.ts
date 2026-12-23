@@ -1,8 +1,7 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
-import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
+import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceFastPathOperation, maxWindowsScreenControls } from './workspace-commands.js';
 import { ambiguousViewIds, quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
@@ -41,7 +40,14 @@ import {
 } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
-import { windowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from './windows-origin.js';
+import {
+  assertScrollStopStillMeant,
+  motionPinBlock,
+  scrollStopCue,
+  windowsTurn,
+  windowsTurnRequest,
+  type WindowsTurnOrigin,
+} from './windows-origin.js';
 import type { WindowsControlV2Binding } from './workspace-control-v2.js';
 import {
   DEFAULT_WINDOWS_APP_DECISION_MAX_REQUEST_BYTES,
@@ -62,9 +68,12 @@ import {
   DECISION_CHOICE_MAX_OPTIONS,
   WINDOWS_DECISION_MAX_REQUEST_BYTES,
   WINDOWS_OWNER_TEXT_MAX_CHARS,
+  PC_APP_TARGET_NOTE,
+  PC_APP_WHOLE_REQUEST_NOTE,
   type ReflexDecisionRequestShape,
   type WindowsAppDecisionChannel,
 } from './windows-app-decision.js';
+import { pcCommandFailed } from './desktop-pc.js';
 
 const defaultRequestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
@@ -129,6 +138,8 @@ const decisionDomainGroupDescription: Readonly<Record<DecisionTargetDomain, stri
 const windowManageOps = new Set(['show', 'focus', 'minimise', 'restore', 'close', 'resize']);
 
 function classifyDecisionTargetDomain(target: ReflexTarget): DecisionTargetDomain {
+  // Apps outside Jarvis: keep them out of the Jarvis screen groups and their missing/ambiguous verdicts.
+  if (target.ownerTextArgument) return 'tools';
   if (target.tool.name === 'workspace_command') {
     const op = target.arguments.operation;
     if (op === 'control') return 'controls';
@@ -245,6 +256,34 @@ function decisionTargetDescription(target: ReflexTarget): string {
   return `${target.description ?? target.tool.name}${state} with arguments ${JSON.stringify(replayArguments(target.tool.name, target.arguments))}`;
 }
 
+const appNamePunctuation = /^[.,;:!?"'()[\]{}…«»“”‘’]+|[.,;:!?"'()[\]{}…«»“”‘’]+$/gu;
+
+/** The word runs of Dan's message Decision may name as the app, in his own spelling; null when none can be offered. */
+function buildAppNameChoices(text: string, maxChoices: number): {
+  readonly criteria: Readonly<Record<string, string>>;
+  readonly names: ReadonlyMap<string, string>;
+} | null {
+  const words = [...text.matchAll(/\S+/gu)];
+  if (words.length === 0 || words.length > 40) return null;
+  const spans = new Set<string>();
+  for (let start = 0; start < words.length; start += 1) {
+    for (let end = start; end < Math.min(words.length, start + 4); end += 1) {
+      const span = text.slice(words[start]!.index, words[end]!.index + words[end]![0].length)
+        .replace(appNamePunctuation, '');
+      if (span && span.length <= 128 && !/\p{Cc}/u.test(span)) spans.add(span);
+    }
+  }
+  if (spans.size === 0 || spans.size >= maxChoices) return null;
+  const names = new Map([...spans].map((span, index) => [`app_${index + 1}`, span]));
+  return {
+    criteria: Object.fromEntries([
+      ['none', 'Dan names no app to open or close.'],
+      ...[...names].map(([id, span]) => [id, JSON.stringify(span)]),
+    ]) as Record<string, string>,
+    names,
+  };
+}
+
 function buildDecisionTargetLayout(
   targets: readonly ReflexTarget[],
   hasWindowsCommands: boolean,
@@ -283,6 +322,7 @@ function buildDecisionTargetLayout(
   const terminalCriteria = buildDecisionTerminalCriteria(hasWindowsCommands);
   const terminalCount = Object.keys(terminalCriteria).length;
   const flatChoiceCount = 1 + terminalCount + targetEntries.length;
+  const pcAppNote = targets.some((target) => target.ownerTextArgument !== undefined) ? PC_APP_TARGET_NOTE : '';
 
   const flatTargetInstructions = hasWindowsCommands
     ? 'Choose one exact route. Use main_agent for normal non-commands, questions, asking to read, list, or describe visible choices or options (such as Edit Home, Steps picker, or draft choices), external or non-app work (email, reminders, calendar reasoning, memory, web search, installed PC apps, or an explicitly named external browser such as Chrome or Edge), or any request that includes separately requested analysis beyond app data. ' +
@@ -310,7 +350,7 @@ function buildDecisionTargetLayout(
     }
     return {
       targetChoices,
-      targetInstructions: flatTargetInstructions,
+      targetInstructions: `${flatTargetInstructions}${pcAppNote}`,
       partitions: [],
       domainByGroupChoice: Object.create(null) as Record<string, DecisionTargetDomain>,
     };
@@ -396,7 +436,7 @@ function buildDecisionTargetLayout(
 
   return {
     targetChoices,
-    targetInstructions: partitionedTargetInstructions,
+    targetInstructions: `${partitionedTargetInstructions}${pcAppNote}`,
     partitions,
     domainByGroupChoice,
   };
@@ -477,6 +517,8 @@ export interface ReflexTarget {
   readonly turnStatus?: (outcome: ToolCallOutcome, result: unknown) => WindowsCommandTerminalStatus;
   /** What a turn-ending target does, in words Decision can judge the whole message against (see `whole_request`). */
   readonly turnScope?: string;
+  /** Filled from Dan's own words once Decision picks this target: an app name he said (`value`, `app`) or his whole message (`goal`). */
+  readonly ownerTextArgument?: 'value' | 'app' | 'goal';
 }
 
 export interface WindowsV2ReflexContext {
@@ -947,6 +989,9 @@ export function createJevReflexClassifier(
       }
       const baseLayout = buildDecisionTargetLayout(targets, hasWindowsCommands, maxChoices, baseSpokenState);
       if (!baseLayout && !context?.windowsV2) return { failure: 'invalid_answer' };
+      const offersPcApps = targets.some((target) => target.ownerTextArgument !== undefined);
+      const appNames = targets.some(({ ownerTextArgument }) => ownerTextArgument === 'value' || ownerTextArgument === 'app')
+        ? buildAppNameChoices(text, maxChoices) : null;
 
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       // System One questions execute independently against shared `state` only — never reference `target` or "listed choices".
@@ -1014,7 +1059,16 @@ export function createJevReflexClassifier(
           ...(askWholeRequest ? {
             whole_request: {
               type: 'noul',
-              instructions: wholeRequestInstructions,
+              instructions: offersPcApps
+                ? `${wholeRequestInstructions}${PC_APP_WHOLE_REQUEST_NOTE}`
+                : wholeRequestInstructions,
+            },
+          } : {}),
+          ...(appNames ? {
+            app_name: {
+              type: 'choice',
+              instructions: 'Looking only at state.text, if Dan asks to open or close an app on his PC, choose the exact words that name that app, without the surrounding verb, article or other words. Choose none otherwise.',
+              criteria: appNames.criteria,
             },
           } : {}),
           ...(spokenState ? {
@@ -1719,6 +1773,18 @@ export function createJevReflexClassifier(
               target = candidate;
             }
           }
+        } else if (candidate?.ownerTextArgument === 'goal') {
+          const goal = text.trim();
+          target = /\p{Cc}/u.test(goal) ? null : { ...candidate, arguments: { ...candidate.arguments, goal } };
+        } else if (candidate?.ownerTextArgument) {
+          // Without a confident app name there is nothing to open or close, so the main agent takes the turn.
+          const named = appNames && Object.hasOwn(activeRequest.questions, 'app_name')
+            ? answer(answers, 'app_name', 'choice') : undefined;
+          const app = typeof named?.choice === 'string' ? appNames!.names.get(named.choice) : undefined;
+          if (app && validProbability(named!.confidence) && named!.confidence >= jevChoiceConfidenceThreshold) {
+            confidence = Math.min(confidence, named!.confidence);
+            target = { ...candidate, arguments: { ...candidate.arguments, [candidate.ownerTextArgument]: app } };
+          }
         } else {
           target = candidate;
         }
@@ -1727,7 +1793,9 @@ export function createJevReflexClassifier(
         addressed: addressed >= reflexAddressedThreshold,
         intent,
         confidence,
-        needsConfirmation: validProbability(confirmation) ? confirmation >= reflexConfirmationThreshold : false,
+        // An app action replays no listed control; the PC tool's own approval stays the authority.
+        needsConfirmation: !target?.ownerTextArgument && validProbability(confirmation)
+          ? confirmation >= reflexConfirmationThreshold : false,
         ...(completeCommandScore === undefined ? {} : { completeCommand: completeCommandScore >= reflexCompleteCommandThreshold }),
         ...(validProbability(wholeRequest) ? {
           wholeRequest: wholeRequest >= reflexCompleteCommandThreshold,
@@ -2701,8 +2769,8 @@ export async function executeReflexAction(
     presentation.finish(result, outcome === 'ok');
   }
   const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
-    (target.tool.name === 'browser_do' || target.tool.name === 'browser_do_shared') &&
-    isOpenedUnverifiedBrowserResult(result)
+    (((target.tool.name === 'browser_do' || target.tool.name === 'browser_do_shared') &&
+      isOpenedUnverifiedBrowserResult(result)) || isOpenedUnverifiedPcResult(target.tool.name, result))
     ? 'opened_unverified'
     : undefined;
   try {
@@ -2789,7 +2857,8 @@ function reflexSkipReason(
   const target = classification?.target;
   const partialSafe = target?.tool.name === 'workspace_command' && workspaceReflexSafe(target) ||
     target?.tool.name === 'pause_task' && target.tool.reflexSafe === true ||
-    isSafeAppOpenTarget(target) ||
+    // A PC app command ends the turn, so it waits for Dan's whole sentence.
+    target?.windowsCommand !== true && isSafeAppOpenTarget(target) ||
     target?.tool.name === 'pc_media' && target.tool.reflexSafe === true &&
       ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'].includes(String(target.arguments.action)) ||
     target?.tool.name === 'pc_open' && target.arguments.target === 'url' &&
@@ -2951,6 +3020,11 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
   const extraTargets = origin !== undefined && windows && turnEnding && options.extraWindowsTargets
     ? await options.extraWindowsTargets({ request, origin, sharedTab, workspace, tools, text: browserGoal ?? '', turnEnding })
     : undefined;
+  // PC apps are offered only when the computer this turn came from is the one that would run the command.
+  const desktopPc = request.server.workspaceCommands?.desktopPc;
+  const pcApps = origin !== undefined && windows && turnEnding && desktopPc?.isOriginHost(origin)
+    ? new Set(Object.entries(pcAppRoutes).flatMap(([tool, { command }]) => desktopPc.serves(command) ? [tool] : []))
+    : undefined;
   return createReflexTargets(
     tools, taskIds, browserTarget ? browserGoal : undefined, workspace,
     // Never run hardcoded English/Danish app-name regex scraping on Windows turns.
@@ -2963,6 +3037,7 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
       ...(sharedTabScroll ? { sharedTabScroll } : {}),
       ...(webDestinations.length > 0 ? { webDestinations } : {}),
       ...(extraTargets && extraTargets.length > 0 ? { extraTargets } : {}),
+      ...(pcApps?.size ? { pcApps } : {}),
     } : undefined,
   );
 }
@@ -2985,6 +3060,8 @@ export interface WindowsReflexOptions {
   readonly sharedTabScroll?: SharedTabScrollState;
   /** Additive Windows command targets supplied by future #2563 modules (show-data/edits). */
   readonly extraTargets?: readonly ReflexTarget[];
+  /** PC app tools the originating computer can run now; set only when it is the connected PC. */
+  readonly pcApps?: ReadonlySet<string>;
 }
 
 /**
@@ -3363,6 +3440,81 @@ export function createWorkspaceReflexTargets(
   return targets;
 }
 
+/** PC app tools Decision may pick on a turn from the very computer that will run them. */
+const pcAppRoutes: Readonly<Record<string, {
+  readonly choice: string;
+  /** The PC command the Windows app must serve for this tool to be offered. */
+  readonly command: string;
+  readonly ownerTextArgument: NonNullable<ReflexTarget['ownerTextArgument']>;
+  readonly arguments: Readonly<Record<string, unknown>>;
+  readonly description: string;
+  readonly scope: string;
+}>> = {
+  pc_open: {
+    choice: 'pc_app_open',
+    command: 'open_app',
+    ownerTextArgument: 'value',
+    arguments: { target: 'app' },
+    description: 'Open or switch to an installed app on Dan\'s PC, such as Spotify, Notepad or Word. Not a Jarvis page, window or panel, and not a website.',
+    scope: 'open an installed app on Dan\'s PC',
+  },
+  pc_close: {
+    choice: 'pc_app_close',
+    command: 'close_app',
+    ownerTextArgument: 'app',
+    arguments: {},
+    description: 'Close an open app on Dan\'s PC by asking its windows to close. Not a Jarvis window or panel, and not a browser tab.',
+    scope: 'close an app on Dan\'s PC',
+  },
+  pc_act: {
+    choice: 'pc_app_act',
+    command: 'uia_act',
+    ownerTextArgument: 'goal',
+    arguments: {},
+    description: 'Do one thing inside the app that is in front on Dan\'s PC, such as clicking a control, scrolling, pressing keys or typing text Dan quoted. Not a Jarvis screen control or a website.',
+    scope: 'do one thing in the app in front on Dan\'s PC',
+  },
+};
+
+/** What Dan hears after a fast-path PC app command, from the PC's receipt alone. */
+export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: unknown): WindowsCommandTerminalResolution {
+  const value = record(result);
+  if (outcome === 'refused') {
+    return { status: 'refused', reply: typeof value?.refused === 'string' ? value.refused : 'The PC refused that action.' };
+  }
+  if (outcome === 'error') {
+    const reply = typeof value?.failure === 'string' ? value.failure
+      : typeof value?.error === 'string' ? value.error : pcCommandFailed;
+    return { status: value?.outcomeUnknown === true ? 'unverified' : 'failed', reply };
+  }
+  if (tool === 'pc_open') {
+    if (value?.inFront === false || value?.verified === false) {
+      return { status: 'unverified', reply: confirmToolCall(tool, outcome, result) };
+    }
+    return { status: 'completed', reply: `Opened ${typeof value?.app === 'string' ? value.app : 'the app'}.` };
+  }
+  if (tool === 'pc_close') {
+    // The PC only posts the close request; the app may still be showing a save prompt.
+    const count = value?.windows === 1 ? '1 window' : `${String(value?.windows)} windows`;
+    return { status: 'unverified', reply: `Asked the app to close (${count}); I could not confirm that it closed.` };
+  }
+  if (value?.status === 'unverified') {
+    return {
+      status: 'unverified',
+      reply: 'Typed it and pressed something in the app on your PC, but I cannot verify what was sent. Check the app.',
+    };
+  }
+  if (value?.textEntered === true) {
+    return { status: 'completed', reply: 'Typed it in the app on your PC; I pressed nothing after it.' };
+  }
+  return {
+    status: 'completed',
+    reply: value?.steps === 1
+      ? 'Nothing was pressed: the app on your PC already showed that done.'
+      : value?.submission === 'unverified' ? 'Pressed it in the app on your PC.' : 'Done in the app on your PC.',
+  };
+}
+
 export function createReflexTargets(
   tools: readonly RegisteredTool[],
   taskIds: readonly string[] = [],
@@ -3376,6 +3528,21 @@ export function createReflexTargets(
   for (const tool of tools) {
     if (tool.name === 'workspace_command' && workspace) {
       targets.push(...createWorkspaceReflexTargets(tool, workspace, windows));
+      continue;
+    }
+    const pcApp = windows?.pcApps?.has(tool.name) ? pcAppRoutes[tool.name] : undefined;
+    if (pcApp) {
+      targets.push({
+        choice: pcApp.choice,
+        tool,
+        description: pcApp.description,
+        arguments: pcApp.arguments,
+        ownerTextArgument: pcApp.ownerTextArgument,
+        windowsCommand: true,
+        turnScope: pcApp.scope,
+        turnReply: (outcome, result) => pcAppTerminal(tool.name, outcome, result).reply,
+        turnStatus: (outcome, result) => pcAppTerminal(tool.name, outcome, result).status,
+      });
       continue;
     }
     if (tool.name === 'pc_open') {
@@ -3585,6 +3752,42 @@ export interface ReflexTurnOptions {
   readonly timingHooks?: WindowsVoiceControlTimingHooks;
   /** Invoked at the exact boundary when downstream action dispatch begins so callers can distinguish pre- vs post-dispatch failures. */
   readonly onDispatchStart?: () => void;
+  /** Dan asked for more than one control action and nothing was dispatched (`isBeyondOneCommand`). */
+  readonly onBeyondOneCommand?: () => void;
+  /** Decision could not place the words and nothing was dispatched (`isUnplaced`). */
+  readonly onUnplaced?: () => void;
+}
+
+const beyondOneCommandReasons = new Set(['compound_command', 'compound_edit_and_save', 'partial_request', 'whole_request_uncertain']);
+const unplacedStatuses: ReadonlySet<WindowsCommandTerminalStatus> = new Set(['ambiguous', 'missing', 'unsupported']);
+
+/** Heard as Dan's own complete request, with nothing sent anywhere and no effect in doubt. A confirmation never qualifies. */
+function sentNothing(classification: ReflexClassification | null, action: ReflexActionResult | null): classification is ReflexClassification {
+  if (!classification?.addressed || classification.windowsV2?.failure || classification.completeCommand === false ||
+      classification.needsConfirmation) {
+    return false;
+  }
+  if (!action) return true;
+  if (action.safeConversationOnly || action.tool !== 'windows_command') return false;
+  const result = record(action.result);
+  return result?.dispatched !== true && result?.dispatchState !== 'uncertain' && result?.outcomeUnknown !== true;
+}
+
+/**
+ * Whether the whole request is more than one control action can do and nothing was sent anywhere, so it may be given to PI once.
+ * A confirmation, a denied or cancelled turn, anything dispatched and an unknown effect never qualify.
+ */
+function isBeyondOneCommand(classification: ReflexClassification | null, action: ReflexActionResult | null): boolean {
+  if (!sentNothing(classification, action)) return false;
+  if (!action) return classification.intent === 'action' && classification.wholeRequest === false;
+  return beyondOneCommandReasons.has(String(record(action.result)?.reason)) ||
+    classification.wholeRequest === false && (action.terminalStatus === 'ambiguous' || action.terminalStatus === 'unsupported');
+}
+
+/** Whether Decision could not tell what the words mean on their own, as with "No, the other one", and nothing was sent. */
+function isUnplaced(classification: ReflexClassification | null, action: ReflexActionResult | null): boolean {
+  return sentNothing(classification, action) &&
+    (!action || action.terminalStatus !== undefined && unplacedStatuses.has(action.terminalStatus));
 }
 
 interface InFlightReflexV2Entry {
@@ -3947,6 +4150,10 @@ export async function runReflexTurn(
         actionMs = performance.now() - actionStartedAt;
         options.onLatency?.('reflex_action', actionStartedAt);
       }
+      if (options.source !== 'voice-partial' && !dispatchStarted && !runSignal.aborted && request.server.toolCallStore) {
+        if (isBeyondOneCommand(classification, action)) options.onBeyondOneCommand?.();
+        else if (isUnplaced(classification, action)) options.onUnplaced?.();
+      }
       return action;
     } catch {
       if (dispatchStarted) {
@@ -4039,6 +4246,10 @@ export interface WindowsFastPathOutcome {
    */
   readonly safeConversationOnly?: true;
   readonly safeConversationReason?: string;
+  /** Nothing was dispatched and the request needs PI (more than one action, or a follow-up), so the caller may give it to PI once. */
+  readonly piHandOff?: true;
+  /** With `piHandOff`: Decision could not place the words, so they refer to the earlier action the caller named. */
+  readonly followUpHandOff?: true;
 }
 
 function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandTerminalStatus {
@@ -4099,27 +4310,8 @@ export interface WindowsVoiceFastPathOptions {
    * stop for one that ended, lost its share or lost its Windows app is refused with its own reply, even for a target built earlier.
    */
   readonly expectedMotion?: StopMotion | null;
-}
-
-/** The cue the Voice transport named for this turn, read by the shared-tab stop when it runs, wherever its target was built. */
-const scrollStopCue = new AsyncLocalStorage<{ readonly expectedMotion: StopMotion | null } | undefined>();
-
-/**
- * Refuses the shared-tab stop of a Voice turn that named what Dan meant when the scroll he meant can no longer be stopped. It runs in the
- * same tick the stop is sent. The refusal is the turn's own reply, so the turn ends and nothing falls through to a fresh, unpinned stop.
- */
-function assertScrollStopStillMeant(request: FastifyRequest, origin: WindowsTurnOrigin, tabId: string): void {
-  const cue = scrollStopCue.getStore();
-  if (!cue) return;
-  const broker = request.server.workspaceCommands;
-  const unreachable = broker?.windowsBrowserTabUnreachable?.(origin);
-  if (unreachable === 'revoked') throw new ToolRefusal('Sharing that tab has ended, so nothing was stopped.');
-  if (unreachable) throw new ToolRefusal('The Windows app that shared that tab is no longer connected, so nothing was stopped.');
-  const block = motionPinBlock(broker?.windowsBrowserScrollState?.(origin, tabId), cue.expectedMotion);
-  if (block === 'stale_motion') {
-    throw new ToolRefusal('The scroll changed since you spoke: a newer one is running, so it was left alone and nothing was stopped.');
-  }
-  if (block === 'not_running') throw new ToolRefusal('The scroll changed since you spoke: it had already ended, so nothing was stopped.');
+  /** This connection has an earlier action a follow-up can refer to, so words Decision cannot place are given to PI. */
+  readonly followUp?: true;
 }
 
 /**
@@ -4140,12 +4332,16 @@ export function startWindowsVoiceFastPath(
   const turnRequest = windowsTurnRequest(request, origin);
   const source: 'voice-partial' | 'voice-final' = options.mode === 'partial' ? 'voice-partial' : 'voice-final';
   let dispatchStarted = false;
+  let beyondOneCommand = false;
+  let unplaced = false;
   const cue = options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion };
   const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
     source,
     budgetMs: windowsReflexBudgetMs,
     rawText: text,
     onDispatchStart: () => { dispatchStarted = true; },
+    onBeyondOneCommand: () => { beyondOneCommand = true; },
+    onUnplaced: () => { unplaced = true; },
     ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
     ...(options.precomputedTargets !== undefined ? { precomputedTargets: options.precomputedTargets } : {}),
@@ -4159,6 +4355,16 @@ export function startWindowsVoiceFastPath(
         );
         finish(unknown);
         return windowsFastPathOutcome(unknown);
+      }
+      const followUpHandOff = unplaced && options.followUp === true;
+      if ((beyondOneCommand || followUpHandOff) && !dispatchStarted && !signal.aborted) {
+        // PI takes the whole request, so this attempt is not recorded as the message's answer.
+        finish(null);
+        return {
+          ...windowsFastPathOutcome(action),
+          piHandOff: true as const,
+          ...(followUpHandOff ? { followUpHandOff: true as const } : {}),
+        };
       }
       finish(action);
       return windowsFastPathOutcome(action);
@@ -4198,6 +4404,7 @@ export async function runWindowsChatControl(
   messageId: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
+  options: { readonly expectedMotion?: StopMotion | null } = {},
 ): Promise<{
   readonly action: ReflexActionResult | null;
   readonly outcome: WindowsFastPathOutcome;
@@ -4214,14 +4421,17 @@ export async function runWindowsChatControl(
   }
   const finish = registerChatReflex(messageId, text);
   let dispatchStarted = false;
-  const run = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, messageId, signal, {
+  // Inside PI's tool door the turn's own cue is already set, so a scroll this control starts is one the turn can stop later.
+  const cue = scrollStopCue.getStore() ??
+    (options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion });
+  const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(request, classifier, text, messageId, signal, {
     source: 'chat',
     budgetMs: windowsReflexBudgetMs,
     rawText: text,
     turnId: messageId,
     turnLedger: request.server.windowsAppTurnLedger,
     onDispatchStart: () => { dispatchStarted = true; },
-  }));
+  })));
   try {
     const action = await run;
     if (action === null && dispatchStarted) {
@@ -4361,23 +4571,6 @@ export type ScrollStopResult =
   | { readonly status: 'unconfirmed'; readonly outcome: ActiveScrollStopOutcome; readonly outcomeUnknown: boolean }
   | { readonly status: 'not_stopped'; readonly reason: ScrollStopRefusal };
 
-const sameMotion = (left: StopMotion | undefined, right: StopMotion | null): boolean =>
-  left !== undefined && right !== null &&
-  left.workspaceSessionId === right.workspaceSessionId && left.tabId === right.tabId && left.motionId === right.motionId;
-
-/**
- * Whether the scroll a caller named is still the one a stop would end, read from the broker's current state. `expected` is the cue:
- * a motion, `null` for none at the cue (any scroll now is newer), or `undefined` when the caller named nothing and nothing is pinned.
- */
-function motionPinBlock(
-  state: SharedTabScrollState | undefined,
-  expected: StopMotion | null | undefined,
-): 'not_running' | 'stale_motion' | undefined {
-  if (expected === undefined) return undefined;
-  if (state?.continuousScrollActive) return sameMotion(state.motion, expected) ? undefined : 'stale_motion';
-  return expected === null ? undefined : 'not_running';
-}
-
 /**
  * What a transport knows of the shared tab's scroll when Dan begins to speak, to pass on as `expectedMotion`: the scroll running,
  * `null` when none runs (a scroll found later is a newer one and is never stopped), `undefined` when this origin has no shared tab
@@ -4411,7 +4604,7 @@ export async function tryStopActiveWindowsContinuousScroll(
   text: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
-  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks },
+  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks; readonly expectedMotion?: StopMotion | null },
 ): Promise<ActiveScrollStopOutcome | null> {
   const result = await resolveActiveScrollStop(request, classifier, text, origin, signal, options);
   return result.status === 'not_stopped' ? null : result.outcome;
@@ -4430,7 +4623,14 @@ export async function resolveActiveScrollStop(
   text: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
-  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks; readonly expectedMotion?: StopMotion | null },
+  options?: {
+    readonly timingHooks?: WindowsVoiceControlTimingHooks;
+    readonly expectedMotion?: StopMotion | null;
+    /** The caller's own authority, read with the share and the scroll right before the stop is sent. False sends nothing. */
+    readonly stillWanted?: () => boolean;
+    /** Told when Decision took the words as this stop, before the share, the scroll and the authority are read again. */
+    readonly onStopChosen?: (wholeRequest: boolean) => void;
+  },
 ): Promise<ScrollStopResult> {
   const notStopped = (reason: ScrollStopRefusal): ScrollStopResult => ({ status: 'not_stopped', reason });
   const trimmed = text.trim();
@@ -4487,9 +4687,11 @@ export async function resolveActiveScrollStop(
     return notStopped('not_addressed');
   }
   const wholeRequest = classification.wholeRequest === true;
+  options?.onStopChosen?.(wholeRequest);
   // Decision took up to 2.5 s: the share, the session and the scroll are read again, and the stop is sent in this same tick.
   const due = gate();
   if (typeof due === 'string') return notStopped(due);
+  if (options?.stillWanted && !options.stillWanted()) return notStopped('revoked');
   try {
     options?.timingHooks?.onDispatchStart?.(options.timingHooks.now());
     const stopped = await stopSharedBrowserContinuousScroll(request, effectiveOrigin, signal);

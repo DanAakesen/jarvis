@@ -342,7 +342,7 @@ data: ${JSON.stringify(frame.data)}
 
 `);
         return true;
-      }) : undefined;
+      }, windowsClientId) : undefined;
     // Bind contextual Jarvis UI navigation strictly to this authenticated SSE stream's server-issued
     // `workspaceConnection.sessionId` (and optional owner session). Clients negotiate capabilities
     // against this live `sessionId`, receive a fresh `bindingToken`, and teardown revokes everything.

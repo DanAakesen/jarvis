@@ -204,6 +204,30 @@ describe('Live\'s call and the Windows stop receipt that confirms its motion', (
     expect(w.channel.stoppedPassage(owner, M1.stopId)?.reference).toEqual(expected.references.page);
   });
 
+  it('stops every motion this grant is still moving at once, and no other grant\'s or unnamed motion', async () => {
+    const w = await world();
+    const other = w.link('live-grant-2');
+    const [theirs, loose, secondStop] = [randomUUID(), randomUUID(), randomUUID()];
+    const [theirTab, looseTab] = [`web-${randomUUID()}`, `web-${randomUUID()}`];
+    await w.scrolling(M1.tabId, G1, M1.motionId, A);
+    await w.scrolling(M2.tabId, G1, M2.motionId, C);
+    await w.scrolling(theirTab, G1, theirs, callOf(A.callId, 'live-grant-2'));
+    await w.scrolling(looseTab, G1, loose);
+
+    issued.push(M1.stopId, secondStop);
+    const all = w.live.stopAll(owner, new AbortController().signal);
+    expect((await w.answer(M1.stopId, M1.tabId, receiptFor(M1))).statusCode).toBe(204);
+    expect((await w.answer(secondStop, M2.tabId, receiptFor(M2))).statusCode).toBe(204);
+    await all;
+
+    expect(w.reports).toEqual([stoppedFor(A, M1.stopId), stoppedFor(C, secondStop)]);
+    expect(other.reports).toEqual([]);
+    expect([w.active(M1.tabId), w.active(M2.tabId), w.active(theirTab), w.active(looseTab)]).toEqual([false, false, true, true]);
+    const commands = w.sent.length;
+    await w.live.stopAll(owner, new AbortController().signal);
+    expect(w.sent).toHaveLength(commands);
+  });
+
   it('reports the stop of an app that names no passage, and then no passage can be carried', async () => {
     const w = await world();
     await w.scrolling(M1.tabId, G1, M1.motionId, A);

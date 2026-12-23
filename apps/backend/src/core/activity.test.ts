@@ -142,4 +142,46 @@ describe('Jarvis tool activity events', () => {
     expect(isJarvisActivityEvent({ ...(events[1] as object), status: 'unexpected' })).toBe(false);
     expect(JSON.stringify(events)).not.toContain('example.org');
   });
+
+  it('shows a pc_open that was not seen to work as unverified, not succeeded', async () => {
+    const results = [{ launched: true, verified: false }, { launched: true, inFront: false, app: 'Spotify' }, { opened: true }];
+    const recorded: Array<{ outcome: string; result: unknown }> = [];
+    let next = 0;
+    const tools: BackendModule = {
+      id: 'pc-activity-test',
+      tools: [{
+        name: 'pc_open',
+        description: 'Fake pc_open for activity status check.',
+        inputSchema: { type: 'object', additionalProperties: false },
+        sensitive: true,
+        execute: async () => results[next++],
+      }],
+      registerRoutes: async () => {},
+    };
+    const app = buildApp(config, undefined, {
+      modules: [coreModule, tools],
+      auth: async () => ({
+        kind: 'jarvis-agent',
+        objectId: 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef',
+        tenantId: config.auth.tenantId,
+      }),
+      toolCallStore: { record: async (call) => { recorded.push(call); } },
+    });
+    activities.push(app);
+
+    for (const messageId of ['103', '104', '105']) {
+      await app.inject({
+        method: 'POST',
+        url: '/tools/pc_open',
+        headers: { authorization: ['Bearer', agentToken].join(' '), 'x-jarvis-message-id': messageId },
+        payload: {},
+      });
+    }
+
+    expect(recorded.map((call) => call.result)).toEqual([
+      { redacted: true, status: 'opened_unverified' },
+      { redacted: true, status: 'opened_unverified' },
+      { redacted: true },
+    ]);
+  });
 });

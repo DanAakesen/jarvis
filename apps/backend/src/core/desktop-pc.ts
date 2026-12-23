@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { BackgroundJobEvent, JarvisActivityEvent, JarvisVoiceWakeEvent } from '@jarvis/contracts';
@@ -12,6 +13,7 @@ export const pcDisconnected = 'The PC disconnected before it answered; the actio
 export const pcCommandFailed = 'The PC could not complete that command.';
 export const pcTimedOut = 'The PC did not answer in time; the action may not have happened.';
 export const pcUnreadable = 'The PC answered in a way Jarvis could not read; the action may not have happened.';
+export const pcReplaced = 'The PC connection changed during this action, so Jarvis stopped it. Earlier steps may have happened.';
 /** The texts above that say "may not have happened": the PC may have acted, so they are shown without "Not done." in front. */
 export const mayHaveHappened = { outcomeUnknown: true } as const;
 
@@ -48,11 +50,28 @@ export interface DesktopPcStatus {
   readonly capabilities: readonly PcCapability[];
 }
 export type DesktopPcFrame =
-  | { event: 'pc-command'; data: { id: string; command: string; arguments: Record<string, unknown>; expiresAt: number } }
+  | {
+    event: 'pc-command';
+    data: { id: string; command: string; arguments: Record<string, unknown>; expiresAt: number; windowIdentity: true; tabIdentity: true };
+  }
   | { event: 'pc-cancel'; data: { id: string } }
   | { event: 'pc-voice-state'; data: { active: boolean } };
 type Sender = (frame: DesktopPcFrame) => boolean;
+type Host = {
+  owner: string; session: string; client?: string; send: Sender; status?: DesktopPcStatusInput; namesWindows?: boolean;
+};
 type Pending = { settle: (reply?: unknown, error?: Error) => void };
+
+const actionHost = new AsyncLocalStorage<{ first?: { host: Host | undefined } }>();
+
+/**
+ * Commands run through one returned scope all stay on the PC connection the first of them saw; a scope opened
+ * inside another joins it.
+ */
+export function pcActionScope(): <T>(run: () => T) => T {
+  const scope = actionHost.getStore() ?? {};
+  return (run) => actionHost.run(scope, run);
+}
 
 const defaultTimeoutMs = 15_000;
 const maxFrameBytes = 128 * 1024;
@@ -66,7 +85,7 @@ const wakeTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
  * receipt. Answers are returned raw; the PC tools check and explain them.
  */
 export class DesktopPcChannel {
-  private host: { owner: string; session: string; send: Sender; status?: DesktopPcStatusInput } | undefined;
+  private host: Host | undefined;
   private readonly pending = new Map<string, Pending>();
   private readonly listeners = new Set<() => void>();
   private readonly activeVoiceSessions = new Set<string>();
@@ -74,10 +93,29 @@ export class DesktopPcChannel {
   constructor(private readonly timeoutMs = defaultTimeoutMs) {}
 
   /** The newest connection that asks to be the PC host wins; commands the older one still owed fail as disconnected. */
-  connect(owner: string, session: string, send: Sender): () => void {
-    this.drop();
-    this.host = { owner, session, send };
-    return () => { if (this.host?.session === session) this.drop(); };
+  connect(owner: string, session: string, send: Sender, client?: string): () => void {
+    const host: Host = { owner, session, send, ...(client ? { client } : {}) };
+    this.replaceHost(host);
+    return () => { if (this.host === host) this.replaceHost(undefined); };
+  }
+
+  /** Stops an action whose PC connection was replaced or lost after it started. */
+  assertSameHost(): void {
+    const action = actionHost.getStore();
+    if (!action) return;
+    action.first ??= { host: this.host };
+    if (action.first.host !== this.host) throw new ToolFailure(pcReplaced, mayHaveHappened);
+  }
+
+  /** True only when the PC host is the very Windows app a Windows turn came from. */
+  isOriginHost(origin: { readonly ownerId: string; readonly clientId: string; readonly held?: () => boolean }): boolean {
+    return origin.held?.() !== false && this.host?.client === origin.clientId &&
+      this.host.owner.toLowerCase() === origin.ownerId.toLowerCase();
+  }
+
+  /** True when the Windows app a turn came from is the PC host and can open and close installed apps. */
+  opensAppsFor(origin: { readonly ownerId: string; readonly clientId: string; readonly held?: () => boolean }): boolean {
+    return this.isOriginHost(origin) && this.serves('open_app') && this.serves('close_app');
   }
 
   onChange(listener: () => void): () => void {
@@ -96,6 +134,12 @@ export class DesktopPcChannel {
 
   get connected(): boolean { return this.host?.status !== undefined; }
   get controlPaused(): boolean { return this.host?.status?.controlPaused === true; }
+
+  /**
+   * True once this connection has answered in a way only an app that ties input to windows does. An older app never
+   * does, so it keeps the targeting it was built for.
+   */
+  get namesWindows(): boolean { return this.host?.namesWindows === true; }
 
   hasPendingForSession(session: string): boolean {
     return this.host?.session === session && this.pending.size > 0;
@@ -128,7 +172,14 @@ export class DesktopPcChannel {
     if (signal.aborted) throw pcCancellation(signal);
     if (this.pending.size >= 16) throw new ToolFailure('The PC is busy with other commands. Try again in a moment.');
     const id = randomUUID();
-    const frame: DesktopPcFrame = { event: 'pc-command', data: { id, command, arguments: args, expiresAt: Date.now() + this.timeoutMs } };
+    // windowIdentity asks the app for window ids and an explicit "not in front" answer, tabIdentity for the Chrome
+    // tab an open or switch landed on; older apps ignore both.
+    const frame: DesktopPcFrame = {
+      event: 'pc-command',
+      data: {
+        id, command, arguments: args, expiresAt: Date.now() + this.timeoutMs, windowIdentity: true, tabIdentity: true,
+      },
+    };
     if (Buffer.byteLength(JSON.stringify(frame.data)) > maxFrameBytes) throw new ToolRefusal('The PC command is too large.');
     return new Promise((resolve, reject) => {
       const cancel = (error: Error) => {
@@ -158,6 +209,7 @@ export class DesktopPcChannel {
     const host = this.host;
     const call = this.pending.get(id);
     if (!call || !host || host.owner !== owner || host.session !== session) return false;
+    if (showsWindowNaming(reply)) host.namesWindows = true;
     call.settle(reply);
     return true;
   }
@@ -182,7 +234,7 @@ export class DesktopPcChannel {
   }
 
   dispose(): void {
-    this.drop();
+    this.replaceHost(undefined);
     this.listeners.clear();
   }
 
@@ -192,10 +244,17 @@ export class DesktopPcChannel {
     try { host.send({ event: 'pc-voice-state', data: { active: this.activeVoiceSessions.size > 0 } }); } catch { /* Resent with the next status. */ }
   }
 
-  private drop(): void {
-    if (!this.host) return;
-    this.host = undefined;
-    for (const call of [...this.pending.values()]) call.settle(undefined, new ToolFailure(pcDisconnected, mayHaveHappened));
+  /** Fails what the previous host still owed and asks it to stop: a later Stop can no longer reach it. */
+  private replaceHost(next: Host | undefined): void {
+    const previous = this.host;
+    // Switch and clear the queue before sending, so a re-entrant call sees only the new host and its own commands.
+    this.host = next;
+    if (!previous) return;
+    const owed = [...this.pending];
+    for (const [, call] of owed) call.settle(undefined, new ToolFailure(pcDisconnected, mayHaveHappened));
+    for (const [id] of owed) {
+      try { previous.send({ event: 'pc-cancel', data: { id } }); } catch { /* A lost stream makes the app drop its own work. */ }
+    }
     this.changed();
   }
 
@@ -204,6 +263,14 @@ export class DesktopPcChannel {
       try { listener(); } catch { /* A status listener must not break the channel. */ }
     }
   }
+}
+
+/** A window id, "not in front" or "started, not verified": older apps send none of these. */
+function showsWindowNaming(reply: unknown): boolean {
+  const answer = reply as { type?: unknown; result?: unknown } | null | undefined;
+  if (answer?.type !== 'result') return false;
+  const result = answer.result as { windowId?: unknown; foreground?: unknown; launched?: unknown } | null | undefined;
+  return typeof result?.windowId === 'string' || result?.foreground === false || result?.launched === true;
 }
 
 export function isWakeTimestamp(value: unknown): value is string {

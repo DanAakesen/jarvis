@@ -1,7 +1,7 @@
 import sql from 'mssql';
 import { healthSqlQuery } from '../health-upload/sql-transaction.js';
 import { HealthPayloadError, type HealthObject } from './value.js';
-import type { NormalizedHealth } from './normalize.js';
+import { rejoinNight, type NormalizedHealth } from './normalize.js';
 
 type Definition = { table: string; key: string[]; fields: Record<string, string> };
 const measurement = { unit: 'nvarchar(256)', value: 'float', min_value: 'float', avg_value: 'float', max_value: 'float', sample_count: 'bigint', fields_json: 'nvarchar(max) AS JSON' };
@@ -60,10 +60,26 @@ async function upsert(tx: sql.Transaction, owner: string, id: string, acceptedAt
    DROP TABLE #health_rows;`, signal);
 }
 
+async function rejoinSleep(tx: sql.Transaction, owner: string, rows: HealthObject[], signal: AbortSignal): Promise<HealthObject[]> {
+  if (!rows.length) return rows;
+  const { fields } = healthDefinitions.sleep;
+  const columns = Object.keys(fields).filter(column => column !== 'sleep_date');
+  const stored = (await healthSqlQuery<HealthObject>(new sql.Request(tx).input('owner', sql.UniqueIdentifier, owner)
+    .input('dates', sql.NVarChar(sql.MAX), JSON.stringify(rows.map(row => row.sleep_date))),
+  `SELECT CONVERT(char(10), sleep_date, 23) AS sleep_date, ${columns.join(',')} FROM daily.health_sleep_daily
+     WHERE owner_object_id=@owner AND sleep_date IN (SELECT CONVERT(date, [value]) FROM OPENJSON(@dates));`, signal)).recordset;
+  return rows.flatMap(row => {
+    const prior = stored.find(item => item.sleep_date === row.sleep_date);
+    const next = prior ? rejoinNight(prior, row) : row;
+    return next ? [next] : [];
+  });
+}
+
 export async function writeNormalized(tx: sql.Transaction, owner: string, id: string, acceptedAt: Date, value: NormalizedHealth, signal: AbortSignal): Promise<void> {
   validateNormalized(value);
   for (const [kind, definition] of Object.entries(healthDefinitions)) {
-    await upsert(tx, owner, id, acceptedAt, value[kind as keyof typeof healthDefinitions], definition, signal);
+    const rows = value[kind as keyof typeof healthDefinitions];
+    await upsert(tx, owner, id, acceptedAt, kind === 'sleep' ? await rejoinSleep(tx, owner, rows, signal) : rows, definition, signal);
   }
   // No DELETE: empty exports and sparse workout details cannot erase prior history.
 }

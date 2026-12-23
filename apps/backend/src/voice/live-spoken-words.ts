@@ -26,6 +26,8 @@ export type LiveSpokenWordsRead =
   | { readonly status: 'words'; readonly text: string }
   /** A transcript exists but none of it is attributable to this delegation. */
   | { readonly status: 'uncorrelated' }
+  /** All of it was already passed on with an earlier delegation by `readOn`. */
+  | { readonly status: 'taken' }
   /** This session has produced no input transcript at all. */
   | { readonly status: 'no_transcript' };
 
@@ -33,6 +35,12 @@ export interface LiveSpokenWords {
   /** Every sideband event of the grant's session, in delivery order. Never throws on an event it does not understand. */
   observe(event: Readonly<Record<string, unknown>>): void;
   read(delegationId: string): LiveSpokenWordsRead;
+  /**
+   * `read`'s words together with what Dan has gone on to say until Jarvis next speaks, so a sentence a delegation cut in two can be
+   * passed on whole. Nothing when he has said no more, or when a later delegation has it. What is added belongs to this request: no
+   * later delegation reads it again.
+   */
+  readOn(delegationId: string): string | undefined;
   /** The span of the timeline `read` takes a delegation's words from, when its `offset_ms` is known. */
   window(delegationId: string): { readonly from: number; readonly at: number } | undefined;
 }
@@ -60,6 +68,7 @@ export function createLiveSpokenWords(): LiveSpokenWords {
   const output: LiveFragment[] = [];
   // A redelivered input fragment (same words at the same place) is not said twice.
   const taken = new Set<string>();
+  const passedOn = new Set<LiveFragment>();
   // The first `offset_ms` seen for a delegation stays its offset.
   const offsets = new Map<string, number>();
   const window = (delegationId: string) => {
@@ -92,8 +101,22 @@ export function createLiveSpokenWords(): LiveSpokenWords {
       if (input.length === 0) return { status: 'no_transcript' };
       const span = window(delegationId);
       if (!span) return { status: 'uncorrelated' };
-      const text = input.filter(fragment => fragment.start >= span.from && fragment.start < span.at).map(fragment => fragment.text).join('').trim();
-      return text.length > 0 ? { status: 'words', text } : { status: 'uncorrelated' };
+      const spoken = input.filter(fragment => fragment.start >= span.from && fragment.start < span.at);
+      const unused = spoken.filter(fragment => !passedOn.has(fragment));
+      const text = unused.map(fragment => fragment.text).join('').trim();
+      if (text.length > 0) return { status: 'words', text };
+      return { status: unused.length < spoken.length ? 'taken' : 'uncorrelated' };
+    },
+    readOn: delegationId => {
+      const span = window(delegationId);
+      if (!span || [...offsets.values()].some(offset => offset > span.at)) return undefined;
+      let until = Infinity;
+      for (const speech of output) if (speech.start >= span.at) until = Math.min(until, speech.start);
+      const said = input.filter(fragment => fragment.start >= span.from && fragment.start < until && !passedOn.has(fragment));
+      const more = said.filter(fragment => fragment.start >= span.at);
+      if (!more.some(fragment => fragment.text.trim())) return undefined;
+      for (const fragment of more) passedOn.add(fragment);
+      return said.map(fragment => fragment.text).join('').trim();
     },
   };
 }

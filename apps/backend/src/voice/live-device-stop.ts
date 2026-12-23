@@ -42,6 +42,7 @@ export interface LiveDeviceStoppedReport {
 /** The part of the link a host uses. `linkWindowsStopsToLive(channel, binding, report)` returns this shape. */
 export interface LiveStopLink {
   stop(owner: string, work: LiveWorkName, signal: AbortSignal): Promise<unknown>;
+  stopAll(owner: string, signal: AbortSignal): Promise<void>;
   close(): void;
 }
 
@@ -62,6 +63,8 @@ export interface LiveGrantStops {
   readonly liveGrantId: string;
   /** Dan's tap-stop of the motion this grant's call started. Rejects with a refusal, sending nothing, when there is none. */
   stop(owner: string, work: { readonly epoch: number; readonly callId: string }, signal: AbortSignal): Promise<unknown>;
+  /** The same for every motion this grant's calls are still moving. */
+  stopAll(owner: string, signal: AbortSignal): Promise<void>;
   /** Idempotent. Call it when the grant's transport is replaced or revoked. */
   close(): void;
 }
@@ -96,6 +99,10 @@ export function bindLiveGrantStops(options: LiveGrantStopsOptions): LiveGrantSto
     async stop(owner, work, signal) {
       if (closed) throw new ToolRefusal('That Live call has ended, so no stop was sent.');
       return link.stop(owner, { liveGrantId, epoch: work.epoch, callId: work.callId }, signal);
+    },
+    async stopAll(owner, signal) {
+      if (closed) throw new ToolRefusal('That Live call has ended, so no stop was sent.');
+      return link.stopAll(owner, signal);
     },
     close() {
       if (closed) return;

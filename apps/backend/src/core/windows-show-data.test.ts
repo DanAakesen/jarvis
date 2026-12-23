@@ -2151,6 +2151,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
   const fixedNow = () => new Date('2026-04-15T10:00:00Z');
 
   it('integrates with real HealthQueryService + healthQueryTool for paginated sleep and steps', async () => {
+    let stepIngestion = 'ing-1';
     const service = new HealthQueryService({
       health: () => ({
         history: async (kind: string, range: { after?: unknown }) => {
@@ -2167,7 +2168,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
                   max_value: null,
                   sample_count: 10,
                   fields: null,
-                  ingestion_id: 'ing-1',
+                  ingestion_id: stepIngestion,
                   updated_at: '2026-04-15T09:50:00Z',
                 },
               ],
@@ -2244,6 +2245,14 @@ describe('windows-show-data offline integration with real backend tools and vaul
       snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
     });
     expect(stepsRes.answer).toContain('9,321 steps');
+
+    stepIngestion = 'ios-unmarked';
+    const partialRes = await resolveWindowsShowData(request, { topic: 'steps', period: 'today' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(partialRes.answer).toContain("Today's step total (2026-04-15) is unknown");
+    expect(partialRes.answer).not.toContain('9,321');
 
     const sleepRes = await resolveWindowsShowData(request, { topic: 'sleep', period: 'week' }, new AbortController().signal, {
       now: fixedNow,

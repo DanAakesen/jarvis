@@ -140,6 +140,8 @@ export type LiveOwnerWordsResult =
   | { readonly kind: 'final'; readonly words: LiveOwnerWords }
   /** No spoken request is associated with the call. */
   | { readonly kind: 'uncorrelated' }
+  /** Those words already went to PI with an earlier request. */
+  | { readonly kind: 'taken' }
   /** An utterance exists but no final words; `recognitionDown` when speech recognition itself is unavailable. */
   | { readonly kind: 'unavailable'; readonly recognitionDown: boolean };
 
@@ -260,6 +262,12 @@ const UNCORRELATED: VoiceToolOutput = {
   ok: false,
   status: 'uncorrelated_turn',
   message: 'No spoken request was associated with that tool call. Please repeat what you wanted.',
+};
+const TAKEN: VoiceToolOutput = {
+  ok: false,
+  status: 'already_executed',
+  doNotRetry: true,
+  message: 'Those words went to PI with the request before. Do not run them again or ask Dan to repeat them.',
 };
 const unavailableWords = (recognitionDown: boolean): VoiceToolOutput => (recognitionDown
   ? {
@@ -399,6 +407,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
         const resolved = await options.resolveOwnerWords({ identity: slot.identity, tool: slot.tool }, slot.controller.signal);
         if (slot.settled) return;
         if (resolved.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
+        if (resolved.kind === 'taken') return answer(slot, TAKEN);
         if (resolved.kind === 'unavailable') return answer(slot, unavailableWords(resolved.recognitionDown));
         owner = resolved.words;
       }
@@ -432,6 +441,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       const owner = await options.resolveOwnerWords({ identity: slot.identity, tool: call.name }, slot.controller.signal);
       if (slot.settled) return;
       if (owner.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
+      if (owner.kind === 'taken') return answer(slot, TAKEN);
       if (owner.kind === 'unavailable') return answer(slot, unavailableWords(owner.recognitionDown));
       slot.executing = true;
       const settlement = await executor.execute({

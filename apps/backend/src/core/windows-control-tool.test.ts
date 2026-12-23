@@ -6,16 +6,20 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
+import { createJevPcActPlanner, type PcActPlanner } from '../pc/pc-act.js';
+import { createPcModule, pcNotOriginComputer } from '../pc/pc-tools.js';
+import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { createPiVoiceTurns, type PiVoiceTurnLog } from '../voice/pi-voice.js';
-import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
+import { createBrowserAgent, createBrowserAgentModule, createJevBrowserPlanner } from './browser-agent.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
+import { createDecisionResolver, microsoftDecisionDeployment } from './decision-provider.js';
 import { coreModule } from './index.js';
-import { createJevReflexClassifier, type ReflexClassifier } from './reflex.js';
+import { createJevReflexClassifier, pcAppTerminal, startWindowsVoiceFastPath, type ReflexClassifier } from './reflex.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
 import type { RegisteredTool } from './tool-registry.js';
-import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { toolCancel, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { controlWindowsTool } from './windows-control-tool.js';
 
 const baseConfig = loadConfig({
@@ -78,9 +82,14 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         readonly callTool: (
           name: string,
           payload: Record<string, unknown>,
-          overrides?: { readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean },
+          overrides?: {
+            readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean;
+            readonly signal?: AbortSignal;
+          },
         ) => Promise<{ statusCode: number; body: Record<string, unknown> }>;
         readonly getHistory: () => readonly ConversationMessage[];
+        /** The turn's own signal. Real PI tool calls carry it (pi/activation.ts grant, pi/mcp.ts inject). */
+        readonly turnSignal: AbortSignal;
       },
     ) => AsyncGenerator<string>;
     readonly extraTools?: readonly RegisteredTool[];
@@ -143,12 +152,15 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     const appBox: { current?: ReturnType<typeof buildApp> } = {};
     const piAgent: ConversationAgent = {
-      async *stream(input) {
+      async *stream(input, _authorization, turnSignal) {
         piInputs.push(input);
         const callTool = async (
           name: string,
           payload: Record<string, unknown>,
-          overrides?: { readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean },
+          overrides?: {
+            readonly messageId?: string; readonly piHeader?: string | null; readonly useOwnerToken?: boolean;
+            readonly signal?: AbortSignal;
+          },
         ) => {
           const headers: Record<string, string> = {
             authorization: overrides?.useOwnerToken ? 'Bearer a.b.c' : `Bearer ${piAuth.dispatch.token}`,
@@ -159,15 +171,18 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           }
           const msgId = overrides?.messageId ?? input.messageId;
           if (msgId) headers['x-jarvis-message-id'] = msgId;
-          const res = await appBox.current!.inject({
+          // As the PI door does: inject alone cannot deliver a cancel once the route has read the body.
+          // `async`, because inject only dispatches when awaited.
+          const res = await toolCancel.run(overrides?.signal, async () => appBox.current!.inject({
             method: 'POST',
             url: `/tools/${name}`,
             headers,
             payload,
-          });
+            ...(overrides?.signal ? { signal: overrides.signal } : {}),
+          }));
           return { statusCode: res.statusCode, body: res.json() as Record<string, unknown> };
         };
-        yield* options.piStream(input, { callTool, getHistory: () => [...messages] });
+        yield* options.piStream(input, { callTool, getHistory: () => [...messages], turnSignal });
       },
     };
 
@@ -527,6 +542,22 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.workspaceDispatches).toEqual([expect.objectContaining({ commandId: 'explicit-desktop', operation: 'close' })]);
     });
 
+    it('never runs an implicit browser command in Chrome when the turn’s Windows app could not be verified', async () => {
+      const { h, callTool, runUnboundTurn } = await voiceHarness();
+      h.messages.push({ id: '910202', sessionId: '101', role: 'dan', text: 'voice request', model: null, at: new Date() });
+      const results: Array<Record<string, unknown>> = [];
+      await runUnboundTurn('910202', async () => {
+        results.push(await callTool('browser_do', '910202', { goal: 'Scroll down' }));
+        results.push(await callTool('browser_do', '910202', { goal: 'Read this page', mode: 'observe' }));
+        results.push(await callTool('browser_do', '910202', { goal: 'Scroll down', surface: 'chrome' }));
+      });
+      expect(h.browserDispatches).toHaveLength(0);
+      expect(results.slice(0, 2).map((r) => r.outcome)).toEqual(['refused', 'refused']);
+      for (const result of results.slice(0, 2)) expect(JSON.stringify(result)).toMatch(/could not be identified/u);
+      expect(JSON.stringify(results[2])).toMatch(/external browser \(Chrome\)/u);
+      expect(JSON.stringify(results[2])).not.toMatch(/could not be identified/u);
+    });
+
     it('lets PI control Windows once with the authenticated Voice request, refuses without it, and revokes the binding when the turn ends', async () => {
       const { h, callTool, logs, runVoiceTurn } = await voiceHarness((body) =>
         new Response(JSON.stringify(makeDecisionResponse(body, {
@@ -780,6 +811,62 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
   });
 
+  it('gives a Chat follow-up the current choices and acts only on what the redrawn screen offers', async () => {
+    const screens: string[] = [];
+    const receipts: Array<Record<string, unknown>> = [];
+    const h = createHarness({
+      // Decision picks the listed control PI's resolved request names.
+      onDecision: (body) => {
+        const { text, windows_app: app } = (body as unknown as {
+          state: { text: string; windows_app: { targets: Array<{ id: string; label: string }> } };
+        }).state;
+        const wanted = text.replace(/^Open /u, '');
+        const target = app.targets.find((entry) => entry.label.startsWith(wanted))!.id;
+        return new Response(JSON.stringify(makeDecisionResponse(body, {
+          target: choice('main_agent', 0.99),
+          win_app_route: choice('control', 0.99),
+          win_app_control_target: choice(target, 0.99),
+          win_app_control_action: choice(wanted === text ? 'select' : 'open', 0.99),
+        })), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+      // A scripted PI that resolves each follow-up only from the screen note it was handed.
+      async *piStream(input, { callTool }) {
+        const screen = input.windowsScreen!;
+        screens.push(screen);
+        const request = input.text === 'Actually, go back'
+          ? /"(Back to [^"]+ page in Jarvis)"/u.exec(screen)![1]!
+          : `Open ${input.text === 'No, the other one' ? /"(Budget \d{4})" ref=/u.exec(screen)![1]! : 'Budget 2025'}`;
+        receipts.push((await callTool('control_windows', { request })).body);
+        yield 'Done.';
+      },
+    });
+    const draw = (revision: string, selected?: string) => h.publishV2Snapshot({
+      controlContext: {
+        version: 2, revision, surface: 'notes', recent: [],
+        targets: [
+          ...['2025', '2026'].map((year) => ({
+            ref: `${revision}-${year}`, label: `Budget ${year}${selected === year ? ' (selected)' : ''}`, actions: ['open'],
+          })),
+          { ref: `${revision}-back`, label: 'Back to Tasks page in Jarvis', actions: ['select'] },
+        ],
+      },
+    } as unknown as Partial<WorkspaceSnapshot>);
+
+    for (const [text, revision, selected] of [
+      ['Open the budget note', 'first'], ['No, the other one', 'second', '2025'], ['Actually, go back', 'third', '2026'],
+    ] as const) {
+      draw(revision, selected);
+      expect((await h.sendChat(text)).statusCode).toBe(200);
+    }
+
+    expect(screens[1]).toContain('"Budget 2025 (selected)" ref=second-2025');
+    expect(screens[1]).toContain('"Budget 2026" ref=second-2026');
+    expect(receipts).toMatchObject(Array(3).fill({ outcome: 'ok', result: { status: 'completed', dispatched: true } }));
+    expect(h.workspaceDispatches.map((command) => [(command as { ref?: string }).ref, (command as { action?: string }).action]))
+      .toEqual([['first-2025', 'open'], ['second-2026', 'open'], ['third-back', 'select']]);
+    expect(h.piInputs.map((input) => input.sessionId)).toEqual(['101', '101', '101']);
+  });
+
   it('rejects stale/mismatched shared-browser grant on control_windows and keeps ordinary /steer at 0 Decision calls', async () => {
     let releaseTurn: (() => void) | undefined;
     let turnStarted: (() => void) | undefined;
@@ -832,7 +919,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     expect(h.getDecisionCalls()).toBe(0);
     expect(h.piInputs.map((i) => i.text)).toEqual(['Long running reply', 'Also mention tomorrow morning']);
 
-    // 2. Revoked/stale shared-browser grant: browser_open refused before dispatch with 0 frames sent.
+    // 2. Revoked/stale shared-browser grant: the whole turn has no Windows authority, so control_windows is refused
+    // before any decision or dispatch.
     const revokedGrant = randomUUID();
     h.app.workspaceCommands.windowsBrowser.revokeGrant(revokedGrant);
     const staleRes = await h.sendChat('Open YouTube on stale tab', {
@@ -842,15 +930,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
     expect(staleRes.statusCode).toBe(200);
     expect(h.browserDispatches.filter((d) => d.grant === revokedGrant)).toHaveLength(0);
+    expect(h.getDecisionCalls()).toBe(0);
     expect(controlCalls).toHaveLength(1);
     expect(controlCalls[0]).toMatchObject({
       tool: 'control_windows',
-      outcome: 'ok',
-      result: {
-        ok: false,
-        status: 'refused',
-        dispatched: false,
-      },
+      outcome: 'refused',
     });
 
     // 3. Valid shared-browser grant executes through control_windows with exact grant and receipt.
@@ -1286,5 +1370,433 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
     expect(abortHarness.getDecisionCalls()).toBe(1);
     expect(abortHarness.workspaceDispatches).toHaveLength(1);
+  });
+
+  describe('PC app commands run on the computer the turn came from', () => {
+    type DecisionBody = { questions?: Record<string, { type?: string; criteria?: Record<string, string> }> };
+
+    function decisionResponse(body: DecisionBody, overrides: Record<string, unknown> = {}) {
+      return new Response(JSON.stringify(makeDecisionResponse(body, overrides)), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    function pcDecision(route: string, appName?: string, appConfidence = 0.99) {
+      return (body: DecisionBody) => {
+        const overrides: Record<string, unknown> = { target: choice('group_tools', 0.99) };
+        for (const [key, question] of Object.entries(body.questions ?? {})) {
+          if (question.criteria && route in question.criteria) overrides[key] = choice(route, 0.99);
+        }
+        if (appName) {
+          const names = body.questions?.app_name?.criteria ?? {};
+          const id = Object.keys(names).find((key) => names[key] === JSON.stringify(appName));
+          overrides.app_name = choice(id ?? 'none', appConfidence);
+        }
+        return decisionResponse(body, overrides);
+      };
+    }
+
+    function voiceRequest(h: { app: ReturnType<typeof buildApp>; owner: string }): FastifyRequest {
+      return {
+        principal: { objectId: h.owner, tenantId: baseConfig.auth.tenantId, displayName: 'Dan' },
+        routeOptions: { url: '/voice/relay' },
+        headers: {}, log: h.app.log, server: h.app, compileValidationSchema: () => () => true,
+      } as unknown as FastifyRequest;
+    }
+
+    function voiceClassifier(decide: (body: DecisionBody) => Response): ReflexClassifier {
+      return createJevReflexClassifier(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        (async (_url: unknown, init?: RequestInit) => decide(JSON.parse(String(init?.body)) as DecisionBody)) as typeof fetch,
+      );
+    }
+
+    function pcHarness(
+      options: Parameters<typeof createHarness>[0] & { pcActPlanner?: PcActPlanner; pcClient?: string },
+    ) {
+      const tools = createPcModule({
+        pcActPlanner: options.pcActPlanner ?? { decide: async () => null },
+      }).tools.map((tool) => ({ ...tool, moduleId: 'pc' }));
+      const h = createHarness({ ...options, extraTools: tools });
+      const pc = new FakePc(h.app.workspaceCommands.desktopPc, { owner: h.owner, client: options.pcClient ?? h.lease });
+      pc.attach();
+      h.publishV2Snapshot();
+      return { ...h, pc };
+    }
+
+    it.each(['before the message', 'during the turn'] as const)(
+      'refuses PC and Notes for a Chat turn whose tab share ended %s',
+      async (when) => {
+        const outcomes: unknown[] = [];
+        const h = pcHarness({
+          async *piStream(_input, { callTool }) {
+            const revoke = () => h.app.workspaceCommands.windowsBrowser.revokeGrant(h.grant);
+            const openApp = async () => (await callTool('pc_open', { target: 'app', value: 'Notepad' })).body.outcome;
+            if (when === 'during the turn') {
+              outcomes.push(await openApp());
+              revoke();
+            }
+            outcomes.push(await openApp());
+            outcomes.push((await callTool('workspace_command',
+              { operation: 'navigate', page: 'notes', commandId: randomUUID() })).body.outcome);
+            yield 'Checked.';
+          },
+        });
+        if (when === 'before the message') h.app.workspaceCommands.windowsBrowser.revokeGrant(h.grant);
+
+        expect((await h.sendChat('Open Notepad, then my notes', { sharedTab: true })).statusCode).toBe(200);
+
+        expect(outcomes).toEqual(when === 'during the turn' ? ['ok', 'refused', 'refused'] : ['refused', 'refused']);
+        expect(h.pc.commands).toHaveLength(when === 'during the turn' ? 1 : 0);
+        expect(h.workspaceDispatches).toEqual([]);
+      },
+    );
+
+    it('opens, acts and closes on the synthetic PC, reporting only what the PC confirmed', async () => {
+      const receipts: Array<Record<string, unknown>> = [];
+      const decisions = [
+        pcDecision('pc_app_open', 'Notepad'),
+        pcDecision('pc_app_act'),
+        pcDecision('pc_app_close', 'Notepad'),
+      ];
+      const decide = vi.fn<PcActPlanner['decide']>()
+        .mockResolvedValueOnce({ operation: 'click', confidence: 0.99, targetIndex: 1 })
+        .mockResolvedValue({ operation: 'done', confidence: 0.99 });
+      const h = pcHarness({
+        pcActPlanner: { decide },
+        onDecision: (body) => decisions.shift()!(body),
+        async *piStream(input, { callTool }) {
+          receipts.push((await callTool('control_windows', { request: input.text })).body);
+          yield 'Checked.';
+        },
+      });
+
+      for (const text of ['Open Notepad', 'Click the File menu', 'Close Notepad']) {
+        expect((await h.sendChat(text)).statusCode).toBe(200);
+      }
+
+      // The click turn pins the window in front, and the window_capture before uia_act rechecks it.
+      expect(h.pc.commands.map(({ command }) => command)).toEqual(
+        ['open_app', 'active_window', 'uia_snapshot', 'window_capture', 'uia_act', 'uia_snapshot', 'active_window', 'close_app']);
+      expect(h.pc.commands[0]!.arguments).toEqual({ app: 'Notepad' });
+      expect(h.pc.commands[4]!.arguments).toMatchObject({ action: 'click', elementIndex: 1 });
+      expect(h.pc.commands[7]!.arguments).toEqual({ app: 'Notepad' });
+      expect(receipts).toMatchObject([
+        { result: { status: 'completed', message: 'Opened Notepad.' } },
+        { result: { status: 'completed', message: 'Pressed it in the app on your PC.' } },
+        { result: { status: 'unverified', message: 'Asked the app to close (1 window); I could not confirm that it closed.' } },
+      ]);
+    });
+
+    it('opens an app from a Live voice turn and cancels the pending PC command on Stop', async () => {
+      const classifier = voiceClassifier(pcDecision('pc_app_open', 'Notepad'));
+      const h = pcHarness({ reflexClassifier: classifier, async *piStream() {} });
+      const origin: WindowsTurnOrigin = { ownerId: h.owner, clientId: h.lease, surface: 'desktop' };
+      const speak = (signal: AbortSignal) =>
+        startWindowsVoiceFastPath(voiceRequest(h), classifier, 'Open Notepad', randomUUID(), origin, signal);
+
+      expect(await speak(new AbortController().signal))
+        .toMatchObject({ terminalStatus: 'completed', reply: 'Opened Notepad.' });
+
+      h.pc.mode = 'silent';
+      const stop = new AbortController();
+      const pending = speak(stop.signal);
+      await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2));
+      stop.abort();
+      expect((await pending).terminalStatus).not.toBe('completed');
+      expect(h.pc.cancelled).toHaveLength(1);
+    });
+
+    /** The real pc_act planner against a scripted Decision endpoint: one entry per step it is asked to choose. */
+    function scriptedPcAct(script: Array<Record<string, string>>): PcActPlanner {
+      return createJevPcActPlanner(
+        async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
+        (async () => {
+          const answers = Object.fromEntries(
+            Object.entries(script.shift() ?? {}).map(([key, value]) => [key, choice(value, 0.99)]));
+          return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as typeof fetch,
+      );
+    }
+
+    it.each([
+      ['jev', 'https://api.typesafe.ai/v1/systemone', 'jev-latest', 'jev-key'],
+      ['microsoft', 'https://foundry.invalid/providers/microsoft/v1/systemone', 'decision-1.1', 'entra-token'],
+    ] as const)('sends Chat PC and browser decisions to the selected %s provider, wired as the server wires it',
+      async (provider, url, model, token) => {
+        const sent: Array<[string, string, string | null]> = [];
+        const routes = [pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act')];
+        const steps: Array<Record<string, string>> = [{ operation: 'click', target: 'element_0' }, { operation: 'done' }];
+        const decisions = createDecisionResolver({
+          getProvider: async () => provider,
+          getJevApiKey: async () => 'jev-key',
+          microsoft: {
+            hosts: ['https://foundry.invalid'], deployment: microsoftDecisionDeployment, getToken: async () => 'entra-token',
+          },
+          fetcher: (async (input: unknown, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body)) as DecisionBody & { model: string; state: { text?: string } };
+            sent.push([String(input), body.model, new Headers(init?.headers).get('authorization')]);
+            if (body.state.text !== undefined) return routes.shift()!(body);
+            const answers = Object.fromEntries(
+              Object.entries(steps.shift() ?? {}).map(([key, value]) => [key, choice(value, 0.99)]));
+            return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }) as typeof fetch,
+        });
+        const h = pcHarness({
+          reflexClassifier: createJevReflexClassifier(
+            decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch),
+          pcActPlanner: createJevPcActPlanner(decisions.resolve, decisions.fetch),
+          async *piStream(input, { callTool }) {
+            await callTool('control_windows', { request: input.text });
+            yield 'Checked.';
+          },
+        });
+
+        for (const text of ['Open Notepad', 'Click the text editor']) await h.sendChat(text);
+        expect(h.pc.commands.map(({ command }) => command)).toContain('uia_act');
+        await createJevBrowserPlanner(decisions.resolve, decisions.fetch).decide({
+          goal: 'Click Home', step: 0, previousActions: [],
+          snapshot: { snapshotId: 's1', title: 'Example', url: 'https://example.com/', elements: [] },
+        } as never, new AbortController().signal);
+
+        expect(sent.length).toBeGreaterThanOrEqual(5);
+        expect(new Set(sent.map((request) => JSON.stringify(request))))
+          .toEqual(new Set([JSON.stringify([url, model, `Bearer ${token}`])]));
+      });
+
+    /** The real Decision wiring for one provider, over a scripted endpoint: `answer` changes or fails the replies. */
+    function providerClassifier(
+      provider: 'jev' | 'microsoft', answer: () => Record<string, unknown> | 'outage',
+    ): ReflexClassifier {
+      const decisions = createDecisionResolver({
+        getProvider: async () => provider,
+        getJevApiKey: async () => 'jev-key',
+        microsoft: {
+          hosts: ['https://foundry.invalid'], deployment: microsoftDecisionDeployment, getToken: async () => 'entra-token',
+        },
+        fetcher: (async (_url: unknown, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body)) as DecisionBody;
+          const overrides = answer();
+          if (overrides === 'outage') return new Response('', { status: 500 });
+          const reply = await pcDecision('pc_app_open', 'Notepad')(body).json() as { answers: Record<string, unknown> };
+          return new Response(JSON.stringify({ answers: { ...reply.answers, ...overrides } }),
+            { status: 200, headers: { 'content-type': 'application/json' } });
+        }) as typeof fetch,
+      });
+      return createJevReflexClassifier(decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch);
+    }
+
+    it.each(['jev', 'microsoft'] as const)(
+      'marks only a compound spoken request with nothing sent for PI, with the %s provider', async (provider) => {
+        let overrides: Record<string, unknown> = {};
+        const classifier = providerClassifier(provider, () => overrides);
+        const h = pcHarness({ reflexClassifier: classifier, async *piStream() {} });
+        const origin: WindowsTurnOrigin = { ownerId: h.owner, clientId: h.lease, surface: 'desktop' };
+        const speak = (text: string, signal = new AbortController().signal) =>
+          startWindowsVoiceFastPath(voiceRequest(h), classifier, text, randomUUID(), origin, signal);
+
+        overrides = { whole_request: noul(0.02) };
+        expect(await speak('Open Notepad and type hello')).toMatchObject({ piHandOff: true });
+        expect(h.pc.commands).toEqual([]);
+
+        const stopped = new AbortController();
+        stopped.abort();
+        expect(await speak('Open Notepad and type hello', stopped.signal)).not.toHaveProperty('piHandOff');
+        for (const refused of [
+          { addressed: noul(0.01) }, { target: choice('main_agent', 0.99), needs_confirmation: noul(0.99) },
+        ]) {
+          overrides = { whole_request: noul(0.02), ...refused };
+          expect(await speak('Open Notepad and type hello')).not.toHaveProperty('piHandOff');
+        }
+        expect(h.pc.commands).toEqual([]);
+
+        overrides = {};
+        const single = await speak('Open Notepad');
+        expect(single).toMatchObject({ terminalStatus: 'completed' });
+        expect(single).not.toHaveProperty('piHandOff');
+        expect(h.pc.commands.map(({ command }) => command)).toEqual(['open_app']);
+
+        h.pc.mode = 'silent';
+        const cancel = new AbortController();
+        const sent = speak('Open Notepad', cancel.signal);
+        await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2));
+        cancel.abort();
+        expect(await sent).not.toHaveProperty('piHandOff');
+      });
+
+    it.each(['jev', 'microsoft'] as const)(
+      'gives PI words it cannot place only as a follow-up with nothing sent, with the %s provider', async (provider) => {
+        const unplaced = { target: choice('main_agent', 0.99) };
+        let overrides: Record<string, unknown> | 'outage' = unplaced;
+        const classifier = providerClassifier(provider, () => overrides);
+        const h = pcHarness({ reflexClassifier: classifier, async *piStream() {} });
+        const origin: WindowsTurnOrigin = { ownerId: h.owner, clientId: h.lease, surface: 'desktop' };
+        const speak = (followUp?: true, text = 'No, the other one') => startWindowsVoiceFastPath(voiceRequest(h),
+          classifier, text, randomUUID(), origin, new AbortController().signal, followUp ? { followUp } : {});
+
+        expect(await speak(true)).toMatchObject({ piHandOff: true, followUpHandOff: true });
+        expect(await speak()).not.toHaveProperty('piHandOff');
+        for (const refused of [
+          { addressed: noul(0.01) }, { needs_confirmation: noul(0.99) }, 'outage' as const,
+        ]) {
+          overrides = refused === 'outage' ? refused : { ...unplaced, ...refused };
+          expect(await speak(true)).not.toHaveProperty('piHandOff');
+        }
+        expect(h.pc.commands).toEqual([]);
+
+        overrides = {};
+        expect(await speak(true, 'Open Notepad')).not.toHaveProperty('piHandOff');
+        expect(h.pc.commands.map(({ command }) => command)).toEqual(['open_app']);
+      });
+
+    it.each(['voice', 'chat'] as const)(
+      'carries one PC journey from %s: switch app, click, type, scroll, stop and return', async (input) => {
+        const steps = [
+          { operation: 'click', target: 'element_0' }, { operation: 'done' },
+          { operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' },
+          { operation: 'scroll_down', target: 'element_0' }, { operation: 'done' },
+          { operation: 'scroll_down', target: 'element_0' },
+        ];
+        const routes = [
+          pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act'), pcDecision('pc_app_act'),
+          pcDecision('pc_app_act'), pcDecision('pc_app_act'), pcDecision('pc_app_open', 'Visual Studio Code'),
+        ];
+        const classifier = voiceClassifier((body) => routes.shift()!(body));
+        const h = pcHarness({
+          pcActPlanner: scriptedPcAct(steps),
+          ...(input === 'voice' ? { reflexClassifier: classifier } : { onDecision: (body) => routes.shift()!(body) }),
+          async *piStream(turn, { callTool, turnSignal }) {
+            if (input === 'chat') await callTool('control_windows', { request: turn.text }, { signal: turnSignal });
+            yield 'Checked.';
+          },
+        });
+        const channel = h.app.workspaceCommands.desktopPc;
+        const receipt = channel.receipt.bind(channel);
+        let hold = false;
+        vi.spyOn(channel, 'receipt').mockImplementation((...args) =>
+          !(hold && h.pc.commands.at(-1)?.command === 'uia_act') && receipt(...args));
+        const run = (text: string, signal = new AbortController().signal) => input === 'voice'
+          ? startWindowsVoiceFastPath(voiceRequest(h), classifier, text, randomUUID(),
+              { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, signal)
+          : h.sendChat(text);
+
+        for (const text of [
+          'Open Notepad', 'Click the text editor', 'Type "buy milk tomorrow" into the text editor', 'Scroll down',
+        ]) await run(text);
+
+        hold = true;
+        const stop = new AbortController();
+        const pending = run('Scroll down', stop.signal);
+        await vi.waitFor(() => expect(steps).toHaveLength(0));
+        await vi.waitFor(() => expect(h.pc.commands.at(-1)?.command).toBe('uia_act'));
+        const sent = h.pc.commands.length;
+        if (input === 'voice') stop.abort();
+        else {
+          const message = [...h.messages].reverse().find((entry) => entry.role === 'dan')!;
+          const cancelled = await h.app.inject({
+            method: 'POST', url: `/conversation/sessions/101/turns/${message.id}/cancel`,
+            headers: { authorization: 'Bearer a.b.c' },
+          });
+          expect(cancelled.json()).toEqual({ cancelled: true });
+        }
+        // Well inside the PC command timeout, which also cancels and would otherwise look like a working Stop.
+        await vi.waitFor(() => expect(h.pc.cancelled).toHaveLength(1), { timeout: 5_000 });
+        const stopped = await pending;
+        if (input === 'voice') expect(stopped).toMatchObject({ terminalStatus: 'unverified' });
+        expect(h.pc.commands).toHaveLength(sent);
+
+        hold = false;
+        await run('Go back to Visual Studio Code');
+
+        expect(h.pc.commands
+          .filter(({ command }) => command === 'open_app' || command === 'uia_act')
+          .map(({ command, arguments: args }) => [command, args.action ?? args.app]))
+          .toEqual([
+            ['open_app', 'Notepad'], ['uia_act', 'click'], ['uia_act', 'type'], ['uia_act', 'scroll_down'],
+            ['uia_act', 'scroll_down'], ['open_app', 'Visual Studio Code'],
+          ]);
+        expect(h.pc.typed).toEqual(['buy milk tomorrow']);
+      });
+
+    it('does not tell Dan an app opened when Windows left it behind or never confirmed it', () => {
+      expect(pcAppTerminal('pc_open', 'ok', { launched: true, inFront: false, app: 'Notepad' }))
+        .toEqual({ status: 'unverified', reply: 'Started Notepad, but Windows did not bring it to the front.' });
+      expect(pcAppTerminal('pc_open', 'ok', { launched: true, verified: false, app: 'Codex' })).toEqual({
+        status: 'unverified', reply: 'Asked Windows to start Codex, but I could not confirm that it opened in front.',
+      });
+    });
+
+    it('never tells Dan that typed text was sent', () => {
+      expect(pcAppTerminal('pc_act', 'ok', { status: 'unverified', steps: 3, textEntered: true, submission: 'unverified' }))
+        .toMatchObject({ status: 'unverified', reply: expect.stringContaining('cannot verify') });
+      expect(pcAppTerminal('pc_act', 'ok', { status: 'completed', steps: 2, textEntered: true, submission: 'not_attempted' }))
+        .toEqual({ status: 'completed', reply: 'Typed it in the app on your PC; I pressed nothing after it.' });
+    });
+
+    it('presses nothing once Stop arrives while pc_act is choosing', async () => {
+      const stop = new AbortController();
+      const decide = vi.fn<PcActPlanner['decide']>(async () => {
+        stop.abort();
+        return { operation: 'click', confidence: 0.99, targetIndex: 1 };
+      });
+      const classifier = voiceClassifier(pcDecision('pc_app_act'));
+      const h = pcHarness({ reflexClassifier: classifier, pcActPlanner: { decide }, async *piStream() {} });
+      const outcome = await startWindowsVoiceFastPath(
+        voiceRequest(h), classifier, 'Click the File menu', randomUUID(),
+        { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, stop.signal,
+      );
+
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(h.pc.commands.map(({ command }) => command)).toEqual(['active_window', 'uia_snapshot']);
+      expect(outcome.terminalStatus).not.toBe('completed');
+    });
+
+    it('never runs a Windows turn on a different computer, and leaves other turns unchanged', async () => {
+      const decisionBodies: DecisionBody[] = [];
+      let direct: Record<string, unknown> | undefined;
+      const h = pcHarness({
+        pcClient: randomUUID(),
+        onDecision: (body) => {
+          decisionBodies.push(body);
+          return decisionResponse(body);
+        },
+        async *piStream(input, { callTool }) {
+          if (input.text === 'Open Notepad') await callTool('control_windows', { request: input.text });
+          else direct = (await callTool('pc_open', { target: 'app', value: 'Notepad' })).body;
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat('Open Notepad');
+      expect(decisionBodies).toHaveLength(1);
+      expect(JSON.stringify(decisionBodies[0])).not.toContain('pc_app_');
+      expect(decisionBodies[0]!.questions).not.toHaveProperty('app_name');
+
+      await h.sendChat('Open the Notepad app');
+      expect(direct).toMatchObject({ outcome: 'refused', result: { refused: pcNotOriginComputer } });
+      expect(h.pc.commands).toHaveLength(0);
+
+      await h.sendChat('Open Notepad on my PC', { windows: false });
+      expect(direct).toMatchObject({ outcome: 'ok' });
+      expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+    });
+
+    it('leaves an app Decision cannot name to PI, which can still open it on the same computer', async () => {
+      let receipt: Record<string, unknown> | undefined;
+      let direct: Record<string, unknown> | undefined;
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        async *piStream(input, { callTool }) {
+          receipt = (await callTool('control_windows', { request: input.text })).body;
+          direct = (await callTool('pc_open', { target: 'app', value: 'Notepad' })).body;
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat('Open that thing I write in');
+      expect(receipt).not.toMatchObject({ result: { status: 'completed' } });
+      expect(direct).toMatchObject({ outcome: 'ok' });
+      expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+    });
   });
 });

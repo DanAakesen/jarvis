@@ -1,4 +1,6 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { readdirSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
 import { basename, dirname, join } from 'node:path';
@@ -7,12 +9,19 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp } from '../app.js';
+import { createPiAuth } from '../auth/pi-credential.js';
 import { AuthenticationDenied, type TokenVerifier } from '../auth/verify.js';
 import { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
 import { registerUsageRoutes, type UsageStore } from '../core/usage.js';
 import { defaultSettings, type SettingsStore } from '../core/settings.js';
+import { workspaceCommandTool } from '../core/workspace-commands.js';
+import type { DesktopPcFrame } from '../core/desktop-pc.js';
+import { createPcModule, pcTurn, type PcTurn } from '../pc/pc-tools.js';
+import type { PcActDecision } from '../pc/pc-act.js';
+import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
+import { coreModule } from '../core/index.js';
 import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
@@ -26,8 +35,8 @@ import { saveTypedAnswer, saveVoicePress, voicePressContext } from '../core/voic
 import { registerNowRoutes } from '../core/now.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
-import { registerWindowsBrowserReceipt } from '../core/windows-browser.js';
-import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import { registerWindowsBrowserReceipt, type WindowsBrowserFrame } from '../core/windows-browser.js';
+import { isWindowsScopeUnboundForMessage, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { BriefingTurn } from '../home/briefing.js';
@@ -51,6 +60,10 @@ import { buildRealtimeInstructions, buildRealtimeTools, GPT_REALTIME_DEPLOYMENT 
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
 import { voiceToolIdentity, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRun } from './tool-contract.js';
 import { createVoiceToolExecutor, type VoiceToolHost } from './tool-execution.js';
+import sharp from 'sharp';
+import { FrameStore } from '../vision/frame-store.js';
+import { createScreenVisionModule, ScreenVisionService, type ScreenFrameUsageStore } from '../vision/screen.js';
+import { createVoiceFrameCaptioner, UNAVAILABLE_DESCRIPTION, type VoiceFrameCaptioner } from './iphone-vision.js';
 
 /*
  * The authenticated host entry to the GPT-Live trial, through the REAL Fastify app, the real Voice authentication and the real
@@ -143,7 +156,7 @@ interface FakeStore {
 
 // Message ids are plain numbers, as in the SQL store: the work context orders owner messages by them. The receipt rules are the shared
 // ones (`core/conversation-submissions.ts`), applied in the SQL store's order, the way the storage owner's own tests do.
-function createFakeStore(): FakeStore {
+function createFakeStore(firstMessageId = 1): FakeStore {
   const created: FakeStore['created'] = [];
   const ended: FakeStore['ended'] = [];
   const messages: Array<FakeStore['messages'][number]> = [];
@@ -196,7 +209,7 @@ function createFakeStore(): FakeStore {
         if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
         if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
       }
-      const id = String(messages.length + 1);
+      const id = String(messages.length + firstMessageId);
       messages.push({
         id,
         sessionId: input.sessionId,
@@ -325,6 +338,9 @@ interface FakeStopLink {
   readonly binding: { readonly liveGrantId: string };
   readonly report: (report: LiveDeviceStoppedReport) => LiveEffectOutcome;
   closes: number;
+  /** The call ids Dan's stop asked this link to stop, and how often he asked for all of them. */
+  readonly stops: string[];
+  stopAlls: number;
 }
 
 interface HarnessOptions {
@@ -367,6 +383,8 @@ interface HarnessOptions {
   readonly realTurns?: PiVoiceAgent;
   /** Offer the trial entry's shared-view tools on the call, over the app's own Decision classifier and Windows channel. */
   readonly sharedView?: boolean;
+  /** The app's real `/screen/frames` route and the entry's captioner, over one frame store. */
+  readonly screen?: { readonly module: BackendModule; readonly vision: VoiceFrameCaptioner };
 }
 
 interface Harness {
@@ -477,6 +495,9 @@ function simulatedProvider() {
     readonly earlierTurns: string | undefined;
     /** The History messages PI was told those earlier turns are. */
     readonly earlierTurnIds: readonly string[] | undefined;
+    readonly visualContext: VisualContext | undefined;
+    /** The PC window a follow-up's tools are held to. */
+    readonly pcTurn: unknown;
     readonly aborted: boolean;
     /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
     readonly homeBriefing: BriefingTurn | undefined;
@@ -513,6 +534,8 @@ function simulatedProvider() {
         proactiveContext: input.proactiveContext,
         earlierTurns: input.voiceConversationContext,
         earlierTurnIds: input.voiceConversationMessageIds,
+        visualContext: input.visualContext,
+        pcTurn: input.pcTurn,
         get aborted() { return signal.aborted; },
         homeBriefing: input.homeBriefing,
         carried: [],
@@ -590,9 +613,13 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
     },
   };
   const stopLink: LiveStopLinkFactory = (binding, report) => {
-    const link: FakeStopLink = { binding, report, closes: 0 };
+    const link: FakeStopLink = { binding, report, closes: 0, stops: [], stopAlls: 0 };
     stopLinks.push(link);
-    return { stop: async () => undefined, close: () => { link.closes += 1; } };
+    return {
+      stop: async (_owner, work) => { link.stops.push(work.callId); },
+      stopAll: async () => { link.stopAlls += 1; },
+      close: () => { link.closes += 1; },
+    };
   };
   const unbuildableStopLink: LiveStopLinkFactory = () => { throw new Error('the stop link cannot be built'); };
   const instructions = buildRealtimeInstructions({ language: 'en' });
@@ -645,6 +672,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       ...(options.windowsOrigin ? { windowsOrigin: options.windowsOrigin } : {}),
       ...(options.homeBriefing ? { homeBriefing: () => options.homeBriefing } : {}),
       ...(options.stopLink ? { stopLink: options.stopLink === 'throws' ? unbuildableStopLink : stopLink } : {}),
+      ...(options.screen ? { vision: options.screen.vision } : {}),
       bind: context => {
         binds.push(context);
         // The join owner's spoken storage: it takes the request view FIRST, stores Dan's utterance once, pins the stop in view only
@@ -693,6 +721,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       },
     }),
   ];
+  if (options.screen) modules.push(options.screen.module);
   if (options.windowsRoutes) {
     modules.push({
       id: 'windows-stream',
@@ -734,9 +763,12 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
     piAgent: { warm: async () => undefined, async *stream() { yield 'unused'; } },
     modules,
     ...(options.classifier ? { reflexClassifier: options.classifier } : {}),
+    ...(options.screen ? { settingsStore: { read: async () => ({}), write: async () => undefined } as SettingsStore } : {}),
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const port = (app.server.address() as AddressInfo).port;
+  // The frame route asks the conversation store whether the conversation is still open.
+  if (options.screen) store.store.getSession = async id => ({ id, endedAt: null }) as ConversationSession;
 
   cleanups.push(async () => {
     sessionEnd.abort();
@@ -822,13 +854,24 @@ describe('Live entry: opt-in, experimental and unregistered unless the host asks
     expect(harness.service.creates).toEqual([]);
   });
 
-  it('is imported by nothing in production code but the trial entry, which only the backend\'s index.ts imports', () => {
+  it('is imported by nothing in production code but the trial entry, which only the backend\'s index.ts imports', async () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const sources = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(entry => (entry.isDirectory() ? sources(join(dir, entry.name)) : [join(dir, entry.name)]));
     const production = sources(join(here, '..')).filter(file => file.endsWith('.ts') && !/\.test(?:kit)?\.ts$/u.test(file));
-    const importing = (pattern: RegExp) => production.filter(file => pattern.test(readFileSync(file, 'utf8'))).map(file => basename(file));
-    expect(importing(/['"]\.{1,2}\/(?:voice\/)?live-entry(?:\.js)?['"]/u)).toEqual(['live-entry-trial.ts']);
-    expect(importing(/['"]\.{1,2}\/(?:voice\/)?live-entry-trial(?:\.js)?['"]/u)).toEqual(['index.ts']);
+    // Check both boundaries in one pass. Bound open files even on a cold Windows checkout.
+    const entryImporters: string[] = [];
+    const trialImporters: string[] = [];
+    const batchSize = 16;
+    for (let offset = 0; offset < production.length; offset += batchSize) {
+      const files = production.slice(offset, offset + batchSize);
+      const contents = await Promise.all(files.map(file => readFile(file, 'utf8')));
+      contents.forEach((source, index) => {
+        if (/['"]\.{1,2}\/(?:voice\/)?live-entry(?:\.js)?['"]/u.test(source)) entryImporters.push(basename(files[index]!));
+        if (/['"]\.{1,2}\/(?:voice\/)?live-entry-trial(?:\.js)?['"]/u.test(source)) trialImporters.push(basename(files[index]!));
+      });
+    }
+    expect(entryImporters).toEqual(['live-entry-trial.ts']);
+    expect(trialImporters).toEqual(['index.ts']);
   });
 });
 
@@ -840,8 +883,8 @@ describe('Live entry: a valid entry and End, from an iPhone and from Windows', (
     const harness = await startHarness();
     const device = harness.device({ token, path: '/voice/live' });
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares and keep a video section reserved.
-    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
+    // Only a Windows entry says it can verify an origin and end a shared tab: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares and keep a video section reserved.
+    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true, windowsUnshare: true, windowsContextUpdates: true } : {}) }]);
     await quiet();
     // Delivery of the entry frame minted nothing: no conversation, no grant, no paid session.
     expect(harness.store.created).toEqual([]);
@@ -2099,6 +2142,133 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     // Nothing the host sends changed: the one null-delegation commentary is still the only extra frame for this answer.
     expect(commentary(harness, call.sessionId)).toHaveLength(1);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+  });
+});
+
+describe('Live entry: a typed Send carries one picture of what Dan shares, uploaded through /screen/frames', () => {
+  const frameStores: FrameStore[] = [];
+  afterEach(() => { for (const store of frameStores.splice(0)) store.close(); });
+
+  async function sharing(captionHeld?: Promise<void>) {
+    const frameStore = new FrameStore();
+    frameStores.push(frameStore);
+    const reserved: string[] = [];
+    const captioned: string[] = [];
+    const screenVision = new ScreenVisionService(
+      { describe: async () => { captioned.push('caption'); await captionHeld; return { description: 'A red mug.', inputTokens: 1, outputTokens: 1 }; } },
+      {
+        reserveFrame: async () => { reserved.push('upload'); return 'reserved'; },
+        recordTokens: async () => undefined,
+        reserveImage: async () => { reserved.push('caption'); return 'reserved'; },
+        recordImageTokens: async () => undefined,
+      } as unknown as ScreenFrameUsageStore,
+    );
+    const provider = simulatedProvider();
+    const harness = await startHarness({
+      realTurns: provider.agent,
+      screen: {
+        module: createScreenVisionModule(screenVision, frameStore),
+        vision: createVoiceFrameCaptioner({ frameStore, screenVision, readVisionSettings: async () => ({ model: 'gpt-6-luna', limitUsd: 2 }) }),
+      },
+    });
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1, ['audio', 'video', 'application']), { share: 'camera' });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    await until(() => harness.service.attached(harness.sid()), 'the sideband');
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    const bound = async (count: number) => {
+      await device.waitFor(() => device.of('jarvis.live.share.bound').length === count, `share generation ${count}`);
+      return device.of('jarvis.live.share.bound')[count - 1]!.shareId as string;
+    };
+    const shareId = await bound(1);
+    const image = (await sharp({ create: { width: 8, height: 8, channels: 3, background: '#123456' } }).jpeg().toBuffer()).toString('base64');
+    const upload = (liveShareId: string, turnId: string, extra: Record<string, unknown> = { mode: 'handle' }) => harness.app.inject({
+      method: 'POST', url: '/screen/frames', headers: { authorization: `Bearer ${iphoneToken}` },
+      payload: { sessionId: device.binding()!.jarvisSessionId, frame: image, turnId, liveShareId, ...extra },
+    });
+    // The upload response has more fields than `visual` takes; only these two are copied.
+    const send = (n: number, { frameId, capturedAt }: Record<string, unknown>) => device.sendRaw(JSON.stringify({
+      type: TYPED, clientMessageId: typedId(n), text: 'What is this?', visual: { source: 'camera', turnId: typedId(n), frameId, capturedAt },
+    }));
+    const receipts = () => device.of(`${TYPED}.receipt`);
+    const stop = async () => {
+      const id = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await device.waitFor(() => device.results.has(id), 'the share to stop');
+    };
+    const start = async () => {
+      const id = device.control('jarvis.live.share', { source: 'camera', state: 'started' });
+      await device.waitFor(() => device.results.has(id), 'the share to start');
+    };
+    return { harness, device, provider, shareId, bound, upload, send, receipts, stop, start, reserved, captioned };
+  }
+
+  it('hands Jarvis the description of the uploaded view once, and a retry only repeats the receipt', async () => {
+    const w = await sharing();
+    const uploaded = await w.upload(w.shareId, typedId(901));
+    expect(uploaded.statusCode).toBe(200);
+    const { frameId, capturedAt } = uploaded.json() as { frameId: string; capturedAt: string };
+    w.send(901, { frameId, capturedAt });
+    await until(() => w.provider.runs.length === 1, 'the Jarvis turn');
+    expect(w.provider.runs[0]!.visualContext).toEqual({ source: 'camera', capturedAt, turnId: typedId(901), description: 'A red mug.' });
+    await w.device.waitFor(() => w.receipts().length === 1, 'the receipt');
+
+    w.send(901, { frameId, capturedAt });
+    await w.device.waitFor(() => w.receipts().length === 2, 'the receipt of the retry');
+    // Another picture under the same message ID is a different press.
+    const other = (await w.upload(w.shareId, typedId(901))).json() as { frameId: string; capturedAt: string };
+    w.send(901, other);
+    await w.device.waitFor(() => w.receipts().length === 3, 'the changed retry to be refused');
+    expect(w.receipts()[2]).toMatchObject({ clientMessageId: typedId(901), status: 'rejected', reason: 'conflict' });
+    await quiet();
+    expect(w.provider.runs).toHaveLength(1);
+    expect(w.captioned).toHaveLength(1);
+    w.provider.runs[0]!.finish('A red mug.');
+  });
+
+  it('a line lost while the picture of a saved typed press is still being captioned records it as never dispatched and never asks PI', async () => {
+    let release = () => {};
+    const w = await sharing(new Promise<void>(resolve => { release = resolve; }));
+    const { frameId, capturedAt } = (await w.upload(w.shareId, typedId(904))).json() as { frameId: string; capturedAt: string };
+    w.send(904, { frameId, capturedAt });
+    await until(() => w.captioned.length === 1 && w.receipts().length === 1, 'the saved press waiting for its caption');
+    expect(w.harness.store.marks).toEqual([]);
+
+    w.device.close();
+    await until(() => w.harness.logged('voice.live_entry.typed_undispatched') === 1, 'the record');
+    release();
+    await quiet();
+
+    expect(w.provider.runs).toEqual([]);
+    expect(w.harness.store.marks).toHaveLength(1);
+    const press = w.harness.store.messages.find(message => message.submission !== undefined)!.submission!;
+    expect((await w.harness.store.store.readSubmission(press.owner, press.id))?.undispatched).toBe(true);
+    expect(w.harness.store.messages.map(message => message.role)).toEqual(['dan']);
+  });
+
+  it('refuses a frame of a stopped or unknown share, and a picture uploaded before Stop is said as unavailable, never captioned', async () => {
+    const w = await sharing();
+    expect((await w.upload(w.shareId, typedId(902), {})).statusCode).toBe(400);
+    expect((await w.upload('a'.repeat(32), typedId(902))).json()).toMatchObject({ code: 'share_ended' });
+    expect(w.reserved).toEqual([]);
+    const uploaded = await w.upload(w.shareId, typedId(902));
+    expect(uploaded.statusCode).toBe(200);
+
+    await w.stop();
+    const late = await w.upload(w.shareId, typedId(903));
+    expect(late.statusCode).toBe(409);
+    expect(late.json()).toMatchObject({ code: 'share_ended', turnId: typedId(903) });
+    await w.start();
+    expect(await w.bound(2)).not.toBe(w.shareId);
+    expect((await w.upload(w.shareId, typedId(903))).statusCode).toBe(409);
+    expect(w.reserved).toEqual(['upload']);
+
+    w.send(902, uploaded.json() as { frameId: string; capturedAt: string });
+    await until(() => w.provider.runs.length === 1, 'the Jarvis turn');
+    expect(w.provider.runs[0]!.visualContext).toMatchObject({ turnId: typedId(902), description: UNAVAILABLE_DESCRIPTION });
+    expect(w.captioned).toEqual([]);
+    expect(w.reserved).toEqual(['upload']);
+    w.provider.runs[0]!.finish('I could not see it.');
   });
 });
 
@@ -3504,6 +3674,73 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     expect(reported(w.harness, 'recorded')).toBe(1);
   });
 
+  it.each([
+    ['stop all work', { kind: 'all_work' }],
+    ['that delegation\'s Stop', { kind: 'work', delegationId: 'delegation-1' }],
+  ])('%s ends the scroll a finished Live call left running, and leaves Dan\'s other scroll alone', async (_name, target) => {
+    const w = await world();
+    const device = windowsDevice(w.harness);
+    const live = await enter(w.harness, device);
+    const run = await w.ask(live, 1);
+    const m1 = await w.scroll(run, 1);
+    w.answer(run);
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the start call to finish');
+    // A scroll Dan started elsewhere, under the same share: it carries no Live call's name.
+    const loose = tab(3);
+    w.channel.recordSnapshot(ownerId, w.app.sessionId, loose, SHARE, { supportsContinuousScroll: true, snapshotId: `snap-${loose}`, url: 'https://example.test/long-page' });
+    const looseStart = w.channel.request(ownerId, w.app.sessionId, {
+      kind: 'act', tabId: loose, input: { tabId: loose, snapshotId: `snap-${loose}`, action: 'scroll', direction: 'down', mode: 'continuous' },
+    } as never, new AbortController().signal, SHARE);
+    await until(() => w.app.frames.length === 2, 'the loose scroll to reach the app');
+    expect(await post(w.harness, w.app, String(w.app.frames[1]!.id), loose, true, running)).toBe(204);
+    await looseStart;
+
+    const speech = device.control('jarvis.live.stop', { target: { kind: 'speech' } });
+    await device.waitFor(() => device.results.has(speech), 'the speech stop result');
+    await quiet();
+    expect(w.app.frames).toHaveLength(2);
+
+    const stop = device.control('jarvis.live.stop', { target });
+    await until(() => w.app.frames.length === 3, 'the stop command to reach the app');
+    expect(w.app.frames[2]).toMatchObject({ kind: 'act', tabId: m1.tabId, input: { action: 'scroll', mode: 'stop' } });
+    await device.waitFor(() => device.results.has(stop), 'the stop result');
+    // Nothing of the call was still running; only the app's receipt says the page stopped.
+    expect(effects(device)).toEqual([]);
+    expect(await post(w.harness, w.app, String(w.app.frames[2]!.id), m1.tabId, true, stoppedReceipt)).toBe(204);
+    await device.waitFor(() => effects(device).length === 1, 'the effect frame');
+    expect(effects(device)[0]).toMatchObject({ callId: 'call-1', effect: 'device_stopped', receiptId: String(w.app.frames[2]!.id) });
+    await quiet();
+    expect(w.app.frames).toHaveLength(3);
+    expect(w.channel.scrollState(ownerId, w.app.sessionId, loose, SHARE)?.continuousScrollActive).toBe(true);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('Dan\'s Stop also ends a scroll a finished typed Send left running, records its receipt, and sends the app no effect frame', async () => {
+    const w = await world();
+    const grant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
+    expect(w.harness.app.workspaceCommands.updateSnapshot(ownerId, w.app.sessionId,
+      { device: { kind: 'desktop' }, windows: [{ viewId: tab(1), title: 'Long page' }], contextPanelOpen: false } as never, windowsClient)).toBe(true);
+    const device = windowsDevice(w.harness);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), { windowsOrigin: { sessionId: w.app.sessionId, surface: 'browser', tabId: tab(1) }, windowsTabGrant: grant });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Keep scrolling down.');
+    await until(() => w.harness.started.length === 1, 'the typed turn');
+    const run = w.harness.started[0]!;
+    const motion = await w.scroll(run, 1);
+    w.answer(run);
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the typed turn to finish');
+
+    device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+    await until(() => w.app.frames.length === 2, 'the stop command to reach the app');
+    expect(w.app.frames[1]).toMatchObject({ kind: 'act', tabId: motion.tabId, input: { action: 'scroll', mode: 'stop' } });
+    expect(reported(w.harness, 'recorded')).toBe(0);
+    expect(await post(w.harness, w.app, String(w.app.frames[1]!.id), motion.tabId, true, stoppedReceipt)).toBe(204);
+    await until(() => reported(w.harness, 'recorded') === 1, 'the receipt joined to the typed lookup');
+    await quiet();
+    expect(effects(device)).toEqual([]);
+  });
+
   it('a call without a Live name on its origin is never confirmed by a device stop, and its run is left alone', async () => {
     const w = await world();
     const device = w.harness.device();
@@ -4124,6 +4361,8 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
   const named = (callId: string, grantId: string) => ({ liveGrantId: grantId, epoch: 1, callId });
   type Context = { windowsOrigin?: unknown; windowsTabGrant?: unknown };
   const refusedFor = (device: LiveDevice) => device.of('jarvis.live.refused').filter(frame => frame.reason === 'windows_context_unavailable');
+  const unshared = (device: LiveDevice) => device.of('jarvis.live.windows.unshared');
+  const unshare = (device: LiveDevice, extra: Record<string, unknown> = {}) => { device.sendRaw(JSON.stringify({ type: 'jarvis.live.windows.unshare', ...extra })); };
   const nothingMade = (harness: Harness) => [harness.store.created.length, harness.binds.length, harness.service.creates.length];
 
   /** Dan's Windows app as the broker holds it: connected under its own client id, with a snapshot that lists one open tab. */
@@ -4162,7 +4401,7 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     const { harness, app } = await world();
     const device = harness.device(windowsPath);
     const call = await enterWith(harness, device, desktop(app.sessionId));
-    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'desktop', liveWork: named('call-1', call.grantId) });
+    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'desktop', liveWork: named('call-1', call.grantId), held: expect.any(Function) });
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"why":"origin_only"'))).toHaveLength(1);
     // The session and the share are Dan's own: neither is ever written to the log.
     expect(harness.logs.join('\n')).not.toContain(app.sessionId);
@@ -4173,7 +4412,7 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     const device = harness.device(windowsPath);
     const call = await enterWith(harness, device, shared(app.sessionId));
     expect(channel.isRevoked(tabGrant)).toBe(false);
-    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: named('call-1', call.grantId) });
+    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: named('call-1', call.grantId), held: expect.any(Function) });
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"why":"shared_tab"'))).toHaveLength(1);
     expect(harness.logs.join('\n')).not.toContain(tabGrant);
 
@@ -4191,7 +4430,247 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
     await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the first ask to finish');
 
     channel.revokeGrant(tabGrant);
-    expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: named('call-2', call.grantId) });
+    expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: named('call-2', call.grantId), held: expect.any(Function) });
+  });
+
+  it.each([
+    ['the share is revoked', async (w: Awaited<ReturnType<typeof world>>) => { w.channel.revokeGrant(tabGrant); }],
+    ['the call reconnects', async (w: Awaited<ReturnType<typeof world>>, device: LiveDevice) => {
+      device.offer(offerSdp(2), shared(w.app.sessionId));
+      await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    }],
+  ])('a typed Send carries the workspace and share Dan typed it in, and loses all of it if %s before its lookup runs', async (_name, interrupt) => {
+    const w = await world();
+    const { harness, app } = w;
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, shared(app.sessionId));
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Read me the first paragraph.');
+    await until(() => harness.started.length === 1, 'the typed turn');
+    expect(harness.started[0]!.request).toMatchObject({ typed: true, text: 'Read me the first paragraph.' });
+    expect(harness.started[0]!.request.windowsOrigin).toEqual({
+      clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant,
+      liveWork: named(expect.stringMatching(/^typed_/), device.binding()!.grantId), held: expect.any(Function),
+    });
+
+    // The second one waits behind the first, and is bound again when its turn comes.
+    await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
+    device.sendTyped('And the next one.');
+    await until(() => harness.store.messages.filter(message => message.role === 'dan').length === 2, 'the second press stored');
+    await interrupt(w, device);
+    expect(harness.started).toHaveLength(1);
+    harness.held.get(harness.started[0]!.callId)!('Done.');
+    await until(() => harness.started.length === 2, 'the queued typed turn');
+    expect(harness.started[1]!.request).toMatchObject({ typed: true, text: 'And the next one.' });
+    expect(harness.started[1]!.request).not.toHaveProperty('windowsOrigin');
+    expect(harness.store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['Read me the first paragraph.', 'And the next one.']);
+  });
+
+  it('an unshare in mid-call ends the shared tab at once and says so once: the next spoken ask, a reconnect and a typed turn carry no grant, and the call keeps its origin and its name', async () => {
+    const { harness, app, channel } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    expect((await ask(harness, call, 1))?.grant).toBe(tabGrant);
+    harness.held.get('call-1')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the first ask to finish');
+
+    unshare(device, { requestId: 'unshare-1' });
+    await device.waitFor(() => unshared(device).length === 1, 'the unshared word');
+    expect(unshared(device)[0]).toEqual({ type: 'jarvis.live.windows.unshared', requestId: 'unshare-1', status: 'ended' });
+    expect(channel.isRevoked(tabGrant)).toBe(true);
+    expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: named('call-2', call.grantId), held: expect.any(Function) });
+    harness.held.get('call-2')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 2, 'the second ask to finish');
+
+    // Nothing is left to end the second time, and the call goes on.
+    unshare(device);
+    await device.waitFor(() => unshared(device).length === 2, 'the second unshared word');
+    expect(unshared(device)[1]).toEqual({ type: 'jarvis.live.windows.unshared', status: 'none' });
+
+    // A reconnect that repeats the first offer's context does not bring the share back.
+    device.offer(offerSdp(2), shared(app.sessionId));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    const again = await ask(harness, { sessionId: harness.sid() }, 3);
+    expect(again).toMatchObject({ surface: 'browser', tabId: tabOne });
+    expect(again).not.toHaveProperty('grant');
+    harness.held.get('call-3')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 3, 'the third ask to finish');
+
+    // A muted, typed turn gets the origin a spoken one would, so it cannot carry the ended share either.
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Read me the first paragraph.');
+    await until(() => harness.started.length === 4, 'the typed turn');
+    expect(harness.started[3]!.request).toMatchObject({ typed: true });
+    expect(harness.started[3]!.request.windowsOrigin).toEqual({
+      clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne,
+      liveWork: { liveGrantId: device.binding()!.grantId, epoch: 2, callId: expect.stringMatching(/^typed_/) },
+      held: expect.any(Function),
+    });
+    expect(device.closedWith()).toBeUndefined();
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"outcome":"unshared"'))).toHaveLength(2);
+    expect(harness.logs.join('\n')).not.toContain(tabGrant);
+  });
+
+  it.each([
+    ['no offer yet', async (w: Awaited<ReturnType<typeof world>>, device: LiveDevice) => {
+      await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+      return w.app.sessionId;
+    }],
+    ['an origin that is not a shared tab', async (w: Awaited<ReturnType<typeof world>>, device: LiveDevice) => {
+      await enterWith(w.harness, device, desktop(w.app.sessionId));
+      return w.app.sessionId;
+    }],
+  ])('an unshare with %s answers none, revokes nothing and leaves the entry open', async (_name, prepare) => {
+    const w = await world();
+    const device = w.harness.device(windowsPath);
+    await prepare(w, device);
+    unshare(device, { requestId: 'unshare-2' });
+    await device.waitFor(() => unshared(device).length === 1, 'the unshared word');
+    expect(unshared(device)[0]).toEqual({ type: 'jarvis.live.windows.unshared', requestId: 'unshare-2', status: 'none' });
+    expect(w.channel.isRevoked(tabGrant)).toBe(false);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('an unshare sent while the call is still opening ends the share the offer carried before the call is ready', async () => {
+    const { harness, app, channel } = await world();
+    const device = harness.device(windowsPath);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), shared(app.sessionId));
+    unshare(device);
+    await device.waitFor(() => unshared(device).length === 1 && device.state() === 'live', 'the unshared word and ready');
+    expect(unshared(device)[0]).toEqual({ type: 'jarvis.live.windows.unshared', status: 'ended' });
+    expect(channel.isRevoked(tabGrant)).toBe(true);
+    expect(await ask(harness, { sessionId: harness.sid() }, 1)).not.toHaveProperty('grant');
+  });
+
+  it.each([
+    ['a key it does not take', { grantId: 'any', requestId: 'unshare-3' }],
+    ['a request id that is not one', { requestId: 'not a request id' }],
+    ['a request id that is not a string', { requestId: 7 }],
+  ])('an unshare with %s ends the entry as invalid and leaves the share to the end of the call', async (_name, extra) => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, shared(app.sessionId));
+    unshare(device, extra);
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(unshared(device)).toEqual([]);
+  });
+
+  it('an unshare on an iPhone call ends the entry as invalid: the frame exists only on the Windows scope', async () => {
+    const harness = await startHarness();
+    const device = harness.device({ token: iphoneToken, path: '/voice/live' });
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    unshare(device);
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+  });
+
+  it('a port that does not confirm the revocation fails the call and never reports an unverified success', async () => {
+    const origin: WindowsTurnOrigin = { clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant };
+    const port: LiveWindowsOriginPort = { resolve: () => origin, isRevoked: () => false, revoke: () => undefined };
+    const harness = await startHarness({ boundOrigin: true, windowsOrigin: port });
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, shared(bareClient));
+    unshare(device);
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1011, reason: 'Live failed' });
+    expect(unshared(device)).toEqual([]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"outcome":"unconfirmed"'))).toHaveLength(1);
+  });
+
+  const move = (device: LiveDevice, revision: number, windowsOrigin: unknown, extra: Record<string, unknown> = {}) => {
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.windows.context', revision, windowsOrigin, ...extra }));
+  };
+  const moves = (device: LiveDevice) => device.of('jarvis.live.windows.context.result');
+  async function moveTo(device: LiveDevice, revision: number, windowsOrigin: unknown) {
+    const before = moves(device).length;
+    move(device, revision, windowsOrigin);
+    await device.waitFor(() => moves(device).length > before, 'the answer to the move');
+    return moves(device).at(-1)!;
+  }
+  async function finishAsk(harness: Harness, device: LiveDevice, n: number) {
+    harness.held.get(`call-${n}`)!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === n, `ask ${n} to finish`);
+  }
+
+  it('follows where Dan goes during the call: the next ask acts there, and the shared tab\'s grant goes only with that tab', async () => {
+    const { harness, app, show, channel } = await world();
+    show([{ viewId: tabOne, title: 'Tab one' }, { viewId: tabTwo, title: 'Tab two' }]);
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    const at = { sessionId: app.sessionId };
+
+    expect(await moveTo(device, 1, { ...at, surface: 'desktop' })).toEqual({ type: 'jarvis.live.windows.context.result', revision: 1, applied: true });
+    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'desktop', liveWork: named('call-1', call.grantId), held: expect.any(Function) });
+    await finishAsk(harness, device, 1);
+
+    await moveTo(device, 2, { ...at, surface: 'browser', tabId: tabTwo });
+    expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabTwo, liveWork: named('call-2', call.grantId), held: expect.any(Function) });
+    await finishAsk(harness, device, 2);
+
+    await moveTo(device, 4, { ...at, surface: 'browser', tabId: tabOne });
+    // An older update that arrives late changes nothing.
+    expect(await moveTo(device, 3, { ...at, surface: 'desktop' })).toMatchObject({ revision: 3, applied: false });
+    expect(await ask(harness, call, 3)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: named('call-3', call.grantId), held: expect.any(Function) });
+    expect(channel.isRevoked(tabGrant)).toBe(false);
+    expect(harness.logs.filter(line => line.includes('"outcome":"moved"'))).toHaveLength(3);
+    expect(harness.logs.join('\n')).not.toContain(app.sessionId);
+  });
+
+  it.each([
+    ['another running app of Dan\'s', (w: Awaited<ReturnType<typeof world>>) => {
+      const other = w.link(ownerId, bareClient);
+      w.workspace.updateSnapshot(ownerId, other.sessionId, { device: { kind: 'desktop' }, windows: [], contextPanelOpen: false } as never, bareClient);
+      return { sessionId: other.sessionId, surface: 'desktop' };
+    }],
+    ['a tab the app does not list', (w: Awaited<ReturnType<typeof world>>) => ({ sessionId: w.app.sessionId, surface: 'browser', tabId: tabTwo })],
+    ['an app session the broker does not hold', () => ({ sessionId: stranger, surface: 'desktop' })],
+  ])('a move to %s leaves the call with no origin, never the old one, until a move that verifies', async (_name, target) => {
+    const w = await world();
+    const { harness, app } = w;
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, desktop(app.sessionId));
+
+    expect(await moveTo(device, 1, target(w))).toMatchObject({ applied: false });
+    expect(await ask(harness, call, 1)).toBeUndefined();
+    await finishAsk(harness, device, 1);
+
+    expect(await moveTo(device, 2, desktop(app.sessionId).windowsOrigin)).toMatchObject({ applied: true });
+    expect(await ask(harness, call, 2)).toMatchObject({ clientId: windowsClient, surface: 'desktop' });
+  });
+
+  it('an update never gives an origin to an entry with no call, or to a call that began with none', async () => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    expect(await moveTo(device, 1, desktop(app.sessionId).windowsOrigin)).toMatchObject({ applied: false });
+    const call = await enterWith(harness, device, {});
+    expect(await moveTo(device, 2, desktop(app.sessionId).windowsOrigin)).toMatchObject({ applied: false });
+    expect(await ask(harness, call, 1)).toBeUndefined();
+  });
+
+  it.each([
+    ['a share grant', (sessionId: string) => [1, desktop(sessionId).windowsOrigin, { windowsTabGrant: otherGrant }] as const],
+    ['no usable revision', (sessionId: string) => [0, desktop(sessionId).windowsOrigin, {}] as const],
+    ['an origin that says who it belongs to', (sessionId: string) => [1, { sessionId, surface: 'desktop', ownerId }, {}] as const],
+  ])('an update with %s ends the entry as invalid', async (_name, frame) => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, shared(app.sessionId));
+    move(device, ...frame(app.sessionId));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(moves(device)).toEqual([]);
+  });
+
+  it('an update on an iPhone call ends the entry as invalid: the frame exists only on the Windows scope', async () => {
+    const harness = await startHarness();
+    const device = harness.device({ token: iphoneToken, path: '/voice/live' });
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    move(device, 1, { sessionId: windowsClient, surface: 'desktop' });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
   });
 
   it('an offer that names no origin binds none: the words reach the executor as they are, as before', async () => {
@@ -5337,6 +5816,64 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect((await app.inject({ method: 'GET', url: '/voice/live?scope=iphone', headers: { authorization: `Bearer ${iphoneToken}` } })).statusCode).toBe(404);
   });
 
+  /** A connected Windows desktop on the app's own workspace channel, which acknowledges each command as the client does. */
+  function connectWindowsApp(app: ReturnType<typeof buildApp>, options: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab; readonly pcFrames?: DesktopPcFrame[] }) {
+    const lease = randomUUID();
+    const connection: { sessionId: string } = app.workspaceCommands.connect(ownerId, (event, data) => {
+      if (event === 'workspace-command' && 'command' in data) {
+        options.commands.push(data.command as unknown as Record<string, unknown>);
+        setImmediate(() => app.workspaceCommands.acknowledge(ownerId, connection.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, lease);
+    const pcFrames = options.pcFrames;
+    if (pcFrames) {
+      // The same app is Dan's PC.
+      app.workspaceCommands.desktopPc.connect(ownerId, connection.sessionId, frame => {
+        pcFrames.push(frame);
+        if (frame.event === 'pc-command') setImmediate(() => app.workspaceCommands.desktopPc.receipt(ownerId, connection.sessionId, frame.data.id, { type: 'result', result: { opened: true } }));
+        return true;
+      }, lease);
+      app.workspaceCommands.desktopPc.updateStatus(ownerId, connection.sessionId, { controlPaused: false, wakeWord: false, capabilities: ['apps', 'chrome'] });
+    }
+    const shared = options.shared;
+    app.workspaceCommands.updateSnapshot(ownerId, connection.sessionId, {
+      device: { kind: 'desktop' }, windows: shared ? [shared.tabId, shared.otherTabId].filter(Boolean).map(viewId => ({ viewId, title: 'News', state: 'open' })) : [],
+      contextPanelOpen: false, view: { page: 'home' },
+    } as never, lease);
+    if (!shared) return { lease, context: { windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' } } };
+    // The app's browser channel: each frame gets the receipt the client would send.
+    app.workspaceCommands.windowsBrowser.connect(ownerId, connection.sessionId, frame => {
+      if (frame.kind === 'cancel') return true;
+      shared.frames.push(frame);
+      setImmediate(() => app.workspaceCommands.windowsBrowser.receipt(ownerId, connection.sessionId, frame.id, frame.tabId, true,
+        { acted: true, action: 'scroll', scrollState: frame.kind === 'act' && frame.input.mode === 'stop' ? 'stopped' : 'running' }));
+      return true;
+    });
+    const origin: WindowsTurnOrigin = { ownerId, clientId: lease, surface: 'browser', tabId: shared.tabId, grant: shared.grant };
+    return {
+      lease,
+      context: { windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId: shared.tabId }, windowsTabGrant: shared.grant },
+      /** A continuous scroll on the shared tab, started as `browser_do` starts it. */
+      scroll: async () => {
+        app.workspaceCommands.recordWindowsBrowserSnapshot(origin, shared.tabId, { supportsContinuousScroll: true, snapshotId: 'snap-scroll', url: 'https://www.dr.dk/' });
+        await app.workspaceCommands.requestWindowsBrowser(origin, {
+          kind: 'act', tabId: shared.tabId,
+          input: { tabId: shared.tabId, snapshotId: 'snap-scroll', elementIndex: 0, action: 'scroll', direction: 'down', mode: 'continuous' },
+        }, new AbortController().signal);
+      },
+    };
+  }
+
+  interface SharedWindowsTab {
+    readonly tabId: string;
+    readonly grant: string;
+    /** Every frame the browser channel received. */
+    readonly frames: WindowsBrowserFrame[];
+    /** Another open tab of the same app that Dan has not shared. */
+    readonly otherTabId?: string;
+  }
+
   /** The app's own wiring for one authenticated iPhone call: the real executor over the real PI turns, a simulated provider and a fake Foundry. */
   async function startTrialCall(options: {
     readonly proactiveRead?: (owner: string) => Promise<string | undefined>;
@@ -5347,15 +5884,30 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly logs?: string[];
     /** The iPhone offers a video section and starts sharing its camera on the offer. */
     readonly shareCamera?: boolean;
+    /** Frame upload and captioning as the app wires them; the offer starts sharing the screen. */
+    readonly screen?: { readonly module: ReturnType<typeof createScreenVisionModule>; readonly vision: VoiceFrameCaptioner };
+    /** The offer keeps a video section with nothing shared, as the Windows app does before Dan picks screen or camera. */
+    readonly reserveVideo?: boolean;
+    /** Registers the PC app tools, so a spoken Windows command can reach Dan's PC. */
+    readonly pcTools?: Parameters<typeof createPcModule>[0];
     /** Home as the app has it, and the card the iPhone's offer names. */
     readonly briefing?: { readonly port: LiveHomeBriefingPort; readonly ref: unknown };
     /** The device the call is from; the iPhone unless set. */
     readonly scope?: 'iphone' | 'windows';
     readonly modelCatalogue?: NonNullable<Parameters<typeof buildApp>[2]>['modelCatalogue'];
     readonly backendDeployment?: string;
+    /** A connected Windows app that the Windows offer names (its desktop, or the shared tab); it receives and acknowledges each command. */
+    readonly windowsApp?: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab; readonly pcFrames?: DesktopPcFrame[] };
+    /** Runs once the Windows app is connected and before the call is dialled. */
+    readonly beforeDial?: (app: ReturnType<typeof buildApp>, lease: string) => void;
+    readonly reflexClassifier?: ReflexClassifier;
+    /** Signs PI in to the tool route and adds the core and PC tools. */
+    readonly piAuth?: ReturnType<typeof createPiAuth>;
+    readonly firstMessageId?: number;
   } = {}) {
     const service = await startFakeFoundry();
-    const store = createFakeStore();
+    const store = createFakeStore(options.firstMessageId);
+    if (options.screen) store.store.getSession = async id => ({ id, endedAt: null }) as ConversationSession;
     const provider = simulatedProvider();
     const { auth, ownerSessions } = createAuth();
     const { logs } = options;
@@ -5371,12 +5923,28 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ...(options.usageStore ? { usageStore: options.usageStore } : {}),
       ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
       ...(options.modelCatalogue ? { modelCatalogue: options.modelCatalogue } : {}),
+      ...(options.reflexClassifier ? { reflexClassifier: options.reflexClassifier } : {}),
+      // A device action is audited before it is sent, as in production.
+      ...(options.windowsApp ? { toolCallStore: { record: async () => undefined } as never } : {}),
+      ...(options.piAuth ? { piAuth: options.piAuth } : {}),
       modules: [
+        ...(options.piAuth ? [coreModule, createPcModule(options.pcTools)] : []),
+        ...(options.pcTools && !options.piAuth ? [createPcModule(options.pcTools)] : []),
+        // The app's own workspace and browser tools, as production registers them, so a Windows call's fast path has its targets.
+        ...(options.windowsApp && !options.piAuth ? [{ id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} }] : []),
+        ...(options.windowsApp ? [
+          createBrowserAgentModule(createBrowserAgent(
+            { decide: async () => ({ operation: 'done' as const, confidence: 1 }) },
+            { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
+          )),
+        ] : []),
         createLiveTrialModule({
           trial: { deployment: 'gpt-live-1.2', backendDeployment: options.backendDeployment ?? 'fake-backend-deployment' },
           ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
           clock,
+          ...(options.screen ? { vision: options.screen.vision } : {}),
         }),
+        ...(options.screen ? [options.screen.module] : []),
         ...(options.settingsStore ? [{ id: 'voice-settings', tools: [], registerRoutes: registerVoiceSettingsRoutes }] : []),
         // The real Usage route, so a recorded call is read back the way a client reads it.
         ...(options.usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
@@ -5384,6 +5952,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
     if (options.briefing) app.homeBriefing = options.briefing.port;
     await app.listen({ port: 0, host: '127.0.0.1' });
+    const windows = options.windowsApp ? connectWindowsApp(app, options.windowsApp) : undefined;
+    if (windows) options.beforeDial?.(app, windows.lease);
     // The authenticated device enters and the call is up: the real app minted the grant from the owner-session socket.
     const dial = async (answered = (asked: LiveDevice) => asked.state() === 'live') => {
       const device = connectLiveDevice({
@@ -5395,8 +5965,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       });
       cleanups.push(async () => { device.close(); });
       await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-      const offerContext = { ...(options.shareCamera ? { share: 'camera' } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}) };
-      device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
+      const share = options.screen ? 'screen' : options.shareCamera ? 'camera' : undefined;
+      const offerContext = { ...(share ? { share } : {}), ...(options.reserveVideo ? { reserveVideo: true } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}), ...windows?.context };
+      device.offer(share || options.reserveVideo ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
       await device.waitFor(() => answered(device), 'the answer to the offer');
       return device;
     };
@@ -5408,7 +5979,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const device = await dial();
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
-    return { app, service, store, provider, device, dial, sessionId, clock, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
+    return { app, service, store, provider, device, dial, sessionId, clock, windows, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
   }
 
   it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
@@ -5441,6 +6012,101 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const confirmed = await report();
     expect(confirmed.liveUsage).toMatchObject({ calls: 1, providerSeconds: 23, unconfirmedCalls: 0, mayStillBeCharging: false });
     expect(JSON.stringify(confirmed)).not.toContain(sessionId);
+  });
+
+  it.each([
+    ['keeps the picture it was sent with', 'kept'],
+    ['loses the picture when its tab share is revoked while Jarvis waits for it', 'revoked while waiting'],
+    ['loses the picture when its tab share is revoked while it is still queued', 'revoked while queued'],
+    ['never reaches Jarvis after Stop, and frees the lane before its caption ends', 'stopped'],
+  ] as const)('a typed Windows command %s', async (_name, when) => {
+    const frameStore = new FrameStore();
+    cleanups.push(async () => { frameStore.close(); });
+    let describing = false;
+    let finishCaption: () => void = () => undefined;
+    const captionHeld = new Promise<void>(resolve => { finishCaption = resolve; });
+    const screenVision = new ScreenVisionService(
+      { describe: async () => { describing = true; await captionHeld; return { description: 'A red mug.', inputTokens: 1, outputTokens: 1 }; } },
+      { reserveFrame: async () => 'reserved', recordTokens: async () => undefined, reserveImage: async () => 'reserved', recordImageTokens: async () => undefined } as unknown as ScreenFrameUsageStore,
+    );
+    const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+    const { app, provider, device } = await startTrialCall({
+      scope: 'windows',
+      windowsApp: { commands: [], shared },
+      settingsStore: { read: async () => ({}), write: async () => undefined } as unknown as SettingsStore,
+      screen: {
+        module: createScreenVisionModule(screenVision, frameStore),
+        vision: createVoiceFrameCaptioner({ frameStore, screenVision, readVisionSettings: async () => ({ model: 'gpt-6-luna', limitUsd: 2 }) }),
+      },
+    });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    await device.waitFor(() => device.of('jarvis.live.share.bound').length === 1, 'the screen share');
+    const screenNotes = vi.spyOn(app.workspaceCommands, 'windowsScreen');
+    const image = (await sharp({ create: { width: 8, height: 8, channels: 3, background: '#123456' } }).jpeg().toBuffer()).toString('base64');
+    const uploaded = await app.inject({
+      method: 'POST', url: '/screen/frames', headers: { authorization: `Bearer ${windowsToken}` },
+      payload: { sessionId: device.binding()!.jarvisSessionId, frame: image, turnId: typedId(2), mode: 'handle', liveShareId: device.of('jarvis.live.share.bound')[0]!.shareId },
+    });
+    expect(uploaded.statusCode).toBe(200);
+    const { frameId, capturedAt } = uploaded.json() as { frameId: string; capturedAt: string };
+    const send = async (n: number, text: string, visual?: Record<string, unknown>) => {
+      const receipts = () => device.of(`${TYPED}.receipt`).filter(frame => frame.clientMessageId === typedId(n));
+      device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(n), text, ...(visual ? { visual } : {}) }));
+      await device.waitFor(() => receipts().length === 1, `the receipt of message ${n}`);
+    };
+    if (when === 'revoked while queued') {
+      await send(1, 'What is next today?');
+      await until(() => provider.runs.length === 1, 'the turn ahead');
+    }
+
+    await send(2, 'Scroll to what you see here.', { source: 'screen', turnId: typedId(2), frameId, capturedAt });
+    await until(() => describing, 'the caption');
+    await quiet();
+    if (when === 'stopped') {
+      const stop = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await device.waitFor(() => device.results.has(stop), 'the stop result');
+      await send(3, 'What is next today?');
+      await until(() => provider.runs.length === 1, 'the next turn while the caption is still pending');
+      finishCaption();
+      await quiet();
+      expect(provider.runs.map(run => [run.text, run.visualContext])).toEqual([['What is next today?', undefined]]);
+      provider.runs[0]!.finish('Nothing.');
+      return;
+    }
+    if (when !== 'kept') app.workspaceCommands.windowsBrowser.revokeGrant(shared.grant);
+    finishCaption();
+    if (when === 'revoked while queued') provider.runs[0]!.finish('Nothing.');
+    const runs = when === 'revoked while queued' ? 2 : 1;
+    await until(() => provider.runs.length === runs, 'the Jarvis turn');
+    expect(provider.runs.at(-1)!.visualContext).toMatchObject({
+      source: 'screen', turnId: typedId(2), description: when === 'kept' ? 'A red mug.' : UNAVAILABLE_DESCRIPTION,
+    });
+    // The tab Dan shared at Send is still the one the turn is about.
+    if (when === 'kept') expect(screenNotes.mock.calls.at(-1)?.[0]).toMatchObject({ surface: 'browser', tabId: shared.tabId, grant: shared.grant });
+    provider.runs.at(-1)!.finish('Done.');
+    await quiet();
+    expect(provider.runs).toHaveLength(runs);
+    expect(shared.frames).toEqual([]);
+  });
+
+  it('a line lost after a typed press is saved, while the real executor has not dispatched it, records it as never dispatched and never asks PI', async () => {
+    let release = () => {};
+    const held = new Promise<undefined>(resolve => { release = () => resolve(undefined); });
+    let reads = 0;
+    const logs: string[] = [];
+    const { store, provider, device } = await startTrialCall({ logs, proactiveRead: () => { reads += 1; return held; } });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next today?');
+    await until(() => reads > 0 && device.typed.view().saved.length === 1, 'the turn waiting before dispatch');
+    device.close();
+    await until(() => logs.some(line => line.includes('"msg":"voice.live_entry.typed_undispatched"')), 'the record');
+    release();
+    await quiet();
+    expect(store.marks).toHaveLength(1);
+    const press = store.messages.find(message => message.submission !== undefined)!.submission!;
+    expect((await store.store.readSubmission(press.owner, press.id))?.undispatched).toBe(true);
+    expect(provider.runs).toEqual([]);
+    expect(store.messages.map(message => message.role)).toEqual(['dan']);
   });
 
   it('a typed Send on a slow agenda lookup says PI’s note first, then stores and voices the one answer; the voiced note is its own History message', async () => {
@@ -5482,13 +6148,16 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     provider.runs[0]!.finish('Your next meeting is at ten.');
     await until(() => commentary().length === 1, 'the answer written to Foundry');
     expect(store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the first completion on the device');
     expect(device.of('jarvis.live.work.finished')).toEqual([expect.objectContaining({ callId: 'typed_1', outcome: 'answered' })]);
 
     // A second lookup is held, then stopped by name: the executor's own cancel, keyed as the executor keys it, reaches only that turn.
     device.sendTyped('And after that?');
     await until(() => provider.runs.length === 2, 'the second typed turn');
+    await device.waitFor(() => device.of('jarvis.live.work.started').length === 2, 'the second start on the device');
     const secondCallId = String(device.of('jarvis.live.work.started').at(-1)!.callId);
     expect(secondCallId).not.toBe('typed_1');
+    expect(secondCallId).toBe('typed_' + provider.runs[1]!.messageId);
     const id = device.control('jarvis.live.stop', { target: { kind: 'retained_work', epoch: 1, callId: secondCallId } }, {});
     await device.waitFor(() => device.results.has(id), 'the stop result');
     expect(device.results.get(id)!.result).toMatchObject({ status: 'applied', stoppedCallIds: [secondCallId] });
@@ -6359,6 +7028,1381 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
     const baseline = buildRealtimeInstructions({ language: 'en' });
 
+    it('offers control_windows only to a call whose first offer names a verified Windows desktop, and a spoken navigation reaches it with no PI turn', async () => {
+      const commands: Array<Record<string, unknown>> = [];
+      const decided: string[] = [];
+      const { app, service, provider, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            decided.push(text);
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: targets.find(({ arguments: args }) => args.operation === 'navigate' && args.page === 'notes') ?? null };
+          },
+        },
+      });
+      const session = service.creates[0]!.session;
+      expect(toolNames(session)).toEqual(['ask_jarvis', 'control_windows', LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]);
+      expect(instructionsOf(session).live.startsWith(buildRealtimeInstructions({ language: 'en', windowsControlAvailable: true }))).toBe(true);
+      expect(app.workspaceCommands.isConnected(ownerId)).toBe(true);
+
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'Open Notes.', start_ms: 0, end_ms: 900 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 1_000, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+      const output = () => service.received(sessionId).find(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+      await until(() => output() !== undefined, 'the control result');
+      expect(JSON.parse(String((output()!.item as { output: unknown }).output))).toMatchObject({ ok: true, status: 'completed' });
+      expect(commands).toHaveLength(1);
+      expect(commands[0]).toMatchObject({ operation: 'navigate', page: 'notes' });
+      expect(decided).toEqual(['Open Notes.']);
+      expect(provider.runs).toEqual([]);
+    });
+
+    it.each([
+      ['during a screen share', true],
+      ['on an audio-only call', false],
+    ])('runs a spoken Windows command %s on Dan\'s PC, and Stop cancels the pending one with no further input', async (_name, video) => {
+      const commands: Array<Record<string, unknown>> = [];
+      const decided: string[] = [];
+      let choose: ((decision: PcActDecision) => void) | undefined;
+      let pc!: FakePc;
+      const { service, provider, device, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands }, reserveVideo: video,
+        // Dan's PC is connected before he calls, as the Windows app is.
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        // The step choice is held until the test releases it, as a slow Decision would.
+        pcTools: { pcActPlanner: { decide: () => new Promise<PcActDecision>(resolve => { choose = resolve; }) } },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            decided.push(text);
+            const app = /^Open (Spotify|Notepad)\.$/u.exec(text)?.[1];
+            const found = targets.find(({ choice }) => choice === (app ? 'pc_app_open' : 'pc_app_act'));
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: found ? { ...found, arguments: { ...found.arguments, ...(app ? { value: app } : { goal: text }) } } : null };
+          },
+        },
+      });
+      const offered = service.creates[0]!.session;
+      expect(instructionsOf(offered).live).toContain('opening or closing an installed app on this PC');
+      expect(JSON.stringify(offered)).toContain('open or close an installed app on this PC, such as Spotify');
+
+      expect(device.of('jarvis.live.ready')[0]).toMatchObject({ video });
+      if (video) {
+        const share = device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+        await device.waitFor(() => device.results.has(share), 'the screen share');
+        expect(device.results.get(share)).toMatchObject({ result: { status: 'applied' } });
+      }
+
+      const call = (turn: number, offset: number, words = 'Open Notepad.') => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+        .map(frame => frame.item as { call_id: string; output: string });
+
+      call(1, 1_000, 'Open Spotify.');
+      await until(() => outputs().length === 1, 'the command receipt');
+      expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Spotify' } }]);
+      expect(outputs()[0]!.call_id).toBe('call-1');
+      expect(JSON.parse(outputs()[0]!.output)).toMatchObject({ ok: true, status: 'completed', message: 'Opened Spotify.' });
+
+      pc.mode = 'silent';
+      call(2, 5_000);
+      await until(() => pc.commands.length === 2, 'the pending PC command');
+      expect(pc.cancelled).toEqual([]);
+
+      const stop = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      // Well inside the PC command timeout, which would cancel too and hide a Stop that does nothing.
+      await until(() => pc.cancelled.length === 1, 'the PC cancel');
+      await device.waitFor(() => device.results.has(stop), 'the stop result');
+      expect(device.results.get(stop)).toMatchObject({ result: {
+        status: 'applied', stoppedCallIds: ['call-2'], receipt: { calls: [{ callId: 'call-2', effect: 'unconfirmed' }] },
+      } });
+      await quiet();
+      expect(pc.commands).toHaveLength(2);
+      expect(pc.cancelled).toHaveLength(1);
+      // The model is told the effect is uncertain, and the stopped turn does not ask it to carry on.
+      expect(outputs().map(item => item.call_id)).toEqual(['call-1', 'call-2']);
+      expect(JSON.parse(outputs()[1]!.output)).toMatchObject({ ok: false, status: 'interrupted_after_dispatch', uncertainEffect: true });
+      expect(types(service.received(sessionId)).filter(type => type === 'response.create')).toHaveLength(1);
+
+      // Stop between steps: a click Decision that arrives afterwards must not become input.
+      pc.mode = 'healthy';
+      call(3, 9_000, 'Click the File menu.');
+      await until(() => choose !== undefined, 'the step choice');
+      expect(pc.commands.map(({ command }) => command)).toEqual(['open_app', 'open_app', 'active_window', 'uia_snapshot']);
+      const stopAct = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await device.waitFor(() => device.results.has(stopAct), 'the second stop result');
+      expect(device.results.get(stopAct)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-3'] } });
+      choose!({ operation: 'click', confidence: 0.99, targetIndex: 1 });
+      await quiet();
+      expect(pc.commands).toHaveLength(4);
+
+      expect(commands).toEqual([]);
+      expect(provider.runs).toEqual([]);
+      expect(decided).toEqual(['Open Spotify.', 'Open Notepad.', 'Click the File menu.']);
+      expect(device.state()).toBe('live');
+    });
+
+    it.each([
+      ['during a screen share', true],
+      ['on an audio-only call', false],
+    ])('gives PI a spoken compound request once %s, and Stop cancels the handed-off turn', async (_name, video) => {
+      const decided: string[] = [];
+      const commands: Array<Record<string, unknown>> = [];
+      let pc!: FakePc;
+      const { service, provider, device, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands }, reserveVideo: video,
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        reflexClassifier: {
+          classify: async text => {
+            decided.push(text);
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: false, target: null };
+          },
+        },
+      });
+      expect(device.of('jarvis.live.ready')[0]).toMatchObject({ video });
+      const call = (turn: number, offset: number) => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'Open Notepad and type hello.', start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+        .map(frame => frame.item as { call_id: string; output: string });
+
+      call(1, 1_000);
+      await until(() => provider.runs.length === 1, 'the PI turn');
+      expect(provider.runs[0]!.text).toBe('Open Notepad and type hello.');
+      provider.runs[0]!.finish('Typed hello in Notepad.');
+      await until(() => outputs().length === 1, 'the PI answer');
+      expect(outputs()[0]!.call_id).toBe('call-1');
+      expect(JSON.parse(outputs()[0]!.output)).toMatchObject({ ok: true, answer: 'Typed hello in Notepad.' });
+
+      call(2, 5_000);
+      await until(() => provider.runs.length === 2, 'the second PI turn');
+      const stop = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await until(() => provider.runs[1]!.aborted, 'the PI cancel');
+      await device.waitFor(() => device.results.has(stop), 'the stop result');
+      expect(device.results.get(stop)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-2'] } });
+      await quiet();
+      expect(provider.runs).toHaveLength(2);
+      expect(decided).toHaveLength(2);
+      expect(pc.commands).toEqual([]);
+      expect(commands).toEqual([]);
+      expect(device.state()).toBe('live');
+    });
+
+    it('gives PI the whole sentence once when Dan went on past the delegation, with his correction, and runs none of it again', async () => {
+      const decided: string[] = [];
+      let pc!: FakePc;
+      const { service, provider, device, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, reserveVideo: false,
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        reflexClassifier: {
+          classify: async text => {
+            decided.push(text);
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: false, target: null };
+          },
+        },
+      });
+      const say = (delta: string, start_ms: number) => service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 300 });
+      const call = (turn: number, offset: number, heardSince: ReadonlyArray<readonly [string, number]> = []) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        for (const [delta, start] of heardSince) say(delta, start);
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+        .map(frame => frame.item as { call_id: string; output: string });
+
+      say('Open Notepad and', 100);
+      call(1, 500, [[' type hello.', 600], [' No, type goodbye.', 1_000], [' Thanks.', 1_400]]);
+      await until(() => provider.runs.length === 1, 'the PI turn');
+      expect(provider.runs[0]!.text).toBe('Open Notepad and type hello. No, type goodbye. Thanks.');
+      provider.runs[0]!.finish('Typed goodbye in Notepad.');
+      await until(() => outputs().length === 1, 'the PI answer');
+
+      // GPT-Live may delegate the rest of that sentence too.
+      call(2, 2_500);
+      await until(() => outputs().length === 2, 'the second receipt');
+      expect(JSON.parse(outputs()[1]!.output)).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
+      await quiet();
+      expect(provider.runs).toHaveLength(1);
+      expect(decided).toEqual(['Open Notepad and']);
+      expect(pc.commands).toEqual([]);
+      expect(device.state()).toBe('live');
+    });
+
+    it.each([
+      ['during a screen share', true],
+      ['on an audio-only call', false],
+    ])('gives PI a spoken correction once %s, held to the window the call\'s last command used', async (_name, video) => {
+      let pc!: FakePc;
+      const { service, provider, device, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, reserveVideo: video,
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        pcTools: {},
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            const app = /^Open (Notepad)\.$/u.exec(text)?.[1];
+            const found = app ? targets.find(({ choice }) => choice === 'pc_app_open') : undefined;
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: found ? { ...found, arguments: { ...found.arguments, value: app! } } : null };
+          },
+        },
+      });
+      const call = (turn: number, offset: number, words: string) => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+
+      expect(device.of('jarvis.live.ready')[0]).toMatchObject({ video });
+      call(1, 1_000, 'Open Notepad.');
+      await until(() => outputs().length === 1, 'the command receipt');
+      call(2, 5_000, 'No, the other one.');
+      await until(() => provider.runs.length === 1, 'the PI turn');
+
+      expect(provider.runs[0]!.text).toBe('No, the other one.');
+      expect(provider.runs[0]!.pcTurn).toEqual({ target: { windowId: expect.any(String), carried: true }, overtaken: expect.any(Function) });
+      expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+      provider.runs[0]!.finish('Which one do you mean?');
+      await until(() => outputs().length === 2, 'the PI answer');
+    });
+
+    type CallOptions = Parameters<typeof startTrialCall>[0];
+    /** A Windows call with Dan's PC attached, whose spoken words and PI's PC tools run through the real routes. */
+    const spokenPcCall = async (planner: PcActPlanner, classifier: NonNullable<NonNullable<CallOptions>['reflexClassifier']>) => {
+      let pc!: FakePc;
+      const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
+      const { app, service, store, provider, device, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, piAuth,
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        pcTools: { pcActPlanner: planner },
+        reflexClassifier: classifier,
+      });
+      store.store.getHistory = async () => ({ messages: store.messages }) as never;
+      const say = (turn: number, offset: number, words: string, name = 'ask_jarvis') => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name, arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+      // PI calls its tools on the tool route with the turn's PC target, as pi/mcp.ts does.
+      const tool = (run: (typeof provider.runs)[number], name: string, payload: object) => pcTurn.run(run.pcTurn as PcTurn, async () => (await app.inject({
+        method: 'POST', url: `/tools/${name}`, payload,
+        headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
+      })).json() as Record<string, unknown>);
+      const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
+      return { app, pc, provider, device, say, outputs, receipt, tool };
+    };
+
+    it.each(['has closed it', 'is still closing it'])(
+      'keeps words queued behind a busy PI turn out of what comes to the front once a faster command %s', async (state) => {
+        const { app, pc, provider, say, outputs, tool } = await spokenPcCall(
+          { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
+            ? { operation: 'done', confidence: 1 }
+            : { operation: 'type', targetIndex: 2, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+          {
+            classify: async (text, targets) => {
+              const closing = text.startsWith('Close');
+              const found = targets.find(({ choice }) => choice === (closing ? 'pc_app_close' : 'pc_app_act'));
+              return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+                target: found
+                  ? { ...found, arguments: { ...found.arguments, ...(closing ? { app: 'Visual Studio Code' } : { goal: text }) } }
+                  : null };
+            },
+          },
+        );
+        // The PC closes at once; in one case its receipt is held back, so the command is still at work.
+        const channel = app.workspaceCommands.desktopPc;
+        const deliver = channel.receipt.bind(channel);
+        let answerClose = () => {};
+        vi.spyOn(channel, 'receipt').mockImplementation((owner, session, id, reply) => {
+          if (state === 'has closed it' || !JSON.stringify(reply).includes('"closing"')) return deliver(owner, session, id, reply);
+          answerClose = () => { deliver(owner, session, id, reply); };
+          return true;
+        });
+        const status = (turn: number) => {
+          const sent = outputs().map(frame => frame.item as { call_id?: string; output: string })
+            .find(item => item.call_id === `call-${turn}`);
+          return sent && (JSON.parse(sent.output) as { status?: string }).status;
+        };
+
+        say(1, 1_000, 'What is new today?');
+        await until(() => provider.runs.length === 1, 'the first PI turn');
+        say(2, 5_000, 'Type "hello".');
+        say(3, 9_000, 'Close Visual Studio Code.', 'control_windows');
+        await until(() => pc.commands.some(({ command }) => command === 'close_app'), 'the close reaching the PC');
+        if (state === 'has closed it') await until(() => status(3) === 'unverified', 'the close receipt');
+        provider.runs[0]!.finish('Nothing much.');
+        await until(() => provider.runs.length === 2, 'the queued words');
+
+        expect(await tool(provider.runs[1]!, 'pc_act', { goal: 'Type "hello"' })).toMatchObject({ outcome: 'refused' });
+        expect(pc.typed).toEqual([]);
+        provider.runs[1]!.finish('An app was closed meanwhile.');
+        await until(() => outputs().length === (state === 'has closed it' ? 3 : 2), 'both answers');
+
+        // Words said after the close are not held back by it, whether or not its receipt is in.
+        say(4, 13_000, 'Type "world".', 'control_windows');
+        await until(() => status(4) !== undefined, 'the fresh command');
+        expect(status(4)).toBe('completed');
+        expect(pc.typed).toEqual(['world']);
+        answerClose();
+        await until(() => status(3) === 'unverified', 'the close receipt');
+      });
+
+    it('keeps words queued behind a busy PI turn out of an app a faster command opens meanwhile', async () => {
+      const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(
+        { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
+          ? { operation: 'done', confidence: 1 }
+          : { operation: 'type', targetIndex: 0, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+        {
+          classify: async (text, targets) => {
+            const opening = text.startsWith('Open');
+            const found = targets.find(({ choice }) => choice === (opening ? 'pc_app_open' : 'pc_app_act'));
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: found ? { ...found, arguments: { ...found.arguments, ...(opening ? { value: 'Spotify' } : { goal: text }) } } : null };
+          },
+        },
+      );
+      const type = (run: (typeof provider.runs)[number], text: string) => tool(run, 'pc_act', { goal: `Type "${text}"` });
+
+      say(1, 1_000, 'What is new today?');
+      await until(() => provider.runs.length === 1, 'the first PI turn');
+      say(2, 5_000, 'Type "hello".');
+      say(3, 9_000, 'Open Spotify.', 'control_windows');
+      await until(() => outputs().length === 1, 'the faster command');
+      expect(receipt(0)).toMatchObject({ status: 'completed' });
+      expect(provider.runs).toHaveLength(1);
+      provider.runs[0]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 2, 'the queued words');
+
+      expect(await type(provider.runs[1]!, 'hello')).toMatchObject({ outcome: 'refused' });
+      expect(pc.typed).toEqual([]);
+      provider.runs[1]!.finish('Spotify was opened meanwhile.');
+      await until(() => outputs().length === 3, 'the queued answer');
+
+      // The refused older words did not take over, so the next ones reach what Dan opened.
+      say(4, 13_000, 'Now type "world" there.', 'control_windows');
+      await until(() => outputs().length === 4, 'the next command');
+      expect(receipt(3)).toMatchObject({ status: 'completed' });
+      expect(pc.typed).toEqual(['world']);
+      expect(provider.runs).toHaveLength(2);
+    });
+
+    const typesQuoted: PcActPlanner = { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
+      ? { operation: 'done', confidence: 1 }
+      : goal.startsWith('Scroll')
+        ? { operation: 'scroll_down', targetIndex: 1, confidence: 1 }
+        : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } };
+    const opensSpotifyOrActs: NonNullable<NonNullable<CallOptions>['reflexClassifier']> = {
+      classify: async (text, targets) => {
+        const opening = text.startsWith('Open Spotify');
+        const found = targets.find(({ choice }) => choice === (opening ? 'pc_app_open' : 'pc_app_act'));
+        return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+          target: found ? { ...found, arguments: { ...found.arguments, ...(opening ? { value: 'Spotify' } : { goal: text }) } } : null };
+      },
+    };
+    /** A call in which PI has just typed "milk" into the Chrome tab in front, for Dan's next spoken words. */
+    const typedMilkInChrome = async () => {
+      const { pc, provider, device, say, outputs, receipt, tool } = await spokenPcCall(typesQuoted, opensSpotifyOrActs);
+
+      say(1, 1_000, 'Open Chrome and type "milk" into the search bar.');
+      await until(() => provider.runs.length === 1, 'the first PI turn');
+      const first = provider.runs[0]!;
+      expect(await tool(first, 'pc_open', { target: 'app', value: 'Google Chrome' })).toMatchObject({ outcome: 'ok' });
+      expect(await tool(first, 'pc_act', { goal: 'Type "milk" into the search bar' })).toMatchObject({ outcome: 'ok' });
+      first.finish('Typed milk.');
+      await until(() => outputs().length === 1, 'the first answer');
+      const heldToFirstTab = { target: {
+        windowId: expect.any(String), document: { tabId: pc.tabs[0]!.id, url: pc.tabs[0]!.url }, carried: true,
+      }, overtaken: expect.any(Function) };
+      const switchTab = (to = 1) => { pc.tabs.forEach((tab, index) => { tab.focused = index === to; }); };
+      return { pc, provider, device, say, outputs, receipt, tool, heldToFirstTab, switchTab };
+    };
+
+    it.each(['spoken', 'typed'])(
+      'keeps a %s follow-up waiting behind a busy PI turn on the Chrome tab it was about', async (how) => {
+        const { provider, device, say, outputs, heldToFirstTab } = await typedMilkInChrome();
+        say(2, 5_000, 'What is new today?');
+        await until(() => provider.runs.length === 2, 'the busy turn');
+        if (how === 'typed') device.sendTyped('Now type "eggs" there too.');
+        else say(3, 9_000, 'Now type "eggs" there too.');
+        const before = outputs().length;
+        say(4, 13_000, 'Open Spotify.', 'control_windows');
+        await until(() => outputs().length === before + 1, 'the faster command');
+        provider.runs[1]!.finish('Nothing much.');
+        await until(() => provider.runs.length === 3, 'the waiting follow-up');
+
+        expect(provider.runs[2]!.pcTurn).toEqual(heldToFirstTab);
+        provider.runs[2]!.finish('Spotify was opened meanwhile.');
+      });
+
+    it.each([
+      ['PI', 'the same tab', false, ['milk', 'eggs']],
+      ['PI', 'another tab of that window', true, ['milk']],
+      ['the quick control', 'the same tab', false, ['milk', 'eggs']],
+      ['the quick control', 'another tab of that window', true, ['milk']],
+    ])('types a spoken follow-up handled by %s only into the Chrome tab PI worked in, with %s in front', async (by, _name, switched, typed) => {
+      const { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab } = await typedMilkInChrome();
+
+      if (switched) switchTab();
+      if (by === 'the quick control') {
+        say(2, 5_000, 'Now type "eggs" there too.', 'control_windows');
+        await until(() => outputs().length === 2, 'the command receipt');
+        expect(receipt(1)).toMatchObject({ status: switched ? 'refused' : 'completed' });
+        expect(pc.typed).toEqual(typed);
+        expect(provider.runs).toHaveLength(1);
+        return;
+      }
+      say(2, 5_000, 'Now type "eggs" there too.');
+      await until(() => provider.runs.length === 2, 'the follow-up');
+      const second = provider.runs[1]!;
+      expect(second.pcTurn).toEqual(heldToFirstTab);
+      const answer = await tool(second, 'pc_act', { goal: 'Type "eggs" into the search bar' });
+      if (switched) {
+        expect(answer).toMatchObject({ outcome: 'refused' });
+        expect(JSON.stringify(answer)).toContain('another tab or document');
+      } else expect(answer).toMatchObject({ outcome: 'ok' });
+      expect(pc.typed).toEqual(typed);
+      second.finish(switched ? 'The tab changed.' : 'Typed eggs.');
+      await until(() => outputs().length === 2, 'the second answer');
+    });
+
+    const expectOvertaken = (answer: Record<string, unknown>) => {
+      expect(answer).toMatchObject({ outcome: 'refused' });
+      expect(JSON.stringify(answer)).toContain('nothing was clicked or typed');
+      expect(JSON.stringify(answer)).not.toMatch(/browser_do|opened/u);
+    };
+
+    it('does not scroll the app a faster command opens for a scroll queued behind a busy PI turn', async () => {
+      const { pc, provider, say, outputs, tool } = await typedMilkInChrome();
+      say(2, 5_000, 'What is new today?');
+      await until(() => provider.runs.length === 2, 'the busy turn');
+      say(3, 9_000, 'Scroll down.');
+      say(4, 13_000, 'Open Spotify.', 'control_windows');
+      await until(() => outputs().length === 2, 'the faster command');
+      provider.runs[1]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 3, 'the queued scroll');
+
+      expectOvertaken(await tool(provider.runs[2]!, 'pc_act', { goal: 'Scroll down' }));
+      expect(pc.commands.filter(({ arguments: args }) => args.action === 'scroll_down')).toEqual([]);
+      provider.runs[2]!.finish('Spotify was opened meanwhile.');
+    });
+
+    it.each([
+      { front: 'the window', untitled: false },
+      { front: 'an untitled window', untitled: true },
+    ])('binds no queued typing to $front a faster command brought forward before it, until it opens its own', async ({ untitled }) => {
+      const { pc, provider, say, outputs, tool } = await spokenPcCall(typesQuoted, opensSpotifyOrActs);
+      const fake = pc as unknown as {
+        execute: (command: string, args: Record<string, unknown>) => Record<string, unknown>;
+        receive: (session: string, message: { command: string }) => void;
+      };
+      const execute = fake.execute.bind(pc);
+      if (untitled) fake.execute = (command, args) => command === 'active_window' ? { title: '' } : execute(command, args);
+      const receive = fake.receive.bind(pc);
+      let holding = false;
+      let release: (() => void) | undefined;
+      fake.receive = (session, message) => {
+        if (!holding || message.command !== 'active_window') return receive(session, message);
+        holding = false;
+        release = () => receive(session, message);
+      };
+
+      say(1, 1_000, 'What is new today?');
+      await until(() => provider.runs.length === 1, 'the first PI turn');
+      say(2, 5_000, 'Type "hello".');
+      provider.runs[0]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 2, 'the queued words');
+      const run = provider.runs[1]!;
+      holding = true;
+      const typing = tool(run, 'pc_act', { goal: 'Type "hello"' });
+      await until(() => release !== undefined, 'the first look at the front window');
+      say(3, 9_000, 'Open Spotify.', 'control_windows');
+      await until(() => outputs().length === 2, 'the faster command');
+      release!();
+
+      expectOvertaken(await typing);
+      expect(pc.typed).toEqual([]);
+      // Naming its own window is an explicit retarget, which the later command does not block.
+      if (!untitled) {
+        expect(await tool(run, 'pc_open', { target: 'app', value: 'Notepad' })).toMatchObject({ outcome: 'ok' });
+        expect(await tool(run, 'pc_act', { goal: 'Type "hello"' })).toMatchObject({ outcome: 'ok' });
+        expect(pc.typed).toEqual(['hello']);
+      }
+      run.finish('Spotify was opened meanwhile.');
+    });
+
+    it.each([
+      { window: 'an untitled window', before: '', after: '', typed: false },
+      { window: 'the same window, now showing another document,', before: 'draft', after: 'other', typed: false },
+      { window: 'the same window still showing the same document', before: 'draft', after: 'draft', typed: true },
+    ])('after a faster command acts while it decides, types into $window: $typed', async ({ before, after, typed }) => {
+      let decide: (() => void) | undefined;
+      const { pc, provider, say, outputs, tool } = await spokenPcCall({
+        decide: async (choice, signal) => {
+          if (choice.previousActions.length === 0) await new Promise<void>(resolve => { decide = resolve; });
+          return typesQuoted.decide(choice, signal);
+        },
+      }, {
+        classify: async (text, targets) => {
+          const found = targets.find(({ choice }) => choice === 'pc_app_open');
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: found ? { ...found, arguments: { ...found.arguments, value: 'Notepad' } } : null };
+        },
+      });
+      const fake = pc as unknown as {
+        execute: (command: string, args: Record<string, unknown>) => Record<string, unknown>;
+        bringToFront: (application: string) => void;
+      };
+      const execute = fake.execute.bind(pc);
+      let title = before;
+      fake.execute = (command, args) => command !== 'active_window' ? execute(command, args)
+        : title ? { ...execute(command, args), title } : { title };
+      fake.bringToFront('notepad');
+
+      say(1, 1_000, 'What is new today?');
+      await until(() => provider.runs.length === 1, 'the first PI turn');
+      say(2, 5_000, 'Type "hello".');
+      provider.runs[0]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 2, 'the queued words');
+      const typing = tool(provider.runs[1]!, 'pc_act', { goal: 'Type "hello"' });
+      await until(() => decide !== undefined, 'the decision');
+      say(3, 9_000, 'Open a new Notepad.', 'control_windows');
+      await until(() => outputs().length === 2, 'the faster command');
+      title = after;
+      decide!();
+
+      if (typed) expect(await typing).toMatchObject({ outcome: 'ok' });
+      else expectOvertaken(await typing);
+      expect(pc.typed).toEqual(typed ? ['hello'] : []);
+      provider.runs[1]!.finish('Another Notepad was opened meanwhile.');
+    });
+
+    it.each(['PI', 'the quick control'])(
+      'keeps a correction %s repeats off another tab, through a failed PI turn, and types it once Dan is back', async (by) => {
+        const { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab } = await typedMilkInChrome();
+        const words = 'Now type "eggs" there too.';
+        const act = (run: (typeof provider.runs)[number]) => tool(run, 'pc_act', { goal: 'Type "eggs" into the search bar' });
+        let turn = 1;
+        const askPi = async (tools: (run: (typeof provider.runs)[number]) => Promise<void>, end: 'finishes' | 'fails') => {
+          const started = provider.runs.length;
+          turn += 1;
+          say(turn, turn * 4_000, words);
+          await until(() => provider.runs.length === started + 1, 'the follow-up');
+          const run = provider.runs[started]!;
+          expect(run.pcTurn).toEqual(heldToFirstTab);
+          await tools(run);
+          if (end === 'fails') run.fail('provider unavailable');
+          else run.finish('Done.');
+          await until(() => outputs().length === turn, 'the answer');
+        };
+        // One spoken correction with one real pc_act, on the named route.
+        const correct = async (outcome: 'refused' | 'ok') => {
+          if (by === 'PI') return askPi(async run => { expect(await act(run)).toMatchObject({ outcome }); }, 'finishes');
+          turn += 1;
+          say(turn, turn * 4_000, words, 'control_windows');
+          await until(() => outputs().length === turn, 'the command receipt');
+          expect(receipt(turn - 1)).toMatchObject({ status: outcome === 'ok' ? 'completed' : 'refused' });
+        };
+
+        switchTab();
+        await correct('refused');
+        await askPi(async run => {
+          // An app the PC does not have: the open definitely did not happen, so the hold stays.
+          expect(await tool(run, 'pc_open', { target: 'app', value: 'Calculator' })).toMatchObject({ outcome: 'refused' });
+          expect(await act(run)).toMatchObject({ outcome: 'refused' });
+        }, 'fails');
+        await correct('refused');
+        expect(pc.typed).toEqual(['milk']);
+        switchTab(0);
+        await correct('ok');
+        expect(pc.typed).toEqual(['milk', 'eggs']);
+      });
+
+    it.each(['PI', 'the quick control'])(
+      'scrolls the tab Dan switched to when %s handles his words, and still types only into the one PI worked in', async (by) => {
+        const { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab } = await typedMilkInChrome();
+        const scrolls = () => pc.commands.filter(({ command, arguments: args }) => command === 'uia_act' && args.action === 'scroll_down');
+        switchTab();
+
+        if (by === 'the quick control') {
+          say(2, 5_000, 'Scroll down.', 'control_windows');
+          await until(() => outputs().length === 2, 'the scroll receipt');
+          expect(receipt(1)).toMatchObject({ status: 'completed' });
+          say(3, 9_000, 'Now type "eggs" there too.', 'control_windows');
+          await until(() => outputs().length === 3, 'the typing receipt');
+          expect(receipt(2)).toMatchObject({ status: 'refused' });
+        } else {
+          say(2, 5_000, 'Scroll down.');
+          await until(() => provider.runs.length === 2, 'the scroll turn');
+          expect(await tool(provider.runs[1]!, 'pc_act', { goal: 'Scroll down' })).toMatchObject({ outcome: 'ok' });
+          provider.runs[1]!.finish('Scrolled.');
+          await until(() => outputs().length === 2, 'the scroll answer');
+          say(3, 9_000, 'Now type "eggs" there too.');
+          await until(() => provider.runs.length === 3, 'the follow-up');
+          expect(provider.runs[2]!.pcTurn).toEqual(heldToFirstTab);
+          expect(await tool(provider.runs[2]!, 'pc_act', { goal: 'Type "eggs" into the search bar' })).toMatchObject({ outcome: 'refused' });
+          provider.runs[2]!.finish('The tab changed.');
+          await until(() => outputs().length === 3, 'the second answer');
+        }
+        expect(scrolls()).toHaveLength(1);
+        expect(pc.typed).toEqual(['milk']);
+      });
+
+    /** A call in which PI has just opened a page in Chrome on a PC that showed no window for it. */
+    const openedPage = async (names: 'the tab' | 'nothing') => {
+      const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(typesQuoted, opensSpotifyOrActs);
+      const fake = pc as unknown as { execute: (command: string, args: Record<string, unknown>) => Record<string, unknown> };
+      const execute = fake.execute.bind(pc);
+      fake.execute = (command, args) => {
+        const result = execute(command, args);
+        return command === 'open_url'
+          ? { ...result, tab: names === 'the tab' ? pc.tabs.find(tab => tab.focused)!.id : 'unknown' } : result;
+      };
+      let turn = 0;
+      /** Speaks to PI, which does `tools`, and waits for its answer. */
+      const askPi = async (words: string, tools: (run: (typeof provider.runs)[number]) => Promise<void>) => {
+        const [runs, answers] = [provider.runs.length, outputs().length];
+        say(++turn, turn * 4_000, words);
+        await until(() => provider.runs.length === runs + 1, 'the PI turn');
+        await tools(provider.runs[runs]!);
+        provider.runs[runs]!.finish('Done.');
+        await until(() => outputs().length === answers + 1, 'the answer');
+      };
+      const open = (words: string, payload: object) =>
+        askPi(words, async run => { await tool(run, 'pc_open', payload); });
+      await open('Open the example page.', { target: 'url', value: 'https://example.org/' });
+      const opened = pc.tabs.at(-1)!.id;
+      const switchTo = (id: string) => { pc.tabs.forEach(tab => { tab.focused = tab.id === id; }); };
+      const follow = 'Now type "eggs" there too.';
+      /** The follow-up on one route, with the target it was held to and whether it typed. */
+      const typeEggs = async (by: string, outcome: 'refused' | 'ok', target: object) => {
+        if (by === 'PI') {
+          return askPi(follow, async run => {
+            expect(run.pcTurn).toEqual({ target, overtaken: expect.any(Function) });
+            expect(await tool(run, 'pc_act', { goal: 'Type "eggs" into the search bar' })).toMatchObject({ outcome });
+          });
+        }
+        const answers = outputs().length;
+        say(++turn, turn * 4_000, follow, 'control_windows');
+        await until(() => outputs().length === answers + 1, 'the command receipt');
+        expect(receipt(answers)).toMatchObject({ status: outcome === 'ok' ? 'completed' : 'refused' });
+      };
+      return { pc, provider, say, outputs, tool, opened, switchTo, open, typeEggs };
+    };
+
+    it.each(['PI', 'the quick control'])(
+      'types a follow-up %s handles only into the page opened without a window, not a tab Dan switched to', async (by) => {
+        const { pc, opened, switchTo, typeEggs } = await openedPage('the tab');
+        const held = { document: { tabId: opened }, carried: true };
+        switchTo('tab-101');
+
+        await typeEggs(by, 'refused', held);
+        expect(pc.typed).toEqual([]);
+        switchTo(opened);
+        await typeEggs(by, 'ok', held);
+        expect(pc.typed).toEqual(['eggs']);
+      });
+
+    it.each(['PI', 'the quick control'])(
+      'types nothing through %s after a page open that named no tab or window, until Dan opens an app', async (by) => {
+        const { pc, opened, open, typeEggs } = await openedPage('nothing');
+
+        await typeEggs(by, 'refused', { document: { unverified: true }, carried: true });
+        expect(pc.typed).toEqual([]);
+        await open('Open Chrome.', { target: 'app', value: 'Google Chrome' });
+        await typeEggs(by, 'ok', { windowId: expect.any(String), document: { tabId: opened, url: 'https://example.org/' }, carried: true });
+        expect(pc.typed).toEqual(['eggs']);
+      });
+
+    it('keeps a follow-up queued behind a busy turn on the opened page, not the app a faster command opens', async () => {
+      const { pc, provider, say, outputs, tool, opened } = await openedPage('the tab');
+      say(2, 8_000, 'What is new today?');
+      await until(() => provider.runs.length === 2, 'the busy turn');
+      say(3, 12_000, 'Now type "eggs" there too.');
+      say(4, 16_000, 'Open Spotify.', 'control_windows');
+      await until(() => outputs().length === 2, 'the faster command');
+      provider.runs[1]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 3, 'the waiting follow-up');
+
+      expect(provider.runs[2]!.pcTurn).toEqual({ target: { document: { tabId: opened }, carried: true }, overtaken: expect.any(Function) });
+      expect(await tool(provider.runs[2]!, 'pc_act', { goal: 'Type "eggs" into the search bar' }))
+        .toMatchObject({ outcome: 'refused' });
+      expect(pc.typed).toEqual([]);
+      provider.runs[2]!.finish('Spotify was opened meanwhile.');
+    });
+
+    it.each(['the page PI opened', 'no tab'])(
+      'does not hand a queued browser request a newer tab after a faster command, when it holds %s', async (held) => {
+        const call = held === 'no tab' ? { ...await spokenPcCall(typesQuoted, opensSpotifyOrActs), opened: undefined }
+          : await openedPage('the tab');
+        const { pc, provider, say, outputs, tool, opened } = call;
+        const [turns, answers] = [provider.runs.length, outputs().length];
+        say(2, 8_000, 'What is new today?');
+        await until(() => provider.runs.length === turns + 1, 'the busy turn');
+        say(3, 12_000, 'What does this page say?');
+        say(4, 16_000, 'Open Spotify.', 'control_windows');
+        await until(() => outputs().length === answers + 1, 'the faster command');
+        pc.tabs.forEach(tab => { tab.focused = false; });
+        pc.tabs.push({ id: 'tab-new', title: 'Newer page', url: 'https://newer.example/', focused: true, elements: [] });
+        provider.runs[turns]!.finish('Nothing much.');
+        await until(() => provider.runs.length === turns + 2, 'the waiting request');
+        const run = provider.runs[turns + 1]!;
+        const read = () => pc.commands.filter(({ command }) => command === 'browser_snapshot').map(({ arguments: args }) => args.tabId);
+        const before = read().length;
+
+        const listed = await tool(run, 'pc_browser_tabs', {});
+        const { tabs, note } = listed.result as { tabs: { focused: boolean }[]; note: string };
+        expect(tabs.filter(tab => tab.focused)).toEqual([]);
+        expect(note).toContain(opened ? `This request was on tab ${opened}.` : 'ask him which tab he means');
+        const look = { goal: 'What does this page say?', surface: 'chrome', mode: 'observe' };
+        expect(await tool(run, 'browser_do', look)).toMatchObject({ outcome: 'refused' });
+        expect(read()).toHaveLength(before);
+        // A tab the request names is still read.
+        const named = opened ?? pc.tabs[0]!.id;
+        expect(await tool(run, 'browser_do', { ...look, tabId: named })).toMatchObject({ outcome: 'ok' });
+        expect(new Set(read().slice(before))).toEqual(new Set([named]));
+        provider.runs[turns + 1]!.finish('Spotify was opened meanwhile.');
+      });
+
+    it.each([
+      ['the quick control', 'lands', ['vscode', 'notepad']],
+      ['PI', 'lands', ['vscode', 'notepad']],
+      ['the quick control', 'fails', ['vscode']],
+      ['the quick control', 'is overtaken by a later one', ['vscode', 'spotify']],
+    ])('types words said while %s is still opening an app only into what it opens, when the open %s', async (by, how, into) => {
+      const typedInto: string[] = [];
+      const { pc, provider, say, outputs, tool } = await spokenPcCall(
+        { decide: async ({ goal, previousActions, snapshot }): Promise<PcActDecision> => {
+          if (previousActions.length > 0) return { operation: 'done', confidence: 1 };
+          typedInto.push(snapshot.application);
+          return { operation: 'type', targetIndex: snapshot.elements.find(({ role }) => role === 'edit')!.index,
+            text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 };
+        } },
+        { classify: async (text, targets) => {
+          const opening = /^Open (\w+)/u.exec(text)?.[1];
+          const found = text.startsWith('Pause') ? targets.find(({ arguments: args }) => args.action === 'play_pause')
+            : targets.find(({ choice }) => choice === (opening ? 'pc_app_open' : 'pc_app_act'));
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: !found || text.startsWith('Pause') ? found ?? null
+              : { ...found, arguments: { ...found.arguments, ...(opening ? { value: opening } : { goal: text }) } } };
+        } },
+      );
+      // The PC holds back its answer to the Notepad open until the test lets it through.
+      const fake = pc as unknown as { receive: (session: string, message: { command: string; arguments: { app?: string } }) => void };
+      const receive = fake.receive.bind(pc);
+      let answerOpen: (() => void) | undefined;
+      fake.receive = (session, message) => {
+        if (message.command === 'open_app' && message.arguments.app === 'Notepad') answerOpen = () => receive(session, message);
+        else receive(session, message);
+      };
+      const status = (turn: number) => {
+        const sent = outputs().map(frame => frame.item as { call_id?: string; output: string })
+          .find(item => item.call_id === `call-${turn}`);
+        return sent && (JSON.parse(sent.output) as { status?: string }).status;
+      };
+
+      say(1, 1_000, 'Type "milk".', 'control_windows');
+      await until(() => status(1) !== undefined, 'the first words');
+      let piOpen: Promise<unknown> | undefined;
+      if (by === 'PI') {
+        say(2, 5_000, 'Get my notes ready.');
+        await until(() => provider.runs.length === 1, 'the PI turn');
+        piOpen = tool(provider.runs[0]!, 'pc_open', { target: 'app', value: 'Notepad' });
+      } else say(2, 5_000, 'Open Notepad.', 'control_windows');
+      await until(() => answerOpen !== undefined, 'the open reaching the PC');
+      if (how === 'is overtaken by a later one') {
+        say(3, 9_000, 'Open Spotify.', 'control_windows');
+        await until(() => status(3) === 'completed', 'the later open');
+      }
+
+      say(4, 13_000, 'Type "hello".', 'control_windows');
+      // Other commands go on meanwhile.
+      say(5, 17_000, 'Pause the music.', 'control_windows');
+      await until(() => status(5) === 'completed', 'the unrelated command');
+      await quiet();
+      expect(typedInto).toEqual(into.length === 2 && into[1] === 'spotify' ? into : ['vscode']);
+
+      if (how === 'fails') pc.mode = 'failing';
+      answerOpen!();
+      pc.mode = 'healthy';
+      await until(() => status(4) !== undefined, 'the waiting words');
+      expect(status(4)).toBe(into.length === 2 ? 'completed' : 'refused');
+      expect(typedInto).toEqual(into);
+      expect(pc.typed).toEqual(into.length === 2 ? ['milk', 'hello'] : ['milk']);
+      await piOpen;
+      if (by === 'PI') provider.runs[0]!.finish('Notepad is open.');
+    });
+
+    it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {
+      const commands: Array<Record<string, unknown>> = [];
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const { service, provider, sessionId, windows } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands, shared },
+        reflexClassifier: {
+          classify: async (_text, targets) => ({ addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null }),
+        },
+      });
+      await windows!.scroll!();
+      const call = (delegation: number, offset: number, name: string, words: string) => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${delegation}`, type: 'delegation', target: 'responses', response_id: `resp_${delegation}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${delegation}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${delegation}`, name, arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${delegation}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+        .map(frame => frame.item as { call_id: string; output: string });
+
+      call(1, 1_000, 'ask_jarvis', 'Who organized yesterday\'s meeting?');
+      await until(() => provider.runs.length === 1, 'the running lookup');
+      call(2, 3_000, 'control_windows', 'Stop scrolling.');
+      await until(() => outputs().length === 1, 'the stop answered while the lookup runs');
+      expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(['continuous', 'stop']);
+      expect(outputs()[0]!.call_id).toBe('call-2');
+      expect(JSON.parse(outputs()[0]!.output)).toMatchObject({ ok: true, status: 'completed' });
+      expect(provider.runs[0]!.aborted).toBe(false);
+      expect(provider.runs).toHaveLength(1);
+
+      provider.runs[0]!.finish('Maja Hansen organized it.');
+      await until(() => outputs().length === 2, 'the lookup answer');
+      expect(outputs()[1]).toMatchObject({ call_id: 'call-1', output: expect.stringContaining('Maja Hansen') as string });
+    });
+
+    it.each([
+      ['the scroll that ran at Send', false, ['continuous', 'stop']],
+      ['never a scroll that replaced it', true, ['continuous', 'continuous']],
+    ])('sends a typed stop past a working lookup to %s', async (_name, replaced, modes) => {
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const app: { scroll?: () => Promise<void> } = {};
+      const decided: string[] = [];
+      const trial = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [], shared },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            decided.push(text);
+            const stop = text === 'Stop scrolling.';
+            if (stop && replaced) await app.scroll!();
+            return { addressed: true, intent: stop ? 'action' : 'question', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: stop ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null };
+          },
+        },
+      });
+      const { store, provider, device } = trial;
+      app.scroll = trial.windows!.scroll!;
+      await app.scroll();
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      device.sendTyped('Who organized yesterday\'s meeting?');
+      await until(() => provider.runs.length === 1, 'the working lookup');
+      await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
+
+      device.sendTyped('Stop scrolling.');
+      const answers = () => store.messages.filter(message => message.role === 'jarvis');
+      if (replaced) await until(() => decided.includes('Stop scrolling.') && shared.frames.length === 2, 'the Decision over the replaced scroll');
+      else await until(() => answers().length === 1, 'the stop answered while the lookup works');
+      expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(modes);
+      expect(provider.runs).toHaveLength(1);
+      expect(provider.runs[0]!.aborted).toBe(false);
+      expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['Who organized yesterday\'s meeting?', 'Stop scrolling.']);
+
+      provider.runs[0]!.finish('Maja Hansen organized it.');
+      // A stop that did not apply leaves the whole message with Jarvis, in Send order.
+      if (replaced) {
+        await until(() => provider.runs.length === 2, 'the message handed to Jarvis');
+        expect(provider.runs[1]).toMatchObject({ text: 'Stop scrolling.' });
+        expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(modes);
+      } else {
+        await until(() => answers().length === 2, 'the lookup answer');
+        expect(provider.runs).toHaveLength(1);
+      }
+    });
+
+    it('a line lost after a typed stop reached the PC, before its receipt, does not record it as never dispatched', async () => {
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const { app, store, provider, device, windows } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [], shared },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            const stop = text === 'Stop scrolling.';
+            return { addressed: true, intent: stop ? 'action' : 'question', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: stop ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null };
+          },
+        },
+      });
+      await windows!.scroll!();
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      device.sendTyped('Who organized yesterday\'s meeting?');
+      await until(() => provider.runs.length === 1, 'the working lookup');
+      await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
+
+      // The PC gets the stop and never answers it.
+      vi.spyOn(app.workspaceCommands.windowsBrowser, 'receipt').mockReturnValue(false);
+      device.sendTyped('Stop scrolling.');
+      await until(() => shared.frames.length === 2, 'the stop sent to the PC');
+      device.close();
+      await quiet();
+      expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(['continuous', 'stop']);
+      expect(store.marks).toEqual([]);
+    });
+
+    it('acts where Dan was when he began to speak, and on the surface he has since moved to for the next request', async () => {
+      const commands: Array<Record<string, unknown>> = [];
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const offeredSharedTab: boolean[] = [];
+      const { service, device, sessionId, windows } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands, shared },
+        reflexClassifier: {
+          classify: async (_text, targets) => {
+            offeredSharedTab.push(targets.some(({ choice }) => choice.startsWith('browser_shared_')));
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ??
+                targets.find(({ arguments: args }) => args.operation === 'navigate' && args.page === 'notes') ?? null };
+          },
+        },
+      });
+      await windows!.scroll!();
+      const say = (words: string, at: number) => { service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 }); };
+      const delegate = (n: number, at: number) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+        return until(() => service.received(sessionId).some(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === `call-${n}`), `the result of call-${n}`);
+      };
+
+      say('Stop scrolling.', 0);
+      await quiet();
+      const desktopOrigin = { sessionId: windows!.context.windowsOrigin.sessionId, surface: 'desktop' };
+      device.sendRaw(JSON.stringify({ type: 'jarvis.live.windows.context', revision: 1, windowsOrigin: desktopOrigin }));
+      await device.waitFor(() => device.of('jarvis.live.windows.context.result').length === 1, 'the move');
+      await delegate(1, 1_000);
+      expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(['continuous', 'stop']);
+      expect(commands).toEqual([]);
+
+      say('Open Notes.', 2_000);
+      await delegate(2, 3_000);
+      expect(offeredSharedTab).toEqual([true, false]);
+      expect(commands).toEqual([expect.objectContaining({ operation: 'navigate', page: 'notes' })]);
+      expect(shared.frames).toHaveLength(2);
+    });
+
+    /** A trial call sharing a scrolling tab, whose Decision over a typed message answers only once `decide` is called. */
+    async function heldDecision(stops: boolean) {
+      const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      let decide!: () => void;
+      const decided = new Promise<void>(resolve => { decide = resolve; });
+      const asked: string[] = [];
+      const trial = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [], shared },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            asked.push(text);
+            await decided;
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: stops ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null };
+          },
+        },
+      });
+      await trial.windows!.scroll!();
+      await trial.device.waitFor(() => trial.device.typed.view().ready, 'typed ready');
+      const modes = () => shared.frames.map(frame => frame.kind === 'act' && frame.input.mode);
+      return { ...trial, shared, asked, decide, modes };
+    }
+    type Held = Awaited<ReturnType<typeof heldDecision>>;
+    const reconnect = async ({ device, windows }: Held) => {
+      device.offer(offerSdp(2), windows!.context);
+      await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    };
+    const messages = ({ store }: Held) => store.messages.map(message => [message.role, message.text]);
+    const spoken = ({ service }: Held) => service.sessionIds().flatMap(id => service.received(id)).filter(frame => frame.type === 'session.commentary.append');
+
+    it.each([
+      ['the call reconnected', 'The call connection changed before the stop was sent, so nothing was stopped.', reconnect],
+      ['sharing the tab ended', 'Sharing that tab has ended, so nothing was stopped.', async ({ app, shared }: Held) => {
+        app.workspaceCommands.windowsBrowser.revokeGrant(shared.grant);
+      }],
+    ])('answers a typed stop it could not send because %s while Decision decided it, and sends nothing', async (_name, reply, interrupt) => {
+      const held = await heldDecision(true);
+      held.device.sendTyped('Stop scrolling.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      await interrupt(held);
+      held.decide();
+      await until(() => held.store.messages.length === 2, 'the stored outcome');
+      await quiet();
+      expect(messages(held)).toEqual([['dan', 'Stop scrolling.'], ['jarvis', reply]]);
+      expect(held.modes()).toEqual(['continuous']);
+      expect(held.provider.runs).toEqual([]);
+    });
+
+    it('sends nothing for a typed stop, and answers nothing, if Dan presses Stop while Decision decides it', async () => {
+      const held = await heldDecision(true);
+      held.device.sendTyped('Stop scrolling.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      const id = held.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await held.device.waitFor(() => held.device.results.has(id), 'the stop result');
+      held.decide();
+      await quiet();
+      expect(held.modes()).toEqual(['continuous']);
+      expect(held.provider.runs).toEqual([]);
+      expect(messages(held)).toEqual([['dan', 'Stop scrolling.']]);
+    });
+
+    it('asks Jarvis an ordinary typed message the call reconnected under, with no Windows authority, and Dan\'s Stop still reaches it', async () => {
+      const held = await heldDecision(false);
+      held.device.sendTyped('Open the first result.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      await reconnect(held);
+      held.decide();
+      await until(() => held.provider.runs.length === 1, 'the Jarvis turn');
+      const run = held.provider.runs[0]!;
+      expect(run.text).toBe('Open the first result.');
+      // Unbound Windows turns are refused every implicit desktop, browser and PC action.
+      expect(isWindowsScopeUnboundForMessage(ownerId, run.messageId)).toBe(true);
+      run.finish('I could not reach your tab.');
+      await until(() => held.store.messages.length === 2, 'the stored answer');
+      await quiet();
+      expect(messages(held)).toEqual([['dan', 'Open the first result.'], ['jarvis', 'I could not reach your tab.']]);
+      expect(spoken(held)).toEqual([]);
+
+      held.device.sendTyped('Then open Notes.');
+      await until(() => held.provider.runs.length === 2, 'the next Jarvis turn');
+      held.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await until(() => held.provider.runs[1]!.aborted, 'the stopped turn');
+      expect(held.modes()).toEqual(['continuous']);
+    });
+
+    it('never dispatches a typed message Dan stopped after the call reconnected under it', async () => {
+      const held = await heldDecision(false);
+      held.device.sendTyped('Open the first result.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      await reconnect(held);
+      const id = held.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await held.device.waitFor(() => held.device.results.has(id), 'the stop result');
+      held.decide();
+      await quiet();
+      expect(held.provider.runs).toEqual([]);
+      expect(messages(held)).toEqual([['dan', 'Open the first result.']]);
+    });
+
+    /** A typed Windows trial call whose app is also Dan's PC, with PI calling tools as the running turn does. */
+    async function pcTurnCall(reflexClassifier?: ReflexClassifier, firstMessageId?: number) {
+      const shared = { tabId: `web-${randomUUID()}`, otherTabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+      const commands: Array<Record<string, unknown>> = [];
+      const pcFrames: DesktopPcFrame[] = [];
+      const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
+      let release: (() => void) | undefined;
+      let pause = false;
+      let reading = false;
+      const trial = await startTrialCall({
+        scope: 'windows', windowsApp: { commands, shared, pcFrames }, piAuth, ...(reflexClassifier ? { reflexClassifier } : {}), firstMessageId,
+        proactiveRead: () => pause ? new Promise(resolve => { reading = true; release = () => resolve(undefined); }) : Promise.resolve(undefined),
+      });
+      // The tool route reads the turn's owner message before it runs a tool.
+      trial.store.store.getHistory = async () => ({ messages: trial.store.messages }) as never;
+      const tool = async (messageId: string, name: string, payload: object) => (await trial.app.inject({
+        method: 'POST', url: `/tools/${name}`, payload,
+        headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': messageId, 'x-jarvis-pi': 'turn' },
+      })).json() as Record<string, unknown>;
+      const openApp = (messageId: string) => tool(messageId, 'pc_open', { target: 'app', value: 'spotify' });
+      const openNotes = (messageId: string, target?: 'desktop' | 'all') => tool(messageId, 'workspace_command',
+        { commandId: `notes-${randomUUID()}`, operation: 'navigate', page: 'notes', ...(target ? { target } : {}) });
+      const pcCommands = () => pcFrames.flatMap(frame => frame.event === 'pc-command' ? [frame.data.command] : []);
+      await trial.device.waitFor(() => trial.device.typed.view().ready, 'typed ready');
+      return {
+        ...trial, shared, commands, openApp, openNotes, pcCommands, tool,
+        pauseProactive: () => { pause = true; },
+        readingProactive: () => reading,
+        resumeProactive: () => release?.(),
+      };
+    }
+    const lostAccess = [
+      ['the call reconnected', async ({ device, windows }: Awaited<ReturnType<typeof pcTurnCall>>) => {
+        device.offer(offerSdp(2), windows!.context);
+        await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+      }],
+      ['sharing the tab ended', async ({ app, shared }: Awaited<ReturnType<typeof pcTurnCall>>) => {
+        app.workspaceCommands.windowsBrowser.revokeGrant(shared.grant);
+        // Many later shares end too: none of them may bring this one back.
+        for (let ended = 0; ended < 300; ended += 1) app.workspaceCommands.windowsBrowser.revokeGrant(randomUUID());
+      }],
+    ] as const;
+
+    it.each(lostAccess)('gives PI no Windows authority if %s while it prepared a typed turn, and keeps the ordinary answer', async (_name, interrupt) => {
+      const call = await pcTurnCall();
+      call.pauseProactive();
+      call.device.sendTyped('Open Spotify.');
+      await until(() => call.readingProactive(), 'the typed turn preparing');
+      await interrupt(call);
+      call.resumeProactive();
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      const run = call.provider.runs[0]!;
+      expect((await call.openApp(run.messageId)).outcome).toBe('refused');
+      for (const target of [undefined, 'desktop', 'all'] as const) {
+        expect((await call.openNotes(run.messageId, target)).outcome).toBe('refused');
+      }
+      expect(call.pcCommands()).toEqual([]);
+      expect(call.commands).toEqual([]);
+      run.finish('I could not open it on your PC.');
+      await until(() => call.store.messages.length === 2, 'the stored answer');
+      expect(call.store.messages.map(message => [message.role, message.text])).toEqual([['dan', 'Open Spotify.'], ['jarvis', 'I could not open it on your PC.']]);
+    });
+
+    it.each(lostAccess)('refuses a running typed turn\'s PC and app actions once %s', async (_name, interrupt) => {
+      const call = await pcTurnCall();
+      call.device.sendTyped('Open Spotify, then my notes.');
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      const run = call.provider.runs[0]!;
+      expect(await call.openApp(run.messageId)).toMatchObject({ outcome: 'ok' });
+      expect(call.pcCommands()).toEqual(['open_app']);
+      await interrupt(call);
+      expect((await call.openApp(run.messageId)).outcome).toBe('refused');
+      for (const target of [undefined, 'desktop', 'all'] as const) {
+        expect((await call.openNotes(run.messageId, target)).outcome).toBe('refused');
+      }
+      expect(call.pcCommands()).toEqual(['open_app']);
+      expect(call.commands).toEqual([]);
+      run.finish('Spotify is open.');
+      await until(() => call.store.messages.length === 2, 'the stored answer');
+    });
+
+    /** A spoken ask as the provider delivers it: Dan's words, then the delegation and its tool call. */
+    const sayAsk = (
+      { service }: Awaited<ReturnType<typeof pcTurnCall>>, sessionId: string, words: string, at: number,
+      { delegation = 'delegation-1', callId = 'call-1', name = 'ask_jarvis' } = {},
+    ) => {
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${delegation}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: callId, name, arguments: '{"request":"model paraphrase"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.completed' } });
+    };
+    const refusesWindows = async (call: Awaited<ReturnType<typeof pcTurnCall>>, messageId: string) => {
+      expect((await call.openApp(messageId)).outcome).toBe('refused');
+      for (const target of [undefined, 'desktop', 'all'] as const) {
+        expect((await call.openNotes(messageId, target)).outcome).toBe('refused');
+      }
+    };
+    const spokenHistory = (call: Awaited<ReturnType<typeof pcTurnCall>>) => call.store.messages.map(message => [message.role, message.text]);
+
+    it.each(lostAccess)('gives PI no Windows authority if %s while it prepared a spoken turn, and keeps the ordinary answer', async (_name, interrupt) => {
+      const call = await pcTurnCall();
+      call.pauseProactive();
+      sayAsk(call, call.sessionId, 'Open Spotify.', 0);
+      await until(() => call.readingProactive(), 'the spoken turn preparing');
+      await interrupt(call);
+      call.resumeProactive();
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      const run = call.provider.runs[0]!;
+      await refusesWindows(call, run.messageId);
+      expect(call.pcCommands()).toEqual([]);
+      expect(call.commands).toEqual([]);
+      run.finish('I could not open it on your PC.');
+      await until(() => call.store.messages.length === 2, 'the stored answer');
+      expect(spokenHistory(call)).toEqual([['dan', 'Open Spotify.'], ['jarvis', 'I could not open it on your PC.']]);
+    });
+
+    it.each(lostAccess)('refuses a running spoken turn\'s PC and app actions once %s', async (_name, interrupt) => {
+      const call = await pcTurnCall();
+      sayAsk(call, call.sessionId, 'Open Spotify, then my notes.', 0);
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      const run = call.provider.runs[0]!;
+      expect(await call.openApp(run.messageId)).toMatchObject({ outcome: 'ok' });
+      expect(call.pcCommands()).toEqual(['open_app']);
+      await interrupt(call);
+      await refusesWindows(call, run.messageId);
+      expect(call.pcCommands()).toEqual(['open_app']);
+      expect(call.commands).toEqual([]);
+      run.finish('Spotify is open.');
+      await until(() => call.store.messages.length === 2, 'the stored answer');
+    });
+
+    it('gives a spoken turn no Windows authority when sharing ended between his words and the delegation', async () => {
+      const call = await pcTurnCall();
+      call.service.emit(call.sessionId, { type: 'session.input_transcript.delta', delta: 'Open Spotify.', start_ms: 0, end_ms: 800 });
+      await quiet();
+      call.app.workspaceCommands.windowsBrowser.revokeGrant(call.shared.grant);
+      call.service.emit(call.sessionId, { type: 'session.delegation.created', offset_ms: 900, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+      call.service.emit(call.sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      call.service.emit(call.sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      await refusesWindows(call, call.provider.runs[0]!.messageId);
+      expect(call.pcCommands()).toEqual([]);
+      expect(call.commands).toEqual([]);
+    });
+
+    it('never lets a reconnect that reuses the provider\'s ids give an older spoken turn access again, while a new request gets its own', async () => {
+      const call = await pcTurnCall();
+      sayAsk(call, call.sessionId, 'Open Spotify.', 0);
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      const older = call.provider.runs[0]!;
+      call.device.offer(offerSdp(2), call.windows!.context);
+      await call.device.waitFor(() => call.device.of('jarvis.live.ready').length === 2, 'the reconnect');
+      const reconnected = call.service.sessionIds().at(-1)!;
+      await until(() => call.service.attached(reconnected), 'the new sideband');
+
+      sayAsk(call, reconnected, 'Open Spotify.', 10_000);
+      await quiet();
+      expect(call.provider.runs).toHaveLength(1);
+      await refusesWindows(call, older.messageId);
+      expect(call.pcCommands()).toEqual([]);
+      older.finish('I could not open it on your PC.');
+      await until(() => call.store.messages.some(message => message.role === 'jarvis'), 'the older answer');
+
+      sayAsk(call, reconnected, 'Open Spotify now.', 20_000, { delegation: 'delegation-2', callId: 'call-2' });
+      await until(() => call.provider.runs.length === 2, 'the new turn');
+      expect(await call.openApp(call.provider.runs[1]!.messageId)).toMatchObject({ outcome: 'ok' });
+      expect(call.pcCommands()).toEqual(['open_app']);
+    });
+
+    it('gives a truly new spoken request the tab Dan has moved to, and nothing of the share he ended', async () => {
+      const call = await pcTurnCall();
+      call.app.workspaceCommands.windowsBrowser.revokeGrant(call.shared.grant);
+      call.device.sendRaw(JSON.stringify({
+        type: 'jarvis.live.windows.context', revision: 1,
+        windowsOrigin: { sessionId: call.windows!.context.windowsOrigin.sessionId, surface: 'browser', tabId: call.shared.otherTabId },
+      }));
+      await call.device.waitFor(() => call.device.of('jarvis.live.windows.context.result').length === 1, 'the move');
+      expect(call.device.of('jarvis.live.windows.context.result')[0]).toMatchObject({ applied: true });
+
+      sayAsk(call, call.sessionId, 'Open Spotify.', 1_000);
+      await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+      const run = call.provider.runs[0]!;
+      expect(await call.openApp(run.messageId)).toMatchObject({ outcome: 'ok' });
+      expect(call.pcCommands()).toEqual(['open_app']);
+    });
+
+    /** Every way PI can move what Dan shared: the shared tab, Chrome on the PC, a new internal tab and the app's own controls. */
+    const sharedBrowserAsks = [
+      ['browser_do', { goal: 'scroll down' }],
+      ['browser_do_shared', { goal: 'scroll down' }],
+      ['browser_do', { goal: 'scroll down', surface: 'chrome' }],
+      ['browser_do', { goal: 'open the news', url: 'https://www.dr.dk/', newTab: true }],
+    ] as const;
+    const reached = (call: Awaited<ReturnType<typeof pcTurnCall>>) => call.shared.frames.length + call.pcCommands().length + call.commands.length;
+    const connectPhone = (app: ReturnType<typeof buildApp>) => {
+      const commands: Array<Record<string, unknown>> = [];
+      const connection: { sessionId: string } = app.workspaceCommands.connect(ownerId, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          commands.push(data.command as unknown as Record<string, unknown>);
+          setImmediate(() => app.workspaceCommands.acknowledge(ownerId, connection.sessionId, data.command.commandId, true));
+        }
+        return true;
+      }, false);
+      app.workspaceCommands.updateSnapshot(ownerId, connection.sessionId,
+        { device: { kind: 'phone' }, windows: [], contextPanelOpen: false, view: { page: 'home' } } as never);
+      return commands;
+    };
+
+    const askers = [
+      ['spoken', (call: Awaited<ReturnType<typeof pcTurnCall>>) => sayAsk(call, call.sessionId, 'Scroll the news, then open Notes on my phone.', 0)],
+      ['typed', (call: Awaited<ReturnType<typeof pcTurnCall>>) => { call.device.sendTyped('Scroll the news, then open Notes on my phone.'); }],
+    ] as const;
+    it.each(askers.flatMap(asker => lostAccess.map(lost => [asker[0], lost[0], asker[1], lost[1]] as const)))(
+      'refuses a running %s turn\'s browser and Windows control once %s, and still opens what Dan names on his phone',
+      async (_kind, _name, ask, interrupt) => {
+        // Ids no earlier case used: the fast path's process-wide receipts are keyed by message id and would answer for browser_do.
+        const call = await pcTurnCall(undefined, 900_000);
+        const phone = connectPhone(call.app);
+        ask(call);
+        await until(() => call.provider.runs.length === 1, 'the Jarvis turn');
+        const run = call.provider.runs[0]!;
+        for (const [name, input] of sharedBrowserAsks) {
+          const before = reached(call);
+          const response = await call.tool(run.messageId, name, input);
+          expect(reached(call), `${name} ${JSON.stringify(input)} reaches the app while he shares: ${JSON.stringify(response)}`).toBeGreaterThan(before);
+        }
+        expect(call.shared.frames.length).toBeGreaterThan(0);
+        expect(call.pcCommands().length).toBeGreaterThan(0);
+
+        await interrupt(call);
+        const after = reached(call);
+        for (const [name, input] of [...sharedBrowserAsks, ['control_windows', { request: 'Open Notes.' }] as const]) {
+          expect((await call.tool(run.messageId, name, input)).outcome, `${name} ${JSON.stringify(input)}`).toBe('refused');
+        }
+        expect(reached(call)).toBe(after);
+
+        expect(await call.tool(run.messageId, 'workspace_command',
+          { commandId: `phone-${randomUUID()}`, operation: 'navigate', page: 'notes', target: 'phone' })).toMatchObject({ outcome: 'ok' });
+        expect(phone).toEqual([expect.objectContaining({ page: 'notes', target: 'phone' })]);
+        expect(await call.tool(run.messageId, 'get_system_health', {})).toMatchObject({ outcome: 'ok' });
+        expect(reached(call)).toBe(after);
+      });
+
+    it.each(lostAccess)('sends nothing for a spoken Windows control if %s while it was being decided', async (name, interrupt) => {
+      let decide!: () => void;
+      const decided = new Promise<void>(resolve => { decide = resolve; });
+      let asked = false;
+      const call = await pcTurnCall({
+        classify: async (_text, targets) => {
+          asked = true;
+          await decided;
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: targets.find(({ arguments: args }) => args.operation === 'navigate' && args.page === 'notes') ?? null };
+        },
+      });
+      sayAsk(call, call.sessionId, 'Open Notes.', 0, { name: 'control_windows' });
+      await until(() => asked, 'the Decision');
+      await interrupt(call);
+      decide();
+      await until(() => call.device.of('jarvis.live.work.finished').length === 1, 'the end of the old control');
+      expect(call.commands).toEqual([]);
+      expect(call.pcCommands()).toEqual([]);
+      const outputs = call.service.sessionIds().flatMap(id => call.service.received(id))
+        .flatMap(frame => {
+          const item = frame.item as { type?: string; output?: unknown } | undefined;
+          return item?.type === 'function_call_output' ? [JSON.parse(String(item.output)) as unknown] : [];
+        });
+      // A replaced call has nobody to answer: the work detaches and nothing reaches the new connection.
+      if (name === 'the call reconnected') {
+        expect(call.device.of('jarvis.live.work.finished')[0]).toMatchObject({ outcome: 'detached_done' });
+        expect(outputs).toEqual([]);
+      } else {
+        expect(outputs).toEqual([{ ok: false, status: 'refused', message: 'Windows access for this request ended, so nothing was sent.' }]);
+      }
+    });
+
+    it('lists typed actions before Decision, and Dan\'s Stop cancels the one deciding and the one waiting behind it for good', async () => {
+      const held = await heldDecision(false);
+      const { device } = held;
+      device.sendTyped('Open the first result.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      await device.waitFor(() => device.typed.view().saved.length === 1, 'the receipt that frees the next Send');
+      device.sendTyped('Then open Notes.');
+      await device.waitFor(() => device.of('jarvis.live.work.started').length === 2, 'both lookups listed');
+
+      device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await device.waitFor(() => device.of('jarvis.live.work.finished').length === 2, 'both lookups stopped');
+      expect(device.of('jarvis.live.work.finished').map(frame => frame.outcome)).toEqual(['stopped', 'stopped']);
+      held.decide();
+      await quiet();
+      expect(held.provider.runs).toEqual([]);
+      expect(held.modes()).toEqual(['continuous']);
+      expect(held.store.messages.map(message => [message.role, message.text])).toEqual([['dan', 'Open the first result.'], ['dan', 'Then open Notes.']]);
+    });
+
     it('offers both tools beside the three Voice tools and the default Instructions text in both places, with no Settings stored', async () => {
       const { service } = await startTrialCall({ settingsStore: settingsWith({}) });
       const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
@@ -6562,6 +8606,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       speakAsk(service, sessionId, 1, 'What does that say?', 100);
       await until(() => provider.runs.length === 1, 'the first spoken turn');
       expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toEqual({ headline: 'Dentist', body: 'The dentist moved to ten.' });
+      // The notice is sent before PI's turn starts, but the client reads it from the socket later.
+      await device.waitFor(() => notices(device).length === 1, 'the notice');
       expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
       // Home was only ever asked about the one ref, and the card's text is in no frame, no stored line and no log: only PI's turn holds it.
       expect(home.reads.every(named)).toBe(true);
@@ -6628,6 +8674,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       device.sendTyped('What does that say?');
       await until(() => provider.runs.length === 1, 'the typed turn');
       expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toMatchObject({ headline: 'Dentist' });
+      await device.waitFor(() => notices(device).length === 1, 'the notice');
       expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
     });
 
@@ -6681,6 +8728,28 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d1')).toEqual({ status: 'words', text: 'Check my calendar.' });
     expect(words.read('d2')).toEqual({ status: 'words', text: 'And tomorrow? Please.' });
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
+  });
+
+  it('passes a delegation the rest of Dan\'s sentence once, up to Jarvis speaking, and leaves a later delegation\'s words to it', () => {
+    const words = createLiveSpokenWords();
+    const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+    say('Open Notepad and', 100);
+    delegate('d1', 700);
+    expect(words.readOn('d1')).toBeUndefined();
+    say(' type hello.', 800);
+    words.observe({ type: 'session.output_transcript.delta', delta: 'On it.', start_ms: 1_500, end_ms: 1_900 });
+    say(' Mm-hmm.', 1_600);
+    expect(words.readOn('d1')).toBe('Open Notepad and type hello.');
+    expect(words.readOn('d1')).toBeUndefined();
+    delegate('d2', 1_400);
+    expect(words.read('d2')).toEqual({ status: 'taken' });
+    say('And save it', 3_000);
+    delegate('d3', 3_600);
+    say(' please.', 3_700);
+    delegate('d4', 4_300);
+    expect(words.readOn('d3')).toBeUndefined();
+    expect(words.read('d4')).toEqual({ status: 'words', text: 'please.' });
   });
 
   it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes one as a PI answer only where it repeats it', async () => {

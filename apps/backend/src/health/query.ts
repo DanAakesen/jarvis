@@ -11,6 +11,7 @@ import { AuthenticationDenied } from '../auth/verify.js';
 import { resolveHealthBrowserOwner, resolveHealthOwner } from './owner.js';
 import { HealthReadModel } from './health/read-model.js';
 import type { ReadMealLog } from './routes/meal-log.js';
+import type { HealthProgressReader } from './progress/service.js';
 import { healthDefinitions } from './health/persistence.js';
 import { SqlHealthProcessor } from './health/processor.js';
 import { NutritionStore } from './nutrition/store.js';
@@ -22,6 +23,7 @@ import { SqlHealthCoachStore } from './coach-store.js';
 import type { HealthCoachStore } from './coach-store.js';
 import { TrainingTargetsStore } from './training/targets-store.js';
 import type { TrainingTargetsAccess } from './training/targets-store.js';
+import { SleepTargetStore, type SleepTargetAccess } from './sleep-target.js';
 import { presentTrainingTargets } from './training/targets.js';
 import { LiftEntriesStore } from './lifts/lifts-store.js';
 import type { LiftEntriesAccess } from './lifts/lifts-store.js';
@@ -290,6 +292,7 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
     : undefined;
   return {
     query: new HealthQueryService(readers, now), changes, trainingTargets, lifts, workouts, importGymNotes, deviceSync,
+    sleepTarget: (request: FastifyRequest) => { checkOwner(request); return SleepTargetStore.forRequest(pool, request); },
     mealLog: (request: FastifyRequest, range: Parameters<ReadMealLog>[1], signal: AbortSignal) => {
       checkOwner(request);
       return HealthReadModel.forRequest(pool, request).mealLog(range, signal);
@@ -312,6 +315,7 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
 }
 export interface HealthData {
   mealLog?: ReadMealLog;
+  progress?: HealthProgressReader;
   dashboardHistory?: (request: FastifyRequest, kind: Parameters<HealthReadModel['dashboardHistory']>[0], signal: AbortSignal) => Promise<unknown>;
   healthTextModel?: ApprovalModelPort;
   /** Scan meal: one photo in, a structured estimate out. Nothing is stored. */
@@ -321,6 +325,7 @@ export interface HealthData {
   query: Pick<HealthQueryService, 'query'>;
   changes: HealthChanges;
   trainingTargets?: TrainingTargetsAccess;
+  sleepTarget?: SleepTargetAccess;
   lifts?: LiftEntriesAccess;
   workouts?: WorkoutEntriesAccess;
   importGymNotes?: GymNoteImportRunner;
