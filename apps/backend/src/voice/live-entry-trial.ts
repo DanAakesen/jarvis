@@ -7,8 +7,8 @@ import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, sys
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
-import { createLiveSpokenReplies, type LiveSpeech } from './live-spoken-replies.js';
-import { createLiveSpokenWords } from './live-spoken-words.js';
+import { createLiveSpokenHistory, type LiveSpeech } from './live-spoken-replies.js';
+import { createLiveSpokenWords, type LiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
 import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
@@ -19,7 +19,7 @@ import {
   type VoiceLiveOverrides,
   type VoiceLiveServerOptions,
 } from './settings.js';
-import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
 import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
@@ -38,7 +38,8 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * `createPiVoiceTurns` over the app's own PI agent and `createVoiceToolExecutor` over the app's own tool surface, on the
  * authenticated request of the socket that opened the call (its owner, owner session and scope). Dan's typed Send is stored by
  * the app's conversation store (verified owner text) and reaches that executor through the broker; a Stop of that lookup cancels
- * exactly one PI turn, keyed `delegationId ?? callId` as the executor keys it, and never every turn (no global cancel).
+ * exactly one PI turn, keyed `delegationId ?? callId` as the executor was given it, and never every turn (no global cancel). For a
+ * model's ask that key is the turn's own id (the provider session's epoch and its delegation), so a reused delegation id is another turn.
  *
  * What is NOT here, and is therefore refused or absent rather than guessed:
  *  - A correction of a running Live lookup: Live joins are off, so none reaches `PiVoiceTurns.correct`, and the Live turn carries no
@@ -146,6 +147,9 @@ interface SpokenRequest {
   readonly messageId: string;
 }
 
+// A reconnect is a new provider session, which may reuse a delegation id: the broker's epoch of the session is part of the turn.
+const liveTurnId = (epoch: number, delegationId: string) => `live-turn:${epoch}:${delegationId}`;
+
 /** The saved Live preferences. Unreadable settings are logged and fail the call: no defaults are used instead. */
 async function readLivePreferences(app: LiveTrialApp): Promise<VoiceLiveOverrides> {
   try {
@@ -244,6 +248,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   let pending = context.homeBriefing;
   // A saved message can hold more of Dan's words than PI was asked: follow-up context quotes the message its id names.
   const savedWords = new Map<string, string>();
+  // The provider session each spoken turn was asked in.
+  const turnEpochs = new Map<string, number>();
   const executor: VoiceToolExecutor = {
     execute: async run => {
       const { request: asked } = run;
@@ -279,7 +285,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
             },
           }
         : run;
-      const settlement = await askExecutor.execute(forRun);
+      // The PI turn is cancelled by this key, so a model's ask is keyed by its turn and not by the provider's delegation id alone.
+      const rekeyed = isAsk && asked.delegationId !== undefined;
+      const settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun);
       if (late.status) return { kind: 'abandoned' };
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && lookupEnd(settlement) === 'answered') {
         const { answer } = settlement.output;
@@ -289,14 +297,21 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
             // A typed answer reaches the model only once the host has stored it.
-            replies.answered(answer, asked.typed ? () => Promise.resolve(true) : () => storeAnswer(asked, answer));
+            replies.answered(turnEpochs.get(asked.turnId), answer, asked.typed ? () => Promise.resolve(true) : () => storeAnswer(asked, answer));
           }
         }
       }
-      return settlement;
+      // The result goes back under the provider's own identity.
+      return rekeyed && settlement.kind === 'output' ? { ...settlement, identity: voiceToolIdentity(asked) } : settlement;
     },
   };
-  const transcript = createLiveSpokenWords();
+  // Dan's words are read per provider session: each counts its timeline from zero and names its own delegations.
+  const transcripts = new Map<number, LiveSpokenWords>();
+  const wordsIn = (epoch: number): LiveSpokenWords => {
+    let words = transcripts.get(epoch);
+    if (!words) transcripts.set(epoch, words = createLiveSpokenWords());
+    return words;
+  };
   // Messages, Dan's and Jarvis's, are written one after another and never on the audio path: the model gets a result as soon as the
   // executor settles. A delegated request the call has not stored yet waits for them, so History keeps the order of the call.
   let writes: Promise<unknown> = Promise.resolve();
@@ -402,16 +417,17 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     writes = write;
     return write;
   };
-  const replies = createLiveSpokenReplies({ clock: speech.clock, emit: storeSpeech, heard: storeHeard });
+  const replies = createLiveSpokenHistory({ clock: speech.clock, emit: storeSpeech, heard: storeHeard });
   context.signal.addEventListener('abort', () => { replies.end(); }, { once: true });
   if (context.signal.aborted) replies.end();
   // One stored message per delegation: a second call of the same utterance, or a concurrent one, shares the first write.
   const spoken = new Map<string, Promise<SpokenRequest>>();
-  const storeSpoken = (delegationId: string, text: string): Promise<SpokenRequest> => {
+  const storeSpoken = (epoch: number, delegationId: string, text: string): Promise<SpokenRequest> => {
+    const turnId = liveTurnId(epoch, delegationId);
     const view = context.acceptRequest();
     // When History already takes these words in a message of Dan's, that message is the request: never a second copy.
-    const span = transcript.window(delegationId);
-    const claimed = span && replies.claim(span.from, span.at);
+    const span = wordsIn(epoch).window(delegationId);
+    const claimed = span && replies.claim(epoch, span.from, span.at);
     const pending = (async (): Promise<SpokenRequest> => {
       const held = await claimed?.stored;
       if (claimed && held !== undefined) {
@@ -426,15 +442,15 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         role: 'dan',
         text,
         model: null,
-        sourceItemId: `live-spoken:${createHash('sha256').update(`${context.grant.grantId}:${delegationId}`).digest('hex')}`,
+        sourceItemId: `live-spoken:${createHash('sha256').update(`${context.grant.grantId}:${epoch}:${delegationId}`).digest('hex')}`,
         signal: context.signal,
       });
       if (!message) throw new Error('live_trial_spoken_not_stored');
       context.anchorRequest(message.id, view);
       return { text, messageId: message.id };
     })();
-    spoken.set(delegationId, pending);
-    pending.catch(() => { if (spoken.get(delegationId) === pending) spoken.delete(delegationId); });
+    spoken.set(turnId, pending);
+    pending.catch(() => { if (spoken.get(turnId) === pending) spoken.delete(turnId); });
     return pending;
   };
   // What Dan shares: the model's own observations and any "when X, do Y" he asked for, on one lifecycle with the call. The grant ending
@@ -453,24 +469,28 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     sideTools: epoch => sharedView.sideTools(epoch).map(tool => diagnostics.tool(tool, epoch)),
     // The share record the tools judge by is updated first, so nothing logged can delay a stop or a switch.
     onLifecycle: event => { sharedView.lifecycle(event); replies.lifecycle(event); diagnostics.lifecycle(event); },
-    // Only a dispatched lookup reaches this, with its own identity. The PI turn is keyed as the executor keys it.
-    stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
-      if (tool === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(identity.delegationId ?? identity.callId);
+    // Only a dispatched lookup reaches this, with its own identity and the epoch it was asked in. The PI turn is keyed as the executor
+    // was given it: a model's ask by its turn (above), a typed lookup by its call id.
+    stopRunningWork: (identity, tool, epoch) => {
+      if (tool !== VOICE_TOOL_ASK_JARVIS) return;
+      piTurns.cancel(identity.delegationId === undefined ? identity.callId : liveTurnId(epoch, identity.delegationId));
     },
-    observeProvider: event => { transcript.observe(event); replies.observe(event); diagnostics.provider(event); },
+    observeProvider: (event, epoch) => { wordsIn(epoch).observe(event); replies.observe(event, epoch); diagnostics.provider(event); },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;
-      const stored = spoken.get(delegationId);
+      const turnId = liveTurnId(call.epoch, delegationId);
+      turnEpochs.set(turnId, call.epoch);
+      const stored = spoken.get(turnId);
       let words: SpokenRequest;
       if (stored) words = await stored;
       else {
-        const heard = transcript.read(delegationId);
+        const heard = wordsIn(call.epoch).read(delegationId);
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
-        words = await storeSpoken(delegationId, heard.text);
+        words = await storeSpoken(call.epoch, delegationId, heard.text);
       }
       // The origin is the one the host verified at the first offer (`windowsOrigin` getter), re-read per request so a revoked tab grant
       // is gone; none when the offer named none, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
@@ -478,7 +498,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       return {
         kind: 'final',
         words: {
-          turnId: `live-turn:${delegationId}`, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
+          turnId, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
           ...(windowsOrigin ? { windowsOrigin } : {}),
         },
       };
