@@ -673,15 +673,23 @@ public sealed class WindowSwitcherTests
         Assert.Equal([own], _desktop.CloseRequests);
     }
 
+    private const string CodexId = "OpenAI.Codex_2p2nqsd0c76g0!App";
+
     [Fact]
     public async Task Codex_NeverMeansAnotherAppThatOnlyLooksLikeIt()
     {
         static IReadOnlyList<InstalledApp> Find(string wanted, string name) =>
-            InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(name, $"{name}_x!App", true)]);
+            InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(name, CodexId, true)]);
 
-        // A shortcut or listed program of that name is not the desktop app's package.
-        Assert.Empty(InstalledAppMatcher.FindBestMatches("Codex",
-            [new("Codex", "Codex.lnk"), new("OpenAI Codex", @"C:\Tools\codex.exe", true)]));
+        // Only OpenAI's Codex packages are the desktop app: a shortcut, a listed program or another publisher's
+        // package of that name is not, however it is asked for.
+        foreach (var wanted in new[] { "Codex", "OpenAI Codex", "Codex application" })
+            foreach (var other in new InstalledApp[]
+            {
+                new("Codex", "OtherPublisher.App_xyz!App", true), new("Codex", "Codex.lnk"),
+                new("OpenAI Codex", @"C:\Tools\codex.exe", true),
+            })
+                Assert.Empty(InstalledAppMatcher.FindBestMatches(wanted, [other]));
 
         foreach (var (wanted, other) in new[]
         {
@@ -733,14 +741,27 @@ public sealed class WindowSwitcherTests
     [Fact]
     public void Codex_IsPreferredOverItsChannelsAndItsLookAlikes()
     {
-        InstalledApp stable = new("Codex", "OpenAI.Codex_x!App", true);
+        InstalledApp stable = new("Codex", CodexId, true);
         InstalledApp[] installed =
         [
             new("Visual Studio Code", "Code.lnk"), new("Codex CLI", "Cli.lnk"),
-            new("Codex (Beta)", "OpenAI.CodexBeta_x!App", true), stable,
+            new("Codex (Beta)", "OpenAI.CodexBeta_2p2nqsd0c76g0!App", true), stable,
         ];
         foreach (var wanted in new[] { "Codex", "Codex app", "OpenAI Codex" })
             Assert.Equal(stable, Assert.Single(InstalledAppMatcher.FindBestMatches(wanted, installed)));
+    }
+
+    [Fact]
+    public async Task OpenApp_ForCodex_TakesOnlyItsPackagesWindow()
+    {
+        // Another app's window in Windows' frame host, titled like Codex.
+        _desktop.Add(2, "Codex", "applicationframehost");
+
+        var opened = await OpenApp(new InstalledApp("Codex", CodexId, true),
+            () => _desktop.After(900, () => _desktop.Add(3, "ChatGPT", "chatgpt", appId: CodexId)));
+
+        Assert.True(opened.InFront);
+        Assert.Equal([3], _desktop.Activations);
     }
 
     [Fact]

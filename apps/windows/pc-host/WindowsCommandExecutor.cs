@@ -409,7 +409,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                     !window.AppId.Contains('!') && InstalledAppMatcher.IsProcessOf(process, wanted));
         }
 
-        bool Hosted(DesktopWindow window) => app.IsPackaged && window.ProcessName == "applicationframehost" &&
+        // Codex draws its own windows, so one the frame host titles "Codex" is another app's.
+        bool Hosted(DesktopWindow window) => app.IsPackaged && !InstalledAppMatcher.IsCodexPackage(app.Target) &&
+            window.ProcessName == "applicationframehost" &&
             (window.Title.Equals(name, StringComparison.OrdinalIgnoreCase) ||
                 new[] { " - ", " – ", " — ", " | " }.Any(separator =>
                     window.Title.EndsWith(separator + name, StringComparison.OrdinalIgnoreCase)));

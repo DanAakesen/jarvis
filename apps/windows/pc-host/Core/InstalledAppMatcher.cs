@@ -15,6 +15,15 @@ public static class InstalledAppMatcher
     private static readonly Regex CodexApp = new(
         @"^(?:openai )?codex(?: \((?:beta|preview)\))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    // OpenAI's Codex and Codex Beta. Another publisher's package, or another app in these, is not the desktop app.
+    private static readonly HashSet<string> CodexPackages = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "OpenAI.Codex_2p2nqsd0c76g0!App",
+        "OpenAI.CodexBeta_2p2nqsd0c76g0!App",
+    };
+
+    public static bool IsCodexPackage(string target) => CodexPackages.Contains(target);
+
     public static IReadOnlyList<InstalledApp> FindBestMatches(string requestedName, IEnumerable<InstalledApp> apps)
     {
         if (Normalize(requestedName).Length == 0) return [];
@@ -22,8 +31,8 @@ public static class InstalledAppMatcher
         var qualifiers = Regex.Matches(requestedName, @"\(([^()]*)\)")
             .Select(match => Normalize(match.Groups[1].Value)).ToList();
 
-        // "Codex" means the desktop app alone, which is a Windows package: "Code", "Codex CLI" or a shortcut of
-        // the same name never stands in for it.
+        // "Codex" means the desktop app alone: "Code", "Codex CLI" or a shortcut of the same name never stands
+        // in for it. The backend trusts an opened app's name, so no request may return another app under it.
         var words = Words(requestedName.ToLowerInvariant()).Where(word => word.Length > 0).ToArray();
         var codex = words.Except(["the", "openai", "desktop", "app", "beta", "preview"]).SequenceEqual(["codex"]);
         if (codex)
@@ -35,7 +44,7 @@ public static class InstalledAppMatcher
 
         var scored = apps
             .Where(app => !string.IsNullOrWhiteSpace(app.Name) && !IsEdge(app))
-            .Where(app => !codex || app.IsPackaged && app.Target.Contains('!') && CodexApp.IsMatch(app.Name))
+            .Where(app => CodexApp.IsMatch(app.Name) ? app.IsPackaged && IsCodexPackage(app.Target) : !codex)
             .Where(app => qualifiers.All(Normalize(app.Name).Contains))
             .GroupBy(app => Normalize(app.Name), StringComparer.Ordinal)
             .Select(group => (App: group.First(), Score: Score(requestedName, group.First().Name)))
