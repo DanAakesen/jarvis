@@ -22,6 +22,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // A running VS Code answers sooner than a cold start, and needs a moment to raise the right window itself.
     private static readonly TimeSpan EditorTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan EditorSettle = TimeSpan.FromMilliseconds(1500);
+    private static readonly HashSet<string> Browsers =
+        new(["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"], StringComparer.OrdinalIgnoreCase);
     private readonly UiAutomationExecutor _uiAutomation = new(new WindowsUiAutomationProvider());
     private readonly WindowCaptureExecutor _windowCapture;
     private readonly KeyboardExecutor _keyboard;
@@ -360,9 +362,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return suffix > 0 ? app.Name[..suffix] : app.Name;
     }
 
-    // The app's own process (name or packaged app id) identifies its window. A title never does on its own: an
-    // Explorer folder or an editor can be titled anything. It counts only inside the process that shows the app's
-    // windows for it: Windows' frame host for a packaged app, the browser for an installed web app.
+    // "chrome" for chrome.exe and for chrome_proxy.exe, which starts its web apps.
+    private static string Engine(string executable) => executable.EndsWith("proxy", StringComparison.Ordinal)
+        ? executable[..^"proxy".Length]
+        : executable;
+
+    // The app's own process or app id identifies its window. A title never does on its own: an Explorer folder,
+    // an editor or a browser window can be titled anything. It counts only inside Windows' frame host, which
+    // shows a packaged app's windows for it.
     internal static Func<DesktopWindow, bool> WindowsOf(InstalledApp app)
     {
         var name = BaseName(app);
@@ -372,22 +379,23 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             ? string.Empty
             : InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(app.ExecutablePath ?? app.Target));
         if (executable == "update") executable = string.Empty;
-        var host = app.IsPackaged ? "applicationframehost" : executable switch
-        {
-            "chromeproxy" => "chrome",
-            "msedgeproxy" => "msedge",
-            _ => null,
-        };
+        // Web app and profile shortcuts share the browser's executable, so it identifies only the browser itself.
+        if (Browsers.Contains(Engine(executable)) && !InstalledAppMatcher.IsProcessOf(Engine(executable), wanted))
+            executable = string.Empty;
+        // The id a browser puts on all its ordinary windows ("Chrome") names no web app.
+        var appId = app.IsPackaged ? app.Target : app.AppUserModelId;
+        if (appId is not null && Browsers.Contains(appId)) appId = null;
 
         bool Own(DesktopWindow window)
         {
-            if (app.IsPackaged && window.AppId.Equals(app.Target, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!string.IsNullOrEmpty(appId) && window.AppId.Equals(appId, StringComparison.OrdinalIgnoreCase))
+                return true;
             var process = InstalledAppMatcher.Normalize(window.ProcessName);
             return process.Length > 0 && (process == executable || InstalledAppMatcher.IsProcessOf(process, wanted) ||
                 wanted.Length >= 5 && process.EndsWith(wanted, StringComparison.Ordinal));
         }
 
-        bool Hosted(DesktopWindow window) => window.ProcessName == host &&
+        bool Hosted(DesktopWindow window) => app.IsPackaged && window.ProcessName == "applicationframehost" &&
             (window.Title.Equals(name, StringComparison.OrdinalIgnoreCase) ||
                 new[] { " - ", " – ", " — ", " | " }.Any(separator =>
                     window.Title.EndsWith(separator + name, StringComparison.OrdinalIgnoreCase)));
@@ -503,8 +511,10 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             var (name, started) = ReadProcess(processId);
             _processes[processId] = process = (name, started, ReadAppId(processId));
         }
+        // A browser's web app windows share one process and differ only in the id each window declares.
+        var windowAppId = Browsers.Contains(process.Name) ? WindowsAppIdentity.OfWindow(handle) : string.Empty;
         return new DesktopWindow(new WindowIdentity(handle, processId, process.Started), title, process.Name,
-            process.AppId);
+            windowAppId.Length > 0 ? windowAppId : process.AppId);
     }
 
     // The id of a packaged app's process; empty for every other process.
@@ -649,7 +659,10 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                         if (string.IsNullOrWhiteSpace(target)) continue;
                         var name = Path.GetFileNameWithoutExtension(shortcut);
                         if (name.Length > 128) name = name[..128];
-                        apps.Add(new InstalledApp(name, shortcut, ExecutablePath: target));
+                        var throughBrowser = Browsers.Contains(Engine(
+                            InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(target))));
+                        apps.Add(new InstalledApp(name, shortcut, ExecutablePath: target,
+                            AppUserModelId: throughBrowser ? WindowsAppIdentity.OfShortcut(shortcut) : null));
                     }
                     if (depth < 6)
                     {

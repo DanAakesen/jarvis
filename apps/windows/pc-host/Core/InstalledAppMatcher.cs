@@ -4,7 +4,8 @@ public sealed record InstalledApp(
     string Name,
     string Target,
     bool IsPackaged = false,
-    string? ExecutablePath = null);
+    string? ExecutablePath = null,
+    string? AppUserModelId = null);
 
 public static class InstalledAppMatcher
 {

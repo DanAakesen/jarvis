@@ -233,15 +233,13 @@ public sealed class WindowSwitcherTests
         var word = WindowsCommandExecutor.WindowsOf(new InstalledApp("Word", @"C:\Office\WINWORD.EXE"));
         var codex = WindowsCommandExecutor.WindowsOf(new InstalledApp("Codex", "OpenAI.Codex_x!App", true));
         var calculator = WindowsCommandExecutor.WindowsOf(Calculator);
-        var music = WindowsCommandExecutor.WindowsOf(new InstalledApp("Music", @"C:\Chrome\chrome_proxy.exe"));
         DesktopWindow Window(string title, string process, string appId = "") => new(default, title, process, appId);
 
         Assert.True(notepad(Window("Draft", "notepad")));
         Assert.True(word(Window("Budget - Word", "winword")));
         Assert.True(codex(Window("New chat", "renderer", "openai.codex_x!app")));
-        // A title counts only inside the process that shows this kind of app's windows.
+        // A title counts only inside the frame host that shows a packaged app's windows.
         Assert.True(calculator(Window("Calculator", "applicationframehost")));
-        Assert.True(music(Window("Music", "chrome")));
 
         Assert.False(codex(Window("B - Codex", "renderer", "Other_y!App")));
         Assert.False(codex(Window("Codex", "explorer")));
@@ -251,7 +249,58 @@ public sealed class WindowSwitcherTests
         Assert.False(calculator(Window("Calculator", "explorer")));
         Assert.False(notepad(Window("Untitled - Notepad", "applicationframehost")));
         Assert.False(notepad(Window("Notepad", "chrome")));
-        Assert.False(music(Window("Music - Google Chrome", "chrome")));
+    }
+
+    private static readonly InstalledApp Music = new("Music", "Music.lnk",
+        ExecutablePath: @"C:\Chrome\chrome_proxy.exe", AppUserModelId: "Chrome._crx_music");
+
+    [Fact]
+    public void OpenApp_TellsBrowserAppsAndProfilesApartByTheirIdNotTheirTitle()
+    {
+        Func<DesktopWindow, bool> Shortcut(string name, string executable, string? id) =>
+            WindowsCommandExecutor.WindowsOf(new(name, $"{name}.lnk",
+                ExecutablePath: $@"C:\Browser\{executable}", AppUserModelId: id));
+        var music = WindowsCommandExecutor.WindowsOf(Music);
+        // The same web app as the Start menu's app list reports it.
+        var listed = WindowsCommandExecutor.WindowsOf(new("Music", "Chrome._crx_music", true));
+        var chrome = Shortcut("Google Chrome", "chrome.exe", "Chrome");
+        var beta = Shortcut("Google Chrome Beta", "chrome.exe", "ChromeBeta");
+        DesktopWindow Window(string title, string appId) => new(default, title, "chrome", appId);
+
+        Assert.True(music(Window("Now playing", "Chrome._crx_music")));
+        Assert.True(listed(Window("Now playing", "Chrome._crx_music")));
+        Assert.True(chrome(Window("Inbox - Google Chrome", "Chrome")));
+        Assert.True(beta(Window("Inbox - Google Chrome", "ChromeBeta")));
+        Assert.False(beta(Window("Inbox - Google Chrome", "Chrome")));
+
+        // No id, the browser's own id and a copied browser shortcut prove nothing about a web app.
+        foreach (var app in new[]
+        {
+            music, listed, Shortcut("Music", "chrome_proxy.exe", null), Shortcut("Music", "chrome.exe", ""),
+            Shortcut("Music", "chrome.exe", "Chrome"), Shortcut("Music", "msedge_proxy.exe", "MSEdge"),
+            WindowsCommandExecutor.WindowsOf(new("Music", "Chrome", true)),
+        })
+        {
+            Assert.False(app(Window("Music", "Chrome")));
+            Assert.False(app(Window("Music", "")));
+            Assert.False(app(Window("Lofi - Music", "Chrome._crx_videos")));
+        }
+    }
+
+    [Fact]
+    public async Task OpenApp_LeavesAWebAppUnverifiedUntilItsOwnWindowShows()
+    {
+        var named = _desktop.Add(2, "Music", "chrome", appId: "Chrome");
+
+        var missed = await OpenApp(Music, () => _desktop.After(100, () => _desktop.Foreground = named));
+
+        Assert.Equal(default, missed);
+        Assert.Empty(_desktop.Activations);
+
+        var opened = await OpenApp(Music, () =>
+            _desktop.After(900, () => _desktop.Add(3, "Now playing", "chrome", appId: "Chrome._crx_music")));
+        Assert.True(opened.InFront);
+        Assert.Equal([3], _desktop.Activations);
     }
 
     [Fact]
@@ -394,11 +443,35 @@ public sealed class WindowSwitcherTests
         Assert.Empty(_desktop.CloseRequests);
     }
 
+    [Fact]
+    public async Task CloseApp_NeverTakesAnOrdinaryBrowserWindowForAWebApp()
+    {
+        InstalledApp[] installed =
+        [
+            Music,
+            new("Notes", "Notes.lnk", ExecutablePath: @"C:\Chrome\chrome.exe"),
+        ];
+        // A window the user named, another web app's page and an ordinary window.
+        _desktop.Add(2, "Music", "chrome", appId: "Chrome");
+        _desktop.Add(3, "Lofi - Music", "chrome", appId: "Chrome._crx_videos");
+        _desktop.Add(4, "Inbox - Google Chrome", "chrome", appId: "Chrome");
+
+        foreach (var app in new[] { "Music", "Notes" })
+            Assert.Equal("not_found",
+                (await Assert.ThrowsAsync<CommandRefusedException>(() => Close(app, installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var music = _desktop.Add(5, "Now playing", "chrome", appId: "Chrome._crx_music");
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Music", installed: installed));
+        Assert.Equal([music], _desktop.CloseRequests);
+    }
+
     private static readonly InstalledApp Calculator = new("Calculator", "Microsoft.WindowsCalculator_x!App", true);
 
-    private async Task<string> Close(string app, CancellationToken cancellationToken = default) =>
+    private async Task<string> Close(
+        string app, CancellationToken cancellationToken = default, InstalledApp[]? installed = null) =>
         JsonSerializer.Serialize(await new WindowsCommandExecutor(null, null, _desktop,
-            () => [new("Word", @"C:\Office\WINWORD.EXE"), Calculator]).ExecuteAsync(
+            () => installed ?? [new("Word", @"C:\Office\WINWORD.EXE"), Calculator]).ExecuteAsync(
             new BridgeCommand("1", "command", "close_app", JsonSerializer.SerializeToElement(new { app })),
             cancellationToken));
 
@@ -760,7 +833,10 @@ public sealed class WindowSwitcherTests
     }
 
     private Task<SwitchResult> OpenApp(string name, string target, Action launch) =>
-        _switcher.OpenAppAsync(WindowsCommandExecutor.WindowsOf(new InstalledApp(name, target)), () =>
+        OpenApp(new InstalledApp(name, target), launch);
+
+    private Task<SwitchResult> OpenApp(InstalledApp app, Action launch) =>
+        _switcher.OpenAppAsync(WindowsCommandExecutor.WindowsOf(app), () =>
         {
             launch();
             return Task.CompletedTask;
@@ -790,10 +866,10 @@ public sealed class WindowSwitcherTests
         public Func<IntPtr, bool>? CloseRequested { get; set; }
         public List<IntPtr> CloseRequests { get; } = [];
 
-        public IntPtr Add(int number, string title, string process, uint? processId = null)
+        public IntPtr Add(int number, string title, string process, uint? processId = null, string appId = "")
         {
             var handle = (IntPtr)number;
-            _windows[handle] = new(new WindowIdentity(handle, processId ?? (uint)number, 1), title, process);
+            _windows[handle] = new(new WindowIdentity(handle, processId ?? (uint)number, 1), title, process, appId);
             if (!_order.Contains(handle)) _order.Add(handle);
             return handle;
         }
