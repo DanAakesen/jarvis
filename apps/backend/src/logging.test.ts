@@ -907,6 +907,8 @@ describe('structured log export', () => {
     ['voice.live_entry.typed_refused', { outcome: 'conflict', reason: 'conversation' }],
     ['voice.live_entry.typed_answer', { outcome: 'existing' }],
     ['voice.live_entry.device_stop', { outcome: 'recorded' }],
+    ['voice.live_entry.device_stop_not_sent', { failure: 'TypeError' }],
+    ['voice.live_entry.typed_picture', { outcome: 'image_accepted', captionMs: 420 }],
     ['voice.live_entry.typed_stop', { outcome: 'refused', why: 'unknown_turn' }],
     ['voice.live_entry.typed_handoff', { outcome: 'refused', reason: 'invalid_request', epoch: 2 }],
     ['voice.live_entry.typed_handoff', { outcome: 'not_delivered', why: 'session_changed', epoch: 1 }],
