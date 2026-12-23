@@ -1362,6 +1362,42 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(pc.inputs()).toBe(proceeds ? 2 : 1);
   });
 
+  it.each<[string, string, (front: Front) => void, boolean]>([
+    ['still in front', 'Notes', () => {}, true],
+    ['now marked unsaved', 'Notes', (front) => { front.title = '● Notes'; }, true],
+    ['replaced by another under its title', 'Notes', (front) => { front.windowId = randomUUID(); }, false],
+    ['with a blank title', '', () => {}, false],
+    ['named only by an unsaved mark', '*', (front) => { front.title = '●'; }, false],
+  ])('once a later request has had the PC, clicks in the window it bound: %s', async (_case, title, change, proceeds) => {
+    const pc = scripted('click', 'done');
+    Object.assign(pc.front, { windowId: randomUUID(), title });
+    await pc.named();
+    let overtaken = false;
+    pc.after.decide = () => {
+      if (overtaken) return;
+      overtaken = true;
+      change(pc.front);
+    };
+    const run = pcTurn.run({ overtaken: () => overtaken }, pc.run);
+
+    if (proceeds) expect(await run).toMatchObject({ status: 'completed' });
+    else expect((await rejection(run)).message).toContain('nothing was clicked or typed');
+    expect(pc.inputs()).toBe(proceeds ? 1 : 0);
+  });
+
+  it('takes a document without a name for no proof in a follow-up', async () => {
+    const pc = scripted('click', 'done', 'click', 'done');
+    const windowId = randomUUID();
+    Object.assign(pc.front, { windowId, title: '*' });
+    await pc.named();
+    const used: PcWindowUse = {};
+    await pcUsedWindow.run(used, pc.run);
+
+    const followUp = pcTurn.run({ target: { windowId, document: used.document!, carried: true } }, pc.run);
+    expect((await rejection(followUp)).message).toContain('another tab or document');
+    expect(pc.inputs()).toBe(1);
+  });
+
   it('keeps a retry of the same request off the tab that took the front', async () => {
     const pc = scripted('click', 'done', 'click', 'done');
     Object.assign(pc.front, { application: 'chrome', windowId: randomUUID() });

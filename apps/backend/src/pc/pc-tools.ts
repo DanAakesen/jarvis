@@ -1225,7 +1225,9 @@ function guardedPcActBridge(
     const showing = 'tabId' in expected
       ? application === 'chrome' && shown !== undefined && shown.alone &&
         shown.id === expected.tabId && (expected.url === undefined || shown.url === expected.url)
-      : 'title' in expected && documentTitle((await activeWindow(signal)).title) === expected.title;
+      // A blank or marker-only title names no document, so it proves none.
+      : 'title' in expected && expected.title !== '' &&
+        documentTitle((await activeWindow(signal)).title) === expected.title;
     if (!showing) throw new ToolRefusal(documentMoved);
   };
   const tabDocument = (): PcDocument | undefined =>
@@ -1247,9 +1249,11 @@ function guardedPcActBridge(
     if (sent && strict() && (!evidence || evidence !== sent.evidence))
       throw new ToolRefusal(inChrome ? unprovenTab : unprovenWindow);
     // The front window this run bound may still take input after a later request, while it shows the same thing.
-    if (!isPinned(target) && isOvertaken() &&
-        (!windowId || documentTitle((await activeWindow(signal)).title) !== boundTitle))
-      throw new ToolRefusal(sent ? overtakenRun : overtakenRequest);
+    if (!isPinned(target) && isOvertaken()) {
+      const front = boundTitle ? await activeWindow(signal) : undefined;
+      if (!front || front.windowId !== windowId || documentTitle(front.title) !== boundTitle)
+        throw new ToolRefusal(sent ? overtakenRun : overtakenRequest);
+    }
     signal.throwIfAborted();
     try {
       const result = await pc.execute(command, signal, logger);
