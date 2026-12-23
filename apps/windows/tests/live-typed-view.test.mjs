@@ -6,6 +6,8 @@ import { registerLiveTrial } from "../electron/live-trial-main.mjs";
 import { createLiveVoice } from "../shared/live-voice.mjs";
 import { voiceKeeper } from "../shared/voice-presses.mjs";
 import { refusals } from "../shared/voice-text-wire.mjs";
+import { liveTypes } from "../shared/live-wire.mjs";
+import { currentFeed, publishFeed, watchFeeds } from "../src/chat/live-video.ts";
 
 // Upper case on purpose: the upload and the message must repeat the id exactly.
 const id = "0F9C2B7A-1111-4222-8333-AABBCCDDEEFF";
@@ -18,14 +20,14 @@ const stamped = (type, epoch, fields) => ({ type, jarvisSessionId: "42", grantId
 
 async function typedCall({ acceptsVisualFrame = true, frames = answer } = {}) {
   const sent = [], uploads = [], timers = [], events = [];
-  let listeners, conversation = 41, epoch = 0;
+  let listeners, listener, conversation = 41, epoch = 0;
   const connect = () => {
     const on = listeners = {};
     return { readyState: 1, addEventListener: (type, listener) => { on[type] = listener; }, send: data => sent.push(JSON.parse(data)), close() {} };
   };
   const transport = createLiveTransport({
     origin: "https://jarvis.invalid", owner: async () => ({ token: "t", ownerId: "o" }), connect,
-    emit: event => events.push(event),
+    emit: event => { events.push(event); listener?.(event); },
     frames: async (body, signal) => { uploads.push({ body, signal }); return frames(body, signal); },
     receiptWait: 111, after: (ms, run) => { timers.push({ ms, run }); return () => {}; },
   });
@@ -64,8 +66,118 @@ async function typedCall({ acceptsVisualFrame = true, frames = answer } = {}) {
   const reconnect = async () => { listeners.close({ code: 1006 }); await join(); };
   const receipt = (status, extra) => say({ type: "jarvis.voice.input_text.receipt", clientMessageId: id, status, ...extra });
   const late = () => events.filter(event => event.type === "jarvis.voice.input_text.late");
-  return { transport, uploads, typed, lapse, waits, lapseUpload, say, ready, bind, shared, view: sample, reconnect, receipt, late };
+  /** Hands the page everything main told it, past and future. */
+  const listen = run => { listener = run; events.forEach(run); };
+  let answered = 0;
+  /** The host applies every share control it has not answered yet. */
+  function applyShares() {
+    const controls = sent.filter(frame => frame.type === liveTypes.share);
+    for (const frame of controls.slice(answered)) say(stamped(liveTypes.controlResult, epoch, { jarvisSessionId: String(conversation), for: liveTypes.share, requestId: frame.requestId, result: { status: "applied" } }));
+    answered = controls.length;
+  }
+  const shares = () => sent.filter(frame => frame.type === liveTypes.share).map(frame => frame.state);
+  return { transport, uploads, typed, lapse, waits, lapseUpload, say, ready, bind, shared, view: sample, reconnect, receipt, late, listen, applyShares, shares };
 }
+
+/** The page's controller and its real feed registry on top of main's transport, sharing a screen Dan chose before the press. */
+async function pageCall({ connecting = () => {} } = {}) {
+  const call = await typedCall();
+  const owner = {};
+  let selected;
+  const choose = () => {
+    const feed = selected = { source: "screen", label: "Shared window", stream: { getVideoTracks: () => [{ readyState: "live" }] }, stop: () => { if (selected === feed) stopPreview(); } };
+    publishFeed(owner, feed);
+  };
+  const stopPreview = () => { selected = undefined; publishFeed(owner, null); };
+  choose();
+  const control = createLiveVoice({
+    live: {
+      providePeer() {},
+      start: async () => { connecting({ choose, stopPreview }); return { status: "started", mode: "live", video: true, share: "screen", reserved: ["camera", "screen"] }; },
+      share: (source, state) => call.transport.share(source, state),
+      sendText: (...args) => call.transport.sendText(...args),
+      state: async () => ({ mode: "idle" }),
+      stop: async () => {},
+      settleFromHistory: async () => ({ verdicts: [], answers: [] }),
+    },
+    prepareMicrophone: async () => null,
+    openMicrophone: async () => ({ getTracks: () => [] }),
+    createPeer: () => ({ close() {}, offeredVideo: () => true, stopVideo() {}, attachVideo: async () => {} }),
+    video: { current: currentFeed },
+    callbacks: { patch() {}, status() {}, error() {}, ended() {} },
+  });
+  const unwatch = watchFeeds(event => { if (event.type === "gone") control.videoEnded(event.feed); else void control.startVideo(event.feed); });
+  assert.equal(await control.start(), "live");
+  call.listen(event => control.receive(event));
+  const press = () => control.sendText(id, "What is this?", () => ({ source: currentFeed().source, frame: view.frame }));
+  /** Send is refused, so the draft stays, and nothing of the message or its picture has left. */
+  const held = async when => {
+    const pressed = press();
+    await tick();
+    assert.deepEqual([call.typed(), call.uploads], [[], []], when);
+    assert.deepEqual(await pressed, { status: "refused", message: refusals.view }, when);
+  };
+  const confirmed = async shareId => {
+    const pressed = press();
+    await tick();
+    assert.deepEqual(call.uploads.map(upload => upload.body.liveShareId), [shareId]);
+    assert.equal(call.typed()[0].visual.frameId, frameId);
+    call.receipt("accepted", { messageId: "9" });
+    assert.deepEqual(await pressed, { status: "accepted", messageId: "9" });
+  };
+  const end = () => { unwatch(); control.dispose(); stopPreview(); };
+  return { ...call, control, choose, stopPreview, held, confirmed, end };
+}
+
+test("Choosing again before the host answered the last choice keeps the draft until the new share is bound, then sends under its handle", async () => {
+  const page = await pageCall();
+  try {
+    const stopping = page.control.stopVideo();
+    page.applyShares();
+    await stopping;
+    page.choose();
+    await page.held("the choice is still being asked for");
+    page.stopPreview();
+    page.choose();
+    await page.held("a new preview shows while the dropped choice is unanswered");
+    page.applyShares();
+    await tick();
+    assert.deepEqual(page.shares(), ["stopped", "started", "stopped", "started"]);
+    await page.held("the new choice is not confirmed yet");
+    page.bind("share-screen-000003");
+    page.applyShares();
+    await tick();
+    await page.confirmed("share-screen-000003");
+  } finally { page.end(); }
+});
+
+test("A new preview stopped again before its turn is never asked for", async () => {
+  const page = await pageCall();
+  try {
+    const stopping = page.control.stopVideo();
+    page.applyShares();
+    await stopping;
+    page.choose();
+    page.stopPreview();
+    page.choose();
+    page.stopPreview();
+    page.applyShares();
+    await tick();
+    assert.deepEqual(page.shares(), ["stopped", "started", "stopped"]);
+  } finally { page.end(); }
+});
+
+test("A preview replaced while the call was connecting is shared as the new choice, never sent as the old one", async () => {
+  const page = await pageCall({ connecting: ({ choose, stopPreview }) => { stopPreview(); choose(); } });
+  try {
+    assert.deepEqual(page.shares(), ["stopped", "started"]);
+    await page.held("the new choice is not confirmed yet");
+    page.bind("share-screen-000002");
+    page.applyShares();
+    await tick();
+    await page.confirmed("share-screen-000002");
+  } finally { page.end(); }
+});
 
 test("A server that does not take a view gets the plain message and no upload", async () => {
   const call = await typedCall({ acceptsVisualFrame: false });

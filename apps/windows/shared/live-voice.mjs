@@ -298,7 +298,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       const attempt = mine.starting;
       mine.starting = null;
       attempt.ended = true;
-      try { attempt.feed.stop(); } catch { /* the page's feed is gone already */ }
+      for (const feed of [attempt.feed, attempt.next]) try { feed?.stop(); } catch { /* the page's feed is gone already */ }
     }
     releaseFeed(mine);
     try { mine.peer?.close(); } catch { /* the device is gone already */ }
@@ -434,6 +434,8 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         mine.reserved = reservedBy(result);
         shareBegan(mine, result, picture);
         publishShare(mine);
+        // The offered feed may have ended while the call was connecting, before anything could report it.
+        if (mine.share?.state === "running" && video?.current() !== mine.feed) void stopVideo();
         // A feed Dan selected while the call was connecting missed the offer: on a call that reserved video it is his choice now, and goes through the same mid-call path.
         const later = video?.current();
         if (later && later !== picture && mine.reserved.size > 0) void startVideo(later);
@@ -531,6 +533,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   function videoEnded(feed) {
     const mine = run;
     if (mine?.starting?.feed === feed) mine.starting.ended = true;
+    if (mine?.starting && mine.starting.next === feed) mine.starting.next = undefined;
     if (mine?.share?.state === "running" && mine.feed === feed) void stopVideo();
   }
 
@@ -542,7 +545,9 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   async function startVideo(feed) {
     const mine = run;
     const source = feed?.source;
-    if (!mine?.live || mine.starting || (source !== "camera" && source !== "screen")) return;
+    if (!mine?.live || (source !== "camera" && source !== "screen")) return;
+    // Chosen while the host still owes its answer about a choice Dan already stopped: it is asked for next, after that one is told `stopped`.
+    if (mine.starting) { if (mine.starting.ended) mine.starting.next = feed; return; }
     const share = mine.share;
     if (share?.state === "running" || share?.state === "revoked") return;
     const drop = () => { try { feed.stop(); } catch { /* gone already */ } };
@@ -556,10 +561,11 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     if (mine.peer.videoRefused?.()) { drop(); say(mine, liveMessages.videoNotTaken); return; }
     const attempt = mine.starting = { feed, ended: false };
     const finish = () => { if (mine.starting === attempt) mine.starting = null; };
+    const startNext = () => { if (attempt.next) void startVideo(attempt.next); };
     let result;
     try { result = await live.share(source, "started"); } catch { result = { status: "unconfirmed", reason: "send_failed" }; }
     if (run !== mine) { drop(); return; }
-    if (attempt.ended || mine.revoked.has(source)) { finish(); drop(); if (result?.status === "applied") tellStopped(mine, source); return; }
+    if (attempt.ended || mine.revoked.has(source)) { finish(); drop(); if (result?.status === "applied") tellStopped(mine, source); startNext(); return; }
     if (result?.status !== "applied") { finish(); drop(); say(mine, liveMessages.videoRefused); return; }
     let attached = true;
     try { await mine.peer.attachVideo(feed.stream); } catch { attached = false; }
@@ -570,6 +576,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       drop();
       tellStopped(mine, source);
       if (!attached && !attempt.ended && !mine.revoked.has(source)) say(mine, liveMessages.videoResume);
+      startNext();
       return;
     }
     finish();
@@ -713,7 +720,8 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     let view;
     // A share still being started has no view to take yet, and the words alone would be answered without the view Dan is choosing.
     const starting = mine.starting;
-    if (look && mine.looks && starting && !starting.ended && !mine.revoked.has(starting.feed.source)) return refused(refusals.view);
+    const pending = starting && (starting.ended ? starting.next : starting.feed);
+    if (look && mine.looks && pending && !mine.revoked.has(pending.source)) return refused(refusals.view);
     if (look && mine.looks && mine.share?.state === "running") {
       // The preview must be of the very feed this call is sending: a sharing call never sends a message without it unsaid.
       try { if (video?.current() === mine.feed) view = look(); } catch { /* refused below */ }
