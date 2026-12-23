@@ -6593,6 +6593,38 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['Delete my mail.', 'What is on my calendar?', 'And tomorrow?']);
   });
 
+  it('takes what a replaced session sends again once, its late words too, and the same words in the new session as new', async () => {
+    const call = await startTrialCall();
+    const { service, store, provider, device, sessionId } = call;
+    const first = speaker(service, sessionId);
+    const exchange = (live: ReturnType<typeof speaker>) => {
+      live.dan('Do not send it.', 30_000);
+      live.jarvis('Okay.', 31_000);
+    };
+    exchange(first);
+    await quiet(200);
+    const second = await offerAgain(call);
+    // The replaced session sends both again, then words it had not sent before, twice.
+    exchange(first);
+    for (let delivery = 0; delivery < 2; delivery += 1) {
+      first.dan('Or call.', 33_000);
+      first.jarvis('Sure.', 35_000);
+    }
+    // The same words at the same times are said again in the new session.
+    exchange(second);
+    await quiet(200);
+    // A typed message has everything said so far saved ahead of it.
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 1, 'the follow-up');
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Do not send it.', 'jarvis: Okay.',
+      'dan: Or call.', 'jarvis: Sure.',
+      'dan: Do not send it.', 'jarvis: Okay.',
+      'dan: And tomorrow?',
+    ]);
+  });
+
   it('never takes the place in time a replaced session gave a delegation id for the new session\'s own', async () => {
     const call = await startTrialCall();
     const { service, store, provider, sessionId } = call;
