@@ -16,6 +16,7 @@
 // Nothing here is a provider command. A client frame is one of: `jarvis.live.offer {sdp}` (and `share`, the one video source Dan explicitly shares, only when the entry advertised it in `shares` and the SDP has an active video section;
 // and, only when the entry frame advertised `windowsContext: true` (b871710ab) and `windowsUnshare: true` (d6ba0e83d), whatever `share` says, and Dan shared a tab, the Windows `windowsOrigin` and `windowsTabGrant`: `offerContext`),
 // `jarvis.live.windows.unshare {requestId?}` (Dan stopped sharing: it names no grant, session or epoch, `unshareFrame`),
+// `jarvis.live.windows.context {revision, windowsOrigin}` (Dan moved to another surface or tab: the origin only, `windowsContextFrame`),
 // `jarvis.live.end`, a stamped control
 // (`stop`, `share`, `hangup`: the grant, session and epoch of the latest `ready`) or a typed frame. Every decoder returns a fresh object holding only
 // the fields it knows, or null; nothing is repaired. The renderer never sees a grant or an epoch: `publicEvent` is the one way a frame leaves main.
@@ -50,6 +51,8 @@ export const liveTypes = Object.freeze({
   shareRevoke: "jarvis.live.share.revoke",
   windowsUnshare: "jarvis.live.windows.unshare",
   windowsUnshared: "jarvis.live.windows.unshared",
+  windowsContext: "jarvis.live.windows.context",
+  windowsContextResult: "jarvis.live.windows.context.result",
 });
 export const controlTypes = Object.freeze([liveTypes.stop, liveTypes.share, liveTypes.hangup]);
 /** The terminal outcome of a typed lookup whose executor threw, answered `ok:false` or timed out (7ff62c2f3). It says the lookup did not succeed and nothing about an effect. */
@@ -90,11 +93,11 @@ export const lookupEnded = callId => ({ type: "live.work", phase: "ended", callI
  */
 export function validEntry(frame) {
   if (frame?.type !== liveTypes.entry || frame.experimental !== true || frame.scope !== liveScope) return null;
-  for (const flag of [frame.windowsContext, frame.windowsUnshare, frame.reserveVideo]) if (flag !== undefined && typeof flag !== "boolean") return null;
+  for (const flag of [frame.windowsContext, frame.windowsUnshare, frame.windowsContextUpdates, frame.reserveVideo]) if (flag !== undefined && typeof flag !== "boolean") return null;
   const shares = sharesOf(frame.shares);
   if (shares === null) return null;
   return Number.isInteger(frame.maxSdpChars) && frame.maxSdpChars > 0
-    ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true, ...(shares ? { shares } : {}), ...(frame.reserveVideo === true && shares?.length ? { reserveVideo: true } : {}), ...(frame.homeBriefingVersion === 1 ? { homeBriefingVersion: 1 } : {}) }
+    ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true, ...(frame.windowsContextUpdates === true && frame.windowsContext === true ? { windowsContextUpdates: true } : {}), ...(shares ? { shares } : {}), ...(frame.reserveVideo === true && shares?.length ? { reserveVideo: true } : {}), ...(frame.homeBriefingVersion === 1 ? { homeBriefingVersion: 1 } : {}) }
     : null;
 }
 
@@ -302,6 +305,16 @@ export function validUnshared(frame) {
   if (frame?.type !== liveTypes.windowsUnshared || (frame.status !== "ended" && frame.status !== "none")) return null;
   if (frame.requestId !== undefined && !validRequestId(frame.requestId)) return null;
   return { status: frame.status, ...(frame.requestId === undefined ? {} : { requestId: frame.requestId }) };
+}
+
+/** Where Dan is now, during a call: the origin only, never a grant. Only a host whose entry advertised `windowsContextUpdates: true` reads it (an older one ends the entry). Null for anything it would refuse. */
+export function windowsContextFrame(revision, origin) {
+  const named = offerContext({ windowsOrigin: origin });
+  return Number.isSafeInteger(revision) && revision > 0 && named?.windowsOrigin ? { type: liveTypes.windowsContext, revision, windowsOrigin: named.windowsOrigin } : null;
+}
+/** Whether the host took that place. `applied: false` for a verification failure leaves the call with no origin until a later update is taken. */
+export function validContextResult(frame) {
+  return frame?.type === liveTypes.windowsContextResult && Number.isSafeInteger(frame.revision) && typeof frame.applied === "boolean" ? { revision: frame.revision, applied: frame.applied } : null;
 }
 
 /** The one effect that proves a physical Stop, and the one that says it did not happen. Any other string is another valid effect and proves nothing. */

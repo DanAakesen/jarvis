@@ -56,6 +56,8 @@
 //     revoked share back). It resolves only with the host's `jarvis.live.windows.unshared` for that request id (`ended` or `none`), which the host sends only after the app confirmed the revocation; an answer for
 //     another id is dropped. No answer within `controlWait`, a send that throws, or a close while it waits (the host's 1011 for a revocation it could not confirm) ENDS the call as `unshare_failed`: the frame is
 //     never sent twice and nothing is retried, so a share that may still be live is never left running behind a call that looks ordinary. A second unshare while one waits is the first one's answer.
+//   - MOVE: Dan goes to another surface or tab while the call runs. `move(origin)` sends `jarvis.live.windows.context {revision, windowsOrigin}` to a host whose entry advertised `windowsContextUpdates: true`, only for a call bound
+//     with an origin, only when the place differs from the last one sent, and never with a grant. One the host does not take (`applied: false`) leaves the call with no origin, so the next move is sent even for the same place.
 //   - VIDEO (merged host `2b0cd93e3`, reservation: backend `0bd7fdf63`, main `515948461`): an entry that lists `shares` takes Dan's explicit camera or screen on the offer. `offer(sdp, context, share, reserve)` sends `share` only for a listed source and only with an active video section (and the section
 //     only with the `share` or the reservation), so a host that listed none never sees either. An entry that also says `reserveVideo: true` takes `reserveVideo: true` on the offer: the video section is kept with nothing shared and Dan chooses camera or
 //     screen mid-call, the device announcing each `started` itself (a host that did not advertise it never sees the key). A video share is no grant of the browser: the tab's grant travels only with `windowsUnshare` (above), whatever `share` or `reserve` says. `ready` says whether the host negotiated
@@ -65,7 +67,7 @@
 // Nothing here is a provider command, and nothing says the call was heard: no playback or speech frame exists on this wire.
 import { WINDOWS_VOICE_SCOPE_HEADER, connectVoiceWebSocket } from "./voice-transport.mjs";
 import { inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady as validTypedReady, validReceipt, validReplyUnavailable } from "../shared/voice-text-wire.mjs";
-import { briefingNoticeType, contextKey, controlFrame, createMotionLedger, endFrame, executorOf, historyVerdict, liveRoute, liveTypes, lookupEnded, lookupFailed, lookupMessageId, offerFrame, publicEvent, publicResult, stopTargets, unshareFrame, validBriefingNotice, validBroker, validControlResult, validEnded, validEntry, validLiveReady, validRefused, validRequestId, validUnshared, workKey } from "../shared/live-wire.mjs";
+import { briefingNoticeType, contextKey, controlFrame, createMotionLedger, endFrame, executorOf, historyVerdict, liveRoute, liveTypes, lookupEnded, lookupFailed, lookupMessageId, offerFrame, publicEvent, publicResult, stopTargets, unshareFrame, validBriefingNotice, validBroker, validContextResult, validControlResult, validEnded, validEntry, validLiveReady, validRefused, validRequestId, validUnshared, windowsContextFrame, workKey } from "../shared/live-wire.mjs";
 
 export const liveRefusals = Object.freeze({
   signedOut: "Sign in to start Live.",
@@ -83,6 +85,7 @@ export const liveRefusals = Object.freeze({
 const afterTimer = (ms, run) => { const timer = setTimeout(run, ms); return () => clearTimeout(timer); };
 const closeCodes = new Map([[1008, "unauthorized"], [1012, "shutdown"], [1011, "failed"]]);
 const retainedKey = (epoch, callId) => `${epoch}:${callId}`;
+const placeOf = origin => JSON.stringify([origin.sessionId, origin.surface, origin.tabId ?? null]);
 const sameBinding = (a, b) => !!a && !!b && a.jarvisSessionId === b.jarvisSessionId && a.grantId === b.grantId && a.epoch === b.epoch;
 /** Whether a context key names a shared tab's grant. The host compares a reconnect's context with the first one whole, grant included, so a call that was bound with a grant can repeat nothing once Dan stopped sharing. */
 const holdsShare = key => key !== undefined && JSON.parse(key)[3] !== null;
@@ -300,6 +303,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
       case liveTypes.ended: return onEnded(current, frame);
       case liveTypes.controlResult: return onControlResult(current, frame);
       case liveTypes.windowsUnshared: return onUnshared(current, frame);
+      case liveTypes.windowsContextResult: return onContextResult(current, frame);
       case inputTextReadyType: return onTypedReady(current, frame);
       case receiptType: return textReceipt(frame, ws);
       case replyUnavailableType: return replyUnavailable(frame, ws);
@@ -315,6 +319,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (!entry) { fail(current, "failed"); return; }
     current.windowsContext = entry.windowsContext;
     current.windowsUnshare = entry.windowsUnshare;
+    current.windowsContextUpdates = entry.windowsContextUpdates === true;
     current.shares = entry.shares;
     current.reserveVideo = entry.reserveVideo === true;
     current.homeBriefingVersion = entry.homeBriefingVersion;
@@ -370,7 +375,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (before && (before.jarvisSessionId !== ready.binding.jarvisSessionId || before.grantId !== ready.binding.grantId || ready.binding.epoch <= before.epoch)) { fail(current, "failed"); return; }
     current.offerTimer?.();
     current.binding = ready.binding;
-    if (!before) { current.contextKey = current.offering.key; current.briefed = current.offering.briefed; }
+    if (!before) { current.contextKey = current.offering.key; current.placeKey = current.offering.place; current.briefed = current.offering.briefed; }
     // The declaration belongs to the epoch this answer opens, and so does a withdrawal of it: a new epoch starts with none withdrawn.
     current.revoked = new Set();
     const { resolve, share, reserve } = current.offering;
@@ -561,7 +566,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const from = current.phase;
     try { current.ws.send(JSON.stringify(frame)); } catch { fail(current, "disconnected"); return { status: "ended", reason: "disconnected" }; }
     return new Promise(resolve => {
-      current.offering = { resolve, from, key, share: frame.share, reserve: frame.reserveVideo === true, briefed: frame.homeBriefingRef !== undefined };
+      current.offering = { resolve, from, key, place: frame.windowsOrigin ? placeOf(frame.windowsOrigin) : undefined, share: frame.share, reserve: frame.reserveVideo === true, briefed: frame.homeBriefingRef !== undefined };
       current.offerTimer = after(offerWait, () => fail(current, "timeout"));
       phase(current, "offering");
     });
@@ -590,6 +595,24 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
       current.ws.send(JSON.stringify(unshareFrame(waiting.requestId)));
     } catch { fail(current, "unshare_failed"); }
     return waiting.promise;
+  }
+
+  /** Tells the host where Dan is now: the origin only, never a grant, so a tab he shared stays the only tab this call may act on. Says whether a frame went. */
+  function move(origin) {
+    const current = live();
+    // `placeKey` is undefined for a call bound with no origin, which the host has nothing to move.
+    if (!current || current.ending || !current.binding || current.windowsContextUpdates !== true || current.placeKey === undefined || current.ws?.readyState !== 1) return false;
+    const frame = windowsContextFrame((current.revision ?? 0) + 1, origin);
+    if (!frame || placeOf(frame.windowsOrigin) === current.placeKey) return false;
+    try { current.ws.send(JSON.stringify(frame)); } catch { return false; }
+    current.revision = frame.revision;
+    current.placeKey = placeOf(frame.windowsOrigin);
+    return true;
+  }
+  function onContextResult(current, frame) {
+    const answer = validContextResult(frame);
+    // The host has no origin for this call now; `null` matches no place, so the next move is sent.
+    if (answer && answer.revision === current.revision && !answer.applied) current.placeKey = null;
   }
 
   /** A stamped control. Resolves with the host's answer, `unconfirmed` when none came, or a local `rejected` when no call is bound (nothing is sent). `check` judges the decoded answer; `learn` is told of an answer that matched this exact pending request, with the binding it was sent under. */
@@ -719,7 +742,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   }
 
   return {
-    start, offer, unshare, end, hangup, stop, stopRetained, share, sendText, forget, settleFromHistory, doubtIds, doubtFor, settleStored, unsureIds, unsureFor, answered, reset,
+    start, offer, unshare, move, end, hangup, stop, stopRetained, share, sendText, forget, settleFromHistory, doubtIds, doubtFor, settleStored, unsureIds, unsureFor, answered, reset,
     subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     /** What the renderer may know: the stage and counts. Never a grant, an epoch or a session id. */
     state: () => ({ call: run?.n, phase: run?.phase ?? "idle", bound: !!run?.binding, typedReady: !!run?.typedReady, retained: run ? [...run.retained.values()].filter(item => !item.finished).map(item => item.callId) : [], lookups: run ? [...run.lookups.values()].filter(item => !item.finished && !item.ended).map(item => item.callId) : [], unknown: run ? [...run.lookups.values()].filter(item => item.ended && !item.finished).map(item => item.callId) : [], stopped: run?.motion.stopped() ?? [], effectsRejected: run?.effectsRejected ?? 0, staleDropped: run?.stale ?? 0 }),

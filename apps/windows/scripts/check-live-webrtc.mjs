@@ -312,12 +312,14 @@ try {
   }
   if (handoff) copyFileSync(join(windows, "scripts", "live-webrtc", "live-handoff-windows.fixture.ts"), join(voice, "live-handoff-windows.test.ts"));
   console.log(`backend ${sha.stdout.trim()} (${revision}), contracts ${contractsSha ? `${contractsSha.stdout.trim()} (${contractsRevision})` : "from the backend revision"}, Windows ${git("rev-parse", "HEAD").stdout.trim()}, ${noChromium ? `no Chromium (${client ? "client" : "offline"})` : `Electron ${electron}`}`);
+  // A host that takes a moved origin says so in its own source; no pinned oracle does yet, so it is read from the revision under test.
+  const follows = client && readFileSync(join(voice, "live-entry.ts"), "utf8").includes("windowsContextUpdates");
   const vitest = (file, capture = false) => {
     const run = spawnSync(process.execPath, [join(modules, "vitest", "vitest.mjs"), "run", "--reporter=verbose", ...(grep ? ["-t", grep] : []), file], {
       cwd: join(root, "apps", "backend"),
       ...(capture ? { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 } : { stdio: "inherit" }),
       env: noChromium
-        ? { ...process.env, LIVE_WEBRTC_CHROMIUM: "0", LIVE_CLIENT_LOOKUPS: client ? "1" : "0", LIVE_CLIENT_CONTEXT: client && oracle?.context ? "1" : "0", LIVE_CLIENT_UNSHARE: client && oracle?.unshare ? "1" : "0", LIVE_CLIENT_SHARES: client && oracle?.shares ? "1" : "0", LIVE_CLIENT_STRICT: client && oracle?.strict ? "1" : "0", LIVE_CLIENT_RESERVE: client && oracle?.reserve ? "1" : "0", LIVE_CLIENT_BRIEFING: client && oracle?.briefing ? "1" : "0" }
+        ? { ...process.env, LIVE_WEBRTC_CHROMIUM: "0", LIVE_CLIENT_LOOKUPS: client ? "1" : "0", LIVE_CLIENT_CONTEXT: client && oracle?.context ? "1" : "0", LIVE_CLIENT_UNSHARE: client && oracle?.unshare ? "1" : "0", LIVE_CLIENT_SHARES: client && oracle?.shares ? "1" : "0", LIVE_CLIENT_STRICT: client && oracle?.strict ? "1" : "0", LIVE_CLIENT_RESERVE: client && oracle?.reserve ? "1" : "0", LIVE_CLIENT_BRIEFING: client && oracle?.briefing ? "1" : "0", LIVE_CLIENT_FOLLOW: follows ? "1" : "0" }
         : { ...process.env, LIVE_WEBRTC_ELECTRON: electron, LIVE_WEBRTC_HOST: join(windows, "scripts", "live-webrtc", "peer-host.cjs") },
     });
     if (capture) { process.stdout.write(run.stdout ?? ""); process.stderr.write(run.stderr ?? ""); }

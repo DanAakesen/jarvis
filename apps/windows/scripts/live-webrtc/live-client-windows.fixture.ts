@@ -159,6 +159,8 @@ const hostAdvertises = process.env.LIVE_CLIENT_CONTEXT === '1';
 const hostUnshare = process.env.LIVE_CLIENT_UNSHARE === '1';
 const hostShares = hostAdvertises && hostUnshare;
 const hostStrict = process.env.LIVE_CLIENT_STRICT === '1';
+// `hostFollows` is a host that advertises `windowsContextUpdates: true` and takes `jarvis.live.windows.context` during a call.
+const hostFollows = process.env.LIVE_CLIENT_FOLLOW === '1';
 // `hostVideo` is `shares: ['camera', 'screen']` in the entry frame (the merged host 2b0cd93e3): an offer may declare what Dan shares. The hosts before it say nothing, and a client that declared a share to one would send a key it never read.
 const hostVideo = process.env.LIVE_CLIENT_SHARES === '1';
 const hostShareKinds = hostVideo ? ['camera', 'screen'] : undefined;
@@ -175,7 +177,7 @@ const BAD_SDP = 'v=0\r\no=- 9 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=applicatio
 // The rig between the Windows transport and the host: it hands the transport a real WebSocket (connectVoiceWebSocket, as main does), records every frame in both
 // directions, and can drop one inbound frame type, inject a frame as if the host sent it, forge a frame as if a hostile renderer wrote it, or close the socket.
 // `hostEntry` bends the one entry frame the host sends: SIMULATED, a flag set to `undefined` is an older host that does not advertise it and one set to `true` a host that says it does.
-type HostEntry = { windowsContext?: unknown; windowsUnshare?: unknown; shares?: unknown; reserveVideo?: unknown; homeBriefingVersion?: unknown };
+type HostEntry = { windowsContext?: unknown; windowsUnshare?: unknown; windowsContextUpdates?: unknown; shares?: unknown; reserveVideo?: unknown; homeBriefingVersion?: unknown };
 function makeTap(port: number, hostEntry?: HostEntry) {
   const sent: Frame[] = [];
   const received: Frame[] = [];
@@ -200,7 +202,7 @@ function makeTap(port: number, hostEntry?: HostEntry) {
       const bent = hostEntry !== undefined && frame.type === 'jarvis.live.entry';
       if (bent) {
         frame = { ...frame };
-        for (const flag of ['windowsContext', 'windowsUnshare', 'shares', 'reserveVideo', 'homeBriefingVersion'] as const) {
+        for (const flag of ['windowsContext', 'windowsUnshare', 'windowsContextUpdates', 'shares', 'reserveVideo', 'homeBriefingVersion'] as const) {
           if (!(flag in hostEntry)) continue;
           if (hostEntry[flag] === undefined) delete frame[flag];
           else frame[flag] = hostEntry[flag];
@@ -394,7 +396,7 @@ describe('Windows Live client: enter, ready and the immediate hangup', () => {
     expect(grant.origin).toBe('windows');
     // The main process authenticates: the owner session token and the Windows scope go on the socket, and nowhere else.
     expect(w.tap.connects).toEqual([{ url: 'wss://jarvis.test/voice/live', protocols: ['jarvis.voice.v2', `jarvis.auth.${windowsToken}`], headers: { 'x-jarvis-voice-scope': 'windows' } }]);
-    expect(w.tap.received[0]).toEqual({ type: 'jarvis.live.entry', experimental: true, scope: 'windows', maxSdpChars: 65536, ...(hostAdvertises ? { windowsContext: true } : {}), ...(hostUnshare ? { windowsUnshare: true } : {}), ...(hostVideo ? { shares: hostShareKinds } : {}), ...reserveKey });
+    expect(w.tap.received[0]).toEqual({ type: 'jarvis.live.entry', experimental: true, scope: 'windows', maxSdpChars: 65536, ...(hostAdvertises ? { windowsContext: true } : {}), ...(hostUnshare ? { windowsUnshare: true } : {}), ...(hostFollows ? { windowsContextUpdates: true } : {}), ...(hostVideo ? { shares: hostShareKinds } : {}), ...reserveKey });
     expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
     expect(w.peer.answers).toEqual([expect.stringContaining('v=0')]);
     expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true, staleDropped: 0 });
@@ -3213,11 +3215,13 @@ async function originWorld() {
     revoked: [] as Array<[string, string]>,
     shared: sharedTab() as ReturnType<typeof sharedTab> | undefined,
     resolve: (async () => undefined) as () => Promise<Frame | undefined>,
+    follow: undefined as undefined | (() => Promise<Frame | undefined>),
     grant: () => [tabGrant, nextGrant][press.issued]!,
   };
   const windows = {
     shared: () => press.shared,
     resolve: async () => { press.asked += 1; return press.resolve(); },
+    follow: async () => press.follow?.(),
     revoke: (tabId: string, grant: string) => { press.revoked.push([tabId, grant]); press.issued += 1; w.tap.order.push('windows.revoke'); },
     holds: (_tabId: string, grant: string) => press.panelShares && grant === press.grant(),
   };
@@ -4752,6 +4756,82 @@ describe('Windows Live trial: the Windows context through main', () => {
     expect(await c.live.state()).toMatchObject({ mode: 'idle' });
     expect(c.outbound).toEqual([]);
     expectNoAuthority(c.w, c.seen);
+  }, TEST_MS);
+
+  // SIMULATED: the app is one connected client whose snapshot lists one tab, and `workspace-snapshot` is what the page publishes when Dan moves.
+  async function movingCall(entry?: HostEntry, placed = true) {
+    const c = await chain({ world: { boundOrigin: true }, ...(entry ? { entry } : {}) });
+    const workspace = c.w.harness.app.workspaceCommands;
+    const connection = workspace.connect(ownerId, () => true, false, windowsClient);
+    cleanups.push(() => { connection.close(); });
+    const app = connection.sessionId;
+    expect(workspace.updateSnapshot(ownerId, app, { device: { kind: 'desktop' }, windows: [{ viewId: tabOne, title: 'Tab one' }], contextPanelOpen: false } as never, windowsClient)).toBe(true);
+    let named = placed;
+    feedStub.resolve = (captured: any) => (named ? { sessionId: app, surface: captured.surface, ...(captured.tabId ? { tabId: captured.tabId } : {}) } : undefined);
+    const { sid } = await enterChained(c, 1);
+    named = true;
+    const moves = () => c.w.tap.sent.filter(frame => frame.type === 'jarvis.live.windows.context');
+    const show = async (capture: Frame) => {
+      feedStub.capture = capture;
+      await c.call('owner-window', 'owner:workspace-snapshot', {});
+      await quiet();
+    };
+    return { c, app, sid, moves, show };
+  }
+  const onDesktop = { lease: 'lease-1', surface: 'desktop' };
+  const onTab = { lease: 'lease-1', surface: 'browser', tabId: tabOne };
+
+  it.skipIf(!hostAdvertises || !hostFollows)('a call follows Dan to the tab he switches to: the host uses the new place for the next ask, no grant travels, an unchanged place is not sent twice and another app session is never followed', async () => {
+    const { c, app, sid, moves, show } = await movingCall();
+    await show(onDesktop);
+    expect(moves()).toEqual([]);
+
+    await show(onTab);
+    expect(moves()).toEqual([{ type: 'jarvis.live.windows.context', revision: 1, windowsOrigin: { sessionId: app, surface: 'browser', tabId: tabOne } }]);
+    await until(() => c.w.tap.received.some(frame => frame.type === 'jarvis.live.windows.context.result'), 'the answer');
+    expect(c.w.tap.received.find(frame => frame.type === 'jarvis.live.windows.context.result')).toEqual({ type: 'jarvis.live.windows.context.result', revision: 1, applied: true });
+    expect(await spokenOrigin(c.w, sid, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: expect.anything() });
+
+    await show(onTab);
+    await show({ lease: 'lease-2', surface: 'desktop' });
+    expect(moves()).toHaveLength(1);
+
+    await show(onDesktop);
+    expect(moves().at(-1)).toEqual({ type: 'jarvis.live.windows.context', revision: 2, windowsOrigin: { sessionId: app, surface: 'desktop' } });
+    await until(() => c.w.tap.received.filter(frame => frame.type === 'jarvis.live.windows.context.result').length === 2, 'the second answer');
+    // One work turn runs at a time: the first ask finishes before the next one is made.
+    c.w.harness.held.get(c.w.harness.started[0]!.callId)!('Done.');
+    expect(await spokenOrigin(c.w, sid, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'desktop', liveWork: expect.anything() });
+
+    // SIMULATED: the host says it could not take that update, so the same place is offered again.
+    c.w.tap.inject({ type: 'jarvis.live.windows.context.result', revision: 2, applied: false });
+    await show(onDesktop);
+    expect(moves().map(frame => frame.revision)).toEqual([1, 2, 3]);
+    expectNoAuthority(c.w, c.seen);
+  }, TEST_MS);
+
+  it.skipIf(!hostAdvertises)('a host that does not say it takes a moved place is sent none', async () => {
+    const { moves, show } = await movingCall({ windowsContextUpdates: undefined });
+    await show(onTab);
+    expect(moves()).toEqual([]);
+  }, TEST_MS);
+
+  it.skipIf(!hostAdvertises)('a call that began without a place is never given one later', async () => {
+    const { moves, show } = await movingCall({ windowsContextUpdates: true }, false);
+    await show(onTab);
+    expect(moves()).toEqual([]);
+  }, TEST_MS);
+
+  it.skipIf(!hostShares || !hostFollows)('a call with a shared tab follows Dan away from it with the place alone: the grant stays with its tab and is not sent again', async () => {
+    const { w, press, app, stopSharing } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, tabGrant);
+    await enterLive(w, { sharing: 'taken' });
+    press.follow = async () => ({ sessionId: app.sessionId, surface: 'desktop' });
+    await w.trial.contextChanged();
+    await until(() => w.tap.received.some(frame => frame.type === 'jarvis.live.windows.context.result'), 'the answer');
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.windows.context')).toEqual([{ type: 'jarvis.live.windows.context', revision: 1, windowsOrigin: { sessionId: app.sessionId, surface: 'desktop' } }]);
+    expect(press.revoked).toEqual([]);
+    await stopSharing();
   }, TEST_MS);
 });
 
