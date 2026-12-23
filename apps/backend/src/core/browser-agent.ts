@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
-import { startPcUse } from '../pc/pc-tools.js';
+import { pcTurn, startPcUse } from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -1855,6 +1855,11 @@ async function chooseTab(
     });
     if (tab) return tab;
     throw new ToolFailure('The opened tab could not be found in the external browser (Chrome).', { outcomeUnknown: true });
+  }
+  // Read after the listing: a newer request can take the PC while this one waits for it.
+  const turn = pcTurn.getStore() as { overtaken?: () => boolean } | undefined;
+  if (turn?.overtaken?.()) {
+    throw new ToolRefusal('A newer request has used the PC since this one, so the tab in front of Chrome may not be the one Dan meant. Nothing was clicked or typed. Give the url to open, or ask Dan which tab he means.');
   }
   const focused = tabs.filter(({ focused }) => focused);
   if (focused.length === 1) return focused[0]!;
