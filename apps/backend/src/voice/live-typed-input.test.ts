@@ -187,8 +187,8 @@ function createWorld(scope: LiveTypedScope, spec: HostSpec = {}): World {
             grantId: () => (state.epoch === undefined ? undefined : state.grantId),
             newEventId: () => `say-${++state.eventIds}`,
             run: (request: LiveTypedAnswerRequest, onDispatched: () => void) => {
-              // What answeredFromTransport does at the transport: a turn accepted in another call is not started in this one.
-              if (state.epoch !== request.epoch || state.grantId !== request.grantId) return Promise.resolve<LiveTypedAnswer>({ status: 'abandoned' });
+              // What answeredFromTransport does at the transport: a turn accepted under another grant, or with no call live, is not started.
+              if (state.epoch === undefined || state.grantId !== request.grantId) return Promise.resolve<LiveTypedAnswer>({ status: 'abandoned' });
               log.asked.push({
                 text: request.text, messageId: request.messageId, epoch: request.epoch, clientMessageId: request.clientMessageId, grantId: request.grantId,
               });
@@ -1074,17 +1074,19 @@ describe('typed input host', () => {
       late(r, 3);
       r.world.grantId = 'grant-2';
       r.saves[0]!.resolve('m-1');
+      await settle();
       r.world.epoch = 3;
       r.saves[1]!.resolve('m-2');
+      await settle();
       r.world.epoch = undefined;
       r.saves[2]!.resolve('m-3');
       await settle();
-      // The receipt keeps the binding it was accepted under and the turn is handed to the run lane, which is what abandons a stale one.
+      // The receipt keeps the binding it was accepted under. The run lane abandons a stale grant; with no call live, nothing is handed over.
       expect(r.receipts()).toEqual([accepted(ID(1), 'm-1'), accepted(ID(2), 'm-2'), accepted(ID(3), 'm-3')]);
       expect(r.frames.filter(entry => entry.frame.type === 'jarvis.voice.input_text.receipt').map(entry => [entry.epoch, entry.grantId])).toEqual([
         [1, 'grant-1'], [1, 'grant-1'], [1, 'grant-1'],
       ]);
-      expect(r.asks).toHaveLength(3);
+      expect(r.asks.map(ask => ask.request.messageId)).toEqual(['m-1', 'm-2']);
       expect(r.undispatched).toEqual([]);
     });
 
@@ -1392,6 +1394,33 @@ describe('typed input host', () => {
       expect(state(sent)).toMatchObject({ handoff: 'sent' });
     });
 
+    it('a message saved while no call is live is not asked, and Dan is told once that no reply is coming', async () => {
+      const r = rig();
+      r.host.lifecycle(ready(1));
+      r.host.receive(input(ID(1), 'turn 1'));
+      r.world.epoch = undefined;
+      r.saves[0]!.resolve();
+      await settle();
+      expect(r.receipts()).toEqual([accepted(ID(1), 'm-1')]);
+      expect(r.asks).toEqual([]);
+      expect(state(r)).toMatchObject({ reply: 'abandoned', noReplyFrame: 'sent', noReplyReason: 'timeout' });
+      r.world.epoch = 2;
+      r.host.lifecycle(ready(2));
+      r.host.receive(input(ID(1), 'turn 1'));
+      expect(r.asks).toEqual([]);
+      expect(r.frames.filter(entry => entry.frame.type === 'jarvis.voice.reply.unavailable').map(entry => entry.frame))
+        .toEqual([{ type: 'jarvis.voice.reply.unavailable', messageId: 'm-1', reason: 'timeout' }]);
+
+      // Saved once the new call is live, it is asked.
+      r.host.receive(input(ID(2), 'turn 2'));
+      r.host.lifecycle({ kind: 'ended', epoch: 2, reason: 'peer_lost', reconnectable: true, closeSent: false, unfinishedCallIds: [], retainedCallIds: [] });
+      r.world.epoch = 3;
+      r.host.lifecycle(ready(3));
+      r.saves[1]!.resolve();
+      await settle();
+      expect(r.asks.map(ask => ask.request.messageId)).toEqual(['m-2']);
+    });
+
     it('a real timeout says "no reply" once, after the receipt and in the call it belongs to, and never when there is an answer', async () => {
       const r = rig();
       await saved(r);
@@ -1571,13 +1600,16 @@ describe('the answered side wired to one grant\'s transport', () => {
     expect([none.epoch(), none.grantId(), none.speak('x', 'e')]).toEqual([undefined, undefined, 'unavailable']);
   });
 
-  it('asks Jarvis on the transport\'s lane in the call it was accepted for, and abandons it for any other', async () => {
+  it('asks Jarvis on the transport\'s lane under the grant it was accepted for, after a reconnect too, and abandons it otherwise', async () => {
     const same = fake({});
     await expect(wire(same.transport).run(request, () => undefined, async () => undefined)).resolves.toEqual({ status: 'text', text: 'Yes.' });
     expect(same.runs.map(run => run.request.callId)).toEqual(['typed_m-1']);
     // The answer write rides the same lane call, so the lane stays held while it runs.
     expect(same.holds).toEqual([expect.any(Function)]);
-    for (const view of [{ grantId: 'grant-2' }, { epoch: 2 }, { revoked: true }, { phase: 'ended' }] as const) {
+    const reconnected = fake({ epoch: 2 });
+    await expect(wire(reconnected.transport).run(request, () => undefined, async () => undefined)).resolves.toEqual({ status: 'text', text: 'Yes.' });
+    expect(reconnected.runs.map(run => run.request.callId)).toEqual(['typed_m-1']);
+    for (const view of [{ grantId: 'grant-2' }, { revoked: true }, { phase: 'ended' }] as const) {
       const other = fake(view);
       await expect(wire(other.transport).run(request, () => undefined, async () => undefined)).resolves.toEqual({ status: 'abandoned' });
       expect(other.runs).toEqual([]);

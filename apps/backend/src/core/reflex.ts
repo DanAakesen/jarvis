@@ -4589,6 +4589,8 @@ export async function resolveActiveScrollStop(
     readonly expectedMotion?: StopMotion | null;
     /** The caller's own authority, read with the share and the scroll right before the stop is sent. False sends nothing. */
     readonly stillWanted?: () => boolean;
+    /** Told when Decision took the words as this stop, before the share, the scroll and the authority are read again. */
+    readonly onStopChosen?: (wholeRequest: boolean) => void;
   },
 ): Promise<ScrollStopResult> {
   const notStopped = (reason: ScrollStopRefusal): ScrollStopResult => ({ status: 'not_stopped', reason });
@@ -4646,6 +4648,7 @@ export async function resolveActiveScrollStop(
     return notStopped('not_addressed');
   }
   const wholeRequest = classification.wholeRequest === true;
+  options?.onStopChosen?.(wholeRequest);
   // Decision took up to 2.5 s: the share, the session and the scroll are read again, and the stop is sent in this same tick.
   const due = gate();
   if (typeof due === 'string') return notStopped(due);

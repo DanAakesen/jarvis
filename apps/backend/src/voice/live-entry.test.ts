@@ -29,7 +29,7 @@ import { registerNowRoutes } from '../core/now.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ReflexClassifier } from '../core/reflex.js';
 import { registerWindowsBrowserReceipt, type WindowsBrowserFrame } from '../core/windows-browser.js';
-import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import { isWindowsScopeUnboundForMessage, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { BriefingTurn } from '../home/briefing.js';
@@ -6750,29 +6750,82 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await trial.windows!.scroll!();
       await trial.device.waitFor(() => trial.device.typed.view().ready, 'typed ready');
       const modes = () => shared.frames.map(frame => frame.kind === 'act' && frame.input.mode);
-      return { ...trial, asked, decide, modes };
+      return { ...trial, shared, asked, decide, modes };
     }
     type Held = Awaited<ReturnType<typeof heldDecision>>;
+    const reconnect = async ({ device, windows }: Held) => {
+      device.offer(offerSdp(2), windows!.context);
+      await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    };
+    const messages = ({ store }: Held) => store.messages.map(message => [message.role, message.text]);
+    const spoken = ({ service }: Held) => service.sessionIds().flatMap(id => service.received(id)).filter(frame => frame.type === 'session.commentary.append');
 
     it.each([
-      ['the call reconnects', async ({ device, windows }: Held) => {
-        device.offer(offerSdp(2), windows!.context);
-        await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+      ['the call reconnected', 'The call connection changed before the stop was sent, so nothing was stopped.', reconnect],
+      ['sharing the tab ended', 'Sharing that tab has ended, so nothing was stopped.', async ({ app, shared }: Held) => {
+        app.workspaceCommands.windowsBrowser.revokeGrant(shared.grant);
       }],
-      ['Dan presses Stop', async ({ device }: Held) => {
-        const id = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
-        await device.waitFor(() => device.results.has(id), 'the stop result');
-      }],
-    ])('sends nothing for a typed stop, and answers nothing, if %s while Decision decides it', async (_name, interrupt) => {
+    ])('answers a typed stop it could not send because %s while Decision decided it, and sends nothing', async (_name, reply, interrupt) => {
       const held = await heldDecision(true);
       held.device.sendTyped('Stop scrolling.');
       await until(() => held.asked.length === 1, 'the Decision');
       await interrupt(held);
       held.decide();
+      await until(() => held.store.messages.length === 2, 'the stored outcome');
+      await quiet();
+      expect(messages(held)).toEqual([['dan', 'Stop scrolling.'], ['jarvis', reply]]);
+      expect(held.modes()).toEqual(['continuous']);
+      expect(held.provider.runs).toEqual([]);
+    });
+
+    it('sends nothing for a typed stop, and answers nothing, if Dan presses Stop while Decision decides it', async () => {
+      const held = await heldDecision(true);
+      held.device.sendTyped('Stop scrolling.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      const id = held.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await held.device.waitFor(() => held.device.results.has(id), 'the stop result');
+      held.decide();
       await quiet();
       expect(held.modes()).toEqual(['continuous']);
       expect(held.provider.runs).toEqual([]);
-      expect(held.store.messages.map(message => [message.role, message.text])).toEqual([['dan', 'Stop scrolling.']]);
+      expect(messages(held)).toEqual([['dan', 'Stop scrolling.']]);
+    });
+
+    it('asks Jarvis an ordinary typed message the call reconnected under, with no Windows authority, and Dan\'s Stop still reaches it', async () => {
+      const held = await heldDecision(false);
+      held.device.sendTyped('Open the first result.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      await reconnect(held);
+      held.decide();
+      await until(() => held.provider.runs.length === 1, 'the Jarvis turn');
+      const run = held.provider.runs[0]!;
+      expect(run.text).toBe('Open the first result.');
+      // Unbound Windows turns are refused every implicit desktop, browser and PC action.
+      expect(isWindowsScopeUnboundForMessage(ownerId, run.messageId)).toBe(true);
+      run.finish('I could not reach your tab.');
+      await until(() => held.store.messages.length === 2, 'the stored answer');
+      await quiet();
+      expect(messages(held)).toEqual([['dan', 'Open the first result.'], ['jarvis', 'I could not reach your tab.']]);
+      expect(spoken(held)).toEqual([]);
+
+      held.device.sendTyped('Then open Notes.');
+      await until(() => held.provider.runs.length === 2, 'the next Jarvis turn');
+      held.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await until(() => held.provider.runs[1]!.aborted, 'the stopped turn');
+      expect(held.modes()).toEqual(['continuous']);
+    });
+
+    it('never dispatches a typed message Dan stopped after the call reconnected under it', async () => {
+      const held = await heldDecision(false);
+      held.device.sendTyped('Open the first result.');
+      await until(() => held.asked.length === 1, 'the Decision');
+      await reconnect(held);
+      const id = held.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await held.device.waitFor(() => held.device.results.has(id), 'the stop result');
+      held.decide();
+      await quiet();
+      expect(held.provider.runs).toEqual([]);
+      expect(messages(held)).toEqual([['dan', 'Open the first result.']]);
     });
 
     it('lists typed actions before Decision, and Dan\'s Stop cancels the one deciding and the one waiting behind it for good', async () => {

@@ -19,6 +19,8 @@ export interface ScrollStopTurn {
   readonly timingHooks?: WindowsVoiceControlTimingHooks;
   /** Read right before the stop is sent, after Decision: false sends nothing. */
   readonly stillWanted?: () => boolean;
+  /** Told when Decision took the words as this stop, before it is sent. A replayed turn is not told again. */
+  readonly onStopChosen?: (wholeRequest: boolean) => void;
 }
 
 export type TurnScrollStopResult = ScrollStopResult & {
@@ -63,6 +65,7 @@ export function stopSharedScrollForTurn(
     ...(turn.timingHooks ? { timingHooks: turn.timingHooks } : {}),
     ...(turn.expectedMotion !== undefined ? { expectedMotion: turn.expectedMotion } : {}),
     ...(turn.stillWanted ? { stillWanted: turn.stillWanted } : {}),
+    ...(turn.onStopChosen ? { onStopChosen: turn.onStopChosen } : {}),
   });
   const entry = { at: now, result };
   turns.set(key, entry);

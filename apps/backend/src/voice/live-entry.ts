@@ -1343,7 +1343,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           run: (request, onDispatched, hold) => {
             const callId = `${TYPED_CALL_PREFIX}${request.messageId}`;
             if (typedTurns.has(callId)) return answeredTurn.run(request, onDispatched, hold);
-            const turn: TypedTurn = { grantId: request.grantId, epoch: request.epoch, dispatched: false, cancelled: false };
+            // The broker lists the lookup under the epoch live when it is asked, which a reconnect since Send has moved on.
+            const turn: TypedTurn = { grantId: request.grantId, epoch: answeredTurn.epoch() ?? request.epoch, dispatched: false, cancelled: false };
             typedTurns.set(callId, turn);
             return answeredTurn.run(request, () => { turn.dispatched = true; onDispatched(); }, hold).finally(() => {
               if (typedTurns.get(callId) === turn) typedTurns.delete(callId);
