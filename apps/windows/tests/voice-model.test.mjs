@@ -317,6 +317,72 @@ test("A Live start that fails is never retried on Realtime, and the next press s
   assert.deepEqual(seen, ["live", "live"]);
 });
 
+test("Through the real owner service, a press starts the chosen model while page reads fill the read queue or are cooling down", async () => {
+  const { registerHooks } = await import("node:module");
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const ipc = globalThis.__voiceTestIpc = { handlers: new Map() };
+  registerHooks({ resolve(specifier, context, next) {
+    if (specifier !== "electron") return next(specifier, context);
+    const source = "const ipc=globalThis.__voiceTestIpc;export const ipcMain={handle:(n,f)=>ipc.handlers.set(n,f),on(){},removeHandler(){}};export const net={isOnline:()=>true};"
+      + "export const safeStorage={isEncryptionAvailable:()=>true,encryptString:s=>Buffer.from(s),decryptString:b=>Buffer.from(b).toString()};export const desktopCapturer={};export const dialog={};";
+    return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
+  } });
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-voice-press-"));
+  const realFetch = globalThis.fetch;
+  const held = [], reads = [];
+  let pages = "hang", limited = 0;
+  globalThis.fetch = async url => {
+    const { pathname } = new URL(url);
+    if (pathname === "/settings/voice") return Response.json(profile("live"));
+    if (pages === "limit" && !limited++) return new Response("{}", { status: 429, headers: { "retry-after": "1" } });
+    if (pages !== "hang") return Response.json({});
+    return new Promise(resolve => held.push(() => resolve(Response.json({}))));
+  };
+  const drain = () => { pages = "answer"; held.splice(0).forEach(release => release()); };
+  try {
+    writeFileSync(join(dir, "owner-session.dat"), JSON.stringify({ token: "tok-1", name: "Dan" }));
+    const { registerOwnerService } = await import("../electron/owner-service.mjs");
+    registerOwnerService({ owns: () => true, userData: dir, send() {}, artifacts: { clear() {} } });
+    const workspace = (operation, input) => ipc.handlers.get("owner:workspace")({}, operation, input);
+    const store = createVoiceModelStore({ wait: () => new Promise(resolve => setTimeout(resolve, 300)) });
+    store.bind("Dan", () => workspace("voiceSettings", { fresh: true, version: 3, press: true }));
+    const calls = [];
+    const press = createVoicePress({
+      choice: () => store.resolve(),
+      liveHost: () => true,
+      liveActive: () => false,
+      realtime: async () => { calls.push("realtime"); },
+      live: async () => { calls.push("live"); },
+      refuse: message => { calls.push(message); },
+    });
+
+    // The page Dan moved to still waits for its reads.
+    reads.push(...["status", "models", "settings", "jobs", "activity", "owner", "xUsage"].map(operation => workspace(operation)));
+    while (held.length < 6) await new Promise(resolve => setImmediate(resolve));
+    await press.start();
+    assert.deepEqual(calls, ["live"]);
+    drain();
+    await Promise.all(reads);
+
+    // One of its reads was told to slow down.
+    pages = "limit";
+    reads.push(workspace("status"));
+    while (!limited) await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    await press.start();
+    assert.deepEqual(calls, ["live", "live"]);
+    await reads.at(-1);
+  } finally {
+    drain();
+    // Queued reads still send after a failed assertion, so the stub stays until every one has settled.
+    await Promise.allSettled(reads);
+    globalThis.fetch = realFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // The Live controller with the host faked: an end the server calls `replaced` (another device took the account's one Live call) is a plain notice, any other unexpected end stays an error.
 async function liveCallThatEnds(reason, { withNotice = true } = {}) {
   const { createLiveVoice } = await import("../shared/live-voice.mjs");
