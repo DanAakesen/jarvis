@@ -1,7 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { attachmentForm, attachmentType, validAttachmentId } from "../shared/attachments.mjs";
+import { attachmentForm, attachmentType, backdropForm, validAttachmentId } from "../shared/attachments.mjs";
 import { workspaceRequest } from "../electron/workspace-request.mjs";
+
+test("a backdrop picture is a typed, named one-part upload with the server's limits",async()=>{
+  const parts=[...backdropForm("Wall.JPG",new Uint8Array([1,2,3]))];
+  assert.equal(parts.length,1);
+  const [field,file]=parts[0];
+  assert.equal(field,"file");assert.equal(file.name,"Wall.JPG");assert.equal(file.type,"image/jpeg");
+  // An animation, a document and a path are no backdrop; neither is an empty or too large picture.
+  for(const name of ["wall.gif","wall.pdf","wall","folder/wall.png","wall.png\u0000"])assert.throws(()=>backdropForm(name,new Uint8Array(4)));
+  assert.throws(()=>backdropForm("wall.png",new Uint8Array(0)));
+  assert.throws(()=>backdropForm("wall.png",new Uint8Array(10*1024*1024+1)));
+  assert.equal([...backdropForm("wall.webp",new Uint8Array(10*1024*1024))].length,1);
+  assert.throws(()=>backdropForm("wall.png",[1,2,3]));
+});
 
 test("files stay typed and named in a one-part owner upload",async()=>{
   const bytes=new TextEncoder().encode("test note");
