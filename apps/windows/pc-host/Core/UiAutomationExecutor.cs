@@ -292,7 +292,8 @@ public static partial class UiAutomationPolicy
     private static partial Regex AllCapsPinPattern();
 
     public static bool IsAllowedApplication(string application) =>
-        !string.IsNullOrWhiteSpace(application) && ApplicationNamePattern().IsMatch(application);
+        !string.IsNullOrWhiteSpace(application) && (ApplicationNamePattern().IsMatch(application) ||
+            application.Equals("notepad++", StringComparison.OrdinalIgnoreCase));
 
     public static bool IsSensitiveControl(string name) =>
         SensitiveControlPattern().IsMatch(name) ||

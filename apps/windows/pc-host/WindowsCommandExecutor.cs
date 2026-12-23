@@ -320,7 +320,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private async Task<object> OpenAppAsync(string app, bool windowIdentity, CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
-        var matches = InstalledAppMatcher.FindBestMatches(app, _installedApps());
+        var installed = _installedApps();
+        var matches = InstalledAppMatcher.FindBestMatches(app, installed);
         if (matches.Count == 0) throw new CommandRefusedException("not_found");
         if (matches.Count > 1)
             return new { opened = false, candidates = matches.Select(match => match.Name).ToArray() };
@@ -333,7 +334,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         InvalidateSnapshots();
         // Finding the app can be slow; the wait still has to end inside the command's time limit.
         var remaining = TimeSpan.FromSeconds(12) - Stopwatch.GetElapsedTime(started);
-        var result = await _switcher.OpenAppAsync(WindowsOf(match), () =>
+        var result = await _switcher.OpenAppAsync(WindowsOf(match, installed), () =>
         {
             using var process = Process.Start(start);
             // The app has launched at this point; foreground permission is best-effort because the
@@ -369,9 +370,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // The app's own app id or exact process identifies its window. A title never does on its own: an Explorer
     // folder, an editor or a browser window can be titled anything. It counts only inside Windows' frame host,
     // which shows a packaged app's windows for it.
-    internal static Func<DesktopWindow, bool> WindowsOf(InstalledApp app)
+    internal static Func<DesktopWindow, bool> WindowsOf(
+        InstalledApp app, IReadOnlyList<InstalledApp>? installed = null)
     {
-        var name = BaseName(app);
+        // With its qualifier: "Chrome (Work)" and "Codex (Beta)" are not whatever runs as plain Chrome or Codex.
+        var name = app.Name;
         var wanted = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(name));
         // A packaged app's target is an id, and Squirrel shortcuts point at a shared updater.
         var executable = app.IsPackaged
@@ -386,6 +389,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         if (appId is not null && Browsers.Contains(appId)) appId = null;
         // A package's app is listed by its id, "family!app", and owns only the windows that carry it.
         var packaged = app.IsPackaged && app.Target.Contains('!');
+        // A window carrying another installed app's id is that app's, whatever its process is called. A browser's
+        // ids do not count: a profile is still that browser, and its web apps are left out below.
+        var others = (installed ?? [])
+            .Where(other => InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(other.Name)) != wanted)
+            .Select(other => other.IsPackaged ? other.Target : other.AppUserModelId)
+            .Where(id => !string.IsNullOrEmpty(id) && !Browsers.Contains(id.Split('.')[0]))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         bool Own(DesktopWindow window)
         {
@@ -394,8 +404,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             if (packaged) return false;
             var process = InstalledAppMatcher.Normalize(window.ProcessName);
             // Another package's process is not this app just because its name says so.
-            return process.Length > 0 && (process == executable ||
-                !window.AppId.Contains('!') && InstalledAppMatcher.IsProcessOf(process, wanted));
+            return process.Length > 0 && !others.Contains(window.AppId) &&
+                !IsAnotherBrowserApp(process, window.AppId) && (process == executable ||
+                    !window.AppId.Contains('!') && InstalledAppMatcher.IsProcessOf(process, wanted));
         }
 
         bool Hosted(DesktopWindow window) => app.IsPackaged && window.ProcessName == "applicationframehost" &&
@@ -405,6 +416,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
         return window => Own(window) || Hosted(window);
     }
+
+    // A browser's web apps ("Chrome._crx_…") and other channels ("ChromeBeta") share its process but are not it.
+    // Its profiles ("Chrome.UserData.Profile1") are.
+    private static bool IsAnotherBrowserApp(string process, string appId) => Browsers.Contains(process) &&
+        (appId.Contains("_crx_", StringComparison.OrdinalIgnoreCase) || appId.Length > process.Length &&
+            appId.StartsWith(process, StringComparison.OrdinalIgnoreCase) && appId[process.Length] != '.');
 
     // A VS Code window with this folder, file or path as a whole part of its title.
     private static Func<DesktopWindow, bool> CodeWindowNaming(string name)
@@ -578,13 +595,22 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         // The installed app of this name says which windows are its own, so another app's like-named process is
         // left alone. Only a name no installed app has goes by the process. A title alone never does.
         var installed = _installedApps();
-        bool IsNamed(string name) => InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(name)) == wanted;
-        var named = installed.Where(candidate => IsNamed(candidate.Name)).ToArray();
-        if (named.Length == 0) named = installed.Where(candidate => IsNamed(BaseName(candidate))).ToArray();
-        var owners = named.Select(WindowsOf).ToArray();
-        var targets = open.Where(window => owners.Length > 0
-            ? owners.Any(owns => owns(window))
-            : InstalledAppMatcher.IsProcessOf(InstalledAppMatcher.Normalize(window.ProcessName), wanted)).ToArray();
+        static string Key(string name) => InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(name));
+        var named = installed.Where(candidate => Key(candidate.Name) == wanted).ToArray();
+        if (named.Length == 0)
+        {
+            // Without its qualifier a name means an app only while a single installed app fits it.
+            named = installed.Where(candidate => Key(BaseName(candidate)) == wanted).ToArray();
+            if (named.DistinctBy(candidate => Key(candidate.Name)).Count() > 1)
+                throw new CommandRefusedException("not_allowed");
+        }
+        var owners = named.Select(candidate => WindowsOf(candidate, installed)).ToArray();
+        var targets = open.Where(window =>
+        {
+            if (owners.Length > 0) return owners.Any(owns => owns(window));
+            var process = InstalledAppMatcher.Normalize(window.ProcessName);
+            return !IsAnotherBrowserApp(process, window.AppId) && InstalledAppMatcher.IsProcessOf(process, wanted);
+        }).ToArray();
         if (targets.Length == 0) throw new CommandRefusedException("not_found");
 
         var closed = 0;

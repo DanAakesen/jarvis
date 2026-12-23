@@ -13,13 +13,16 @@ public static class InstalledAppMatcher
 {
     public static IReadOnlyList<InstalledApp> FindBestMatches(string requestedName, IEnumerable<InstalledApp> apps)
     {
-        var query = Normalize(requestedName);
-        if (query.Length == 0) return [];
+        if (Normalize(requestedName).Length == 0) return [];
+        // An explicit qualifier ("Chrome (Work)") is never dropped to settle for the plain app.
+        var qualifiers = Regex.Matches(requestedName, @"\(([^()]*)\)")
+            .Select(match => Normalize(match.Groups[1].Value)).ToArray();
 
         var scored = apps
             .Where(app => !string.IsNullOrWhiteSpace(app.Name) && !IsEdge(app))
+            .Where(app => qualifiers.All(Normalize(app.Name).Contains))
             .GroupBy(app => Normalize(app.Name), StringComparer.Ordinal)
-            .Select(group => (App: group.First(), Score: Score(query, Normalize(group.First().Name))))
+            .Select(group => (App: group.First(), Score: Score(requestedName, group.First().Name)))
             .Where(match => match.Score >= 60)
             .OrderByDescending(match => match.Score)
             .ThenBy(match => match.App.Name, StringComparer.OrdinalIgnoreCase)
@@ -62,16 +65,17 @@ public static class InstalledAppMatcher
         process.Length > 0 && (process == wanted || Expand(process) == wanted ||
             ProcessAliases.TryGetValue(process, out var names) && names.Contains(wanted));
 
-    private static int Score(string query, string name)
+    private static int Score(string requestedName, string appName)
     {
-        query = Expand(query);
-        name = Expand(name);
+        var query = Expand(Normalize(requestedName));
+        var name = Expand(Normalize(appName));
         if (query == name) return 100;
         if (DiffersBySymbol(query, name)) return 0;
+        // One name counts inside another only from the start of a word: "MyCodex" is not "Codex".
         if (query.Length >= 3 && name.Contains(query, StringComparison.Ordinal))
-            return 80 + Math.Min(query.Length, 20) / 2;
+            return StartsAWord(query, appName) ? 80 + Math.Min(query.Length, 20) / 2 : 0;
         if (name.Length >= 3 && query.Contains(name, StringComparison.Ordinal))
-            return 75 + Math.Min(name.Length, 20) / 2;
+            return StartsAWord(name, requestedName) ? 75 + Math.Min(name.Length, 20) / 2 : 0;
 
         // Likeness is judged without the symbols, so spelling them out does not make "C#" pass for "F#".
         query = Regex.Replace(query, SymbolWords, "");
@@ -82,6 +86,13 @@ public static class InstalledAppMatcher
     }
 
     private const string SymbolWords = "plus|sharp";
+
+    private static bool StartsAWord(string part, string text)
+    {
+        var words = Regex.Split(text, @"[^\p{L}\p{N}+#]+");
+        return Enumerable.Range(0, words.Length).Any(first =>
+            Expand(Normalize(string.Concat(words[first..]))).StartsWith(part, StringComparison.Ordinal));
+    }
 
     // "Notepad" is not "Notepad++" and "Visual C" is not "Visual C#", however alike the names look.
     private static bool DiffersBySymbol(string query, string name)

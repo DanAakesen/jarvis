@@ -603,7 +603,102 @@ public sealed class WindowSwitcherTests
         // A misspelt name with the same symbols still finds it.
         Assert.Single(Find("notpad plus plus", "Notepad++"));
         // A part of a name that does not stop just before the symbol still finds it.
-        Assert.Single(Find("keys", "SharpKeys"));
+        Assert.Single(Find("keys", "Sharp Keys"));
+    }
+
+    [Fact]
+    public async Task ChromeProfile_IsNeverStoodInForByAnotherChromeWindowOrAWebApp()
+    {
+        static InstalledApp Chrome(string name, string id) =>
+            new(name, $"{name}.lnk", ExecutablePath: @"C:\Chrome\chrome.exe", AppUserModelId: id);
+        var work = Chrome("Google Chrome (Work)", "Chrome.UserData.Profile1");
+        InstalledApp[] installed = [Chrome("Google Chrome", "Chrome"), work, Music];
+        Assert.Equal(work, Assert.Single(InstalledAppMatcher.FindBestMatches("Google Chrome (Work)", installed)));
+        Assert.Empty(InstalledAppMatcher.FindBestMatches("Google Chrome (Work)", [installed[0]]));
+
+        _desktop.Add(2, "Now playing", "chrome", appId: "Chrome._crx_music");
+        Assert.Equal(default, await OpenApp(work, () => { }));
+        var personal = _desktop.Add(3, "Inbox - Google Chrome", "chrome", appId: "Chrome");
+        _desktop.Add(4, "New tab - Google Chrome", "chrome", appId: "ChromeBeta");
+        Assert.Equal(default, await OpenApp(work, () => { }));
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+            () => Close(work.Name, installed: installed))).Code);
+        Assert.Empty(_desktop.Activations);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var profile = _desktop.Add(5, "Board - Google Chrome", "chrome", appId: "Chrome.UserData.Profile1");
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close(work.Name, installed: installed));
+        Assert.Equal([profile], _desktop.CloseRequests);
+
+        // The browser by name takes its profiles, but not its web apps or another channel.
+        foreach (var name in new[] { "Google Chrome", "Chrome" })
+        {
+            _desktop.CloseRequests.Clear();
+            Assert.Equal("""{"closing":true,"windows":2}""", await Close(name, installed: installed));
+            Assert.Equal([personal, profile], _desktop.CloseRequests);
+        }
+    }
+
+    [Fact]
+    public async Task CloseApp_TakesANameWithoutItsQualifierOnlyWhileOneInstalledAppFitsIt()
+    {
+        InstalledApp beta = new("Codex (Beta)", "OpenAI.CodexBeta_x!App", true);
+        InstalledApp preview = new("Codex (Preview)", "OpenAI.CodexPreview_x!App", true);
+        var betaWindow = _desktop.Add(2, "Codex", "codex", appId: beta.Target);
+        _desktop.Add(3, "Codex", "codex", appId: preview.Target);
+
+        Assert.Equal("not_allowed", (await Assert.ThrowsAsync<CommandRefusedException>(
+            () => Close("Codex", installed: [beta, preview]))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+
+        // Listed twice, it is still one app.
+        foreach (var (name, installed) in new (string, InstalledApp[])[]
+            { ("Codex", [beta, beta]), ("Codex (Beta)", [beta, preview]) })
+        {
+            _desktop.CloseRequests.Clear();
+            Assert.Equal("""{"closing":true,"windows":1}""", await Close(name, installed: installed));
+            Assert.Equal([betaWindow], _desktop.CloseRequests);
+        }
+    }
+
+    [Fact]
+    public async Task CloseApp_LeavesAWindowThatCarriesAnotherInstalledAppsId()
+    {
+        InstalledApp stable = new("Codex", "Codex.lnk", ExecutablePath: @"C:\Codex\Codex.exe");
+        InstalledApp beta = new("Codex (Beta)", "OpenAI.CodexBeta_x!App", true);
+        var own = _desktop.Add(2, "Codex", "codex");
+        _desktop.Add(3, "Codex", "codex", appId: beta.Target);
+
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Codex", installed: [stable, beta]));
+        Assert.Equal([own], _desktop.CloseRequests);
+    }
+
+    [Fact]
+    public async Task Codex_NeverMeansAnAppThatOnlyEndsInThatName()
+    {
+        static IReadOnlyList<InstalledApp> Find(string wanted, string name) =>
+            InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(name, name)]);
+
+        Assert.Empty(Find("Codex", "MyCodex"));
+        Assert.Empty(Find("Codex", "xCodex"));
+        Assert.Empty(Find("MyCodex", "Codex"));
+        Assert.Single(Find("Codex", "OpenAI Codex"));
+        Assert.Single(Find("code", "VS Code"));
+        Assert.Single(Find("studio code", "Visual Studio Code"));
+
+        _desktop.Add(2, "Codex", "mycodex");
+        foreach (var installed in new InstalledApp[][] { [new("MyCodex", @"C:\MyCodex\MyCodex.exe")], [] })
+            Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+                () => Close("Codex", installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+    }
+
+    [Fact]
+    public void FollowOnInput_AcceptsNotepadPlusPlusByItsExactProcessName()
+    {
+        Assert.True(UiAutomationPolicy.IsAllowedApplication("notepad++"));
+        Assert.False(UiAutomationPolicy.IsAllowedApplication("notepad++ (1)"));
+        Assert.False(UiAutomationPolicy.IsAllowedApplication("g++"));
     }
 
     private static readonly InstalledApp Calculator = new("Calculator", "Microsoft.WindowsCalculator_x!App", true);
