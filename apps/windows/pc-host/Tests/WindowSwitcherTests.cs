@@ -528,6 +528,84 @@ public sealed class WindowSwitcherTests
         Assert.Equal([codex], _desktop.CloseRequests);
     }
 
+    private static readonly InstalledApp PlainEditor = new("Notepad", @"C:\Windows\notepad.exe");
+    private static readonly InstalledApp PlusEditor = new("Notepad++", "Notepad++.lnk",
+        ExecutablePath: @"C:\Notepad++\notepad++.exe");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Notepad_AndNotepadPlusPlus_AreNeverTakenForEachOther(bool plusFirst)
+    {
+        InstalledApp[] installed = plusFirst ? [PlusEditor, PlainEditor] : [PlainEditor, PlusEditor];
+        InstalledApp Match(string name) => Assert.Single(InstalledAppMatcher.FindBestMatches(name, installed));
+        Assert.Equal(PlainEditor, Match("notepad"));
+        Assert.Equal(PlusEditor, Match("Notepad++"));
+        Assert.Equal(PlusEditor, Match("notepad plus plus"));
+        Assert.Empty(InstalledAppMatcher.FindBestMatches("Notepad plus", installed));
+
+        // Opening switches to the named editor, and follow-on input is bound to that window alone.
+        var plain = _desktop.Add(2, "a - Notepad", "notepad");
+        var plus = _desktop.Add(3, "b - Notepad++", "notepad++");
+        _desktop.Foreground = plus;
+        var opened = await OpenApp(Match("Notepad"), () => { });
+        Assert.Equal([plain], _desktop.Activations);
+        Assert.True(_switcher.IsInFront(opened.WindowId!));
+        _desktop.Foreground = plus;
+        Assert.False(_switcher.IsInFront(opened.WindowId!));
+
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Notepad", installed: installed));
+        Assert.Equal([plain], _desktop.CloseRequests);
+        _desktop.CloseRequests.Clear();
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("notepad plus plus", installed: installed));
+        Assert.Equal([plus], _desktop.CloseRequests);
+
+        // With only the other editor running, it is neither switched to nor closed.
+        _desktop.Close(plain);
+        _desktop.Activations.Clear();
+        _desktop.CloseRequests.Clear();
+        Assert.Equal(default, await OpenApp(Match("Notepad"), () => { }));
+        Assert.Equal("not_found",
+            (await Assert.ThrowsAsync<CommandRefusedException>(() => Close("Notepad", installed: installed))).Code);
+        Assert.Empty(_desktop.Activations);
+        Assert.Empty(_desktop.CloseRequests);
+    }
+
+    [Theory]
+    [InlineData("Notepad", true)]
+    [InlineData("Notepad++", false)]
+    public async Task TheOtherNotepad_IsNeitherOpenedNorClosedInPlaceOfAMissingOne(string wanted, bool onlyPlus)
+    {
+        var other = onlyPlus ? PlusEditor : PlainEditor;
+        Assert.Empty(InstalledAppMatcher.FindBestMatches(wanted, [other]));
+
+        _desktop.Add(2, "a", onlyPlus ? "notepad++" : "notepad");
+        // Installed, or running without being installed.
+        foreach (var installed in new InstalledApp[][] { [other], [] })
+            Assert.Equal("not_found",
+                (await Assert.ThrowsAsync<CommandRefusedException>(() => Close(wanted, installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+    }
+
+    [Fact]
+    public void FuzzyMatching_NeverBridgesAPlusOrSharpName()
+    {
+        static IReadOnlyList<InstalledApp> Find(string wanted, params string[] names) =>
+            InstalledAppMatcher.FindBestMatches(wanted, names.Select(name => new InstalledApp(name, name)));
+
+        Assert.Empty(Find("Visual C", "Visual C#", "Visual C++"));
+        Assert.Equal("Visual C#", Assert.Single(Find("visual c sharp", "Visual C#", "Visual C++")).Name);
+        // Close enough by edit distance to match if the symbols did not count, or if they counted as letters.
+        Assert.Empty(Find("Sourcetree Database Studio Profesional", "Sourcetree Database Studio Professional+"));
+        Assert.Empty(Find("C#", "F#"));
+        Assert.Empty(Find("C++", "D++"));
+        Assert.Empty(Find("C#", "C+"));
+        // A misspelt name with the same symbols still finds it.
+        Assert.Single(Find("notpad plus plus", "Notepad++"));
+        // A part of a name that does not stop just before the symbol still finds it.
+        Assert.Single(Find("keys", "SharpKeys"));
+    }
+
     private static readonly InstalledApp Calculator = new("Calculator", "Microsoft.WindowsCalculator_x!App", true);
 
     private async Task<string> Close(

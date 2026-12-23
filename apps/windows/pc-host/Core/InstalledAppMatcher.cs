@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Jarvis.PcHost.Core;
 
 public sealed record InstalledApp(
@@ -65,15 +67,34 @@ public static class InstalledAppMatcher
         query = Expand(query);
         name = Expand(name);
         if (query == name) return 100;
+        if (DiffersBySymbol(query, name)) return 0;
         if (query.Length >= 3 && name.Contains(query, StringComparison.Ordinal))
             return 80 + Math.Min(query.Length, 20) / 2;
         if (name.Length >= 3 && query.Contains(name, StringComparison.Ordinal))
             return 75 + Math.Min(name.Length, 20) / 2;
 
+        // Likeness is judged without the symbols, so spelling them out does not make "C#" pass for "F#".
+        query = Regex.Replace(query, SymbolWords, "");
+        name = Regex.Replace(name, SymbolWords, "");
         var distance = EditDistance(query, name);
         var similarity = 1d - (double)distance / Math.Max(query.Length, name.Length);
         return similarity >= 0.6 ? (int)(similarity * 75) : 0;
     }
+
+    private const string SymbolWords = "plus|sharp";
+
+    // "Notepad" is not "Notepad++" and "Visual C" is not "Visual C#", however alike the names look.
+    private static bool DiffersBySymbol(string query, string name)
+    {
+        var (shorter, longer) = query.Length <= name.Length ? (query, name) : (name, query);
+        var at = longer.IndexOf(shorter, StringComparison.Ordinal);
+        if (at < 0) return Symbols(query) != Symbols(name);
+        var rest = longer.AsSpan(at + shorter.Length);
+        return rest.StartsWith("plus") || rest.StartsWith("sharp");
+    }
+
+    private static string Symbols(string normalized) =>
+        string.Concat(Regex.Matches(normalized, SymbolWords).Select(match => match.Value));
 
     // Spoken short forms of app names, applied to normalized text ("VS Code Insiders" and
     // "vscode-insiders" both become "visualstudiocodeinsiders").
@@ -106,8 +127,10 @@ public static class InstalledAppMatcher
                 executable.Equals("msedge_proxy.exe", StringComparison.OrdinalIgnoreCase));
     }
 
+    // "+" and "#" are part of a name ("Notepad++", "C#"), so they read as the words Dan says for them.
     public static string Normalize(string value) =>
-        new(value.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+        new(value.Replace("+", "plus").Replace("#", "sharp")
+            .Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
 
     private static int EditDistance(string left, string right)
     {
