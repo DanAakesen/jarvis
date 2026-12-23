@@ -7335,10 +7335,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const heldToFirstTab = { target: {
         windowId: expect.any(String), document: { tabId: pc.tabs[0]!.id, url: pc.tabs[0]!.url }, carried: true,
       } };
-      const switchTab = () => {
-        pc.tabs[0]!.focused = false;
-        pc.tabs[1]!.focused = true;
-      };
+      const switchTab = (to = 1) => { pc.tabs.forEach((tab, index) => { tab.focused = index === to; }); };
       const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
       return { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab };
     };
@@ -7373,6 +7370,47 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       second.finish(switched ? 'The tab changed.' : 'Typed eggs.');
       await until(() => outputs().length === 2, 'the second answer');
     });
+
+    it.each(['PI', 'the quick control'])(
+      'keeps a correction %s repeats off another tab, through a failed PI turn, and types it once Dan is back', async (by) => {
+        const { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab } = await typedMilkInChrome();
+        const words = 'Now type "eggs" there too.';
+        const act = (run: (typeof provider.runs)[number]) => tool(run, 'pc_act', { goal: 'Type "eggs" into the search bar' });
+        let turn = 1;
+        const askPi = async (tools: (run: (typeof provider.runs)[number]) => Promise<void>, end: 'finishes' | 'fails') => {
+          const started = provider.runs.length;
+          turn += 1;
+          say(turn, turn * 4_000, words);
+          await until(() => provider.runs.length === started + 1, 'the follow-up');
+          const run = provider.runs[started]!;
+          expect(run.pcTurn).toEqual(heldToFirstTab);
+          await tools(run);
+          if (end === 'fails') run.fail('provider unavailable');
+          else run.finish('Done.');
+          await until(() => outputs().length === turn, 'the answer');
+        };
+        // One spoken correction with one real pc_act, on the named route.
+        const correct = async (outcome: 'refused' | 'ok') => {
+          if (by === 'PI') return askPi(async run => { expect(await act(run)).toMatchObject({ outcome }); }, 'finishes');
+          turn += 1;
+          say(turn, turn * 4_000, words, 'control_windows');
+          await until(() => outputs().length === turn, 'the command receipt');
+          expect(receipt(turn - 1)).toMatchObject({ status: outcome === 'ok' ? 'completed' : 'refused' });
+        };
+
+        switchTab();
+        await correct('refused');
+        await askPi(async run => {
+          // An app the PC does not have: the open definitely did not happen, so the hold stays.
+          expect(await tool(run, 'pc_open', { target: 'app', value: 'Calculator' })).toMatchObject({ outcome: 'refused' });
+          expect(await act(run)).toMatchObject({ outcome: 'refused' });
+        }, 'fails');
+        await correct('refused');
+        expect(pc.typed).toEqual(['milk']);
+        switchTab(0);
+        await correct('ok');
+        expect(pc.typed).toEqual(['milk', 'eggs']);
+      });
 
     it.each(['PI', 'the quick control'])(
       'scrolls the tab Dan switched to when %s handles his words, and still types only into the one PI worked in', async (by) => {
