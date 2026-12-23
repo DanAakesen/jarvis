@@ -115,7 +115,16 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         ]);
         if (later.length) throw new ToolRefusal('A newer owner message superseded this food reply.');
         if (energyKcal !== undefined && !showsEnergy(history.messages, energyKcal)) return null;
-        const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel }, signal);
+        const describePhoto = async (attachmentId: string) => {
+          try {
+            const file = await request.server.conversationAttachments?.read(owner, attachmentId);
+            return file?.status === 'ready' ? file.content : null;
+          } catch {
+            signal.throwIfAborted();
+            return null;
+          }
+        };
+        const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel, describePhoto }, signal);
         return { history: history.messages, answer };
       };
       const saveApproved = async (store: ReturnType<InternalNutrition>, channel: string,

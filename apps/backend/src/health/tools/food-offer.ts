@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import type { ApprovalModelPort } from '../../core/approval-interpreter.js';
-import type { ConversationMessage } from '../../core/conversation-store.js';
+import type { ConversationHistoryMessage, ConversationMessage } from '../../core/conversation-store.js';
 import { dayKey, localDateTimeInstant, localTimeLabel } from '../../proactive/time.js';
 import type { MealInput, Nutrients } from '../nutrition/model.js';
 import { mealDatesSchema } from '../nutrition/review.js';
+import { energyTextPattern } from './food-label.js';
 
 type FoodOfferStatus = 'declined' | 'new' | 'revised' | 'unanswered' | 'no_offer' | 'unavailable';
 export type FoodOfferResolution = { status: FoodOfferStatus } | {
@@ -14,14 +15,19 @@ export type FoodOfferResolution = { status: FoodOfferStatus } | {
   requestedDates: readonly string[];
   food: Nutrients & { mealName: string; mealType: string | null; occurredAt: string };
 };
+type OfferMessage = ConversationMessage & Partial<Pick<ConversationHistoryMessage, 'attachments'>>;
+/** The description already stored for an uploaded picture, or null when there is none. */
+export type DescribeFoodPhoto = (attachmentId: string) => Promise<string | null>;
 interface ResolveFoodOfferInput {
-  source: ConversationMessage;
-  history: readonly ConversationMessage[];
+  source: OfferMessage;
+  history: readonly OfferMessage[];
   draft?: { messageId: string; meal: MealInput } | null | undefined;
   model?: ApprovalModelPort | undefined;
+  describePhoto?: DescribeFoodPhoto | undefined;
 }
 
 const unanswered = { status: 'unanswered' } as const;
+const unnamedPhotoMeal = 'Photo meal';
 const numericEvidence = z.object({
   value: z.number().nonnegative(),
   quote: z.string().min(1).max(200),
@@ -94,10 +100,38 @@ export function showsEnergy(history: readonly ConversationMessage[], energyKcal:
     Array.from(message.text.matchAll(numberLiterals)).some(([literal]) => statedNumber(literal, energyKcal, tolerance(energyKcal))));
 }
 
-function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extractedFood>,
-  prior: readonly ConversationMessage[]): Nutrients | null {
-  if (!prior.some(message => BigInt(message.id) <= BigInt(offer.id) &&
-      message.text.toLocaleLowerCase().includes(food.mealName.toLocaleLowerCase()))) return null;
+const showsCalories = (message: ConversationMessage) => message.role === 'jarvis' &&
+  energyTextPattern.test(message.text.replace(/\*\*|__/gu, ''));
+const uploadedImages = (message: OfferMessage) =>
+  message.attachments?.filter(attachment => attachment.contentType.startsWith('image/')) ?? [];
+function seenCameraLook(message: OfferMessage) {
+  const look = message.metadata?.visualContext;
+  return look?.source === 'camera' && (look.description || look.visualPath === 'image') ? look : null;
+}
+
+const lastIndex = <T>(items: readonly T[], matches: (item: T) => boolean) =>
+  items.reduce((found, item, index) => matches(item) ? index : found, -1);
+
+// The picture behind Jarvis's latest estimate: on Dan's last message before it, with no newer upload since.
+function estimatedPhoto(source: OfferMessage, prior: readonly OfferMessage[]) {
+  const at = lastIndex(prior, showsCalories);
+  const before = prior.slice(0, Math.max(at, 0));
+  const turn = before[lastIndex(before, message => message.role === 'dan')];
+  if (!turn || !uploadedImages(turn).length && !seenCameraLook(turn) ||
+      [...prior.slice(at + 1), source].some(message => message.role === 'dan' && uploadedImages(message).length)) return null;
+  // Only words about this meal may name it: nothing up to an earlier estimate.
+  return { offerId: prior[at]!.id, turn, words: prior.slice(lastIndex(before, showsCalories) + 1, at + 1) };
+}
+
+async function photoDescription(turn: OfferMessage, describe: DescribeFoodPhoto | undefined): Promise<string | null> {
+  const uploads = describe ? await Promise.all(uploadedImages(turn).map(image => describe(image.id))) : [];
+  return [seenCameraLook(turn)?.description, ...uploads].filter(Boolean).join('\n').slice(0, 2000) || null;
+}
+
+const mentions = (texts: readonly string[], name: string) =>
+  texts.some(text => text.toLocaleLowerCase().includes(name.toLocaleLowerCase()));
+
+function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extractedFood>): Nutrients | null {
   const fields = ['energyKcal', 'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams'] as const;
   for (const field of fields) {
     const evidence = food[field];
@@ -125,14 +159,19 @@ function restatesDraft(offerId: string, numbers: Nutrients | null, draft: { mess
   return offerId === shown?.id && offerId === replies.at(-1)?.id;
 }
 
-export async function resolveFoodOffer({ source, history, draft, model }: ResolveFoodOfferInput, signal: AbortSignal): Promise<FoodOfferResolution> {
+export async function resolveFoodOffer({ source, history, draft, model, describePhoto }: ResolveFoodOfferInput,
+  signal: AbortSignal): Promise<FoodOfferResolution> {
   signal.throwIfAborted();
   if (source.role !== 'dan' || !/^[1-9]\d{0,18}$/u.test(source.id) || !source.text.trim() || Buffer.byteLength(source.text) > 10_000) return unanswered;
   if (draft && (!/^[1-9]\d{0,18}$/u.test(draft.messageId) || BigInt(draft.messageId) >= BigInt(source.id))) return unanswered;
   const prior = priorMessages(source, history);
   if (!draft && !prior.some(message => message.role === 'jarvis')) return { status: 'no_offer' };
   if (!model) return { status: 'unavailable' };
-  const describe = ({ id, role, text, at }: ConversationMessage) => ({ id, role, text, date: dayKey(at), time: localTimeLabel(at) });
+  const photo = estimatedPhoto(source, prior);
+  const pictured = photo ? await photoDescription(photo.turn, describePhoto) : null;
+  signal.throwIfAborted();
+  const describe = ({ id, role, text, at }: ConversationMessage) => ({ id, role, text, date: dayKey(at), time: localTimeLabel(at),
+    ...(pictured && id === photo?.turn.id ? { photo: pictured } : {}) });
   const payload = JSON.stringify({ history: prior.map(describe), reply: describe(source), draft: draft ? {
     messageId: draft.messageId, mealName: draft.meal.mealName, mealDate: draft.meal.mealDate,
     localTime: localTimeLabel(new Date(draft.meal.occurredAt)), mealType: draft.meal.mealType,
@@ -150,7 +189,17 @@ export async function resolveFoodOffer({ source, history, draft, model }: Resolv
     const requestedDates = answer.mealDates ?? (answer.mealDate ? [answer.mealDate] : []);
     if (answer.mealDate && !requestedDates.includes(answer.mealDate)) return unanswered;
     const offer = prior.find(message => message.id === answer.offerMessageId && message.role === 'jarvis');
-    const numbers = offer && answer.food ? quotedNumbers(offer, answer.food, prior) : null;
+    // A food name must come from the conversation or the picture. A picture estimate nothing names gets a neutral label.
+    let mealName: string | null = null;
+    if (offer && answer.food) {
+      const name = answer.food.mealName;
+      if (photo?.offerId === offer.id) {
+        mealName = mentions([...photo.words.map(message => message.text), pictured ?? ''], name) ? name : unnamedPhotoMeal;
+      } else if (mentions(prior.filter(message => BigInt(message.id) <= BigInt(offer.id)).map(message => message.text), name)) {
+        mealName = name;
+      }
+    }
+    const numbers = mealName ? quotedNumbers(offer!, answer.food!) : null;
     let meal: Nutrients & { mealName: string; mealType: string | null };
     let originalTime: Date;
     const namesDraft = draft && answer.offerMessageId === draft.messageId;
@@ -162,8 +211,8 @@ export async function resolveFoodOffer({ source, history, draft, model }: Resolv
       originalTime = new Date(draft.meal.occurredAt);
     } else {
       if (draft && BigInt(answer.offerMessageId) <= BigInt(draft.messageId)) return unanswered;
-      if (!offer || !answer.food || !numbers) return unanswered;
-      meal = { mealName: answer.food.mealName, mealType: null, ...numbers };
+      if (!offer || !mealName || !numbers) return unanswered;
+      meal = { mealName, mealType: null, ...numbers };
       originalTime = prior.slice().reverse().find(message => message.role === 'dan' && BigInt(message.id) < BigInt(offer.id))?.at ?? offer.at;
     }
     const onlyDate = requestedDates.length === 1 ? requestedDates[0]! : null;

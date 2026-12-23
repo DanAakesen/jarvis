@@ -116,3 +116,80 @@ describe('conversational food offers', () => {
     expect(await resolveFoodOffer({ ...input, model: async () => undefined }, signal)).toEqual({ status: 'unavailable' });
   });
 });
+
+describe('approving an estimate of a photo', () => {
+  const upload = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'image.jpg', contentType: 'image/jpeg', size: 4321 };
+  const look = { source: 'camera' as const, capturedAt: '2026-12-01T12:00:00Z', description: 'En flaske proteindrik.',
+    visualPath: 'caption' as const, visualReason: 'image_accepted' };
+  const sent = message('3', 'dan', '', '2026-12-01T12:00:00Z');
+  const uploaded = { ...sent, attachments: [upload] };
+  const seen = { ...sent, metadata: { visualContext: look } };
+  const shown = message('4', 'jarvis', 'For 220 ml anslår jeg: Protein: 24 g Kalorier: ca. **101** kcal Fedt: 0 g', '2026-12-01T12:00:02Z');
+  const banana = message('1', 'dan', 'How much is a banana?', '2026-12-01T08:00:00Z');
+  const bananaOffer = message('2', 'jarvis', 'A banana is about 90 kcal.', '2026-12-01T08:00:02Z');
+  const yes = message('9', 'dan', 'Log den', '2026-12-01T12:01:00Z');
+  const output = (mealName: string, offerMessageId = '4') => ({ status: 'approved', offerMessageId, mealType: null, mealDate: null,
+    localTime: null, food: { mealName, energyKcal: { value: 101, quote: '101 kcal' }, proteinGrams: { value: 24, quote: '24 g' },
+      carbohydratesGrams: null, fatGrams: { value: 0, quote: '0 g' }, fiberGrams: null } });
+  async function resolve(history: ConversationMessage[], mealName: string, describePhoto?: () => Promise<string | null>,
+    offerMessageId = '4') {
+    let prompt = '';
+    const result = await resolveFoodOffer({ source: yes, history, describePhoto, model: async (input) => {
+      prompt = input.user;
+      return JSON.stringify(output(mealName, offerMessageId));
+    } }, signal);
+    return { result, asked: (JSON.parse(prompt).history as { id: string; photo?: string }[]) };
+  }
+  const saved = (mealName: string) => ({ status: 'approved', origin: 'conversation',
+    food: { mealName, energyKcal: 101, proteinGrams: 24, fatGrams: 0, carbohydratesGrams: null } });
+
+  it('lets the interpreter name the food from a camera look or an uploaded picture’s stored description', async () => {
+    const camera = await resolve([seen, shown], 'proteindrik');
+    expect(camera.result).toMatchObject(saved('proteindrik'));
+    expect(camera.asked[0]!.photo).toBe(look.description);
+    const describePhoto = vi.fn(async () => 'A bottle of protein drink.');
+    const attached = await resolve([uploaded, shown], 'protein drink', describePhoto);
+    expect(attached.result).toMatchObject(saved('protein drink'));
+    expect(attached.asked[0]!.photo).toBe('A bottle of protein drink.');
+    expect(describePhoto).toHaveBeenCalledWith(upload.id);
+  });
+
+  it.each([['an uploaded photo nothing describes', uploaded, null], ['a camera look in other words', seen, null],
+    ['an upload described in another language', uploaded, 'A bottle of protein drink.']] as const)(
+    'saves the shown numbers for %s without inventing a name', async (_, photo, description) => {
+      const { result } = await resolve([photo, shown], 'skyr', async () => description);
+      expect(result).toMatchObject(saved('Photo meal'));
+    });
+
+  it('does not take the name of an earlier meal for the photographed one', async () => {
+    const { result } = await resolve([banana, bananaOffer, uploaded, shown], 'banana');
+    expect(result).toMatchObject(saved('Photo meal'));
+  });
+
+  it.each<[string, ConversationMessage[]]>([
+    ['a text-only estimate after an unrelated picture', [{ ...uploaded, id: '1' }, message('2', 'dan', 'What is in my usual?', '2026-12-01T12:00:00Z'), shown]],
+    ['a document instead of a picture', [{ ...sent, attachments: [{ ...upload, contentType: 'application/pdf' }] } as ConversationMessage, shown]],
+    ['a shared screen', [{ ...seen, metadata: { visualContext: { ...look, source: 'screen' } } }, shown]],
+    ['a camera look Jarvis never saw', [{ ...sent, metadata: { visualContext: { source: 'camera', capturedAt: look.capturedAt,
+      visualPath: 'caption', visualReason: 'vision_failed' } } }, shown]],
+    ['a newer picture after the estimate', [uploaded, shown, { ...uploaded, id: '5', at: shown.at } as ConversationMessage]],
+  ])('rejects an invented name for %s', async (_, history) => {
+    const { result, asked } = await resolve(history, 'proteindrik', async () => 'A car.');
+    expect(result).toEqual({ status: 'unanswered' });
+    expect(asked.every(entry => entry.photo === undefined)).toBe(true);
+  });
+
+  it('gives a picture estimate no special standing once a newer estimate exists', async () => {
+    const newer = message('6', 'jarvis', 'About 300 kcal for the soup.', '2026-12-01T12:00:40Z');
+    const { result } = await resolve([uploaded, shown, message('5', 'dan', 'And soup?', '2026-12-01T12:00:30Z'), newer],
+      'proteindrik', async () => 'proteindrik');
+    expect(result).toEqual({ status: 'unanswered' });
+  });
+
+  it('still requires the shown numbers', async () => {
+    const answer = output('proteindrik');
+    answer.food.energyKcal = { value: 202, quote: '202 kcal' };
+    expect(await resolveFoodOffer({ source: yes, history: [seen, shown], model: async () => JSON.stringify(answer) }, signal))
+      .toEqual({ status: 'unanswered' });
+  });
+});
