@@ -504,10 +504,11 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     if(!text.trim()||text.length>maxText){setError(refusals.invalid);return;}
     if(attachments.items.length){setError(refusals.attachments);return;}
     if(followUpRef(owner)){setError(refusals.followup);return;}
-    // An untouched retry (the box not typed into since, the same words, the same conversation, a connection that still holds the id) reuses its press's id, so the server can answer with the original
-    // receipt. Anything else, also identical words typed again, is a new press with its own id. After the connection was lost the outcome is unknown: that id is never used again.
+    // An untouched retry (the box not typed into since, the same words) reuses its press's id, so the server can answer with the original receipt and never acts twice. A Live press keeps that id
+    // across calls and main repeats it as first sent; a Realtime one only in the same conversation on a connection that still holds it. Anything else, also identical words typed again, is a
+    // new press with its own id.
     const {id,retry}=presses.claim({owner:generation,text,edits:typedEdits.current,session:voice.session()});
-    const mine:VoicePress={id,text,owner:generation,edits:typedEdits.current,box:boxChanges.current,chat:chatSends.current};
+    const mine:VoicePress={id,text,owner:generation,edits:typedEdits.current,box:boxChanges.current,chat:chatSends.current,...(state.liveCall?{live:true}:{})};
     voiceSending.current=true;setError("");
     voiceState(true);
     try{
@@ -516,23 +517,27 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       const result=await voice.sendText(id,text,retry?undefined:look);
       if(activeOwner.current!==generation)return;
       voiceSending.current=false;
-      if(result.stale){
-        // The call ended while the message waited. It may be stored and only its own id can show that, so it is kept as lost (that id is never sent again) when its conversation is known.
-        if(result.status==="unconfirmed"&&result.sessionId)presses.keep({...mine,sessionId:result.sessionId,lost:true});
+      if(result.stale&&result.status!=="accepted"&&result.status!=="rejected"){
+        // The call ended while the message waited. It may be stored and only its own id can show that. A Live press is kept for Dan's next Send; a Realtime one is kept as lost
+        // (that id is never sent again) when its conversation is known.
+        if(result.status==="unconfirmed"){
+          if(mine.live)presses.keep(mine);
+          else if(result.sessionId)presses.keep({...mine,sessionId:result.sessionId,lost:true});
+        }
         voiceState(false);setError(result.status==="unconfirmed"?unconfirmedNotice:result.message??refusals.changed);return;
       }
       if(result.status==="accepted")voiceTaken(mine);
       else if(result.status==="rejected"){presses.drop(id);voiceState(false);setError(rejectionText(result.reason));}
       else if(result.status==="unconfirmed"){presses.keep({...mine,sessionId:result.sessionId});voiceState(false);setError(unconfirmedNotice);void history();}
       else{
-        // Nothing was sent. If the held message was sent on a connection that is gone, its outcome stays unknown: History may
-        // still show it, and only Dan's next press sends the text again, under a new id.
+        // Nothing was sent. A Realtime press whose connection is gone stays unknown: History may still show it, and only Dan's next press sends the text again, under a new id.
+        // A Live press keeps its id, so the other provider goes on refusing it until Dan edits the words.
         if(retry&&result.message===refusals.unknown)presses.lose(id);
         voiceState(false);setError(result.message??refusals.connecting);
       }
     }finally{voiceSending.current=false;}
   };
-  // The call ended: the connection that carried these presses is gone, so their ids are never sent again, but each stays findable on History (also from Chat) until the owner changes.
+  // The call ended: the connection that carried these presses is gone. Each stays findable on History (also from Chat) until the owner changes; only a Live id may be sent again.
   useEffect(()=>{if(!state.voice)presses.lose();},[state.voice,presses]);
   // The server refused a draft revision it already holds. The authoritative conversation and draft are read again; the history
   // shows the accepted message, and the box keeps whatever is newer than the revision that was refused. No reply is attached to

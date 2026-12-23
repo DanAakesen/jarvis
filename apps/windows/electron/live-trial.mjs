@@ -13,8 +13,9 @@
 // exists (every package); it is exercised offline with a fake RTCPeerConnection and has not run in Chromium.
 //
 // A provider switch is End, then the other start. What survives it is Dan's: the typed draft lives with the composer, and a message whose outcome is unknown
-// stays unknown. It is sent again only on the provider that has it in doubt, and only on that connection (each transport enforces that); the other provider
-// refuses it, because a second send there could save it twice. It is NOT one conversation: a Live call opens its own conversation on the host.
+// stays unknown. It is sent again only on the provider that has it in doubt; the other provider refuses it, because a second send there could save it twice.
+// Realtime repeats it only on that connection; Live also after a reconnect or in a later call, exactly as first sent (each transport enforces that). It is NOT
+// one conversation: a Live call opens its own conversation on the host.
 //
 // The Windows context is a second port: `windows: { shared(), resolve(), follow?(), revoke(tabId, grant), holds(tabId, grant) }`. `shared()` says, synchronously and
 // before anything else, which tab the press shared (`{ tabId, title }`), or nothing. With no share the offer names only where Dan is (`windowsOrigin`, never a grant), and only to a host that advertised

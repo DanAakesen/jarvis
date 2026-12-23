@@ -21,13 +21,16 @@
 //     without a receipt or with a receipt already used is dropped and never reaches the renderer (`createMotionLedger`, shared/live-wire.mjs). It does not matter
 //     that the start settled, or that the call has since reconnected: the controls (stop, stopRetained, share, hangup) never wait for it.
 //   - Typed text is one message at a time on this socket; `accepted` means saved and nothing more (never dispatched, never heard). A message whose receipt
-//     is lost, or whose call ends, is `unconfirmed` and its id stays in doubt across calls: it is sent again only on the same socket and under the same text
-//     (the host replays the saved receipt), never on another one. While Dan shares on a call whose typed-ready frame said `acceptsVisualFrame: true`, the message carries one frame of that share (shared/voice-text-wire.mjs): it is uploaded first
-//     through the `frames` port, and Stop, a switch, a withdrawn consent, a reconnect, End or a failed upload drops it with nothing sent. A retry repeats the same `visual` block. It is settled only by the host's receipt for that id, by `settleFromHistory` (the whole storage
-//     binding of a04ce632a: the owner, the original conversation, kind `voice`, its own id and a sourceTurnId; the same words alone never settle it), or by
-//     Dan saying it is not there (`forget`). Another accepted press, with the same words or others, never settles it. Every unresolved id is kept, however many
-//     there are: nothing is evicted to make room and nothing replaces the old cap. Only a sign-out or a new account (`reset`) clears them, and the owner an
-//     id was sent for decides who may list, settle or forget it.
+//     is lost, or whose call ends, is `unconfirmed` and its id stays in doubt across calls. While Dan shares on a call whose typed-ready frame said
+//     `acceptsVisualFrame: true`, the message carries one frame of that share (shared/voice-text-wire.mjs): it is uploaded first through the `frames` port, and
+//     Stop, a switch, a withdrawn consent, a reconnect, End or a failed upload drops it with nothing sent. Dan's next Send of it, on this socket or a later
+//     call, repeats the same id, text and `visual` block as first sent: no new frame, no upload and no age limit. On a later connection only `accepted` answers
+//     it, because the host can refuse `busy` or `not_ready` before it looks the id up, and a stored press conflicts with the new conversation: any rejection
+//     there stays `unconfirmed`. It is settled only by the host's receipt for that id, by `settleFromHistory` (the whole storage binding of a04ce632a: the owner,
+//     the original conversation, kind `voice`, its own id and a sourceTurnId; the same words alone never settle it), or by Dan saying it is not there (`forget`).
+//     Another accepted press, with the same words or others, never settles it. Every unresolved id is kept, however many there are: nothing is evicted to make
+//     room and nothing replaces the old cap. Only a sign-out or a new account (`reset`) clears them, and the owner an id was sent for decides who may list, settle
+//     or forget it.
 //   - A lookup Dan typed is work under its own executor: the call id `typed_<messageId>` and NO delegation id, in `work.started`, `work.finished`, `session.resumed.retained[]`
 //     and a stop receipt's `calls[]`. What decides the executor is the delegation id on the frame, never the call id: provider work may carry any call id, and a lookup and a
 //     provider call may share an epoch and call id. Every map is keyed by the epoch, the call id AND the executor, so one never ends, overwrites or lists the other. A mixed,
@@ -123,10 +126,11 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (!held) return;
     pending = undefined;
     held.cancel();
-    if (result.status === "accepted") accept(result.messageId, held.ws, { submissionId: held.id, owner: held.owner, conversationId: held.conversationId });
-    if (result.status === "unconfirmed") doubt.set(held.id, { text: held.text, visual: held.visual, ws: held.ws, owner: held.owner, conversationId: held.conversationId });
+    const answer = held.crossed && result.status === "rejected" ? { status: "unconfirmed" } : result;
+    if (answer.status === "accepted") accept(answer.messageId, held.ws, { submissionId: held.id, owner: held.owner, conversationId: held.sentIn });
+    if (answer.status === "unconfirmed") doubt.set(held.id, { text: held.text, visual: held.visual, ws: held.ws, owner: held.owner, conversationId: held.conversationId, sentIn: held.sentIn, crossed: held.crossed });
     else doubt.delete(held.id);
-    held.resolve(result);
+    held.resolve(answer);
   }
   function textReceipt(frame, ws) {
     const receipt = validReceipt(frame);
@@ -135,8 +139,9 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (pending?.id === id && pending.ws === ws) { settleText(rest); return; }
     const late = doubt.get(id);
     if (late?.ws === ws) {
+      if (late.crossed && rest.status !== "accepted") return;
       doubt.delete(id);
-      if (rest.status === "accepted") accept(rest.messageId, ws, { submissionId: id, owner: late.owner, conversationId: late.conversationId });
+      if (rest.status === "accepted") accept(rest.messageId, ws, { submissionId: id, owner: late.owner, conversationId: late.sentIn });
       notify({ ...rest, clientMessageId: id, type: lateReceiptType });
     }
   }
@@ -201,17 +206,18 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (!current.typedReady) throw new Error(refusals.waiting);
     if (pending || current.viewing) throw new Error(refusals.pending);
     const earlier = doubt.get(clientMessageId);
-    if (earlier && earlier.ws !== current.ws) throw new Error(refusals.unknown);
     if (earlier && earlier.text !== text) throw new Error(refusals.invalid);
     const ws = current.ws;
-    // The account and the conversation the press was sent in: the only ones History may settle it for, whatever call is running when it is read.
+    // The account and the conversation the press was first sent in: the only ones History may settle it for, whatever call is running when it is read.
     const owner = earlier?.owner ?? current.ownerId;
     const conversationId = earlier?.conversationId ?? current.binding?.jarvisSessionId;
+    const sentIn = current.binding?.jarvisSessionId;
+    const crossed = !!earlier && (earlier.crossed || earlier.ws !== ws);
     // A retry repeats the view its first frame carried and never takes another.
     const visual = earlier ? earlier.visual : view && current.acceptsVisualFrame ? await upload(current, clientMessageId, view) : undefined;
     try { ws.send(JSON.stringify(withView(frame, visual))); } catch { throw new Error(refusals.reconnecting); }
     return new Promise(resolve => {
-      const held = { id: clientMessageId, text, visual, ws, owner, conversationId, resolve, cancel: () => {} };
+      const held = { id: clientMessageId, text, visual, ws, owner, conversationId, sentIn, crossed, resolve, cancel: () => {} };
       held.cancel = after(receiptWait, () => { if (pending === held) settleText({ status: "unconfirmed" }); });
       pending = held;
     });

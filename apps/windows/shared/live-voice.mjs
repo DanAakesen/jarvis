@@ -715,8 +715,8 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     }
     try {
       const result = await live.sendText(clientMessageId, text, ...(view ? [view] : []));
-      // The call ended or another began while it waited: nothing here may claim the message arrived.
-      if (run !== mine) return { status: "unconfirmed", stale: true };
+      // The call ended or another began while it waited: only the server's own receipt may still say what happened to the message.
+      if (run !== mine) return result?.status === "accepted" || result?.status === "rejected" ? { ...result, stale: true } : { status: "unconfirmed", stale: true };
       if (result?.status === "unconfirmed") void settle();
       return result;
     } catch (error) {

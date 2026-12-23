@@ -26,8 +26,9 @@
 //               reply is queued while the cancelled one ends. A `conflict` after an accepted receipt is ignored.
 //   dedup       Per connection. The same id and text after an accepted receipt replays it. The same id with other text while
 //               the first is unanswered closes the call (1008), so this client never sends that.
-//   unknown     A socket that drops before the receipt leaves the outcome unknown. The id and text are never sent again on
-//               another connection; History decides what happened.
+//   unknown     A socket that drops before the receipt leaves the outcome unknown and History decides what happened. Realtime never sends that id
+//               and text on another connection. Live repeats the same id, text and `visual` on Dan's next Send, also after a reconnect; there only
+//               `accepted` answers it, because a stored press conflicts in the new conversation and `busy`/`not_ready` come before the id is looked up.
 //   unanswered  server `{type:"jarvis.voice.reply.unavailable", messageId, reason:"timeout"|"ambiguous"}`: additive, once per
 //               accepted typed message, after its accepted receipt, when the server finally gives up on a reply (never on an
 //               interruption, rejection, interim retry, completed reply or unconfirmed disconnect). `messageId` is the
