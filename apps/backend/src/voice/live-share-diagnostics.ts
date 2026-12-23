@@ -20,7 +20,8 @@ import { VOICE_TOOL_ASK_JARVIS } from './tool-contract.js';
  *                  there until its first break of `OVERLAP_BREAK_MS`, and `spokeMs` how much of Dan's speech fell before that break (a
  *                  short acknowledgement reads small). Speech Dan had already begun when the model started is not counted, through his
  *                  own first such break. Both are places on the provider's transcript timeline, not what Dan's speaker played.
- *                  Written when the session ends, because either side's fragments can arrive late.
+ *                  Written when the session ends, because either side's fragments can arrive late. A missing row is inconclusive and a row
+ *                  may be echo; `docs/reference/logs.md` lists the limits.
  *
  * A `call` with no `result` never reached the tool's judgment (Dan's words were unavailable or unattributable, the arguments were
  * invalid, or the call was stopped). A `result` with no `spoke` means no model speech reached the sideband after it. Nothing logged here
@@ -68,8 +69,11 @@ export interface LiveShareDiagnosticsOptions {
 export interface LiveShareDiagnostics {
   /** The transport's lifecycle event. Never throws. */
   lifecycle(event: LiveLifecycleEvent): void;
-  /** Any event the provider sent on the session's sideband. Never throws. */
-  provider(event: Readonly<Record<string, unknown>>): void;
+  /**
+   * Any event the provider sent on a sideband, with the epoch of the session that sent it. A replaced session's link stays up until
+   * its `session.closed` and counts its own timeline, so anything from an epoch that is not the current one is ignored. Never throws.
+   */
+  provider(event: Readonly<Record<string, unknown>>, epoch: number): void;
   /** The same tool, logging the status of each answer it gives. */
   tool(tool: LiveSideTool, epoch: number): LiveSideTool;
 }
@@ -132,13 +136,15 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
         danSpans = [];
       } else if (event.kind === 'share') {
         emit({ stage: 'share', epoch: event.epoch, source: event.source, state: event.state });
-      } else if (event.kind === 'ended') {
+      } else if (event.kind === 'ended' && event.epoch === epoch) {
         answeredAt = undefined;
         reportOverlaps();
+        epoch = undefined;
       }
     },
-    provider: event => {
+    provider: (event, from) => {
       try {
+        if (from !== epoch) return;
         if (event.type === 'session.input_transcript.delta') {
           inputFragments += 1;
           const end = millis(event.end_ms);

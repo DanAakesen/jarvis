@@ -6488,9 +6488,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         // He talks once the model has finished.
         [7_000, 7_500],
       ]);
-      // A share control answered after those frames shows the host has read them.
-      const stop = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
-      await device.waitFor(() => device.results.has(stop), 'the share stop result');
+      // A delegation sent after those frames, on the same link, shows the host has read them.
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 42_000, delegation: { id: 'delegation-9', type: 'delegation', target: 'responses', response_id: 'resp_9' } });
+      await until(() => stages().some(row => row.stage === 'delegation'), 'the frames to be read');
       expect(stages().filter(row => row.stage === 'overlap')).toEqual([]);
 
       device.control('jarvis.live.hangup');
@@ -6499,6 +6499,46 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(rows.map(({ epoch, sharing, ranOnMs, spokeMs }) => ({ epoch, sharing, ranOnMs, spokeMs }))).toEqual(
         [[2_500, 600], [100, 100], [2_000, 500], [500, 500]].map(([ranOnMs, spokeMs]) => ({ epoch: 1, sharing: 'camera', ranOnMs, spokeMs })),
       );
+      expect(logs.join('\n')).not.toContain('PRIVATE');
+    });
+
+    // A replaced session's link stays up until it confirms its close, and its timeline is not the new session's. SIMULATED: every provider frame.
+    it('keeps what a replaced session still sends out of the new session\'s diagnostics', async () => {
+      const logs: string[] = [];
+      const call = await startTrialCall({ logs });
+      const { service, device, sessionId } = call;
+      const rows = (stage: string) => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"'))
+        .map(line => JSON.parse(line) as Record<string, unknown>).filter(row => row.stage === stage);
+      const say = (session: string, side: 'input' | 'output', start_ms: number, end_ms: number) =>
+        service.emit(session, { type: `session.${side}_transcript.delta`, delta: 'PRIVATE', start_ms, end_ms });
+      const handoff = (session: string, id: string) =>
+        service.emit(session, { type: 'session.delegation.created', offset_ms: 20_000, delegation: { id, type: 'delegation', target: 'responses', response_id: `resp_${id}` } });
+      say(sessionId, 'output', 1_000, 3_000);
+      say(sessionId, 'input', 2_500, 2_900);
+      handoff(sessionId, 'delegation-1');
+      await until(() => rows('delegation').length === 1, 'the first session\'s frames');
+      await offerAgain(call);
+      const second = service.sessionIds()[1]!;
+
+      // Late from the replaced session: an overlap of its own, and speech that would stretch or hide the new session's.
+      say(sessionId, 'output', 1_000, 6_000);
+      say(sessionId, 'input', 2_000, 2_500);
+      say(sessionId, 'output', 12_200, 15_000);
+      say(sessionId, 'input', 9_800, 10_900);
+      handoff(sessionId, 'delegation-2');
+      await quiet(200);
+      say(second, 'output', 10_000, 12_000);
+      say(second, 'input', 11_000, 11_300);
+      handoff(second, 'delegation-3');
+      await until(() => rows('delegation').some(row => row.epoch === 2), 'the second session\'s frames');
+
+      device.control('jarvis.live.hangup');
+      await until(() => rows('overlap').some(row => row.epoch === 2), 'the overlap records');
+      expect(rows('overlap').map(({ epoch, ranOnMs, spokeMs }) => ({ epoch, ranOnMs, spokeMs }))).toEqual([
+        { epoch: 1, ranOnMs: 500, spokeMs: 400 },
+        { epoch: 2, ranOnMs: 1_000, spokeMs: 300 },
+      ]);
+      expect(rows('delegation').map(row => row.epoch)).toEqual([1, 2]);
       expect(logs.join('\n')).not.toContain('PRIVATE');
     });
   });
