@@ -5970,6 +5970,41 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs[1]!.messageId).not.toBe(provider.runs[0]!.messageId);
   });
 
+  it.each<{ name: string; announced?: number[]; order: number[]; spoke?: boolean }>([
+    { name: 'the later call comes first', order: [2, 1] },
+    { name: 'the calls come in order', order: [1, 2] },
+    { name: 'his words are saved before either call comes', order: [2, 1], spoke: true },
+    { name: 'the later handoff is announced first', announced: [2, 1], order: [2, 1] },
+  ])('keeps each request once when both handoffs come before their words and $name', async ({ announced = [1, 2], order, spoke }) => {
+    const { service, store, provider, device, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    for (const n of announced) live.handoff(n, n * 1_000 + 900);
+    live.dan('Check my calendar.', 1_000);
+    live.dan(' And my mail.', 2_000);
+    if (spoke) {
+      live.jarvis('Sure.', 3_000);
+      await quiet(200);
+      clock.advance(LIVE_SPEECH_QUIET_MS);
+      await until(() => store.messages.some(message => message.role === 'jarvis'), 'the speech saved');
+    }
+    for (const n of order) live.toolCall(n);
+    for (const index of [0, 1]) {
+      await until(() => provider.runs.length === index + 1, 'the spoken turn');
+      provider.runs[index]!.finish(`Answer to ${provider.runs[index]!.text}`);
+      await until(() => store.messages.filter(message => message.model === 'pi').length === index + 1, 'the answer stored');
+    }
+    await quiet(200);
+    const said = store.messages.filter(message => message.role === 'dan');
+    expect(said.map(message => message.text)).toEqual(['Check my calendar.', 'And my mail.']);
+    for (const run of provider.runs) expect(run.messageId).toBe(said.find(message => message.text === run.text)?.id);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 3, 'the follow-up');
+    expect(provider.runs[2]!.earlierTurns!.split('\n').filter(line => line.startsWith('Dan:')).sort())
+      .toEqual(['Dan: And my mail.', 'Dan: Check my calendar.']);
+  });
+
   it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {
     const logs: string[] = [];
     const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall({ logs });
