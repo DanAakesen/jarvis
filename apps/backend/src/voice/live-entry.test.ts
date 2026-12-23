@@ -18,6 +18,8 @@ import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { DesktopPcFrame } from '../core/desktop-pc.js';
 import { createPcModule } from '../pc/pc-tools.js';
+import type { PcActDecision } from '../pc/pc-act.js';
+import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { coreModule } from '../core/index.js';
 import {
   ConversationSubmissionConflictError,
@@ -5804,7 +5806,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       device: { kind: 'desktop' }, windows: shared ? [shared.tabId, shared.otherTabId].filter(Boolean).map(viewId => ({ viewId, title: 'News', state: 'open' })) : [],
       contextPanelOpen: false, view: { page: 'home' },
     } as never, lease);
-    if (!shared) return { context: { windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' } } };
+    if (!shared) return { lease, context: { windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' } } };
     // The app's browser channel: each frame gets the receipt the client would send.
     app.workspaceCommands.windowsBrowser.connect(ownerId, connection.sessionId, frame => {
       if (frame.kind === 'cancel') return true;
@@ -5815,6 +5817,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
     const origin: WindowsTurnOrigin = { ownerId, clientId: lease, surface: 'browser', tabId: shared.tabId, grant: shared.grant };
     return {
+      lease,
       context: { windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId: shared.tabId }, windowsTabGrant: shared.grant },
       /** A continuous scroll on the shared tab, started as `browser_do` starts it. */
       scroll: async () => {
@@ -5848,6 +5851,10 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly shareCamera?: boolean;
     /** Frame upload and captioning as the app wires them; the offer starts sharing the screen. */
     readonly screen?: { readonly module: ReturnType<typeof createScreenVisionModule>; readonly vision: VoiceFrameCaptioner };
+    /** The offer keeps a video section with nothing shared, as the Windows app does before Dan picks screen or camera. */
+    readonly reserveVideo?: boolean;
+    /** Registers the PC app tools, so a spoken Windows command can reach Dan's PC. */
+    readonly pcTools?: Parameters<typeof createPcModule>[0];
     /** Home as the app has it, and the card the iPhone's offer names. */
     readonly briefing?: { readonly port: LiveHomeBriefingPort; readonly ref: unknown };
     /** The device the call is from; the iPhone unless set. */
@@ -5884,6 +5891,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ...(options.piAuth ? { piAuth: options.piAuth } : {}),
       modules: [
         ...(options.piAuth ? [coreModule, createPcModule()] : []),
+        ...(options.pcTools && !options.piAuth ? [createPcModule(options.pcTools)] : []),
         // The app's own workspace and browser tools, as production registers them, so a Windows call's fast path has its targets.
         ...(options.windowsApp && !options.piAuth ? [
           { id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} },
@@ -5919,8 +5927,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       cleanups.push(async () => { device.close(); });
       await device.waitFor(() => device.state() === 'entry', 'the entry frame');
       const share = options.screen ? 'screen' : options.shareCamera ? 'camera' : undefined;
-      const offerContext = { ...(share ? { share } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}), ...windows?.context };
-      device.offer(share ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
+      const offerContext = { ...(share ? { share } : {}), ...(options.reserveVideo ? { reserveVideo: true } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}), ...windows?.context };
+      device.offer(share || options.reserveVideo ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
       await device.waitFor(() => answered(device), 'the answer to the offer');
       return device;
     };
@@ -6828,6 +6836,90 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(commands[0]).toMatchObject({ operation: 'navigate', page: 'notes' });
       expect(decided).toEqual(['Open Notes.']);
       expect(provider.runs).toEqual([]);
+    });
+
+    it.each([
+      ['during a screen share', true],
+      ['on an audio-only call', false],
+    ])('runs a spoken Windows command %s on Dan\'s PC, and Stop cancels the pending one with no further input', async (_name, video) => {
+      const commands: Array<Record<string, unknown>> = [];
+      const decided: string[] = [];
+      let choose: ((decision: PcActDecision) => void) | undefined;
+      const { app, service, provider, device, sessionId, windows } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands }, reserveVideo: video,
+        // The step choice is held until the test releases it, as a slow Decision would.
+        pcTools: { pcActPlanner: { decide: () => new Promise<PcActDecision>(resolve => { choose = resolve; }) } },
+        reflexClassifier: {
+          classify: async (text, targets) => {
+            decided.push(text);
+            const opens = text === 'Open Notepad.';
+            const found = targets.find(({ choice }) => choice === (opens ? 'pc_app_open' : 'pc_app_act'));
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: found ? { ...found, arguments: { ...found.arguments, ...(opens ? { value: 'Notepad' } : { goal: text }) } } : null };
+          },
+        },
+      });
+      const pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: windows!.lease });
+      pc.attach();
+
+      expect(device.of('jarvis.live.ready')[0]).toMatchObject({ video });
+      if (video) {
+        const share = device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+        await device.waitFor(() => device.results.has(share), 'the screen share');
+        expect(device.results.get(share)).toMatchObject({ result: { status: 'applied' } });
+      }
+
+      const call = (turn: number, offset: number, words = 'Open Notepad.') => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+        .map(frame => frame.item as { call_id: string; output: string });
+
+      call(1, 1_000);
+      await until(() => outputs().length === 1, 'the command receipt');
+      expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+      expect(outputs()[0]!.call_id).toBe('call-1');
+      expect(JSON.parse(outputs()[0]!.output)).toMatchObject({ ok: true, status: 'completed', message: 'Opened Notepad.' });
+
+      pc.mode = 'silent';
+      call(2, 5_000);
+      await until(() => pc.commands.length === 2, 'the pending PC command');
+      expect(pc.cancelled).toEqual([]);
+
+      const stop = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      // Well inside the PC command timeout, which would cancel too and hide a Stop that does nothing.
+      await until(() => pc.cancelled.length === 1, 'the PC cancel');
+      await device.waitFor(() => device.results.has(stop), 'the stop result');
+      expect(device.results.get(stop)).toMatchObject({ result: {
+        status: 'applied', stoppedCallIds: ['call-2'], receipt: { calls: [{ callId: 'call-2', effect: 'unconfirmed' }] },
+      } });
+      await quiet();
+      expect(pc.commands).toHaveLength(2);
+      expect(pc.cancelled).toHaveLength(1);
+      // The model is told the effect is uncertain, and the stopped turn does not ask it to carry on.
+      expect(outputs().map(item => item.call_id)).toEqual(['call-1', 'call-2']);
+      expect(JSON.parse(outputs()[1]!.output)).toMatchObject({ ok: false, status: 'interrupted_after_dispatch', uncertainEffect: true });
+      expect(types(service.received(sessionId)).filter(type => type === 'response.create')).toHaveLength(1);
+
+      // Stop between steps: a click Decision that arrives afterwards must not become input.
+      pc.mode = 'healthy';
+      call(3, 9_000, 'Click the File menu.');
+      await until(() => choose !== undefined, 'the step choice');
+      expect(pc.commands.map(({ command }) => command)).toEqual(['open_app', 'open_app', 'uia_snapshot']);
+      const stopAct = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await device.waitFor(() => device.results.has(stopAct), 'the second stop result');
+      expect(device.results.get(stopAct)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-3'] } });
+      choose!({ operation: 'click', confidence: 0.99, targetIndex: 1 });
+      await quiet();
+      expect(pc.commands).toHaveLength(3);
+
+      expect(commands).toEqual([]);
+      expect(provider.runs).toEqual([]);
+      expect(decided).toEqual(['Open Notepad.', 'Open Notepad.', 'Click the File menu.']);
+      expect(device.state()).toBe('live');
     });
 
     it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {
