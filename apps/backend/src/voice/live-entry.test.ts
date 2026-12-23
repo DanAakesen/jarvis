@@ -18,7 +18,7 @@ import { registerUsageRoutes, type UsageStore } from '../core/usage.js';
 import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { DesktopPcFrame } from '../core/desktop-pc.js';
-import { createPcModule } from '../pc/pc-tools.js';
+import { createPcModule, pcTurn, type PcTurn } from '../pc/pc-tools.js';
 import type { PcActDecision } from '../pc/pc-act.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { coreModule } from '../core/index.js';
@@ -5928,7 +5928,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ...(options.windowsApp ? { toolCallStore: { record: async () => undefined } as never } : {}),
       ...(options.piAuth ? { piAuth: options.piAuth } : {}),
       modules: [
-        ...(options.piAuth ? [coreModule, createPcModule()] : []),
+        ...(options.piAuth ? [coreModule, createPcModule(options.pcTools)] : []),
         ...(options.pcTools && !options.piAuth ? [createPcModule(options.pcTools)] : []),
         // The app's own workspace and browser tools, as production registers them, so a Windows call's fast path has its targets.
         ...(options.windowsApp && !options.piAuth ? [{ id: 'workspace-test', tools: [workspaceCommandTool], registerRoutes: async () => {} }] : []),
@@ -7286,6 +7286,64 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
       provider.runs[0]!.finish('Which one do you mean?');
       await until(() => outputs().length === 2, 'the PI answer');
+    });
+
+    it.each([
+      ['the same tab', false, ['milk', 'eggs']],
+      ['another tab of that window', true, ['milk']],
+    ])('types a spoken follow-up only into the Chrome tab PI worked in, with %s in front', async (_name, switched, typed) => {
+      let pc!: FakePc;
+      const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
+      const { app, service, store, provider, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, piAuth,
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        pcTools: { pcActPlanner: { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length === 0
+          ? { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 }
+          : { operation: 'done', confidence: 1 } } },
+      });
+      store.store.getHistory = async () => ({ messages: store.messages }) as never;
+      const say = (turn: number, offset: number, words: string) => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'ask_jarvis', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+      // PI calls its tools on the tool route with the turn's PC target, as pi/mcp.ts does.
+      const tool = (run: (typeof provider.runs)[number], name: string, payload: object) => pcTurn.run(run.pcTurn as PcTurn, async () => (await app.inject({
+        method: 'POST', url: `/tools/${name}`, payload,
+        headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
+      })).json() as Record<string, unknown>);
+
+      say(1, 1_000, 'Open Chrome and type "milk" into the search bar.');
+      await until(() => provider.runs.length === 1, 'the first PI turn');
+      const first = provider.runs[0]!;
+      expect(await tool(first, 'pc_open', { target: 'app', value: 'Google Chrome' })).toMatchObject({ outcome: 'ok' });
+      expect(await tool(first, 'pc_act', { goal: 'Type "milk" into the search bar' })).toMatchObject({ outcome: 'ok' });
+      first.finish('Typed milk.');
+      await until(() => outputs().length === 1, 'the first answer');
+
+      if (switched) {
+        pc.tabs[0]!.focused = false;
+        pc.tabs[1]!.focused = true;
+      }
+      say(2, 5_000, 'Now type "eggs" there too.');
+      await until(() => provider.runs.length === 2, 'the follow-up');
+      const second = provider.runs[1]!;
+      expect(second.pcTurn).toEqual({ target: {
+        windowId: expect.any(String), document: { tabId: pc.tabs[0]!.id, url: pc.tabs[0]!.url }, carried: true,
+      } });
+      const answer = await tool(second, 'pc_act', { goal: 'Type "eggs" into the search bar' });
+      if (switched) {
+        expect(answer).toMatchObject({ outcome: 'refused' });
+        expect(JSON.stringify(answer)).toContain('another tab or document');
+      } else expect(answer).toMatchObject({ outcome: 'ok' });
+      expect(pc.typed).toEqual(typed);
+      second.finish(switched ? 'The tab changed.' : 'Typed eggs.');
+      await until(() => outputs().length === 2, 'the second answer');
     });
 
     it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {
