@@ -146,7 +146,13 @@ struct JarvisHealthGoalsSettingsView: View {
                 return
             }
         } catch JarvisSettingsClientError.notFound {
-            // An older server: keep the goal on this device until it can be shared.
+            // No shared goal route: keep the goal on this device and stay open to say it is not shared.
+            goals.sleepHours = hours
+            goals.save()
+            original = goals
+            sleepBaseline = sleep
+            sleepUnshared = true
+            return
         } catch JarvisSettingsClientError.httpStatus(400) {
             // The value is already in range, so the server refuses because it has no coach profile to hold it.
             error = copy(.sleepNeedsProfile)

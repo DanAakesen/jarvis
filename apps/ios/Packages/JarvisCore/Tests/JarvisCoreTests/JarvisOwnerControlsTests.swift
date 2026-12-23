@@ -3601,7 +3601,12 @@ final class JarvisOwnerControlsTests: XCTestCase {
             ("GET", "/api/health/sleep-target", 200, sleepJSON("null")),
             ("PATCH", "/api/health/sleep-target", 200, sleepJSON("8")),
             ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("8")),
             ("PATCH", "/api/health/sleep-target", 400, Data(#"{"error":"no coach profile"}"#.utf8)),
+            ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("8.5")),
+            ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("GET", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
         ])
         let client = JarvisSettingsClient(client: try makeClient(transport))
         let loaded = try await client.loadSleepTarget()
@@ -3620,6 +3625,14 @@ final class JarvisOwnerControlsTests: XCTestCase {
             }
         }
         XCTAssertEqual(refusals, [.invalidResponse, .unavailable, .httpStatus(400)], "none reads as a missing route")
+        let written = try await client.saveSleepTarget(8.5)
+        XCTAssertEqual(written.targets.sleepHours, 8.5, "a 503 after the write is read back, not written again")
+        do {
+            try await client.saveSleepTarget(9)
+            XCTFail("an unreadable goal is not a save")
+        } catch {
+            XCTAssertEqual(error as? JarvisSettingsClientError, .unavailable)
+        }
         for invalid in [-1, 24.5, Double.nan] {
             do {
                 try await client.saveSleepTarget(invalid)
@@ -3627,7 +3640,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
             } catch {}
         }
         let requests = await transport.requests
-        XCTAssertEqual(requests.count, 6)
+        XCTAssertEqual(requests.count, 11)
         let body = try XCTUnwrap(requests[1].body)
         XCTAssertEqual(try JSONDecoder().decode([String: Double].self, from: body), ["sleepHours": 7.5])
 

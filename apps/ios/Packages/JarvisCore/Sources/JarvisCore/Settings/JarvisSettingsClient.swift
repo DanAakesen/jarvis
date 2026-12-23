@@ -740,7 +740,14 @@ public struct JarvisSettingsClient: Sendable {
 
     @discardableResult
     public func saveSleepTarget(_ hours: Double) async throws -> JarvisSleepTarget {
-        try await mappingHealthErrors { try await JarvisHealthClient(client: client).saveSleepTarget(hours) }
+        do {
+            return try await mappingHealthErrors { try await JarvisHealthClient(client: client).saveSleepTarget(hours) }
+        } catch JarvisSettingsClientError.unavailable {
+            // A 503 can follow a write that went through, so read the goal before anyone writes it again.
+            let current = try await loadSleepTarget()
+            guard current.targets.sleepHours == hours else { throw JarvisSettingsClientError.unavailable }
+            return current
+        }
     }
 
     private func mappingHealthErrors<Value>(_ work: () async throws -> Value) async throws -> Value {
