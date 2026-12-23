@@ -7202,6 +7202,50 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(device.state()).toBe('live');
     });
 
+    it('gives PI the whole sentence once when Dan went on past the delegation, with his correction, and runs none of it again', async () => {
+      const decided: string[] = [];
+      let pc!: FakePc;
+      const { service, provider, device, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands: [] }, reserveVideo: false,
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        reflexClassifier: {
+          classify: async text => {
+            decided.push(text);
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: false, target: null };
+          },
+        },
+      });
+      const say = (delta: string, start_ms: number) => service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 300 });
+      const call = (turn: number, offset: number, heardSince: ReadonlyArray<readonly [string, number]> = []) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        for (const [delta, start] of heardSince) say(delta, start);
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+        .map(frame => frame.item as { call_id: string; output: string });
+
+      say('Open Notepad and', 100);
+      call(1, 500, [[' type hello.', 600], [' No, type goodbye.', 1_000], [' Thanks.', 1_400]]);
+      await until(() => provider.runs.length === 1, 'the PI turn');
+      expect(provider.runs[0]!.text).toBe('Open Notepad and type hello. No, type goodbye. Thanks.');
+      provider.runs[0]!.finish('Typed goodbye in Notepad.');
+      await until(() => outputs().length === 1, 'the PI answer');
+
+      // GPT-Live may delegate the rest of that sentence too.
+      call(2, 2_500);
+      await until(() => outputs().length === 2, 'the second receipt');
+      expect(JSON.parse(outputs()[1]!.output)).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
+      await quiet();
+      expect(provider.runs).toHaveLength(1);
+      expect(decided).toEqual(['Open Notepad and']);
+      expect(pc.commands).toEqual([]);
+      expect(device.state()).toBe('live');
+    });
+
     it.each([
       ['during a screen share', true],
       ['on an audio-only call', false],
@@ -8034,6 +8078,28 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d1')).toEqual({ status: 'words', text: 'Check my calendar.' });
     expect(words.read('d2')).toEqual({ status: 'words', text: 'And tomorrow? Please.' });
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
+  });
+
+  it('passes a delegation the rest of Dan\'s sentence once, up to Jarvis speaking, and leaves a later delegation\'s words to it', () => {
+    const words = createLiveSpokenWords();
+    const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+    say('Open Notepad and', 100);
+    delegate('d1', 700);
+    expect(words.readOn('d1')).toBeUndefined();
+    say(' type hello.', 800);
+    words.observe({ type: 'session.output_transcript.delta', delta: 'On it.', start_ms: 1_500, end_ms: 1_900 });
+    say(' Mm-hmm.', 1_600);
+    expect(words.readOn('d1')).toBe('Open Notepad and type hello.');
+    expect(words.readOn('d1')).toBeUndefined();
+    delegate('d2', 1_400);
+    expect(words.read('d2')).toEqual({ status: 'taken' });
+    say('And save it', 3_000);
+    delegate('d3', 3_600);
+    say(' please.', 3_700);
+    delegate('d4', 4_300);
+    expect(words.readOn('d3')).toBeUndefined();
+    expect(words.read('d4')).toEqual({ status: 'words', text: 'please.' });
   });
 
   it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes one as a PI answer only where it repeats it', async () => {

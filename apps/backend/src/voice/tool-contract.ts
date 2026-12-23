@@ -77,6 +77,11 @@ export interface VoiceToolRequest extends VoiceToolIdentity {
   readonly turnId: string;
   /** Dan's own final words, never the model's paraphrase and never partial text. */
   readonly text: string;
+  /**
+   * Set by an adapter whose `text` can end before Dan's sentence does (GPT-Live's transcript up to the delegation). Read once, as
+   * a handed-off control request reaches PI: the sentence with what he has said since, or nothing when there is no more.
+   */
+  readonly wholeWords?: () => string | undefined;
   /** The stored owner message of this utterance. */
   readonly messageId: string;
   readonly sessionId: string;

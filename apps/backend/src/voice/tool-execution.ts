@@ -409,7 +409,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       }
       const result = await piTurns.run({
         ...(handedVisual ? { visualContext: handedVisual } : {}),
-        text: request.text,
+        // A control call can be made mid-sentence; what Dan has said since belongs to the request PI is given.
+        text: (handedOff ? request.wholeWords?.() : undefined) ?? request.text,
         messageId: request.messageId,
         sessionId: request.sessionId,
         // The turn is keyed by the outer delegation when the provider supplied one (GPT-Live), never by the call inside it;
