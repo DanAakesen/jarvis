@@ -21,6 +21,8 @@ public interface IWindowSystem
     // Null when the handle is no longer a titled window on screen.
     DesktopWindow? Describe(IntPtr handle);
     void Activate(IntPtr handle);
+    // Asks the window to close; false when the request could not be delivered.
+    bool RequestClose(IntPtr handle);
     Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken);
 }
 

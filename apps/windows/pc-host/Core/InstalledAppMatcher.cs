@@ -38,6 +38,10 @@ public static class InstalledAppMatcher
         ["excel"] = ["microsoftexcel"],
         ["powerpnt"] = ["powerpoint", "microsoftpowerpoint"],
         ["code"] = ["visualstudiocode"],
+        ["codeinsiders"] = ["visualstudiocodeinsiders"],
+        ["ssms"] = ["sqlservermanagementstudio", "microsoftsqlservermanagementstudio"],
+        ["pbidesktop"] = ["powerbi", "powerbidesktop"],
+        ["acrobat"] = ["adobeacrobat", "adobeacrobatreader"],
         ["chrome"] = ["googlechrome"],
         ["msedge"] = ["edge", "microsoftedge"],
         ["firefox"] = ["mozillafirefox"],
@@ -47,6 +51,7 @@ public static class InstalledAppMatcher
         ["windowsterminal"] = ["terminal"],
         ["mspaint"] = ["paint"],
         ["explorer"] = ["fileexplorer"],
+        ["devenv"] = ["visualstudio", "microsoftvisualstudio"],
     };
 
     // Both names are already normalized.

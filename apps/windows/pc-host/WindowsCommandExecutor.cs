@@ -62,7 +62,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "open_url" => OpenUrlInDefaultBrowser(command.Arguments.GetProperty("url").GetString()!),
             "open_app" => await OpenAppAsync(command.Arguments.GetProperty("app").GetString()!,
                 command.WindowIdentity, cancellationToken).ConfigureAwait(false),
-            "close_app" => CloseApp(command.Arguments.GetProperty("app").GetString()!),
+            "close_app" => CloseApp(command.Arguments.GetProperty("app").GetString()!, cancellationToken),
             "media" => ControlMedia(command.Arguments.GetProperty("action").GetString()!),
             "open_folder" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
                 expectFile: false, cancellationToken).ConfigureAwait(false),
@@ -499,6 +499,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     void IWindowSystem.Activate(IntPtr handle) => BringToFront(handle);
 
+    bool IWindowSystem.RequestClose(IntPtr handle) => PostMessage(handle, 0x0010, IntPtr.Zero, IntPtr.Zero);
+
     Task IWindowSystem.DelayAsync(TimeSpan delay, CancellationToken cancellationToken) =>
         Task.Delay(delay, cancellationToken);
 
@@ -537,32 +539,33 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     // Graceful close: the app receives WM_CLOSE and can still ask to save unsaved work.
-    private static object CloseApp(string app)
+    private object CloseApp(string app, CancellationToken cancellationToken)
     {
         var wanted = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(app));
         if (wanted.Length < 2) throw new CommandRefusedException("not_allowed");
         var self = (uint)Environment.ProcessId;
-        var windows = new List<IntPtr>();
-        EnumWindows((handle, _) =>
+        var open = _windows.Windows().Select(_windows.Describe).OfType<DesktopWindow>()
+            .Where(window => window.Identity.ProcessId != self).ToArray();
+        var targets = open.Where(window => InstalledAppMatcher.IsProcessOf(
+            InstalledAppMatcher.Normalize(window.ProcessName), wanted)).ToArray();
+        // Without such a process only a whole title counts ("Calculator" is hosted by another one). Terminals
+        // can be titled anything, and Explorer names its windows after folders.
+        if (targets.Length == 0)
+            targets = open.Where(window => window.ProcessName != "explorer" &&
+                !Terminals.Contains(window.ProcessName) &&
+                InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(window.Title)) == wanted).ToArray();
+        if (targets.Length == 0) throw new CommandRefusedException("not_found");
+
+        var closed = 0;
+        foreach (var window in targets.Take(10))
         {
-            if (windows.Count >= 10) return false;
-            if (!IsWindowVisible(handle)) return true;
-            var title = ReadTitle(handle);
-            if (string.IsNullOrWhiteSpace(title) || title == "Program Manager") return true;
-            GetWindowThreadProcessId(handle, out uint processId);
-            if (processId == self) return true;
-            var processName = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(ProcessName(handle)));
-            var normalizedTitle = InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(title));
-            if (processName == wanted || normalizedTitle == wanted ||
-                normalizedTitle.EndsWith(wanted, StringComparison.Ordinal))
-            {
-                windows.Add(handle);
-            }
-            return true;
-        }, IntPtr.Zero);
-        if (windows.Count == 0) throw new CommandRefusedException("not_found");
-        foreach (var window in windows) _ = PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
-        return new { closing = true, windows = windows.Count };
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_windows.Describe(window.Identity.Handle)?.Identity == window.Identity &&
+                _windows.RequestClose(window.Identity.Handle))
+                closed++;
+        }
+        if (closed == 0) throw new CommandRefusedException("failed");
+        return new { closing = true, windows = closed };
     }
 
     private static object ControlMedia(string action)

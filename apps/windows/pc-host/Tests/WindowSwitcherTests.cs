@@ -289,6 +289,65 @@ public sealed class WindowSwitcherTests
         Assert.Empty(_desktop.Activations);
     }
 
+    [Fact]
+    public async Task CloseApp_ClosesOnlyWindowsOfThatAppByProcessOrWholeTitle()
+    {
+        _desktop.Add(2, "Passwords - 1Password", "1password");
+        _desktop.Add(3, "Codex", "windowsterminal");
+        var word = _desktop.Add(4, "Budget - Word", "winword");
+        _desktop.Add(5, "Word", "editor");
+        var calculator = _desktop.Add(6, "Calculator", "applicationframehost");
+
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Word"));
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Calculator"));
+        Assert.Equal([word, calculator], _desktop.CloseRequests);
+
+        var insiders = _desktop.Add(7, "a.cs - jarvis - Visual Studio Code - Insiders", "code - insiders");
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("VS Code Insiders"));
+        Assert.Equal(insiders, _desktop.CloseRequests[^1]);
+        _desktop.CloseRequests.RemoveAt(2);
+
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(() => Close("Codex"))).Code);
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(() => Close("Pass"))).Code);
+        Assert.Equal(2, _desktop.CloseRequests.Count);
+    }
+
+    [Fact]
+    public async Task CloseApp_ChecksEachWindowAndTheCancellationBeforeAskingAndReportsOnlyDelivered()
+    {
+        var first = _desktop.Add(2, "a - Notepad", "notepad");
+        _desktop.Add(3, "b - Notepad", "notepad");
+
+        _desktop.CloseRequested = _ => false;
+        Assert.Equal("failed", (await Assert.ThrowsAsync<CommandRefusedException>(() => Close("Notepad"))).Code);
+
+        // The second handle goes to another program while the first window is asked to close.
+        _desktop.CloseRequests.Clear();
+        _desktop.CloseRequested = _ =>
+        {
+            _desktop.Add(3, "Password manager", "vault", processId: 99);
+            return true;
+        };
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Notepad"));
+        Assert.Equal([first], _desktop.CloseRequests);
+
+        _desktop.Add(3, "b - Notepad", "notepad");
+        _desktop.CloseRequests.Clear();
+        using var stop = new CancellationTokenSource();
+        _desktop.CloseRequested = _ =>
+        {
+            stop.Cancel();
+            return true;
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Close("Notepad", stop.Token));
+        Assert.Equal([first], _desktop.CloseRequests);
+    }
+
+    private async Task<string> Close(string app, CancellationToken cancellationToken = default) =>
+        JsonSerializer.Serialize(await new WindowsCommandExecutor(null, null, _desktop).ExecuteAsync(
+            new BridgeCommand("1", "command", "close_app", JsonSerializer.SerializeToElement(new { app })),
+            cancellationToken));
+
     private const string Unverified = """{"launched":true,"verified":false}""";
 
     [Theory]
@@ -541,6 +600,8 @@ public sealed class WindowSwitcherTests
         public Action? Enumerated { get; set; }
         public Dictionary<IntPtr, IntPtr> Owners { get; } = [];
         public List<IntPtr> Activations { get; } = [];
+        public Func<IntPtr, bool>? CloseRequested { get; set; }
+        public List<IntPtr> CloseRequests { get; } = [];
 
         public IntPtr Add(int number, string title, string process, uint? processId = null)
         {
@@ -575,6 +636,12 @@ public sealed class WindowSwitcherTests
             Activations.Add(handle);
             if (Activated is null) Foreground = handle;
             else Activated(handle);
+        }
+
+        public bool RequestClose(IntPtr handle)
+        {
+            CloseRequests.Add(handle);
+            return CloseRequested?.Invoke(handle) ?? true;
         }
 
         public Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken)
