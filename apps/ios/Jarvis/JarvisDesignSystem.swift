@@ -118,6 +118,17 @@ extension EnvironmentValues {
 struct JarvisBackdropState: Equatable {
     var choice = JarvisBackdropChoice.dots
     var picture: JarvisBackdropPicture?
+    /// The window's size, so every surface that draws the picture crops it the same way. Zero until measured.
+    var window = CGSize.zero
+
+    /// A chosen colour or a picture that is on this phone is drawn, so in-page surfaces let it through.
+    var isPersonal: Bool {
+        switch choice {
+        case .dots: false
+        case .color: true
+        case .image: picture != nil
+        }
+    }
 }
 
 /// A picture of the personal backdrop with the readability layer measured from it. Text on a picture is kept readable
@@ -230,6 +241,24 @@ extension EnvironmentValues {
     var jarvisBackdrop: JarvisBackdropState {
         get { self[JarvisBackdropKey.self] }
         set { self[JarvisBackdropKey.self] = newValue }
+    }
+
+    /// How solid an in-page surface is: solid over the dotted page and for Reduce Transparency or Increase Contrast,
+    /// else `JarvisBackdropRules.surfaceOpacity` as Glass asks.
+    var jarvisSurfaceOpacity: Double {
+        guard jarvisBackdrop.isPersonal, !accessibilityReduceTransparency, colorSchemeContrast != .increased else { return 1 }
+        return JarvisBackdropRules.surfaceOpacity(glass: jarvisDesign.glass)
+    }
+}
+
+/// The fill of an in-page surface (panel, card, row, field, sheet fill): its colour, letting the personal backdrop
+/// through. `isSolid` keeps it opaque where one component serves both in-page and floating places.
+struct JarvisSurfaceStyle: ShapeStyle {
+    let color: Color
+    var isSolid = false
+
+    func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
+        color.opacity(isSolid ? 1 : environment.jarvisSurfaceOpacity)
     }
 }
 
@@ -524,6 +553,21 @@ struct JarvisNeuralBackground: View {
     var isPaused = false
     var intensity = 1.0
 
+    var body: some View {
+        JarvisBackdropLayer(isMoving: effects != .still && !isPaused)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The page and the personal backdrop in whatever box it is given. A picture is laid out at the window's size and held
+/// to the box's bottom, so the page, a sheet and the bottom fade all show the same crop of it. A box that does not
+/// reach the window's bottom passes its own `windowOrigin` in global coordinates to show that same crop.
+struct JarvisBackdropLayer: View {
+    var isMoving = false
+    var windowOrigin: CGPoint?
+
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisBackdrop) private var backdrop
     @Environment(\.colorScheme) private var colorScheme
@@ -534,21 +578,26 @@ struct JarvisNeuralBackground: View {
             design.palette.page
             switch backdrop.choice.look(mode: mode) {
             case .dots:
-                JarvisDotGrid(isMoving: effects != .still && !isPaused)
+                JarvisDotGrid(isMoving: isMoving)
             case .color(let hex):
                 if let color = JarvisRGBA(hex: hex)?.color { color } else { JarvisDotGrid(isMoving: false) }
             case .image(_, let scrim):
                 if let picture = backdrop.picture {
-                    JarvisBackdropPictureView(picture: picture, mode: mode, scrim: scrim)
+                    let window = backdrop.window
+                    Color.clear
+                        .overlay(alignment: windowOrigin == nil ? .bottom : .topLeading) {
+                            JarvisBackdropPictureView(picture: picture, mode: mode, scrim: scrim)
+                                .frame(width: window.width > 0 ? window.width : nil,
+                                       height: window.height > 0 ? window.height : nil)
+                                .offset(x: -(windowOrigin?.x ?? 0), y: -(windowOrigin?.y ?? 0))
+                        }
+                        .clipped()
                 } else {
                     // The picture is not on this phone yet or cannot be read: the dotted page, the saved choice stays.
-                    JarvisDotGrid(isMoving: effects != .still && !isPaused)
+                    JarvisDotGrid(isMoving: isMoving)
                 }
             }
         }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 }
 
@@ -596,16 +645,24 @@ struct JarvisScreenBackground: View {
     }
 }
 
-/// A sheet's surface: the page, a floating layer like the bar and the dock. Glass above its default lets the screen
-/// behind show through, blurred as Frost asks; at the defaults it is the solid page as drawn.
+/// A sheet's surface: the page or the personal backdrop, a floating layer like the bar and the dock. Glass above its
+/// default lets the screen behind show through, blurred as Frost asks; at the defaults it is solid as drawn.
 private struct JarvisSheetBackground: View {
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisBackdrop) private var backdrop
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
             JarvisFrostFill(shape: Rectangle())
-            design.floating(design.palette.page, opacity: 1)
-            JarvisDotGrid(isMoving: false)
+            if backdrop.isPersonal {
+                JarvisBackdropLayer()
+                    .compositingGroup()
+                    .opacity(reduceTransparency ? 1 : design.floatingOpacity(1))
+            } else {
+                design.floating(design.palette.page, opacity: 1)
+                JarvisDotGrid(isMoving: false)
+            }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -618,7 +675,7 @@ struct JarvisGlassSurface: View {
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        design.palette.surface
+        Rectangle().fill(JarvisSurfaceStyle(color: design.palette.surface))
     }
 }
 
@@ -627,7 +684,7 @@ struct JarvisGlassRowBackground: View {
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        design.palette.surface
+        Rectangle().fill(JarvisSurfaceStyle(color: design.palette.surface))
     }
 }
 

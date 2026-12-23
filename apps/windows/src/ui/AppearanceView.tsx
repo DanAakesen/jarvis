@@ -7,6 +7,9 @@ import type { AppearanceController } from "./useAppearance";
 import { BackdropSettings, BackdropUnavailable } from "./BackdropSettings";
 import { Range, Row, Section, Toggle } from "../settings/parts";
 import { FactoryColours } from "./FactoryColours";
+import { ColourPicker, type DrawnColour } from "./ColourPicker";
+import { accentFill, designed } from "../design/own-theme.mjs";
+import { nearestTheme, sameColour } from "../design/theme.mjs";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import "../design/settings.css";
 
@@ -154,12 +157,16 @@ export function AppearanceView({controller:c,embedded=false}:{controller:Appeara
       <Range min={schema.minimum} max={schema.maximum} step={1} value={Number(value??schema.minimum)}
         suffix={["gradient","frost","glass"].includes(key)?"%":""} onChange={e=>edit({[key]:e.target.valueAsNumber})}/></Row>;
     if(!schema.pattern) return null;
-    const hex=isHex(value)?value:document.documentElement.dataset.theme==="light"?"#f0f0ef":"#202225";
-    return <Row plain key={key} className="appearance-field" label={label} dirty={dirty}>
-      <span className={"jv-sub"+(isHex(value)?" jv-mono":"")}>{isHex(value)?value.toUpperCase():"Default"}</span>
-      <span className={"jv-colour"+(isHex(value)?"":" is-default")} style={{"--swatch":hex} as CSSProperties}><input aria-label={label} type="color" value={hex} onChange={e=>edit({[key]:e.target.value.toUpperCase()})}/></span>
-      <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Reset "+label} title={"Reset "+label} onClick={()=>edit({[key]:null})}><ArrowCounterClockwise/></button></Row>;
+    const set=isHex(value), fallback=document.documentElement.dataset.theme==="light"?"#F0F0EF":"#202225";
+    return <ColourPicker key={key} className="appearance-field" label={label} name={label} value={set?value:fallback} unset={!set} dirty={dirty}
+      drawn={set&&key!=="card-glow-color"?drawnAccent(key):undefined} onPick={hex=>edit({[key]:hex})}>
+      <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Reset "+label} title={"Reset "+label} onClick={()=>edit({[key]:null})}><ArrowCounterClockwise/></button></ColourPicker>;
   }
+  /** A designed theme's own two colours are drawn by the theme itself; any other is fitted to each display mode. */
+  const drawnAccent=(key:string)=>(hex:string):DrawnColour[]=>{
+    const own=key==="accent"?designed[nearestTheme(hex)][0]:designed[nearestTheme(String(values.accent??"#FFB45C"))][1];
+    return sameColour(hex,own)?[]:(["Dark","Light"] as const).map(mode=>({mode,hex:accentFill(hex,mode==="Dark"?"dark":"light").toUpperCase()}));
+  };
   const count=Object.keys(changes).length;
   const shown=(v:AppearanceValue)=><>{isHex(v)&&<i style={{backgroundColor:v}}/>}{v===null?"Default":/^[a-f0-9]{32}$/.test(String(v))?"Picture":String(v)}</>;
   const content=<div className="jv-settings__form jv-appearance-page">

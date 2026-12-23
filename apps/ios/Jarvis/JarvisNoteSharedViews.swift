@@ -10,13 +10,14 @@ enum JarvisNoteEditorField: Hashable {
 }
 
 /// Compact open-note header: vault location on the left and live save/freshness state on the right, over a solid
-/// page band so scrolled lines never bleed through the filename.
+/// page band so scrolled lines never bleed through the filename. Under a chosen backdrop the band is that backdrop.
 struct JarvisNotePageHeader: View {
     let location: String
     let freshnessState: JarvisFreshnessState
     let freshnessText: String
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisBackdrop) private var backdrop
 
     var body: some View {
         let palette = design.palette
@@ -35,7 +36,16 @@ struct JarvisNotePageHeader: View {
             .padding(.horizontal, theme.spacing.large)
             .padding(.vertical, theme.spacing.small)
             // Solid, so the note's first lines never show through the file name while scrolling (build 191).
-            .background { palette.page.ignoresSafeArea(edges: .top) }
+            .background {
+                if backdrop.isPersonal {
+                    GeometryReader { proxy in
+                        JarvisBackdropLayer(windowOrigin: proxy.frame(in: .global).origin)
+                    }
+                    .ignoresSafeArea(edges: .top)
+                } else {
+                    palette.page.ignoresSafeArea(edges: .top)
+                }
+            }
         }
     }
 }

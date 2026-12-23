@@ -312,6 +312,13 @@ final class JarvisNavigationUITests: XCTestCase {
         video.swipeDown()
         XCTAssertTrue(expand.waitForExistence(timeout: 5), "A swipe down must bring the small preview back")
         XCTAssertTrue(end.exists, "A swipe down must not leave the call")
+        let state = element("voice.state")
+        XCTAssertLessThanOrEqual(element("voice.video.stop").frame.maxY, state.frame.minY + 1,
+                                 "The small preview must not cover the state line")
+        XCTAssertTrue(caption.waitForExistence(timeout: 5), "Captions missing under the small preview")
+        XCTAssertGreaterThanOrEqual(caption.frame.minY, state.frame.maxY - 1, "Captions must start below the state")
+        XCTAssertLessThanOrEqual(caption.frame.maxY, end.frame.minY + 1, "Captions must end above the controls")
+        picture("design-voice-camera-small")
         expand.tap()
         XCTAssertTrue(minimize.waitForExistence(timeout: 5), "The camera did not open again")
         minimize.tap()

@@ -292,6 +292,8 @@ private struct JarvisMemoryEditorView: View {
     let onSaved: (JarvisMemoryItem) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisBackdrop) private var backdrop
     @State private var memory: JarvisMemoryItem
     @State private var loadGeneration = 0
     @State private var draft: String
@@ -340,6 +342,9 @@ private struct JarvisMemoryEditorView: View {
             JarvisThemeVStack(alignment: .leading, spacing: .small) {
                 Text(copy(.memoryText)).foregroundStyle(JarvisTextTone.primary.style)
                 TextEditor(text: $draft)
+                    // The system editor's own opaque ground would sit over a chosen backdrop; use the field fill.
+                    .scrollContentBackground(backdrop.isPersonal ? .hidden : .automatic)
+                    .background(backdrop.isPersonal ? design.palette.fillField : Color.clear)
                     .frame(minHeight: Self.editorMinimumHeight)
                     .accessibilityLabel(copy(.memoryText))
                     .disabled(!loaded || readOnly || saving || deleting)
