@@ -3,12 +3,6 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-/// How one dashboard pass reads: `cacheOnly` paints cached data without any request, `force` refreshes everything.
-struct JarvisHealthLoadMode {
-    var cacheOnly = false
-    var force = false
-}
-
 struct JarvisHealthMetricSeries {
     let metricName: String
     let title: JarvisHealthLocalizationKey
@@ -148,7 +142,10 @@ struct JarvisHealthArea: View {
     private let presentNewLiftAfterLoading: Bool
     /// The Home model, so the plus menu opens the very same log sheets as the Home tiles.
     private let gymModel: JarvisTodayModel?
+    /// Counts uploads of today's energy made while the app is open.
+    private let energyRevision: Int
 
+    @State private var handledEnergyRevision: Int
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var scaleRefreshFailed = false
     @State private var isRefreshingFromPull = false
@@ -207,6 +204,7 @@ struct JarvisHealthArea: View {
         now: Date = Date(),
         presentNewLiftAfterLoading: Bool = false,
         gymModel: JarvisTodayModel? = nil,
+        energyRevision: Int = 0,
         onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil,
         onSyncScale: ((JarvisHealthClient) async throws -> Bool)? = nil,
         onMealPhoto: ((Data) -> Void)? = nil,
@@ -225,6 +223,8 @@ struct JarvisHealthArea: View {
         self.onSyncScale = onSyncScale
         self.presentNewLiftAfterLoading = presentNewLiftAfterLoading
         self.gymModel = gymModel
+        self.energyRevision = energyRevision
+        _handledEnergyRevision = State(initialValue: energyRevision)
     }
 
     private var liftsAvailable: Bool {
@@ -263,6 +263,12 @@ struct JarvisHealthArea: View {
         .environment(\.locale, language.locale)
         .task(id: "\(periodPreset.rawValue)-\(refreshVersion)") {
             await loadDashboard(force: refreshVersion > 0)
+        }
+        // Waits for a load in flight, which may have read some values before the upload.
+        .task(id: "\(energyRevision)-\(isLoading)") {
+            guard handledEnergyRevision != energyRevision, !isLoading else { return }
+            handledEnergyRevision = energyRevision
+            await refreshEnergyReads()
         }
         .task(id: "\(dashboard?.capabilities != nil || dashboard?.failure != nil)-\(liftsAvailable)-\(refreshVersion)") {
             await loadLifts()
@@ -811,8 +817,8 @@ struct JarvisHealthArea: View {
     }
 
     /// Reads through the repositories. A cache-only pass paints the cached dashboard at once (no request), then the
-    /// normal pass refreshes only what is stale. `force` (pull to refresh, a saved workout, a sync event) refreshes
-    /// everything.
+    /// normal pass reads the shared goals again and refreshes the histories that are stale. `force` (pull to refresh,
+    /// foreground, a saved workout, a sync event) refreshes everything.
     @MainActor
     private func loadDashboard(force: Bool = false) async {
         if observeRefreshEvents { now = Date() }
@@ -834,6 +840,21 @@ struct JarvisHealthArea: View {
         await buildDashboard(mode: JarvisHealthLoadMode(force: force), period: selectedPeriod, loadID: loadID)
     }
 
+    /// Today's energy upload can land after this page has read. Only the reads it changes are asked again.
+    @MainActor
+    private func refreshEnergyReads() async {
+        guard let client, let loadID = dashboardLoadID, dashboard?.capabilities != nil else { return }
+        let selectedPeriod = period
+        let mode = JarvisHealthLoadMode(force: true)
+        async let budget: Void = loadTodayBudget(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
+        async let progress: Void = loadProgress(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
+        async let energy = publishRead(
+            \.activeEnergy, source: .metrics, queryPeriod: selectedPeriod, metric: "active_energy_burned", limit: 100,
+            client: client, mode: mode, period: selectedPeriod, loadID: loadID
+        )
+        _ = await (budget, progress, energy)
+    }
+
     private func ownsDashboardLoad(_ loadID: UUID, period selectedPeriod: JarvisHealthPeriod) -> Bool {
         !Task.isCancelled && dashboardLoadID == loadID && period == selectedPeriod
     }
@@ -851,10 +872,11 @@ struct JarvisHealthArea: View {
 
         async let reads: Void = loadDashboardReads(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
         async let sleepGoal: Void = loadSleepGoal(client: client, mode: mode)
-        async let training: Void = loadTrainingTargets(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
-        async let nutrition: Void = loadNutritionTargets(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
-        async let budget: Void = loadTodayBudget(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
-        async let progress: Void = loadProgress(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
+        let goals = mode.forSharedGoals
+        async let training: Void = loadTrainingTargets(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
+        async let nutrition: Void = loadNutritionTargets(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
+        async let budget: Void = loadTodayBudget(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
+        async let progress: Void = loadProgress(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
         _ = await (training, nutrition, budget)
         // A cache-only pass may have found nothing, so only an answer from the network ends the placeholder.
         if !mode.cacheOnly, ownsDashboardLoad(loadID, period: selectedPeriod) { dashboard?.loading = false }

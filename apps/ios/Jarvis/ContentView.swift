@@ -52,6 +52,7 @@ struct ContentView: View {
     /// A quick action from Home waiting for its page; the page clears it.
     @State private var quickAction: JarvisQuickAction?
     @State private var requestedHealthTab: JarvisHealthTab?
+    @State private var healthEnergyRevision = 0
     @State private var pendingNotePath: String?
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
@@ -249,9 +250,9 @@ struct ContentView: View {
         .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
             guard scenePhase == .active, !fixtureMode, let healthClient,
                   [.today, .chat, .voice, .health].contains(navigation.currentDestination) else { return }
-            if await healthSyncModel.syncTodaysActiveEnergy(client: healthClient),
-               navigation.currentDestination == .today {
-                await todayModel.refreshEnergy()
+            if await healthSyncModel.syncTodaysActiveEnergy(client: healthClient) {
+                healthEnergyRevision += 1
+                if navigation.currentDestination == .today { await todayModel.refreshEnergy() }
             }
         }
         .onDisappear { workspaceRuntime.resetSession() }
@@ -660,6 +661,7 @@ struct ContentView: View {
                 now: fixtureMode ? JarvisHealthPreview.now : Date(),
                 presentNewLiftAfterLoading: healthScreenshotState == "newlift",
                 gymModel: todayModel,
+                energyRevision: healthEnergyRevision,
                 onSyncAppleHealth: refreshAppleHealth,
                 onSyncScale: healthSyncModel.syncTodaysScale,
                 onMealPhoto: { photo in

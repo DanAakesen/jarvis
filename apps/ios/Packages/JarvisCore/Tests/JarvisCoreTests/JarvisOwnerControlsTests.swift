@@ -3685,6 +3685,33 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertTrue(failed.isUnavailable, "never read is unavailable, not unset and not zero")
     }
 
+    func testReopeningHealthWithinFiveMinutesReadsSharedGoalsAgain() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("6.75")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("7.5")),
+            ("GET", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+        ])
+        let client = JarvisHealthClient(client: try makeClient(transport))
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "fixture-owner")
+        // Any Health repository: its values stay fresh for 300 seconds.
+        let repository = JarvisRepository<JarvisSleepTarget>(cache: cache, kind: .health, scope: "goal") {
+            try await client.fetchSleepTarget(validator: $0)
+        }
+        let reopen = JarvisHealthLoadMode()
+        _ = await repository.resolve(force: reopen.forSharedGoals.force)
+
+        let history = await repository.resolve(force: reopen.force)
+        XCTAssertEqual(history.value?.targets.sleepHours, 6.75, "a history read reuses the fresh value")
+        let changed = await repository.resolve(force: reopen.forSharedGoals.force)
+        XCTAssertEqual(changed.value?.targets.sleepHours, 7.5, "a goal changed on another device shows on reopen")
+        let failed = await repository.resolve(force: reopen.forSharedGoals.force)
+        XCTAssertEqual(failed.value?.targets.sleepHours, 7.5)
+        XCTAssertNotNil(failed.error)
+        XCTAssertEqual(JarvisHealthLoadMode(cacheOnly: true).forSharedGoals, JarvisHealthLoadMode(cacheOnly: true),
+                       "the first paint stays cache-only")
+    }
+
     private func sleepJSON(_ hours: String) -> Data {
         let missing = hours == "null" ? #"["sleepHours"]"# : "[]"
         return Data("""
