@@ -224,7 +224,7 @@ struct FactoryExpandedCard<Content: View>: View {
             .padding(.top, theme.spacing.small)
             content()
         }
-        .background(palette.surface, in: shape)
+        .background(JarvisSurfaceStyle(color: palette.surface), in: shape)
         .overlay { shape.strokeBorder(palette.accent, lineWidth: JarvisFactoryLayout.outline) }
         .clipShape(shape)
         .accessibilityElement(children: .contain)
