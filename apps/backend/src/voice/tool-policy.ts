@@ -96,6 +96,7 @@ export function serializeAskJarvis(executor: VoiceToolExecutor, options: AskJarv
   return {
     async execute(run) {
       if (run.request.tool !== VOICE_TOOL_ASK_JARVIS) return executor.execute(run);
+      executor.arrive?.(run);
       const ahead = tail;
       let finished: () => void = () => undefined;
       tail = new Promise<void>(resolve => { finished = resolve; });

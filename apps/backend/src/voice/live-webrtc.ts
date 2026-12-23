@@ -935,6 +935,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       if (hold && settlement.kind === 'output') await holdLane(run.signal, hold, settlement, error => options.onError?.(error, 'tool'));
       return settlement;
     },
+    arrive: run => options.executor.arrive?.(run),
   }, options.freeLaneOn ? { freeLaneOn: options.freeLaneOn } : {}));
 
   // A session is reported once, however many paths find it unclosed, and the host's close of it is started once.

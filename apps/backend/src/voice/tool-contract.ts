@@ -154,6 +154,8 @@ export type VoiceToolSettlement = VoiceToolOutputSettlement | { readonly kind: '
 
 export interface VoiceToolExecutor {
   execute(run: VoiceToolRun): Promise<VoiceToolSettlement>;
+  /** Told of a request before a lane makes it wait, so it keeps its place and what it was said about. */
+  arrive?(run: VoiceToolRun): void;
 }
 
 export type VoiceToolRefusal = 'invalid_arguments' | 'unsupported_tool';

@@ -14,7 +14,7 @@ import {
   type VoiceToolRun,
 } from './tool-contract.js';
 import { createVoiceToolExecutor, followUpWindowMs, type VoiceToolHost } from './tool-execution.js';
-import { handOffToPi } from './tool-policy.js';
+import { handOffToPi, serializeAskJarvis } from './tool-policy.js';
 
 vi.mock('../core/reflex.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../core/reflex.js')>()),
@@ -346,8 +346,9 @@ describe('Voice tool execution boundary', () => {
   });
 
   /** Speaks to either tool in one Voice session, with a PI whose PC tools write to the turn as the real ones do. */
-  function conversation(fx: Fixture) {
-    const executor = handOffToPi(createVoiceToolExecutor(fx.host));
+  function conversation(fx: Fixture, { lane = false } = {}) {
+    const core = createVoiceToolExecutor(fx.host);
+    const executor = handOffToPi(lane ? serializeAskJarvis(core) : core);
     type Pc = NonNullable<PiVoiceTurn['pcTurn']>;
     const windows: (string | undefined)[] = [];
     let turn = 0;
@@ -661,6 +662,123 @@ describe('Voice tool execution boundary', () => {
     await say.control(correction);
 
     expect(say.windows).toEqual(['notepad', 'chrome', 'paint', 'word']);
+  });
+
+  describe('a request behind a busy PI turn or a slow command', () => {
+    /** Starts a PI turn that stays busy until released, doing `tools` as it ends. */
+    async function busy(say: ReturnType<typeof conversation>, tools: (pc: NonNullable<PiVoiceTurn['pcTurn']>) => unknown = () => {}) {
+      let finish!: () => void;
+      const before = say.windows.length;
+      say.pi((pc) => new Promise((resolve) => { finish = () => { tools(pc); resolve(okTurn); }; }));
+      const turn = say.say(VOICE_TOOL_ASK_JARVIS, {});
+      await vi.waitFor(() => expect(say.windows).toHaveLength(before + 1));
+      say.pi(() => okTurn);
+      return async () => { finish(); await turn.done; };
+    }
+    const setup = () => {
+      const fx = fixture({ voiceScope: 'windows' });
+      return { fx, say: conversation(fx, { lane: true }) };
+    };
+
+    it('stays on the window it was said over, and leaves the newer one to the next command', async () => {
+      const { say } = setup();
+      await say.control(completed, 'notepad');
+      const finish = await busy(say);
+      const waiting = say.say(VOICE_TOOL_ASK_JARVIS, {});
+      await say.control(completed, 'spotify');
+      await finish();
+      await waiting.done;
+      await say.ask();
+
+      expect(say.windows).toEqual(['notepad', 'notepad', 'spotify']);
+    });
+
+    it.each([
+      { name: 'takes the window an older turn proves while it waits', said: '', expected: 'word' },
+      { name: 'keeps its window over an older turn that lands late', said: 'notepad', expected: 'notepad' },
+    ])('$name', async ({ said, expected }) => {
+      const { say } = setup();
+      const finish = await busy(say, uses('word'));
+      if (said) await say.control(completed, said);
+      const waiting = say.say(VOICE_TOOL_ASK_JARVIS, {});
+      await say.control(completed, 'spotify');
+      await finish();
+      await waiting.done;
+
+      expect(say.windows).toEqual([undefined, expected]);
+    });
+
+    it.each([
+      { name: 'takes none a quicker command opens', window: 'spotify', target: { unconfirmed: true } },
+      { name: 'is not held back by a command that names none', window: '', target: undefined },
+    ])('with no window, $name', async ({ window, target }) => {
+      const { fx, say } = setup();
+      const finish = await busy(say);
+      const waiting = say.say(VOICE_TOOL_ASK_JARVIS, {});
+      await say.control(completed, window);
+      await finish();
+      await waiting.done;
+
+      expect(fx.piRuns[1]!.pcTurn?.target).toEqual(target);
+    });
+
+    it('keeps a handed-off utterance on its window while it waits', async () => {
+      const { say } = setup();
+      await say.control(completed, 'notepad');
+      const finish = await busy(say);
+      vi.mocked(startWindowsVoiceFastPath).mockResolvedValueOnce(compound as never);
+      const handedOff = say.say(VOICE_TOOL_CONTROL_WINDOWS, {});
+      await vi.waitFor(() => expect(startWindowsVoiceFastPath).toHaveBeenCalledTimes(2));
+      await say.control(completed, 'spotify');
+      await finish();
+      await handedOff.done;
+
+      expect(say.windows).toEqual(['notepad', 'notepad']);
+    });
+
+    it('runs nothing for a cancelled wait, and gives the next command the newest window', async () => {
+      const { say } = setup();
+      await say.control(completed, 'notepad');
+      const finish = await busy(say);
+      const waiting = say.say(VOICE_TOOL_ASK_JARVIS, {});
+      waiting.supersede();
+      await waiting.done;
+      await say.control(completed, 'spotify');
+      await finish();
+      await say.ask();
+
+      expect(say.windows).toEqual(['notepad', 'spotify']);
+    });
+
+    it('does not get its window back after access was taken away', async () => {
+      const { fx, say } = setup();
+      await say.control(completed, 'notepad');
+      const finish = await busy(say);
+      const waiting = say.say(VOICE_TOOL_ASK_JARVIS, {});
+      await say.say(VOICE_TOOL_CONTROL_WINDOWS, { windowsOrigin: { ...pcOrigin('pc-1'), held: () => false } }).done;
+      await finish();
+      await waiting.done;
+
+      expect(fx.piRuns[1]!.pcTurn?.target).toEqual({ unconfirmed: true });
+    });
+
+    it('keeps a slow quick command with no window out of one a later command took', async () => {
+      const { say } = setup();
+      const targets: unknown[] = [];
+      let finish!: () => void;
+      vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(() => new Promise((resolve) => {
+        const turn = pcTurn.getStore()!;
+        targets.push(turn.target);
+        finish = () => { targets.push(turn.target); resolve(completed as never); };
+      }));
+      const slow = say.say(VOICE_TOOL_CONTROL_WINDOWS, {});
+      await vi.waitFor(() => expect(finish).toBeDefined());
+      await say.control(completed, 'spotify');
+      finish();
+      await slow.done;
+
+      expect(targets).toEqual([undefined, { unconfirmed: true }]);
+    });
   });
 
   describe.each(['control command', 'PI turn'] as const)('when an earlier %s lands late', (earlierRoute) => {

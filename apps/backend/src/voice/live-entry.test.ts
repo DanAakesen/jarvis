@@ -7288,8 +7288,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => outputs().length === 2, 'the PI answer');
     });
 
-    /** A call in which PI has just typed "milk" into the Chrome tab in front, for Dan's next spoken words. */
-    const typedMilkInChrome = async () => {
+    type CallOptions = Parameters<typeof startTrialCall>[0];
+    /** A Windows call with Dan's PC attached, whose spoken words and PI's PC tools run through the real routes. */
+    const spokenPcCall = async (planner: PcActPlanner, classifier: NonNullable<NonNullable<CallOptions>['reflexClassifier']>) => {
       let pc!: FakePc;
       const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
       const { app, service, store, provider, sessionId } = await startTrialCall({
@@ -7298,18 +7299,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
           pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
           pc.attach();
         },
-        pcTools: { pcActPlanner: { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
-          ? { operation: 'done', confidence: 1 }
-          : goal.startsWith('Scroll')
-            ? { operation: 'scroll_down', targetIndex: 1, confidence: 1 }
-            : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } } },
-        reflexClassifier: {
-          classify: async (text, targets) => {
-            const found = targets.find(({ choice }) => choice === 'pc_app_act');
-            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
-              target: found ? { ...found, arguments: { ...found.arguments, goal: text } } : null };
-          },
-        },
+        pcTools: { pcActPlanner: planner },
+        reflexClassifier: classifier,
       });
       store.store.getHistory = async () => ({ messages: store.messages }) as never;
       const say = (turn: number, offset: number, words: string, name = 'ask_jarvis') => {
@@ -7324,6 +7315,65 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         method: 'POST', url: `/tools/${name}`, payload,
         headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-message-id': run.messageId, 'x-jarvis-pi': 'turn' },
       })).json() as Record<string, unknown>);
+      const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
+      return { pc, provider, say, outputs, receipt, tool };
+    };
+
+    it('keeps words queued behind a busy PI turn out of an app a faster command opens meanwhile', async () => {
+      const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(
+        { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
+          ? { operation: 'done', confidence: 1 }
+          : { operation: 'type', targetIndex: 0, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+        {
+          classify: async (text, targets) => {
+            const opening = text.startsWith('Open');
+            const found = targets.find(({ choice }) => choice === (opening ? 'pc_app_open' : 'pc_app_act'));
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: found ? { ...found, arguments: { ...found.arguments, ...(opening ? { value: 'Spotify' } : { goal: text }) } } : null };
+          },
+        },
+      );
+      const type = (run: (typeof provider.runs)[number], text: string) => tool(run, 'pc_act', { goal: `Type "${text}"` });
+
+      say(1, 1_000, 'What is new today?');
+      await until(() => provider.runs.length === 1, 'the first PI turn');
+      say(2, 5_000, 'Type "hello".');
+      say(3, 9_000, 'Open Spotify.', 'control_windows');
+      await until(() => outputs().length === 1, 'the faster command');
+      expect(receipt(0)).toMatchObject({ status: 'completed' });
+      expect(provider.runs).toHaveLength(1);
+      provider.runs[0]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 2, 'the queued words');
+
+      expect(await type(provider.runs[1]!, 'hello')).toMatchObject({ outcome: 'refused' });
+      expect(pc.typed).toEqual([]);
+      provider.runs[1]!.finish('Spotify was opened meanwhile.');
+      await until(() => outputs().length === 3, 'the queued answer');
+
+      // The refused older words did not take over, so the next ones reach what Dan opened.
+      say(4, 13_000, 'Now type "world" there.', 'control_windows');
+      await until(() => outputs().length === 4, 'the next command');
+      expect(receipt(3)).toMatchObject({ status: 'completed' });
+      expect(pc.typed).toEqual(['world']);
+      expect(provider.runs).toHaveLength(2);
+    });
+
+    /** A call in which PI has just typed "milk" into the Chrome tab in front, for Dan's next spoken words. */
+    const typedMilkInChrome = async () => {
+      const { pc, provider, say, outputs, receipt, tool } = await spokenPcCall(
+        { decide: async ({ goal, previousActions }): Promise<PcActDecision> => previousActions.length > 0
+          ? { operation: 'done', confidence: 1 }
+          : goal.startsWith('Scroll')
+            ? { operation: 'scroll_down', targetIndex: 1, confidence: 1 }
+            : { operation: 'type', targetIndex: 1, text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 } },
+        {
+          classify: async (text, targets) => {
+            const found = targets.find(({ choice }) => choice === 'pc_app_act');
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+              target: found ? { ...found, arguments: { ...found.arguments, goal: text } } : null };
+          },
+        },
+      );
 
       say(1, 1_000, 'Open Chrome and type "milk" into the search bar.');
       await until(() => provider.runs.length === 1, 'the first PI turn');
@@ -7336,7 +7386,6 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
         windowId: expect.any(String), document: { tabId: pc.tabs[0]!.id, url: pc.tabs[0]!.url }, carried: true,
       } };
       const switchTab = (to = 1) => { pc.tabs.forEach((tab, index) => { tab.focused = index === to; }); };
-      const receipt = (index: number) => JSON.parse((outputs()[index]!.item as { output: string }).output) as Record<string, unknown>;
       return { pc, provider, say, outputs, receipt, tool, heldToFirstTab, switchTab };
     };
 

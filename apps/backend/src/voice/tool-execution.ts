@@ -18,6 +18,7 @@ import {
   type VoiceToolExecutor,
   type VoiceToolOutput,
   type VoiceToolOutputSettlement,
+  type VoiceToolRequest,
   type VoiceToolRun,
 } from './tool-contract.js';
 import { whenAborted } from './tool-policy.js';
@@ -101,6 +102,25 @@ type LastControl = {
   readonly referredAt?: number;
   readonly window?: HeldWindow;
 };
+/** A request's number and the window it was said over, taken as it arrives, so waiting in line changes neither. */
+type Place = {
+  readonly order: number;
+  readonly claimsSeen: number;
+  /** The request whose window this is, so an older one that lands later does not replace it. */
+  readonly windowSince: number;
+  readonly sessionId: string;
+  readonly clientId: string | undefined;
+  window: HeldWindow | undefined;
+};
+/** A window a request left, for the requests after it that were already waiting. */
+type Claim = {
+  readonly nth: number;
+  readonly order: number;
+  readonly sessionId: string;
+  readonly clientId: string;
+  readonly window: HeldWindow | undefined;
+};
+const placeKey = (request: VoiceToolRequest): string => `${request.turnId}\n${request.callId}`;
 
 const controlOf = (
   sessionId: string, clientId: string, referredAt: number | undefined, window: HeldWindow | undefined,
@@ -139,21 +159,36 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   const windowsStartedTurns = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
   // The control call of an utterance that was handed to PI, by utterance: that one call may go on as `ask_jarvis`, under
   // its own place in line and the window it left.
-  const handOffTurns = new Map<string, { readonly callId: string; readonly order: number; readonly window: HeldWindow | undefined }>();
+  const handOffTurns = new Map<string, {
+    readonly callId: string; readonly order: number; readonly claimsSeen: number; readonly windowSince: number;
+    readonly window: HeldWindow | undefined;
+  }>();
   // What Dan last had done on his PC, or was asked to clarify, whichever tool did it: what "No, the other one" refers to.
   let lastControl: LastControl | undefined;
   // The newest PI turn on his PC, whose tools may already have moved on while it runs.
   let runningPi: PiPcRun | undefined;
-  // Requests are numbered as they start, so a result that lands late never replaces what a later request left.
+  // Requests are numbered as they arrive, so a result that lands late never replaces what a later request left.
   let requests = 0;
   let referredBy = 0;
   let windowBy = 0;
+  let revokedBy = 0;
+  // The newest request that opened or typed on his PC, or may have, whether or not it named a window.
+  let touchedBy = 0;
+  const places = new Map<string, Place>();
+  const claims: Claim[] = [];
+  let claimsMade = 0;
+  // Requests whose PC tools are at work.
+  const atWork = new Set<Pick<PiPcRun, 'order' | 'pcTurn'>>();
   // UI navigation keeps no such ledger: repeating it within its own utterance is allowed, and only a competing tool kind is refused.
 
   const rememberControl = (
     order: number, sessionId: string, clientId: string,
     referredAt: number | undefined, window: HeldWindow | undefined, claimsWindow: boolean,
   ): void => {
+    if (claimsWindow && order > revokedBy) {
+      claims.push({ nth: ++claimsMade, order, sessionId, clientId, window });
+      if (claims.length > 32) claims.shift();
+    }
     const last = lastControl?.sessionId === sessionId && lastControl.clientId === clientId ? lastControl : undefined;
     const refers = order >= referredBy;
     const holds = claimsWindow && order >= windowBy;
@@ -167,7 +202,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   };
   // Access is gone: nothing still at work may bring the window back.
   const forgetControl = (): void => {
-    referredBy = windowBy = ++requests;
+    referredBy = windowBy = revokedBy = ++requests;
+    claims.length = 0;
+    for (const place of places.values()) place.window = undefined;
     lastControl = undefined;
     runningPi = undefined;
   };
@@ -182,6 +219,41 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     const fresh = (at: number | undefined): boolean => at !== undefined && now - at <= followUpWindowMs;
     return controlOf(sessionId, clientId, fresh(last?.referredAt) ? last!.referredAt : undefined,
       fresh(last?.window?.at) ? last!.window : undefined);
+  };
+  // The order behind the window `previousControl` answers with now.
+  const windowSince = (): number => runningPi?.pcTurn.used ? Math.max(windowBy, runningPi.order) : windowBy;
+  const takePlace = (request: VoiceToolRequest): Place => {
+    const { sessionId } = request;
+    const clientId = request.windowsOrigin?.clientId;
+    const handOff = handOffTurns.get(request.turnId);
+    if (handOff?.callId === request.callId) {
+      const { order, claimsSeen, window } = handOff;
+      return { order, claimsSeen, windowSince: handOff.windowSince, sessionId, clientId, window };
+    }
+    return { order: ++requests, claimsSeen: claimsMade, windowSince: windowSince(), sessionId, clientId,
+      window: clientId === undefined ? undefined : previousControl(sessionId, clientId)?.window };
+  };
+  // For a request a later one has overtaken: what the requests before it left, those that landed while it waited included.
+  const windowSaidOver = (place: Place, clientId: string): HeldWindow | undefined => {
+    if (place.clientId !== clientId) return undefined;
+    let latest: Claim | undefined;
+    for (const claim of claims) {
+      if (claim.nth > place.claimsSeen && claim.order < place.order && claim.order >= (latest?.order ?? place.windowSince) &&
+          claim.sessionId === place.sessionId && claim.clientId === clientId) latest = claim;
+    }
+    return latest ? latest.window : place.window;
+  };
+  const touch = (order: number): void => { touchedBy = Math.max(touchedBy, order); };
+  // The PC turn of a request held to no window. Once a later request has the PC, whatever is in front is not what Dan
+  // meant, so its input waits for an explicit switch.
+  const unheldTurn = (order: number): PcTurn => {
+    let own: PcTurn['target'];
+    const overtaken = (): boolean => windowBy > order || touchedBy > order || [...atWork].some(later =>
+      later.order > order && later.pcTurn.target !== undefined && !('carried' in later.pcTurn.target));
+    return {
+      get target() { return own ?? (overtaken() ? { unconfirmed: true as const } : undefined); },
+      set target(value) { own = value; },
+    } as PcTurn;
   };
 
   const navigateUi = async (run: VoiceToolRun): Promise<Outcome> => {
@@ -274,6 +346,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // leaves the option out.
       const { clientId } = request.windowsOrigin;
       const order = ++requests;
+      const claimsSeen = claimsMade;
+      const since = windowSince();
       const previous = previousControl(request.sessionId, clientId);
       const options: WindowsVoiceFastPathOptions = {
         mode: 'final',
@@ -296,7 +370,17 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         options,
       );
       const held = heldTo(previous);
-      const fastPath = await pcUsedWindow.run(used, () => held ? pcTurnScope.run(held, start) : start());
+      const job = { order, pcTurn: held ?? unheldTurn(order) };
+      atWork.add(job);
+      let fastPath: Awaited<ReturnType<typeof start>>;
+      try {
+        fastPath = await pcUsedWindow.run(used, () => pcTurnScope.run(job.pcTurn, start));
+      } finally {
+        atWork.delete(job);
+        if (job.pcTurn.acted) touch(order);
+      }
+      const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
+      if (uncertainEffect) touch(order);
       const now = clock.now();
       const use = held?.used ?? (used.windowId ? used : undefined);
       const window = heldAfter(previous?.window, use, held?.acted === true, now);
@@ -319,7 +403,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         windowsRun.state = 'settled';
         windowsRun.uncertain = true;
         windowsRun.status = 'handed_to_pi';
-        handOffTurns.set(request.turnId, { callId: request.callId, order, window });
+        handOffTurns.set(request.turnId, {
+          callId: request.callId, order, claimsSeen, windowSince: claims ? order : since, window,
+        });
         return {
           kind: 'output',
           output: { ok: false, status: 'handed_to_pi', doNotRetry: true, message: 'Jarvis is passing this request to PI.' },
@@ -338,7 +424,6 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         transcriptToDoneMs: Math.round(clock.now() - startedAt),
       }, 'voice.fast_path_turn');
       // One-shot: report the actual Jev/Windows outcome back to the model with NO automatic PI retry.
-      const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
       windowsRun.state = 'settled';
       windowsRun.uncertain = uncertainEffect;
       windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
@@ -382,6 +467,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   const askJarvis = async (run: VoiceToolRun): Promise<Outcome> => {
     const { request, signal } = run;
     const dispatchOrigin = request.windowsOrigin;
+    const arrived = places.get(placeKey(request));
+    places.delete(placeKey(request));
     // A handed-off control call keeps the turn it already owns; every other call has to claim it.
     const handOff = handOffTurns.get(request.turnId);
     const handedOff = handOff?.callId === request.callId;
@@ -431,9 +518,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     }
     // Consumed before the first await below, so a concurrent resumed response of the same utterance cannot start PI twice.
     piStartedTurns.add(request.turnId);
-    const order = handedOff ? handOff.order : ++requests;
-    const saidOver = handedOff ? handOff.window
-      : dispatchOrigin ? previousControl(request.sessionId, dispatchOrigin.clientId)?.window : undefined;
+    const place = arrived ?? takePlace(request);
+    const { order } = place;
     // A handed-off request is a control call to its adapter, so a stop reaches PI through the call's own signal.
     const stopPiTurn = () => piTurns.cancel(request.delegationId ?? request.callId);
     if (handedOff) signal.addEventListener('abort', stopPiTurn, { once: true });
@@ -485,9 +571,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       if (runningPi?.pcTurn.used) windowBy = Math.max(windowBy, runningPi.order);
       const overtaken = windowBy > order;
       const previous = !windowsOrigin ? undefined
-        : overtaken ? controlOf(request.sessionId, windowsOrigin.clientId, undefined, saidOver)
+        : overtaken ? controlOf(request.sessionId, windowsOrigin.clientId, undefined, windowSaidOver(place, windowsOrigin.clientId))
           : previousControl(request.sessionId, windowsOrigin.clientId);
-      const pcTurn: PcTurn = heldTo(previous) ?? {};
+      const pcTurn: PcTurn = heldTo(previous) ?? unheldTurn(order);
       const pcRun = windowsOrigin ? { order, sessionId: request.sessionId, clientId: windowsOrigin.clientId, pcTurn } : undefined;
       // Access Dan took back also ends what he was referring to.
       if (dispatchOrigin && !windowsOrigin) forgetControl();
@@ -496,9 +582,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         lastControl = previous;
         runningPi = pcRun;
       }
+      if (pcRun) atWork.add(pcRun);
       // PI's turn is what the next follow-up refers to, unless a later request has taken its place.
       const settlePcTurn = (answered: boolean): void => {
         if (!pcRun) return;
+        atWork.delete(pcRun);
+        if (pcTurn.acted) touch(pcRun.order);
         if (runningPi === pcRun) runningPi = undefined;
         if (windowsOrigin?.held?.() === false) return forgetControl();
         const now = clock.now();
@@ -570,6 +659,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   };
 
   return {
+    arrive(run) {
+      const key = placeKey(run.request);
+      if (places.has(key)) return;
+      places.set(key, takePlace(run.request));
+      if (places.size > 64) places.delete(places.keys().next().value!);
+    },
     async execute(run) {
       const { request } = run;
       // A request whose identity is already gone starts nothing and claims nothing, so the same utterance is still free to run.

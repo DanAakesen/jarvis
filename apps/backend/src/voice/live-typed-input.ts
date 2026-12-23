@@ -1237,6 +1237,7 @@ export function createLiveTypedWorkspace(options: {
         const bound = bind(run);
         return bound instanceof Promise ? bound.then(dispatch) : dispatch(bound);
       },
+      arrive: run => inner.arrive?.(run),
     }),
     stop: target => {
       for (const send of sends.values()) {

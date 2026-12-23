@@ -312,6 +312,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       // The result goes back under the provider's own identity.
       return rekeyed && settlement.kind === 'output' ? { ...settlement, identity: voiceToolIdentity(asked) } : settlement;
     },
+    arrive: run => askExecutor.arrive?.(run),
   };
   // Dan's words are read per provider session: each counts its timeline from zero and names its own delegations.
   const transcripts = new Map<number, LiveSpokenWords>();
