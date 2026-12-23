@@ -27,15 +27,83 @@ export type HomeHealth = {
 };
 
 export type HomeHealthFact = {
+  key: string;
   refId: string;
   source: 'health' | 'nutrition';
   label: string;
   text: string;
   /** Identities of source refs that report exactly the same thing for the same day. */
   covers: readonly string[];
+  /** Offered to the model, but not worth a line of its own without one. */
+  modelOnly?: boolean;
 };
 
 export const homeHealthRefPrefix = 'home-health:';
+
+/** The part of the Health service's `HealthProgress` day read that Home uses. */
+export type HomeHealthProgress = {
+  today: string;
+  days: readonly { date: string; mealsLogged: number; steps: number | null; sleepHours: number | null }[];
+  todayBudget: {
+    kcal: { remainingKcal: number | null };
+    protein: { state: string; remainingGrams: number | null };
+  };
+  targets: { steps: number | null };
+  training: { current: { sessions: readonly {
+    date: string; name: string; muscleGroups: readonly string[]; activeKcal: number | null;
+  }[] } };
+};
+
+export function homeHealthFromProgress(
+  { today, days, todayBudget, targets, training }: HomeHealthProgress,
+): HomeHealth {
+  const day = days.find(item => item.date === today);
+  return {
+    date: today,
+    mealsLogged: day?.mealsLogged ?? null,
+    caloriesLeft: todayBudget.kcal.remainingKcal,
+    proteinLeftGrams: todayBudget.protein.remainingGrams,
+    proteinPartial: todayBudget.protein.state === 'partial',
+    steps: day?.steps != null ? { count: day.steps, target: targets.steps } : null,
+    sleep: day?.sleepHours ? { date: today, minutes: day.sleepHours * 60 } : null,
+    workouts: training.current.sessions.filter(session => session.date === today).slice(0, 12)
+      .map(({ name, muscleGroups, activeKcal }) => ({
+        name: name.slice(0, 60).trim() || 'Workout',
+        // A log without a title is already named after its muscles.
+        muscles: name === muscleGroups.join(', ') ? [] : muscleGroups.slice(0, 8),
+        caloriesBurned: activeKcal,
+      })),
+  };
+}
+
+// The first one present leads. Headlines and highlights carry no numbers, because a Lock Screen shows them.
+const leads = [
+  ['calories', "Today's calorie budget", 'calorie budget'],
+  ['protein', 'Protein today', 'Protein'],
+  ['workouts', "Today's training", 'training'],
+  ['sleep', "Last night's sleep", 'sleep'],
+  ['steps', 'Steps so far today', 'Steps'],
+  ['change', 'A health change to note', 'health change'],
+] as const;
+
+/** The wording of the card Home builds itself, without a model, from today's facts. */
+export function homeHealthSummary(facts: readonly HomeHealthFact[]) {
+  let lead: (typeof leads)[number] | undefined;
+  let body = '';
+  for (const candidate of leads) {
+    for (const fact of facts) {
+      if (fact.modelOnly || fact.key.split('-')[0] !== candidate[0]) continue;
+      // Say once how many meals the food figures rest on.
+      const text = fact.key === 'protein' && lead?.[0] === 'calories'
+        ? fact.text.replace(/, from [\d,]+ logged meals?\./u, '.') : fact.text;
+      const next = body ? `${body} ${text}` : text;
+      if (next.length > 400) continue;
+      body = next;
+      lead ??= candidate;
+    }
+  }
+  return lead ? { headline: lead[1], body, highlights: [lead[2]] } : undefined;
+}
 
 // Each field is read on its own, so one bad value drops that fact and leaves the others.
 const amount = z.number().finite().min(-20_000).max(200_000).nullish().catch(null);
@@ -73,9 +141,11 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
       !findingAllowed(settings, 'status', 'personal', [])) return [];
   const data = parsed.data;
   const facts: HomeHealthFact[] = [];
-  const add = (key: string, source: HomeHealthFact['source'], needs: HomeHealthFact['source'][], covers: string[], text: string) => {
+  const add = (key: string, source: HomeHealthFact['source'], needs: HomeHealthFact['source'][], covers: string[], text: string,
+    modelOnly = false) => {
     if (hasCredentialMarker(text) || !proactiveEvidenceSourcesAllowed(settings, needs)) return;
-    facts.push({ refId: `${homeHealthRefPrefix}${today}:${key}`, source, label: `today · ${key.replace('-', ' ')}`, text, covers });
+    facts.push({ key, refId: `${homeHealthRefPrefix}${today}:${key}`, source, label: `today · ${key.replace('-', ' ')}`, text, covers,
+      ...(modelOnly ? { modelOnly } : {}) });
   };
   const meals = data.mealsLogged ?? 0;
   const logged = `${count(meals)} logged ${meals === 1 ? 'meal' : 'meals'}`;
@@ -98,7 +168,8 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
   if (steps > 0) {
     const target = data.steps!.target;
     add('steps', 'health', ['health'], [],
-      `At least ${count(steps)} steps so far today${target != null && target > 0 ? `, target ${count(target)}` : ''}.`);
+      `At least ${count(steps)} steps so far today${target != null && target > 0 ? `, target ${count(target)}` : ''}.`,
+      !(target != null && target > 0));
   }
   if (data.sleep && data.sleep.date === today) {
     const minutes = Math.round(data.sleep.minutes);

@@ -5,13 +5,15 @@ import {
   type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
 } from '@jarvis/contracts';
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
-import { homeHealthFacts, homeHealthRefPrefix, type HomeHealth, type HomeHealthFact } from './health.js';
+import {
+  homeHealthFacts, homeHealthRefPrefix, homeHealthSummary, type HomeHealth, type HomeHealthFact,
+} from './health.js';
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
-import { dayKey, localTimeLabel } from '../proactive/time.js';
+import { dayKey, localTimeLabel, nextCopenhagenDayStart } from '../proactive/time.js';
 import { findingCategories, type ProactiveSettings } from '../proactive/types.js';
 
 const draft = z.strictObject({
@@ -37,6 +39,8 @@ type Document = {
   basis?: string;
   /** Set when Dan dismissed the last item, so a dismissed assessment is not mistaken for an intentionally empty one. */
   closed?: 'dismissed';
+  /** The vote on the health card Home builds without a model; the card itself is never stored. */
+  healthVote?: { id: string; feedback: 'up' | 'down' };
 };
 export interface BriefingStore {
   read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
@@ -73,6 +77,13 @@ const maxAge = 24 * 60 * minute;
 export const unavailableBriefing: HomeBriefing = { state: 'unavailable', generatedAt: null, items: [] };
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + item.body));
+// One card per day: a removal or a vote holds while its figures move.
+const healthCardId = (day: string) => `${homeHealthRefPrefix}${day}`;
+const healthRemoved = (day: string) => {
+  const marker = digest(['home-health-today', day]);
+  return { copy: marker, evidence: marker };
+};
+const citesToday = (entry: Entry) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
 const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
 const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
 
@@ -295,8 +306,28 @@ export function createHomeBriefing(options: Options) {
       return store.save(row?.revision ?? null, next, signal);
     } };
   }
+  // Today's figures beside the last assessment, also when it is empty. Built on each read: no model call, nothing stored.
+  async function feed(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>): Promise<HomeBriefing> {
+    const day = dayKey(now());
+    if (!options.health || snap.current.items.length >= 7 || snap.entries.some(citesToday) ||
+        snap.state.dismissed.some(d => d.copy === healthRemoved(day).copy)) return snap.current;
+    const reported = new Set(snap.entries.flatMap(e => e.refIds)
+      .map(id => snap.view.state?.refs.find(r => r.id === id)?.identity));
+    const opposite = oppositeScope(snap.settings);
+    const summary = homeHealthSummary((await snap.loadHealth()).filter(figure =>
+      !figure.covers.some(identity => reported.has(identity)) && !privateCopy.test(figure.text) &&
+      !(opposite && suggestionScopeWord(figure.text, opposite))));
+    if (!summary) return snap.current;
+    const id = healthCardId(day);
+    const vote = snap.state.healthVote?.id === id ? snap.state.healthVote.feedback : null;
+    const item = homeBriefingItemSchema.safeParse({ ...summary, id, revision: digest([summary, vote]), feedback: vote,
+      expiresAt: nextCopenhagenDayStart(now()).toISOString() });
+    if (!item.success) return snap.current;
+    return homeBriefingSchema.parse({ ...snap.current, state: 'ready', items: [...snap.current.items, item.data] });
+  }
   async function read(signal: AbortSignal) {
-    return (await snapshot(signal))?.current ?? unavailableBriefing;
+    const snap = await snapshot(signal);
+    return snap ? feed(snap) : unavailableBriefing;
   }
   async function resolve(ref: HomeBriefingRef, signal: AbortSignal) {
     const current = await read(signal);
@@ -308,15 +339,24 @@ export function createHomeBriefing(options: Options) {
     for (let attempt = 0; attempt < 4; attempt++) {
       const snap = await snapshot(signal);
       const target = snap?.entries.find(e => e.item.id === id && e.item.revision === input.expectedRevision);
-      if (!snap || !target) return { error: 'stale_briefing', current: snap?.current ?? unavailableBriefing };
-      const next = { ...snap.state, entries: snap.entries };
+      const shown = snap && !target ? await feed(snap) : undefined;
+      if (!snap || (!target && !shown?.items.some(i => i.id === id && i.revision === input.expectedRevision))) {
+        return { error: 'stale_briefing', current: shown ?? unavailableBriefing };
+      }
+      const next = { ...snap.state, entries: target ? snap.entries : snap.state.entries };
       if (input.action === 'dismiss') {
-        next.entries = snap.entries.filter(e => e !== target);
-        const dismissal = dismissalFor(target);
-        next.dismissed = [...next.dismissed, dismissal].slice(-256);
-        if (!next.entries.length) next.closed = 'dismissed';
-      } else {
+        const removals = target ? [dismissalFor(target)] : [];
+        // Removing any card about today's figures also keeps the built one away for the day.
+        if (!target || citesToday(target)) removals.push(healthRemoved(dayKey(now())));
+        next.dismissed = [...next.dismissed, ...removals].slice(-256);
+        if (target) {
+          next.entries = snap.entries.filter(e => e !== target);
+          if (!next.entries.length) next.closed = 'dismissed';
+        }
+      } else if (target) {
         target.item = { ...target.item, feedback: input.action, revision: randomUUID() };
+      } else {
+        next.healthVote = { id, feedback: input.action };
       }
       if (await snap.save(next)) return read(signal);
     }
@@ -325,8 +365,9 @@ export function createHomeBriefing(options: Options) {
   async function refresh(signal: AbortSignal): Promise<HomeBriefingRefresh> {
     for (let attempt = 0; attempt < 4; attempt++) {
       const snap = await snapshot(signal);
+      const current = snap ? await feed(snap) : unavailableBriefing;
       const result = (outcome: HomeBriefingRefresh['outcome'], retryAfterSeconds: number | null = null) =>
-        ({ outcome, retryAfterSeconds, current: snap?.current ?? unavailableBriefing });
+        ({ outcome, retryAfterSeconds, current });
       if (!snap) return result('paused');
       const at = now();
       const budget = await options.budget(snap.settings, at);
