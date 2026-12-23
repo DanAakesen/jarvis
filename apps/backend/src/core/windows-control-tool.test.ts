@@ -846,7 +846,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     expect(h.getDecisionCalls()).toBe(0);
     expect(h.piInputs.map((i) => i.text)).toEqual(['Long running reply', 'Also mention tomorrow morning']);
 
-    // 2. Revoked/stale shared-browser grant: browser_open refused before dispatch with 0 frames sent.
+    // 2. Revoked/stale shared-browser grant: the whole turn has no Windows authority, so control_windows is refused
+    // before any decision or dispatch.
     const revokedGrant = randomUUID();
     h.app.workspaceCommands.windowsBrowser.revokeGrant(revokedGrant);
     const staleRes = await h.sendChat('Open YouTube on stale tab', {
@@ -856,15 +857,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
     expect(staleRes.statusCode).toBe(200);
     expect(h.browserDispatches.filter((d) => d.grant === revokedGrant)).toHaveLength(0);
+    expect(h.getDecisionCalls()).toBe(0);
     expect(controlCalls).toHaveLength(1);
     expect(controlCalls[0]).toMatchObject({
       tool: 'control_windows',
-      outcome: 'ok',
-      result: {
-        ok: false,
-        status: 'refused',
-        dispatched: false,
-      },
+      outcome: 'refused',
     });
 
     // 3. Valid shared-browser grant executes through control_windows with exact grant and receipt.
@@ -1353,6 +1350,34 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       h.publishV2Snapshot();
       return { ...h, pc };
     }
+
+    it.each(['before the message', 'during the turn'] as const)(
+      'refuses PC and Notes for a Chat turn whose tab share ended %s',
+      async (when) => {
+        const outcomes: unknown[] = [];
+        const h = pcHarness({
+          async *piStream(_input, { callTool }) {
+            const revoke = () => h.app.workspaceCommands.windowsBrowser.revokeGrant(h.grant);
+            const openApp = async () => (await callTool('pc_open', { target: 'app', value: 'Notepad' })).body.outcome;
+            if (when === 'during the turn') {
+              outcomes.push(await openApp());
+              revoke();
+            }
+            outcomes.push(await openApp());
+            outcomes.push((await callTool('workspace_command',
+              { operation: 'navigate', page: 'notes', commandId: randomUUID() })).body.outcome);
+            yield 'Checked.';
+          },
+        });
+        if (when === 'before the message') h.app.workspaceCommands.windowsBrowser.revokeGrant(h.grant);
+
+        expect((await h.sendChat('Open Notepad, then my notes', { sharedTab: true })).statusCode).toBe(200);
+
+        expect(outcomes).toEqual(when === 'during the turn' ? ['ok', 'refused', 'refused'] : ['refused', 'refused']);
+        expect(h.pc.commands).toHaveLength(when === 'during the turn' ? 1 : 0);
+        expect(h.workspaceDispatches).toEqual([]);
+      },
+    );
 
     it('opens, acts and closes on the synthetic PC, reporting only what the PC confirmed', async () => {
       const receipts: Array<Record<string, unknown>> = [];
