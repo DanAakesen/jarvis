@@ -1,5 +1,6 @@
 import { readLiveDelegationEvent, type LiveSideTool } from './live-delegation.js';
 import { LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE } from './live-shared-view.js';
+import { readLiveFragment } from './live-spoken-words.js';
 import type { LiveLifecycleEvent, LiveShareSource } from './live-webrtc.js';
 import { VOICE_TOOL_ASK_JARVIS } from './tool-contract.js';
 
@@ -15,6 +16,10 @@ import { VOICE_TOOL_ASK_JARVIS } from './tool-contract.js';
  *  - `result`      A side tool answered: its fixed `status` and `reason`, never its text. `not_recorded` with `not_sharing` or `stale_scene`
  *                  is a stale observation that was refused.
  *  - `spoke`       The model's first speech fragment after that answer. It is "model speech seen", never what was said or that Dan heard it.
+ *  - `overlap`     Dan began talking while the model was talking, shared or not. `ranOnMs` is how long the model's speech went on from
+ *                  there until its first break of `OVERLAP_BREAK_MS`, and `spokeMs` how much of Dan's speech fell inside it (a short
+ *                  acknowledgement reads small). Both are places on the provider's transcript timeline, not what Dan's speaker played.
+ *                  Written when the session ends, because either side's fragments can arrive late.
  *
  * A `call` with no `result` never reached the tool's judgment (Dan's words were unavailable or unattributable, the arguments were
  * invalid, or the call was stopped). A `result` with no `spoke` means no model speech reached the sideband after it. Nothing logged here
@@ -26,6 +31,14 @@ import { VOICE_TOOL_ASK_JARVIS } from './tool-contract.js';
  */
 
 export const LIVE_SHARE_LOG = 'voice.live_entry.shared_view';
+
+// Shorter than `LIVE_SPEECH_GAP_MS`, which would read the model's answer to an interruption as the speech it was interrupted in.
+const OVERLAP_BREAK_MS = 500;
+const OVERLAP_MAX_FRAGMENTS = 10_000;
+const OVERLAP_MAX_ROWS = 50;
+
+type Sharing = 'none' | LiveShareSource | 'both';
+interface Span { readonly start: number; readonly end: number }
 
 const SOURCES: readonly LiveShareSource[] = ['screen', 'camera'];
 const KNOWN_TOOLS: ReadonlySet<string> = new Set([VOICE_TOOL_ASK_JARVIS, LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]);
@@ -58,15 +71,39 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
   let inputFragments = 0;
   let lastInputEnd: number | undefined;
   let answeredAt: { readonly tool: string; readonly at: number } | undefined;
+  let modelSpans: Span[] = [];
+  let danSpans: (Span & { readonly sharing: Sharing })[] = [];
 
   const emit = (fields: Record<string, unknown>) => {
     try {
       options.log.info({ ...fields, ...(epoch !== undefined && fields.epoch === undefined ? { epoch } : {}) }, LIVE_SHARE_LOG);
     } catch { /* A diagnostic never changes what the call does. */ }
   };
-  const sharingNow = (): 'none' | LiveShareSource | 'both' => {
+  const sharingNow = (): Sharing => {
     const now = SOURCES.filter(item => { try { return options.sharing(item); } catch { return false; } });
     return now.length === 2 ? 'both' : now[0] ?? 'none';
+  };
+  const reportOverlaps = () => {
+    const stretches: { start: number; end: number }[] = [];
+    for (const span of modelSpans.sort((a, b) => a.start - b.start)) {
+      const last = stretches.at(-1);
+      if (last && span.start - last.end < OVERLAP_BREAK_MS) last.end = Math.max(last.end, span.end);
+      else stretches.push({ start: span.start, end: span.end });
+    }
+    const said = danSpans.sort((a, b) => a.start - b.start);
+    let rows = 0;
+    for (const stretch of stretches) {
+      const during = said.filter(span => span.start > stretch.start && span.start < stretch.end);
+      const first = during[0];
+      if (!first) continue;
+      emit({
+        stage: 'overlap', sharing: first.sharing, ranOnMs: Math.round(stretch.end - first.start),
+        spokeMs: Math.round(during.reduce((total, span) => total + span.end - span.start, 0)),
+      });
+      if (++rows === OVERLAP_MAX_ROWS) break;
+    }
+    modelSpans = [];
+    danSpans = [];
   };
 
   return {
@@ -77,10 +114,13 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
         inputFragments = 0;
         lastInputEnd = undefined;
         answeredAt = undefined;
+        modelSpans = [];
+        danSpans = [];
       } else if (event.kind === 'share') {
         emit({ stage: 'share', epoch: event.epoch, source: event.source, state: event.state });
       } else if (event.kind === 'ended') {
         answeredAt = undefined;
+        reportOverlaps();
       }
     },
     provider: event => {
@@ -89,9 +129,13 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
           inputFragments += 1;
           const end = millis(event.end_ms);
           if (end !== undefined) lastInputEnd = end;
+          const fragment = readLiveFragment(event);
+          if (fragment && danSpans.length < OVERLAP_MAX_FRAGMENTS) danSpans.push({ start: fragment.start, end: fragment.end, sharing: sharingNow() });
           return;
         }
         if (event.type === 'session.output_transcript.delta') {
+          const fragment = readLiveFragment(event);
+          if (fragment && modelSpans.length < OVERLAP_MAX_FRAGMENTS) modelSpans.push({ start: fragment.start, end: fragment.end });
           if (answeredAt) {
             emit({ stage: 'spoke', after: answeredAt.tool, ms: Math.max(0, Math.round(options.now() - answeredAt.at)) });
             answeredAt = undefined;

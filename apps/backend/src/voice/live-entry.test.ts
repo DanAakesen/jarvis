@@ -6462,6 +6462,32 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const everything = logs.join('\n');
       for (const secret of ['PRIVATE-OBSERVATION', 'PRIVATE-SPEECH', 'PRIVATE-WORDS', 'delegation-1', 'call-1', 'resp_1', sessionId]) expect(everything).not.toContain(secret);
     });
+
+    // Whether the model stops when Dan talks over it, read from the provider's own transcript timeline. SIMULATED: every provider frame.
+    it('logs how long the model went on after Dan began talking over it, whatever order the fragments arrive in', async () => {
+      const logs: string[] = [];
+      const { service, device, sessionId } = await startTrialCall({ logs, shareCamera: true });
+      const stages = () => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"')).map(line => JSON.parse(line) as Record<string, unknown>);
+      const say = (side: 'input' | 'output', start_ms: number, end_ms: number) =>
+        service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta: 'PRIVATE', start_ms, end_ms });
+      say('output', 1_000, 2_000);
+      say('output', 2_100, 4_000);
+      // His words arrive after the speech they overlapped, and the answer after a break is not part of it.
+      say('input', 1_500, 1_900);
+      say('input', 2_200, 2_400);
+      say('output', 4_800, 6_000);
+      // He talks once the model has finished: not an overlap.
+      say('input', 7_000, 7_500);
+      // A share control answered after those frames shows the host has read them.
+      const stop = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await device.waitFor(() => device.results.has(stop), 'the share stop result');
+      expect(stages().filter(row => row.stage === 'overlap')).toEqual([]);
+
+      device.control('jarvis.live.hangup');
+      await until(() => stages().some(row => row.stage === 'overlap'), 'the overlap record');
+      expect(stages().filter(row => row.stage === 'overlap')).toEqual([expect.objectContaining({ epoch: 1, sharing: 'camera', ranOnMs: 2_500, spokeMs: 600 })]);
+      expect(logs.join('\n')).not.toContain('PRIVATE');
+    });
   });
 
   describe('the Home briefing Dan opened Live from', () => {
