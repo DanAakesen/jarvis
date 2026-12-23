@@ -44,6 +44,8 @@ const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_dow
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
 const captureNotFound = 'The foreground Windows window is unavailable.';
 const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
+const overtakenRequest = 'A later request has since used the PC, so nothing was clicked or typed for this one. If you know which window Dan meant, switch to it with pc_open target window first; otherwise tell him.';
+const overtakenRun = 'A later request has since used the PC, so Jarvis stopped before another step. Check what was already done before continuing.';
 const openedWindowMoved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
 const startedWindowMoved = 'The window this task started in is not in front, so Jarvis stopped. Check it before continuing.';
 const carriedWindowMoved = 'The window Jarvis last used for Dan is not in front, so nothing was clicked or typed. If he means another window, switch to it with pc_open target window first; otherwise ask him.';
@@ -83,8 +85,13 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 // `used`: what the turn's latest PC call leaves it on. Unset without a PC call, empty when nothing holds it.
 // Pending, refused or failed input and a refused open keep the held window, so a refusal never reads as a release.
 // `acted`: the PC confirmed input or an open in the turn, which is what renews a window carried to a follow-up.
-export type PcTurn = { target?: TurnTarget; used?: PcWindowUse; acted?: true };
+// `overtaken`: asked at the moment of use, true once a later request has had the PC.
+export type PcTurn = { target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
+const isOvertaken = (): boolean => pcTurn.getStore()?.overtaken?.() === true;
+// A window or Chrome tab of its own proves where input goes, whatever a later request brings forward.
+const isPinned = (target: { windowId?: string | undefined; document?: PcDocument } | undefined): boolean =>
+  target?.windowId !== undefined || (target?.document !== undefined && 'tabId' in target.document);
 /** Where a direct control call records the window its PC action used. */
 export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
 /** Every tool that works on the PC or in a Jarvis browser calls this first, so it cannot leave an older use standing. */
@@ -781,6 +788,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
           const held = target && ('windowId' in target || 'document' in target) ? target : undefined;
+          if (!isPinned(held) && isOvertaken()) throw new ToolRefusal(overtakenRequest);
           // A tab without a url is the one an open receipt named; no run has started there.
           const started = held?.document !== undefined &&
             !('tabId' in held.document && held.document.url === undefined);
@@ -813,6 +821,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               } catch (error) {
                 if (observed || !held?.carried || !(error instanceof ToolRefusal) ||
                     (error.message !== carriedWindowMoved && error.message !== documentMoved)) throw error;
+                // A later request put it there, not Dan.
+                if (isOvertaken()) throw new ToolRefusal(overtakenRequest);
                 switched = error;
                 guarded = guardedPcActBridge(pc, request.log);
                 snapshot = await guarded.observe(commandSignal);
@@ -1088,6 +1098,7 @@ function guardedPcActBridge(
   let sent: { evidence: string | undefined } | undefined;
   // The window pc_open named, or else the first one in front that has an id before anything is sent.
   let windowId = target?.windowId;
+  let boundTitle: string | undefined;
   let movedMessage = moved;
   const activeWindow = async (signal: AbortSignal) => {
     const result = await pc.execute({ name: 'active_window', arguments: {} }, signal, logger);
@@ -1144,6 +1155,10 @@ function guardedPcActBridge(
     const evidence = windowId ?? (inChrome ? loneTab : undefined);
     if (sent && strict() && (!evidence || evidence !== sent.evidence))
       throw new ToolRefusal(inChrome ? unprovenTab : unprovenWindow);
+    // The front window this run bound may still take input after a later request, while it shows the same thing.
+    if (!isPinned(target) && isOvertaken() &&
+        (!windowId || documentTitle((await activeWindow(signal)).title) !== boundTitle))
+      throw new ToolRefusal(sent ? overtakenRun : overtakenRequest);
     signal.throwIfAborted();
     try {
       const result = await pc.execute(command, signal, logger);
@@ -1182,8 +1197,10 @@ function guardedPcActBridge(
       // A window without a title has no id yet, so ask again for as long as nothing has been sent.
       if (unbound && !sent) {
         const front = await activeWindow(signal);
+        if (!isPinned(target) && isOvertaken()) throw new ToolRefusal(overtakenRequest);
         if (isWindowId(front.windowId)) {
           windowId = front.windowId;
+          boundTitle = documentTitle(front.title);
           movedMessage = startedWindowMoved;
         }
       }

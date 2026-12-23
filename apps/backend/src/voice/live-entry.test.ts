@@ -7282,7 +7282,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => provider.runs.length === 1, 'the PI turn');
 
       expect(provider.runs[0]!.text).toBe('No, the other one.');
-      expect(provider.runs[0]!.pcTurn).toEqual({ target: { windowId: expect.any(String), carried: true } });
+      expect(provider.runs[0]!.pcTurn).toEqual({ target: { windowId: expect.any(String), carried: true }, overtaken: expect.any(Function) });
       expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
       provider.runs[0]!.finish('Which one do you mean?');
       await until(() => outputs().length === 2, 'the PI answer');
@@ -7439,7 +7439,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => outputs().length === 1, 'the first answer');
       const heldToFirstTab = { target: {
         windowId: expect.any(String), document: { tabId: pc.tabs[0]!.id, url: pc.tabs[0]!.url }, carried: true,
-      } };
+      }, overtaken: expect.any(Function) };
       const switchTab = (to = 1) => { pc.tabs.forEach((tab, index) => { tab.focused = index === to; }); };
       return { pc, provider, device, say, outputs, receipt, tool, heldToFirstTab, switchTab };
     };
@@ -7490,6 +7490,117 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(pc.typed).toEqual(typed);
       second.finish(switched ? 'The tab changed.' : 'Typed eggs.');
       await until(() => outputs().length === 2, 'the second answer');
+    });
+
+    const expectOvertaken = (answer: Record<string, unknown>) => {
+      expect(answer).toMatchObject({ outcome: 'refused' });
+      expect(JSON.stringify(answer)).toContain('nothing was clicked or typed');
+      expect(JSON.stringify(answer)).not.toMatch(/browser_do|opened/u);
+    };
+
+    it('does not scroll the app a faster command opens for a scroll queued behind a busy PI turn', async () => {
+      const { pc, provider, say, outputs, tool } = await typedMilkInChrome();
+      say(2, 5_000, 'What is new today?');
+      await until(() => provider.runs.length === 2, 'the busy turn');
+      say(3, 9_000, 'Scroll down.');
+      say(4, 13_000, 'Open Spotify.', 'control_windows');
+      await until(() => outputs().length === 2, 'the faster command');
+      provider.runs[1]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 3, 'the queued scroll');
+
+      expectOvertaken(await tool(provider.runs[2]!, 'pc_act', { goal: 'Scroll down' }));
+      expect(pc.commands.filter(({ arguments: args }) => args.action === 'scroll_down')).toEqual([]);
+      provider.runs[2]!.finish('Spotify was opened meanwhile.');
+    });
+
+    it.each([
+      { front: 'the window', untitled: false },
+      { front: 'an untitled window', untitled: true },
+    ])('binds no queued typing to $front a faster command brought forward before it, until it opens its own', async ({ untitled }) => {
+      const { pc, provider, say, outputs, tool } = await spokenPcCall(typesQuoted, opensSpotifyOrActs);
+      const fake = pc as unknown as {
+        execute: (command: string, args: Record<string, unknown>) => Record<string, unknown>;
+        receive: (session: string, message: { command: string }) => void;
+      };
+      const execute = fake.execute.bind(pc);
+      if (untitled) fake.execute = (command, args) => command === 'active_window' ? { title: '' } : execute(command, args);
+      const receive = fake.receive.bind(pc);
+      let holding = false;
+      let release: (() => void) | undefined;
+      fake.receive = (session, message) => {
+        if (!holding || message.command !== 'active_window') return receive(session, message);
+        holding = false;
+        release = () => receive(session, message);
+      };
+
+      say(1, 1_000, 'What is new today?');
+      await until(() => provider.runs.length === 1, 'the first PI turn');
+      say(2, 5_000, 'Type "hello".');
+      provider.runs[0]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 2, 'the queued words');
+      const run = provider.runs[1]!;
+      holding = true;
+      const typing = tool(run, 'pc_act', { goal: 'Type "hello"' });
+      await until(() => release !== undefined, 'the first look at the front window');
+      say(3, 9_000, 'Open Spotify.', 'control_windows');
+      await until(() => outputs().length === 2, 'the faster command');
+      release!();
+
+      expectOvertaken(await typing);
+      expect(pc.typed).toEqual([]);
+      // Naming its own window is an explicit retarget, which the later command does not block.
+      if (!untitled) {
+        expect(await tool(run, 'pc_open', { target: 'app', value: 'Notepad' })).toMatchObject({ outcome: 'ok' });
+        expect(await tool(run, 'pc_act', { goal: 'Type "hello"' })).toMatchObject({ outcome: 'ok' });
+        expect(pc.typed).toEqual(['hello']);
+      }
+      run.finish('Spotify was opened meanwhile.');
+    });
+
+    it.each([
+      { window: 'an untitled window', before: '', after: '', typed: false },
+      { window: 'the same window, now showing another document,', before: 'draft', after: 'other', typed: false },
+      { window: 'the same window still showing the same document', before: 'draft', after: 'draft', typed: true },
+    ])('after a faster command acts while it decides, types into $window: $typed', async ({ before, after, typed }) => {
+      let decide: (() => void) | undefined;
+      const { pc, provider, say, outputs, tool } = await spokenPcCall({
+        decide: async (choice, signal) => {
+          if (choice.previousActions.length === 0) await new Promise<void>(resolve => { decide = resolve; });
+          return typesQuoted.decide(choice, signal);
+        },
+      }, {
+        classify: async (text, targets) => {
+          const found = targets.find(({ choice }) => choice === 'pc_app_open');
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: found ? { ...found, arguments: { ...found.arguments, value: 'Notepad' } } : null };
+        },
+      });
+      const fake = pc as unknown as {
+        execute: (command: string, args: Record<string, unknown>) => Record<string, unknown>;
+        bringToFront: (application: string) => void;
+      };
+      const execute = fake.execute.bind(pc);
+      let title = before;
+      fake.execute = (command, args) => command !== 'active_window' ? execute(command, args)
+        : title ? { ...execute(command, args), title } : { title };
+      fake.bringToFront('notepad');
+
+      say(1, 1_000, 'What is new today?');
+      await until(() => provider.runs.length === 1, 'the first PI turn');
+      say(2, 5_000, 'Type "hello".');
+      provider.runs[0]!.finish('Nothing much.');
+      await until(() => provider.runs.length === 2, 'the queued words');
+      const typing = tool(provider.runs[1]!, 'pc_act', { goal: 'Type "hello"' });
+      await until(() => decide !== undefined, 'the decision');
+      say(3, 9_000, 'Open a new Notepad.', 'control_windows');
+      await until(() => outputs().length === 2, 'the faster command');
+      title = after;
+      decide!();
+
+      if (typed) expect(await typing).toMatchObject({ outcome: 'ok' });
+      else expectOvertaken(await typing);
+      expect(pc.typed).toEqual(typed ? ['hello'] : []);
+      provider.runs[1]!.finish('Another Notepad was opened meanwhile.');
     });
 
     it.each(['PI', 'the quick control'])(
@@ -7593,7 +7704,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const typeEggs = async (by: string, outcome: 'refused' | 'ok', target: object) => {
         if (by === 'PI') {
           return askPi(follow, async run => {
-            expect(run.pcTurn).toEqual({ target });
+            expect(run.pcTurn).toEqual({ target, overtaken: expect.any(Function) });
             expect(await tool(run, 'pc_act', { goal: 'Type "eggs" into the search bar' })).toMatchObject({ outcome });
           });
         }
@@ -7639,7 +7750,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       provider.runs[1]!.finish('Nothing much.');
       await until(() => provider.runs.length === 3, 'the waiting follow-up');
 
-      expect(provider.runs[2]!.pcTurn).toEqual({ target: { document: { tabId: opened }, carried: true } });
+      expect(provider.runs[2]!.pcTurn).toEqual({ target: { document: { tabId: opened }, carried: true }, overtaken: expect.any(Function) });
       expect(await tool(provider.runs[2]!, 'pc_act', { goal: 'Type "eggs" into the search bar' }))
         .toMatchObject({ outcome: 'refused' });
       expect(pc.typed).toEqual([]);

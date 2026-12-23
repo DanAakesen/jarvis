@@ -519,7 +519,7 @@ describe('Voice tool execution boundary', () => {
 
     now = followUpWindowMs + 1;
     await say.ask();
-    expect(fx.piRuns.at(-1)!.pcTurn).toEqual({});
+    expect(fx.piRuns.at(-1)!.pcTurn).toEqual({ overtaken: expect.any(Function) });
   });
 
   it('gives an ordinary ask_jarvis turn a PC turn, and carries what its latest PC call proved until one proves none', async () => {
@@ -529,7 +529,7 @@ describe('Voice tool execution boundary', () => {
     const tab = { windowId: 'chrome', document: { tabId: 'tab-2', url: 'https://example.com/' } };
 
     await say.ask();
-    expect(fx.piRuns[0]!.pcTurn).toEqual({});
+    expect(fx.piRuns[0]!.pcTurn).toEqual({ overtaken: expect.any(Function) });
     // As pc_active_window does: it proves a window and leaves the target alone.
     await say.ask((pc) => { pc.used = { ...tab }; return okTurn; });
     // `used` unset: no PC tool ran, so the window and its tab both stay.
@@ -787,9 +787,9 @@ describe('Voice tool execution boundary', () => {
     });
 
     it.each([
-      { name: 'takes none a quicker command opens', window: 'spotify', target: { unconfirmed: true } },
-      { name: 'is not held back by a command that names none', window: '', target: undefined },
-    ])('with no window, $name', async ({ window, target }) => {
+      { name: 'takes none a quicker command opens', window: 'spotify', overtaken: true },
+      { name: 'is not held back by a command that names none', window: '', overtaken: false },
+    ])('with no window, $name', async ({ window, overtaken }) => {
       const { fx, say } = setup();
       const finish = await busy(say);
       const waiting = say.say(VOICE_TOOL_ASK_JARVIS, {});
@@ -797,7 +797,8 @@ describe('Voice tool execution boundary', () => {
       await finish();
       await waiting.done;
 
-      expect(fx.piRuns[1]!.pcTurn?.target).toEqual(target);
+      expect(fx.piRuns[1]!.pcTurn?.target).toBeUndefined();
+      expect(fx.piRuns[1]!.pcTurn?.overtaken?.()).toBe(overtaken);
     });
 
     it('keeps a handed-off utterance on its window while it waits', async () => {
@@ -837,17 +838,17 @@ describe('Voice tool execution boundary', () => {
       await finish();
       await waiting.done;
 
-      expect(fx.piRuns[1]!.pcTurn?.target).toEqual({ unconfirmed: true });
+      expect(fx.piRuns[1]!.pcTurn?.overtaken?.()).toBe(true);
     });
 
     it('keeps a slow quick command with no window out of one a later command took', async () => {
       const { say } = setup();
-      const targets: unknown[] = [];
+      const overtaken: unknown[] = [];
       let finish!: () => void;
       vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(() => new Promise((resolve) => {
         const turn = pcTurn.getStore()!;
-        targets.push(turn.target);
-        finish = () => { targets.push(turn.target); resolve(completed as never); };
+        overtaken.push(turn.overtaken?.());
+        finish = () => { overtaken.push(turn.overtaken?.()); resolve(completed as never); };
       }));
       const slow = say.say(VOICE_TOOL_CONTROL_WINDOWS, {});
       await vi.waitFor(() => expect(finish).toBeDefined());
@@ -855,7 +856,7 @@ describe('Voice tool execution boundary', () => {
       finish();
       await slow.done;
 
-      expect(targets).toEqual([undefined, { unconfirmed: true }]);
+      expect(overtaken).toEqual([false, true]);
     });
   });
 

@@ -258,18 +258,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     return latest ? latest.window : place.window;
   };
   const touch = (order: number): void => { touchedBy = Math.max(touchedBy, order); };
-  // The PC turn of a request held to no window. Once a later request has the PC, whatever is in front is not what Dan
-  // meant, so its input waits for an explicit switch.
-  const unheldTurn = (order: number): PcTurn => {
-    let own: PcTurn['target'];
-    // A later command still at work counts from its first PC call: a close names no target, yet changes what is in front.
-    const overtaken = (): boolean => windowBy > order || touchedBy > order || [...atWork].some(later =>
-      later.order > order && later.pcTurn.used !== undefined);
-    return {
-      get target() { return own ?? (overtaken() ? { unconfirmed: true as const } : undefined); },
-      set target(value) { own = value; },
-    } as PcTurn;
-  };
+  // Lets a request's PC tools see that a later one has had the PC since. A later command still at work counts from its
+  // first PC call: a close names no target, yet changes what is in front.
+  const overtakable = (order: number, turn: PcTurn): PcTurn => Object.assign(turn, {
+    overtaken: (): boolean => windowBy > order || touchedBy > order || [...atWork].some(later =>
+      later.order > order && later.pcTurn.used !== undefined),
+  });
 
   const navigateUi = async (run: VoiceToolRun): Promise<Outcome> => {
     const { request, signal } = run;
@@ -385,7 +379,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         options,
       );
       const held = heldTo(previous);
-      const job = { order, pcTurn: held ?? unheldTurn(order) };
+      const job = { order, pcTurn: overtakable(order, held ?? {}) };
       atWork.add(job);
       let fastPath: Awaited<ReturnType<typeof start>>;
       try {
@@ -588,7 +582,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const previous = !windowsOrigin ? undefined
         : overtaken ? controlOf(request.sessionId, windowsOrigin.clientId, undefined, windowSaidOver(place, windowsOrigin.clientId))
           : previousControl(request.sessionId, windowsOrigin.clientId);
-      const pcTurn: PcTurn = heldTo(previous) ?? unheldTurn(order);
+      const pcTurn = overtakable(order, heldTo(previous) ?? {});
       const pcRun = windowsOrigin ? { order, sessionId: request.sessionId, clientId: windowsOrigin.clientId, pcTurn } : undefined;
       // Access Dan took back also ends what he was referring to.
       if (dispatchOrigin && !windowsOrigin) forgetControl();
