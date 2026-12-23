@@ -10,6 +10,8 @@ struct JarvisCalendarEditorBox: View {
     var isShort = false
     /// The tallest the box may be. The fields scroll inside it and the footer stays in view.
     var maxHeight: CGFloat?
+    /// The day view lays the box over other events, so it stays solid there.
+    var isFloating = false
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -45,7 +47,7 @@ struct JarvisCalendarEditorBox: View {
             }
         }
         .padding(theme.spacing.medium)
-        .background(JarvisSurfaceStyle(color: palette.surfaceRaised), in: shape)
+        .background(JarvisSurfaceStyle(color: palette.surfaceRaised, isSolid: isFloating), in: shape)
         .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1))
         .environment(\.calendar, session.calendar)
         .environment(\.timeZone, session.calendar.timeZone)
