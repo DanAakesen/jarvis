@@ -370,7 +370,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     try {
       const result = await live.settleFromHistory();
       for (const verdict of result?.verdicts ?? []) {
-        if (verdict?.status === "saved" && typeof verdict.id === "string" && typeof verdict.messageId === "string") callbacks.late?.({ clientMessageId: verdict.id, status: "accepted", messageId: verdict.messageId });
+        if (verdict?.status === "saved" && typeof verdict.id === "string" && typeof verdict.messageId === "string") callbacks.late?.({ clientMessageId: verdict.id, status: "accepted", messageId: verdict.messageId, ...(verdict.dispatch === "undispatched" ? { dispatch: "undispatched" } : {}) });
       }
       for (const found of result?.answers ?? []) {
         if (found && typeof found.messageId === "string" && typeof found.answerMessageId === "string" && typeof found.sessionId === "string") callbacks.answered?.({ messageId: found.messageId, answerMessageId: found.answerMessageId, sessionId: found.sessionId });

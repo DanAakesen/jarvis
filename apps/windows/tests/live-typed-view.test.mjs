@@ -654,3 +654,75 @@ test("A question typed while a share is still starting keeps the draft instead o
   await call.control.sendText(id, "What is this?", call.look);
   assert.equal(call.sent[0][2].generation, 3);
 });
+
+/** Main's real handlers over fake ports, with the page's controller on top, in a call whose host never answers the typed message. */
+async function unansweredCall({ rows, lookup }) {
+  const handlers = {}, sent = [], timers = [], late = [], events = [];
+  let listeners, control;
+  const say = frame => listeners.message({ data: JSON.stringify(frame) });
+  registerLiveTrial({
+    ipcMain: { handle: (channel, run) => { handlers[channel] = run; }, on: (channel, run) => { handlers[channel] = run; } },
+    owns: () => true,
+    send: (channel, ask) => {
+      if (channel === "owner:live-event") { events.push(ask); control?.receive(ask); }
+      else if (ask.op !== "close") queueMicrotask(() => handlers["owner:live-peer-result"]({}, { id: ask.id, ok: true, sdp: "v=0" }));
+    },
+    origin: "https://jarvis.invalid",
+    owner: async () => ({ token: "t", ownerId: "o" }),
+    takeMedia: () => ({}),
+    realtime: { stop: async () => {} },
+    history: async () => ({ messages: rows }),
+    lookup,
+    epoch: () => 1,
+    after: () => () => {},
+    transport: {
+      connect: () => { const on = listeners = {}; return { readyState: 1, addEventListener: (type, listener) => { on[type] = listener; }, send: data => sent.push(JSON.parse(data)), close() {} }; },
+      receiptWait: 111,
+      after: (ms, run) => { timers.push({ ms, run }); return () => {}; },
+    },
+  });
+  const main = (name, ...args) => handlers[`owner:live-${name}`]({}, ...args);
+  const started = main("start");
+  await tick();
+  say({ type: "jarvis.live.entry", experimental: true, scope: "windows", maxSdpChars: 1000 });
+  await tick();
+  say(stamped("jarvis.live.ready", 1, { sdpAnswer: "v=0", video: false }));
+  assert.equal((await started).status, "started");
+  say({ type: "jarvis.voice.input_text.ready", maxChars: 4000 });
+  control = createLiveVoice({
+    live: { providePeer() {}, start: async () => ({ status: "started", mode: "live" }), sendText: (...args) => main("text", ...args), settleFromHistory: () => main("settle"), stop: async () => {} },
+    prepareMicrophone: async () => null,
+    openMicrophone: async () => ({ getTracks: () => [] }),
+    createPeer: () => ({ close() {} }),
+    callbacks: { patch() {}, status() {}, error() {}, ended() {}, late: receipt => late.push(receipt) },
+  });
+  assert.equal(await control.start(), "live");
+  events.forEach(event => control.receive(event));
+  const sending = control.sendText(id, "What is this?");
+  await tick();
+  timers.filter(timer => timer.ms === 111).at(-1).run();
+  assert.equal((await sending).status, "unconfirmed");
+  await tick();
+  await tick();
+  const typed = sent.filter(frame => frame.type === "jarvis.voice.input_text").length;
+  const { doubts } = await main("state");
+  control.dispose();
+  return { late, typed, doubts };
+}
+
+test("A stored question marked as never handed to Jarvis says so on both settle routes and is not sent again", async () => {
+  const undispatched = { submissionDispatch: "undispatched" };
+  const row = { id: "7", sessionId: "42", submissionKind: "voice", submissionId: id, sourceTurnId: "7", text: "What is this?" };
+  const stored = { submissionId: id, kind: "voice", channel: "voice", sessionId: "42", messageId: "7", sourceTurnId: "7", dispatch: "undispatched" };
+  const unused = async () => assert.fail("the History page already had it");
+  const beyondPage = async () => ({ status: 200, text: async () => JSON.stringify(stored) });
+  const taken = { clientMessageId: id, status: "accepted", messageId: "7" };
+  for (const [name, ports, expected] of [
+    ["on the History page", { rows: [{ ...row, ...undispatched }], lookup: unused }, { ...taken, dispatch: "undispatched" }],
+    ["found by its own id", { rows: [], lookup: beyondPage }, { ...taken, dispatch: "undispatched" }],
+    ["unmarked", { rows: [row], lookup: unused }, taken],
+  ]) {
+    const { late, typed, doubts } = await unansweredCall(ports);
+    assert.deepEqual([late, typed, doubts], [[expected], 1, []], name);
+  }
+});

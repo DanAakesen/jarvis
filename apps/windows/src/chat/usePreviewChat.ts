@@ -458,7 +458,8 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   function lateVoiceText(receipt:LateReceipt){
     const press=owner?presses.find(receipt.clientMessageId,owner):undefined;
     if(!press)return;
-    if(receipt.status==="accepted")voiceTaken(press);
+    if(receipt.dispatch==="undispatched")voiceUndispatched(press);
+    else if(receipt.status==="accepted")voiceTaken(press);
     else{presses.drop(press.id);voiceState(voiceSending.current);setError(rejectionText(receipt.reason));}
   }
   // A typed message whose answer never came is recognised on the owner's own History by its press, nothing else: the row is Dan's, names

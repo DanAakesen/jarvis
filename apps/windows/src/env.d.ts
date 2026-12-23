@@ -145,7 +145,7 @@ interface Window {
     stopRetained:(callId:string)=>Promise<unknown>;
     share:(source:"camera"|"screen",state:"started"|"stopped")=>Promise<unknown>;
     state:()=>Promise<{mode:string;doubts:string[]}>;
-    settleFromHistory:()=>Promise<{status:"read"|"unavailable";verdicts:{id:string;status:"saved"|"conflict"|"not_found";messageId?:string}[];answers?:{messageId:string;answerMessageId:string;sessionId:string}[]}>;
+    settleFromHistory:()=>Promise<{status:"read"|"unavailable";verdicts:{id:string;status:"saved"|"conflict"|"not_found";messageId?:string;dispatch?:"undispatched"}[];answers?:{messageId:string;answerMessageId:string;sessionId:string}[]}>;
     forget:(clientMessageId:string)=>Promise<unknown>;
     onEvent:(callback:(event:Record<string,unknown>)=>void)=>()=>void;
   };

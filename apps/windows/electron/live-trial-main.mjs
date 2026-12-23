@@ -168,7 +168,7 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     const found = await lookupSubmission({ read: lookup, epoch }, verdict.id, expect);
     if ((await owner())?.ownerId !== who.ownerId) throw new Error(trialRefusals.account);
     if (found.state !== "stored" || !trial.settleStored(verdict.id, who.ownerId, held.conversationId)) return verdict;
-    return { id: verdict.id, status: "saved", messageId: found.messageId, outcome: found.outcome };
+    return { id: verdict.id, status: "saved", messageId: found.messageId, outcome: found.outcome, ...(found.dispatch ? { dispatch: found.dispatch } : {}) };
   }
   /**
    * A saved press whose answer the host could not confirm (`reply.unavailable{ambiguous}`) is asked for by its own submission id with the same exact lookup, held against

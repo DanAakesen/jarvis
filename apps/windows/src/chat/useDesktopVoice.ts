@@ -6,7 +6,7 @@ import { gateDropped, gateNotice, inputTextReadyType, interruptsResponse, refusa
 import { validStoredId } from "../../shared/submission-history.mjs";
 import { controlReadyType, lookupStateAfter, lookupsAfterActive, lookupsAfterStop, stopNotice, validControlReady, validWorkActive, workActiveType, workRefusals } from "../../shared/voice-work-wire.mjs";
 
-export type LateReceipt={clientMessageId:string;status:"accepted"|"rejected";messageId?:string;reason?:string};
+export type LateReceipt={clientMessageId:string;status:"accepted"|"rejected";messageId?:string;reason?:string;dispatch?:"undispatched"};
 export type ReplyUnavailable={messageId:string;reason:"timeout"|"ambiguous"};
 type Callbacks={patch:(values:Record<string,unknown>)=>void;status:(s:string)=>void;error:(s:string)=>void;ended:()=>void;late?:(receipt:LateReceipt)=>void;unavailable?:(notice:ReplyUnavailable)=>void;began?:()=>void};
 /** `refused`: nothing was sent, the draft is safe to keep and send again. `unconfirmed`: the server may hold it. `sessionId`: the conversation the call had confirmed when the message was sent, if it named one. */

@@ -375,7 +375,8 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
  * `submissionId` equal to the client's own message id (a UUID, compared without regard to case), carries a `sourceTurnId`, and has a message id of its own.
  * The same words, an entry with no binding, another kind, conversation, owner or id, or no entry never settle it. Two different messages for one id are `ambiguous`.
  * Windows asks one thing more than the reference client: the one message must also show Dan's own words (trimmed), or it is a `conflict` and the doubt stays.
- * `saved` is storage and nothing more: it does not say the press was dispatched, injected or spoken.
+ * `saved` is storage and nothing more: it does not say the press was dispatched, injected or spoken. Only the row's explicit `submissionDispatch:"undispatched"`
+ * rides along, as `dispatch`: stored, but never handed to Jarvis.
  */
 export function historyVerdict(page, { owner, conversationId, id, text }) {
   const none = { status: "not_found" };
@@ -392,7 +393,8 @@ export function historyVerdict(page, { owner, conversationId, id, text }) {
   if (stored.size === 0) return none;
   if (stored.size > 1) return { status: "ambiguous" };
   const [[messageId, message]] = stored;
-  return typeof message.text === "string" && message.text.trim() === text.trim() ? { status: "saved", messageId } : { status: "conflict", messageId };
+  if (typeof message.text !== "string" || message.text.trim() !== text.trim()) return { status: "conflict", messageId };
+  return { status: "saved", messageId, ...(message.submissionDispatch === "undispatched" ? { dispatch: "undispatched" } : {}) };
 }
 
 /**
