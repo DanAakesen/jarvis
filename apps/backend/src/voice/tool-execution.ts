@@ -87,17 +87,8 @@ export const followUpWindowMs = 2 * 60_000;
 /** A PI turn on Dan's PC, and the turn its PC tools write what they are on to. */
 type PiPcRun = { readonly sessionId: string; readonly clientId: string; readonly pcTurn: PcTurn };
 
-/**
- * What PI's PC tools leave the turn on, or null when none of them ran. The latest call's own proof wins; one that proves nothing,
- * as a refused call does, leaves the window the turn is held to, so a follow-up cannot drift to another.
- */
-function piUsed({ used, target }: PcTurn): PcWindowUse | null {
-  if (!used) return null;
-  if (used.windowId) return used;
-  return target && 'windowId' in target ? target : {};
-}
-
-// A window and its tab or document are only ever carried or replaced together.
+// A window and its tab or document are only ever carried or replaced together. A `PcTurn.used` replaces both, even when empty;
+// only an unset one, when no PC tool ran, leaves the earlier window standing.
 const controlOf = (sessionId: string, clientId: string, at: number, used: PcWindowUse | undefined) =>
   ({ sessionId, clientId, at, ...(used?.windowId ? { window: used } : {}) });
 
@@ -125,7 +116,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     runningPi = undefined;
   };
   const previousControl = (sessionId: string, clientId: string): typeof lastControl => {
-    const running = runningPi?.sessionId === sessionId && runningPi.clientId === clientId ? piUsed(runningPi.pcTurn) : null;
+    const running = runningPi?.sessionId === sessionId && runningPi.clientId === clientId ? runningPi.pcTurn.used : undefined;
     if (running) return controlOf(sessionId, clientId, clock.now(), running);
     return lastControl && lastControl.sessionId === sessionId && lastControl.clientId === clientId &&
       clock.now() - lastControl.at <= followUpWindowMs ? lastControl : undefined;
@@ -243,9 +234,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       );
       const held = heldTo(previous);
       const fastPath = await pcUsedWindow.run(used, () => held ? pcTurnScope.run(held, start) : start());
+      const proved = held?.used ?? (used.windowId ? used : undefined);
       if (!run.isCurrent()) {
         // Dan talking over the result does not undo what the PC already did.
-        if (used.windowId) rememberControl(controlOf(request.sessionId, clientId, clock.now(), used));
+        if (proved) rememberControl(controlOf(request.sessionId, clientId, clock.now(), proved));
         timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
         return abandoned;
       }
@@ -283,8 +275,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       if (uncertainEffect || request.windowsOrigin.held?.() === false) {
         rememberControl(undefined);
       } else if (fastPath?.terminalStatus === 'completed' || (fastPath?.terminalStatus === 'ambiguous' && fastPath.reply)) {
-        const window = used.windowId ? used : fastPath.terminalStatus === 'ambiguous' ? previous?.window : undefined;
-        rememberControl(controlOf(request.sessionId, clientId, clock.now(), window));
+        rememberControl(controlOf(request.sessionId, clientId, clock.now(), proved ?? previous?.window));
+      } else if (proved) {
+        rememberControl(controlOf(request.sessionId, clientId, clock.now(), proved));
       }
       return output({
         ok: fastPath?.terminalStatus === 'completed',
@@ -409,7 +402,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // Access Dan took back also ends what he was referring to.
       if (dispatchOrigin && !windowsOrigin) rememberControl(undefined);
       else if (pcRun) {
-        // Until PI's tools name another window, the one it was handed is still the one meant.
+        // Until PI runs a PC tool, the window it was handed is still the one meant.
         lastControl = previous;
         runningPi = pcRun;
       }
@@ -445,7 +438,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       if (pcRun && runningPi === pcRun) {
         if (result.outcome !== 'ok' || windowsOrigin?.held?.() === false) rememberControl(undefined);
         // Dan can correct whatever PI just did or asked, even when no window stays pinned.
-        else rememberControl(controlOf(pcRun.sessionId, pcRun.clientId, clock.now(), piUsed(pcRun.pcTurn) ?? undefined));
+        else rememberControl(controlOf(pcRun.sessionId, pcRun.clientId, clock.now(), pcRun.pcTurn.used ?? previous?.window));
       }
       let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
       if (draftCommitToken) {

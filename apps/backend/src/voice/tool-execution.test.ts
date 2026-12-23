@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
-import { pcUsedWindow } from '../pc/pc-tools.js';
+import { pcTurn, pcUsedWindow } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { PiVoiceAgent, PiVoiceTurn, PiVoiceTurnResult } from './pi-voice.js';
 import { createPiVoiceTurns } from './pi-voice.js';
@@ -435,7 +435,7 @@ describe('Voice tool execution boundary', () => {
     expect(say.windows).toEqual([undefined, 'chrome', 'chrome', 'spotify']);
   });
 
-  it('drops the window, but still lets PI have a follow-up, after a PI turn that named no window', async () => {
+  it('drops the window after a PC call that proved none, keeps it over a turn without one, and still follows up', async () => {
     let now = 0;
     const fx = fixture({ voiceScope: 'windows' });
     fx.host.clock = { now: () => now } as VoiceToolHost['clock'];
@@ -454,28 +454,58 @@ describe('Voice tool execution boundary', () => {
     now = followUpWindowMs + 1;
     expect(await say.control(correction)).toBe(false);
 
-    // The page PI opened last names no window either, so the Notepad window is not held on.
-    expect(say.windows).toEqual([undefined, undefined, 'notepad', undefined, 'notepad', undefined, undefined]);
+    // The page PI opened last names no window, so the Notepad window is not held on.
+    expect(say.windows).toEqual([undefined, undefined, 'notepad', 'notepad', 'notepad', undefined, undefined]);
   });
 
-  it('carries the window and document PI\'s latest PC call proved, and keeps them when it proves nothing', async () => {
+  it('gives an ordinary ask_jarvis turn a PC turn, and carries what its latest PC call proved until one proves none', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     const say = conversation(fx);
     const held = () => fx.piRuns.at(-1)!.pcTurn!.target;
     const tab = { windowId: 'chrome', document: { tabId: 'tab-2', url: 'https://example.com/' } };
 
-    await say.control(completed, 'notepad');
-    // As a refused pc_act leaves the turn, for instance after Dan changed tabs.
-    await say.ask((pc) => { pc.used = {}; return okTurn; });
-    await say.control(correction);
-    expect(held()).toEqual({ windowId: 'notepad', document: { title: 'notepad' }, carried: true });
-    // As pc_active_window does: it proves another window and leaves the target alone.
+    await say.ask();
+    expect(fx.piRuns[0]!.pcTurn).toEqual({});
+    // As pc_active_window does: it proves a window and leaves the target alone.
     await say.ask((pc) => { pc.used = { ...tab }; return okTurn; });
-    await say.ask((pc) => { pc.used = { windowId: 'calculator' }; return okTurn; });
+    // `used` unset: no PC tool ran, so the window and its tab both stay.
+    await say.ask();
+    await say.ask();
     expect(held()).toEqual({ ...tab, carried: true });
     // A window proved without a document never borrows the earlier one.
+    await say.ask((pc) => { pc.used = { windowId: 'calculator' }; return okTurn; });
     await say.ask();
     expect(held()).toEqual({ windowId: 'calculator', carried: true });
+    // Empty, as a refused pc_act leaves it: neither stays, although the turn's target still names them.
+    await say.ask((pc) => {
+      expect(pc.target).toEqual({ windowId: 'calculator', carried: true });
+      pc.used = {};
+      return okTurn;
+    });
+    await say.ask();
+    expect(held()).toBeUndefined();
+  });
+
+  it('forgets the window when a quick control command\'s PC call proves none, but not before handing it to PI', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+    // As a refused pc_act inside the quick control leaves the turn it was held by.
+    const refused = async (outcome: Record<string, unknown>) => {
+      vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
+        pcTurn.getStore()!.used = {};
+        return outcome as never;
+      });
+      await say.say(VOICE_TOOL_CONTROL_WINDOWS, {}).done;
+    };
+
+    await say.control(completed, 'notepad');
+    // The same words go on to PI, still held.
+    await refused(missing);
+    await say.control(completed, 'notepad');
+    await refused({ terminalStatus: 'refused', reply: 'Not in front.' });
+    expect(await say.control(correction)).toBe(true);
+
+    expect(say.windows).toEqual(['notepad', undefined]);
   });
 
   it('forgets the window when access is revoked or PI fails, and never gives it to another computer or session', async () => {
