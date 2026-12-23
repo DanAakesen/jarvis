@@ -31,7 +31,7 @@ export interface WindowsTurnOrigin {
   readonly tabId?: string;
   /** The Live call this turn runs for, when it does: the device motion it starts is then reported back against that call. */
   readonly liveWork?: LiveWorkName;
-  /** Whether the access that named this origin still stands (typed Live). False refuses PI's authority and every PC or window dispatch. */
+  /** Whether the access that named this origin still stands (Live, typed or spoken). False refuses PI's authority and every PC or window dispatch. */
   readonly held?: () => boolean;
 }
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;

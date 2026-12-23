@@ -1100,14 +1100,16 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     };
 
     // The origin a spoken request carries: where Dan was `at` (his words), or is now. The first offer's shared-tab grant goes only with
-    // that tab, and not once revoked (the Windows app ended the share, or the call that carried it ended). No update adds one.
+    // that tab, and not once revoked (the Windows app ended the share, or the call that carried it ended). No update adds one. A share
+    // that ended after Dan spoke leaves that request no Windows access, never the access an unshared request has.
     const windowsOriginNow = (at?: WindowsTurnOrigin): WindowsTurnOrigin | undefined => {
       const bound = windowsContext?.origin;
       const place = at ?? (here ? here.origin : bound);
       if (!bound || !place) return undefined;
       const grant = bound.grant !== undefined && place.surface === 'browser' && place.tabId === bound.tabId && !options.windowsOrigin?.isRevoked(bound.grant)
         ? bound.grant : undefined;
-      return { clientId: place.clientId, ownerId: place.ownerId, surface: place.surface, ...(place.tabId ? { tabId: place.tabId } : {}), ...(grant ? { grant } : {}) };
+      const ended = at?.grant !== undefined && options.windowsOrigin?.isRevoked(at.grant) === true;
+      return { clientId: place.clientId, ownerId: place.ownerId, surface: place.surface, ...(place.tabId ? { tabId: place.tabId } : {}), ...(grant ? { grant } : {}), ...(ended ? { held: () => false } : {}) };
     };
 
     // Whether `wanted` is a conversation this very owner, on this device kind and owner session, may return to: the one a lost socket
@@ -1281,6 +1283,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           onError: error => { log.warn({ where: 'typed_stop', failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });
         stopTyped = typedWorkspace.stop;
+        // Like a typed turn, spoken words act on Windows only while the connection that heard them, and any share they carried, are held.
+        const holdSpoken = (call: LiveGrantedToolCall, owner: LiveOwnerWordsResult): LiveOwnerWordsResult => {
+          const stamped = stampLiveWork(call, owner);
+          if (stamped.kind !== 'final' || stamped.words.windowsOrigin === undefined) return stamped;
+          const origin = stamped.words.windowsOrigin;
+          const held = () => origin.held?.() !== false && !abort.signal.aborted && answeredTurn.grantId() === call.grantId &&
+            answeredTurn.epoch() === call.epoch && !(origin.grant !== undefined && options.windowsOrigin?.isRevoked(origin.grant) === true);
+          return { kind: 'final', words: { ...stamped.words, windowsOrigin: { ...origin, held } } };
+        };
         // Read once per call: a reconnect keeps what the call started with, and a saved change reaches the next call.
         let callSession: ReturnType<LiveEntryHostOptions['sessionConfig']> | undefined;
         const created: LiveTransport = createLiveTransport({
@@ -1290,7 +1301,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           // The host's trusted words, with this call's name on the Windows origin when (and only when) this grant may stamp it.
           resolveOwnerWords: (call, signal) => {
             const resolved = bindings.resolveOwnerWords(call, signal);
-            return isPromise(resolved) ? resolved.then(owner => stampLiveWork(call, owner)) : stampLiveWork(call, resolved);
+            return isPromise(resolved) ? resolved.then(owner => holdSpoken(call, owner)) : holdSpoken(call, resolved);
           },
           grant: minted,
           session: options.ports.session,
