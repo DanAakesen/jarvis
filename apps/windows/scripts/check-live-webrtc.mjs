@@ -58,7 +58,7 @@
 // owner-session token, the Windows scope header, both subprotocols), grant, epochs, broker, typed press path and the shared receipt rules; the Windows transport, wire module and
 // socket; the main/preload handlers; the host revision's strict contracts. SIMULATED: the owner token, the media (a fake peer, no ICE or DTLS), Foundry, the in-memory store, the work turn,
 // Realtime (a spy), History, the Electron module and IPC bus, the workspace feed, the socket loss (a clean close) and every frame the rig injects or forges. No Electron or Chromium is looked up.
-// Known host baseline: none at cb339f209, 1247e32a5, b871710ab, d6ba0e83d, 2b0cd93e3, 5a0e48aaa, 0bd7fdf63, 515948461, b0268ba83 or 87c538ea4. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty). Only a host whose entry frame advertises BOTH `windowsContext: true`
+// Known host baseline: none at cb339f209, 1247e32a5, b871710ab, d6ba0e83d, 2b0cd93e3, 5a0e48aaa, 0bd7fdf63, 515948461, b0268ba83, 87c538ea4 or 357058864. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty). Only a host whose entry frame advertises BOTH `windowsContext: true`
 // (b871710ab) and `windowsUnshare: true` (d6ba0e83d) runs the fixture's shared-tab tests (LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1); on the older hosts the same fixture proves that the client sends nothing new and says so to Dan, because cb339f209 ends a call that carries an extra field (LIVE_CLIENT_STRICT=1).
 // A host whose entry frame lists `shares` (2b0cd93e3, LIVE_CLIENT_SHARES=1) also runs the fixture's video cases: a `screen` or `camera` offer, Stop and resume in one epoch with the real capture track ended first, a revoke that is answered with `stopped`; 2b0cd93e3 advertises no `windowsUnshare`, so a video share names no tab on it (the fixture proves the same on every host with a bent entry); on every other host the client sends the audio-only offer. A host whose entry also advertises `reserveVideo: true` (b0268ba83, current main; 515948461, #2701 merged on main and pinned by its own commit; 0bd7fdf63, the candidate it merged; and its earlier candidate 5a0e48aaa; LIVE_CLIENT_RESERVE=1) additionally runs the fixture's mid-call video cases: the offer keeps an empty send-only video section (`ready.video` only says it was negotiated: nothing is shared, so nothing is stopped or announced for it) and Dan chooses camera or screen later, also while a lookup and the provider's work keep running, and the conversation goes on through every switch; his Stop ends the capture track on this PC first and only then sends `stopped`, and the call stays.
 // A host whose entry frame says `homeBriefingVersion: 1` (87c538ea4, current main, #2707; LIVE_CLIENT_BRIEFING=1) also runs the fixture's Home-briefing cases: a press from Home names the exact card (`{id, revision}`) on the first offer only, the host's `stale_briefing` and `briefing_unavailable` refusals end the press with nothing started and no second offer, and its first-ask words (`jarvis.voice.home_briefing`: `stale`, `unavailable`) reach the page once each on a call that stays open. On every host the fixture proves that a host that did not say it reads Home is never sent a card: the press is refused before any offer. SIMULATED: the host's own first-ask check is not exported by the harness cut, so the frames it sends are injected; the host's unmodified live-entry.test.ts covers its emission.
@@ -94,7 +94,8 @@ const ENTRY_TESTKIT = "apps/backend/src/voice/live-entry-client.testkit.ts";
 const TYPED_TESTKIT = { "apps/backend/src/voice/live-typed-client.testkit.ts": { commit: "a04ce632a", blob: "a15e016c370eda1cacd9a65f4f1758e92ee50640" }, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "c74e7717c", blob: "c1202f80572d2eefc097d0a58ef560dd4d92ad74" } };
 // Merged main's Foundry fake also takes the Responses `reasoning` and `text` settings (#2738) and answers a send-only video offer receive-only (#2744).
 const CURRENT_TESTKITS = { [ENTRY_TESTKIT]: { commit: "87c538ea4", blob: "622a8f12c335a6174dbc082406b1bc98ad5d3091" }, ...TYPED_TESTKIT, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "7250c3988", blob: "c71205d892a116595d878f7221fe99204ad5b01c" } };
-// Twelve oracles. The two newest share the current testkits and differ in the host: 40acedd09 (the PC control round) also advertises `windowsUnshare` and `windowsContextUpdates`, 059cd5086 (main) does neither.
+// Thirteen oracles. The three newest share the current testkits and differ in the host: 357058864 (and 40acedd09) advertise `windowsUnshare` and `windowsContextUpdates`, 059cd5086 (main) does neither, and only 357058864 puts `held()` on every spoken Windows origin,
+// which turns false when the call ends or reconnects, or the share the request carried is revoked (`held: true`, LIVE_CLIENT_HELD=1); the fixture requires that exact key on such a host and no such key on every older one.
 // The ten older ones exist because the entry client testkit changed with the host that takes the Windows origin on the first offer (1247e32a5), that host's entry frame says so only from b871710ab on (`windowsContext: true`), only from d6ba0e83d does it
 // also let Dan take the shared tab back (`windowsUnshare: true`; its testkits are unchanged from b871710ab's, only its own live-entry.test.ts differs), 2b0cd93e3 (the merge of the video host) advertises `shares` and takes video (its entry testkit and its own test differ),
 // and only 5a0e48aaa, its final form 0bd7fdf63, its merge 515948461 (main, #2701: pinned by its own commit, with the Live and contract files of the reviewed candidate 7908da068, and the same live-entry.ts, live-webrtc.ts, entry testkit and live-entry.test.ts bytes as 0bd7fdf63; only the parity-world testkit, which the Windows client does not use, differs) and main's b0268ba83 (the visual-decisions change: the same testkits, only live-entry.test.ts differs) also advertise `reserveVideo` (LIVE_CLIENT_RESERVE=1): a call may reserve the video section and choose camera or screen mid-call, switching by stopping and choosing.
@@ -102,6 +103,20 @@ const CURRENT_TESTKITS = { [ENTRY_TESTKIT]: { commit: "87c538ea4", blob: "622a8f
 // a revision is judged against the oracle named by its own commit first, and otherwise against the first whose testkits it carries byte for byte, newest first. `context` and `unshare` are what the host's entry frame advertises (LIVE_CLIENT_CONTEXT=1 and
 // LIVE_CLIENT_UNSHARE=1 run the fixture's shared-tab tests; the others prove that the client then sends nothing new, and says so to Dan), `strict` is a host that ENDS a call for an offer key it does not know (LIVE_CLIENT_STRICT=1 runs the fixture's proof of why none is sent).
 const oracles = [
+  {
+    name: "357058864",
+    commit: "357058864",
+    context: true,
+    unshare: true,
+    shares: true,
+    reserve: true,
+    briefing: true,
+    strict: false,
+    held: true,
+    testkits: CURRENT_TESTKITS,
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "e831d1618ffd60fb5ff2675f317ec270e8458a72" },
+    knownHostDefects: [],
+  },
   {
     name: "40acedd09",
     commit: "40acedd09",
@@ -350,7 +365,7 @@ try {
       cwd: join(root, "apps", "backend"),
       ...(capture ? { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 } : { stdio: "inherit" }),
       env: noChromium
-        ? { ...process.env, LIVE_WEBRTC_CHROMIUM: "0", LIVE_CLIENT_LOOKUPS: client ? "1" : "0", LIVE_CLIENT_CONTEXT: client && oracle?.context ? "1" : "0", LIVE_CLIENT_UNSHARE: client && oracle?.unshare ? "1" : "0", LIVE_CLIENT_SHARES: client && oracle?.shares ? "1" : "0", LIVE_CLIENT_STRICT: client && oracle?.strict ? "1" : "0", LIVE_CLIENT_RESERVE: client && oracle?.reserve ? "1" : "0", LIVE_CLIENT_BRIEFING: client && oracle?.briefing ? "1" : "0", LIVE_CLIENT_FOLLOW: follows ? "1" : "0" }
+        ? { ...process.env, LIVE_WEBRTC_CHROMIUM: "0", LIVE_CLIENT_LOOKUPS: client ? "1" : "0", LIVE_CLIENT_CONTEXT: client && oracle?.context ? "1" : "0", LIVE_CLIENT_UNSHARE: client && oracle?.unshare ? "1" : "0", LIVE_CLIENT_SHARES: client && oracle?.shares ? "1" : "0", LIVE_CLIENT_STRICT: client && oracle?.strict ? "1" : "0", LIVE_CLIENT_RESERVE: client && oracle?.reserve ? "1" : "0", LIVE_CLIENT_BRIEFING: client && oracle?.briefing ? "1" : "0", LIVE_CLIENT_FOLLOW: follows ? "1" : "0", LIVE_CLIENT_HELD: client && oracle?.held ? "1" : "0" }
         : { ...process.env, LIVE_WEBRTC_ELECTRON: electron, LIVE_WEBRTC_HOST: join(windows, "scripts", "live-webrtc", "peer-host.cjs") },
     });
     if (capture) { process.stdout.write(run.stdout ?? ""); process.stderr.write(run.stderr ?? ""); }
