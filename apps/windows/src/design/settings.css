@@ -124,6 +124,7 @@
 .jv-settings-page .chart-goal > input:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
 .jv-settings-page .chart-goal > input[aria-invalid=true] { border-color: var(--critical); }
 .jv-settings-page .chart-goal > small { grid-column: 1 / -1; grid-row: 2; font-size: 12px; font-weight: 400; color: var(--critical); }
+.jv-settings-page .chart-goal > small.is-note { color: var(--ink-muted); }
 
 /* Appearance: two columns of lists when the page is wide, the orb themes, colour swatches and a live sample. */
 .jv-settings__form.jv-appearance-page { container-type: inline-size; }

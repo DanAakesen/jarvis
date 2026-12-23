@@ -5,7 +5,7 @@ import { Barbell, BowlFood, Fire, Footprints, Heartbeat, Lightning, Moon, Scales
 import { Pickable, Spark, type ChartType } from "../design/charts";
 import { Empty } from "../design/Widget";
 import { Loading } from "../design/Loading";
-import { useChartGoal } from "../ui/ChartGoals";
+import { useChartGoal, useSleepGoal } from "../ui/ChartGoals";
 import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
 import { muscleGroups, type Lift, type Row } from "../chat/health-data";
 import { catchUp, liftsByExercise, streaks, weeksOf, workoutTypes, zoneMinutes } from "./health-math.mjs";
@@ -94,7 +94,7 @@ function DayTile({ icon, label, value, unit, foot, bar }: { icon: ReactNode; lab
 }
 /** The figures of one day, each beside its average in the period. The drawn 24-hour dial needs hourly steps, a heart-rate line and timed sleep stages, which are not synced. */
 export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: string) => void }) {
-  const { today, span } = useHealth(), year = yearOf(today), energy = useEnergy(), training = useTraining(), view = useWindow(), first = view.from, last = view.to, targets = useTrainingTargets(), sleepGoal = useChartGoal("Sleep");
+  const { today, span, account } = useHealth(), year = yearOf(today), energy = useEnergy(), training = useTraining(), view = useWindow(), first = view.from, last = view.to, targets = useTrainingTargets(), sleepGoal = useSleepGoal(account);
   const steps = useMetric("step_count"), sleep = useRows("daily.health.sleep"), resting = useMetric("resting_heart_rate");
   const at = year.indexOf(day);
   const night = sleep.data?.items.find(row => String(row.sleep_date).slice(0, 10) === day), asleep = night ? sleepHours(night) : null;
@@ -265,7 +265,7 @@ export function EarlierWeeks({ weeks, weekly, steps, bare }: { weeks: Week[]; we
 
 /** Sleep per night by stage against the sleep goal. */
 export function SleepStages({ w = 6, title = "Sleep" }: { w?: number; title?: string }) {
-  const sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useChartGoal("Sleep");
+  const sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useSleepGoal(useHealth().account);
   const stage = (value: (row: Row) => unknown) => valuesOf(sleep.data?.items, "sleep_date", view.year, value);
   const total = stage(sleepHours), deep = stage(row => row.deep_hours), core = stage(row => row.core_hours ?? row.light_hours), rem = stage(row => row.rem_hours), awake = stage(row => row.awake_hours);
   // A night with a total but no stages still shows its length, as sleep that is not split.

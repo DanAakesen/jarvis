@@ -1,154 +1,139 @@
 import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { Barbell, CaretDown, CaretRight } from "@phosphor-icons/react";
+import type { HealthProgress, HealthProgressDay, HealthProgressMetric, HealthProgressRange, HealthProgressSession } from "@jarvis/contracts";
 import { Chart, Spark } from "../design/charts";
 import { Empty } from "../design/Widget";
-import { useChartGoal } from "../ui/ChartGoals";
-import { dayKey } from "../home/home-data.mjs";
-import { number, sessionName } from "../chat/health-data";
+import { number } from "../chat/health-data";
 import { fixed, tone, whole } from "./health-charts";
-import { Panel, dayText, known, signed, useBody, useTraining, useWindow } from "./HealthParts";
-import { useHealth, useLifts, useMetric, useRows, useTrainingTargets, useWorkoutLog, valuesOf, yearOf } from "./health-read";
-import { useEnergy } from "./OverviewWidgets";
-import { bodyHeadline, briefing, budgets, compare, direction, fatMass, habit, matchedSets, trainedMuscles } from "./health-progress.mjs";
-
-/** The metric name a muscle-mass reading arrives under. Lean mass is a different measure and never stands in for it. */
-export const MUSCLE_METRIC = "muscle_mass";
+import { Panel, dayText, known, signed, useWindow } from "./HealthParts";
+import { useHealth, useRows } from "./health-read";
+import { useHealthProgress, useWeeklyAssessment, type ProgressQuery } from "./progress-data";
+import { bodyHeadline, briefingView, direction, progressQuery } from "./health-progress.mjs";
 
 const one = fixed(1);
 const hoursShort = (v: number) => { const m = Math.round(v * 60); return Math.floor(m / 60) + "h " + String(m % 60).padStart(2, "0") + "m"; };
-
-/** Every daily series the progress view compares, one value per day of the loaded year. */
-function useProgress() {
-  const { today } = useHealth();
-  const body = useBody(), muscleRead = useMetric(MUSCLE_METRIC), energy = useEnergy();
-  const steps = useMetric("step_count"), sleep = useRows("daily.health.sleep");
-  const year = useMemo(() => yearOf(today), [today]);
-  const series = useMemo(() => ({
-    muscle: valuesOf(muscleRead.data?.items.filter(row => row.unit === "kg"), "metric_date", year),
-    steps: valuesOf(steps.data?.items, "metric_date", year),
-    sleep: valuesOf(sleep.data?.items, "sleep_date", year, row => row.total_sleep_hours ?? row.asleep_hours),
-  }), [muscleRead.data, steps.data, sleep.data, year]);
-  return {
-    year, weight: body.weight, fat: body.fat, lean: body.lean, calculatedLean: body.calculated, fatKg: fatMass(body.weight, body.fat),
-    ...series, active: energy.active, eaten: energy.eaten, protein: energy.nutrient("protein_grams"),
-    restingTarget: energy.restingTarget, deficitTarget: energy.deficitTarget, proteinTarget: energy.proteinTarget,
-    bodyReads: [...body.reads, muscleRead], habitReads: [steps, sleep, ...energy.reads],
-  };
-}
+const rangeText = (range: HealthProgressRange) => range.from === range.to ? dayText(range.from) : dayText(range.from) + " – " + dayText(range.to);
 
 function Briefing() {
-  const { today } = useHealth();
-  const data = useProgress(), training = useTraining(), targets = useTrainingTargets(), sleepTarget = useChartGoal("Sleep");
-  return <Panel title="Health Briefing" w={12} loading="table" reads={[...data.bodyReads, ...data.habitReads, ...training.reads, targets]} sub="last 7 days against the 7 before">{() => {
-    const report = briefing({
-      today, year: data.year, weight: data.weight, fat: data.fat, muscle: data.muscle, eaten: data.eaten, protein: data.protein, steps: data.steps, sleep: data.sleep,
-      sessions: training.sessions, proteinTarget: data.proteinTarget, stepTarget: targets.data?.targets.dailySteps ?? null, sleepTarget,
-    });
+  const weekly = useWeeklyAssessment();
+  return <Panel title="Health Briefing" w={12} loading="table" reads={[weekly]} sub="last 7 days against the 7 before">{() => {
+    const data = weekly.data!, report = briefingView(data);
     return <details className="jv-hp-brief">
       <summary><span><b>{report.headline}</b>{report.gaps.length > 0 && <small>{report.gaps.length === 1 ? "1 data gap" : report.gaps.length + " data gaps"}</small>}</span><CaretDown size={14} aria-hidden="true" /></summary>
-      <p className="jv-sub">{dayText(report.week.from)} – {dayText(report.week.to)} compared with {dayText(report.before.from)} – {dayText(report.before.to)}. Today is left out.</p>
+      <p className="jv-sub">{rangeText(data.current)} compared with {rangeText(data.previous)}. Today is left out.</p>
       <div className="jv-hp-brief__grid">{report.sections.map(section => <section key={section.title} aria-label={section.title}>
         <h4>{section.title}</h4>
-        {section.lines.length ? <ul>{section.lines.map(line => <li key={line}>{line}</li>)}</ul> : <p className="jv-faint">Nothing recorded</p>}
+        {section.lines.length ? <ul>{section.lines.map(line => <li key={line}>{line}</li>)}</ul> : section.gaps.length === 0 && <p className="jv-faint">Nothing recorded</p>}
         {section.gaps.length > 0 && <ul className="jv-hp-gaps" aria-label={section.title + " data gaps"}>{section.gaps.map(gap => <li key={gap}>{gap}</li>)}</ul>}
       </section>)}</div>
     </details>;
   }}</Panel>;
 }
 
-type Card = { name: string; values: (number | null)[]; unit: string; points?: string; good?: "up" | "down" };
+type BodyField = "fatMassKg" | "muscleMassKg" | "leanBodyMassKg" | "weightKg" | "bodyFatPercent";
+type Card = { field: BodyField; name: string; unit: string; points?: string; good?: "up" | "down" };
+const bodyCards: Card[] = [
+  { field: "fatMassKg", name: "Fat mass", unit: "kg", good: "down" },
+  { field: "muscleMassKg", name: "Muscle mass", unit: "kg", good: "up" },
+  { field: "leanBodyMassKg", name: "Lean mass", unit: "kg", good: "up" },
+  { field: "weightKg", name: "Weight", unit: "kg" },
+  { field: "bodyFatPercent", name: "Body fat", unit: "%", points: "pts", good: "down" },
+];
+const excludedName: Record<string, string> = { weightKg: "weight", bodyFatPercent: "body fat", leanBodyMassKg: "lean mass", muscleMassKg: "muscle mass" };
 
-function BodyProgress() {
-  const { span } = useHealth();
-  const data = useProgress(), view = useWindow();
-  const cards: Card[] = [
-    { name: "Fat mass", values: data.fatKg, unit: "kg", good: "down" },
-    { name: "Muscle mass", values: data.muscle, unit: "kg", good: "up" },
-    { name: "Weight", values: data.weight, unit: "kg" },
-    { name: "Body fat", values: data.fat, unit: "%", points: "pts", good: "down" },
-  ];
-  const stats = cards.map(card => ({ ...card, stat: compare(view.cut(card.values), view.earlier(card.values)) }));
-  const readings = view.days.map((day, i) => {
-    const at = view.first + i;
-    return { day, weight: data.weight[at], fat: data.fat[at], fatKg: data.fatKg[at], muscle: data.muscle[at], lean: data.lean[at] };
-  }).filter(row => [row.weight, row.fat, row.muscle, row.lean].some(v => v !== null && v !== undefined)).reverse();
-  const cell = (v: number | null | undefined) => v === null || v === undefined ? <span className="jv-faint">–</span> : one(v);
-  return <Panel title="Body" heading={bodyHeadline(stats[0].stat, stats[1].stat, String(span))} w={12} flush loading="chart" reads={data.bodyReads}
-    sub={span === "day" ? undefined : view.previous ? "average readings · dashed is " + view.previous.name.toLowerCase() : "average readings · no earlier period loaded"}>{() => <>
-    <div className="jv-hp-cards">{stats.map(card => {
-      const { value, previous, delta, count } = card.stat, moved = direction(delta);
-      const good = moved === null || moved === "steady" || !card.good ? "" : moved === card.good ? " is-good" : " is-bad";
-      return <article key={card.name} className="jv-hp-card" aria-label={card.name}>
-        <span>{card.name}</span>
-        <b className="num-md">{value === null ? "–" : one(value)}{value !== null && <small className="jv-unit">{card.unit}</small>}</b>
-        {value === null ? <em>{span === "day" ? "No reading this day" : "No reading " + view.inPeriod}</em>
-          : span === "day" ? <em>{previous === null ? "No reading the day before" : "Previous " + one(previous) + " " + card.unit}</em>
-            : delta === null ? <em>{count === 1 ? "1 reading" : count + " readings"} · nothing to compare</em>
-              : <em><span className={"jv-delta" + (moved === "steady" ? "" : moved === "up" ? " is-up" : " is-down") + good}>{moved === "steady" ? "Steady" : signed(delta, one) + " " + (card.points ?? card.unit)}</span></em>}
-        <Spark data={view.cut(card.values)} compare={view.earlier(card.values)} connect stretch height={36} width={160}
-          label={card.name + " " + view.inPeriod + (view.previous ? ", dashed " + view.previous.name.toLowerCase() : "")} />
-      </article>;
-    })}</div>
-    <details className="jv-hp-sources"><summary>Scale readings and sources</summary>
-      <p className="jv-sub">Fat mass is weight × body fat from the same day. Lean mass{data.calculatedLean ? " (calculated here)" : ""} includes more than muscle, so it is shown separately and never counted as muscle. Missing readings stay blank.</p>
-      {readings.length ? <div className="jv-scroll"><table className="jv-table"><thead><tr><th>Day</th><th className="is-num">Weight kg</th><th className="is-num">Body fat %</th><th className="is-num">Fat mass kg</th><th className="is-num">Muscle mass kg</th><th className="is-num">Lean mass kg</th></tr></thead>
-        <tbody>{readings.map(row => <tr key={row.day}><td>{dayText(row.day, true)}</td><td className="is-num">{cell(row.weight)}</td><td className="is-num">{cell(row.fat)}</td><td className="is-num">{cell(row.fatKg)}</td><td className="is-num">{cell(row.muscle)}</td><td className="is-num">{cell(row.lean)}</td></tr>)}</tbody></table></div>
-        : <p className="jv-sub">No scale readings {view.inPeriod}.</p>}
-    </details>
-  </>}</Panel>;
+function BodyProgress({ query }: { query: ProgressQuery }) {
+  const read = useHealthProgress(query), view = useWindow(), progress = read.data;
+  const single = query.period === "day";
+  return <Panel title="Body" heading={progress ? bodyHeadline(progress.summaries, query.period) : "Body"} w={12} flush loading="chart" reads={[read]}
+    sub={progress && !single ? "average readings · dashed is " + rangeText(progress.previous) : undefined}>{() => {
+    const data = progress!;
+    // Muscle and lean mass appear only when something actually supplies them.
+    const cards = bodyCards.filter(card => card.field !== "muscleMassKg" && card.field !== "leanBodyMassKg" || [...data.days, ...data.previousDays].some(day => day[card.field] !== null));
+    const has = (field: BodyField) => cards.some(card => card.field === field);
+    const rows = data.days.filter(day => bodyCards.some(card => day[card.field] !== null)).slice().reverse();
+    const excluded = data.days.filter(day => day.excludedReadings.length);
+    const cell = (v: number | null) => v === null ? <span className="jv-faint">–</span> : one(v);
+    return <>
+      <div className="jv-hp-cards">{cards.map(card => {
+        const summary = data.summaries[card.field], value = summary.current.average, previous = summary.previous.average, delta = summary.averageChange, moved = direction(delta);
+        const good = moved === null || moved === "steady" || !card.good ? "" : moved === card.good ? " is-good" : " is-bad";
+        return <article key={card.field} className="jv-hp-card" aria-label={card.name}>
+          <span>{card.name}</span>
+          <b className="num-md">{value === null ? "–" : one(value)}{value !== null && <small className="jv-unit">{card.unit}</small>}</b>
+          {value === null ? <em>{single ? "No reading this day" : "No reading " + view.inPeriod}</em>
+            : single ? <em>{previous === null ? "No reading the day before" : "Previous " + one(previous) + " " + card.unit}</em>
+              : delta === null ? <em>{summary.current.recordedDays === 1 ? "1 reading" : summary.current.recordedDays + " readings"} · {previous === null ? "nothing to compare" : "too different to compare"}</em>
+                : <em><span className={"jv-delta" + (moved === "steady" ? "" : moved === "up" ? " is-up" : " is-down") + good}>{moved === "steady" ? "Steady" : signed(delta, one) + " " + (card.points ?? card.unit)}</span></em>}
+          <Spark data={data.days.map(day => day[card.field])} compare={data.days.map((_, i) => data.previousDays[i]?.[card.field] ?? null)} connect stretch height={36} width={160}
+            label={card.name + " " + rangeText(data.current) + ", dashed " + rangeText(data.previous)} />
+        </article>;
+      })}</div>
+      <details className="jv-hp-sources"><summary>Scale readings and sources</summary>
+        <p className="jv-sub">Readings come from Apple Health. Fat mass is weight × body fat from the same day. {has("leanBodyMassKg") ? "Lean mass is the scale’s reading; it includes more than muscle and is never counted as muscle. " : ""}Missing readings stay blank.</p>
+        {rows.length ? <div className="jv-scroll"><table className="jv-table"><thead><tr><th>Day</th><th className="is-num">Weight kg</th><th className="is-num">Body fat %</th><th className="is-num">Fat mass kg</th>{has("muscleMassKg") && <th className="is-num">Muscle mass kg</th>}{has("leanBodyMassKg") && <th className="is-num">Lean mass kg</th>}</tr></thead>
+          <tbody>{rows.map(day => <tr key={day.date}><td>{dayText(day.date, true)}</td><td className="is-num">{cell(day.weightKg)}</td><td className="is-num">{cell(day.bodyFatPercent)}</td><td className="is-num">{cell(day.fatMassKg)}</td>{has("muscleMassKg") && <td className="is-num">{cell(day.muscleMassKg)}</td>}{has("leanBodyMassKg") && <td className="is-num">{cell(day.leanBodyMassKg)}</td>}</tr>)}</tbody></table></div>
+          : <p className="jv-sub">No scale readings {view.inPeriod}.</p>}
+        {excluded.length > 0 && <p className="jv-sub">Left out as implausible: {excluded.map(day => day.excludedReadings.map(field => excludedName[field]).join(" and ") + " on " + dayText(day.date)).join(", ")}.</p>}
+      </details>
+    </>;
+  }}</Panel>;
 }
 
-type HabitKey = "active" | "protein" | "steps" | "sleep";
+type HabitKey = "activeKcal" | "proteinGrams" | "steps" | "sleepHours";
+const habits: { id: HabitKey; name: string; unit: string; format: (v: number) => string; total: boolean }[] = [
+  { id: "activeKcal", name: "Active kcal", unit: "kcal", format: whole, total: true },
+  { id: "proteinGrams", name: "Protein", unit: "g", format: whole, total: false },
+  { id: "steps", name: "Steps", unit: "steps", format: whole, total: true },
+  { id: "sleepHours", name: "Sleep", unit: "h", format: hoursShort, total: false },
+];
 
-function DailyHabits({ onDay }: { onDay: (day: string) => void }) {
-  const { span } = useHealth();
-  const data = useProgress(), view = useWindow();
-  const [picked, setPicked] = useState<HabitKey>("active");
-  const single = span === "day";
-  const metrics: { id: HabitKey; name: string; values: (number | null)[]; unit: string; format: (v: number) => string; total: boolean }[] = [
-    { id: "active", name: "Active kcal", values: data.active, unit: "kcal", format: whole, total: true },
-    { id: "protein", name: "Protein", values: data.protein, unit: "g", format: whole, total: false },
-    { id: "steps", name: "Steps", values: data.steps, unit: "steps", format: whole, total: true },
-    { id: "sleep", name: "Sleep", values: data.sleep, unit: "h", format: hoursShort, total: false },
-  ];
-  const chosen = metrics.find(metric => metric.id === picked)!;
-  // The same formula as Home and the server: resting target + active − deficit goal.
-  const budget = budgets(data.active, data.restingTarget, data.deficitTarget);
-  const eaten = habit(view.cut(data.eaten));
-  // Budget only counts the days with logged meals, so it compares like with like.
-  const onLogged = habit(view.cut(data.eaten).map((v, i) => v === null ? null : view.cut(budget)[i] ?? null));
-  const summary = (metric: typeof metrics[number]) => {
-    const stat = habit(view.cut(metric.values));
-    if (stat.perDay === null) return { value: null, note: metric.id === "protein" ? "No meals logged" : "Not recorded" };
-    if (single) return { value: metric.format(stat.perDay), note: metric.id === "sleep" ? "last night" : "this day" };
-    if (metric.total) return { value: metric.format(stat.sum!), note: metric.format(stat.perDay) + " a day" };
-    return { value: metric.format(stat.perDay), note: metric.id === "protein" ? stat.known + " of " + stat.days + " days logged" : "average a night" };
-  };
-  return <Panel title="Daily habits" w={12} flush loading="chart" reads={data.habitReads}
-    foot={<span>Missing meals are excluded. Workout calories are part of active calories.</span>}>{() => {
-    const series = view.fold(chosen.values);
-    const at = view.first;
+function habitSummary(data: HealthProgress, metric: typeof habits[number]) {
+  const missing = metric.id === "proteinGrams" ? "No meals logged" : "Not recorded";
+  if (data.period === "day") {
+    const value = data.days[0]?.[metric.id] ?? null;
+    return value === null ? { value: null, note: missing } : { value: metric.format(value), note: metric.id === "sleepHours" ? "last night" : "this day" };
+  }
+  const stat = data.summaries[metric.id as HealthProgressMetric].current;
+  if (stat.average === null) return { value: null, note: missing };
+  if (metric.total) return { value: metric.format(stat.total!), note: metric.format(stat.average) + " a day" };
+  return { value: metric.format(stat.average), note: metric.id === "proteinGrams" ? stat.recordedDays + " of " + data.current.days + " days logged" : "average a night" };
+}
+
+/** Today's or one day's calorie budget, written out: resting target + active − deficit goal. */
+function dayBudget(data: HealthProgress, day: HealthProgressDay) {
+  const { restingKcal, deficitKcal } = data.targets;
+  if (restingKcal === null || deficitKcal === null) return "No budget: set a resting target and deficit goal in Settings.";
+  if (day.activeKcal === null || day.budgetKcal === null) return "No budget yet: no active calories synced for this day.";
+  return "Resting " + whole(restingKcal) + " + active " + whole(day.activeKcal) + " − deficit " + whole(deficitKcal) + " = " + whole(day.budgetKcal) + " kcal budget"
+    + (day.eatenKcal === null || !day.mealsLogged ? " · no meals logged" : " · eaten " + whole(day.eatenKcal) + " kcal" + (day.leftKcal === null ? "" : " · " + signed(day.leftKcal, whole) + " kcal left"));
+}
+
+function DailyHabits({ query, onDay }: { query: ProgressQuery; onDay: (day: string) => void }) {
+  const read = useHealthProgress(query), view = useWindow(), progress = read.data;
+  const [picked, setPicked] = useState<HabitKey>("activeKcal");
+  const chosen = habits.find(metric => metric.id === picked)!;
+  const unknownProtein = progress?.days.reduce((sum, day) => sum + day.unknownProteinMeals, 0) ?? 0;
+  return <Panel title="Daily habits" w={12} flush loading="chart" reads={[read]}
+    foot={<span>Missing meals are excluded. Workout calories are part of active calories. Past days’ budgets use today’s targets.{unknownProtein > 0 && " " + (unknownProtein === 1 ? "1 meal has" : unknownProtein + " meals have") + " no protein figure."}</span>}>{() => {
+    const data = progress!;
+    const series = data.days.map(day => day[chosen.id]);
+    const eaten = data.summaries.eatenKcal.current, logged = data.loggedDayBudget.current;
     return <>
-      <div className="jv-hp-metrics" role="group" aria-label="Habit to chart" data-control="choice">{metrics.map(metric => {
-        const { value, note } = summary(metric);
+      <div className="jv-hp-metrics" role="group" aria-label="Habit to chart" data-control="choice">{habits.map(metric => {
+        const { value, note } = habitSummary(data, metric);
         return <button type="button" key={metric.id} aria-pressed={picked === metric.id} onClick={() => setPicked(metric.id)}>
-          <span>{metric.name}</span><b className="num-md">{value ?? "–"}{value !== null && metric.id !== "sleep" && <small className="jv-unit">{metric.id === "steps" ? "" : metric.unit}</small>}</b><em>{note}</em>
+          <span>{metric.name}</span><b className="num-md">{value ?? "–"}{value !== null && metric.id !== "sleepHours" && metric.id !== "steps" && <small className="jv-unit">{metric.unit}</small>}</b><em>{note}</em>
         </button>;
       })}</div>
-      {single ? <p className="jv-hp-day">{(() => {
-        const resting = data.restingTarget, active = data.active[at] ?? null, deficit = data.deficitTarget, day = data.eaten[at] ?? null;
-        if (resting === null || deficit === null) return "No budget: set a resting target and deficit goal in Settings.";
-        if (active === null) return "No budget yet: no active calories synced for this day.";
-        return "Resting " + whole(resting) + " + active " + whole(active) + " − deficit " + whole(deficit) + " = " + whole(budget[at]!) + " kcal budget" + (day === null ? " · no meals logged" : " · eaten " + whole(day) + " kcal");
-      })()}</p> : <>
-        <div className="jv-hp-chart">{known(series).length ? <Chart choice={false} height={150} label={chosen.name + " per " + view.per + " " + view.inPeriod} unit={chosen.unit} format={chosen.format}
-          labels={view.labels} axis={view.axis} layers={[{ kind: "bars", series: [{ name: chosen.name, colour: tone(1), values: series }] }]}
-          onPick={view.weekly ? undefined : i => onDay(view.days[i])} />
+      {data.period === "day" ? <p className="jv-hp-day">{dayBudget(data, data.days[0])}</p> : <>
+        <div className="jv-hp-chart">{known(series).length ? <Chart choice={false} height={150} label={chosen.name + " per day " + view.inPeriod} unit={chosen.unit} format={chosen.format}
+          labels={data.days.map(day => dayText(day.date, true))} axis={data.days.map(day => dayText(day.date))} layers={[{ kind: "bars", series: [{ name: chosen.name, colour: tone(1), values: series }] }]}
+          onPick={i => onDay(data.days[i].date)} />
           : <p className="jv-sub">No {chosen.name.toLowerCase()} recorded {view.inPeriod}.</p>}</div>
         <dl className="jv-hp-eaten">
-          <div><dt>Calories eaten</dt><dd>{eaten.sum === null ? "–" : whole(eaten.sum) + " kcal"}<small>{eaten.known} of {eaten.days} days logged</small></dd></div>
-          <div><dt>Budget on logged days</dt><dd>{onLogged.sum === null ? "–" : whole(onLogged.sum) + " kcal"}</dd></div>
-          <div><dt>Left after deficit goal</dt><dd>{onLogged.sum === null || eaten.sum === null || onLogged.known !== eaten.known ? "–" : signed(onLogged.sum - eaten.sum, whole) + " kcal"}</dd></div>
+          <div><dt>Calories eaten</dt><dd>{eaten.total === null ? "–" : whole(eaten.total) + " kcal"}<small>{eaten.recordedDays} of {data.current.days} days logged</small></dd></div>
+          <div><dt>Budget on logged days</dt><dd>{logged.budgetKcal === null ? "–" : whole(logged.budgetKcal) + " kcal"}{logged.days !== eaten.recordedDays && <small>{logged.days} logged days have a budget</small>}</dd></div>
+          <div><dt>Left after deficit goal</dt><dd>{logged.leftKcal === null ? "–" : signed(logged.leftKcal, whole) + " kcal"}</dd></div>
         </dl>
       </>}
     </>;
@@ -177,76 +162,101 @@ function BodyMap({ counts }: { counts: Map<string, number> }) {
   })}</div>;
 }
 
-function Workouts({ picked, onPick }: { picked?: string; onPick: (id?: string) => void }) {
-  const training = useTraining(), view = useWindow();
+const categoryName = { gym: "Gym", run: "Run", other: "Other" };
+const sourceName = { both: "Apple Health and your log", apple_health: "Apple Health", jarvis: "Logged in Jarvis" };
+
+function Workouts({ query, picked, onPick }: { query: ProgressQuery; picked?: string; onPick: (id?: string) => void }) {
+  const read = useHealthProgress(query), view = useWindow(), progress = read.data;
+  // Distance and heart rate are only in the synced workout; the list does not wait for them.
+  const synced = useRows("daily.health.workouts");
   const [all, setAll] = useState(false);
-  const log = useMemo(() => new Map((training.log.data?.items ?? []).map(row => [String(row.id), row])), [training.log.data]);
-  const list = training.activities.filter(s => s.day >= view.from && s.day <= view.to).slice().reverse();
-  const kcal = habit(list.map(s => s.activeKcal)).sum;
-  return <Panel title="Workouts" w={7} flush loading="table" reads={training.reads}>{() => !list.length
-    ? <Empty icon={<Barbell aria-hidden="true" />} title={"No workouts " + view.inPeriod}>Apple Watch workouts and logged sessions appear here.</Empty>
-    : <>
-      <dl className="jv-hp-totals">
-        <div><dt>Gym sessions</dt><dd>{list.filter(s => s.kind === "gym").length}</dd></div>
-        <div><dt>Runs</dt><dd>{list.filter(s => s.kind === "run").length}</dd></div>
-        <div><dt>Workout kcal</dt><dd>{kcal === null ? "–" : whole(kcal)}</dd></div>
-      </dl>
-      <ul className="jv-hp-rows">{(all ? list : list.slice(0, 3)).map(session => {
-        const entry = log.get(String(session.logId ?? "")), open = picked === session.id;
-        return <li key={session.id}>
-          <button type="button" className="jv-hl-rowbtn" aria-expanded={open} onClick={() => onPick(open ? undefined : session.id)}>
-            <span><b>{sessionName(session, log)}</b><small>{dayText(session.day, true)}{entry?.muscleGroups?.length ? " · " + (session.kind === "run" ? "Run" : session.kind === "gym" ? "Gym" : session.name.replace(/^HKWorkoutActivityType/, "")) : ""}</small></span>
-            <em>{session.activeKcal === null ? "–" : whole(session.activeKcal) + " kcal"}</em>{open ? <CaretDown size={13} aria-hidden="true" /> : <CaretRight size={13} aria-hidden="true" />}
-          </button>
-          {open && <dl className="jv-hl-pairs jv-hp-detail">
-            <div><dt>Duration</dt><dd>{session.minutes === null ? "–" : whole(session.minutes) + " min"}</dd></div>
-            {session.km !== null && <div><dt>Distance</dt><dd>{one(session.km)} km</dd></div>}
-            <div><dt>Average heart rate</dt><dd>{session.avg === null ? "–" : whole(session.avg) + " bpm"}</dd></div>
-            <div><dt>Source</dt><dd>{session.synced ? entry ? "Apple Health and your log" : "Apple Health" : "Logged in Jarvis"}</dd></div>
-          </dl>}
-        </li>;
-      })}</ul>
-      {list.length > 3 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost jv-hp-more" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show latest 3" : "All " + list.length + " workouts"}</button>}
-    </>}</Panel>;
+  const rows = useMemo(() => new Map((synced.data?.items ?? []).map(row => [String(row.id), row])), [synced.data]);
+  const detail = (session: HealthProgressSession) => {
+    const row = rows.get(session.appleWorkoutId ?? "");
+    const metres = row?.distance_value, rate = row?.avg_heart_rate;
+    return { km: typeof metres === "number" && row?.distance_unit === "m" ? metres / 1000 : null, rate: typeof rate === "number" ? rate : null };
+  };
+  return <Panel title="Workouts" w={7} flush loading="table" reads={[read]}>{() => {
+    const training = progress!.training.current, list = training.sessions.slice().reverse();
+    return <>
+      {!list.length ? <Empty icon={<Barbell aria-hidden="true" />} title={"No workouts " + view.inPeriod}>Apple Watch workouts and logged sessions appear here.</Empty> : <>
+        <dl className="jv-hp-totals">
+          <div><dt>Gym sessions</dt><dd>{training.gymSessions}</dd></div>
+          <div><dt>Runs</dt><dd>{training.runs}</dd></div>
+          <div><dt>Workout kcal</dt><dd>{training.workoutKcal === null ? "–" : whole(training.workoutKcal)}</dd></div>
+        </dl>
+        <ul className="jv-hp-rows">{(all ? list : list.slice(0, 3)).map(session => {
+          const open = picked === session.id, { km, rate } = detail(session);
+          return <li key={session.id}>
+            <button type="button" className="jv-hl-rowbtn" aria-expanded={open} onClick={() => onPick(open ? undefined : session.id)}>
+              <span><b>{session.name}</b><small>{[dayText(session.date, true), categoryName[session.category], session.muscleGroups.join(", ")].filter(Boolean).join(" · ")}</small></span>
+              <em>{session.activeKcal === null ? "–" : whole(session.activeKcal) + " kcal"}</em>{open ? <CaretDown size={13} aria-hidden="true" /> : <CaretRight size={13} aria-hidden="true" />}
+            </button>
+            {open && <>
+              <dl className="jv-hl-pairs jv-hp-detail">
+                <div><dt>Duration</dt><dd>{session.durationMinutes === null ? "–" : whole(session.durationMinutes) + " min"}</dd></div>
+                {km !== null && <div><dt>Distance</dt><dd>{one(km)} km</dd></div>}
+                {rate !== null && <div><dt>Average heart rate</dt><dd>{whole(rate)} bpm</dd></div>}
+                <div><dt>Source</dt><dd>{sourceName[session.source]}</dd></div>
+              </dl>
+              {session.lifts.length > 0 && <ul className="jv-hp-sets" aria-label="Logged lifts">{session.lifts.map((lift, i) => <li key={i}><b>{lift.exerciseName}</b><span>{number(lift.weightKg)} kg × {lift.reps} · {lift.sets} {lift.sets === 1 ? "set" : "sets"}</span></li>)}</ul>}
+            </>}
+          </li>;
+        })}</ul>
+        {list.length > 3 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost jv-hp-more" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show latest 3" : "All " + list.length + " workouts"}</button>}
+      </>}
+      {training.unlinkedLifts.length > 0 && <details className="jv-hp-sources"><summary>{training.unlinkedLifts.length === 1 ? "1 lift" : training.unlinkedLifts.length + " lifts"} without a workout</summary>
+        <ul className="jv-hp-sets">{training.unlinkedLifts.map((lift, i) => <li key={i}><b>{lift.exerciseName}</b><span>{dayText(lift.date)} · {number(lift.weightKg)} kg × {lift.reps}</span></li>)}</ul>
+      </details>}
+    </>;
+  }}</Panel>;
 }
 
-function MusclesTrained({ picked, onClear }: { picked?: string; onClear: () => void }) {
-  const training = useTraining(), log = useWorkoutLog(), view = useWindow();
-  const inPeriod = training.activities.filter(s => s.day >= view.from && s.day <= view.to);
-  const selected = inPeriod.find(s => s.id === picked);
-  const counts = trainedMuscles(selected ? [selected] : inPeriod, log.data?.items ?? []) as Map<string, number>;
-  return <Panel title="Muscles trained" w={5} loading="chart" reads={training.reads}
-    sub={selected ? dayText(selected.day, true) : view.text}
-    controls={selected && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onClear}>Show all</button>}>{() => <>
-    <BodyMap counts={counts} />
-    {counts.size ? <ul className="jv-hp-keys" aria-label="Sessions per muscle">{[...counts].sort((a, b) => b[1] - a[1]).map(([muscle, count]) => <li key={muscle} className="jv-chip"><b>{muscle}</b>{number(count)} {count === 1 ? "session" : "sessions"}</li>)}</ul>
-      : <p className="jv-sub">No muscle groups logged {view.inPeriod}. Log a workout with its muscles to fill the map.</p>}
-  </>}</Panel>;
+function MusclesTrained({ query, picked, onClear }: { query: ProgressQuery; picked?: string; onClear: () => void }) {
+  const read = useHealthProgress(query), view = useWindow(), progress = read.data;
+  const selected = progress?.training.current.sessions.find(session => session.id === picked);
+  return <Panel title="Muscles trained" w={5} loading="chart" reads={[read]}
+    sub={selected ? dayText(selected.date, true) : view.text}
+    foot={<span>Sessions per muscle group from your logs.</span>}
+    controls={selected && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onClear}>Show all</button>}>{() => {
+    const counts = new Map<string, number>(selected ? selected.muscleGroups.map(group => [group, 1])
+      : progress!.training.current.muscleGroups.filter(item => item.sessions > 0).map(item => [item.group, item.sessions]));
+    return <>
+      <BodyMap counts={counts} />
+      {counts.size ? <ul className="jv-hp-keys" aria-label="Sessions per muscle">{[...counts].sort((a, b) => b[1] - a[1]).map(([muscle, count]) => <li key={muscle} className="jv-chip"><b>{muscle}</b>{number(count)} {count === 1 ? "session" : "sessions"}</li>)}</ul>
+        : <p className="jv-sub">No muscle groups logged {view.inPeriod}. Log a workout with its muscles to fill the map.</p>}
+    </>;
+  }}</Panel>;
 }
 
-const set = (lift: { weightKg: number; reps: number } | null): ReactNode => lift ? <><b>{number(lift.weightKg)} kg</b><small>× {lift.reps}</small></> : <span className="jv-faint">–</span>;
+const set = (kg: number | null): ReactNode => kg === null ? <span className="jv-faint">–</span> : <b>{number(kg)} kg</b>;
 
-function MatchedStrength() {
-  const lifts = useLifts(), view = useWindow();
-  const rows = useMemo(() => matchedSets((lifts.data?.items ?? []).map(lift => ({ ...lift, day: dayKey(new Date(lift.performedAt)) })),
-    { from: view.from, to: view.to }, view.previous), [lifts.data, view]);
-  return <Panel title="Strength" w={12} flush reads={[lifts]} sub="best set at matching reps · kg"
-    foot={<span>{view.previous ? "Previous is " + view.previous.name.toLowerCase() + "." : "No earlier period is loaded to compare with."} A dash means nothing to compare.</span>}>{() => !rows.length
+function MatchedStrength({ query }: { query: ProgressQuery }) {
+  const read = useHealthProgress(query), view = useWindow(), progress = read.data;
+  return <Panel title="Strength" w={12} flush reads={[read]} sub="heaviest set at matching reps"
+    foot={progress && <span>Previous is {rangeText(progress.previous)}. A dash means nothing to compare.</span>}>{() => !progress!.strength.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title={"No lifts " + view.inPeriod}>Log a lift when you set a record and it appears here.</Empty>
-    : <div className="jv-scroll"><table className="jv-table jv-hp-lifts"><thead><tr><th>Lift</th><th className="is-num">Previous</th><th className="is-num">Current</th><th className="is-num">Change</th></tr></thead>
-      <tbody>{rows.map(row => <tr key={row.name}><td><b>{row.name}</b></td><td className="is-num">{set(row.previous)}</td><td className="is-num">{set(row.current)}</td>
-        <td className="is-num">{row.change === null ? <span className="jv-faint">–</span> : row.change === 0 ? "Same" : <span className={"jv-delta " + (row.change > 0 ? "is-up is-good" : "is-down is-bad")}>{signed(row.change, one)} kg</span>}</td></tr>)}</tbody></table></div>}</Panel>;
+    : <div className="jv-scroll"><table className="jv-table jv-hp-lifts"><thead><tr><th>Lift</th><th className="is-num">Reps</th><th className="is-num">Previous</th><th className="is-num">Current</th><th className="is-num">Change</th></tr></thead>
+      <tbody>{progress!.strength.map(row => <tr key={row.exerciseKey + row.reps}><td><b>{row.exerciseName}</b></td><td className="is-num">{row.reps}</td><td className="is-num">{set(row.previousKg)}</td><td className="is-num">{set(row.currentKg)}</td>
+        <td className="is-num">{row.changeKg === null ? <span className="jv-faint">–</span> : row.changeKg === 0 ? "Same" : <span className={"jv-delta " + (row.changeKg > 0 ? "is-up is-good" : "is-down is-bad")}>{signed(row.changeKg, one)} kg</span>}</td></tr>)}</tbody></table></div>}</Panel>;
 }
 
 /** Whether fat is going down and muscle up, with the habits behind it. */
-export function ProgressPanels({ onDay }: { onDay: (day: string) => void }) {
+export function ProgressPanels({ onDay, onSpan }: { onDay: (day: string) => void; onSpan: (span: "month" | 30) => void }) {
+  const { today, span, day } = useHealth();
   const [workout, setWorkout] = useState<string>();
+  const query = useMemo(() => progressQuery(span, today, day), [span, today, day]);
   return <>
     <Briefing />
-    <BodyProgress />
-    <DailyHabits onDay={onDay} />
-    <Workouts picked={workout} onPick={setWorkout} />
-    <MusclesTrained picked={workout} onClear={() => setWorkout(undefined)} />
-    <MatchedStrength />
+    {query ? <>
+      <BodyProgress query={query} />
+      <DailyHabits query={query} onDay={onDay} />
+      <Workouts query={query} picked={workout} onPick={setWorkout} />
+      <MusclesTrained query={query} picked={workout} onClear={() => setWorkout(undefined)} />
+      <MatchedStrength query={query} />
+    </> : <Panel title="Progress" w={12}>{() => <div className="jv-hp-limit">
+      <p>Progress compares up to a month at a time. The other tabs show {span === 365 ? "the whole year" : "90 days"}.</p>
+      <div className="jv-row"><button type="button" className="jv-btn jv-btn--sm" onClick={() => onSpan("month")}>This month</button><button type="button" className="jv-btn jv-btn--sm" onClick={() => onSpan(30)}>30 days</button></div>
+    </div>}</Panel>}
   </>;
 }

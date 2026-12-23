@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bodyHeadline, briefing, budgets, compare, fatMass, matchedSets, previousBounds, total } from "../src/health/health-progress.mjs";
+import { bodyHeadline, briefingView, previousBounds, progressQuery } from "../src/health/health-progress.mjs";
 import { windowBounds } from "../src/health/guided-health.mjs";
-import { addDays, daysBetween } from "../src/home/home-data.mjs";
+import { workspaceRequest } from "../electron/workspace-request.mjs";
 
 const today = "2026-03-18";
 
@@ -20,40 +20,47 @@ test("periods: Day, the calendar week and month so far, and what each is compare
   assert.equal(previousBounds(today, 365, windowBounds(today, 365).from), null);
 });
 
-test("unknown is never counted as zero, and fat mass needs weight and body fat of the same day", () => {
-  assert.equal(total([null, undefined]), null);
-  assert.equal(total([null, 0]), 0);
-  assert.deepEqual(fatMass([80, 80, null], [20, null, 20]), [16, null, null]);
-  assert.deepEqual(budgets([500, null], 2400, 500), [2400, null]);
-  assert.deepEqual(budgets([500], null, 500), [null]);
-  const fat = compare([16], []), muscle = compare([null], [null]);
-  assert.equal(fat.delta, null);
-  assert.equal(bodyHeadline(fat, muscle, "month"), "Fat mass not compared · Muscle mass not measured");
-  assert.equal(bodyHeadline(compare([15], [16]), compare([36.5], [36]), "month"), "Fat mass down · Muscle mass up");
-  assert.equal(bodyHeadline(fat, muscle, "day"), "Daily weigh-in");
+test("the server is asked for the selected period; 90 days and a year are not covered", () => {
+  assert.deepEqual(progressQuery("day", today), { period: "day" });
+  assert.deepEqual(progressQuery("day", today, "2026-03-02"), { period: "day", date: "2026-03-02" });
+  assert.deepEqual(progressQuery("month", today), { period: "month" });
+  assert.deepEqual(progressQuery(7, today), { period: "7d" });
+  assert.deepEqual(progressQuery("last_month", today), { period: "month", date: "2026-02-28" });
+  assert.equal(progressQuery(365, today), null);
 });
 
-test("matched sets compare the same reps, and say nothing about change without them", () => {
-  const lift = (day, weightKg, reps, exerciseName = "Bench") => ({ day, weightKg, reps, exerciseName });
-  const period = { from: "2026-03-01", to: today }, previous = { from: "2026-02-01", to: "2026-02-18" };
-  const [bench, squat] = matchedSets([lift("2026-03-02", 90, 3), lift("2026-03-02", 80, 5), lift("2026-02-03", 77.5, 5), lift("2026-03-04", 100, 5, "Squat")], period, previous);
-  assert.deepEqual([bench.current.reps, bench.previous.weightKg, bench.change], [5, 77.5, 2.5]);
-  assert.deepEqual([squat.previous, squat.change], [null, null]);
+const summary = (current, previous) => ({ current: { average: current }, previous: { average: previous }, averageChange: current === null || previous === null ? null : current - previous });
+
+test("body headline: muscle and lean mass are never mixed up, and unknown is never a direction", () => {
+  const none = summary(null, null);
+  const say = (fatMassKg, leanBodyMassKg, muscleMassKg, period = "month") => bodyHeadline({ fatMassKg, leanBodyMassKg, muscleMassKg }, period);
+  assert.equal(say(summary(15, 16), summary(65, 64), none), "Fat mass down · Lean mass up");
+  assert.equal(say(summary(15, 16), summary(65, 64), summary(36, 36)), "Fat mass down · Muscle mass steady");
+  assert.equal(say(summary(16, null), none, none), "Fat mass not compared");
+  assert.equal(say(none, summary(64, null), none), "Fat mass not measured · Lean mass not compared");
+  assert.equal(say(none, none, none, "day"), "Daily weigh-in");
 });
 
-test("briefing: seven full days against the seven before, with every gap named and muscle never taken from anything else", () => {
-  const year = daysBetween(addDays(today, -364), today), empty = () => year.map(() => null);
-  const on = values => year.map(day => values[day] ?? null);
-  const input = { today, year, weight: on({ "2026-03-05": 81, "2026-03-12": 80, [today]: 70 }), fat: on({ "2026-03-05": 20, "2026-03-12": 19 }), muscle: empty(),
-    eaten: on({ "2026-03-12": 1800 }), protein: empty(), steps: empty(), sleep: empty(), sessions: [{ day: "2026-03-12", kind: "gym", minutes: 45 }, { day: today, kind: "run", minutes: 30 }],
-    proteinTarget: 180, stepTarget: 6000, sleepTarget: 7 };
-  const result = briefing(input);
-  assert.deepEqual(result.week, { from: "2026-03-11", to: "2026-03-17" });
-  assert.equal(result.headline, "Fat mass down · 1 session");
-  assert.ok(result.gaps.includes("Muscle mass is not measured"));
-  assert.ok(result.gaps.includes("Meals logged: 1 of 7 days"));
-  assert.ok(result.gaps.includes("Sleep: 0 of 7 days"));
-  const [body, , , sleep] = result.sections;
-  assert.ok(body.lines[0].startsWith("Weight 80 kg, down 1 kg"));
-  assert.deepEqual(sleep.lines, []);
+test("weekly briefing: the server's lines, every partial figure named, and no muscle gap", () => {
+  const fact = (key, comparison, current, currentDays = 7) => ({ key, comparison, current, currentDays, text: key + " " + current });
+  const view = briefingView({
+    current: { from: "2026-03-11", to: "2026-03-17", days: 7 }, previous: { from: "2026-03-04", to: "2026-03-10", days: 7 },
+    facts: [fact("fatMass", "down", 15, 3), fact("protein", "up", 150, 5), fact("gymSessions", "up", 2, null), fact("runs", "unchanged", 1, null)],
+    missing: ["muscleMass", "leanBodyMass", "sleep"],
+  });
+  assert.equal(view.headline, "Fat mass down · 3 sessions");
+  const [body, nutrition, , sleep] = view.sections;
+  assert.deepEqual(body.lines, ["fatMass 15"]);
+  assert.deepEqual(body.gaps, ["No lean mass reading"]);
+  assert.deepEqual(nutrition.gaps, ["Protein: 5 of 7 days"]);
+  assert.deepEqual([sleep.lines, sleep.gaps], [[], ["Sleep: nothing recorded"]]);
+  assert.ok(!view.gaps.some(gap => /muscle/i.test(gap)));
+});
+
+test("health progress and the sleep goal reach only their own owner routes", () => {
+  assert.deepEqual(workspaceRequest("healthProgress", { period: "day", date: "2026-03-02" }), { method: "GET", path: "/health/progress?period=day&date=2026-03-02" });
+  assert.throws(() => workspaceRequest("healthProgress", { period: "year" }));
+  assert.throws(() => workspaceRequest("healthProgress", { period: "day", date: "yesterday" }));
+  assert.deepEqual(workspaceRequest("saveSleepTarget", { sleepHours: 7.5 }), { method: "PATCH", path: "/health/sleep-target", body: { sleepHours: 7.5 } });
+  for (const input of [{ sleepHours: 25 }, { sleepHours: "8" }, { sleepHours: 8, extra: 1 }]) assert.throws(() => workspaceRequest("saveSleepTarget", input));
 });

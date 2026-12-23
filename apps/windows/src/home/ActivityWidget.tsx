@@ -6,7 +6,7 @@ import { Chart, HeatDays, Spark, swap, tone, type ChartType, type Mark } from ".
 import { clock, Failed, Fresh, Widget, WidgetContext } from "../design/Widget";
 import { budgetReport, listReport, sampleBudget, type Budget, type HealthRoute, type Period, type QueryPage, type Row, type Workout } from "../chat/health-data";
 import { ActivityDay } from "./ActivityDay";
-import { useChartGoal } from "../ui/ChartGoals";
+import { useSleepGoal } from "../ui/ChartGoals";
 import { changeWay, standing, standingWord, weekStanding, type Tone } from "../design/standing.mjs";
 import { addDays, countSessions, daysBetween, hoursText, latest, mean, perDay, periodStart, progress, sessionsOf, sessionsPerDay, tileGrid, weekStart } from "./home-data.mjs";
 import { useHomeRead } from "./useHomeRead";
@@ -106,7 +106,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const logged = useHomeRead<Log>(account, "workoutLog", { days: 7 }, sampleLog, logReport);
   const training = useHomeRead<Targets>(account, "trainingTargets", {}, sampleTargets, targetsReport);
   const budget = useHomeRead<Budget & { kcal: { state?: string; reasons?: string[] } }>(account, "nutritionBudget", {}, sampleBudget, budgetReport);
-  const sleepTarget = useChartGoal("Sleep");
+  const sleepTarget = useSleepGoal(account);
 
   // The tiles fill the widget: its size decides the columns, and a tile with room draws its trend large.
   const [box, setBox] = useState({ width: 0, height: 0 });

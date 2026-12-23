@@ -159,7 +159,7 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
       {editing && <HealthCapture account={account} key={editing.id} kind={"sessionType" in editing ? "workout" : "lift"} existing={editing} onClose={() => setEditing(null)} onSaved={message => saved(message)} />}
       {receipt && <div role="status" className="health-receipt jv-toast"><Check size={16} aria-hidden="true" />{receipt}</div>}
       <ChartEditing.Provider value={layout.editing}><PanelGrid layout={layout} className="jv-hl-grid" label={tabs.find(([id]) => id === tab)![1]}>
-        {tab === "progress" && <ProgressPanels onDay={next => { setDay(next); setSpan("day"); }} />}
+        {tab === "progress" && <ProgressPanels onDay={next => { setDay(next); setSpan("day"); }} onSpan={setSpan} />}
         {tab === "overview" && <Overview today={today} training={() => setTab("training")} />}
         {tab === "training" && <Training notes={notes} open={open} edit={entry => { setReceipt(""); setCapture(null); setEditing(entry); }} sessionFilter={sessionFilter} onSessionFilter={setSessionFilter} />}
         {tab === "steps" && <><WeekCatchUp kind="steps" w={4} large /><EveryDay /><EarlierWeeksPanel /><History metric="steps" w={8} /><Distance /></>}

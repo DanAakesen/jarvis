@@ -5,7 +5,7 @@ import { Barbell, BowlFood, CaretRight, Footprints, Moon, NotePencil, PencilSimp
 import type { Note } from "../library/useLibrary";
 import { mobileLog } from "../library/gym-note";
 import { Empty } from "../design/Widget";
-import { ChartGoals, useChartGoal } from "../ui/ChartGoals";
+import { ChartGoals, useChartGoal, useSleepGoal } from "../ui/ChartGoals";
 import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
 import { dayPace, shareStanding, standing, standingWord } from "../design/standing.mjs";
 import { budgetReport, listReport, localTime, metrics, monthName, monthReport, quantity, sampleBudget, sampleHistory, sampleMeals, sessions as sessionNames, workoutName, type Budget, type HealthHistory, type Lift, type Meal, type MealPage, type Metric, type Row, type Workout } from "../chat/health-data";
@@ -214,7 +214,7 @@ export function History({ metric, w = 12 }: { metric: Metric; w?: number }) {
 // Sleep
 
 export function Night() {
-  const sleep = useRows("daily.health.sleep"), goal = useChartGoal("Sleep");
+  const sleep = useRows("daily.health.sleep"), goal = useSleepGoal(useHealth().account);
   const nights = (sleep.data?.items ?? []).filter(row => typeof sleepHours(row) === "number").sort((a, b) => String(a.sleep_date).localeCompare(String(b.sleep_date)));
   const [picked, setPicked] = usePageState<string | null>("night", null), found = nights.findIndex(row => row.sleep_date === picked), at = found < 0 ? nights.length - 1 : found, night = nights[at];
   const hours = (v: unknown) => typeof v === "number" ? v : null, time = (v: unknown) => typeof v === "string" && !Number.isNaN(Date.parse(v)) ? new Date(v).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : null;
@@ -252,7 +252,7 @@ export function BedtimeWake() {
 }
 
 export function ByWeekday() {
-  const sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useChartGoal("Sleep");
+  const sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useSleepGoal(useHealth().account);
   const values = view.cut(valuesOf(sleep.data?.items, "sleep_date", view.year, sleepHours)), names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
   const means = names.map((_, weekday) => average(values.filter((_, i) => (new Date(view.days[i] + "T12:00:00").getDay() + 6) % 7 === weekday)));
   return <Panel title="By weekday" sub={"average · " + view.text} w={4} reads={[sleep]}>{() => !known(means).length
@@ -261,7 +261,7 @@ export function ByWeekday() {
 }
 
 export function SleepTrend() {
-  const { today } = useHealth(), sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useChartGoal("Sleep");
+  const { today, account } = useHealth(), sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useSleepGoal(account);
   const year = valuesOf(sleep.data?.items, "sleep_date", view.year, sleepHours), values = view.cut(year), list = known(values);
   const week = view.year.map((day, i) => day >= weekStart(today) ? year[i] : null).filter((v): v is number => v !== null), owed = goal * week.length - sum(week);
   return <Panel title="Trend" sub={"7-night average · " + view.text} w={5} reads={[sleep]}>{() => !list.length
@@ -278,7 +278,8 @@ export function SleepTrend() {
 }
 
 export function Goals({ metric }: { metric: "sleep" | "nutrition" }) {
-  return <Panel title="Chart goals" sub="drawn on these charts" w={3}>{() => <details className="jv-hl-goals" open><summary>Change the goals</summary><ChartGoals metric={metric} /></details>}</Panel>;
+  const { account } = useHealth();
+  return <Panel title="Chart goals" sub="drawn on these charts" w={3}>{() => <details className="jv-hl-goals" open><summary>Change the goals</summary><ChartGoals metric={metric} account={account} /></details>}</Panel>;
 }
 
 // Nutrition

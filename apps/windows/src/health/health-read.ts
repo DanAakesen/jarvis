@@ -184,7 +184,7 @@ export async function heartRate(id: string): Promise<{ rates: (number | null)[];
 // Preview data for the window without a signed-in account: generated, neutral, and the same on every run.
 const noise = (index: number, salt: number) => { const x = Math.sin(index * 12.9898 + salt * 78.233) * 43758.5453; return x - Math.floor(x); };
 const round = (value: number, digits = 0) => Math.round(value * 10 ** digits) / 10 ** digits;
-function sampleRows(source: string, metric: string, today: string): Row[] {
+export function sampleRows(source: string, metric: string, today: string): Row[] {
   const days = yearOf(today), weekday = (day: string) => (new Date(day + "T12:00:00").getDay() + 6) % 7;
   const trains = (day: string, i: number) => [0, 1, 3, 4].includes(weekday(day)) ? noise(i, 3) > .22 ? "gym" : null : [2, 5].includes(weekday(day)) && noise(i, 4) > .4 ? "run" : null;
   if (source === "daily.health.lifts") return sampleLifts().items as unknown as Row[];
@@ -213,11 +213,10 @@ function sampleRows(source: string, metric: string, today: string): Row[] {
     vo2_max: (_, i) => i % 6 ? null : round(44.6 + i * .006 + noise(i, 23) * .5, 1),
     body_mass: (_, i) => i % 3 ? null : round(80.4 - i * .008 + noise(i, 24) * .7, 1),
     body_fat_percentage: (_, i) => i % 3 ? null : round(20.1 - i * .007 + noise(i, 25) * .5, 1),
-    muscle_mass: (_, i) => i % 3 ? null : round(36.2 + i * .004 + noise(i, 27) * .3, 1),
     walking_running_distance: (_, i) => Math.round((4800 + noise(i, 1) * 7200) * .74),
     flights_climbed: (_, i) => Math.round(4 + noise(i, 26) * 14),
   };
-  const units: Record<string, string> = { body_mass: "kg", muscle_mass: "kg", body_fat_percentage: "%", walking_running_distance: "m", active_energy_burned: "kcal", basal_energy_burned: "kcal" };
+  const units: Record<string, string> = { body_mass: "kg", body_fat_percentage: "%", walking_running_distance: "m", active_energy_burned: "kcal", basal_energy_burned: "kcal" };
   const make = daily[metric];
   return make ? days.flatMap((day, i) => { const value = make(day, i); return value === null ? [] : [{ metric_name: metric, metric_date: day, value, unit: units[metric] ?? "count" }]; }) : [];
 }
