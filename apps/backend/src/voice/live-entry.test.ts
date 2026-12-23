@@ -7757,6 +7757,39 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       provider.runs[2]!.finish('Spotify was opened meanwhile.');
     });
 
+    it.each(['the page PI opened', 'no tab'])(
+      'does not hand a queued browser request a newer tab after a faster command, when it holds %s', async (held) => {
+        const call = held === 'no tab' ? { ...await spokenPcCall(typesQuoted, opensSpotifyOrActs), opened: undefined }
+          : await openedPage('the tab');
+        const { pc, provider, say, outputs, tool, opened } = call;
+        const [turns, answers] = [provider.runs.length, outputs().length];
+        say(2, 8_000, 'What is new today?');
+        await until(() => provider.runs.length === turns + 1, 'the busy turn');
+        say(3, 12_000, 'What does this page say?');
+        say(4, 16_000, 'Open Spotify.', 'control_windows');
+        await until(() => outputs().length === answers + 1, 'the faster command');
+        pc.tabs.forEach(tab => { tab.focused = false; });
+        pc.tabs.push({ id: 'tab-new', title: 'Newer page', url: 'https://newer.example/', focused: true, elements: [] });
+        provider.runs[turns]!.finish('Nothing much.');
+        await until(() => provider.runs.length === turns + 2, 'the waiting request');
+        const run = provider.runs[turns + 1]!;
+        const read = () => pc.commands.filter(({ command }) => command === 'browser_snapshot').map(({ arguments: args }) => args.tabId);
+        const before = read().length;
+
+        const listed = await tool(run, 'pc_browser_tabs', {});
+        const { tabs, note } = listed.result as { tabs: { focused: boolean }[]; note: string };
+        expect(tabs.filter(tab => tab.focused)).toEqual([]);
+        expect(note).toContain(opened ? `This request was on tab ${opened}.` : 'ask him which tab he means');
+        const look = { goal: 'What does this page say?', surface: 'chrome', mode: 'observe' };
+        expect(await tool(run, 'browser_do', look)).toMatchObject({ outcome: 'refused' });
+        expect(read()).toHaveLength(before);
+        // A tab the request names is still read.
+        const named = opened ?? pc.tabs[0]!.id;
+        expect(await tool(run, 'browser_do', { ...look, tabId: named })).toMatchObject({ outcome: 'ok' });
+        expect(new Set(read().slice(before))).toEqual(new Set([named]));
+        provider.runs[turns + 1]!.finish('Spotify was opened meanwhile.');
+      });
+
     it.each([
       ['the quick control', 'lands', ['vscode', 'notepad']],
       ['PI', 'lands', ['vscode', 'notepad']],

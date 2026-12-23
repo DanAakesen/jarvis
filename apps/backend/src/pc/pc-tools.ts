@@ -124,6 +124,18 @@ function heldWindow(target: TurnTarget | undefined): PcWindowUse {
   return { ...(target.windowId ? { windowId: target.windowId } : {}), ...(document ? { document } : {}) };
 }
 
+// Once a later request has had the PC, the tab in front may be its choice: only this request's own tab stays focused.
+function withoutLaterFocus(listed: Record<string, unknown>): Record<string, unknown> {
+  const held = heldWindow(pcTurn.getStore()?.target).document;
+  const own = held && 'tabId' in held ? held.tabId : undefined;
+  return {
+    ...listed,
+    tabs: (listed.tabs as Record<string, unknown>[]).map(tab => ({ ...tab, focused: tab.focused === true && tab.id === own })),
+    note: 'A newer request has used the PC since this one, so the tab now in front is not shown. ' +
+      (own ? `This request was on tab ${own}.` : 'Use a tab or address Dan named, or ask him which tab he means.'),
+  };
+}
+
 function markActed(): void {
   const turn = pcTurn.getStore();
   if (turn) turn.acted = true;
@@ -774,7 +786,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             name: 'browser_tabs', arguments: offset === undefined ? {} : { offset },
           }, signal, request.log);
           if (!validBrowserTabs(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
-          return result;
+          // Asked after the listing: a newer request can take the PC while this one waits for it.
+          return isOvertaken() ? withoutLaterFocus(result) : result;
         },
       },
       {
