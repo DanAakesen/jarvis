@@ -57,7 +57,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     refuse:message=>sink.current.error(message)
   }),[]);
   useEffect(()=>{
-    voiceModels.bind(owner,api&&owner?()=>api.workspace<unknown>("voiceSettings",{fresh:true,version:3}):null);
+    voiceModels.bind(owner,api&&owner?()=>api.workspace<unknown>("voiceSettings",{fresh:true,version:3,press:true}):null);
     press.cancel();
     return ()=>voiceModels.bind(null,null);
   },[owner,api,press]);

@@ -79,7 +79,8 @@ export function workspaceRequest(operation, input={}) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid workspace input.");
   if(operation==="voiceSettings"){
     const keys=Object.keys(input);
-    if(keys.some(k=>k!=="fresh"&&k!=="version")||(Object.hasOwn(input,"fresh")&&typeof input.fresh!=="boolean")||
+    if(keys.some(k=>k!=="fresh"&&k!=="version"&&k!=="press")||(Object.hasOwn(input,"fresh")&&typeof input.fresh!=="boolean")||
+      (Object.hasOwn(input,"press")&&typeof input.press!=="boolean")||
       (Object.hasOwn(input,"version")&&![1,2,3,4].includes(input.version))){
       throw new Error("Invalid voice settings request.");
     }

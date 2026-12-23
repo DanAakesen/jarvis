@@ -64,7 +64,7 @@ export function ChatComposer({
   const busy = chat.turnBusy;
   // In a live call, Send and Enter are a message to that call: its own session, never a Chat turn, whatever the microphone does.
   const inVoice = chat.live && state.voice;
-  const voiceHint = chat.voiceStarting ? "Starting Voice…" : !inVoice ? "" : state.voiceSend === "sending" ? "Sending to Jarvis…" : state.voiceText === "connecting" ? "Voice is connecting. Typing opens when it is ready."
+  const voiceHint = !inVoice ? "" : state.voiceSend === "sending" ? "Sending to Jarvis…" : state.voiceText === "connecting" ? "Voice is connecting. Typing opens when it is ready."
     : state.voiceText === "reconnecting" ? "Voice is reconnecting. Your draft stays here." : state.voiceText === "waiting" ? refusals.waiting : state.voiceText === "briefing" ? refusals.briefing : state.micWait ? gateNotice : "";
   const voiceBlocked = inVoice && (state.voiceText !== "ready" || state.voiceSend === "sending");
   const [more, setMore] = useState(false);
@@ -189,14 +189,11 @@ export function ChatComposer({
   const picked=<input hidden ref={picker} type="file" multiple onChange={event=>{chat.attachments.add(Array.from(event.currentTarget.files??[]),pickerTicket.current);pickerTicket.current=undefined;event.currentTarget.value="";}}/>;
   // The Home message a follow-up is about. It is shown so the owner sees it, and nothing is sent with it until they send.
   const followUp=useSyncExternalStore(subscribeFollowUp,currentFollowUp);
-  const notices=<>
+  const draftControls=<>
       {followUp&&<div className="composer-files" aria-label="Home message for this follow-up"><span><ChatCircle size={14}/>{followUp.headline}<IconButton label="Remove the Home message" onClick={()=>forgetFollowUp()}><X size={12}/></IconButton></span></div>}
-      {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send">{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
-      {chat.attachments.error&&<p role="alert">{chat.attachments.error}</p>}
-      {chat.attachments.uploading&&<span role="status" className="jv-wait">Attaching files…</span>}
-      {voiceHint&&<span role="status" className="jv-wait">{voiceHint}</span>}
+      {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send" aria-busy={chat.attachments.uploading}>{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
       {chat.conflict && <div role="alert">Your draft changed on another device. <Button type="button" onClick={()=>chat.chooseDraft(false)}>Use other draft</Button><Button type="button" onClick={()=>chat.chooseDraft(true)}>Keep mine</Button><details><summary>Compare</summary><p>{chat.conflict.text}</p></details></div>}
-      {steer && <div className="composer-sync" role="status"><span>Jarvis is still answering. Enter and Send do not change that reply.</span>
+      {steer && <div className="composer-sync">
         <Button type="button" variant="quiet" onClick={steer}>Steer this reply</Button>
       </div>}
       {!!chat.kept.length&&<ul className="composer-kept" aria-label="Messages Jarvis did not confirm, oldest first">{chat.kept.map((request,index)=>{
@@ -211,9 +208,6 @@ export function ChatComposer({
           </span>
         </li>;
       })}</ul>}
-      {chat.error && <div className="composer-sync" role={state.voice?"alert":"status"}><span>{chat.error}</span>
-        {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
-      </div>}
   </>;
   // In the widget, a call away from its voice screen takes the composer's place until it ends (#2335).
   // Ending it from the bar gives the keyboard back to the composer that returns.
@@ -225,12 +219,12 @@ export function ChatComposer({
   },[state.voice,composer]);
   if(state.voice&&!inlineVoice&&!typeDuringCall)return <VoiceBar chat={chat} compact={bar} onOpen={onOpenVoice} onEnd={()=>{ended.current=true;dispatch({type:"voice",active:false});}}/>;
   if(camera)return <CameraCapture onClose={()=>setCamera(false)} onPhoto={file=>chat.attachments.add([file])}/>;
-  if(bar)return <ComposerBar bind={element=>{composer.current=element;}} text={text} busy={busy} live={chat.live} dictating={dictating} slot={slot} sendLabel={sendLabel}
+  if(bar)return <ComposerBar bind={element=>{composer.current=element;}} text={text} voiceStarting={chat.voiceStarting} busy={busy} live={chat.live} dictating={dictating} slot={slot} sendLabel={sendLabel}
     send={send} steer={steer ?? undefined} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
-    draft={value=>dispatch({type:"draft",text:value})} problem={chat.error||chat.attachments.error||""}/>;
-  return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} sendLabel={sendLabel}
+    draft={value=>dispatch({type:"draft",text:value})}/>;
+  return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} voiceStarting={chat.voiceStarting} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} sendLabel={sendLabel}
     more={open} setMore={setMenu} menuLabel={monitors?"Choose a screen":undefined} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={attachmentsFull}
     send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
     draft={value=>{onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>chat.attachments.add(files)} reduced={reduced}
-    inlineVoice={inlineVoice} voiceActive={state.voice} voiceBand={voiceBand} sendBlocked={voiceBlocked?(voiceHint||"Jarvis is confirming your last message."):undefined} placeholder={inlineVoice||state.voice?"Message Jarvis in Voice":undefined}><ShareStatus/>{picked}{notices}</ComposerDock>;
+    inlineVoice={inlineVoice} voiceActive={state.voice} voiceBand={voiceBand} sendBlocked={voiceBlocked?(voiceHint||"Jarvis is confirming your last message."):undefined} placeholder={inlineVoice||state.voice?"Message Jarvis in Voice":undefined}><ShareStatus/>{picked}{draftControls}</ComposerDock>;
 }

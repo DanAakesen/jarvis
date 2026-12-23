@@ -264,23 +264,23 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
     });
   }
 
-  const working=()=>wc.executeJavaScript("[...document.querySelectorAll('.jv-dock [role=status]')].some(e=>e.offsetParent&&e.textContent.includes('Starting Voice'))");
-  await step("a press that fails after Dan left says so, and every press shows that it is working",async()=>{
+  const working=()=>wc.executeJavaScript("!!document.querySelector('.jv-dock[aria-busy=true]') && !document.body.innerText.includes('Starting Voice')");
+  await step("a press that fails after Dan left says so, and startup is quiet",async()=>{
     await rail("Chat");
     const starts=live.starts,index=await pickFirst();
     server.slow=1500;server.down=true;
     const unchecked=alerts=>alerts.some(t=>/Could not check .*Voice model/.test(t));
     await pressVoice();
-    await expect("the press shows it is starting",working,v=>v===true,1200);
+    await expect("the press is busy without a startup notice",working,v=>v===true,1200);
     await rail("Notes");
     await sleep(1800);
     await is("no call started, and the picked camera is still shown with Stop sharing",{s:await cap(),starts:live.starts-starts},v=>v.s.preview===index&&v.s.stop&&v.starts===0&&!v.s.bar&&v.s.sending===null);
     await rail("Chat");
     await is("back on Chat the reason is shown and nothing is captured again",{alerts:await p("alert"),s:await cap(),working:await working()},v=>unchecked(v.alerts)&&v.s.captures.length===index+1&&!v.working);
-    // The same failure again must still look like a press: the old message goes, the progress shows, the message returns.
+    // The same failure again must still look like a press: the old message goes, the busy state changes, the message returns.
     await pressVoice();
     await sleep(300);
-    await is("a new press replaces the old message with progress",{alerts:await p("alert"),working:await working()},v=>v.working&&!unchecked(v.alerts));
+    await is("a new press clears the old notification without startup text",{alerts:await p("alert"),working:await working()},v=>v.working&&!unchecked(v.alerts));
     await expect("then says again that nothing started",async()=>p("alert"),unchecked,4000);
     await is("and the progress is gone",await working(),v=>v===false);
     server.slow=0;server.down=false;
@@ -311,7 +311,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
       const nothing=v=>v.starts===0&&v.prepare===0&&v.mic===0&&v.realtime===0&&v.s.captures.length===captured&&!v.s.bar&&!v.working;
       server.slow=1500;
       await pressVoice();
-      await expect("the press shows it is starting",working,v=>v===true,1200);
+      await expect("the press is busy without a startup notice",working,v=>v===true,1200);
       wc.send("owner:media-stop");
       server.slow=0;
       await sleep(again.startsWith("after")?2300:300);

@@ -119,7 +119,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     const owner = await current();
     if (!owner) throw new Error("Sign in to Jarvis to load your data.");
     const read=method==="GET"||path==="/health/query";
-    return request(owner.token, method, path, body, headers, allowed, stream, signal, read&&alone?"alone":read);
+    return request(owner.token, method, path, body, headers, allowed, stream, signal, alone==="direct"?false:read&&alone?"alone":read);
   }
   async function signIn(openBrowser,received) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error("Windows credential storage is unavailable.");
@@ -451,7 +451,9 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     try{
       if(operation==="preferences") await preferences.retry();
       // The Home reads run alone: a 429 is not retried here and does not start the shared slow-down, so the store alone decides when to read again.
-      response=await ownerRequest(method,path,body,headers,refusable ?? (expectedConflict ? (operation==="saveVoiceSettings" ? [409,422] : [409]) : []),false,undefined,operation.startsWith("homeBriefing"));
+      // A Voice press gives its settings read 2.5 s, so that read is sent at once and never waits behind page reads or their slow-down.
+      const lane=operation==="voiceSettings"&&input?.press ? "direct" : operation.startsWith("homeBriefing");
+      response=await ownerRequest(method,path,body,headers,refusable ?? (expectedConflict ? (operation==="saveVoiceSettings" ? [409,422] : [409]) : []),false,undefined,lane);
     }catch(error){
       if(remember&&/could not reach the server|could not confirm the change/.test(error.message)){
         const copy=await cache.load(owner.token,path);
