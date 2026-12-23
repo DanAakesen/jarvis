@@ -87,15 +87,38 @@ export const followUpWindowMs = 2 * 60_000;
 /** A PI turn on Dan's PC, and the turn its PC tools write what they are on to. */
 type PiPcRun = { readonly sessionId: string; readonly clientId: string; readonly pcTurn: PcTurn };
 
-// A window and its tab or document are only ever carried or replaced together. A `PcTurn.used` replaces both, even when empty;
-// only an unset one, when no PC tool ran, leaves the earlier window standing.
-const controlOf = (sessionId: string, clientId: string, at: number, used: PcWindowUse | undefined) =>
-  ({ sessionId, clientId, at, ...(used?.windowId ? { window: used } : {}) });
+/** The window, with its tab or document, that a follow-up's PC input is held to, and since when. */
+type HeldWindow = { readonly use: PcWindowUse & { readonly windowId: string }; readonly at: number };
+/** `referredAt`: when Dan last had something done or was asked to clarify, which makes his next words a follow-up. */
+type LastControl = {
+  readonly sessionId: string;
+  readonly clientId: string;
+  readonly referredAt?: number;
+  readonly window?: HeldWindow;
+};
+
+const controlOf = (
+  sessionId: string, clientId: string, referredAt: number | undefined, window: HeldWindow | undefined,
+): LastControl | undefined => referredAt === undefined && !window ? undefined
+  : { sessionId, clientId, ...(referredAt === undefined ? {} : { referredAt }), ...(window ? { window } : {}) };
+
+// `use` is what the latest PC call left the request on, unset when none ran; a window and its tab or document are only
+// ever replaced together. Only confirmed input or another window, tab or document renews the time, so refusals, looking
+// and unrelated requests never keep an old window held for longer.
+function heldAfter(
+  previous: HeldWindow | undefined, use: PcWindowUse | undefined, acted: boolean, now: number,
+): HeldWindow | undefined {
+  if (!use) return previous;
+  const { windowId, document } = use;
+  if (!windowId) return undefined;
+  if (!acted && previous?.use.windowId === windowId &&
+      JSON.stringify(previous.use.document) === JSON.stringify(document)) return previous;
+  return { use: { windowId, ...(document ? { document } : {}) }, at: now };
+}
 
 /** What a follow-up's PC input is held to, whether PI or the direct control performs it. */
-const heldTo = (previous: ReturnType<typeof controlOf> | undefined): PcTurn | undefined =>
-  previous?.window?.windowId
-    ? { target: { ...previous.window, windowId: previous.window.windowId, carried: true } } : undefined;
+const heldTo = (previous: LastControl | undefined): PcTurn | undefined =>
+  previous?.window ? { target: { ...previous.window.use, carried: true } } : undefined;
 
 export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor {
   const { app, request: ownerRequest, log, clock, language, ownerId, piTurns } = host;
@@ -106,20 +129,26 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   // The control call of an utterance that was handed to PI, by utterance: that one call may go on as `ask_jarvis`.
   const handOffTurns = new Map<string, string>();
   // What Dan last had done on his PC, or was asked to clarify, whichever tool did it: what "No, the other one" refers to.
-  let lastControl: ReturnType<typeof controlOf> | undefined;
+  let lastControl: LastControl | undefined;
   // The newest PI turn on his PC, whose tools may already have moved on while it runs.
   let runningPi: PiPcRun | undefined;
   // UI navigation keeps no such ledger: repeating it within its own utterance is allowed, and only a competing tool kind is refused.
 
-  const rememberControl = (next: typeof lastControl): void => {
+  const rememberControl = (next: LastControl | undefined): void => {
     lastControl = next;
     runningPi = undefined;
   };
-  const previousControl = (sessionId: string, clientId: string): typeof lastControl => {
-    const running = runningPi?.sessionId === sessionId && runningPi.clientId === clientId ? runningPi.pcTurn.used : undefined;
-    if (running) return controlOf(sessionId, clientId, clock.now(), running);
-    return lastControl && lastControl.sessionId === sessionId && lastControl.clientId === clientId &&
-      clock.now() - lastControl.at <= followUpWindowMs ? lastControl : undefined;
+  const previousControl = (sessionId: string, clientId: string): LastControl | undefined => {
+    const now = clock.now();
+    const last = lastControl?.sessionId === sessionId && lastControl.clientId === clientId ? lastControl : undefined;
+    const running = runningPi?.sessionId === sessionId && runningPi.clientId === clientId ? runningPi.pcTurn : undefined;
+    // A PI turn still at work: its latest window is where Dan's correction belongs.
+    if (running?.used) {
+      return controlOf(sessionId, clientId, now, heldAfter(last?.window, running.used, running.acted === true, now));
+    }
+    const fresh = (at: number | undefined): boolean => at !== undefined && now - at <= followUpWindowMs;
+    return controlOf(sessionId, clientId, fresh(last?.referredAt) ? last!.referredAt : undefined,
+      fresh(last?.window?.at) ? last!.window : undefined);
   };
 
   const navigateUi = async (run: VoiceToolRun): Promise<Outcome> => {
@@ -218,7 +247,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         turnLedger: app.windowsAppTurnLedger,
         ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
         ...(request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
-        ...(previous ? { followUp: true as const } : {}),
+        ...(previous?.referredAt !== undefined ? { followUp: true as const } : {}),
       };
       const used: PcWindowUse = {};
       const { reflexClassifier } = app;
@@ -234,10 +263,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       );
       const held = heldTo(previous);
       const fastPath = await pcUsedWindow.run(used, () => held ? pcTurnScope.run(held, start) : start());
-      const proved = held?.used ?? (used.windowId ? used : undefined);
+      const now = clock.now();
+      const window = heldAfter(previous?.window, held?.used ?? (used.windowId ? used : undefined), held?.acted === true, now);
+      const changed = window !== previous?.window;
       if (!run.isCurrent()) {
         // Dan talking over the result does not undo what the PC already did.
-        if (proved) rememberControl(controlOf(request.sessionId, clientId, clock.now(), proved));
+        if (changed) rememberControl(controlOf(request.sessionId, clientId, now, window));
         timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
         return abandoned;
       }
@@ -272,12 +303,19 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       windowsRun.state = 'settled';
       windowsRun.uncertain = uncertainEffect;
       windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
-      if (uncertainEffect || request.windowsOrigin.held?.() === false) {
+      if (request.windowsOrigin.held?.() === false) {
         rememberControl(undefined);
-      } else if (fastPath?.terminalStatus === 'completed' || (fastPath?.terminalStatus === 'ambiguous' && fastPath.reply)) {
-        rememberControl(controlOf(request.sessionId, clientId, clock.now(), proved ?? previous?.window));
-      } else if (proved) {
-        rememberControl(controlOf(request.sessionId, clientId, clock.now(), proved));
+      } else if (uncertainEffect) {
+        // Nothing to follow up on, but input still belongs only where it may already have gone.
+        rememberControl(controlOf(request.sessionId, clientId, undefined, window));
+      } else if (fastPath?.terminalStatus === 'completed') {
+        rememberControl(controlOf(request.sessionId, clientId, now, window));
+      } else if (fastPath?.terminalStatus === 'ambiguous' && fastPath.reply) {
+        // Jarvis asked Dan which he meant, so the window waits for his answer.
+        rememberControl(controlOf(request.sessionId, clientId, now, window && { use: window.use, at: now }));
+      } else if (changed) {
+        const referredAt = (held?.acted ? undefined : previous?.referredAt) ?? (window ? now : undefined);
+        rememberControl(controlOf(request.sessionId, clientId, referredAt, window));
       }
       return output({
         ok: fastPath?.terminalStatus === 'completed',
@@ -406,6 +444,15 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         lastControl = previous;
         runningPi = pcRun;
       }
+      // PI's turn is what the next follow-up refers to, unless a later request has taken its place.
+      const settlePcTurn = (answered: boolean): void => {
+        if (!pcRun || runningPi !== pcRun) return;
+        if (windowsOrigin?.held?.() === false) return rememberControl(undefined);
+        const now = clock.now();
+        // A failed turn is nothing to follow up on, but input still belongs where it was held or has already gone.
+        rememberControl(controlOf(pcRun.sessionId, pcRun.clientId, answered ? now : undefined,
+          heldAfter(previous?.window, pcTurn.used, pcTurn.acted === true, now)));
+      };
       const result = await piTurns.run({
         ...(handedVisual ? { visualContext: handedVisual } : {}),
         // A control call can be made mid-sentence; what Dan has said since belongs to the request PI is given.
@@ -430,16 +477,11 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(windowsOrigin ? { pcTurn } : {}),
         startedAt,
       }).catch((error: unknown) => {
-        // PI may have acted before it failed, so the earlier action is no longer what a follow-up refers to.
-        if (pcRun && runningPi === pcRun) rememberControl(undefined);
+        settlePcTurn(false);
         throw error;
       });
-      // PI's turn is what the next follow-up refers to, unless a later request has taken its place.
-      if (pcRun && runningPi === pcRun) {
-        if (result.outcome !== 'ok' || windowsOrigin?.held?.() === false) rememberControl(undefined);
-        // Dan can correct whatever PI just did or asked, even when no window stays pinned.
-        else rememberControl(controlOf(pcRun.sessionId, pcRun.clientId, clock.now(), pcRun.pcTurn.used ?? previous?.window));
-      }
+      // Dan can correct whatever PI just did or asked, even when no window stays pinned.
+      settlePcTurn(result.outcome === 'ok');
       let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
       if (draftCommitToken) {
         draftCommitSettled = true;

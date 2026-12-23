@@ -76,7 +76,8 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 /** A live turn's own window. Its owner holds it, so it lasts exactly as long as the turn, however many others run. */
 // `used`: what the turn's latest PC call leaves it on. Unset without a PC call, empty when nothing holds it.
 // Pending, refused or failed input and a refused open keep the held window, so a refusal never reads as a release.
-export type PcTurn = { target?: TurnTarget; used?: PcWindowUse };
+// `acted`: the PC confirmed input or an open in the turn, which is what renews a window carried to a follow-up.
+export type PcTurn = { target?: TurnTarget; used?: PcWindowUse; acted?: true };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
 /** Where a direct control call records the window its PC action used. */
 export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
@@ -90,6 +91,11 @@ function heldWindow(target: TurnTarget | undefined): PcWindowUse {
   if (!target || 'unnamed' in target) return {};
   if ('unconfirmed' in target) return { ...target.held };
   return { windowId: target.windowId, ...(target.document ? { document: target.document } : {}) };
+}
+
+function markActed(): void {
+  const turn = pcTurn.getStore();
+  if (turn) turn.acted = true;
 }
 
 // Writes into the same object, so the PC call that started last still has the last word.
@@ -509,6 +515,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       const opened = openedTarget(result);
       targets.set(opened);
       recordUse(use, heldWindow(opened));
+      markActed();
       const used = pcUsedWindow.getStore();
       if (used && isWindowId(result.windowId)) {
         used.windowId = result.windowId;
@@ -819,8 +826,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             const kept = heldWindow(targets.get());
             recordUse(use, kept);
             if (kept.windowId) recordUse(pcUsedWindow.getStore(), kept);
+            if (guarded.sent()) markActed();
             throw error;
           }
+          if (guarded.sent()) markActed();
           const usedWindow = guarded.usedWindow();
           if (usedWindow) {
             const document = await guarded.usedDocument(signal);
@@ -979,6 +988,7 @@ function guardedPcActBridge(
   usedWindow: () => string | undefined;
   usedDocument: (signal: AbortSignal) => Promise<PcDocument | undefined>;
   boundTab: () => PcDocument | undefined;
+  sent: () => boolean;
 } {
   // Proof between steps needs window ids. An older PC app has none, so it keeps the application check alone.
   const strict = () => pc.namesWindows();
@@ -1055,6 +1065,7 @@ function guardedPcActBridge(
   };
   return {
     usedWindow: () => windowId,
+    sent: () => sent !== undefined,
     boundTab: () => !expected || sent ? tabDocument() : undefined,
     usedDocument: async (signal) => {
       if (expected && !sent) return expected;

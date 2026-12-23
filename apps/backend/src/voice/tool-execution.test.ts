@@ -314,7 +314,7 @@ describe('Voice tool execution boundary', () => {
     expect(fx.piRuns).toHaveLength(0);
   });
 
-  it('pins a handed-off follow-up to the window the earlier command used, and only while PI confirms it', async () => {
+  it('pins a handed-off follow-up to the window the earlier command used, and keeps that pin when PI fails', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     let piOutcome: PiVoiceTurnResult = okTurn;
     fx.host.piTurns.run = async (turn) => {
@@ -342,7 +342,7 @@ describe('Voice tool execution boundary', () => {
     expect(await speak({ terminalStatus: 'rejected' })).toBe(false);
 
     const held = { windowId: 'w-1', carried: true };
-    expect(fx.piRuns.map((turn) => turn.pcTurn?.target)).toEqual([held, held, held, undefined]);
+    expect(fx.piRuns.map((turn) => turn.pcTurn?.target)).toEqual([held, held, held, held]);
   });
 
   /** Speaks to either tool in one Voice session, with a PI whose PC tools write to the turn as the real ones do. */
@@ -476,7 +476,7 @@ describe('Voice tool execution boundary', () => {
     await say.ask((pc) => { pc.used = { windowId: 'calculator' }; return okTurn; });
     await say.ask();
     expect(held()).toEqual({ windowId: 'calculator', carried: true });
-    // Empty, as a refused pc_act leaves it: neither stays, although the turn's target still names them.
+    // Empty, as a close or a stopped pc_open leaves it: neither stays, although the turn's target still names them.
     await say.ask((pc) => {
       expect(pc.target).toEqual({ windowId: 'calculator', carried: true });
       pc.used = {};
@@ -489,8 +489,8 @@ describe('Voice tool execution boundary', () => {
   it('forgets the window when a quick control command\'s PC call proves none, but not before handing it to PI', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     const say = conversation(fx);
-    // As a refused pc_act inside the quick control leaves the turn it was held by.
-    const refused = async (outcome: Record<string, unknown>) => {
+    // As a stopped open inside the quick control leaves the turn it was held by.
+    const unproven = async (outcome: Record<string, unknown>) => {
       vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
         pcTurn.getStore()!.used = {};
         return outcome as never;
@@ -500,15 +500,59 @@ describe('Voice tool execution boundary', () => {
 
     await say.control(completed, 'notepad');
     // The same words go on to PI, still held.
-    await refused(missing);
+    await unproven(missing);
     await say.control(completed, 'notepad');
-    await refused({ terminalStatus: 'refused', reply: 'Not in front.' });
+    await unproven({ terminalStatus: 'refused', reply: 'Not in front.' });
     expect(await say.control(correction)).toBe(true);
 
     expect(say.windows).toEqual(['notepad', undefined]);
   });
 
-  it('forgets the window when access is revoked or PI fails, and never gives it to another computer or session', async () => {
+  it('holds a window for two minutes from its last confirmed input, not from refusals or turns without any', async () => {
+    let now = 0;
+    const fx = fixture({ voiceScope: 'windows' });
+    fx.host.clock = { now: () => now } as VoiceToolHost['clock'];
+    const say = conversation(fx);
+    const notepad = { windowId: 'notepad', document: { title: 'notepad' } };
+    const failed: PiVoiceTurnResult = { ...okTurn, outcome: 'failed' };
+    // As pc_act leaves the turn: a stopped call keeps the held window, and only confirmed input marks it acted.
+    const stopped = (result = okTurn) => (pc: NonNullable<PiVoiceTurn['pcTurn']>) => {
+      pc.used = { ...notepad };
+      return result;
+    };
+    const typed = (result = okTurn) => (pc: NonNullable<PiVoiceTurn['pcTurn']>) => {
+      pc.acted = true;
+      return stopped(result)(pc);
+    };
+
+    await say.control(completed, 'notepad');
+    now = 50_000;
+    vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
+      pcTurn.getStore()!.used = { ...notepad };
+      return { terminalStatus: 'refused', reply: 'Not in front.' } as never;
+    });
+    await say.say(VOICE_TOOL_CONTROL_WINDOWS, {}).done;
+    await say.ask(stopped());
+    await say.ask(stopped(failed));
+    now = 100_000;
+    await say.ask();
+    now = followUpWindowMs + 1;
+    await say.ask();
+
+    // Confirmed input renews it, even in a turn that then failed.
+    await say.control(completed, 'notepad');
+    now += 100_000;
+    await say.ask(typed(failed));
+    now += 100_000;
+    await say.ask();
+    // An unconfirmed command leaves what it may have typed held.
+    await say.control({ terminalStatus: 'unverified' });
+    await say.ask();
+
+    expect(say.windows).toEqual(['notepad', 'notepad', 'notepad', undefined, 'notepad', 'notepad', 'notepad']);
+  });
+
+  it('forgets the window when access is revoked, keeps it held after PI fails, and never gives it to another computer or session', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     const say = conversation(fx);
     const revoked = { appId: 'windows-app', clientId: 'pc-1', held: () => false } as unknown as WindowsTurnOrigin;
@@ -526,7 +570,7 @@ describe('Voice tool execution boundary', () => {
     await say.ask(() => ({ ...okTurn, outcome: 'failed' }));
     expect(await say.control(correction)).toBe(false);
 
-    expect(say.windows).toEqual([undefined, undefined, undefined, undefined, undefined, 'notepad', undefined]);
+    expect(say.windows).toEqual([undefined, undefined, undefined, undefined, undefined, 'notepad', 'notepad']);
   });
 
   it('follows the window a running PI turn reached, and lets no older turn replace what came after it', async () => {
