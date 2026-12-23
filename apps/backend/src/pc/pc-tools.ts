@@ -61,7 +61,8 @@ const maxTurnTargets = 100;
 // `carried`: the window an earlier request used, which a follow-up is held to.
 type TurnTarget =
   | { windowId: string; document?: PcDocument; carried?: true }
-  | { unconfirmed: true }
+  // `held`: what the turn was on before this open, which it stays on until the open is confirmed.
+  | { unconfirmed: true; held?: PcWindowUse }
   | { unnamed: true };
 /**
  * The Chrome tab, or else the app document by its title, that pc_act worked in. One window shows many of them.
@@ -73,7 +74,8 @@ export type PcWindowUse = { windowId?: string; document?: PcDocument };
 const documentTitle = (title: string): string => title.replace(/^[\s*●]+/u, '');
 const forgottenOpen = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
 /** A live turn's own window. Its owner holds it, so it lasts exactly as long as the turn, however many others run. */
-// `used`: what the turn's latest PC call proves it was on. Unset without such a call, empty when it proves nothing.
+// `used`: what the turn's latest PC call leaves it on. Unset without a PC call, empty when nothing holds it.
+// Pending, refused or failed input keeps the held window, so a refusal never reads as a release.
 export type PcTurn = { target?: TurnTarget; used?: PcWindowUse };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
 /** Where a direct control call records the window its PC action used. */
@@ -82,6 +84,20 @@ export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
 export function startPcUse(): void {
   const turn = pcTurn.getStore();
   if (turn) turn.used = {};
+}
+
+function heldWindow(target: TurnTarget | undefined): PcWindowUse {
+  if (!target || 'unnamed' in target) return {};
+  if ('unconfirmed' in target) return { ...target.held };
+  return { windowId: target.windowId, ...(target.document ? { document: target.document } : {}) };
+}
+
+// Writes into the same object, so the PC call that started last still has the last word.
+function recordUse(use: PcWindowUse | undefined, next: PcWindowUse): void {
+  if (!use) return;
+  delete use.windowId;
+  delete use.document;
+  Object.assign(use, next);
 }
 
 const clipboardSecretAssignment =
@@ -453,16 +469,29 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     },
   });
   const targets = createTurnTargets();
+  const holdUse = (): PcWindowUse | undefined => {
+    const use = pcTurn.getStore()?.used;
+    if (use) recordUse(use, heldWindow(targets.get()));
+    return use;
+  };
   const open = async (
     input: unknown, signal: AbortSignal, logger: PcTimingLogger,
     accepts: (result: Record<string, unknown>) => boolean = () => true,
   ) => {
+    const use = holdUse();
+    const held = use ? { ...use } : undefined;
     // Until this open is confirmed, follow-on input must not fall back to whatever is in front.
-    targets.set({ unconfirmed: true });
+    targets.set({ unconfirmed: true, ...(held ? { held } : {}) });
     const result = await runPcOpen(pc, input, signal, logger);
     // Another app than the caller asked for never becomes the target of follow-on input.
     if (accepts(result)) {
-      targets.set(openedTarget(result));
+      const opened = openedTarget(result);
+      if ('unconfirmed' in opened) {
+        targets.set({ ...opened, ...(held ? { held } : {}) });
+      } else {
+        targets.set(opened);
+        recordUse(use, heldWindow(opened));
+      }
       const used = pcUsedWindow.getStore();
       if (used && isWindowId(result.windowId)) {
         used.windowId = result.windowId;
@@ -493,12 +522,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           additionalProperties: false,
         },
         sensitive: true,
-        execute: async (input, request, signal) => {
-          const use = pcTurn.getStore()?.used;
-          const result = await open(input, signal, request.log);
-          if (use && isWindowId(result.windowId)) use.windowId = result.windowId;
-          return result;
-        },
+        execute: (input, request, signal) => open(input, signal, request.log),
       },
       {
         name: 'pc_close',
@@ -529,7 +553,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         description: 'Return the title of the active window on Dan’s PC. Use when Dan asks which window or app is in front on his PC.',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         execute: async (_input, request, signal) => {
-          const use = pcTurn.getStore()?.used;
+          const use = holdUse();
+          // Looking never moves the turn off a held window.
+          const held = use ? { ...use } : {};
           const tabs: { id: string; url: string; alone: boolean }[] = [];
           const read = () => readWindowsObservation(pc, 'uia_snapshot', signal, request.log, undefined,
             use ? (tab) => { tabs.push(tab); } : undefined);
@@ -538,7 +564,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const after = await read();
           if (after.application !== before.application || typeof result.title !== 'string')
             throw new ToolRefusal('The foreground Windows application cannot be verified.');
-          if (use && isWindowId(result.windowId)) {
+          if (use && isWindowId(result.windowId) &&
+              (!held.windowId || (held.windowId === result.windowId && !held.document))) {
             const [first, last] = tabs;
             if (after.application !== 'chrome') {
               Object.assign(use, { windowId: result.windowId, document: { title: documentTitle(result.title) } });
@@ -696,7 +723,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         reflexSafe: true,
         sensitive: true,
         execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
-          const use = pcTurn.getStore()?.used;
+          const use = holdUse();
           const target = targets.get();
           const unnamed = target !== undefined && 'unnamed' in target;
           // An app that names windows shows it in this read, before anything is typed.
@@ -770,8 +797,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
           } catch (error) {
-            // A retry must not move on to whatever tab is showing by then.
+            // A retry or a follow-up must not move on to whatever tab is showing by then.
             keepTarget(guarded.boundTab());
+            const kept = heldWindow(targets.get());
+            recordUse(use, kept);
+            if (kept.windowId) recordUse(pcUsedWindow.getStore(), kept);
             throw error;
           }
           const usedWindow = guarded.usedWindow();
@@ -795,8 +825,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           additionalProperties: false,
         },
         sensitive: true,
-        execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) =>
-          runCodexPrompt(pc, open, input, request, signal, options),
+        execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
+          holdUse();
+          return runCodexPrompt(pc, open, input, request, signal, options);
+        },
       }] : []),
     ] as BackendModule['tools']).map(bound),
     registerRoutes: async (app) => {

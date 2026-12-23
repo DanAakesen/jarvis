@@ -783,10 +783,8 @@ describe('a pc_act run keeps to the window it started in', () => {
     const calculator = randomUUID();
     Object.assign(pc.front, { application: 'Calculator', title: 'Calculator', windowId: calculator });
     await use('pc_active_window');
-    expect(turn.used).toEqual({ windowId: calculator, document: { title: 'Calculator' } });
-
-    await rejection(use('pc_act', { goal: 'Click the note' }));
-    expect(turn.used).toEqual({});
+    // Looking does not move the turn off the window it typed in.
+    expect(turn.used).toEqual({ windowId: notes, document: { title: 'Notes' } });
 
     await use('pc_open', { target: 'window', value: 'Calculator' });
     expect(turn.used).toEqual({ windowId: calculator });
@@ -836,7 +834,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   it.each<[string, ('type' | 'click' | 'done')[], boolean]>([
     ['the prompt was sent', ['type', 'click', 'done'], true],
     ['it was only typed', ['type', 'done'], false],
-  ])('records the Codex window only when %s', async (_case, operations, sent) => {
+  ])('records the Codex window it is held to when %s', async (_case, operations, sent) => {
     const pc = scripted(...operations);
     const windowId = randomUUID();
     Object.assign(pc.front, { application: 'Codex', title: 'Codex', windowId });
@@ -846,7 +844,75 @@ describe('a pc_act run keeps to the window it started in', () => {
 
     if (sent) await prompting;
     else await rejection(prompting);
-    expect(turn.used).toEqual(sent ? { windowId, document: { title: 'Codex' } } : {});
+    expect(turn.used).toEqual(sent ? { windowId, document: { title: 'Codex' } } : { windowId });
+  });
+
+  /** A follow-up held to tab A, while tab B of the same Chrome window is in front. */
+  const heldToTabA = async () => {
+    const pc = scripted('click', 'done', 'click', 'done');
+    const windowId = randomUUID();
+    Object.assign(pc.front, { application: 'chrome', windowId });
+    await pc.named();
+    const held = { windowId, document: { tabId: 'tab-1', url: 'https://example.com/' } };
+    pc.front.tabs = ['tab-2'];
+    const turn: PcTurn = { target: { ...held, carried: true } };
+    const use = (name: string, input?: unknown) => pcTurn.run(turn, () => pc.call(name, input));
+    const act = () => use('pc_act', { goal: 'Click the note' });
+    return { pc, windowId, held, turn, use, act };
+  };
+
+  it('stays on the held tab through refusals and looking, and types again once it is back', async () => {
+    const { pc, held, turn, use, act } = await heldToTabA();
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect((await rejection(act())).message).toContain('another tab or document');
+      expect(turn.used).toEqual(held);
+      await use('pc_active_window');
+      expect(turn.used).toEqual(held);
+    }
+    expect(pc.inputs()).toBe(0);
+
+    pc.front.tabs = ['tab-1'];
+    expect(await act()).toMatchObject({ status: 'completed' });
+    expect(turn.used).toEqual(held);
+    expect(pc.inputs()).toBe(1);
+  });
+
+  it('reports the held tab while input is still pending', async () => {
+    const { turn, act, held } = await heldToTabA();
+
+    const acting = rejection(act());
+    expect(turn.used).toEqual(held);
+    await acting;
+  });
+
+  it('keeps the held tab when an open fails, and moves only when Dan names another window', async () => {
+    const { pc, windowId, held, turn, use, act } = await heldToTabA();
+
+    await rejection(use('pc_open', { target: 'file', value: '..\\outside' }));
+    expect(turn.used).toEqual(held);
+    await rejection(act());
+    expect(turn.used).toEqual(held);
+    expect(pc.inputs()).toBe(0);
+
+    await use('pc_open', { target: 'window', value: 'Chrome' });
+    expect(turn.used).toEqual({ windowId });
+    expect(await act()).toMatchObject({ status: 'completed' });
+    expect(turn.used).toEqual({ windowId, document: { tabId: 'tab-2', url: 'https://example.com/' } });
+    expect(pc.inputs()).toBe(1);
+  });
+
+  it('keeps a direct call on the tab its refused run started on', async () => {
+    const pc = scripted('click', 'done');
+    const windowId = randomUUID();
+    Object.assign(pc.front, { application: 'chrome', windowId });
+    await pc.named();
+    pc.after.decide = () => { pc.front.tabs = ['tab-2']; };
+    const used: PcWindowUse = {};
+
+    await rejection(pcUsedWindow.run(used, pc.run));
+    expect(used).toEqual({ windowId, document: { tabId: 'tab-1', url: 'https://example.com/' } });
+    expect(pc.inputs()).toBe(0);
   });
 
   it('reports the window it worked in, for the next follow-up', async () => {
