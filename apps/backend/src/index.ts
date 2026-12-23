@@ -2,6 +2,7 @@ import sql from 'mssql';
 import { FactorySandboxPool } from './factory/sandbox-pool.js';
 import { createBackendLogAuthorizationProbe } from './operations/backend-log-authorization.js';
 import { handleIssueLabel } from './factory/issue-label.js';
+import { createFactoryLabelColourProjection } from './factory/label-colours.js';
 import { randomUUID } from 'node:crypto';
 import { DefaultAzureCredential } from '@azure/identity';
 import { QueueServiceClient } from '@azure/storage-queue';
@@ -1772,6 +1773,17 @@ try {
       onError: (error) => logger.warn(safeErrorFields(error), 'calendar.work_mirror_backfill_failed'),
     })
     : undefined;
+  const factoryLabelColours = githubIssueClient && settingsStore
+    ? createFactoryLabelColourProjection({
+      github: githubIssueClient,
+      readAppearance: async () => (await readSettings(settingsStore)).appearance,
+      report: ({ results, failure }) => {
+        const incomplete = failure !== undefined ||
+          Object.values(results ?? {}).some(result => result === 'missing' || result === 'failed');
+        logger[incomplete ? 'warn' : 'info']({ ...(failure ? { failure } : { results }) }, 'factory.label_colours');
+      },
+    })
+    : undefined;
   const foundryCapabilityStatus = async (
     configured: boolean,
     capability: 'chat' | 'realtime' | 'embeddings',
@@ -2223,6 +2235,7 @@ try {
         workMirrorRunner.trigger();
       },
     } : {}),
+    ...(factoryLabelColours ? { onFactoryColoursChanged: () => { void factoryLabelColours(); } } : {}),
     ...(credentialStatusStore ? { credentialStatusStore } : {}),
     ...(credentialStatusStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName ? {
       renewCodexCredential: () => runCodexRenewalOnce(

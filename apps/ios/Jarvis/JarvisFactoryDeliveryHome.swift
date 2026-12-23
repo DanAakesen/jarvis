@@ -3,8 +3,8 @@ import JarvisCore
 import SwiftUI
 
 /// The delivery summary that Home and the Delivery widgets share (#2688): the overview of up to three projects, read
-/// through the cache the Factory page uses. The backend reconciles GitHub itself, so this is one read per project and
-/// never a second source.
+/// through the cache the Factory page uses, with each project's board for the test labels. The backend reconciles
+/// GitHub itself, so these are reads of one source and never a second one.
 enum FactoryDeliveryLoader {
     static func load(client: JarvisFactoryClient, now: Date = Date(), force: Bool = false) async throws -> JarvisDeliveryLoad {
         try await FactoryDeliveryReader.load(
@@ -19,6 +19,12 @@ enum FactoryDeliveryLoader {
                 let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
                     .factory, scope: "overview:\(projectID)"
                 ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
+                return await repository.resolve(force: force)
+            },
+            board: { (projectID: String) async -> JarvisResolved<FactoryBoard> in
+                let repository: JarvisRepository<FactoryBoard> = await JarvisAppCache.repository(
+                    .factory, scope: projectID
+                ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
                 return await repository.resolve(force: force)
             }
         )
@@ -100,8 +106,8 @@ struct HomeDeliveryUpdates: ViewModifier {
     }
 }
 
-/// The Home card for the delivery overview: the four counts and the one piece of work that needs Dan, else the first
-/// one that is working. It reads only; tapping hands over to the caller, which opens the Factory Floor.
+/// The Home card for the delivery overview: the counts and the one piece of work that needs Dan, else the first one
+/// that is working. It reads only; tapping hands over to the caller, which opens the Factory Floor.
 struct FactoryDeliveryHomeCard: View {
     @ObservedObject var model: FactoryDeliveryHomeModel
     var language: JarvisAppLanguage = .default
@@ -133,11 +139,12 @@ struct FactoryDeliveryHomeCard: View {
     @ViewBuilder
     private func summary(_ data: JarvisDeliveryWidgetData, isStale: Bool) -> some View {
         FactoryDeliveryCounts(
-            needsDan: data.needsDan, working: data.working, queued: data.queued, done: data.done, wraps: true
+            needsDan: data.needsDan, tests: data.tests ?? 0, working: data.working, queued: data.queued,
+            done: data.done, wraps: true
         )
         if let item = data.items.first {
             attention(item)
-        } else if !isStale && data.needsDan == 0 {
+        } else if !isStale && data.needsYouTotal == 0 {
             quiet("Nothing needs you.")
         }
         if isStale { freshness(data) }
@@ -145,7 +152,9 @@ struct FactoryDeliveryHomeCard: View {
 
     private func attention(_ item: JarvisDeliveryWidgetData.Item) -> some View {
         let palette = design.palette
+        let factory = JarvisPalette.shared.factoryColors
         let needsDan = item.tone == .needsDan
+        let isTest = item.tone == .test
         return VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
             Text("#\(item.id) \(item.title)")
                 .font(JarvisFont.font(size: 14, weight: .medium))
@@ -153,14 +162,16 @@ struct FactoryDeliveryHomeCard: View {
                 .multilineTextAlignment(.leading)
                 .lineLimit(2)
             Text(item.line)
-                .font(JarvisFont.font(size: 12.5, weight: needsDan ? .medium : .regular))
-                .foregroundStyle(needsDan ? palette.critical : palette.inkMuted)
+                .font(JarvisFont.font(size: 12.5, weight: needsDan || isTest ? .medium : .regular))
+                .foregroundStyle(
+                    needsDan ? factory.color(.decision) : isTest ? factory.color(.test) : palette.inkMuted
+                )
                 .multilineTextAlignment(.leading)
                 .lineLimit(2)
             if item.stepCount > 0 {
                 JarvisStatusStrip(
                     segments: (0..<item.stepCount).map { index -> JarvisStatusDot.Tone in
-                        index < item.stepsDone ? .ok : .off
+                        index < item.stepsDone ? .factory(.done) : .off
                     }
                 )
             }

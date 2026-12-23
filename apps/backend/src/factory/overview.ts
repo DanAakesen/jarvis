@@ -5,7 +5,9 @@ import type {
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import type { TaskRecord } from './task-store.js';
-import { activelyWorked, awaitsDanDecision, blockedReason, boardStopActivity } from './board.js';
+import {
+  activelyWorked, awaitingTestActivity, awaitsDanDecision, awaitsDanTest, blockedReason, boardStopActivity, parkedReason,
+} from './board.js';
 import type { DeployNeed } from './deploy-need.js';
 import { resolveRollout } from './rollout.js';
 
@@ -35,7 +37,7 @@ export interface IssueEvidence {
     readonly baseBranch?: string;
   } | null;
   readonly readAt: number;
-  /** The read failed or was skipped, so delivery of a closed issue is unknown. */
+  /** Part of the read failed or was skipped: `pull` is the best merge confirmed so far and a newer one may be missing. */
   readonly failed: boolean;
 }
 
@@ -45,11 +47,15 @@ export interface OverviewInput {
   readonly tasks: ReadonlyMap<string, TaskRecord>;
   readonly evidence: ReadonlyMap<number, IssueEvidence>;
   readonly actions: ReadonlyMap<string, GitHubActionsDeploymentRun | null>;
+  /** Commits whose Deploy run could not be read again: what their items show is not current. */
+  readonly unrefreshed?: ReadonlySet<string>;
   /** Commit → whether its changed files needed a deployment; a commit that is missing has not been read. */
   readonly deployNeeds: ReadonlyMap<string, DeployNeed>;
   readonly defaultBranch: string;
   readonly records: ReleaseViewRecords;
   readonly now: number;
+  /** Set when a stored input is told again: rollout age is measured from here, while `now` stays the time its sources were read. */
+  readonly evaluatedAt?: number;
   readonly reason: FactoryOverview['reason'];
   readonly reconciledAt: number | null;
   readonly extraDrift?: readonly FactoryOverviewDrift[];
@@ -69,13 +75,18 @@ export interface DeployNeedLookup {
 }
 
 /**
- * The issues whose delivery evidence is read: closed ones still inside the done window, and open ones whose task already merged its pull
- * request (the change is delivered even though the issue cleanup has not happened).
+ * The issues whose delivery evidence is read: closed ones still inside the done window, open ones whose task already merged its pull
+ * request (the change is delivered even though the issue cleanup has not happened), and open ones that ask for Dan's test and have no open
+ * pull request (he is only invited to try what has shipped, also when no Factory task did the work).
  */
 export function issuesNeedingEvidence(board: FactoryBoard, tasks: ReadonlyMap<string, TaskRecord>, now: number): BoardCard[] {
   return board.columns.flatMap((column) => column.cards).filter((card) => card.issue.state === 'closed'
     ? isRecentlyClosed(card, now)
-    : mergedTaskOf(card, tasks) !== undefined);
+    : readsOpenEvidence(card, tasks));
+}
+
+function readsOpenEvidence(card: BoardCard, tasks: ReadonlyMap<string, TaskRecord>): boolean {
+  return mergedTaskOf(card, tasks) !== undefined || (awaitsDanTest(card.issue) && !card.pr);
 }
 
 function mergedTaskOf(card: BoardCard, tasks: ReadonlyMap<string, TaskRecord>): TaskRecord | undefined {
@@ -171,6 +182,23 @@ interface Derived {
   readonly rollout: FactoryOverviewRollout | null;
   readonly lookup: string | null;
   readonly needOf: DeployNeedLookup | null;
+  readonly awaitingTest?: true;
+}
+
+/** Dan's test is all that is left: it counts with what needs him, but is never a decision, running work or a failure. What shipped stays. */
+function asTest(derived: Derived): Derived {
+  return { ...derived, tone: 'needs_dan', headline: awaitingTestActivity, action: 'Try it and say whether it works', awaitingTest: true };
+}
+
+/** The steps of an open issue awaiting his test, from its pull request only: a stopped or claimed agent says nothing about it. */
+function testSteps(pr: BoardCard['pr']): FactoryOverviewStep[] {
+  if (!pr) return [];
+  if (pr.checks === 'passing') return stepsAt(4, 'current', awaitingTestActivity);
+  return stepsAt(3, 'current', pr.checks === 'failing' ? 'Failing' : pr.checks === 'pending' ? 'Running' : null);
+}
+
+function isUndeployed(rollout: FactoryOverviewRollout | null | undefined): boolean {
+  return rollout?.status === 'pending' || rollout?.status === 'failed';
 }
 
 function deriveClosed(
@@ -180,12 +208,11 @@ function deriveClosed(
 ): Derived {
   const closedAt = Date.parse(card.issue.closedAt ?? '');
   const unread = { rollout: null, lookup: null, needOf: null } as const;
-  if (!evidence || evidence.failed) {
-    return {
-      tone: 'queued', headline: 'Closed — checking how it was delivered', action: null,
-      steps: stepsAt(5, 'unknown', 'Delivery evidence could not be read'), ...unread,
-    };
-  }
+  const checking: Derived = {
+    tone: 'queued', headline: 'Closed — checking how it was delivered', action: null,
+    steps: stepsAt(5, 'unknown', 'Delivery evidence could not be read'), ...unread,
+  };
+  if (!evidence || (evidence.failed && !evidence.pull)) return checking;
   if (!evidence.pull) {
     return { tone: 'done', headline: 'Closed without a merged pull request', action: null, steps: [], ...unread };
   }
@@ -204,7 +231,7 @@ function deriveClosed(
   }
   const commit = mergeSha.toLowerCase();
   const resolution = resolveRollout({
-    mergeSha, mergedAt, now: input.now, records: input.records, baseBranch, defaultBranch: input.defaultBranch,
+    mergeSha, mergedAt, now: input.evaluatedAt ?? input.now, records: input.records, baseBranch, defaultBranch: input.defaultBranch,
     ...(input.actions.has(commit) ? { actionsRun: input.actions.get(commit)! } : {}),
     ...(input.deployNeeds.has(commit) ? { deployNeed: input.deployNeeds.get(commit)! } : {}),
   });
@@ -212,6 +239,8 @@ function deriveClosed(
   const lookup = needsActionsLookup ? commit : null;
   const needOf = needsDeployNeed ? { sha: commit, number } : null;
   const found = { rollout, lookup, needOf };
+  // A partial read can say a deployment is running or failed, but never that the latest change is delivered.
+  if (evidence.failed && !isUndeployed(rollout)) return { ...checking, lookup, needOf };
   switch (rollout.status) {
     case 'verified':
       return {
@@ -274,7 +303,12 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
   }
   if (pr) {
     if (pr.draft) {
-      return { tone: 'working', headline: `Draft pull request #${pr.number}`, action: null, steps: stepsAt(1, 'current', `Draft PR #${pr.number}`), ...base };
+      // A draft link is not work by itself: the board's column says whether someone is on it.
+      if (!paused && column === 'in_progress') {
+        return { tone: 'working', headline: `Draft pull request #${pr.number}`, action: null, steps: stepsAt(1, 'current', `Draft PR #${pr.number}`), ...base };
+      }
+      const headline = paused ? 'Paused' : `Draft pull request #${pr.number} — no active work`;
+      return { tone: 'queued', headline, action: null, steps: stepsAt(1, 'current', headline), ...base };
     }
     if (pr.checks === 'passing') {
       return { tone: 'working', headline: `Checks passed — PR #${pr.number} is waiting to merge`, action: null, steps: stepsAt(4, 'current', 'Waiting for review or merge'), ...base };
@@ -294,19 +328,34 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
 }
 
 /**
- * An open issue whose task merged its pull request is told by the delivery evidence, the same reading as a closed issue: delivered stays
- * delivered while the issue cleanup is pending, and a rollout that is running, failed or unconfirmed is told as it is. Only an explicit
- * decision label outranks it, because the issue is then waiting for Dan whatever shipped.
+ * An open issue with delivery evidence (`readsOpenEvidence`) is told by it, the same reading as a closed issue: delivered stays delivered
+ * while the issue cleanup is pending, and a rollout that is running, failed or unconfirmed is told as it is. Only an explicit decision label
+ * outranks it, because the issue is then waiting for Dan whatever shipped.
+ *
+ * The test label says the work was delivered for Dan to try, so open pull request checks or an unconfirmed deployment do not take that back.
+ * It is not counted while the rollout is known to be running or failed, or the issue is deferred or blocked; the item then says why.
  */
 function deriveOpenWithEvidence(
   card: BoardCard, column: string, task: TaskRecord | undefined, evidence: IssueEvidence | undefined, input: OverviewInput,
 ): Derived {
-  if (task?.pullRequest?.state === 'merged' && evidence?.pull && !decisionOf(card)) return deriveClosed(card, evidence, input);
-  return deriveOpen(card, column, task);
+  const merge = evidence?.pull && !decisionOf(card) ? deriveClosed(card, evidence, input) : null;
+  const shipped = evidence?.failed && !isUndeployed(merge?.rollout) ? null : merge;
+  // The merge's open questions are still asked when its reading is set aside.
+  const lookups = { lookup: merge?.lookup ?? null, needOf: merge?.needOf ?? null };
+  if (!awaitsDanTest(card.issue)) return shipped ?? { ...deriveOpen(card, column, task), ...lookups };
+  if (shipped && isUndeployed(shipped.rollout)) return shipped;
+  const test: Derived = shipped ?? {
+    tone: 'needs_dan', headline: awaitingTestActivity, action: null, steps: testSteps(card.pr), rollout: null, ...lookups,
+  };
+  const parked = parkedReason(card.issue);
+  if (!parked) return asTest(test);
+  const steps = test.steps.map((entry) => entry.state === 'current' ? step(entry.id, 'current', parked) : entry);
+  return { ...test, tone: 'queued', headline: parked, action: null, steps };
 }
 
 function driftOf(card: BoardCard, task: TaskRecord | undefined, evidence: IssueEvidence | undefined): FactoryOverviewDrift[] {
-  if (!task) return [];
+  // Work awaiting Dan's test is expected to stay open after its merge, and no task state on it asks for a repair.
+  if (!task || awaitsDanTest(card.issue)) return [];
   const number = card.issue.number;
   const live = ['Ready', 'Running', 'PauseRequested', 'Paused', 'NeedsAttention'].includes(task.state);
   if (card.issue.state === 'open' && task.state === 'Done') {
@@ -324,6 +373,21 @@ function driftOf(card: BoardCard, task: TaskRecord | undefined, evidence: IssueE
   return [];
 }
 
+/** Clients built before the test markers reject unknown keys, so only a request with `include=tests` gets them. */
+export function withoutTestMarkers(overview: FactoryOverview): FactoryOverview {
+  const counts = { ...overview.counts };
+  delete counts.awaitingTest;
+  return {
+    ...overview,
+    counts,
+    items: overview.items.map((item) => {
+      const plain = { ...item };
+      delete plain.awaitingTest;
+      return plain;
+    }),
+  };
+}
+
 export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
   const { board, now } = input;
   const boardFetchedAt = Date.parse(board.fetchedAt);
@@ -337,20 +401,23 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       const closed = card.issue.state === 'closed';
       if (closed && !isRecentlyClosed(card, now)) continue;
       const task = card.task ? input.tasks.get(card.task.id) : undefined;
-      const evidence = closed || mergedTaskOf(card, input.tasks) ? input.evidence.get(card.issue.number) : undefined;
+      const evidence = closed || readsOpenEvidence(card, input.tasks) ? input.evidence.get(card.issue.number) : undefined;
       const derived = closed ? deriveClosed(card, evidence, input) : deriveOpenWithEvidence(card, column.id, task, evidence, input);
       if (derived.lookup) lookups.add(derived.lookup);
       if (derived.needOf) needs.set(derived.needOf.sha, derived.needOf);
       drift.push(...driftOf(card, task, evidence));
       // A merged pull request never changes, so its cached read stays valid; only a "no pull request" answer ages.
       const evidenceAt = closed && evidence && (evidence.failed || !evidence.pull) ? evidence.readAt : boardFetchedAt;
-      const stale = board.stale || now - evidenceAt > overviewStaleAfterMs || Boolean(closed && (!evidence || evidence.failed));
+      const partial = closed ? !evidence || evidence.failed : Boolean(evidence?.failed && evidence.pull);
+      const commit = evidence?.pull?.mergeSha?.toLowerCase();
+      const unrefreshed = commit !== undefined && input.unrefreshed?.has(commit) === true;
+      const stale = board.stale || now - evidenceAt > overviewStaleAfterMs || partial || unrefreshed;
       anyStale ||= stale;
       const phase = labelValue(card.issue.labels, /^(P\d{1,2})$/u) ?? null;
       items.push({
         issue: { number: card.issue.number, url: card.issue.url, title: card.issue.title },
         taskId: card.task?.id ?? null,
-        worker: card.issue.labels.includes('CopilotLocal') ? 'CopilotLocal' : card.issue.worker,
+        worker: derived.awaitingTest ? null : card.issue.labels.includes('CopilotLocal') ? 'CopilotLocal' : card.issue.worker,
         priority: priorityOf(card, task),
         area: areaOf(card),
         milestone: input.milestones.get(card.issue.number) ?? null,
@@ -364,14 +431,18 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
         updatedAt: card.issue.updatedAt,
         evidenceAt: new Date(evidenceAt).toISOString(),
         stale,
+        ...(derived.awaitingTest ? { awaitingTest: true as const } : {}),
       });
     }
   }
   const rank = (item: FactoryOverviewItem) => item.priority === null ? unrankedPriorityRank : priorityRank[item.priority];
-  items.sort((left, right) => toneRank[left.tone] - toneRank[right.tone] || rank(left) - rank(right) ||
+  // Decisions come before tests.
+  items.sort((left, right) => toneRank[left.tone] - toneRank[right.tone] ||
+    Number(Boolean(left.awaitingTest)) - Number(Boolean(right.awaitingTest)) || rank(left) - rank(right) ||
     Date.parse(right.updatedAt) - Date.parse(left.updatedAt) || right.issue.number - left.issue.number);
   const counts = {
     needsDan: items.filter((item) => item.tone === 'needs_dan').length,
+    awaitingTest: items.filter((item) => item.awaitingTest).length,
     working: items.filter((item) => item.tone === 'working').length,
     queued: items.filter((item) => item.tone === 'queued').length,
     done: items.filter((item) => item.tone === 'done').length,

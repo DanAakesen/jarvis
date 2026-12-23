@@ -138,6 +138,15 @@ const surfaceLabels = {
   'surface-agenda': ['Agenda', 'Dagsorden'],
 };
 export const appearanceSurfaceKeys = Object.freeze(Object.keys(surfaceLabels));
+// Factory status colours follow the owner on every device, independently of the theme and app accent.
+export const factoryColorDefaults = Object.freeze({
+  'factory-decision': '#EF5356',
+  'factory-test': '#59A6F8',
+  'factory-working': '#E4B21A',
+  'factory-queued': '#9099A6',
+  'factory-done': '#21AD73',
+});
+export const factoryColorKeys = Object.freeze(Object.keys(factoryColorDefaults));
 export const appearanceThemeValueKeys = Object.freeze([
   'accent', 'accent-secondary', 'card-glow', 'card-glow-color',
   'gradient', 'frost', 'glass', 'glow', 'radius', 'background', 'app-icon',
@@ -172,6 +181,13 @@ const baseAppearanceFields = {
   density: { ...choice('advanced', 'Density', 'Tæthed', 'cosy', ['compact', 'cosy', 'standard', 'spacious', 'comfortable']), nativeEditor: true },
   motion: { ...choice('advanced', 'Motion', 'Bevægelse', 'full', ['full', 'calm', 'reduced']), nativeEditor: true },
   radius: { ...scalar('advanced', 'Corner radius', 'Hjørneradius', 24, 0, 48), nativeEditor: true },
+  ...Object.fromEntries(Object.entries({
+    'factory-decision': ['Factory: needs a decision', 'Factory: kræver beslutning'],
+    'factory-test': ['Factory: awaiting test', 'Factory: afventer test'],
+    'factory-working': ['Factory: working', 'Factory: i gang'],
+    'factory-queued': ['Factory: queued', 'Factory: i kø'],
+    'factory-done': ['Factory: done', 'Factory: færdig'],
+  }).map(([key, labels]) => [key, color('factory', ...labels, factoryColorDefaults[key])])),
 };
 const appearanceThemeValueSchemas = Object.freeze(Object.fromEntries(
   appearanceThemeValueKeys.map(key => [key, baseAppearanceFields[key].schema]),
@@ -2730,9 +2746,9 @@ const overviewRolloutBases = ['exact', 'later_release', 'no_deploy_run', 'none']
 const overviewWorkers = ['Jarvis', 'Copilot', 'CopilotLocal', 'Codex', 'Dan'];
 const overviewDriftKinds = ['task_issue', 'task_pull_request', 'missed_event'];
 
-function hasExactKeys(value, keys) {
-  return isObject(value) && Object.keys(value).length === keys.length &&
-    keys.every((key) => Object.hasOwn(value, key));
+function hasExactKeys(value, keys, optional = []) {
+  return isObject(value) && keys.every((key) => Object.hasOwn(value, key)) &&
+    Object.keys(value).every((key) => keys.includes(key) || optional.includes(key));
 }
 
 function isOverviewStep(value, index) {
@@ -2754,7 +2770,9 @@ function isOverviewItem(value) {
   if (!hasExactKeys(value, [
     'issue', 'taskId', 'worker', 'priority', 'area', 'milestone', 'phase', 'tone', 'headline', 'action',
     'steps', 'pr', 'rollout', 'updatedAt', 'evidenceAt', 'stale',
-  ])) return false;
+  ], ['awaitingTest'])) return false;
+  // Sent only to clients that ask for it: work that needs Dan because it is ready for his test.
+  if (value.awaitingTest !== undefined && (value.awaitingTest !== true || value.tone !== 'needs_dan')) return false;
   const { issue, pr, area } = value;
   return hasExactKeys(issue, ['number', 'url', 'title']) &&
     Number.isSafeInteger(issue.number) && issue.number > 0 &&
@@ -2798,15 +2816,20 @@ export function isFactoryOverview(value) {
     ['request', 'event', 'reconcile'].includes(value.reason) &&
     typeof value.stale === 'boolean' &&
     Number.isSafeInteger(value.doneWindowHours) && value.doneWindowHours > 0 && value.doneWindowHours <= 24 * 14 &&
-    hasExactKeys(counts, ['needsDan', 'working', 'queued', 'done', 'total']) &&
+    hasExactKeys(counts, ['needsDan', 'working', 'queued', 'done', 'total'], ['awaitingTest']) &&
     ['needsDan', 'working', 'queued', 'done', 'total'].every((key) =>
       Number.isSafeInteger(counts[key]) && counts[key] >= 0 && counts[key] <= 10_000) &&
     counts.total === counts.needsDan + counts.working + counts.queued + counts.done &&
+    // The tests are part of needsDan; the rest of it are decisions.
+    (counts.awaitingTest === undefined ||
+      Number.isSafeInteger(counts.awaitingTest) && counts.awaitingTest >= 0 && counts.awaitingTest <= counts.needsDan) &&
     Array.isArray(value.items) && value.items.length <= 150 && value.items.length <= counts.total &&
     value.items.every(isOverviewItem) &&
     new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
+    value.items.filter((item) => item.awaitingTest).length <= (counts.awaitingTest ?? 0) &&
     typeof value.truncated === 'boolean' &&
-    (value.truncated || value.items.length === counts.total) &&
+    (value.truncated || value.items.length === counts.total &&
+      value.items.filter((item) => item.awaitingTest).length === (counts.awaitingTest ?? 0)) &&
     Array.isArray(value.drift) && value.drift.length <= 100 &&
     value.drift.every((entry) => hasExactKeys(entry, ['kind', 'issue', 'detail']) &&
       overviewDriftKinds.includes(entry.kind) &&

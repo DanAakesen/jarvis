@@ -283,13 +283,13 @@ enum JarvisFactoryFixtureScenario {
         let counts = empty ? (0, 0, 0, 0) : (1, 4, 2, 1)
         return #"""
         {
-          "method":"GET","path":"/api/factory/overview","query":{"project":"7"},
+          "method":"GET","path":"/api/factory/overview","query":{"project":"7","include":"tests"},
           "response":{"statusCode":200,"body":{
             "project":{"id":"7","repo":"example/example"},
             "generatedAt":"2026-10-30T10:00:00Z","reconciledAt":"2026-10-30T10:00:00Z","reason":"reconcile",
             "stale":false,"doneWindowHours":48,
             "counts":{"needsDan":\#(counts.0),"working":\#(counts.1),"queued":\#(counts.2),"done":\#(counts.3),
-                      "total":\#(counts.0 + counts.1 + counts.2 + counts.3)},
+                      "total":\#(counts.0 + counts.1 + counts.2 + counts.3),"awaitingTest":0},
             "items":[\#(items.joined(separator: ","))],
             "truncated":false,"drift":[]
           }}

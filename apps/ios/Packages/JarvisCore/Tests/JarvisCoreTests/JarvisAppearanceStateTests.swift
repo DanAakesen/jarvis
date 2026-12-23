@@ -148,6 +148,40 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertFalse(JarvisSettingsClientError.offline.isRefusal)
     }
 
+    /// #2688: Factory colours are ordinary shared Appearance fields, so offline edits, edits from another device and a
+    /// reset merge field by field and never touch the accent.
+    func testFactoryColoursSyncPerFieldAndResetOnlyThemselves() throws {
+        func colours(_ state: JarvisAppearanceState) -> JarvisFactoryColors { JarvisFactoryColors(values: state.rendered) }
+        var state = JarvisAppearanceState()
+        state.receive(["accent": .string("#334455")])
+        XCTAssertEqual(colours(state), .standard)
+
+        state.edit(["factory-decision": .string("#aa0000")])
+        state.receive(["accent": .string("#445566"), "factory-test": .string("#00AA00")])
+        XCTAssertEqual(state.submission, ["factory-decision": .string("#aa0000")])
+        XCTAssertEqual(colours(state).hex(.decision), "#AA0000")
+        XCTAssertEqual(colours(state).hex(.test), "#00AA00")
+        XCTAssertEqual(colours(state).hex(.working), JarvisFactoryColorRole.working.defaultHex)
+        XCTAssertEqual(state.rendered["accent"], .string("#445566"))
+
+        state.edit(JarvisFactoryColors.resetFields)
+        XCTAssertEqual(colours(state), .standard)
+        XCTAssertEqual(Set(state.submission.keys),
+                       Set(["factory-decision", "factory-test", "factory-working", "factory-queued", "factory-done"]))
+        XCTAssertNoThrow(try JarvisSettingsLogic.validateSettingsPatch(.init(areas: ["appearance": state.submission])))
+        XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(
+            .init(area: "appearance", key: "factory-done", value: .string("green"))
+        ))
+        state.receive(["accent": .string("#445566")], acknowledging: state.submission)
+        XCTAssertFalse(state.hasUnsavedEdits)
+
+        // Changed, then reset, on the other device.
+        state.receive(["accent": .string("#445566"), "factory-queued": .string("#123456")])
+        XCTAssertEqual(colours(state).hex(.queued), "#123456")
+        state.receive(["accent": .string("#445566")])
+        XCTAssertEqual(colours(state), .standard)
+    }
+
     /// #2455: Glass and Glow tune what floats over the page (the bottom backdrop, the bars, the More wheel and its
     /// light), but never below a legibility floor, whatever the saved value.
     func testGlassAndGlowTuneFloatingLayersOnlyAboveTheirFloors() {

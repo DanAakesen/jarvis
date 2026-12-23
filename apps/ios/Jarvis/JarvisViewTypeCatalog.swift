@@ -280,6 +280,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisSettingsDeploymentsSection", { JarvisSettingsDeploymentsSection.Body.self }),
         ("JarvisSettingsDot", { JarvisSettingsDot.Body.self }),
         ("JarvisSettingsDropdownRow", { JarvisSettingsDropdownRow.Body.self }),
+        ("JarvisSettingsFactoryColoursPanel", { JarvisSettingsFactoryColoursPanel.Body.self }),
         ("JarvisSettingsFactoryPage", { JarvisSettingsFactoryPage.Body.self }),
         ("JarvisSettingsHexField", { JarvisSettingsHexField.Body.self }),
         ("JarvisSettingsHueStrip", { JarvisSettingsHueStrip.Body.self }),
