@@ -50,8 +50,11 @@ export interface LiveSpeech {
 export interface LiveSpokenReplies {
   /** Every sideband event of the grant's session, in delivery order. */
   observe(event: Readonly<Record<string, unknown>>): void;
-  /** PI's `answer` is about to reach the model: what was said is handed over first, then `store` puts the answer in History. */
-  answered(answer: string, store: () => Promise<boolean>): void;
+  /**
+   * PI's `answer` is about to reach the model: what was said is handed over first, then `store` puts the answer in History. With
+   * `toModel` false this session's model is never given it, so nothing it says is taken as that answer said aloud.
+   */
+  answered(answer: string, store: () => Promise<boolean>, toModel?: boolean): void;
   /** Everything said so far is handed over, so that something else (a typed message) can follow it. */
   flush(): void;
   /**
@@ -208,12 +211,14 @@ export function createLiveSpokenReplies(options: {
       cancelQuiet?.();
       cancelQuiet = options.clock.after(LIVE_SPEECH_QUIET_MS, close);
     },
-    answered: (answer, store) => {
+    answered: (answer, store, toModel = true) => {
       close();
       // Words Dan finished a while ago go before the answer; a sentence he is still saying stays whole and follows it.
       if (options.clock.now() - heardAt >= LIVE_SPEECH_GAP_MS) closeDan();
       release(Infinity);
-      answers.push({ words: wordsOf(answer), stored: store(), until: options.clock.now() + LIVE_SPEECH_VOICING_MS, read: 0, from: danStart });
+      const stored = store();
+      if (!toModel) return;
+      answers.push({ words: wordsOf(answer), stored, until: options.clock.now() + LIVE_SPEECH_VOICING_MS, read: 0, from: danStart });
       if (answers.length > ANSWERS_KEPT) answers.shift();
     },
     flush,
@@ -250,6 +255,52 @@ export function createLiveSpokenReplies(options: {
         cancelHeard = options.clock.after(LIVE_SPEECH_QUIET_MS, () => { closeDan(); release(); });
       }
       release();
+    },
+  };
+}
+
+/**
+ * The History of one call, gathered apart for each provider session, by the broker's epoch of it. Each session counts its timeline
+ * from zero and a replaced one can still be sending, so its words are kept but never join another session's message or become part
+ * of its request. A PI answer belongs to the session that asked: its timeline alone tells the answer said aloud from other speech.
+ */
+export function createLiveSpokenHistory(options: Parameters<typeof createLiveSpokenReplies>[0]) {
+  const sessions = new Map<number, LiveSpokenReplies>();
+  // The session the broker last declared ready; a late event of an earlier one does not change it.
+  let current = 0;
+  let ended = false;
+  const of = (epoch: number): LiveSpokenReplies => {
+    let replies = sessions.get(epoch);
+    if (!replies) {
+      replies = createLiveSpokenReplies(options);
+      sessions.set(epoch, replies);
+      if (ended) replies.end();
+    }
+    return replies;
+  };
+  const each = (act: (replies: LiveSpokenReplies) => void): void => { for (const replies of sessions.values()) act(replies); };
+  /** What another session still holds is written before anything newer of this one. */
+  const ahead = (epoch: number): LiveSpokenReplies => {
+    const replies = of(epoch);
+    each(other => { if (other !== replies) other.flush(); });
+    return replies;
+  };
+  return {
+    observe: (event: Readonly<Record<string, unknown>>, epoch: number): void => { of(epoch).observe(event); },
+    /** `asked` is the epoch of the model's ask, or nothing for a typed one, whose answer is the current session's. */
+    answered: (asked: number | undefined, answer: string, store: () => Promise<boolean>): void => {
+      // A replaced session's answer is kept in History but no model is given it.
+      ahead(current).answered(answer, store, asked === undefined || asked === current);
+    },
+    claim: (epoch: number, from: number, at: number): ReturnType<LiveSpokenReplies['claim']> => ahead(epoch).claim(from, at),
+    flush: (): void => { each(replies => { replies.flush(); }); },
+    lifecycle: (event: LiveLifecycleEvent): void => {
+      if (event.kind === 'ready') current = event.epoch;
+      each(replies => { replies.lifecycle(event); });
+    },
+    end: (): void => {
+      ended = true;
+      each(replies => { replies.end(); });
     },
   };
 }
