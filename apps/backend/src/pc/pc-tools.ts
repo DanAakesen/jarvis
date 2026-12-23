@@ -50,6 +50,7 @@ const applicationChanged = 'The foreground Windows application changed. Observe 
 const tabChanged = 'The page this task started on is no longer showing, so Jarvis stopped. Check it before continuing.';
 const unprovenWindow = 'This PC app did not identify the window, so Jarvis stopped before another step. Updating the Jarvis Windows app may help.';
 const unprovenTab = 'Jarvis cannot tell which Chrome tab is in front, so it stopped before another step.';
+const documentMoved = 'The window now shows another tab or document than the one Jarvis was using for Dan, or it cannot be verified, so nothing was clicked or typed. If he means what is showing now, switch to that window with pc_open target window first; otherwise ask him.';
 const unconfirmedInput = 'The PC did not confirm an input, so it may or may not have happened.';
 const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
 // The PC matches app names loosely, so only the name in its receipt says that this is Codex.
@@ -58,13 +59,24 @@ const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
 // `unnamed`: opened without a window id, which only an older PC app is excused for.
 // `carried`: the window an earlier request used, which a follow-up is held to.
-type TurnTarget = { windowId: string; carried?: true } | { unconfirmed: true } | { unnamed: true };
+type TurnTarget =
+  | { windowId: string; document?: PcDocument; carried?: true }
+  | { unconfirmed: true }
+  | { unnamed: true };
+/**
+ * The Chrome tab, or else the app document by its title, that pc_act worked in. One window shows many of them.
+ * It belongs to its windowId: carry or replace the two together.
+ */
+export type PcDocument = { tabId: string; url: string } | { title: string } | { unverified: true };
+export type PcWindowUse = { windowId?: string; document?: PcDocument };
+// Apps mark unsaved changes in front of the title.
+const documentTitle = (title: string): string => title.replace(/^[\s*●]+/u, '');
 const forgottenOpen = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
 /** A live turn's own window. Its owner holds it, so it lasts exactly as long as the turn, however many others run. */
 export type PcTurn = { target?: TurnTarget };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
 /** Where a direct control call records the window its PC action used. */
-export const pcUsedWindow = new AsyncLocalStorage<{ windowId?: string }>();
+export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -445,7 +457,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     if (accepts(result)) {
       targets.set(openedTarget(result));
       const used = pcUsedWindow.getStore();
-      if (used && isWindowId(result.windowId)) used.windowId = result.windowId;
+      if (used && isWindowId(result.windowId)) {
+        used.windowId = result.windowId;
+        // A new target: whatever tab or document was used before it no longer applies.
+        delete used.document;
+      }
     }
     return result;
   };
@@ -667,9 +683,17 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
-          const guarded = guardedPcActBridge(pc, request.log, target && 'windowId' in target ? target : undefined,
-            target && 'windowId' in target && target.carried ? carriedWindowMoved : openedWindowMoved);
-          const acted = await runPcAct(input, request, signal, {
+          const held = target && 'windowId' in target ? target : undefined;
+          const guarded = guardedPcActBridge(pc, request.log, held,
+            held?.carried ? carriedWindowMoved : held?.document ? startedWindowMoved : openedWindowMoved);
+          // Holds the rest of this request, and a hand-off back to Voice, to what this run worked in.
+          const keepTarget = (document: PcDocument | undefined): void => {
+            const windowId = guarded.usedWindow();
+            // A pc_open that ran meanwhile has named a new target.
+            if (!windowId || !document || targets.get() !== target) return;
+            targets.set({ windowId, document, ...(target && 'carried' in target ? { carried: true } : {}) });
+          };
+          const bridge: PcActBridge = {
             ...guarded,
             capture: async (commandSignal) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
@@ -710,16 +734,28 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               commandSignal,
               );
             },
-          }, {
-            planner: options.pcActPlanner!,
-            ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
-            visionDeployment: settings.roles.vision.model,
-            ...(options.runRequested ? { runRequested: options.runRequested } : {}),
-            ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
-          });
-          const used = pcUsedWindow.getStore();
+          };
+          let acted;
+          try {
+            acted = await runPcAct(input, request, signal, bridge, {
+              planner: options.pcActPlanner!,
+              ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
+              visionDeployment: settings.roles.vision.model,
+              ...(options.runRequested ? { runRequested: options.runRequested } : {}),
+              ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
+            });
+          } catch (error) {
+            // A retry must not move on to whatever tab is showing by then.
+            keepTarget(guarded.boundTab());
+            throw error;
+          }
           const usedWindow = guarded.usedWindow();
-          if (used && usedWindow) used.windowId = usedWindow;
+          if (usedWindow) {
+            const document = await guarded.usedDocument(signal);
+            keepTarget(document);
+            const used = pcUsedWindow.getStore();
+            if (used) Object.assign(used, { windowId: usedWindow, document });
+          }
           return acted;
         },
       }] : []),
@@ -829,7 +865,9 @@ async function readWindowsObservation(
   signal: AbortSignal,
   logger: PcTimingLogger,
   windowId?: string,
-  onChromeTab?: (tabId: string, alone: boolean) => void,
+  onChromeTab?: (tab: { id: string; url: string; alone: boolean }) => void,
+  // A run that goes on without a window id needs the whole list, to know whether only one tab can be in front.
+  everyPage = onChromeTab !== undefined && !windowId,
 ): Promise<Record<string, unknown> & { application: string }> {
   const result = await pc.execute(
     { name: source, arguments: windowId ? { windowId } : {} }, signal, logger);
@@ -842,9 +880,8 @@ async function readWindowsObservation(
     if (/^(?:msedge|edge|firefox|brave|opera|vivaldi|iexplore)$/iu.test(application))
       throw new ToolRefusal('Website controls are supported only in Chrome, where the current site can be verified.');
     if (application === 'chrome') {
-      // A run that goes on without a window id needs the whole list, to know whether only one tab can be in front.
-      const tab = await readBrowserTarget(pc, undefined, signal, logger, onChromeTab !== undefined && !windowId);
-      onChromeTab?.(tab.id, tab.alone);
+      const tab = await readBrowserTarget(pc, undefined, signal, logger, everyPage);
+      onChromeTab?.(tab);
     }
     return source === 'window_capture' ? { application } : { ...result, application };
   } finally {
@@ -858,13 +895,15 @@ async function readWindowsObservation(
 function guardedPcActBridge(
   pc: PcDispatcher,
   logger: PcTimingLogger,
-  target?: { windowId: string },
+  target?: { windowId: string; document?: PcDocument },
   moved = openedWindowMoved,
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
   captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
   sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
   usedWindow: () => string | undefined;
+  usedDocument: (signal: AbortSignal) => Promise<PcDocument | undefined>;
+  boundTab: () => PcDocument | undefined;
 } {
   // Proof between steps needs window ids. An older PC app has none, so it keeps the application check alone.
   const strict = () => pc.namesWindows();
@@ -885,20 +924,39 @@ function guardedPcActBridge(
       throw new ToolRefusal(movedMessage);
     throw error;
   };
-  let startTab: string | undefined;
+  // What earlier input went to. It is proven still showing before this run's first input; after that, the run's
+  // own actions may change the page or title.
+  const expected = target?.document;
+  const expectedTab = expected && 'tabId' in expected ? expected : undefined;
+  let startTab = expectedTab?.tabId;
+  let startUrl = expectedTab?.url;
+  let shown: { id: string; url: string; alone: boolean } | undefined;
   let tab: string | undefined;
   let loneTab: string | undefined;
   const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) =>
-    readWindowsObservation(pc, source, signal, logger, windowId, strict() ? (id, alone) => {
-      tab = id;
-      startTab ??= id;
-      loneTab = alone ? id : undefined;
-    } : undefined).catch(refuseMoved);
+    readWindowsObservation(pc, source, signal, logger, windowId, strict() ? (found) => {
+      shown = found;
+      tab = found.id;
+      startTab ??= found.id;
+      if (found.id === startTab) startUrl = found.url;
+      loneTab = found.alone ? found.id : undefined;
+    } : undefined, strict() && (!windowId || (!sent && expectedTab !== undefined))).catch(refuseMoved);
+  const verifyDocument = async (application: unknown, signal: AbortSignal): Promise<void> => {
+    if (!expected || sent) return;
+    const showing = 'tabId' in expected
+      ? application === 'chrome' && shown !== undefined && shown.alone &&
+        shown.id === expected.tabId && shown.url === expected.url
+      : 'title' in expected && documentTitle((await activeWindow(signal)).title) === expected.title;
+    if (!showing) throw new ToolRefusal(documentMoved);
+  };
+  const tabDocument = (): PcDocument | undefined =>
+    startTab && startUrl ? { tabId: startTab, url: startUrl } : undefined;
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
     const current = await read(source, signal);
     if (!observedApplication || current.application !== observedApplication)
       throw new ToolRefusal(applicationChanged);
+    await verifyDocument(current.application, signal);
     // One Chrome window shows many tabs, so the tab this run started on has to still be showing.
     if (strict() && tab !== startTab) throw new ToolRefusal(tabChanged);
   };
@@ -922,6 +980,17 @@ function guardedPcActBridge(
   };
   return {
     usedWindow: () => windowId,
+    boundTab: () => !expected || sent ? tabDocument() : undefined,
+    usedDocument: async (signal) => {
+      if (expected && !sent) return expected;
+      if (observedApplication === 'chrome') return tabDocument();
+      try {
+        const front = await activeWindow(AbortSignal.any([signal, AbortSignal.timeout(2_000)]));
+        return { title: documentTitle(front.title) };
+      } catch {
+        return { unverified: true };
+      }
+    },
     windowTitle: async (signal) => (await activeWindow(signal)).title,
     checkWindow,
     sendInput,
@@ -938,9 +1007,10 @@ function guardedPcActBridge(
         }
       }
       let result = await read('uia_snapshot', signal);
+      // A tab switch keeps the same window, so retake the snapshot to have the tab read on both sides of it.
+      if (strict() && result.application === 'chrome') result = await read('uia_snapshot', signal);
+      await verifyDocument(result.application, signal);
       if (strict()) {
-        // A tab switch keeps the same window, so retake the snapshot to have the tab read on both sides of it.
-        if (result.application === 'chrome') result = await read('uia_snapshot', signal);
         // An owned dialog keeps a pinned window in front; without an id only the application can be held.
         if (unbound && observedApplication && result.application !== observedApplication)
           throw new ToolRefusal(applicationChanged);

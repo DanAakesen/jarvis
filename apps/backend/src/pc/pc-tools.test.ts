@@ -8,7 +8,7 @@ import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { windowsTurn } from '../core/windows-origin.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
-import { createPcModule, PcDispatcher, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn } from './pc-tools.js';
+import { createPcModule, PcDispatcher, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
 
 const logger = { info: () => undefined };
 const live = () => new AbortController().signal;
@@ -451,8 +451,9 @@ describe('follow-on input of the same request', () => {
 
   it('lets pc_open replace the window a follow-up was held to, and reports the new one', async () => {
     const { app, run, sent, open, lastArguments } = setup();
-    const held: PcTurn = { target: { windowId: randomUUID(), carried: true } };
-    const used: { windowId?: string } = {};
+    const earlier = { windowId: randomUUID(), document: { title: 'Old' } };
+    const held: PcTurn = { target: { ...earlier, carried: true } };
+    const used: PcWindowUse = { ...earlier };
     const windowId = randomUUID();
     await pcUsedWindow.run(used, () => pcTurn.run(held, () =>
       open('101', notepad, { type: 'result', result: { opened: true, app: 'Notepad', windowId } })));
@@ -683,17 +684,22 @@ describe('a pc_act run keeps to the window it started in', () => {
 
   /** A PC that answers from what is in front now, for runs where the order of reads does not matter. */
   function scripted(...operations: ('click' | 'wait' | 'done')[]) {
-    const front = { application: 'Notepad', windowId: undefined as string | undefined, tabs: ['tab-1'] };
-    const after: { snapshot?: () => void; input?: () => void; wait?: () => void } = {};
+    const front = {
+      application: 'Notepad', windowId: undefined as string | undefined, tabs: ['tab-1'],
+      title: 'Notes', url: 'https://example.com/',
+    };
+    const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void } = {};
     const planned: string[] = [];
     let inputs = 0;
     const channel = new DesktopPcChannel();
     const session = randomUUID();
     const answer = (command: string, offset = 0): Record<string, unknown> => {
-      if (command === 'active_window') return { title: 'Notes', ...(front.windowId ? { windowId: front.windowId } : {}) };
+      if (command === 'active_window') {
+        return { title: front.title, ...(front.windowId ? { windowId: front.windowId } : {}) };
+      }
       if (command === 'browser_tabs') {
         return {
-          tabs: [{ id: front.tabs[offset], title: 'Notes', url: 'https://example.com/', focused: true }],
+          tabs: [{ id: front.tabs[offset], title: 'Notes', url: front.url, focused: true }],
           nextOffset: offset + 1 < front.tabs.length ? offset + 1 : null,
         };
       }
@@ -720,6 +726,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       planned.push(snapshot.elements[0]!.name);
       const operation = operations.shift();
       if (operation === 'wait') after.wait?.();
+      after.decide?.();
       return { operation, confidence: 1, ...(operation === 'click' ? { targetIndex: 0 } : {}) };
     };
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never });
@@ -739,10 +746,54 @@ describe('a pc_act run keeps to the window it started in', () => {
     const windowId = randomUUID();
     pc.front.windowId = windowId;
     await pc.named();
-    const used: { windowId?: string } = {};
+    const used: PcWindowUse = {};
 
     expect(await pcUsedWindow.run(used, pc.run)).toMatchObject({ status: 'completed' });
-    expect(used).toEqual({ windowId });
+    expect(used).toEqual({ windowId, document: { title: 'Notes' } });
+  });
+
+  type Front = ReturnType<typeof scripted>['front'];
+  it.each<[string, string, 'before' | 'deciding', (front: Front) => void, boolean]>([
+    ['the same Chrome tab', 'chrome', 'before', () => {}, true],
+    ['another Chrome tab', 'chrome', 'before', (front) => { front.tabs = ['tab-2']; }, false],
+    ['another page in that tab', 'chrome', 'before', (front) => { front.url = 'https://example.com/other'; }, false],
+    ['a tab it cannot tell apart', 'chrome', 'before', (front) => { front.tabs = ['tab-1', 'tab-2']; }, false],
+    ['the same document, now unsaved', 'Notepad', 'before', (front) => { front.title = '*Notes'; }, true],
+    ['another document', 'Notepad', 'before', (front) => { front.title = 'Shopping'; }, false],
+    ['a document switched while deciding', 'Notepad', 'deciding', (front) => { front.title = 'Shopping'; }, false],
+  ])('holds a follow-up to what was used before: %s', async (_case, application, when, change, proceeds) => {
+    const pc = scripted('click', 'done', 'click', 'done');
+    const windowId = randomUUID();
+    Object.assign(pc.front, { application, windowId });
+    await pc.named();
+    const used: PcWindowUse = {};
+    await pcUsedWindow.run(used, pc.run);
+
+    if (when === 'before') change(pc.front);
+    else pc.after.decide = () => change(pc.front);
+    const followUp = pcTurn.run({ target: { windowId, document: used.document!, carried: true } }, pc.run);
+
+    if (proceeds) {
+      expect(await followUp).toMatchObject({ status: 'completed' });
+    } else {
+      const refused = await rejection(followUp);
+      expect(refused.message).toContain('another tab or document');
+      expect(refused).not.toHaveProperty('outcomeUnknown', true);
+    }
+    expect(pc.inputs()).toBe(proceeds ? 2 : 1);
+  });
+
+  it('keeps a retry of the same request off the tab that took the front', async () => {
+    const pc = scripted('click', 'done', 'click', 'done');
+    Object.assign(pc.front, { application: 'chrome', windowId: randomUUID() });
+    await pc.named();
+    pc.after.input = () => { pc.front.tabs = ['tab-2']; };
+    expect(await rejection(pc.run())).toMatchObject({ outcomeUnknown: true });
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect((await rejection(pc.run())).message).toContain('another tab or document');
+    }
+    expect(pc.inputs()).toBe(1);
   });
 
   it('keeps going in Chrome without a window id while only one tab can be the one in front', async () => {
