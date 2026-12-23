@@ -1,6 +1,6 @@
 import type { AddressInfo } from 'node:net';
 import sharp from 'sharp';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { AuthenticationDenied, type TokenVerifier } from '../auth/verify.js';
 import type { OwnerSessionService } from '../auth/session/service.js';
@@ -23,18 +23,19 @@ import type { SettingsStore } from '../core/settings.js';
 import type { VisualContext } from '../core/visual-context.js';
 import { createLogger } from '../logging.js';
 import { FrameStore } from '../vision/frame-store.js';
-import { createScreenVisionModule, type ScreenVisionService } from '../vision/screen.js';
+import { createScreenVisionModule, ScreenVisionService, type ScreenFrameUsageStore } from '../vision/screen.js';
 import { createVoiceFrameCaptioner, UNAVAILABLE_DESCRIPTION } from './iphone-vision.js';
 import { createLiveTrialModule } from './live-entry-trial.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER, manualClock, startFakeFoundry, until } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 
 /*
- * A typed Live question about a shared screen over a lost connection, joined end to end: the REAL Windows Live transport and press
- * keeper (apps/windows) on a real loopback socket against the REAL app (Voice auth, Live entry, typed input, voice press,
- * `/screen/frames`, frame store, captioner and `/conversation/history`). Foundry, the vision model, the Jarvis turn and SQL are
- * in-memory fakes (the SQL receipt rules are the shared ones), and only the socket wrapper loses frames. The renderer's part is
- * one line: it stamps the view with the share generation the transport announced (`live.share.bound`), as live-voice.mjs does.
+ * A typed Live question about a shared screen over a lost connection or the frame rate limit, joined end to end: the REAL Windows
+ * Live transport and press keeper (apps/windows) on a real loopback socket against the REAL app (Voice auth, Live entry, typed
+ * input, voice press, `/screen/frames` with its upload admission, frame store, captioner and `/conversation/history`). Foundry,
+ * the vision model, the Jarvis turn and SQL are in-memory fakes (the SQL receipt rules are the shared ones; the frame rule copies
+ * the SQL one), and only the socket wrapper loses frames. The renderer's part is one line: it stamps the view with the share
+ * generation the transport announced (`live.share.bound`), as live-voice.mjs does.
  *
  * "Dispatch" is the host handing the saved question to the Jarvis turn.
  */
@@ -45,6 +46,7 @@ interface Transport {
   start(): Promise<Outcome>;
   offer(sdp: string, context?: undefined, share?: 'screen'): Promise<Outcome>;
   sendText(id: string, text: string, view?: { source: 'screen'; frame: string; generation: number }): Promise<Outcome>;
+  share(source: 'screen', state: 'stopped'): Promise<Outcome>;
   settleFromHistory(page: { owner: string; messages: unknown }): Array<{ id: string; status: string; messageId?: string }>;
   doubtIds(owner?: string): string[];
   state(): { readonly phase: string; readonly typedReady: boolean };
@@ -59,7 +61,8 @@ interface ClientSocket {
 
 const windowsModule = (path: string): Promise<Record<string, unknown>> =>
   import(/* @vite-ignore */ new URL(`../../../windows/${path}`, import.meta.url).href) as Promise<Record<string, unknown>>;
-const { createLiveTransport } = await windowsModule('electron/live-transport.mjs') as { createLiveTransport: (options: unknown) => Transport };
+const { createLiveTransport, liveRefusals } = await windowsModule('electron/live-transport.mjs') as
+  { createLiveTransport: (options: unknown) => Transport; liveRefusals: { view: string; pending: string } };
 const { connectVoiceWebSocket } = await windowsModule('electron/voice-transport.mjs') as
   { connectVoiceWebSocket: (url: string, protocols: string[], headers: Record<string, string>) => ClientSocket };
 const { historyMessages } = await windowsModule('shared/live-wire.mjs') as { historyMessages: (rows: unknown) => unknown };
@@ -75,9 +78,13 @@ const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestatica
 const ownerId = config.auth.ownerObjectId;
 const windowsToken = `${ownerSessionTokenPrefix}windows.session`;
 const MESSAGE_ID = '5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001';
+const SECOND_ID = '5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0002';
 const VIEW_COLOUR = '#123456';
+const OTHER_COLOUR = '#654321';
 const QUESTION = 'What is wrong with this total?';
+const SECOND_QUESTION = 'And who sent this one?';
 const DESCRIPTION = 'A spreadsheet with a red total.';
+const OTHER_DESCRIPTION = 'A mail from the accountant.';
 const TYPED = 'jarvis.voice.input_text';
 const RECEIPT = `${TYPED}.receipt`;
 const BOUND = 'jarvis.live.share.bound';
@@ -242,21 +249,42 @@ function lossySocket(url: string, protocols: string[], headers: Record<string, s
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
+/** The SQL frame rule (screen-usage-store.ts `reserveFrame`): one per conversation in any 3 seconds, and a refused one takes no slot. */
+function frameUsage() {
+  const slots: Array<{ readonly sessionId: string; readonly at: number }> = [];
+  const store: ScreenFrameUsageStore = {
+    reserveFrame: async ({ sessionId, at }) => {
+      if (slots.some(slot => slot.sessionId === sessionId && slot.at > at.getTime() - 3_000)) return 'rate-limited';
+      slots.push({ sessionId, at: at.getTime() });
+      return 'reserved';
+    },
+    recordTokens: async () => undefined,
+  };
+  return { store, slots };
+}
+
 async function world() {
   const service = await startFakeFoundry();
   const store = memoryStore();
   const age = { ms: 0 };
-  const frameStore = new FrameStore(60_000, 16, () => Date.now() + age.ms);
-  const uploads: Array<{ readonly body: Frame; readonly status: number; readonly answer: Frame }> = [];
+  const hostNow = () => Date.now() + age.ms;
+  const frameStore = new FrameStore(60_000, 16, hostNow);
+  const put = vi.spyOn(frameStore, 'put');
+  const usage = frameUsage();
+  const uploads: Array<{ readonly body: Frame; readonly sent: string; readonly status: number; readonly answer: Frame }> = [];
   const captions: Array<{ sessionId: string; question?: string; turnId?: string; image: Buffer }> = [];
+  // The real upload path; no model can be reached, and the caption is the fake below.
+  const vision = new ScreenVisionService({ describe: async () => { throw new Error('No model in this test'); } }, usage.store, hostNow);
   const screenVision = {
-    requestReceivedAt: () => new Date(),
-    upload: async () => undefined,
+    requestReceivedAt: () => vision.requestReceivedAt(),
+    upload: (input: Parameters<ScreenVisionService['upload']>[0]) => vision.upload(input),
     caption: async (input: Parameters<ScreenVisionService['caption']>[0]) => {
       // Copied: the captioner zeroes the frame afterwards.
-      captions.push({ sessionId: input.sessionId, image: Buffer.from(input.image),
+      const image = Buffer.from(input.image);
+      captions.push({ sessionId: input.sessionId, image,
         ...(input.question ? { question: input.question } : {}), ...(input.turnId ? { turnId: input.turnId } : {}) });
-      return { description: DESCRIPTION, capturedAt: input.capturedAt!.toISOString(), captionMs: 7, question: null, inputTokens: 1, outputTokens: 1 };
+      const description = near(await colourOf(image), OTHER_COLOUR) ? OTHER_DESCRIPTION : DESCRIPTION;
+      return { description, capturedAt: input.capturedAt!.toISOString(), captionMs: 7, question: null, inputTokens: 1, outputTokens: 1 };
     },
   };
   const actions: string[] = [];
@@ -307,8 +335,9 @@ async function world() {
       return line.socket;
     },
     frames: async (body: Frame, signal: AbortSignal) => {
-      const response = await fetch(`${http}/screen/frames`, { method: 'POST', headers: { authorization, 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
-      uploads.push({ body, status: response.status, answer: await response.clone().json() as Frame });
+      const sent = JSON.stringify(body);
+      const response = await fetch(`${http}/screen/frames`, { method: 'POST', headers: { authorization, 'content-type': 'application/json' }, body: sent, signal });
+      uploads.push({ body, sent, status: response.status, answer: await response.clone().json() as Frame });
       return response;
     },
     after: device.after,
@@ -344,18 +373,24 @@ async function world() {
     return until(() => service.received(sessionId).some(frame => frame.type === 'session.close'), 'the host ending the call');
   };
   const view = { source: 'screen' as const, frame: await screenFrame(VIEW_COLOUR) };
-  const otherView = { source: 'screen' as const, frame: await screenFrame('#654321') };
+  const otherView = { source: 'screen' as const, frame: await screenFrame(OTHER_COLOUR) };
   const history = async () => {
     const response = await app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization } });
     expect(response.statusCode).toBe(200);
     return response.json<{ messages: Array<Frame> }>().messages;
   };
+  const ask = (id: string, text: string, picture = view) => transport.sendText(id, text, { ...picture, generation });
   return {
-    transport, call, shareOf, hostEnded, view, otherView, store, uploads, captions, actions, age, history,
+    transport, call, shareOf, hostEnded, view, otherView, store, uploads, captions, actions, age, history, ask, device,
+    slots: usage.slots,
+    /** The turn id of every frame the host kept. */
+    keptFrames: () => put.mock.calls.map(([input]) => input.turnId),
     /** Dan's first Send, and any later Send of the same untouched draft. A retry is offered another screen, which must never leave. */
-    send: (picture = view) => transport.sendText(MESSAGE_ID, QUESTION, { ...picture, generation }),
+    send: (picture = view) => ask(MESSAGE_ID, QUESTION, picture),
     /** Moves the client past its receipt wait. */
     giveUp: () => device.advance(12_000),
+    /** Three seconds pass, on Windows and at the host. */
+    waitOutRateLimit: () => { age.ms += 3_000; device.advance(3_000); },
     holdAction() {
       const held = gate();
       actionGate = held.held;
@@ -531,5 +566,103 @@ describe('a typed Live question about a shared screen, connection lost before di
     expect(w.captions).toEqual([]);
     expect(w.actions).toEqual([]);
     expect(w.answers()).toEqual([]);
+  });
+});
+
+/** Dan sends a question and at once another about what he sees then, whose upload meets the frame rate limit. */
+async function askTwice(w: World) {
+  const line = await w.call();
+  await expect(w.send()).resolves.toMatchObject({ status: 'accepted' });
+  const idle = w.device.pending();
+  const second = w.ask(SECOND_ID, SECOND_QUESTION, w.otherView);
+  // Two more timers: the upload window and the wait the host asked for.
+  await until(() => w.uploads.length === 2 && w.device.pending() === idle + 2, 'the wait for the frame rate limit');
+  expect(w.uploads[1]).toMatchObject({ status: 429, answer: { code: 'frame_rate_limited', retryAfterMs: 3_000, turnId: SECOND_ID } });
+  return { line, second };
+}
+
+describe('two typed Live questions about a shared screen in quick succession', () => {
+  it('waits out the frame rate limit and gives each its own picture once, while the first is still being acted on', async () => {
+    const w = await world();
+    const release = w.holdAction();
+    const { line, second } = await askTwice(w);
+    // Send pressed again during the wait takes no second picture and starts no second upload.
+    await expect(w.ask(SECOND_ID, SECOND_QUESTION, w.view)).rejects.toThrow(liveRefusals.pending);
+    expect(line.typed()).toHaveLength(1);
+
+    w.waitOutRateLimit();
+    const accepted = await second;
+    expect(accepted).toEqual({ status: 'accepted', messageId: w.danRows()[1]!.id });
+    await until(() => w.captions.length === 2, 'both pictures read');
+    release();
+    await until(() => w.answers().length === 2, 'both answers');
+    await quiet();
+
+    // The second upload is made twice with the same turn id and bytes; the refused one keeps no frame and takes no slot.
+    const share = w.shareOf(line);
+    expect(w.uploads.map(upload => upload.status)).toEqual([200, 429, 200]);
+    expect(w.uploads[2]!.sent).toBe(w.uploads[1]!.sent);
+    expect(w.uploads[2]!.body).toEqual({ sessionId: share.jarvisSessionId, turnId: SECOND_ID, mode: 'handle',
+      liveShareId: share.shareId, frame: w.otherView.frame });
+    expect(w.keptFrames()).toEqual([MESSAGE_ID, SECOND_ID]);
+    expect(w.slots).toHaveLength(2);
+
+    const [one, two] = w.danRows();
+    const [keptOne, , keptTwo] = w.uploads.map(upload => upload.answer);
+    expect(line.typed().map(frame => frame.visual)).toEqual([
+      { source: 'screen', turnId: MESSAGE_ID, frameId: keptOne!.frameId, capturedAt: keptOne!.capturedAt },
+      { source: 'screen', turnId: SECOND_ID, frameId: keptTwo!.frameId, capturedAt: keptTwo!.capturedAt },
+    ]);
+    expect(w.captions).toMatchObject([{ turnId: MESSAGE_ID, question: QUESTION }, { turnId: SECOND_ID, question: SECOND_QUESTION }]);
+    expect(near(await colourOf(w.captions[0]!.image), VIEW_COLOUR)).toBe(true);
+    expect(near(await colourOf(w.captions[1]!.image), OTHER_COLOUR)).toBe(true);
+    expect(w.actions.map(action => JSON.parse(action) as Frame)).toMatchObject([
+      { messageId: one!.id, text: QUESTION, visualContext: { turnId: MESSAGE_ID, capturedAt: keptOne!.capturedAt, description: DESCRIPTION } },
+      { messageId: two!.id, text: SECOND_QUESTION, visualContext: { turnId: SECOND_ID, capturedAt: keptTwo!.capturedAt, description: OTHER_DESCRIPTION } },
+    ]);
+    expect(w.store.pictures).toMatchObject([
+      { messageId: one!.id, context: { visualReason: 'image_accepted' } },
+      { messageId: two!.id, context: { visualReason: 'image_accepted' } },
+    ]);
+  });
+
+  it('uploads nothing more of the second when Dan stops sharing during the wait', async () => {
+    const w = await world();
+    const { line, second } = await askTwice(w);
+    const refused = expect(second).rejects.toThrow(liveRefusals.view);
+    void w.transport.share('screen', 'stopped');
+    await refused;
+    w.waitOutRateLimit();
+    await quiet();
+
+    expect(w.uploads).toHaveLength(2);
+    expect(w.keptFrames()).toEqual([MESSAGE_ID]);
+    expect(line.typed()).toHaveLength(1);
+    expect(w.danRows()).toHaveLength(1);
+    // Nothing of it left this PC, so it is not in doubt: the draft is simply unsent.
+    expect(w.transport.doubtIds(ownerId)).toEqual([]);
+  });
+
+  it('drops the waiting picture when the line drops, and the next Send takes one under the new share', async () => {
+    const w = await world();
+    const { line, second } = await askTwice(w);
+    const refused = expect(second).rejects.toThrow(liveRefusals.view);
+    line.lose();
+    await refused;
+    w.waitOutRateLimit();
+    await quiet();
+    expect(w.uploads).toHaveLength(2);
+    expect(w.danRows()).toHaveLength(1);
+
+    const replacement = await w.call();
+    await expect(w.ask(SECOND_ID, SECOND_QUESTION, w.otherView)).resolves.toMatchObject({ status: 'accepted' });
+    await until(() => w.answers().length === 2, 'both answers');
+    await quiet();
+    const share = w.shareOf(replacement);
+    expect(w.uploads.slice(2)).toMatchObject([{ status: 200, body: { sessionId: share.jarvisSessionId, liveShareId: share.shareId, turnId: SECOND_ID } }]);
+    expect(w.keptFrames()).toEqual([MESSAGE_ID, SECOND_ID]);
+    expect(w.captions.map(caption => caption.turnId)).toEqual([MESSAGE_ID, SECOND_ID]);
+    expect(w.actions).toHaveLength(2);
+    expect(w.danRows()).toHaveLength(2);
   });
 });
