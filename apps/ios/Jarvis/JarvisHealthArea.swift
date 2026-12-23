@@ -155,7 +155,7 @@ struct JarvisHealthArea: View {
     private let periodPreset: JarvisHealthPeriodPreset = .thirtyDays
     @State private var sleepTimeline = JarvisSleepTimeline(segments: [])
     @State private var goals = JarvisHealthGoals.load()
-    @State private var sharedSleepHours: Double?
+    @State private var sharedSleep: JarvisSharedSleepGoal?
     @State private var refreshVersion = 0
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
@@ -388,7 +388,7 @@ struct JarvisHealthArea: View {
 
     private var snapshot: JarvisHealthSnapshot {
         var shownGoals = goals
-        shownGoals.sleepHours = JarvisSleepGoal.resolve(shared: sharedSleepHours, device: goals.sleepHours)
+        shownGoals.sleepHours = sharedSleep?.hours
         var value = JarvisHealthSnapshot(
             data: withDeviceWorkouts(currentDashboard),
             today: period.endDate,
@@ -397,6 +397,7 @@ struct JarvisHealthArea: View {
             night: sleepTimeline,
             language: language
         )
+        value.sleepGoalUnavailable = sharedSleep?.isUnavailable == true
         value.lifts = lifts
         value.liftsLoading = liftsLoading && !liftsLoaded
         value.liftsFailed = liftFailure != nil && liftFailure != .unavailable
@@ -863,7 +864,7 @@ struct JarvisHealthArea: View {
     @MainActor
     private func loadSleepGoal(client: JarvisHealthClient, mode: JarvisHealthLoadMode) async {
         let value = await JarvisAppCache.sleepTarget(client: client, cacheOnly: mode.cacheOnly)
-        if !Task.isCancelled { sharedSleepHours = value }
+        if !Task.isCancelled { sharedSleep = value }
     }
 
     @MainActor

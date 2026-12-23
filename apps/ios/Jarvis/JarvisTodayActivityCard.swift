@@ -205,7 +205,7 @@ struct JarvisTodayActivityCard: View {
                     : copy(.goalReached)
                 fraction = JarvisSleepGoal.fraction(total: total, goal: goal)
             } else {
-                detail = copy(.noGoal)
+                detail = copy(model.sleepGoalUnavailable ? .goalUnavailable : .noGoal)
             }
         }
         return goalRow(.vitalSleep, systemImage: "moon", color: palette.data4,

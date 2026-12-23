@@ -1,8 +1,8 @@
 import JarvisCore
 import SwiftUI
 
-/// Sleep, carb and fat goals for Home and Health. The sleep goal is shared through the server when it offers one;
-/// carbs and fat are stored on this device. Calories and protein come from the nutrition targets.
+/// Sleep, carb and fat goals for Home and Health. The sleep goal is the shared server one and is never kept on this
+/// device; carbs and fat are stored here. Calories and protein come from the nutrition targets.
 struct JarvisHealthGoalsSettingsView: View {
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
@@ -13,7 +13,7 @@ struct JarvisHealthGoalsSettingsView: View {
     @State private var original = JarvisHealthGoals.load()
     @State private var sleep = ""
     @State private var sleepBaseline = ""
-    /// The server does not offer a shared sleep goal yet, which is not the same as none being set.
+    /// The server does not offer a shared sleep goal, which is not the same as none being set.
     @State private var sleepUnshared = false
     @State private var carbs = ""
     @State private var fat = ""
@@ -64,7 +64,7 @@ struct JarvisHealthGoalsSettingsView: View {
                 Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             field(.sleepGoal, text: $sleep, id: "health.goal.sleep")
-                .disabled(readOnly)
+                .disabled(readOnly || sleepUnshared)
             if sleepUnshared {
                 Text(copy(.sleepNotShared))
                     .font(JarvisFont.font(.bodySmall))
@@ -87,8 +87,6 @@ struct JarvisHealthGoalsSettingsView: View {
 
     private func load() async {
         original = JarvisHealthGoals.load()
-        sleep = Self.text(original.sleepHours)
-        sleepBaseline = sleep
         carbs = Self.text(original.carbsGrams)
         fat = Self.text(original.fatGrams)
         error = nil
@@ -104,7 +102,6 @@ struct JarvisHealthGoalsSettingsView: View {
                 show(value.targets.sleepHours)
             case .refreshing: break
             case .failed(let failure, _):
-                // An older server shares no sleep goal; the one on this device still applies.
                 if (failure as? JarvisSettingsClientError) == .notFound {
                     sleepUnshared = true
                 } else {
@@ -115,30 +112,31 @@ struct JarvisHealthGoalsSettingsView: View {
         }
     }
 
-    /// The shared goal replaces the device one unless the owner has started typing.
+    /// The shared goal fills the field, also when another device changed it, unless the owner has started typing.
     private func show(_ shared: Double?) {
-        guard let shared = JarvisSleepGoal.valid(shared), sleep == sleepBaseline else { return }
-        sleep = Self.text(shared)
+        guard sleep == sleepBaseline else { return }
+        sleep = Self.text(JarvisSleepGoal.valid(shared))
         sleepBaseline = sleep
     }
 
     private func save() async {
         guard var goals = edited, !saving else { return }
         let hours = goals.sleepHours
-        goals.sleepHours = original.sleepHours
+        goals.sleepHours = nil
         goals.save()
         original = goals
         guard sleepEdited, !readOnly else { dismiss(); return }
+        guard let client else { error = copy(.saveFailed); return }
         saving = true
         defer { saving = false }
         error = nil
         do {
-            if let client, let hours {
+            if let hours {
                 let saved = try await client.saveSleepTarget(hours)
                 let repository = await JarvisAppCache.sleepTargetRepository { _ in .modified(saved, validator: nil) }
                 _ = await repository.resolve(force: true)
                 await JarvisAppCache.invalidateAll(.health)
-            } else if let client, let shared = try await client.loadSleepTarget().targets.sleepHours {
+            } else if let shared = try await client.loadSleepTarget().targets.sleepHours {
                 // The server keeps a shared goal once set, so show it again instead of pretending it is gone.
                 sleep = Self.text(shared)
                 sleepBaseline = sleep
@@ -146,11 +144,7 @@ struct JarvisHealthGoalsSettingsView: View {
                 return
             }
         } catch JarvisSettingsClientError.notFound {
-            // No shared goal route: keep the goal on this device and stay open to say it is not shared.
-            goals.sleepHours = hours
-            goals.save()
-            original = goals
-            sleepBaseline = sleep
+            sleep = sleepBaseline
             sleepUnshared = true
             return
         } catch {
@@ -158,8 +152,6 @@ struct JarvisHealthGoalsSettingsView: View {
             onFailure(error)
             return
         }
-        goals.sleepHours = hours
-        goals.save()
         dismiss()
     }
 

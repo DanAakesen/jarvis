@@ -3652,6 +3652,39 @@ final class JarvisOwnerControlsTests: XCTestCase {
         }
     }
 
+    func testSharedSleepGoalFollowsAnotherDeviceAndNeverFallsBack() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("6.75")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("7.5")),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("0")),
+            ("GET", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("null")),
+        ])
+        let client = JarvisHealthClient(client: try makeClient(transport))
+        func read(_ cache: JarvisCache) async -> JarvisSharedSleepGoal {
+            let repository = JarvisRepository<JarvisSleepTarget>(cache: cache, kind: .settings, scope: "sleepTarget") {
+                try await client.fetchSleepTarget(validator: $0)
+            }
+            return JarvisSharedSleepGoal(await repository.resolve(force: true))
+        }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "fixture-owner")
+        var goals: [Double?] = []
+        for _ in 0..<5 {
+            let goal = await read(cache)
+            XCTAssertFalse(goal.isUnavailable)
+            goals.append(goal.hours)
+        }
+        XCTAssertEqual(goals, [6.75, 7.5, 0, 0, nil],
+                       "another device's change and zero are read; a failed read keeps the server's last; null is unset")
+
+        let empty = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await empty.bind(account: "fixture-owner")
+        let failed = await read(empty)
+        XCTAssertNil(failed.hours)
+        XCTAssertTrue(failed.isUnavailable, "never read is unavailable, not unset and not zero")
+    }
+
     private func sleepJSON(_ hours: String) -> Data {
         let missing = hours == "null" ? #"["sleepHours"]"# : "[]"
         return Data("""

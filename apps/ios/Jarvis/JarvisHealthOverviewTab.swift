@@ -283,7 +283,7 @@ struct JarvisHealthOverviewTab: View {
 
     private func sleepCaption(_ night: Night?) -> String {
         guard let night else { return "Not recorded" }
-        guard let target = sleepTarget else { return "Last night" }
+        guard let target = sleepTarget else { return snapshot.sleepGoalUnavailable ? "Goal unavailable" : "Last night" }
         let short = target - night.total
         return short >= 1.0 / 60 ? "\(format.hours(short)) short of \(format.hours(target))" : "Goal reached"
     }

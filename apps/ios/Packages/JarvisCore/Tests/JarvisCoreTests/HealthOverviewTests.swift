@@ -7,21 +7,15 @@ final class HealthOverviewTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
         XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(), "unset has no invented goal")
-        JarvisHealthGoals(sleepHours: 6.5, carbsGrams: 180).save(to: store)
-        XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(sleepHours: 6.5, carbsGrams: 180))
-        JarvisHealthGoals(sleepHours: 9, fatGrams: 55).save(to: store)
-        XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(sleepHours: 9, fatGrams: 55),
-                       "a cleared goal is removed")
-        JarvisHealthGoals(sleepHours: 0).save(to: store)
-        XCTAssertEqual(JarvisHealthGoals.load(from: store).sleepHours, 0, "zero is a goal, not unset")
+        JarvisHealthGoals(carbsGrams: 180).save(to: store)
+        XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(carbsGrams: 180))
+        JarvisHealthGoals(fatGrams: 55).save(to: store)
+        XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(fatGrams: 55), "a cleared goal is removed")
+        store.set(8.0, forKey: "jarvis.health.goal.sleepHours")
+        XCTAssertNil(JarvisHealthGoals.load(from: store).sleepHours, "an old device sleep goal is not read")
     }
 
-    func testSharedSleepGoalWinsAndNeverDividesByZero() {
-        XCTAssertEqual(JarvisSleepGoal.resolve(shared: 6.5, device: 8), 6.5)
-        XCTAssertEqual(JarvisSleepGoal.resolve(shared: 0, device: 8), 0)
-        XCTAssertEqual(JarvisSleepGoal.resolve(shared: nil, device: 8), 8, "the device goal stays until one is shared")
-        XCTAssertNil(JarvisSleepGoal.resolve(shared: nil, device: nil), "unset has no invented goal")
-        XCTAssertEqual(JarvisSleepGoal.resolve(shared: 30, device: 7), 7, "out of bounds is not a goal")
+    func testSleepGoalFractionNeverDividesByZero() {
         XCTAssertEqual(JarvisSleepGoal.fraction(total: 4, goal: 8), 0.5)
         XCTAssertEqual(JarvisSleepGoal.fraction(total: 4, goal: 0), 1)
         XCTAssertEqual(JarvisSleepGoal.fraction(total: 4, goal: nil), 0)

@@ -69,9 +69,9 @@ public struct JarvisHealthChartValues: Equatable, Sendable {
     }
 }
 
-/// The goals the owner saved under Settings → Health goals, stored on the device. Nil means no goal is set. Protein,
-/// steps, energy and training goals are the server targets from Settings. The shared sleep goal wins over the device
-/// one (`JarvisSleepGoal`).
+/// The goals shown on the Health cards. Nil means no goal is set. Calories, carbs and fat are saved on this device;
+/// `sleepHours` only carries the shared server goal and is never stored here. Protein, steps, energy and training
+/// goals are the server targets from Settings.
 public struct JarvisHealthGoals: Equatable, Sendable {
     public var sleepHours: Double?
     public var kcal: Double?
@@ -86,7 +86,6 @@ public struct JarvisHealthGoals: Equatable, Sendable {
     }
 
     public enum Key: String, CaseIterable, Sendable {
-        case sleepHours = "jarvis.health.goal.sleepHours"
         case kcal = "jarvis.health.goal.kcal"
         case carbsGrams = "jarvis.health.goal.carbsGrams"
         case fatGrams = "jarvis.health.goal.fatGrams"
@@ -97,11 +96,7 @@ public struct JarvisHealthGoals: Equatable, Sendable {
             let value = store.double(forKey: key.rawValue)
             return value.isFinite && value > 0 ? value : nil
         }
-        // Zero is a valid sleep goal, so only a missing value means unset.
-        let sleep = store.object(forKey: Key.sleepHours.rawValue) == nil
-            ? nil : JarvisSleepGoal.valid(store.double(forKey: Key.sleepHours.rawValue))
         return JarvisHealthGoals(
-            sleepHours: sleep,
             kcal: read(.kcal),
             carbsGrams: read(.carbsGrams),
             fatGrams: read(.fatGrams)
@@ -111,7 +106,7 @@ public struct JarvisHealthGoals: Equatable, Sendable {
     /// An unset goal removes its stored value.
     public func save(to store: UserDefaults = .standard) {
         let values: [(Key, Double?)] = [
-            (.sleepHours, sleepHours), (.kcal, kcal), (.carbsGrams, carbsGrams), (.fatGrams, fatGrams),
+            (.kcal, kcal), (.carbsGrams, carbsGrams), (.fatGrams, fatGrams),
         ]
         for (key, value) in values {
             if let value {

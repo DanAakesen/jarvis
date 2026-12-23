@@ -9,6 +9,7 @@ struct JarvisHealthSnapshot {
     var today: String
     var now: Date
     var goals: JarvisHealthGoals
+    var sleepGoalUnavailable = false
     var night: JarvisSleepTimeline
     /// Server and vault lifts, newest first.
     var lifts: [[String: JSONValue]] = []

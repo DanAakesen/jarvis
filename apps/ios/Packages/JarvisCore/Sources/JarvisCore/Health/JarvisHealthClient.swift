@@ -188,15 +188,22 @@ public enum JarvisSleepGoal {
         hours.flatMap { $0.isFinite && (0...24).contains($0) ? $0 : nil }
     }
 
-    /// The shared goal wins; the value saved on this device applies only while none is shared.
-    public static func resolve(shared: Double?, device: Double?) -> Double? {
-        valid(shared) ?? valid(device)
-    }
-
     /// The share of the goal slept. A goal of zero is already reached, so nothing is divided by zero.
     public static func fraction(total: Double, goal: Double?) -> Double {
         guard let goal = valid(goal) else { return 0 }
         return goal > 0 ? total / goal : 1
+    }
+}
+
+/// The shared sleep goal as Home and Health show it: the server's answer, or the last one read from it.
+public struct JarvisSharedSleepGoal: Equatable, Sendable {
+    public let hours: Double?
+    /// The read failed and the server was never read before, which is not the same as no goal set.
+    public let isUnavailable: Bool
+
+    public init(_ read: JarvisResolved<JarvisSleepTarget>) {
+        hours = JarvisSleepGoal.valid(read.value?.targets.sleepHours)
+        isUnavailable = read.value == nil && read.error != nil
     }
 }
 
