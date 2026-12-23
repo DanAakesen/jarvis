@@ -278,6 +278,47 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
+    /// The expanded camera fills the screen with one set of captions above its buttons. A swipe down or Minimize brings
+    /// the small preview back, it opens again, and the call is never left. Synthetic fixture, no camera or live session.
+    func testVoiceCameraFullScreenGoesBackToTheSmallPreview() {
+        app.terminate()
+        app.launchArguments = [
+            "--screenshot-chat-fixture", "--screenshot-voice-fixture", "--screenshot-voice-state=listening",
+            "--screenshot-voice-captions", "--screenshot-voice-video=expanded",
+        ]
+        app.launch()
+        let video = element("voice.video.fullscreen")
+        let minimize = element("voice.video.smaller")
+        let expand = element("voice.video.expand")
+        let end = element("voice.end")
+        let caption = element("voice.captions.current")
+        guard video.waitForExistence(timeout: 30) else {
+            attachTree("voice-camera-not-full-screen")
+            return XCTFail("The expanded camera did not fill the screen")
+        }
+        XCTAssertTrue(caption.waitForExistence(timeout: 5), "Captions missing over the video")
+        XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "voice.captions.current").count, 1,
+                       "Captions must be drawn once")
+        XCTAssertFalse(expand.exists, "The small preview must give way to the full screen")
+        XCTAssertTrue(end.waitForExistence(timeout: 5), "End missing over the video")
+        let window = app.windows.firstMatch.frame
+        for control in [minimize, element("voice.video.stop")] {
+            XCTAssertTrue(control.waitForExistence(timeout: 5), "A camera button is missing")
+            XCTAssertGreaterThanOrEqual(control.frame.minX, window.minX, "A camera button is cut off")
+            XCTAssertLessThanOrEqual(control.frame.maxX, window.maxX, "A camera button is cut off")
+        }
+        XCTAssertLessThanOrEqual(caption.frame.maxY, minimize.frame.minY + 1, "Captions must end above the buttons")
+        picture("design-voice-camera-full-screen")
+        video.swipeDown()
+        XCTAssertTrue(expand.waitForExistence(timeout: 5), "A swipe down must bring the small preview back")
+        XCTAssertTrue(end.exists, "A swipe down must not leave the call")
+        expand.tap()
+        XCTAssertTrue(minimize.waitForExistence(timeout: 5), "The camera did not open again")
+        minimize.tap()
+        XCTAssertTrue(expand.waitForExistence(timeout: 5), "Minimize must bring the small preview back")
+        XCTAssertTrue(end.exists, "Minimize must not leave the call")
+    }
+
     /// Synthetic Voice hourly forecast + Working + long caption history coverage (#2498, #2550):
     private static let voiceWeatherBaseArguments = [
         "--screenshot-chat-fixture", "--screenshot-voice-fixture",
