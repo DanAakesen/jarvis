@@ -40,10 +40,10 @@ function useSavedSleepGoal(account:string|null){
   useEffect(()=>setWritten(undefined),[read.data]);
   return {value:written??read.data?.targets.sleepHours??null,unsaved:written===undefined&&read.data?.targets.sleepHours===null,failed:!!read.error&&!read.data};
 }
-/** Jarvis's sleep goal; the copy on this PC stands in until Jarvis has one to give. */
+/** Jarvis's sleep goal; unset is no target. Only the browser preview has no Jarvis and uses this PC's value. */
 export function useSleepGoal(account:string|null){
-  const local=useSyncExternalStore(subscribe,()=>read("Sleep"));
-  return useSavedSleepGoal(account).value??local;
+  const local=useSyncExternalStore(subscribe,()=>read("Sleep")),saved=useSavedSleepGoal(account).value;
+  return window.jarvisWindow?saved:local;
 }
 
 /** `current` is the value in force; the field follows it until the owner types. */

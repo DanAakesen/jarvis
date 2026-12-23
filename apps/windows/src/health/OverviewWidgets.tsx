@@ -10,6 +10,7 @@ import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
 import { muscleGroups, type Lift, type Row } from "../chat/health-data";
 import { catchUp, liftsByExercise, streaks, weeksOf, workoutTypes, zoneMinutes } from "./health-math.mjs";
 import { heartRate, useHealth, useLifts, useMetric, useNutritionTargets, useRows, useTrainingTargets, useStored, valuesOf, yearOf } from "./health-read";
+import { useHealthProgress } from "./progress-data";
 import { dayPace, shareStanding, standing, standingWord, type Tone } from "../design/standing.mjs";
 import { Bullet, Chart, DayGrid, Legend, Split, fixed, shade, tone, whole } from "./health-charts";
 import { Panel, Stat, Stats, Stepper, average, dayText, known, lastKnown, mondays, signed, sum, useBody, useMusclePick, useTraining, useWindow, weekDays, type Session } from "./HealthParts";
@@ -94,13 +95,15 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
   const { today, span, account } = useHealth(), year = yearOf(today), energy = useEnergy(), training = useTraining(), view = useWindow(), first = view.from, last = view.to, targets = useTrainingTargets(), sleepGoal = useSleepGoal(account);
   const steps = useMetric("step_count"), sleep = useRows("daily.health.sleep"), resting = useMetric("resting_heart_rate");
   const at = year.indexOf(day);
-  const night = sleep.data?.items.find(row => String(row.sleep_date).slice(0, 10) === day), asleep = night ? sleepHours(night) : null;
+  // The server's figures for this day, as Home and Daily habits show them; the raw rows stand in until it is read.
+  const served = useHealthProgress({ period: "day", date: day === today ? undefined : day }).data?.days.find(d => d.date === day);
+  const night = sleep.data?.items.find(row => String(row.sleep_date).slice(0, 10) === day), asleep = served ? served.sleepHours : night ? sleepHours(night) : null;
   const sessions = training.sessions.filter(s => s.day === day), spent = sum(sessions.map(s => s.minutes));
   const hours = (v: unknown) => typeof v === "number" ? v : null;
   const stepsAll = valuesOf(steps.data?.items, "metric_date", view.days), pulseAll = valuesOf(resting.data?.items, "metric_date", view.days), sleepAll = valuesOf(sleep.data?.items, "sleep_date", view.days, row => sleepHours(row));
-  const here = view.days.indexOf(day), stepCount = here < 0 ? null : stepsAll[here], pulse = here < 0 ? null : pulseAll[here];
+  const here = view.days.indexOf(day), stepCount = served ? served.steps : here < 0 ? null : stepsAll[here], pulse = here < 0 ? null : pulseAll[here];
   const usual = (values: (number | null)[], text: (v: number) => string) => { const mean = average(values); return mean === null ? undefined : "avg " + text(mean) + " " + view.within; };
-  const goal = targets.data?.targets.dailySteps ?? null, burned = energy.burned[at] ?? null, eaten = energy.eaten[at] ?? null, active = energy.active[at] ?? null;
+  const goal = targets.data?.targets.dailySteps ?? null, burned = served ? served.burnedKcal : energy.burned[at] ?? null, eaten = energy.eaten[at] ?? null, active = served ? served.activeKcal : energy.active[at] ?? null;
   // A day that is still running is judged against what is due by now; its energy is not judged at all, since what was burned is not final.
   const open = day === today, budget = burned === null ? null : burned - (energy.deficitTarget ?? 0), eatenTone = open ? null : standing(eaten, budget, { lower: true, near: .9 });
   const stages = night ? [
@@ -112,7 +115,7 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
   const single = span === "day", shownBurned = single ? burned : burnedDays.length ? sum(burnedDays) : null;
   const compared = single ? burned !== null && eaten !== null ? { burned, eaten, days: 1 } : null : both.length ? { burned: sum(both.map(d => d.burned)), eaten: sum(both.map(d => d.eaten)), days: both.length } : null;
   const card = "Calories burned" + (single ? "" : " · " + view.heading);
-  const missing = !single || burned !== null ? null : energy.resting[at] == null ? "Resting not synced" : "Active not synced";
+  const missing = !single || burned !== null ? null : (served ? served.restingKcal : energy.resting[at]) == null ? "Resting not synced" : "Active not synced";
   const barTone = single ? eatenTone : null;
   return <Panel title="Day" w={3} flush reads={[steps, sleep, ...training.reads]}
     controls={<Stepper what="day" label={dayText(day, true)} previous={at > 0 && day > first ? () => onSelect(year[at - 1]) : undefined} next={at >= 0 && at < year.length - 1 && day < last ? () => onSelect(year[at + 1]) : undefined} />}>{() => <div className="jv-hl-day">
@@ -126,7 +129,7 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
         <DayTile icon={<Footprints aria-hidden="true" />} label="Steps" value={stepCount === null ? null : whole(stepCount)} foot={goal && stepCount !== null ? Math.round(stepCount / goal * 100) + "% of " + whole(goal) : usual(stepsAll, whole)}
           bar={goal && stepCount !== null ? { share: stepCount / goal, label: whole(stepCount) + " of " + whole(goal) + " steps", tone: standing(stepCount, goal, { pace: open ? dayPace() : 1 }) } : undefined} />
         <DayTile icon={<Moon aria-hidden="true" />} label="Sleep" value={typeof asleep === "number" ? hoursText(asleep) : null} foot={usual(sleepAll, hoursText)}
-          bar={typeof asleep === "number" ? { share: asleep / sleepGoal, label: hoursText(asleep) + " of " + hoursText(sleepGoal) + " asleep", tone: standing(asleep, sleepGoal, { near: .85 }) } : undefined} />
+          bar={typeof asleep === "number" && sleepGoal !== null ? { share: asleep / sleepGoal, label: hoursText(asleep) + " of " + hoursText(sleepGoal) + " asleep", tone: standing(asleep, sleepGoal, { near: .85 }) } : undefined} />
         <DayTile icon={<Barbell aria-hidden="true" />} label="Workout" value={sessions.length ? spent ? length(spent) : sessions.length + " logged" : null} foot={sessions.length ? sessions.length + (sessions.length === 1 ? " session" : " sessions") : "Rest day"} />
         <DayTile icon={<Fire aria-hidden="true" />} label="Active calories" value={active === null ? null : whole(active)} unit="kcal" foot={usual(view.cut(energy.active), v => whole(v) + " kcal")} />
         <DayTile icon={<BowlFood aria-hidden="true" />} label="Eaten" value={eaten === null ? null : whole(eaten)} unit="kcal" foot={eaten === null ? "Not logged" : usual(view.cut(energy.eaten), v => whole(v) + " kcal")} />
@@ -275,13 +278,13 @@ export function SleepStages({ w = 6, title = "Sleep" }: { w?: number; title?: st
     : <>
       <Stats>
         <Stat label="Average" tone={standing(average(nights), goal, { near: .85 })} value={hoursText(average(nights)!)} />
-        <Stat label="Nights on target" tone={shareStanding(slept.filter(v => v >= goal).length, slept.length)} value={slept.filter(v => v >= goal).length} unit={"of " + slept.length} />
+        {goal !== null && <Stat label="Nights on target" tone={shareStanding(slept.filter(v => v >= goal).length, slept.length)} value={slept.filter(v => v >= goal).length} unit={"of " + slept.length} />}
         {mean(deep) !== null && <Stat label="Deep, average" value={hoursText(mean(deep)!)} />}
         {mean(rem) !== null && <Stat label="REM, average" value={hoursText(mean(rem)!)} />}
       </Stats>
-      <Legend items={[...series.map(s => ({ name: s.name, colour: s.colour, value: one(mean(s.values)!) + " h" })), { name: "Target " + hoursText(goal), kind: "goal" as const }]} />
+      <Legend items={[...series.map(s => ({ name: s.name, colour: s.colour, value: one(mean(s.values)!) + " h" })), ...(goal === null ? [] : [{ name: "Target " + hoursText(goal), kind: "goal" as const }])]} />
       <Chart label={"Sleep per " + (view.weekly ? "week" : "night") + " by stage"} unit="h" format={one} labels={view.labels} axis={view.axis} step={2}
-        layers={[{ kind: "bars", series: series.map(s => ({ ...s, values: view.fold(s.values) })) }]} goals={[{ value: goal, label: "Target " + one(goal) + " h" }]}
+        layers={[{ kind: "bars", series: series.map(s => ({ ...s, values: view.fold(s.values) })) }]} goals={goal === null ? [] : [{ value: goal, label: "Target " + one(goal) + " h" }]}
         note={i => { const asleep = view.fold(total)[i]; return asleep === null ? null : <div className="is-total"><i /><span>Asleep</span><b>{hoursText(asleep)}</b></div>; }} />
     </>}</Panel>;
 }

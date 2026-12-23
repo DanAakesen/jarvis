@@ -224,7 +224,7 @@ export function Night() {
     ? <Empty icon={<Moon aria-hidden="true" />} title="No sleep synced in the last year" />
     : <>
       <Stats>
-        <Stat label="Asleep" tone={standing(asleep, goal, { near: .85 })} value={hoursText(asleep)} note={asleep >= goal ? "on target" : length((goal - asleep) * 60) + " short of " + hoursText(goal)} />
+        <Stat label="Asleep" tone={standing(asleep, goal, { near: .85 })} value={hoursText(asleep)} note={goal === null ? undefined : asleep >= goal ? "on target" : length((goal - asleep) * 60) + " short of " + hoursText(goal)} />
         {time(night.sleep_start) && time(night.sleep_end) && <Stat label="In bed" value={time(night.sleep_start) + " – " + time(night.sleep_end)} note={hours(night.in_bed_hours) === null ? undefined : hoursText(hours(night.in_bed_hours)!)} />}
         {hours(night.awake_hours) !== null && <Stat label="Awake" value={length(hours(night.awake_hours)! * 60)} />}
       </Stats>
@@ -257,23 +257,23 @@ export function ByWeekday() {
   const means = names.map((_, weekday) => average(values.filter((_, i) => (new Date(view.days[i] + "T12:00:00").getDay() + 6) % 7 === weekday)));
   return <Panel title="By weekday" sub={"average · " + view.text} w={4} reads={[sleep]}>{() => !known(means).length
     ? <Empty icon={<Moon aria-hidden="true" />} title={"No sleep synced " + view.inPeriod} />
-    : <Chart label="Average sleep per weekday" unit="h" format={one} step={2} labels={names} axis={names.map(name => name.slice(0, 3))} layers={[{ kind: "bars", series: [{ name: "Asleep", colour: tone(2), values: means }] }]} goals={[{ value: goal, label: "Target " + one(goal) + " h" }]} />}</Panel>;
+    : <Chart label="Average sleep per weekday" unit="h" format={one} step={2} labels={names} axis={names.map(name => name.slice(0, 3))} layers={[{ kind: "bars", series: [{ name: "Asleep", colour: tone(2), values: means }] }]} goals={goal === null ? [] : [{ value: goal, label: "Target " + one(goal) + " h" }]} />}</Panel>;
 }
 
 export function SleepTrend() {
   const { today, account } = useHealth(), sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useSleepGoal(account);
   const year = valuesOf(sleep.data?.items, "sleep_date", view.year, sleepHours), values = view.cut(year), list = known(values);
-  const week = view.year.map((day, i) => day >= weekStart(today) ? year[i] : null).filter((v): v is number => v !== null), owed = goal * week.length - sum(week);
+  const week = view.year.map((day, i) => day >= weekStart(today) ? year[i] : null).filter((v): v is number => v !== null), owed = goal === null ? 0 : goal * week.length - sum(week);
   return <Panel title="Trend" sub={"7-night average · " + view.text} w={5} reads={[sleep]}>{() => !list.length
     ? <Empty icon={<Moon aria-hidden="true" />} title={"No sleep synced " + view.inPeriod} />
     : <>
       <Stats>
         <Stat label="Average" tone={standing(average(values), goal, { near: .85 })} value={hoursText(average(values)!)} />
-        <Stat label="Nights on target" tone={shareStanding(list.filter(v => v >= goal).length, list.length)} value={list.filter(v => v >= goal).length} unit={"of " + list.length} />
-        <Stat label={owed >= 0 ? "Sleep owed this week" : "Sleep ahead this week"} tone={week.length ? standing(sum(week), goal * week.length, { near: .85 }) : null} value={week.length ? length(Math.abs(owed) * 60) : null} note={week.length ? week.length + (week.length === 1 ? " night" : " nights") + " so far" : "no night yet"} />
+        {goal !== null && <><Stat label="Nights on target" tone={shareStanding(list.filter(v => v >= goal).length, list.length)} value={list.filter(v => v >= goal).length} unit={"of " + list.length} />
+          <Stat label={owed >= 0 ? "Sleep owed this week" : "Sleep ahead this week"} tone={week.length ? standing(sum(week), goal * week.length, { near: .85 }) : null} value={week.length ? length(Math.abs(owed) * 60) : null} note={week.length ? week.length + (week.length === 1 ? " night" : " nights") + " so far" : "no night yet"} /></>}
       </Stats>
       <Chart label="Seven-night average of sleep" unit="h" format={one} min="auto" labels={view.days.map(day => dayText(day, true))} axis={view.days.map(day => dayText(day))}
-        layers={[{ kind: "line", name: "7-night average", colour: tone(2), values: view.cut(rolling(year, 7)) }]} compare={view.before(rolling(year, 7))} legend goals={[{ value: goal, label: "Target " + one(goal) + " h" }]} />
+        layers={[{ kind: "line", name: "7-night average", colour: tone(2), values: view.cut(rolling(year, 7)) }]} compare={view.before(rolling(year, 7))} legend goals={goal === null ? [] : [{ value: goal, label: "Target " + one(goal) + " h" }]} />
     </>}</Panel>;
 }
 

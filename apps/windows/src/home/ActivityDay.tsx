@@ -26,7 +26,7 @@ function Goal({ id, icon, label, value, share, tone: stands, foot, open }: {
 export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNote, protein, steps, sleep, workouts, log, openHealth, openTargets }: {
   show: (part: string) => boolean;
   kcal: Budget["kcal"] | undefined; restingBurned: number | null; activeBurned: number | null; budgetNote: ReactNode;
-  protein: Budget["protein"] | undefined; steps: DayGoal; sleep: DayGoal & { target: number };
+  protein: Budget["protein"] | undefined; steps: DayGoal; sleep: DayGoal;
   /** null while the workouts have not been read. */ workouts: ReturnType<typeof sessionsOf> | null; log: Map<string, Workout>;
   openHealth: (route: HealthRoute) => void; openTargets: () => void;
 }) {
@@ -38,7 +38,7 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNot
   const proteinEaten = protein?.eatenKnownGrams ?? null, proteinTarget = protein?.targetGrams ?? null, unknown = protein?.unknownProteinMeals ?? 0;
   const proteinLeft = protein?.remainingGrams ?? null;
   const stepLeft = steps.value === null || steps.target === null ? null : steps.target - steps.value;
-  const short = sleep.value === null ? null : Math.round((sleep.target - sleep.value) * 60);
+  const short = sleep.value === null || sleep.target === null ? null : Math.round((sleep.target - sleep.value) * 60);
 
   return <div className="jv-day">
     {show("active") && <BurnFigures label="Burned so far" resting={restingBurned} active={activeBurned} />}
@@ -74,7 +74,7 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, budgetNot
           foot={steps.value === null ? steps.note : steps.target === null ? "No step target" : whole(steps.value) + " of " + whole(steps.target)} />}
         {show("sleep") && <Goal id="sleep" icon={<Moon size={15} aria-hidden="true" />} label="Sleep" open={() => openHealth({ metric: "sleep", period: "Day" })}
           value={sleep.value === null ? "–" : hoursText(sleep.value)} share={progress(sleep.value, sleep.target)} tone={standing(sleep.value, sleep.target, { near: .85 })}
-          foot={short === null ? sleep.note : short > 0 ? hoursText(short / 60) + " short of " + hoursText(sleep.target) : "Target of " + hoursText(sleep.target) + " met"} />}
+          foot={sleep.value === null ? sleep.note : short === null ? "No sleep target" : short > 0 ? hoursText(short / 60) + " short of " + hoursText(sleep.target!) : "Target of " + hoursText(sleep.target!) + " met"} />}
       </div>
     </div>
     {(show("gym") || show("run")) && <div className="jv-day__foot">
