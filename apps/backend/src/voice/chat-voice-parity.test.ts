@@ -46,6 +46,8 @@ const result = (tools: Tools, index = -1) => tools.at(index)!.outcome.body!.resu
 const body = (tools: Tools, index = -1) => tools.at(index)!.outcome.body as Record<string, any>;
 /* eslint-enable @typescript-eslint/no-explicit-any */
 const confirmation = (tools: Tools) => String(body(tools).confirmation ?? '');
+/** Every tool execution in order. A repeated action shows here even when idempotent storage absorbs it. */
+const executed = (world: ParityWorld) => world.store.toolCalls.map(entry => `${entry.tool}:${entry.outcome}`);
 type Args = Record<string, unknown> | ((tools: Tools) => Record<string, unknown>);
 const call = (name: string, args: Args) => ({
   mcp: { tool: 'call_tool' as const, args: (tools: Tools) => ({ name, arguments: typeof args === 'function' ? args(tools) : args }) },
@@ -242,6 +244,8 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       for (const world of [chatWorld, voiceWorld, liveWorld!]) {
         expect(world.daily.vault.files.get('Personal/Dentist.md')?.content).toBe('The dentist is on Thursday at nine.');
         expect(world.store.toolCalls.filter(call => call.tool === 'vault_write')).toHaveLength(1);
+        expect(executed(world)).toEqual(['vault_write:ok', 'vault_search:ok']);
+        expect(world.daily.vault.writes.map(write => write.path)).toEqual(['Personal/Dentist.md']);
       }
       expectParity(rows);
       expectParity(liveRows!, ['voice', 'live']);
@@ -390,7 +394,14 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(observation.turns.at(-2)!.reply).toContain('2070 are left today');
         expect(observation.turns.at(-1)!.reply).toContain('need 88 grams of protein');
       }
-      for (const world of [chatWorld, voiceWorld, liveWorld!]) expect(await meals(world)).toEqual([expect.objectContaining({ energy_kcal: 330, protein_grams: 62 })]);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+        expect(await meals(world)).toEqual([expect.objectContaining({ energy_kcal: 330, protein_grams: 62 })]);
+        expect(world.daily.nutrition.reviews).toEqual(['log_estimate', 'confirm_estimate']);
+        expect(executed(world)).toEqual([
+          'health_food_review:ok', 'health_food_review:ok',
+          'health_query:ok', 'health_nutrition_targets:ok', 'health_query:ok', 'health_nutrition_targets:ok',
+        ]);
+      }
       expect(await captured(liveWorld!)).toEqual(['voice']);
       expect(readerPrompts.map(prompt => [prompt.reply.text, prompt.draft.mealName])).toEqual(Array(3).fill([approval, 'Chicken breast']));
       expectParity(rows);
@@ -1241,7 +1252,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       ['English', 'When is my next event?', [], /^I couldn't find your next event in the part of your calendar I read, so I can't say whether/u],
       ['Danish', 'Hvornår er min næste aftale?', [visit], /^Den næste aftale, jeg fandt, er mandag den 23\. november, 10:00 til 12:00, Visit\. Nogle kalendere kunne ikke læses/u],
     ])('S18k never calls the next event certain or none coming when a calendar could not be read, in all three (%s)', async (language, question, events, words) => {
-      const { rows, liveRows, chat, voice, live } = await runBoth({
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
         title: `S18k: a next-event read with an unreadable calendar ends with no text (${language})`,
         world: { google: withUnreadableCalendar(events) },
         ...sequenceLive([question]),
@@ -1252,6 +1263,38 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(observation.turns[0]!.reply).not.toMatch(/nothing in your calendar|ikke noget i din kalender|Your next event|Din næste aftale er/u);
       }
       expect([voice.turns[0]!.reply, live!.turns[0]!.reply]).toEqual([chat.turns[0]!.reply, chat.turns[0]!.reply]);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+        expect(executed(world)).toEqual(['calendar_next_event:ok']);
+        expect(world.googleCalls.filter(entry => entry.path.includes('/events'))).toHaveLength(2);
+      }
+      expectParity(rows);
+      expectParity(liveRows!, ['voice', 'live']);
+    }, 60_000);
+
+    const readableCalendar = async (_api: string, path: string) => (path.includes('calendarList')
+      ? { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] }
+      : { items: [visit] });
+
+    it.each([
+      ['English', 'When is my next event?', /^Your next event is .*23.*10:00.*12:00.*Visit/u],
+      ['Danish', 'Hvornår er min næste aftale?', /^Din næste aftale er mandag den 23\. november, 10:00 til 12:00, Visit/u],
+    ])('S18l answers the next event once, from one calendar read, in all three (%s)', async (language, question, words) => {
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+        title: `S18l: a next-event read ends with no text (${language})`,
+        world: { google: readableCalendar },
+        ...sequenceLive([question]),
+        script: nextRead,
+      });
+      for (const observation of [chat, voice, live!]) {
+        expect(observation.turns.map(turn => turn.kind)).toEqual(['receipt']);
+        expect(observation.turns[0]!.reply).toMatch(words);
+        expect(observation.turns[0]!.reply).not.toMatch(/could not be read|couldn't find|kunne ikke/u);
+      }
+      expect([voice.turns[0]!.reply, live!.turns[0]!.reply]).toEqual([chat.turns[0]!.reply, chat.turns[0]!.reply]);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+        expect(executed(world)).toEqual(['calendar_next_event:ok']);
+        expect(world.googleCalls.filter(entry => entry.path.includes('/events'))).toHaveLength(1);
+      }
       expectParity(rows);
       expectParity(liveRows!, ['voice', 'live']);
     }, 60_000);
