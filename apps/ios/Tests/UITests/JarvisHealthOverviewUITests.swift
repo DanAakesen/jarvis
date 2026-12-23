@@ -1,9 +1,10 @@
 import XCTest
 
 /// Opens the Health overview (#2447) on the synthetic Health fixture and attaches pictures, so a pull request's
-/// tap-test artifact shows the page: each part of the overview, the Energy card, every tab on the 13 weeks period and
-/// the overview in the dark theme. It checks that the week card is drawn, that a card opens its tab and that the
-/// Period menu changes the period. Kept short: it shares the tap test's time limit. Synthetic fixture data only.
+/// tap-test artifact shows the page: each part of the overview, Training and Nutrition on the 13 weeks period and the
+/// overview in the dark theme. It checks that the Health Briefing is drawn, that a card opens its tab, that the Period
+/// menu changes the period and that Overview, Training and Nutrition are the only tabs. Kept short: it shares the tap
+/// test's time limit. Synthetic fixture data only.
 final class JarvisHealthOverviewUITests: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
@@ -16,36 +17,40 @@ final class JarvisHealthOverviewUITests: XCTestCase {
     func testHealthOverview() {
         app.launchArguments = ["--screenshot-health-fixture"]
         app.launch()
-        XCTAssertTrue(element("health.overview.week").waitForExistence(timeout: 30), "The Health overview did not open")
+        XCTAssertTrue(element("health.overview.briefing").waitForExistence(timeout: 30), "The Health overview did not open")
         picture("health-overview-top")
         app.swipeUp()
         picture("health-overview-middle")
         app.swipeUp()
         picture("health-overview-bottom")
-        if scrollClear(element("health.overview.nutrition")) { picture("health-overview-energy") }
+        for removed in ["steps", "sleep", "body"] {
+            XCTAssertFalse(element("health.tab.\(removed)").exists, "The removed \(removed) tab is still offered")
+        }
 
-        let steps = element("health.overview.steps")
-        guard steps.waitForExistence(timeout: 5), scrollClear(steps) else { return XCTFail("The Steps card never showed") }
-        tapVisiblePart(of: steps)
+        let training = element("health.overview.openTraining")
+        guard training.waitForExistence(timeout: 5), scrollClear(training) else {
+            return XCTFail("The Training card never showed")
+        }
+        tapVisiblePart(of: training)
         let period = element("health.span")
-        XCTAssertTrue(period.waitForExistence(timeout: 5), "The Steps card did not open Steps")
-        picture("health-steps")
+        XCTAssertTrue(period.waitForExistence(timeout: 5), "The Training card did not open Training")
+        picture("health-training")
 
         period.tap()
         let weeks = element("health.span.threeMonths")
         guard weeks.waitForExistence(timeout: 5) else { return XCTFail("The Period menu did not open") }
         weeks.tap()
         XCTAssertEqual(period.value as? String, "13 weeks", "The Period menu did not change the period")
-        picture("health-steps-13-weeks")
-        for tab in ["training", "sleep", "nutrition", "body"] {
-            element("health.tab.\(tab)").tap()
-            picture("health-\(tab)-13-weeks")
-        }
+        picture("health-training-13-weeks")
+        element("health.tab.nutrition").tap()
+        picture("health-nutrition-13-weeks")
+        element("health.tab.overview").tap()
+        XCTAssertTrue(element("health.overview.briefing").waitForExistence(timeout: 5), "Overview did not return")
 
         app.terminate()
         app.launchArguments = ["--screenshot-health-fixture", "--appearance-audit=dark-composer-radius"]
         app.launch()
-        XCTAssertTrue(element("health.overview.week").waitForExistence(timeout: 30), "The dark overview did not open")
+        XCTAssertTrue(element("health.overview.briefing").waitForExistence(timeout: 30), "The dark overview did not open")
         picture("health-overview-dark")
     }
 

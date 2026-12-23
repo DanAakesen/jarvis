@@ -23,27 +23,38 @@ struct JarvisTodayFixture {
             days[formatter.string(from: date)] = JarvisDailyActivityDay(
                 activeKilocalories: offset == 0 ? 420 : 360,
                 exerciseMinutes: offset == 0 ? 24 : 30,
-                observedAt: now
+                observedAt: now,
+                restingKilocalories: offset == 0 ? 1_150 : 1_780
             )
         }
         return JarvisDailyActivitySnapshot(days: days, fetchedAt: now)
     }
 
-    /// Last night and the one before, for the Sleep tile.
+    /// Last night, for the sleep goal.
     var sleep: JarvisHomeSleep {
         let row: [String: JSONValue] = [
             "sleep_date": .string("2026-11-02"), "total_sleep_hours": .number(6.9), "deep_hours": .number(0.8),
             "rem_hours": .number(1.5), "core_hours": .number(4.3), "awake_hours": .number(0.3),
         ]
-        return JarvisHomeSleep(last: JarvisHealthSleepNight.nights(from: [row])["2026-11-02"]!, previousTotal: 7.2)
+        return JarvisHomeSleep(last: JarvisHealthSleepNight.nights(from: [row])["2026-11-02"]!)
     }
 
-    /// Energy left today for the Energy tile.
+    /// Energy for the day.
     var energy: JarvisTodayNutritionBudget? {
         let json = """
         {"localDate":"2026-11-02","kcal":{"restingKcal":1800,"activeKcal":420,"deficitKcal":300,"eatenKcal":1134,"allowanceKcal":1920,"remainingKcal":786}}
         """
         return try? JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(json.utf8))
+    }
+
+    /// Protein and the daily goals for the Home activity card.
+    var progress: JarvisHealthProgress? {
+        let json = """
+        {"date":"2026-11-02","days":[],"previousDays":[],"summaries":{},
+         "todayBudget":{"protein":{"targetGrams":160,"eatenKnownGrams":112,"unknownProteinMeals":0}},
+         "targets":{"proteinGrams":160,"steps":8000,"sleepHours":7}}
+        """
+        return try? JSONDecoder().decode(JarvisHealthProgress.self, from: Data(json.utf8))
     }
 
     /// The brief only gives the Today card its "Brief 14:30" time; its text is not shown on Home.

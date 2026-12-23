@@ -4,207 +4,6 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-// MARK: - Steps
-
-/// Steps over the period from the menu: a bar a day up to 4 weeks, a bar a week beyond (that week's average a day),
-/// against the daily target the server holds. Today, or the week holding it, is drawn faint: it is still running.
-struct JarvisHealthStepsTab: View {
-    let snapshot: JarvisHealthSnapshot
-    let derived: JarvisHealthDerived
-    let actions: JarvisHealthActions
-    let format: JarvisHealthFormat
-    let span: JarvisHealthSpan
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-
-    private var read: JarvisHealthRead { snapshot.data.steps }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.large) {
-            period
-            JarvisPanel(title: "When you walk") {
-                JarvisHealthUnavailable(
-                    title: "Hours of the day are not available yet",
-                    message: "Apple Health syncs daily step totals, so there is no weekday-by-hour view to draw."
-                )
-            }
-        }
-    }
-
-    private var period: some View {
-        let palette = design.palette
-        let target = derived.dailyStepTarget
-        let figures = derived.steps(span)
-        return JarvisPanel(title: "Steps", subtitle: span.periodTitle) {
-            if let figures, figures.recordedDays > 0 {
-                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-                    if let average = figures.average {
-                        Text(format.number(average)).jarvisType(.numLG).foregroundStyle(palette.ink)
-                        Text("a day on average").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                    } else {
-                        Text("No finished day recorded yet").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                    }
-                }
-                JarvisStackedBarChart(
-                    buckets: figures.bars.map { bar in
-                        JarvisStackedBarBucket(
-                            id: bar.id, label: bar.label,
-                            segments: bar.value.map { [JarvisStackedBarSegment(id: "steps", value: $0, color: palette.data1)] } ?? [],
-                            isInProgress: bar.isInProgress
-                        )
-                    },
-                    height: JarvisHealthLayout.weekBarHeight,
-                    goal: target, goalLabel: target.map { format.thousands($0) }
-                )
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(summary(figures))
-                JarvisLegend(items: [
-                    JarvisLegendItem(id: "steps", title: span.grain == .day ? "Steps a day" : "Average a day, by week",
-                                     value: nil, color: palette.data1),
-                    JarvisLegendItem(id: "running", title: span.grain == .day ? "Today so far" : "This week so far",
-                                     value: nil, color: palette.data1.opacity(JarvisChartMetrics.inProgressOpacity)),
-                ] + (target.map { [JarvisLegendItem(id: "target", title: "Target \(format.number($0)) a day", value: nil,
-                                                    color: palette.inkMuted, mark: .dashedLine)] } ?? []))
-                JarvisHealthFacts(facts: facts(figures, target: target))
-                if target == nil {
-                    JarvisHealthNote(text: "No daily step target is set on the server.")
-                }
-            } else {
-                JarvisHealthReadStatus(read: read, emptyText: "No steps recorded in this period.", language: snapshot.language,
-                                       retry: actions.retry)
-            }
-        }
-    }
-
-    private func summary(_ figures: JarvisHealthStepsPeriod) -> String {
-        var text = "Steps, \(span.periodTitle.lowercased())"
-        if let average = figures.average { text += ", \(format.number(average)) a day on average over finished days" }
-        if let target = derived.dailyStepTarget, let days = figures.daysAtTarget {
-            text += ", \(days) days at the \(format.number(target)) target"
-        }
-        return text
-    }
-
-    private func facts(_ figures: JarvisHealthStepsPeriod, target: Double?) -> [JarvisHealthFact] {
-        var facts = [
-            JarvisHealthFact(label: "Total", value: format.number(figures.total)),
-            JarvisHealthFact(label: "Days recorded", value: "\(figures.recordedDays)", unit: "of \(figures.countableDays)"),
-        ]
-        if let days = figures.daysAtTarget {
-            facts.append(JarvisHealthFact(label: "Days at target", value: "\(days)"))
-        }
-        if let weeks = figures.weeksAtTarget {
-            facts.append(JarvisHealthFact(label: "Weeks at target", value: "\(weeks.reached)", unit: "of \(weeks.of) finished"))
-        }
-        return facts
-    }
-}
-
-// MARK: - Sleep
-
-struct JarvisHealthSleepTab: View {
-    let snapshot: JarvisHealthSnapshot
-    let derived: JarvisHealthDerived
-    let actions: JarvisHealthActions
-    let format: JarvisHealthFormat
-    let span: JarvisHealthSpan
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-
-    private var read: JarvisHealthRead { snapshot.data.sleep }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.large) {
-            lastNight
-            everyNight
-        }
-    }
-
-    private func stageHours(_ stage: String) -> Double {
-        snapshot.night.segments.filter { $0.stage == stage }
-            .reduce(0) { $0 + $1.end.timeIntervalSince($1.start) } / 3600
-    }
-
-    private var lastNight: some View {
-        let palette = design.palette
-        let segments = snapshot.night.segments
-        return JarvisPanel(title: "Last night") {
-            if let first = segments.first, let last = segments.last {
-                JarvisHealthFacts(facts: [
-                    JarvisHealthFact(label: "Asleep", value: format.hours(snapshot.night.asleepHours)),
-                    JarvisHealthFact(label: "In bed", value: format.hours(last.end.timeIntervalSince(first.start) / 3600)),
-                    JarvisHealthFact(label: "To bed", value: format.clock(first.start)),
-                    JarvisHealthFact(label: "Woke", value: format.clock(last.end)),
-                ])
-                JarvisHypnogram(timeline: snapshot.night, format: format)
-                JarvisLegend(items: JarvisSleepStage.allCases.map { stage in
-                    JarvisLegendItem(id: stage.rawValue, title: stage.title, value: format.hours(stageHours(stage.rawValue)),
-                                     color: stage.color(palette))
-                })
-            } else if let latest = derived.latestNight, let total = latest.total {
-                JarvisHealthFacts(facts: [
-                    JarvisHealthFact(label: "Asleep", value: format.hours(total)),
-                    JarvisHealthFact(label: "Night of", value: format.day(latest.date)),
-                ])
-                JarvisHealthNote(text: "The night's stages come from Apple Health on this iPhone and are not available right now.")
-            } else {
-                JarvisHealthReadStatus(read: read, emptyText: "No sleep recorded yet.", language: snapshot.language, retry: actions.retry)
-            }
-            JarvisHealthUnavailable(
-                title: "Heart rate, variability, breathing and blood oxygen are not available yet",
-                message: "They are not part of the Apple Health sync, so none is shown."
-            )
-        }
-    }
-
-    /// Every night of the period: one column a night up to 4 weeks, each week's average night beyond, stages stacked
-    /// deep at the bottom. No sleep target is served, so there is no target line and no "on target" count.
-    private var everyNight: some View {
-        let palette = design.palette
-        let figures = derived.sleep(span)
-        return JarvisPanel(title: span.grain == .day ? "Every night" : "Average night, by week", subtitle: span.periodTitle) {
-            if let figures, figures.recordedNights > 0 {
-                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-                    if let average = figures.average {
-                        Text(format.hours(average)).jarvisType(.numLG).foregroundStyle(palette.ink)
-                        Text("a night on average").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                    }
-                    Spacer(minLength: 0)
-                    Text("\(figures.recordedNights) of \(figures.countableDays) nights recorded")
-                        .jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                }
-                JarvisStackedBarChart(
-                    buckets: figures.columns.map { column in
-                        JarvisStackedBarBucket(
-                            id: column.id, label: column.label,
-                            segments: column.hasNight ? [
-                                JarvisStackedBarSegment(id: "deep", value: column.deep, color: JarvisSleepStage.deep.color(palette)),
-                                JarvisStackedBarSegment(id: "core", value: column.core, color: JarvisSleepStage.core.color(palette)),
-                                JarvisStackedBarSegment(id: "rem", value: column.rem, color: JarvisSleepStage.rem.color(palette)),
-                                JarvisStackedBarSegment(id: "awake", value: column.awake, color: JarvisSleepStage.awake.color(palette)),
-                            ] : [],
-                            isInProgress: column.isInProgress
-                        )
-                    },
-                    height: JarvisHealthLayout.nightsHeight
-                )
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Sleep, \(span.periodTitle.lowercased()): \(figures.recordedNights) nights recorded"
-                    + (figures.average.map { ", \(format.hours($0)) a night on average" } ?? ""))
-                JarvisLegend(items: JarvisSleepStage.allCases.reversed().map { stage in
-                    JarvisLegendItem(id: stage.rawValue, title: stage.title, value: nil, color: stage.color(palette))
-                } + (span.grain == .week
-                    ? [JarvisLegendItem(id: "running", title: "This week so far", value: nil,
-                                        color: JarvisSleepStage.core.color(palette).opacity(JarvisChartMetrics.inProgressOpacity))]
-                    : []))
-            } else {
-                JarvisHealthReadStatus(read: read, emptyText: "No nights recorded in this period.", language: snapshot.language,
-                                       retry: actions.retry)
-            }
-        }
-    }
-}
-
 // MARK: - Nutrition
 
 struct JarvisHealthNutritionTab: View {
@@ -221,16 +20,25 @@ struct JarvisHealthNutritionTab: View {
     @State private var choosingPhotoSource = false
     @State private var pickingPhoto = false
     @State private var pickedPhoto: PhotosPickerItem?
+    @State private var metric = Metric.kcal
+    @State private var selectedBar: String?
+
+    private enum Metric: CaseIterable {
+        case kcal, protein
+
+        var title: String { self == .kcal ? "Calories eaten" : "Protein" }
+        var unit: String { self == .kcal ? "kcal" : "g" }
+        var id: String { self == .kcal ? "kcal" : "protein" }
+    }
 
     private var mealsKcal: Double { snapshot.meals.compactMap(\.kcal).reduce(0, +) }
-    private var mealsProtein: Double { snapshot.meals.compactMap(\.protein).reduce(0, +) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.large) {
-            today
+            report
             meals
-            loggedDays
         }
+        .onChange(of: span) { _, _ in selectedBar = nil }
         .fullScreenCover(isPresented: $showingCamera, onDismiss: {
             if let captured { startScan(captured); self.captured = nil }
         }) {
@@ -284,54 +92,6 @@ struct JarvisHealthNutritionTab: View {
 
     private var mealsKnown: Bool {
         (!snapshot.mealsLoading && !snapshot.mealsFailed) || !snapshot.meals.isEmpty
-    }
-
-    @ViewBuilder private var mealsStatus: some View {
-        if snapshot.mealsFailed {
-            JarvisFailureNotice(
-                title: JarvisHealthFailure.failed.title(language: snapshot.language),
-                actionTitle: JarvisHealthCopy(language: snapshot.language).text(.retry), action: actions.retry
-            )
-        } else {
-            JarvisSkeletonLine(height: theme.size.skeletonLineHeight)
-        }
-    }
-
-    private var today: some View {
-        let palette = design.palette
-        let budget = snapshot.data.todayBudget?.kcal
-        let energyKnown = budget != nil || mealsKnown
-        let eaten = budget?.eatenKcal ?? mealsKcal
-        let allowance = budget?.allowanceKcal ?? snapshot.goals.kcal
-        let proteinGoal = snapshot.data.nutritionTargets?.targets.proteinGrams ?? snapshot.goals.proteinGrams
-        return JarvisPanel(title: "Today") {
-            if energyKnown {
-                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-                    Text(format.number(eaten)).jarvisType(.numLG).foregroundStyle(palette.ink)
-                    Text("of \(format.number(allowance)) kcal").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                    if mealsKnown {
-                        Text("\(snapshot.meals.count) meals").jarvisType(.bodySmall).foregroundStyle(palette.inkFaint)
-                    }
-                }
-                JarvisBulletMeter(
-                    name: "Energy", value: eaten, goal: allowance, maximum: nil,
-                    valueText: "\(format.number(eaten)) kcal",
-                    goalText: allowance >= eaten ? "\(format.number(allowance - eaten)) kcal left" : "\(format.number(eaten - allowance)) kcal over"
-                )
-            }
-            if mealsKnown {
-                JarvisBulletMeter(
-                    name: "Protein", value: mealsProtein, goal: proteinGoal, maximum: nil,
-                    valueText: "\(format.number(mealsProtein)) g",
-                    goalText: proteinGoal >= mealsProtein ? "\(format.number(proteinGoal - mealsProtein)) g left" : "goal reached"
-                )
-            } else {
-                mealsStatus
-            }
-            if snapshot.data.todayBudget == nil && snapshot.data.budgetFailure != nil {
-                JarvisHealthNote(text: "Today's calorie allowance could not be loaded, so the goal set on this iPhone is used.")
-            }
-        }
     }
 
     private var meals: some View {
@@ -423,43 +183,114 @@ struct JarvisHealthNutritionTab: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// The period's logged days, and what a logged day held on average. Days without a meal are not counted, and
-    /// today joins the averages once it is over.
-    private var loggedDays: some View {
+    private func values(_ metric: Metric) -> [String: Double] { metric == .kcal ? derived.kcal : derived.protein }
+
+    /// One bar: a day, or a week's average over its logged days.
+    private struct Bar: Identifiable {
+        let id: String
+        let label: String
+        let days: [String]
+        let isInProgress: Bool
+    }
+
+    private var bars: [Bar] {
+        guard let window = derived.window(span) else { return [] }
+        if span.grain == .day {
+            return window.days.map {
+                Bar(id: $0, label: format.weekday($0), days: [$0], isInProgress: $0 == snapshot.today)
+            }
+        }
+        return window.buckets(.week).map { bucket in
+            Bar(id: bucket.start, label: format.day(bucket.start),
+                days: window.days.filter { $0 >= bucket.start && $0 <= bucket.end },
+                isInProgress: bucket.end >= snapshot.today)
+        }
+    }
+
+    private func average(_ metric: Metric, days: [String]) -> Double? {
+        let logged = days.filter(derived.loggedDays.contains).compactMap { values(metric)[$0] }
+        return logged.isEmpty ? nil : logged.reduce(0, +) / Double(logged.count)
+    }
+
+    /// The period's logged days. A day without a meal is not logged, never zero.
+    private var report: some View {
         let palette = design.palette
         let figures = derived.nutrition(span)
-        return JarvisPanel(title: "Logged days", subtitle: span.periodTitle) {
+        return JarvisPanel(title: "Nutrition", accessory: {
+            Text(span.periodTitle).jarvisType(.caption).foregroundStyle(palette.inkMuted)
+        }) {
             if snapshot.data.nutritionDays.items.isEmpty || figures == nil {
                 JarvisHealthReadStatus(
                     read: snapshot.data.nutritionDays, emptyText: "No meals logged yet.",
                     language: snapshot.language, retry: actions.retry
                 )
             } else if let figures {
-                JarvisLoggedSquares(rows: figures.rows, logged: derived.loggedDays, today: snapshot.today,
-                                    summary: "\(figures.loggedCount) of \(figures.countableDays) days with a logged meal, \(span.periodTitle.lowercased())")
-                JarvisLegend(items: [
-                    JarvisLegendItem(id: "logged", title: "Logged", value: nil, color: palette.accent),
-                    JarvisLegendItem(id: "none", title: "Not logged", value: nil, color: palette.track),
-                    JarvisLegendItem(id: "today", title: "Today", value: nil, color: palette.ink, mark: .dashedOutline),
-                ])
-                if figures.currentStretch > 0 {
-                    Text("Logging, day \(figures.currentStretch)").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                }
-                JarvisHealthFacts(facts: loggedFacts(figures))
+                reportContent(figures)
             }
         }
+        .accessibilityIdentifier("health.nutrition.report")
     }
 
-    private func loggedFacts(_ figures: JarvisHealthNutritionPeriod) -> [JarvisHealthFact] {
-        var facts = [JarvisHealthFact(label: "Logged", value: "\(figures.loggedCount)", unit: "of \(figures.countableDays) days")]
-        if let kcal = figures.kcalPerLoggedDay {
-            facts.append(JarvisHealthFact(label: "Per logged day", value: format.number(kcal), unit: "kcal"))
+    @ViewBuilder private func reportContent(_ figures: JarvisHealthNutritionPeriod) -> some View {
+        let palette = design.palette
+        let logged = figures.window.days.filter(derived.loggedDays.contains)
+        let totalKcal = logged.compactMap { derived.kcal[$0] }
+        let loggedText = "\(figures.loggedCount) of \(figures.countableDays) days logged"
+        HStack(alignment: .top, spacing: theme.spacing.medium) {
+            ForEach(Metric.allCases, id: \.self) { option in
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    JarvisChip(title: option.title, isOn: metric == option, isLarge: false,
+                               identifier: "health.nutrition.metric.\(option.id)") {
+                        metric = option
+                        selectedBar = nil
+                    }
+                    JarvisHealthReadout(fact: JarvisHealthFact(
+                        label: option == .kcal ? "Total" : "Average a logged day",
+                        value: (option == .kcal
+                                ? (totalKcal.isEmpty ? nil : totalKcal.reduce(0, +))
+                                : average(.protein, days: logged)).map { format.number($0) } ?? "—",
+                        unit: option.unit
+                    ))
+                    Text(loggedText).jarvisType(.caption).foregroundStyle(palette.inkFaint)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        if let protein = figures.proteinPerLoggedDay {
-            facts.append(JarvisHealthFact(label: "Protein per logged day", value: format.number(protein), unit: "g"))
+        let bars = bars
+        JarvisStackedBarChart(
+            buckets: bars.map { bar in
+                JarvisStackedBarBucket(
+                    id: bar.id, label: bar.label,
+                    segments: average(metric, days: bar.days).map {
+                        [JarvisStackedBarSegment(id: metric.id, value: $0,
+                                                 color: metric == .kcal ? palette.data1 : palette.data2)]
+                    } ?? [],
+                    isInProgress: bar.isInProgress
+                )
+            },
+            height: JarvisHealthLayout.weekBarHeight, selectedID: selectedBar, onSelect: { selectedBar = $0 }
+        )
+        if let selected = bars.first(where: { $0.id == selectedBar }) {
+            JarvisKeyValueRow(label: selected.days.count == 1 ? format.day(selected.id) : "Week of \(format.day(selected.id))",
+                              value: barText(selected))
         }
-        facts.append(JarvisHealthFact(label: "Longest stretch", value: "\(figures.longestStretch)", unit: "days"))
-        return facts
+        JarvisKeyValueRow(label: "Budget on logged days", value: budgetText(figures.window), showsTopDivider: true)
+        JarvisHealthNote(text: "Days without a meal are excluded. Workout calories are part of active calories.")
+    }
+
+    private func barText(_ bar: Bar) -> String {
+        let parts = Metric.allCases.compactMap { metric in
+            average(metric, days: bar.days).map { "\(format.number($0)) \(metric.unit)\(metric == .protein ? " protein" : "")" }
+        }
+        if parts.isEmpty { return "Not logged" }
+        return (bar.days.count == 1 ? "" : "Average ") + parts.joined(separator: " · ")
+    }
+
+    /// The server serves budgets for the last 30 days, so a longer period shows no figure.
+    private func budgetText(_ window: JarvisHealthWindow) -> String {
+        guard span.grain == .day,
+              let budget = snapshot.data.monthProgress?.loggedBudget(from: window.start, to: snapshot.today) else { return "—" }
+        return "\(format.number(budget.budgetKcal)) kcal across \(budget.days) \(budget.days == 1 ? "day" : "days")"
     }
 
     @MainActor private func openCamera() async {

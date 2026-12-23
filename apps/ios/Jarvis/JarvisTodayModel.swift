@@ -54,6 +54,7 @@ final class JarvisTodayModel: ObservableObject {
     @Published private(set) var workouts = JarvisTodaySection<[JarvisGymLogEntry]>()
     @Published private(set) var sleep = JarvisTodaySection<JarvisHomeSleep>()
     @Published private(set) var energy = JarvisTodaySection<JarvisTodayNutritionBudget>()
+    @Published private(set) var progress = JarvisTodaySection<JarvisHealthProgress>()
     @Published private(set) var lastLoadedAt: Date?
     @Published private(set) var now: Date
     @Published var activity = JarvisTodayActivityState(range: .week)
@@ -110,7 +111,7 @@ final class JarvisTodayModel: ObservableObject {
         }
     }
 
-    @Published private var trainingTargets: JarvisHealthTargets?
+    @Published private(set) var trainingTargets: JarvisHealthTargets?
     var periodWorkoutTarget: Double? {
         if let fixture = dependencies.fixture {
             return JarvisHealthLogic.sessionTarget(fixture.weeklyTrainingTarget, days: activity.range.dayCount)
@@ -169,10 +170,11 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedActivity: Void = loadActivity()
         async let loadedSleep: Void = loadSleep()
         async let loadedEnergy: Void = loadEnergy()
+        async let loadedProgress: Void = loadProgress()
         async let loadedBriefing: Void = force ? briefing.reload() : briefing.ensure()
         trainingTargets = try? await dependencies.healthClient?.trainingTargets()
         _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity, loadedSleep, loadedEnergy,
-                   loadedBriefing)
+                   loadedProgress, loadedBriefing)
         lastLoadedAt = dependencies.now()
     }
 
@@ -268,6 +270,7 @@ final class JarvisTodayModel: ObservableObject {
         dailyActivity = JarvisTodaySection(value: fixture.dailyActivity, isLoading: false)
         sleep = JarvisTodaySection(value: fixture.sleep, isLoading: false)
         energy = JarvisTodaySection(value: fixture.energy, isLoading: false)
+        progress = JarvisTodaySection(value: fixture.progress, isLoading: false)
         lastLoadedAt = now
     }
 
@@ -284,7 +287,7 @@ final class JarvisTodayModel: ObservableObject {
             let nights = JarvisHealthSleepNight.nights(from: try await client.query(query).items)
             let recorded = nights.values.filter { $0.total != nil }.sorted { $0.date > $1.date }
             guard let last = recorded.first else { throw JarvisTodayDataError.unavailable }
-            return JarvisHomeSleep(last: last, previousTotal: recorded.dropFirst().first?.total)
+            return JarvisHomeSleep(last: last)
         }
         sleep = Self.merged(sleep, result)
     }
@@ -301,6 +304,21 @@ final class JarvisTodayModel: ObservableObject {
             }
         } catch {
             energy = Self.merged(energy, Self.result(for: error))
+        }
+    }
+
+    private func loadProgress() async {
+        guard let client = dependencies.healthClient else {
+            progress = Self.merged(progress, .failure(.unavailable))
+            return
+        }
+        do {
+            switch try await client.fetchHealthProgress(period: "day", validator: nil) {
+            case .modified(let value, _): progress = Self.merged(progress, .success(value))
+            case .notModified: break
+            }
+        } catch {
+            progress = Self.merged(progress, Self.result(for: error))
         }
     }
 

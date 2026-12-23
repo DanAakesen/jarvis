@@ -10,8 +10,12 @@ public struct JarvisDailyActivityDay: Codable, Equatable, Sendable {
     public let observedAt: Date
     public let isStale: Bool
     public let isPartial: Bool
+    /// Apple Health basal energy, read on this iPhone only.
+    public let restingKilocalories: Double?
 
-    public init(activeKilocalories: Double?, exerciseMinutes: Double?, observedAt: Date, isStale: Bool = false, isPartial: Bool = false) {
+    public init(activeKilocalories: Double?, exerciseMinutes: Double?, observedAt: Date, isStale: Bool = false,
+                isPartial: Bool = false, restingKilocalories: Double? = nil) {
+        self.restingKilocalories = Self.valid(restingKilocalories)
         self.activeKilocalories = Self.valid(activeKilocalories)
         self.exerciseMinutes = Self.valid(exerciseMinutes)
         self.observedAt = observedAt
@@ -43,7 +47,8 @@ public struct JarvisDailyActivitySnapshot: Codable, Equatable, Sendable {
     public func merging(local: Self) -> Self {
         var merged = days.mapValues {
             JarvisDailyActivityDay(activeKilocalories: $0.activeKilocalories,
-                exerciseMinutes: $0.exerciseMinutes, observedAt: $0.observedAt, isStale: true, isPartial: $0.isPartial)
+                exerciseMinutes: $0.exerciseMinutes, observedAt: $0.observedAt, isStale: true, isPartial: $0.isPartial,
+                restingKilocalories: $0.restingKilocalories)
         }
         for (day, value) in local.days {
             let prior = merged[day]
@@ -53,7 +58,8 @@ public struct JarvisDailyActivitySnapshot: Codable, Equatable, Sendable {
                 observedAt: value.observedAt,
                 isStale: value.isStale || (value.activeKilocalories == nil && prior?.activeKilocalories != nil)
                     || (value.exerciseMinutes == nil && prior?.exerciseMinutes != nil),
-                isPartial: value.isPartial || ((value.activeKilocalories == nil || value.exerciseMinutes == nil) && prior?.isPartial == true)
+                isPartial: value.isPartial || ((value.activeKilocalories == nil || value.exerciseMinutes == nil) && prior?.isPartial == true),
+                restingKilocalories: value.restingKilocalories ?? prior?.restingKilocalories
             )
         }
         return Self(days: merged, fetchedAt: local.fetchedAt)

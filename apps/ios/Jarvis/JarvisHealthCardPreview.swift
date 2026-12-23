@@ -2,12 +2,11 @@
 import JarvisCore
 import SwiftUI
 
-/// Debug builds only: the Health page on its own with made-up data, so the simulator captures can be compared with
-/// the four cards (`ScreenPhoneHealthDaily`, `Body`, `Training`, `Log`). Nothing here comes from a real record, and
-/// real builds contain none of it. Launch arguments:
+/// Debug builds only: the Health page on its own with made-up data, for simulator captures. Nothing here comes from a
+/// real record, and real builds contain none of it. Launch arguments:
 /// - `--health-preview` opens it instead of the app.
-/// - `--health-tab=overview|training|steps|sleep|nutrition|body` (default `overview`).
-/// - `--health-span=week|month|threeMonths|year|all` (default `month`; All is offered on Body only).
+/// - `--health-tab=overview|training|nutrition` (default `overview`).
+/// - `--health-span=week|month|threeMonths|year` (default `month`).
 /// - `--health-state=loaded|empty|loading|offline|stale|sync` (default `loaded`); `sync` also opens the sync panel.
 struct JarvisHealthCardPreviewScreen: View {
     private let tab: JarvisHealthTab
@@ -150,6 +149,34 @@ enum JarvisHealthFixture {
         return decode(json) ?? []
     }
 
+    private static var progress: JarvisHealthProgress? {
+        func rows(_ first: Int) -> String {
+            (0..<7).map { offset in
+                let step = Double(offset)
+                return """
+                {"date":"\(day(first - offset))","eatenKcal":\(1_900 + offset * 40),"mealsLogged":3,"budgetKcal":2000,
+                "weightKg":\(82.0 - step * 0.1),"bodyFatPercent":\(19.0 - step * 0.05),
+                "fatMassKg":\(15.6 - step * 0.05),"leanBodyMassKg":\(66.4 + step * 0.02)}
+                """
+            }
+            .joined(separator: ",")
+        }
+        func stat(_ average: Double, _ change: Double) -> String {
+            let previous = average - change
+            return """
+            {"current":{"average":\(average)},"previous":{"average":\(previous)},"averageChange":\(change)}
+            """
+        }
+        let json = """
+        {"date":"\(today)","days":[\(rows(6))],"previousDays":[\(rows(13))],
+        "summaries":{"weightKg":\(stat(81.7, -0.4)),"bodyFatPercent":\(stat(18.9, -0.3)),
+        "fatMassKg":\(stat(15.5, -0.3)),"leanBodyMassKg":\(stat(66.5, 0.1))},
+        "todayBudget":{"protein":{"targetGrams":130,"eatenKnownGrams":86,"unknownProteinMeals":0}},
+        "targets":{"proteinGrams":130,"steps":8000,"sleepHours":7.5}}
+        """
+        return decode(json)
+    }
+
     // MARK: Snapshots
 
     static func snapshot(state: String) -> JarvisHealthSnapshot {
@@ -230,6 +257,20 @@ enum JarvisHealthFixture {
                 "{\"localDate\":\"\(today)\",\"kcal\":{\"restingKcal\":1750,\"activeKcal\":520,\"deficitKcal\":300,"
                     + "\"eatenKcal\":1480,\"allowanceKcal\":1970,\"remainingKcal\":490}}"
             )
+            data.dailyActivity = JarvisDailyActivitySnapshot(
+                days: [today: JarvisDailyActivityDay(
+                    activeKilocalories: 520, exerciseMinutes: 34, observedAt: JarvisHealthPreview.now,
+                    restingKilocalories: 1_150
+                )],
+                fetchedAt: JarvisHealthPreview.now
+            )
+            data.progress = progress
+            data.weekly = decode("""
+            {"current":{"from":"\(day(7))","to":"\(day(1))"},"facts":[
+            {"key":"gymSessions","text":"3 of 3 gym sessions."},
+            {"key":"protein","text":"Protein goal reached on 4 of 7 days."},
+            {"key":"weight","text":"Weight down 0.4 kg."}]}
+            """)
             lifts = Self.lifts
             meals = Self.meals
             if state == "stale" {

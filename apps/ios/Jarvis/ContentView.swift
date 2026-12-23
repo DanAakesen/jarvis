@@ -51,6 +51,7 @@ struct ContentView: View {
     @State private var usageOpensLiveCheck = false
     /// A quick action from Home waiting for its page; the page clears it.
     @State private var quickAction: JarvisQuickAction?
+    @State private var requestedHealthTab: JarvisHealthTab?
     @State private var pendingNotePath: String?
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
@@ -608,7 +609,11 @@ struct ContentView: View {
                 onQuickAction: openQuickAction,
                 factoryClient: factoryClient,
                 delivery: sessionDependencies.delivery,
-                onOpenFactory: { navigate(to: .softwareFactory) }
+                onOpenFactory: { navigate(to: .softwareFactory) },
+                onOpenHealth: {
+                    requestedHealthTab = $0
+                    navigate(to: .health)
+                }
             )
         } else if destination == .calendar {
             JarvisCalendarPage(
@@ -658,7 +663,8 @@ struct ContentView: View {
                     chatHandoff = JarvisChatHandoff(text: "", mealPhoto: photo)
                     navigate(to: .chat)
                 },
-                quickAction: $quickAction
+                quickAction: $quickAction,
+                requestedTab: $requestedHealthTab
             )
         } else if destination == .usage {
             JarvisUsageArea(
@@ -897,6 +903,7 @@ struct ContentView: View {
         }
         if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
         if previous == .usage && destination != .usage { usageOpensLiveCheck = false }
+        if previous == .health && destination != .health { requestedHealthTab = nil }
         if destination == .voice {
             // Content Jarvis presented while a session was minimised carries over into the panel; a new session
             // drops stale content when it starts (VoiceScreenView).

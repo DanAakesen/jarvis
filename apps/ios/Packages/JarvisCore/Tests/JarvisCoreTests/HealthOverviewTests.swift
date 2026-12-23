@@ -194,4 +194,52 @@ final class HealthOverviewTests: XCTestCase {
         let plain = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(JarvisManualMeal(energyKcal: 500))) as? [String: Any])
         XCTAssertEqual(Set(plain.keys), ["idempotencyKey", "occurredAt", "energyKcal"])
     }
+
+    func testTodayEnergyUsesTheServerBudgetAndNeverGuessesAMissingPart() throws {
+        let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(#"""
+        {"localDate":"2026-12-11","kcal":{"restingKcal":1800,"activeKcal":500,"deficitKcal":300,"eatenKcal":2100,"allowanceKcal":2000}}
+        """#.utf8))
+        let device = JarvisDailyActivityDay(activeKilocalories: 430, exerciseMinutes: nil,
+                                            observedAt: Date(timeIntervalSince1970: 0), restingKilocalories: 900)
+        let energy = JarvisDailyEnergy(calories: budget.kcal, device: device)
+        XCTAssertEqual(energy.burned, 1_400, "basal so far plus the active energy the budget adds")
+        XCTAssertEqual(energy.left, -100, "full-day resting target + active - deficit - eaten, not clamped")
+        XCTAssertNil(JarvisDailyEnergy(calories: budget.kcal, device: nil).burned)
+    }
+
+    func testProteinFallsBackToLoadedMealsAndSaysWhenSomeAreUnknown() {
+        let protein = JarvisDailyProtein(progress: nil, fallbackTarget: 130, fallbackMeals: [40, nil, 25])
+        XCTAssertEqual(protein.eaten, 65)
+        XCTAssertEqual(protein.unknownMeals, 1)
+        XCTAssertEqual(protein.left, 65)
+        let unread = JarvisDailyProtein(progress: nil, fallbackTarget: 130)
+        XCTAssertNil(unread.eaten)
+        XCTAssertNil(unread.left)
+    }
+
+    func testStrengthProgressionComparesTheSameRepsInTheEquallyLongPeriodBefore() {
+        func lift(_ day: String, _ kg: Double, reps: Int) -> JarvisLiftEntry {
+            JarvisLiftEntry(id: day, exercise: "Squat", day: day, weightKg: kg, reps: reps, sets: 3)
+        }
+        let changes = JarvisStrengthChange.progression(
+            [lift("2026-12-01", 80, reps: 5), lift("2026-12-09", 85, reps: 5),
+             lift("2026-12-10", 60, reps: 8), lift("2026-11-20", 120, reps: 5)],
+            from: "2026-12-05", to: "2026-12-11"
+        )
+        XCTAssertEqual(changes.map(\.reps), [5, 8])
+        XCTAssertEqual(changes.map(\.changeKg), [5, nil], "a lift outside the period before is not compared")
+    }
+
+    func testAMissingHealthGoalInProgressStaysMissing() throws {
+        let progress = try JSONDecoder().decode(JarvisHealthProgress.self, from: Data(#"""
+        {"date":"2026-12-11","days":[{"date":"2026-12-10","eatenKcal":1900,"mealsLogged":3,"budgetKcal":2000,
+        "weightKg":null,"bodyFatPercent":null,"fatMassKg":null,"leanBodyMassKg":null}],"previousDays":[],"summaries":{},
+        "todayBudget":{"protein":{"targetGrams":null,"eatenKnownGrams":null,"unknownProteinMeals":0}},
+        "targets":{"proteinGrams":null,"steps":null,"sleepHours":null}}
+        """#.utf8))
+        XCTAssertNil(progress.targets.steps)
+        XCTAssertNil(progress.days[0].weightKg)
+        XCTAssertEqual(progress.loggedBudget(from: "2026-12-05", to: "2026-12-11")?.days, 1)
+        XCTAssertNil(progress.loggedBudget(from: "2026-12-11", to: "2026-12-11"))
+    }
 }

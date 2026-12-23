@@ -13,7 +13,9 @@ struct JarvisHealthKitActivitySource: JarvisDailyActivitySource {
             metric: "active_energy_burned", unit: .kilocalorie(), unitName: "kcal", from: start, to: now)
         async let exercise = try? Self.dailySamples(store: store, identifier: .appleExerciseTime,
             metric: "apple_exercise_time", unit: .minute(), unitName: "min", from: start, to: now)
-        let (energyDays, exerciseDays) = await (energy, exercise)
+        async let resting = try? Self.dailySamples(store: store, identifier: .basalEnergyBurned,
+            metric: "basal_energy_burned", unit: .kilocalorie(), unitName: "kcal", from: start, to: now)
+        let (energyDays, exerciseDays, restingDays) = await (energy, exercise, resting)
         guard energyDays != nil || exerciseDays != nil else { throw JarvisTodayDataError.failed }
         var values: [String: JarvisDailyActivityDay] = [:]
         for sample in energyDays ?? [] {
@@ -25,6 +27,12 @@ struct JarvisHealthKitActivitySource: JarvisDailyActivitySource {
             let day = JarvisHealthPeriod.make(.today, now: sample.start).startDate
             values[day] = JarvisDailyActivityDay(activeKilocalories: values[day]?.activeKilocalories,
                 exerciseMinutes: sample.value, observedAt: now)
+        }
+        for sample in restingDays ?? [] {
+            let day = JarvisHealthPeriod.make(.today, now: sample.start).startDate
+            values[day] = JarvisDailyActivityDay(activeKilocalories: values[day]?.activeKilocalories,
+                exerciseMinutes: values[day]?.exerciseMinutes, observedAt: now,
+                restingKilocalories: sample.value)
         }
         return JarvisDailyActivitySnapshot(days: values, fetchedAt: now)
     }

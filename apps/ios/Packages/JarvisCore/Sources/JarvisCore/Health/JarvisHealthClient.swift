@@ -272,6 +272,23 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         }
     }
 
+    /// `period` is `day`, `week` or `30d`, ending today in the server's zone.
+    public func fetchHealthProgress(period: String, validator: String?) async throws -> JarvisFetchResult<JarvisHealthProgress> {
+        try await client.conditionalGet(
+            path: ["health", "progress"], queryItems: [URLQueryItem(name: "period", value: period)], validator: validator
+        ) {
+            guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+            return try self.decode($0.body)
+        }
+    }
+
+    public func fetchWeeklyAssessment(validator: String?) async throws -> JarvisFetchResult<JarvisHealthWeeklyAssessment> {
+        try await client.conditionalGet(path: ["health", "progress", "weekly"], validator: validator) {
+            guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+            return try self.decode($0.body)
+        }
+    }
+
     public func fetchNutritionTargets(validator: String?) async throws -> JarvisFetchResult<JarvisNutritionTargets> {
         try await client.conditionalGet(path: ["health", "nutrition-targets"], validator: validator) {
             guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }

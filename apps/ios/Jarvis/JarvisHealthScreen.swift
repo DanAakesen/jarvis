@@ -23,6 +23,8 @@ extension JarvisHealthSnapshot {
 struct JarvisHealthPage: View {
     let snapshot: JarvisHealthSnapshot
     let actions: JarvisHealthActions
+    /// A tab another page asked for while this one was already on screen.
+    let requestedTab: JarvisHealthTab?
     @State private var tab: JarvisHealthTab
     @State private var span: JarvisHealthSpan
     @State private var syncOpen: Bool
@@ -34,10 +36,12 @@ struct JarvisHealthPage: View {
 
     init(
         snapshot: JarvisHealthSnapshot, actions: JarvisHealthActions,
-        tab: JarvisHealthTab = .overview, span: JarvisHealthSpan = .month, syncOpen: Bool = false
+        tab: JarvisHealthTab = .overview, span: JarvisHealthSpan = .month, syncOpen: Bool = false,
+        requestedTab: JarvisHealthTab? = nil
     ) {
         self.snapshot = snapshot
         self.actions = actions
+        self.requestedTab = requestedTab
         _tab = State(initialValue: tab)
         _span = State(initialValue: span)
         _syncOpen = State(initialValue: syncOpen)
@@ -54,17 +58,14 @@ struct JarvisHealthPage: View {
             decorate: { page in page.environment(\.locale, snapshot.language.locale) },
             footer: { bar }
         )
+        .task(id: requestedTab) {
+            guard let requestedTab else { return }
+            tab = requestedTab
+            actions.requestedTabHandled()
+        }
         .sheet(isPresented: $syncOpen) {
             JarvisHealthSyncSheet(snapshot: snapshot, actions: actions, format: format)
                 .jarvisSheetChrome(detents: [.medium, .large])
-        }
-        .task(id: span) {
-            if span == .all, tab == .body, snapshot.bodyAll == nil { await actions.loadAllBody() }
-        }
-        .onChange(of: tab) { _, value in
-            if value == .body, span == .all, snapshot.bodyAll == nil, !snapshot.bodyAllLoading {
-                Task { await actions.loadAllBody() }
-            }
         }
     }
 
@@ -101,9 +102,6 @@ struct JarvisHealthPage: View {
 
     // MARK: Tab bar
 
-    /// The period this tab shows: a choice the tab does not offer (All outside Body) falls back to its longest one.
-    private var tabSpan: JarvisHealthSpan { span.resolved(for: tab) }
-
     private var bar: some View {
         let options = JarvisHealthSpan.options(for: tab)
         return VStack(spacing: theme.spacing.small) {
@@ -120,15 +118,15 @@ struct JarvisHealthPage: View {
                 if !options.isEmpty {
                     JarvisFloatingBarSeparator()
                     JarvisMenuButton(
-                        title: "Period", systemImage: "calendar", identifier: "health.span", text: tabSpan.title,
-                        hint: "The period of this tab's charts and totals.", value: tabSpan.title,
+                        title: "Period", systemImage: "calendar", identifier: "health.span", text: span.title,
+                        hint: "The period of this tab's charts and totals.", value: span.title,
                         showsBackground: false
                     ) {
                         ForEach(options) { option in
                             Button {
                                 span = option
                             } label: {
-                                if option == tabSpan {
+                                if option == span {
                                     Label(option.title, systemImage: "checkmark")
                                 } else {
                                     Text(option.title)
@@ -169,19 +167,18 @@ struct JarvisHealthPage: View {
     // MARK: Content
 
     private var scroll: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: theme.spacing.large) {
-                notices
-                tabContent
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: theme.spacing.large) {
+                    notices
+                    tabContent { proxy.scrollTo(JarvisHealthOverviewTab.sleepAnchor, anchor: .top) }
+                }
+                .padding(.horizontal, theme.spacing.large)
+                .padding(.top, theme.spacing.small)
+                .padding(.bottom, theme.spacing.large)
             }
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.top, theme.spacing.small)
-            .padding(.bottom, theme.spacing.large)
-        }
-        .scrollIndicators(.hidden)
-        .refreshable {
-            await actions.refresh()
-            if span == .all, tab == .body || snapshot.bodyAll != nil { await actions.loadAllBody() }
+            .scrollIndicators(.hidden)
+            .refreshable { await actions.refresh() }
         }
     }
 
@@ -213,22 +210,17 @@ struct JarvisHealthPage: View {
         }
     }
 
-    @ViewBuilder private var tabContent: some View {
+    @ViewBuilder private func tabContent(showSleep: @escaping () -> Void) -> some View {
         let derived = derivedCache.derived(for: snapshot)
         switch tab {
         case .overview:
-            JarvisHealthOverviewTab(snapshot: snapshot, derived: derived, actions: actions, format: format) { tab = $0 }
+            JarvisHealthOverviewTab(snapshot: snapshot, derived: derived, actions: actions, format: format,
+                                    open: { tab = $0 }, showSleep: showSleep)
         case .training:
-            JarvisHealthTrainingTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan,
+            JarvisHealthTrainingTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: span,
                                     state: $training)
-        case .steps:
-            JarvisHealthStepsTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
-        case .sleep:
-            JarvisHealthSleepTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
         case .nutrition:
-            JarvisHealthNutritionTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
-        case .body:
-            JarvisHealthBodyTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
+            JarvisHealthNutritionTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: span)
         }
     }
 }
