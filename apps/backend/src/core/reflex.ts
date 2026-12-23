@@ -3492,11 +3492,20 @@ export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: un
     const count = value?.windows === 1 ? '1 window' : `${String(value?.windows)} windows`;
     return { status: 'unverified', reply: `Asked the app to close (${count}); I could not confirm that it closed.` };
   }
+  if (value?.status === 'unverified') {
+    return {
+      status: 'unverified',
+      reply: 'Typed it and pressed something in the app on your PC, but I cannot verify what was sent. Check the app.',
+    };
+  }
+  if (value?.textEntered === true) {
+    return { status: 'completed', reply: 'Typed it in the app on your PC; I pressed nothing after it.' };
+  }
   return {
     status: 'completed',
     reply: value?.steps === 1
       ? 'Nothing was pressed: the app on your PC already showed that done.'
-      : 'Done in the app on your PC.',
+      : value?.submission === 'unverified' ? 'Pressed it in the app on your PC.' : 'Done in the app on your PC.',
   };
 }
 

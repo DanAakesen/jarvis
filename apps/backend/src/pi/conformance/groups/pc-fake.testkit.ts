@@ -196,12 +196,12 @@ export class FakePc {
       case 'open_folder': {
         if (!repoFolders.has(asString(args.relativePath))) throw new Refused('not_found');
         this.bringToFront('vscode');
-        return { opened: true };
+        return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
       case 'open_file': {
         if (!repoFiles.has(asString(args.relativePath))) throw new Refused('not_found');
         this.bringToFront('vscode');
-        return { opened: true };
+        return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
       case 'active_window': return { title: this.front.title };
       case 'focus_window': {

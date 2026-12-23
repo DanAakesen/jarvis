@@ -26,7 +26,6 @@ import {
   runPcAct,
   type PcActBridge,
   type PcActOptions,
-  type PcActOperation,
   type PcActPlanner,
   type PcActVisionModel,
 } from './pc-act.js';
@@ -1074,7 +1073,7 @@ function openedTarget(input: unknown, result: Record<string, unknown>): TurnTarg
   // A window id is safe even when the open is unconfirmed: the PC only reads that window while it is in front.
   if (isWindowId(result.windowId)) return { windowId: result.windowId };
   if (result.inFront === false || result.verified === false) return { unconfirmed: true };
-  // The PC names no window for a page, file or folder, so the app it opens them in has to be in front.
+  // No window is named for a page, or for a file or folder by an older PC app, so the app it opens them in has to be in front.
   const target = isRecord(input) ? input.target : undefined;
   if (target === 'url') return { application: 'chrome' };
   if (target === 'file' || target === 'folder') return { application: 'vscode' };
@@ -1116,22 +1115,27 @@ async function runCodexPrompt(
     throw new ToolRefusal('Jarvis could not confirm that Codex is in front, so no prompt was entered.');
   }
 
-  const completedActions = new Set<PcActOperation>();
   const bridge = guardedPcActBridge(pc, request.log, { windowId: opened.windowId }, codexMoved);
   const result = await runPcAct({ goal }, request, signal, bridge, {
     planner: options.pcActPlanner!,
     confirmOverwrites: false,
     ...(options.runRequested ? { runRequested: options.runRequested } : {}),
-    onStep: (activity) => {
-      if (activity.outcome === 'completed') completedActions.add(activity.action);
-      options.onPcActStep?.(activity);
-    },
+    ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
   });
-  // runPcAct only completes a submit goal after a send or Enter action that followed the typing.
-  if (!completedActions.has('type') && !completedActions.has('type_focused')) {
-    throw new ToolRefusal('Codex did not confirm that the prompt was entered and submitted.');
+  if (!result.textEntered) {
+    throw new ToolRefusal('Jarvis did not enter the prompt in Codex, so it was not sent.');
   }
-  return result;
+  if (result.status === 'completed') {
+    throw new ToolFailure(
+      'Jarvis typed the prompt into Codex but pressed nothing after it, so it was not sent. Check Codex before asking again.',
+      { outcomeUnknown: true },
+    );
+  }
+  return {
+    ...result,
+    result: 'Typed the prompt into Codex and pressed a control or key. Jarvis cannot verify that Codex received it; ' +
+      'check Codex before sending it again.',
+  };
 }
 
 function isEdgeAppName(value: string): boolean {
@@ -1260,12 +1264,10 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
     return Object.keys(value).length === 2 && value.closing === true &&
       Number.isInteger(value.windows) && (value.windows as number) >= 1 && (value.windows as number) <= 10;
   }
-  // The PC cannot always tell which folder or file VS Code opened, so it may confirm the launch only.
-  // When it can, it names the window it proved has that path.
+  // The PC cannot always tell which folder or file VS Code opened, so it may confirm the launch only. A confirmed
+  // one carries its window's id from a newer PC app.
   if ((command === 'open_folder' || command === 'open_file') && Object.keys(value).length === 2) {
-    return value.opened === true
-      ? isWindowId(value.windowId)
-      : value.launched === true && value.verified === false;
+    return (value.launched === true && value.verified === false) || (value.opened === true && isWindowId(value.windowId));
   }
   if (['open_url', 'open_app', 'open_folder', 'open_file'].includes(command)) {
     return Object.keys(value).length === 1 && value.opened === true;

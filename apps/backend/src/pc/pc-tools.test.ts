@@ -442,9 +442,23 @@ describe('follow-on input of the same request', () => {
   });
 
   it.each([
+    ['a file', { target: 'file', value: 'jarvis/README.md' }],
+    ['a folder', { target: 'folder', value: 'jarvis' }],
+  ])('observes only the window that opened %s, not another VS Code window', async (_case, input) => {
+    const { app, run, sent, open, lastArguments } = setup();
+    const windowId = randomUUID();
+    await open('101', input, { type: 'result', result: { opened: true, windowId } });
+    const acting = rejection(run('101', 'pc_act', goal));
+    await sent(2);
+    expect(lastArguments()).toEqual({ windowId });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await acting).message).toBe(moved);
+  });
+
+  it.each([
     ['a page', { target: 'url', value: 'https://example.com' }, 'open_url'],
     ['a folder', { target: 'folder', value: 'jarvis' }, 'open_folder'],
-  ])('requires the app that shows %s to be in front after opening it', async (_case, input, command) => {
+  ])('requires the app that shows %s to be in front when the receipt names no window', async (_case, input, command) => {
     const { app, run, sent, open } = setup();
     await open('101', input, { type: 'result', result: { opened: true } });
     const acting = rejection(run('101', 'pc_act', goal));
@@ -471,38 +485,67 @@ describe('follow-on input of the same request', () => {
   });
 });
 
-describe('a goal that asks to send', () => {
+describe('what pc_act and codex_prompt can say about typing and sending', () => {
   const click = (targetIndex: number) => ({ operation: 'click', confidence: 1, targetIndex });
-  const type = { operation: 'type', confidence: 1, targetIndex: 0, text: 'hello' };
+  const type = (text = 'hello') => ({ operation: 'type', confidence: 1, targetIndex: 0, text });
   const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
   const done = { operation: 'done', confidence: 1 };
   const send = 'Start a new chat, type "hello" and send it';
 
   // Codex on the synthetic PC: 0 is the prompt field, 1 the Send button, 2 New chat.
-  async function act(steps: object[], goal = send) {
+  async function run(name: 'pc_act' | 'codex_prompt', steps: object[], input: object) {
     const channel = new DesktopPcChannel();
     new FakePc(channel).attach();
     const module = createPcModule({ desktop: channel, pcActPlanner: { decide: async () => steps.shift() } as never });
-    const run = (name: string, input: unknown) =>
-      module.tools.find((tool) => tool.name === name)!.execute(input, request, live()) as Promise<unknown>;
+    const execute = (tool: string, value: unknown) =>
+      module.tools.find((entry) => entry.name === tool)!.execute(value, request, live()) as Promise<unknown>;
     return withConfirmationTurn('201', async () => {
-      await run('pc_open', { target: 'app', value: 'Codex' });
-      return run('pc_act', { goal });
+      if (name === 'pc_act') await execute('pc_open', { target: 'app', value: 'Codex' });
+      return execute(name, input);
     });
   }
+  const act = (steps: object[], goal = send) => run('pc_act', steps, { goal });
+  const prompt = (steps: object[]) => run('codex_prompt', steps, { prompt: 'hello' });
 
   it.each([
-    ['nothing after the text', [click(2), type, done]],
-    ['Enter only before the text', [enter, type, done]],
-  ])('is not reported as sent with %s', async (_case, steps) => {
-    expect((await rejection(act(steps))).message).toMatch(/not reported as sent/u);
+    ['Type "hej" into the Send to field', 'hej'],
+    ['Skriv "hej" og send beskeden', 'hej'],
+    ['Escribe "hola" y envíalo', 'hola'],
+  ])('reports text with nothing pressed after it as not sent: %s', async (goal, text) => {
+    expect(await act([click(2), type(text), done], goal)).toMatchObject({
+      status: 'completed', textEntered: true, submission: 'not_attempted', result: expect.stringContaining('not sent'),
+    });
   });
 
   it.each([
-    ['the Send button follows the text', [click(2), type, click(1), done], send],
-    ['Enter follows the text', [click(2), type, enter, done], send],
-    ['sending is only in the quoted text or ruled out', [type, done], 'Type "hello" but don’t send it'],
-  ])('completes when %s', async (_case, steps, goal) => {
-    expect(await act(steps, goal)).toMatchObject({ status: 'completed' });
+    ['a button', [type(), click(1), done], 'unverified'],
+    ['a search or feedback control', [type(), click(2), done], 'unverified'],
+    ['Enter', [type(), enter, done], 'unverified'],
+    ['more typing after a press', [type(), enter, type(), done], 'not_attempted'],
+  ])('never verifies a submission after %s', async (_case, steps, submission) => {
+    expect(await act(steps)).toMatchObject({
+      status: 'unverified', textEntered: true, submission, result: expect.stringContaining('cannot verify'),
+    });
+  });
+
+  it('claims no typing or submission for a press alone', async () => {
+    expect(await act([click(1), done])).toMatchObject({ status: 'completed', textEntered: false, submission: 'unverified' });
+  });
+
+  it('marks a later stop as unknown once input reached the app', async () => {
+    expect(await rejection(act([type(), click(1)]))).toMatchObject({
+      name: 'ToolFailure', outcomeUnknown: true, message: expect.stringContaining('check it before trying again'),
+    });
+    expect(await rejection(act([]))).toBeInstanceOf(ToolRefusal);
+  });
+
+  it('does not report a Codex prompt as sent when nothing was pressed after typing it', async () => {
+    expect(await rejection(prompt([type(), done]))).toMatchObject({
+      outcomeUnknown: true, message: expect.stringContaining('it was not sent'),
+    });
+    expect((await rejection(prompt([done]))).message).toMatch(/did not enter the prompt/u);
+    expect(await prompt([type(), enter, done])).toMatchObject({
+      status: 'unverified', submission: 'unverified', result: expect.stringContaining('cannot verify that Codex received it'),
+    });
   });
 });

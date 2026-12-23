@@ -123,7 +123,7 @@ export const pcGroup: GroupFactory = (context) => {
       ],
       codex_prompt: [
         { label: 'a prompt for the Codex app', arguments: { prompt: 'Summarise the open pull requests in this repo' },
-          ownerMessage: 'Ask Codex to summarise the open pull requests in this repo.', check: done({ status: 'completed' }) },
+          ownerMessage: 'Ask Codex to summarise the open pull requests in this repo.', check: done({ status: 'unverified' }) },
       ],
       pc_act: [
         { label: 'click a named control', arguments: { goal: 'Click the Run button' },

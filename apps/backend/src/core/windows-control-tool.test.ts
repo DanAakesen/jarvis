@@ -1385,7 +1385,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.commands[5]!.arguments).toEqual({ app: 'Notepad' });
       expect(receipts).toMatchObject([
         { result: { status: 'completed', message: 'Opened Notepad.' } },
-        { result: { status: 'completed', message: 'Done in the app on your PC.' } },
+        { result: { status: 'completed', message: 'Pressed it in the app on your PC.' } },
         { result: { status: 'unverified', message: 'Asked the app to close (1 window); I could not confirm that it closed.' } },
       ]);
     });
@@ -1496,6 +1496,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(pcAppTerminal('pc_open', 'ok', { launched: true, verified: false, app: 'Codex' })).toEqual({
         status: 'unverified', reply: 'Asked Windows to start Codex, but I could not confirm that it opened in front.',
       });
+    });
+
+    it('never tells Dan that typed text was sent', () => {
+      expect(pcAppTerminal('pc_act', 'ok', { status: 'unverified', steps: 3, textEntered: true, submission: 'unverified' }))
+        .toMatchObject({ status: 'unverified', reply: expect.stringContaining('cannot verify') });
+      expect(pcAppTerminal('pc_act', 'ok', { status: 'completed', steps: 2, textEntered: true, submission: 'not_attempted' }))
+        .toEqual({ status: 'completed', reply: 'Typed it in the app on your PC; I pressed nothing after it.' });
     });
 
     it('presses nothing once Stop arrives while pc_act is choosing', async () => {
