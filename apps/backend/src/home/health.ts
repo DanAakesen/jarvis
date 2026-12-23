@@ -18,6 +18,8 @@ export type HomeHealth = {
   proteinLeftGrams?: number | null;
   /** Some logged meals have no protein value, so the remainder is an upper bound. */
   proteinPartial?: boolean;
+  /** Energy Apple Health recorded as burned so far that day. The total is null unless both parts are known. */
+  burn?: BurnedKcal | null;
   steps?: { count: number; target?: number | null } | null;
   /** The last night, dated by the Europe/Copenhagen day it ended. The target is only ever the one Dan set. */
   sleep?: { date: string; minutes: number; targetMinutes?: number | null } | null;
@@ -25,6 +27,8 @@ export type HomeHealth = {
   /** Changes the Health service judged meaningful, each one short sentence with a stable key. */
   changes?: readonly { key: string; source: 'health' | 'nutrition'; text: string }[] | null;
 };
+
+type BurnedKcal = { restingKcal: number | null; activeKcal: number | null; totalKcal: number | null };
 
 export type HomeHealthFact = {
   key: string;
@@ -48,6 +52,7 @@ export type HomeHealthProgress = {
     kcal: { remainingKcal: number | null };
     protein: { state: string; remainingGrams: number | null };
   };
+  todayBurn: BurnedKcal;
   targets: { steps: number | null; sleepHours: number | null };
   training: { current: { sessions: readonly {
     date: string; name: string; muscleGroups: readonly string[]; activeKcal: number | null;
@@ -55,7 +60,7 @@ export type HomeHealthProgress = {
 };
 
 export function homeHealthFromProgress(
-  { today, days, todayBudget, targets, training }: HomeHealthProgress,
+  { today, days, todayBudget, todayBurn, targets, training }: HomeHealthProgress,
 ): HomeHealth {
   const day = days.find(item => item.date === today);
   return {
@@ -64,6 +69,7 @@ export function homeHealthFromProgress(
     caloriesLeft: todayBudget.kcal.remainingKcal,
     proteinLeftGrams: todayBudget.protein.remainingGrams,
     proteinPartial: todayBudget.protein.state === 'partial',
+    burn: { restingKcal: todayBurn.restingKcal, activeKcal: todayBurn.activeKcal, totalKcal: todayBurn.totalKcal },
     steps: day?.steps != null ? { count: day.steps, target: targets.steps } : null,
     sleep: day?.sleepHours ? {
       date: today, minutes: day.sleepHours * 60,
@@ -138,6 +144,7 @@ export function homeHealthSource(reader: HomeHealthReader) {
 const leads = [
   ['calories', "Today's calorie budget", 'calorie budget'],
   ['protein', 'Protein today', 'Protein'],
+  ['burn', 'Calories burned today', 'calories burned'],
   ['workouts', "Today's training", 'training'],
   ['sleep', "Last night's sleep", 'sleep'],
   ['steps', 'Steps so far today', 'Steps'],
@@ -181,6 +188,7 @@ const input = z.object({
   caloriesLeft: amount,
   proteinLeftGrams: amount,
   proteinPartial: z.boolean().optional().catch(true),
+  burn: z.object({ restingKcal: amount, activeKcal: amount, totalKcal: amount }).nullish().catch(null),
   steps: z.object({ count: z.number().finite().min(0).max(200_000), target: amount }).nullish().catch(null),
   sleep: z.object({ date: z.iso.date(), minutes: z.number().finite().min(1).max(1_440), targetMinutes: amount })
     .nullish().catch(null),
@@ -222,8 +230,20 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
       : data.proteinPartial ? `At most about ${count(left)} g protein still missing today; some logged meals have no protein value.`
         : `About ${count(Math.max(5, left))} g protein still missing today, from ${logged}.`);
   }
-  // Steps climb all day, so only a large step forward retires the item that quotes them.
-  const steps = data.steps ? Math.floor(data.steps.count / 2_000) * 2_000 : 0;
+  // Burned energy and steps climb all day, so they are floored: only a large step forward retires an item.
+  const floor = (value: number | null | undefined, step: number) => Math.max(0, Math.floor((value ?? 0) / step) * step);
+  const total = floor(data.burn?.totalKcal, 100);
+  const active = floor(data.burn?.activeKcal, 100);
+  const resting = floor(data.burn?.restingKcal, 100);
+  if (total > 0) {
+    add('burn', 'health', ['health'], [], `At least ${count(total)} calories burned so far today, workouts included.`);
+  } else if (data.burn?.totalKcal == null && (active > 0 || resting > 0)) {
+    // One part is unknown, so no total is named. Resting energy alone is not worth a line of its own.
+    add('burn', 'health', ['health'], [], `At least ${[
+      active > 0 ? `${count(active)} active calories` : '', resting > 0 ? `${count(resting)} resting calories` : '',
+    ].filter(Boolean).join(' and ')} burned so far today; the total is not known.`, active === 0);
+  }
+  const steps = floor(data.steps?.count, 2_000);
   if (steps > 0) {
     const target = data.steps!.target;
     add('steps', 'health', ['health'], [],
@@ -239,13 +259,13 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
   if (data.workouts?.length) {
     const sessions = data.workouts.slice(0, 5).map(({ name, muscles, caloriesBurned }) => {
       const detail = [muscles?.join(', '),
-        caloriesBurned != null && caloriesBurned > 0 ? `about ${count(nearest(caloriesBurned, 10))} calories burned` : '']
+        caloriesBurned != null && caloriesBurned > 0 ? `about ${count(nearest(caloriesBurned, 10))} active calories` : '']
         .filter(Boolean).join('; ');
       return detail ? `${name} (${detail})` : name;
     });
-    const total = data.workouts.length;
+    const workoutCount = data.workouts.length;
     add('workouts', 'health', ['health'], [`training:workouts:${today}`],
-      `${total} ${total === 1 ? 'workout' : 'workouts'} today: ${sessions.join('; ')}.`);
+      `${workoutCount} ${workoutCount === 1 ? 'workout' : 'workouts'} today: ${sessions.join('; ')}.`);
   }
   const seen = new Set<string>();
   for (const item of data.changes ?? []) {

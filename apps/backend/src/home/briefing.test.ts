@@ -527,7 +527,7 @@ describe('observed source text', () => {
       protein: 'About 60 g protein still missing today, from 2 logged meals.',
       steps: 'At least 4,000 steps so far today, target 8,000.',
       sleep: 'Slept 6 h 10 min last night.',
-      workouts: '1 workout today: Push (chest; about 320 calories burned).',
+      workouts: '1 workout today: Push (chest; about 320 active calories).',
     });
     expect(offered.map((c: { source: string }) => c.source)).toContain('mail');
     expect(offered.filter((c: { label: string }) => c.label === 'training · progress')).toEqual([]);
@@ -588,7 +588,7 @@ describe('observed source text', () => {
     expect(feed.state).toBe('ready');
     expect(feed.items).toMatchObject([{ headline: "Today's calorie budget", highlights: ['calorie budget'], feedback: null,
       body: 'About 650 calories left today after the planned deficit, from 2 logged meals. ' +
-        'About 60 g protein still missing today. 1 workout today: Push (chest; about 320 calories burned). ' +
+        'About 60 g protein still missing today. 1 workout today: Push (chest; about 320 active calories). ' +
         'Slept 6 h 10 min last night. At least 4,000 steps so far today, target 8,000.',
       expiresAt: '2026-07-14T22:00:00.000Z' }]);
     expect(await service.resolve({ id: feed.items[0]!.id, revision: feed.items[0]!.revision }, signal))
@@ -647,6 +647,7 @@ describe('observed source text', () => {
       today: '2026-07-14',
       days: [{ date: '2026-07-14', mealsLogged: 2, steps: null, sleepHours: 6.5 }],
       todayBudget: { kcal: { remainingKcal: null }, protein: { state: 'partial', remainingGrams: 40 } },
+      todayBurn: { restingKcal: null, activeKcal: 410, totalKcal: null },
       targets: { steps: 8_000, sleepHours: 7.25 },
       training: { current: { sessions: [
         { date: '2026-07-14', name: 'chest, triceps', muscleGroups: ['chest', 'triceps'], activeKcal: null },
@@ -656,14 +657,27 @@ describe('observed source text', () => {
     expect(homeHealthFromProgress(progress)).toEqual({
       date: '2026-07-14', mealsLogged: 2, caloriesLeft: null, proteinLeftGrams: 40, proteinPartial: true, steps: null,
       sleep: { date: '2026-07-14', minutes: 390, targetMinutes: 435 },
+      burn: { restingKcal: null, activeKcal: 410, totalKcal: null },
       workouts: [{ name: 'chest, triceps', muscles: [], caloriesBurned: null }],
     });
+  });
+
+  it('names a burned total only when the service has one, and otherwise only the known part', async () => {
+    const burned = async (restingKcal: number | null, activeKcal: number | null, totalKcal: number | null) => {
+      const { service } = await quietFeed(async () => ({ date: '2026-07-14', burn: { restingKcal, activeKcal, totalKcal } }));
+      return (await service.read(signal)).items[0]?.body;
+    };
+    expect(await burned(1_420, 465, 1_885)).toBe('At least 1,800 calories burned so far today, workouts included.');
+    expect(await burned(null, 465, null)).toBe('At least 400 active calories burned so far today; the total is not known.');
+    expect(await burned(1_420, null, null)).toBeUndefined();
+    expect(await burned(null, null, null)).toBeUndefined();
   });
 
   it('adds only notable weekly changes to today\'s figures, and keeps those when the weekly read is unavailable', async () => {
     const progress: HomeHealthProgress = {
       today: '2026-07-14', days: [],
       todayBudget: { kcal: { remainingKcal: null }, protein: { state: 'unknown', remainingGrams: null } },
+      todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null },
       targets: { steps: null, sleepHours: null }, training: { current: { sessions: [] } },
     };
     const fact = (key: string, comparison: HomeHealthWeek['facts'][number]['comparison'], current: number | null,
@@ -702,6 +716,7 @@ describe('observed source text', () => {
       read: async () => ({
         today: '2026-07-14', days: [{ date: '2026-07-14', mealsLogged: 2, steps: 6_300, sleepHours: 6 }],
         todayBudget: { kcal: { remainingKcal: goals.kcal }, protein: { state: 'known', remainingGrams: goals.protein } },
+        todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null },
         targets: { steps: goals.steps, sleepHours: goals.sleep }, training: { current: { sessions: [] } },
       }),
       weeklyAssessment: async () => ({ facts: [] }),
