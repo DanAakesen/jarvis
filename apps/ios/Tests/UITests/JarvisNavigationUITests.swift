@@ -2520,25 +2520,39 @@ final class JarvisNavigationUITests: XCTestCase {
 
     /// The brightness of every pixel of a region of a screenshot, 0 to 1.
     private func lumas(at frame: CGRect, in shot: XCUIScreenshot) -> [Double] {
-        let pixels = pixels(at: frame, in: shot)
-        return stride(from: 0, to: pixels.count, by: 4).map { index in
-            (0.2126 * Double(pixels[index]) + 0.7152 * Double(pixels[index + 1])
-                + 0.0722 * Double(pixels[index + 2])) / 255
+        let bytes: [UInt8] = rgba(at: frame, in: shot)
+        var values: [Double] = []
+        for index in stride(from: 0, to: bytes.count, by: 4) {
+            let red: Double = Double(bytes[index]) / 255
+            let green: Double = Double(bytes[index + 1]) / 255
+            let blue: Double = Double(bytes[index + 2]) / 255
+            var luma: Double = 0.2126 * red
+            luma += 0.7152 * green
+            luma += 0.0722 * blue
+            values.append(luma)
         }
+        return values
     }
 
     /// The median red, green and blue (0 to 255) of a region: its ground, since glyphs cover less than half of it.
     private func medianColour(at frame: CGRect, in shot: XCUIScreenshot) -> [Double] {
-        let pixels = pixels(at: frame, in: shot)
-        guard !pixels.isEmpty else { return [] }
-        return (0..<3).map { channel in
-            let values = stride(from: channel, to: pixels.count, by: 4).map { pixels[$0] }.sorted()
-            return Double(values[values.count / 2])
+        let bytes: [UInt8] = rgba(at: frame, in: shot)
+        guard !bytes.isEmpty else { return [] }
+        var medians: [Double] = []
+        for channel in 0..<3 {
+            var values: [UInt8] = []
+            for index in stride(from: channel, to: bytes.count, by: 4) {
+                values.append(bytes[index])
+            }
+            values.sort()
+            let median: UInt8 = values[values.count / 2]
+            medians.append(Double(median))
         }
+        return medians
     }
 
     /// The RGBA bytes of a region of a screenshot.
-    private func pixels(at frame: CGRect, in shot: XCUIScreenshot) -> [UInt8] {
+    private func rgba(at frame: CGRect, in shot: XCUIScreenshot) -> [UInt8] {
         guard !frame.isEmpty, let image = shot.image.cgImage else { return [] }
         let scale = CGFloat(image.width) / shot.image.size.width
         let rect = CGRect(x: frame.minX * scale, y: frame.minY * scale,
