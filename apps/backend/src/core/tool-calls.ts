@@ -226,6 +226,13 @@ export function confirmToolCall(
   if (outcome === 'ok') {
     if (tool === 'apple_maps') return confirmAppleMaps(result);
     if (tool === 'get_work_status') return workStatusText;
+    if (tool === 'pc_open') {
+      const opened = result as { verified?: unknown; inFront?: unknown; app?: unknown } | null;
+      if (opened?.verified === false) return 'Asked VS Code to open it, but I could not confirm that it is showing.';
+      if (opened?.inFront === false) {
+        return `Started ${safeDetail(opened.app, 128) ?? 'the app'}, but Windows did not bring it to the front.`;
+      }
+    }
     if (tool === 'gym_lifts') {
       const saved = result as {
         status?: unknown; reason?: unknown; phoneLogs?: { status?: unknown; reason?: unknown } | null;
