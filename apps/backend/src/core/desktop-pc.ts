@@ -110,6 +110,11 @@ export class DesktopPcChannel {
       this.host.owner.toLowerCase() === origin.ownerId.toLowerCase();
   }
 
+  /** True when the Windows app a turn came from is the PC host and can open and close installed apps. */
+  opensAppsFor(origin: { readonly ownerId: string; readonly clientId: string; readonly held?: () => boolean }): boolean {
+    return this.isOriginHost(origin) && this.serves('open_app') && this.serves('close_app');
+  }
+
   onChange(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };

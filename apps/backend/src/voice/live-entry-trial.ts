@@ -4,6 +4,7 @@ import { scrollMotionAtCue } from '../core/reflex.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
+import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, systemLiveClock, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
@@ -538,12 +539,13 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
       }
       // The same Voice instructions and tools Realtime builds: `control_windows` only for a call whose first offer named a verified Windows
       // origin, and the model is told either way what this surface can control.
-      const work = (windows: boolean) => ({
-        instructions: buildRealtimeInstructions({ language: 'en', windowsControlAvailable: windows }),
-        tools: [...(buildRealtimeTools({ windowsControlAvailable: windows }) as unknown as readonly LiveTrialFunctionTool[]), ...LIVE_SHARED_VIEW_TOOLS],
+      const work = (windows: boolean, pcAppsAvailable = false) => ({
+        instructions: buildRealtimeInstructions({ language: 'en', windowsControlAvailable: windows, pcAppsAvailable }),
+        tools: [...(buildRealtimeTools({ windowsControlAvailable: windows, pcAppsAvailable }) as unknown as readonly LiveTrialFunctionTool[]), ...LIVE_SHARED_VIEW_TOOLS],
       });
       const withoutWindows = work(false);
       const withWindows = work(true);
+      const withPcApps = work(true, true);
       const configFor = ({ tools }: ReturnType<typeof work>, text: string, live: VoiceLiveOverrides = {}) => createLiveTrialSessionConfig({
         liveDeployment: options.trial.deployment,
         instructions: text,
@@ -557,10 +559,10 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         },
       });
       // Built once here as well, so a wrong deployment name or tool still fails at start-up, as it did before the body was read per call.
-      for (const variant of [withoutWindows, withWindows]) configFor(variant, variant.instructions);
+      for (const variant of [withoutWindows, withWindows, withPcApps]) configFor(variant, variant.instructions);
       // One session body per call, read when Dan's first offer arrives, so an edit to his shared-view Instructions applies to the next call. A blank
       // one (he removed it) drops only the text: the two tools stay, because a share can still be reported on and a watch still registered.
-      const sessionBody = async (_grant: unknown, call: { readonly windows: boolean }) => {
+      const sessionBody = async (_grant: unknown, call: { readonly windows: boolean; readonly origin?: WindowsTurnOrigin }) => {
         let shared: string = defaultSettings.voice.sharedViewInstruction;
         if (app.settingsStore) {
           try { shared = (await readSettings(app.settingsStore)).voice.sharedViewInstruction; } catch {
@@ -568,7 +570,8 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
           }
         }
         const live = await readLivePreferences(app);
-        const variant = call.windows ? withWindows : withoutWindows;
+        const pcApps = call.origin !== undefined && app.workspaceCommands.desktopPc.opensAppsFor(call.origin);
+        const variant = !call.windows ? withoutWindows : pcApps ? withPcApps : withWindows;
         return configFor(variant, shared.trim().length > 0 ? `${variant.instructions}\n\n${shared.trim()}` : variant.instructions, live)();
       };
       const entry = createLiveEntryModule({

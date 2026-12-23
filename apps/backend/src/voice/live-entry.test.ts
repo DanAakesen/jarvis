@@ -5895,6 +5895,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly backendDeployment?: string;
     /** A connected Windows app that the Windows offer names (its desktop, or the shared tab); it receives and acknowledges each command. */
     readonly windowsApp?: { readonly commands: Array<Record<string, unknown>>; readonly shared?: SharedWindowsTab; readonly pcFrames?: DesktopPcFrame[] };
+    /** Runs once the Windows app is connected and before the call is dialled. */
+    readonly beforeDial?: (app: ReturnType<typeof buildApp>, lease: string) => void;
     readonly reflexClassifier?: ReflexClassifier;
     /** Signs PI in to the tool route and adds the core and PC tools. */
     readonly piAuth?: ReturnType<typeof createPiAuth>;
@@ -5948,6 +5950,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     if (options.briefing) app.homeBriefing = options.briefing.port;
     await app.listen({ port: 0, host: '127.0.0.1' });
     const windows = options.windowsApp ? connectWindowsApp(app, options.windowsApp) : undefined;
+    if (windows) options.beforeDial?.(app, windows.lease);
     // The authenticated device enters and the call is up: the real app minted the grant from the owner-session socket.
     const dial = async (answered = (asked: LiveDevice) => asked.state() === 'live') => {
       const device = connectLiveDevice({
@@ -7060,22 +7063,29 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const commands: Array<Record<string, unknown>> = [];
       const decided: string[] = [];
       let choose: ((decision: PcActDecision) => void) | undefined;
-      const { app, service, provider, device, sessionId, windows } = await startTrialCall({
+      let pc!: FakePc;
+      const { service, provider, device, sessionId } = await startTrialCall({
         scope: 'windows', windowsApp: { commands }, reserveVideo: video,
+        // Dan's PC is connected before he calls, as the Windows app is.
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
         // The step choice is held until the test releases it, as a slow Decision would.
         pcTools: { pcActPlanner: { decide: () => new Promise<PcActDecision>(resolve => { choose = resolve; }) } },
         reflexClassifier: {
           classify: async (text, targets) => {
             decided.push(text);
-            const opens = text === 'Open Notepad.';
-            const found = targets.find(({ choice }) => choice === (opens ? 'pc_app_open' : 'pc_app_act'));
+            const app = /^Open (Spotify|Notepad)\.$/u.exec(text)?.[1];
+            const found = targets.find(({ choice }) => choice === (app ? 'pc_app_open' : 'pc_app_act'));
             return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
-              target: found ? { ...found, arguments: { ...found.arguments, ...(opens ? { value: 'Notepad' } : { goal: text }) } } : null };
+              target: found ? { ...found, arguments: { ...found.arguments, ...(app ? { value: app } : { goal: text }) } } : null };
           },
         },
       });
-      const pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: windows!.lease });
-      pc.attach();
+      const offered = service.creates[0]!.session;
+      expect(instructionsOf(offered).live).toContain('opening or closing an installed app on this PC');
+      expect(JSON.stringify(offered)).toContain('open or close an installed app on this PC, such as Spotify');
 
       expect(device.of('jarvis.live.ready')[0]).toMatchObject({ video });
       if (video) {
@@ -7093,11 +7103,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
         .map(frame => frame.item as { call_id: string; output: string });
 
-      call(1, 1_000);
+      call(1, 1_000, 'Open Spotify.');
       await until(() => outputs().length === 1, 'the command receipt');
-      expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+      expect(pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Spotify' } }]);
       expect(outputs()[0]!.call_id).toBe('call-1');
-      expect(JSON.parse(outputs()[0]!.output)).toMatchObject({ ok: true, status: 'completed', message: 'Opened Notepad.' });
+      expect(JSON.parse(outputs()[0]!.output)).toMatchObject({ ok: true, status: 'completed', message: 'Opened Spotify.' });
 
       pc.mode = 'silent';
       call(2, 5_000);
@@ -7133,7 +7143,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
       expect(commands).toEqual([]);
       expect(provider.runs).toEqual([]);
-      expect(decided).toEqual(['Open Notepad.', 'Open Notepad.', 'Click the File menu.']);
+      expect(decided).toEqual(['Open Spotify.', 'Open Notepad.', 'Click the File menu.']);
       expect(device.state()).toBe('live');
     });
 

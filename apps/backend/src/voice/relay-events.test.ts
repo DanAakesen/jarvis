@@ -1286,6 +1286,11 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         contextPanelOpen: false,
       }, lease);
 
+      // The same app is Dan's PC, so the Windows tool also says it can open and close apps.
+      const desktopPc = winRelay.app.workspaceCommands.desktopPc;
+      desktopPc.connect(winRelay.owner, connection.sessionId, () => true, lease);
+      desktopPc.updateStatus(winRelay.owner, connection.sessionId, { controlPaused: false, wakeWord: false, capabilities: ['apps'] });
+
       const updatesBefore = sessionUpdates(winRelay.upstreamEvents).length;
       winRelay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
       winRelay.browser.send(JSON.stringify({
@@ -1295,8 +1300,11 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         windowsTabGrant: grant,
       }));
       await until(() => sessionUpdates(winRelay.upstreamEvents).length > updatesBefore, 'post-binding session.update');
-      const boundTools = sessionUpdates(winRelay.upstreamEvents).at(-1)?.session.tools?.map(t => t.name) ?? [];
-      expect(boundTools).toEqual([VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS]);
+      const bound = sessionUpdates(winRelay.upstreamEvents).at(-1)!.session;
+      expect(bound.tools?.map(t => t.name)).toEqual([VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS]);
+      expect(bound.instructions).toContain('opening or closing an installed app on this PC');
+      expect(JSON.stringify(bound.tools)).toContain('open or close an installed app on this PC, such as Spotify');
+      expect(sessionUpdates(winRelay.upstreamEvents)[0]!.session.instructions).not.toContain('installed app on this PC');
       expect(JSON.stringify(winRelay.upstreamEvents)).not.toContain(grant);
       expect(JSON.stringify(winRelay.upstreamEvents)).not.toContain(connection.sessionId);
     });

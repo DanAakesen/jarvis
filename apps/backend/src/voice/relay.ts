@@ -850,6 +850,7 @@ function registerVoiceRoute(
     const syncRealtimeSessionConfig = (force = false): void => {
       if (!sessionCreated || controller.signal.aborted || !termination.isActive) return;
       const windowsControlAvailable = Boolean(windowsOrigin);
+      const pcAppsAvailable = windowsOrigin !== undefined && app.workspaceCommands.desktopPc.opensAppsFor(windowsOrigin);
       const boundUiSession = getActiveUiNavSession();
       const uiNavigationAvailable = Boolean(boundUiSession);
       const uiNavigationCapabilities = boundUiSession
@@ -871,7 +872,7 @@ function registerVoiceRoute(
       const greetingKey = startupGreetingNote
         ? `${startupGreetingNote.completed ? 'done' : 'cut'}:${startupGreetingNote.sources.join(',')}`
         : 'nogreet';
-      const key = `${requireBriefingTurn}:${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}:${uiCapKey}:${proactiveRevision}:${greetingKey}`;
+      const key = `${requireBriefingTurn}:${carPlay ? 'carplay' : 'std'}:${windowsControlAvailable ? 'win' : 'nowin'}${pcAppsAvailable ? '+apps' : ''}:${uiCapKey}:${proactiveRevision}:${greetingKey}`;
       if (!force && key === lastSessionConfigKey) return;
       lastSessionConfigKey = key;
       const options = {
@@ -879,6 +880,7 @@ function registerVoiceRoute(
         carPlay,
         requireBriefingTurn,
         windowsControlAvailable,
+        pcAppsAvailable,
         uiNavigationAvailable,
         ...(uiNavigationCapabilities ? { uiNavigationCapabilities } : {}),
         voiceSettings: toRealtimeVoiceSettings(resolvedVoiceSettings.effective),
