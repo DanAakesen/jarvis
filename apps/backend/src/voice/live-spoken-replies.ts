@@ -235,8 +235,7 @@ export function createLiveSpokenReplies(options: {
       if (event.kind === 'degraded') close();
       else if (event.kind === 'ended') {
         flush();
-        // The next provider session starts its own timeline.
-        seen.clear();
+        // The next provider session starts its own timeline. `seen` stays: a replaced session can send a fragment again.
         danStart = -1;
         handedOff = -1;
         danWords.length = 0;
