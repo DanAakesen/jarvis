@@ -85,7 +85,7 @@ export function HostedAsset({id,source,kind,title,version,revision=0,fallback,ow
         if(kind==="html"&&copy&&copy.owner===owner&&copy.source===source&&(version===undefined||copy.version===version))setAsset({key,url:copy.url,loaded:true,version:copy.version,verified:copy.verified,stale:true});
         else setAsset({key,error:"Could not open this "+noun+".",loaded:false});
       });
-    }else if(kind==="image")setAsset({key,url:"./orb-orange.png",loaded:false});
+    }else if(kind==="image")setAsset({key,url:"./sample-image.svg",loaded:false});
     else if(source===sampleReport)setAsset({key,url:"./sample-report.html",loaded:false});
     else setAsset({key,error:"Open Jarvis Windows to see this "+noun+".",loaded:false});
     return ()=>{current=false;if(api&&url&&url!==kept.current?.url)void api.releaseArtifact(url).catch(()=>{});};
