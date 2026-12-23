@@ -14,13 +14,14 @@ public extension JarvisRGBA {
 /// outside a view. Never write a colour value in a screen; pick the token by its role.
 public struct JarvisDesignPalette: Equatable, Sendable {
     public let selection: JarvisThemeSelection
-    public let dark: JarvisColorTokens
-    public let light: JarvisColorTokens
+    private let modes: JarvisColorModes
+
+    public var dark: JarvisColorTokens { modes.dark }
+    public var light: JarvisColorTokens { modes.light }
 
     public init(_ selection: JarvisThemeSelection) {
         self.selection = selection
-        dark = selection.colors(.dark)
-        light = selection.colors(.light)
+        modes = JarvisColorModes(selection)
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool { lhs.selection == rhs.selection }
