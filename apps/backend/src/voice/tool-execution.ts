@@ -350,9 +350,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       } else if (fastPath?.terminalStatus === 'completed') {
         remember(now, window, confirms);
       } else if (fastPath?.terminalStatus === 'ambiguous' && fastPath.reply) {
+        remember(now, window, claims);
         // Jarvis asked Dan which he meant, so the window waits for his answer, once until input is confirmed again.
-        const waiting = window && !window.asked ? { use: window.use, at: now, asked: true as const } : window;
-        remember(now, waiting, setsWindow(previous?.window, waiting, use));
+        // Only its time moves, so what an interrupted command still reports stays the newer word on the window.
+        if (window && !window.asked && lastControl?.window === window) {
+          lastControl = { ...lastControl, window: { ...window, at: now, asked: true } };
+        }
       } else if (claims) {
         const referredAt = (held?.acted ? undefined : previous?.referredAt) ?? (window?.at === now ? now : undefined);
         remember(referredAt, window, true);

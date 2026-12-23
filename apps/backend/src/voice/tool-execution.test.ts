@@ -717,6 +717,25 @@ describe('Voice tool execution boundary', () => {
     });
   });
 
+  it('keeps the window an interrupted command reports over the older one a clarification was held to', async () => {
+    const fx = fixture({ voiceScope: 'windows' });
+    const say = conversation(fx);
+    await say.control(completed, 'notepad');
+    let land!: () => void;
+    vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(() => {
+      Object.assign(pcUsedWindow.getStore()!, { windowId: 'paint' });
+      return new Promise((resolve) => { land = () => resolve(completed as never); });
+    });
+    const earlier = say.say(VOICE_TOOL_CONTROL_WINDOWS, {});
+    earlier.supersede();
+    await say.control({ terminalStatus: 'ambiguous', reply: 'Which one?' });
+    land();
+    await earlier.done;
+    await say.ask();
+
+    expect(say.windows).toEqual(['paint']);
+  });
+
   it('keeps a later control command\'s window when an earlier PI turn lands late, and lets no looking replace either', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     const say = conversation(fx);
