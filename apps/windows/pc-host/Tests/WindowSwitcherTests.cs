@@ -744,6 +744,25 @@ public sealed class WindowSwitcherTests
     }
 
     [Fact]
+    public async Task ShortNames_CalcAndSnipStillMeanTheWindowsApps()
+    {
+        InstalledApp snipping = new("Snipping Tool", "Microsoft.ScreenSketch_x!App", true);
+        InstalledApp[] others = [new("Calcite", "Calcite.lnk"), new("Snipaste", "Snipaste.lnk")];
+        InstalledApp[] installed = [.. others, Calculator, snipping];
+        InstalledApp Match(string name) => Assert.Single(InstalledAppMatcher.FindBestMatches(name, installed));
+
+        Assert.Equal(Calculator, Match("calc"));
+        Assert.Equal(snipping, Match("Snip"));
+        Assert.Equal("Snipaste", Match("Snipaste").Name);
+        foreach (var name in new[] { "calc", "snip" })
+            Assert.Empty(InstalledAppMatcher.FindBestMatches(name, others));
+
+        var window = _desktop.Add(2, "Calculator", "applicationframehost");
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("calc"));
+        Assert.Equal([window], _desktop.CloseRequests);
+    }
+
+    [Fact]
     public void FollowOnInput_AcceptsNotepadPlusPlusByItsExactProcessName()
     {
         Assert.True(UiAutomationPolicy.IsAllowedApplication("notepad++"));

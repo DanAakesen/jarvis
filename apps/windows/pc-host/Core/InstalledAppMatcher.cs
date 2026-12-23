@@ -129,19 +129,24 @@ public static class InstalledAppMatcher
         string.Concat(Regex.Matches(normalized, SymbolWords).Select(match => match.Value));
 
     // Spoken short forms of app names, applied to normalized text ("VS Code Insiders" and
-    // "vscode-insiders" both become "visualstudiocodeinsiders").
-    private static readonly (string Short, string Full)[] Abbreviations =
+    // "vscode-insiders" both become "visualstudiocodeinsiders"). A form cut from a single word counts only as
+    // the whole name, so "Snipaste" is not the Snipping Tool.
+    private static readonly (string Short, string Full, bool WholeName)[] Abbreviations =
     [
-        ("vscode", "visualstudiocode"),
-        ("vsc", "visualstudiocode"),
+        ("vscode", "visualstudiocode", false),
+        ("vsc", "visualstudiocode", false),
+        ("calc", "calculator", true),
+        ("snip", "snippingtool", true),
     ];
 
     public static string Expand(string normalized)
     {
-        foreach (var (shortForm, full) in Abbreviations)
+        foreach (var (shortForm, full, wholeName) in Abbreviations)
         {
-            if (normalized.StartsWith(shortForm, StringComparison.Ordinal) &&
-                !normalized.StartsWith(full, StringComparison.Ordinal))
+            if (wholeName
+                ? normalized == shortForm
+                : normalized.StartsWith(shortForm, StringComparison.Ordinal) &&
+                    !normalized.StartsWith(full, StringComparison.Ordinal))
             {
                 return full + normalized[shortForm.Length..];
             }
