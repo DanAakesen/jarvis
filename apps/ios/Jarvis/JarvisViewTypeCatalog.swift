@@ -41,6 +41,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisAzureGroupsPanel", { JarvisAzureGroupsPanel.Body.self }),
         ("JarvisAzureOverviewPanel", { JarvisAzureOverviewPanel.Body.self }),
         ("JarvisAzureUsageTab", { JarvisAzureUsageTab.Body.self }),
+        ("JarvisBackdropLayer", { JarvisBackdropLayer.Body.self }),
         ("JarvisBackdropPictureView", { JarvisBackdropPictureView.Body.self }),
         ("JarvisBackgroundLocationControl", { JarvisBackgroundLocationControl.Body.self }),
         ("JarvisBarChart", { JarvisBarChart.Body.self }),

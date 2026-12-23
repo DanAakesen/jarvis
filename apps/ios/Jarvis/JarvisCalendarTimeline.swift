@@ -564,7 +564,8 @@ struct JarvisCalendarDays: View {
         if let session = model.editor {
             let geometry = editorGeometry(session, viewport: viewport)
             let boxWidth = max(1, width - gutter - theme.spacing.small * 2)
-            JarvisCalendarEditorBox(session: session, model: model, isShort: true, maxHeight: geometry.maxHeight)
+            JarvisCalendarEditorBox(session: session, model: model, isShort: true, maxHeight: geometry.maxHeight,
+                                    isFloating: true)
                 .frame(width: boxWidth)
                 .padding(.leading, gutter + theme.spacing.small)
                 .padding(.top, geometry.top)

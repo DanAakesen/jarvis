@@ -87,6 +87,23 @@ html[data-background] .jv-window-backdrop[data-backdrop=image] { background: var
 html[data-motion=reduced] .jv-window-backdrop__cover { animation: none; }
 @media (prefers-reduced-motion: reduce) { .jv-window-backdrop__cover { animation: none; } }
 
+/* A colour or picture lies under the whole window, and the app's surfaces are shades of it (backdropFrameColors), so no neutral
+   frame is left around it. The title bar and navigation only tint what lies under them, unless surfaces are set to solid. The dotted
+   page keeps the design's own. */
+.full-chat-app[data-frame-backdrop] { isolation: isolate; }
+:root:root .full-chat-app[data-frame-backdrop], :root:root .full-chat-app[data-frame-backdrop] .jv {
+  --surface: var(--jv-frame-surface); --surface-raised: var(--jv-frame-raised); --surface-sunken: var(--jv-frame-sunken);
+  --surface-solid: var(--jv-frame-raised); --chrome: var(--jv-frame-sunken); --window-backdrop: var(--jv-frame-surface);
+}
+html:not([data-transparency=solid]) .full-chat-app[data-frame-backdrop] :is(.jv-rail, .window-titlebar.jv) { background: color-mix(in srgb, var(--surface-sunken) 40%, transparent); }
+/* Over a picture the in-page cards and the save footer below the scroll area let a little of it through. Whatever lies over other
+   content (menus, dialogs, sticky headers, the new message panel) keeps its own cover, so no text shows through it. */
+html:not([data-transparency=solid]) .full-chat-app[data-frame-backdrop=image] :is(.jv-panel, .jv-panel--plain):not(.jv-mail-over) { --jv-tint: color-mix(in srgb, var(--surface) 84%, transparent); }
+html:not([data-transparency=solid]) .full-chat-app[data-frame-backdrop=image] :is(.jv-setlist, .jv-hello__start) { background: color-mix(in srgb, var(--surface-raised) 84%, transparent); }
+html:not([data-transparency=solid]) .full-chat-app[data-frame-backdrop=image] :is(.jv-settings__save, .jv-briefing) { background: color-mix(in srgb, var(--surface) 84%, transparent); }
+/* A narrow window lays the chat beside a page over it, so it is solid there too. */
+@container (max-width: 620px) { .full-chat-app[data-frame-backdrop] .jv.jv-page-chat { background: var(--surface); } }
+
 /* Title bar: the app's menus, back and forward, the command palette and the window buttons. */
 .full-chat-app .window-titlebar.jv { background: var(--surface-sunken); border-bottom: 1px solid var(--line); font-size: 12px; line-height: 16px; }
 .window-titlebar.jv .window-app-title { padding: 0 var(--space-3) 0 var(--space-4); color: var(--ink-muted); font-size: 12px; font-weight: 500; }

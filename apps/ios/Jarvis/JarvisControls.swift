@@ -64,6 +64,8 @@ struct JarvisGlassBackground: ViewModifier {
     var isCircle = false
     var isInteractive = false
     var hasAccentOutline = false
+    /// A surface that floats over scrolling content stays solid over a personal backdrop.
+    var isFloating = false
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     var customShape: AnyShape?
@@ -80,7 +82,9 @@ struct JarvisGlassBackground: ViewModifier {
     func body(content: Content) -> some View {
         let palette = design.palette
         // Rows and cards (a custom shape) are surfaces; buttons, capsules and circles are controls.
-        let fill = tint ?? (customShape != nil || cornerRadius != nil ? palette.surface : palette.fillControl)
+        let isSurface = tint == nil && (customShape != nil || cornerRadius != nil)
+        let fill = JarvisSurfaceStyle(color: tint ?? (isSurface ? palette.surface : palette.fillControl),
+                                      isSolid: isFloating || !isSurface)
         let outline = self.shape
         content.jarvisSwipeAwareBackground {
             outline.fill(fill)
@@ -93,10 +97,10 @@ struct JarvisGlassBackground: ViewModifier {
 }
 
 extension View {
-    /// Glass behind a floating control. Pass a radius for a rounded rectangle, or none for a capsule. A tint colours
-    /// accent surfaces such as the user bubble.
-    func jarvisGlassSurface(cornerRadius: CGFloat? = nil, tint: Color? = nil) -> some View {
-        modifier(JarvisGlassBackground(cornerRadius: cornerRadius, tint: tint))
+    /// Glass behind a control or card. Pass a radius for a rounded rectangle, or none for a capsule. A tint colours
+    /// accent surfaces such as the user bubble; `isFloating` keeps a card that floats over content solid.
+    func jarvisGlassSurface(cornerRadius: CGFloat? = nil, tint: Color? = nil, isFloating: Bool = false) -> some View {
+        modifier(JarvisGlassBackground(cornerRadius: cornerRadius, tint: tint, isFloating: isFloating))
     }
 
     /// The dock under the composer: `surface-raised` letting the page through as Glass asks, a strong hairline and

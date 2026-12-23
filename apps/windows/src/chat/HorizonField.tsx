@@ -15,7 +15,7 @@ function parseColor(raw: string, fallback: Rgb): Rgb {
 const mix = (a: Rgb, b: Rgb, t: number): Rgb => [0, 1, 2].map(i => Math.round(a[i] + (b[i] - a[i]) * t)) as Rgb;
 const css = (c: Rgb, a = 1) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
 
-type Palette = { light: boolean; page: Rgb; accent: Rgb; ink: Rgb };
+type Palette = { light: boolean; page: Rgb; accent: Rgb; ink: Rgb; framed: boolean };
 
 /** The still landscape: dust, rings, a scanline sun, layered ridges and a shore, all derived from the theme's page, accent and ink. */
 function drawSky(ctx: CanvasRenderingContext2D, w: number, h: number, p: Palette) {
@@ -81,13 +81,15 @@ function drawSky(ctx: CanvasRenderingContext2D, w: number, h: number, p: Palette
     ctx.fillStyle = css(bright, Math.min(1, 0.23 * r() * (1 - t) * gain));
     ctx.fillRect(x, y, r() * 8, 0.6);
   }
-  // Type sits on the left, so the page colour fades the scene out behind it.
+  // Type sits on the left, so the scene fades out behind it: into the page colour, or, over a chosen backdrop, to nothing.
+  ctx.globalCompositeOperation = p.framed ? "destination-out" : "source-over";
   for (let x = 0; x < w * 0.75; x++) {
     ctx.globalAlpha = Math.max(0, 0.91 * (1 - (x / w) ** 4 * 3.16));
     ctx.fillStyle = css(page);
     ctx.fillRect(x, 0, 1, h);
   }
   ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "source-over";
 }
 
 /**
@@ -105,15 +107,19 @@ export function HorizonField({ active, reduced, backgroundMotion, dimmed }: { ac
     const host = root.current, skyCanvas = sky.current, lakeCanvas = lake.current;
     const skyCtx = skyCanvas?.getContext("2d"), lakeCtx = lakeCanvas?.getContext("2d");
     if (!host || !skyCanvas || !lakeCanvas || !skyCtx || !lakeCtx) return;
-    let palette: Palette = { light: false, page: [20, 18, 17], accent: [255, 180, 92], ink: [244, 241, 239] };
+    let palette: Palette = { light: false, page: [20, 18, 17], accent: [255, 180, 92], ink: [244, 241, 239], framed: false };
     let w = 0, h = 0, frame = 0, last = 0, drawnAt = 0;
 
+    // A chosen colour or picture backdrop lies under the whole app, so the scene is built on it rather than on the page colour.
+    const app = host.closest<HTMLElement>(".full-chat-app");
     const readTheme = () => {
       const styles = getComputedStyle(host.closest<HTMLElement>(".jv") ?? host);
       const light = document.documentElement.dataset.theme === "light";
+      const base = app?.dataset.frameBase;
       palette = {
         light,
-        page: parseColor(styles.getPropertyValue("--page"), light ? [247, 245, 244] : [20, 18, 17]),
+        framed: Boolean(base),
+        page: parseColor(base || styles.getPropertyValue("--page"), light ? [247, 245, 244] : [20, 18, 17]),
         accent: parseColor(styles.getPropertyValue("--accent"), light ? [186, 116, 6] : [255, 180, 92]),
         ink: parseColor(styles.getPropertyValue("--ink"), light ? [29, 26, 23] : [244, 241, 239]),
       };
@@ -176,6 +182,7 @@ export function HorizonField({ active, reduced, backgroundMotion, dimmed }: { ac
     observer.observe(host);
     const theme = new MutationObserver(() => { readTheme(); render(); sync(); });
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-accent", "data-motion", "style"] });
+    if (app) theme.observe(app, { attributes: true, attributeFilter: ["data-frame-base"] });
     document.addEventListener("visibilitychange", sync);
     sync();
     return () => {

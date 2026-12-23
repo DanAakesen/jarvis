@@ -465,6 +465,7 @@ struct JarvisMoreSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.jarvisBackdrop) private var backdrop
 
     /// The room between the status bar and the navigation, less a clearance at each end.
     private var room: CGFloat {
@@ -525,17 +526,21 @@ struct JarvisMoreSheet: View {
         .onDisappear { resetLift() }
     }
 
-    /// The page behind, dimmed by the page colour and blurred. Glass and Frost tune both only above their floors;
-    /// Reduce Transparency hides the page.
+    /// The page behind, dimmed by the page colour (or the chosen backdrop) and blurred. Glass and Frost tune both only
+    /// above their floors; Reduce Transparency hides the page.
     @ViewBuilder private var backing: some View {
         let palette = design.palette
+        let strength = design.legibleOpacity(JarvisShellMetrics.wheelBacking, floor: JarvisShellMetrics.wheelBackingFloor)
         if reduceTransparency {
-            palette.page
+            if backdrop.isPersonal { JarvisBackdropLayer() } else { palette.page }
         } else {
             ZStack {
                 Rectangle().fill(design.legibleFrostMaterial)
-                palette.page.opacity(design.legibleOpacity(JarvisShellMetrics.wheelBacking,
-                                                           floor: JarvisShellMetrics.wheelBackingFloor))
+                if backdrop.isPersonal {
+                    JarvisBackdropLayer().compositingGroup().opacity(strength)
+                } else {
+                    palette.page.opacity(strength)
+                }
             }
         }
     }
@@ -799,11 +804,13 @@ struct JarvisLiftedPage: View {
 /// The fade behind the navigation's icons (#2455): the page colour, fully clear at the top edge of the navigation row,
 /// rising over `fade` to `backdropControls` behind the icons and on to `backdropBottom` at the bottom edge of the
 /// screen. One colour at changing opacity: no colour gradient, no line along its top and no solid band or strip. Glass
-/// tunes it only above the floors; Reduce Transparency makes it solid behind the icons.
+/// tunes it only above the floors; Reduce Transparency makes it solid behind the icons. Under a chosen colour or
+/// picture the same fade reveals that backdrop, aligned with the page, so no page-coloured band covers it.
 struct JarvisBottomBackdrop: View {
     /// The height of the fade from clear to the controls' strength, at the top.
     var fade: CGFloat
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisBackdrop) private var backdrop
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
@@ -814,17 +821,27 @@ struct JarvisBottomBackdrop: View {
             JarvisShellMetrics.backdropBottom, floor: JarvisShellMetrics.backdropBottomFloor)
         GeometryReader { proxy in
             let lead = min(1, fade / max(1, proxy.size.height))
-            // An eased rise: slow out of the clear top, so no edge shows where the fade starts.
-            LinearGradient(stops: [
-                .init(color: page.opacity(0), location: 0),
-                .init(color: page.opacity(controls * 0.18), location: lead * 0.4),
-                .init(color: page.opacity(controls * 0.6), location: lead * 0.75),
-                .init(color: page.opacity(controls), location: lead),
-                .init(color: page.opacity(bottom), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
+            if backdrop.isPersonal {
+                JarvisBackdropLayer()
+                    .compositingGroup()
+                    .mask { Self.gradient(.black, lead: lead, controls: controls, bottom: bottom) }
+            } else {
+                Self.gradient(page, lead: lead, controls: controls, bottom: bottom)
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    /// An eased rise: slow out of the clear top, so no edge shows where the fade starts.
+    private static func gradient(_ color: Color, lead: CGFloat, controls: Double, bottom: Double) -> LinearGradient {
+        LinearGradient(stops: [
+            .init(color: color.opacity(0), location: 0),
+            .init(color: color.opacity(controls * 0.18), location: lead * 0.4),
+            .init(color: color.opacity(controls * 0.6), location: lead * 0.75),
+            .init(color: color.opacity(controls), location: lead),
+            .init(color: color.opacity(bottom), location: 1),
+        ], startPoint: .top, endPoint: .bottom)
     }
 }
 

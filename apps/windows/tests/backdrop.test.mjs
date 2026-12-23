@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { backdropContrast, backdropToneGrid, backdropVeil, contrastRatio, backdropPalettes } from "@jarvis/contracts";
-import { adjustedBackdropColor, backdropLook, backdropMeasureSize, backdropVeilPixels, displayMode, pictureLook } from "../src/design/backdrop.mjs";
+import { adjustedBackdropColor, backdropFrameColors, backdropLook, backdropMeanColor, backdropMeasureSize, backdropVeilPixels, displayMode, pictureLook } from "../src/design/backdrop.mjs";
 import { lookKeys } from "../src/design/themes.mjs";
 
 const revision = "0123456789abcdef0123456789abcdef";
@@ -22,6 +22,25 @@ test("Dots is the designed page, and a choice without what it needs is Dots as w
   assert.deepEqual(backdropLook({ backdrop: "color", "backdrop-color": "blue" }, "dark"), dots);
   assert.deepEqual(backdropLook({ backdrop: "image", "backdrop-image": null }, "dark"), dots);
   assert.deepEqual(backdropLook({ backdrop: "image", "backdrop-image": "../escape" }, "dark"), dots);
+});
+
+test("the app's surfaces over a backdrop are shades of its colour that text can still be read on", () => {
+  for (const mode of ["dark", "light"]) {
+    const palette = backdropPalettes[mode];
+    for (const tint of [null, "#000000", "#FFFFFF", "#3D1C17", "#14CBA5", "#B0602E", "#808080"]) {
+      const colours = backdropFrameColors(tint, mode);
+      for (const [name, colour] of Object.entries(colours)) {
+        assert.ok(contrastRatio(colour, palette.muted) >= backdropContrast.muted && contrastRatio(colour, palette.faint) >= backdropContrast.faint, `${name} of ${tint} in ${mode}: ${colour}`);
+      }
+      assert.notEqual(colours.sunken, colours.raised, `${tint} in ${mode} has no depth`);
+    }
+  }
+  assert.equal(backdropFrameColors("#3D1C17", "dark").base, "#3D1C17");
+  assert.equal(backdropFrameColors(null, "dark").base, backdropPalettes.dark.page.toUpperCase());
+});
+
+test("a picture's surfaces follow its mean colour", () => {
+  assert.equal(backdropMeanColor(new Uint8ClampedArray([10, 20, 30, 255, 30, 40, 50, 255])), "#141E28");
 });
 
 test("a colour is shown only as strong as lets quiet text be read on it, in both display modes", () => {
