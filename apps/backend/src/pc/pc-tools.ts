@@ -37,6 +37,7 @@ const controlActions = new Set<PcCommand['name']>([
   'window_capture', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
 ]);
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
+const observationNotFound = 'The foreground Windows app or requested control was not found.';
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -64,7 +65,7 @@ export type PcCommand =
   | { name: 'open_file'; arguments: { relativePath: string } }
   | { name: 'active_window'; arguments: Record<string, never> }
   | { name: 'focus_window'; arguments: { title: string } | { windowId: string } }
-  | { name: 'uia_snapshot'; arguments: Record<string, never> }
+  | { name: 'uia_snapshot'; arguments: Record<string, never> | { windowId: string } }
   | {
     name: 'uia_act';
     arguments:
@@ -381,7 +382,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
       name === 'window_capture'
         ? 'The foreground Windows window is unavailable.'
         : name.startsWith('uia_')
-          ? 'The foreground Windows app or requested control was not found.'
+          ? observationNotFound
           : 'The requested app, folder, or window was not found.',
     );
     throw new ToolFailure(pcCommandFailed);
@@ -762,8 +763,11 @@ async function readWindowsObservation(
   source: 'uia_snapshot' | 'window_capture',
   signal: AbortSignal,
   logger: PcTimingLogger,
+  windowId?: string,
 ): Promise<Record<string, unknown> & { application: string }> {
-  const result = await pc.execute({ name: source, arguments: {} }, signal, logger);
+  const result = await pc.execute(source === 'uia_snapshot' && windowId
+    ? { name: source, arguments: { windowId } }
+    : { name: source, arguments: {} }, signal, logger);
   try {
     if (typeof result.application !== 'string' ||
         !(source === 'uia_snapshot' ? validUiAutomationSnapshot(result) : validWindowCapture(result)))
@@ -785,6 +789,7 @@ async function readWindowsObservation(
 function guardedPcActBridge(
   pc: PcDispatcher,
   logger: PcTimingLogger,
+  codexWindowId?: string,
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
 } {
@@ -804,7 +809,13 @@ function guardedPcActBridge(
     windowTitle,
     checkWindow,
     observe: async (signal) => {
-      const result = await readWindowsObservation(pc, 'uia_snapshot', signal, logger);
+      const result = await readWindowsObservation(pc, 'uia_snapshot', signal, logger, codexWindowId)
+        .catch((error: unknown) => {
+          // A bound read is refused once another window takes the front, so the prompt cannot follow it there.
+          if (codexWindowId && error instanceof ToolRefusal && error.message === observationNotFound)
+            throw new ToolRefusal('Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.');
+          throw error;
+        });
       observedApplication = result.application;
       return result;
     },
@@ -1041,7 +1052,8 @@ async function runCodexPrompt(
   if (opened.inFront === false) throw new ToolRefusal('Codex did not come to the front; no prompt was entered.');
 
   const completedActions = new Set<PcActOperation>();
-  const result = await runPcAct({ goal }, request, signal, guardedPcActBridge(pc, request.log), {
+  const bridge = guardedPcActBridge(pc, request.log, isWindowId(opened.windowId) ? opened.windowId : undefined);
+  const result = await runPcAct({ goal }, request, signal, bridge, {
     planner: options.pcActPlanner!,
     confirmOverwrites: false,
     ...(options.runRequested ? { runRequested: options.runRequested } : {}),

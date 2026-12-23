@@ -182,4 +182,16 @@ describe('codex_prompt', () => {
     app.close();
     expect(await running).toBeInstanceOf(ToolFailure);
   });
+
+  it('reads only the verified Codex window and stops when another app takes the front', async () => {
+    const { codex, app } = setup();
+    const windowId = randomUUID();
+    const running = rejection(codex.execute({ prompt: 'Summarise the open pull requests in dan/jarvis' }, request, live()) as Promise<unknown>);
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app']));
+    app.answer({ type: 'result', result: { opened: true, app: 'Codex', windowId } });
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot']));
+    expect(app.frames.at(-1)).toMatchObject({ data: { arguments: { windowId } } });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await running).message).toBe('Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.');
+  });
 });
