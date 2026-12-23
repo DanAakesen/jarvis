@@ -40,6 +40,7 @@ struct VoiceFooter: View {
                 model: model, language: language, fixtureMode: fixtureMode, isFocused: isTypedFocused
             )
         }
+        .environment(\.jarvisFloatsOverPicture, isOnPicture)
     }
 }
 

@@ -1252,19 +1252,26 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
 /// Scrolling alternatives use the same glass lens and press behavior as equal-width segments.
 struct JarvisTabStrip<Tag: Hashable>: View {
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisSegmentsFloat) private var isFloating
+    @Environment(\.jarvisShowsBackdrop) private var showsBackdrop
     let title: String
     let identifierPrefix: String
     let items: [JarvisTabItem<Tag>]
     @Binding var selection: Tag
 
     var body: some View {
+        // A floating strip over a personal backdrop gets a ground, and clips to it so no chip leaves it.
+        let isGrounded = isFloating && showsBackdrop
         ScrollView(.horizontal) {
             JarvisSelectionRow(title: title, identifierPrefix: identifierPrefix,
                                items: items, selection: $selection, layout: .scrolling)
                 .padding(.vertical, theme.spacing.xxSmall)
         }
         .scrollIndicators(.hidden)
-        .scrollClipDisabled()
+        .scrollClipDisabled(!isGrounded)
+        .padding(.horizontal, isGrounded ? theme.spacing.xxSmall : 0)
+        .jarvisFloatingBackdrop(RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous),
+                                isEnabled: isFloating)
     }
 }
 

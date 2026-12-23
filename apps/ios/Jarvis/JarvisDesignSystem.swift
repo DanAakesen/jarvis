@@ -606,29 +606,45 @@ struct JarvisBackdropLayer: View {
     }
 }
 
-/// The ground of a panel floating above the page (a bar, the dock, a toast): `surfaceRaised`, or over a personal
-/// backdrop the same crop as the page behind the panel, tinted like an in-page surface. It is opaque either way, so
-/// the caller's opacity alone decides how much of the scrolling content shows through.
+private struct JarvisFloatsOverPictureKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// Set on controls that lie over live video: their floating ground stays the plain colour, because a crop of the
+    /// personal backdrop there would cut a hole in the picture.
+    var jarvisFloatsOverPicture: Bool {
+        get { self[JarvisFloatsOverPictureKey.self] }
+        set { self[JarvisFloatsOverPictureKey.self] = newValue }
+    }
+}
+
+/// The ground of a panel floating above the page (a bar, the dock, a toast): `color` (else `surfaceRaised`), or over
+/// a personal backdrop the same crop as the page behind the panel, tinted like an in-page surface. It is opaque either
+/// way, so the caller's opacity alone decides how much of the scrolling content shows through.
 struct JarvisFloatingFill<S: Shape>: View {
     let shape: S
+    var color: Color?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShowsBackdrop) private var showsBackdrop
+    @Environment(\.jarvisFloatsOverPicture) private var floatsOverPicture
     @Environment(\.jarvisSurfaceOpacity) private var surfaceOpacity
 
     var body: some View {
-        if showsBackdrop {
+        let base = color ?? design.palette.surfaceRaised
+        if showsBackdrop, !floatsOverPicture {
             ZStack {
                 GeometryReader { proxy in
                     JarvisBackdropLayer(windowOrigin: proxy.frame(in: .global).origin)
                 }
                 .clipShape(shape)
                 .allowsHitTesting(false)
-                shape.fill(design.palette.surfaceRaised.opacity(surfaceOpacity))
+                shape.fill(base.opacity(surfaceOpacity))
             }
             .compositingGroup()
             .accessibilityHidden(true)
         } else {
-            shape.fill(design.palette.surfaceRaised)
+            shape.fill(base)
         }
     }
 }

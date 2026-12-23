@@ -24,6 +24,15 @@ class DesignGuardTests(unittest.TestCase):
             ("JarvisSearchResults.swift", "struct JarvisSearchResultsOverlay", "JarvisFloatingFill("),
             ("VoiceScreen.swift", "private var controls: some View", "JarvisFloatingFill("),
             ("WorkspacesView.swift", "private var searchField", ".jarvisFloatingBackdrop("),
+            ("JarvisControls.swift", "struct JarvisTabStrip", ".jarvisFloatingBackdrop("),
+            ("JarvisDesignComponents.swift", "struct JarvisPanelBackground", "JarvisFloatingFill("),
+            ("JarvisDesignComponents.swift", "struct JarvisStatusBanner", "JarvisFloatingFill("),
+            ("JarvisCalendarPage.swift", "private func draftsBanner", "isFloating: true"),
+            ("JarvisDictateCapture.swift", "struct JarvisDictateStatus", "isFloating: true"),
+            ("JarvisChatScreen.swift", "private var nowBar", "JarvisFloatingFill("),
+            # Over live video the ground stays plain: a wallpaper crop would cut a hole in the picture.
+            ("JarvisDesignSystem.swift", "struct JarvisFloatingFill", "!floatsOverPicture"),
+            ("VoiceControlViews.swift", "struct VoiceFooter", r".environment(\.jarvisFloatsOverPicture, isOnPicture)"),
         ):
             with self.subTest(panel=start):
                 source = (APP / name).read_text(encoding="utf-8")

@@ -505,14 +505,20 @@ private struct JarvisDesignButtonBody: View {
 struct JarvisPanelBackground<S: Shape>: View {
     let shape: S
     var showsGlow = true
-    /// The panel floats over scrolling content, so it stays solid over a personal backdrop too.
+    /// The panel floats over scrolling content, so it takes the opaque floating ground.
     var isFloating = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        shape.fill(JarvisSurfaceStyle(color: palette.surface, isSolid: isFloating))
+        Group {
+            if isFloating {
+                JarvisFloatingFill(shape: shape, color: palette.surface)
+            } else {
+                shape.fill(JarvisSurfaceStyle(color: palette.surface))
+            }
+        }
             .overlay {
                 if showsGlow && design.gradient > 0 && design.glowStrength > 0 {
                     Canvas { context, size in
@@ -856,6 +862,8 @@ struct JarvisStatusBanner: View {
     let title: String
     var message: String?
     var isBad = false
+    /// The banner floats over scrolling content instead of sitting in the page.
+    var isFloating = false
     var actionTitle: String?
     var action: (() -> Void)?
     @Environment(\.jarvisDesign) private var design
@@ -887,8 +895,14 @@ struct JarvisStatusBanner: View {
         .padding(.vertical, 6)
         .frame(minHeight: 36)
         .background {
-            shape.fill(palette.surfaceRaised)
-                .overlay { shape.strokeBorder(isBad ? palette.critical.opacity(0.45) : palette.lineStrong, lineWidth: 1) }
+            Group {
+                if isFloating {
+                    JarvisFloatingFill(shape: shape)
+                } else {
+                    shape.fill(palette.surfaceRaised)
+                }
+            }
+            .overlay { shape.strokeBorder(isBad ? palette.critical.opacity(0.45) : palette.lineStrong, lineWidth: 1) }
         }
         .accessibilityElement(children: .combine)
     }
