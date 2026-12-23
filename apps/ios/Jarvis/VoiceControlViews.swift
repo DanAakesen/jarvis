@@ -20,10 +20,11 @@ struct VoiceFooter: View {
     @Binding var showsPlus: Bool
     @Binding var expandedWindow: Bool
     let onEnd: () -> Void
+    var isOnPicture = false
 
     var body: some View {
         VStack(spacing: 0) {
-            VoiceWorkRows(model: model, language: language)
+            VoiceWorkRows(model: model, language: language, isOnPicture: isOnPicture)
             VoiceControlRow(
                 model: model,
                 language: language,
@@ -49,6 +50,7 @@ struct VoiceFooter: View {
 struct VoiceWorkRows: View {
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
+    var isOnPicture = false
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
@@ -62,6 +64,7 @@ struct VoiceWorkRows: View {
                         onStop: { model.stopLookup(row) },
                         onDismiss: { model.dismissLookup(row) }
                     )
+                    .modifier(VoiceTextGround(isOn: isOnPicture))
                 }
             }
             .padding(.horizontal, theme.spacing.large)

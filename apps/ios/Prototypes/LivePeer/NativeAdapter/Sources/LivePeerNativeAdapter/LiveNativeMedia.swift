@@ -436,11 +436,15 @@ public final class LiveNativeMedia: LiveMedia {
         run(capturer, choice)
     }
 
-    /// A view of the track being sent, drawn unmirrored so it shows what leaves the phone. `onPictureSize` gets the size
-    /// of the picture it draws, turned upright. Release it with `releaseCameraPreview`.
-    public func makeCameraPreview(onPictureSize: @escaping @MainActor (CGSize) -> Void) -> UIView {
+    /// A view of the track being sent, drawn unmirrored so it shows what leaves the phone. `fills` crops the picture to
+    /// cover the view instead of showing it whole. `onPictureSize` gets the size of the picture it draws, turned upright.
+    /// Release it with `releaseCameraPreview`.
+    public func makeCameraPreview(
+        fills: Bool = false, onPictureSize: @escaping @MainActor (CGSize) -> Void
+    ) -> UIView {
         let view = RTCMTLVideoView(frame: .zero)
-        view.videoContentMode = .scaleAspectFit
+        view.videoContentMode = fills ? .scaleAspectFill : .scaleAspectFit
+        view.clipsToBounds = true
         let size = LivePreviewSize(report: onPictureSize)
         view.delegate = size
         previewSizes[ObjectIdentifier(view)] = size

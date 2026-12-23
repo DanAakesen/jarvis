@@ -3,9 +3,9 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
-// ScreenPhoneLiveVideo: the live video in Voice. A small floating preview, the same video expanded in the window
-// slot, the message frame for a camera that is starting, refused or unavailable, and the window that holds a picture
-// taken in the camera screen. The screen (`VoiceScreenView`) decides which one is shown.
+// ScreenPhoneLiveVideo: the live video in Voice. A small floating preview, the same video full screen behind the call's
+// controls, the message frame for a camera that is starting, refused or unavailable, and the window that holds a
+// picture taken in the camera screen. The screen (`VoiceScreenView`) decides which one is shown.
 
 enum VoiceVideoMode: Equatable {
     case none, small, expanded, starting, refused, unavailable
@@ -38,6 +38,7 @@ private enum VoiceVideoMetrics {
     static let markInset: CGFloat = 10
     static let barInset: CGFloat = 10
     static let barGap: CGFloat = 6
+    static let chromeGap: CGFloat = 8
 
     static let pausedDimOpacity = 0.45
     static let messageFillOpacity = 0.7
@@ -60,6 +61,8 @@ private struct VoiceVideoPicture: View {
     let session: AVCaptureSession?
     let feed: (any LiveCameraFeed)?
     let isPaused: Bool
+    /// Crops to fill the area instead of drawing the whole picture. A Realtime preview always fills.
+    var fills = false
     var onPictureSize: @MainActor (CGSize) -> Void = { _ in }
 
     @Environment(\.jarvisDesign) private var design
@@ -68,7 +71,7 @@ private struct VoiceVideoPicture: View {
         ZStack {
             design.palette.surfaceSunken
             if let feed {
-                LiveCameraPreview(feed: feed, onPictureSize: onPictureSize)
+                LiveCameraPreview(feed: feed, fills: fills, onPictureSize: onPictureSize)
                     .id(ObjectIdentifier(feed))
                     .allowsHitTesting(false)
             } else if let session {
@@ -240,35 +243,90 @@ struct VoiceVideoTile: View {
 
 // MARK: - Expanded
 
-/// The video in the window slot, with the live mark top left and the buttons along the bottom.
-struct VoiceVideoFrame: View {
+/// The live video behind the whole call, edge to edge under the system bars and the controls.
+struct VoiceFullScreenVideo: View {
     let session: AVCaptureSession?
     var feed: (any LiveCameraFeed)?
     let isPaused: Bool
+
+    var body: some View {
+        VoiceVideoPicture(session: session, feed: feed, isPaused: isPaused, fills: true)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .ignoresSafeArea()
+    }
+}
+
+/// What lies on the full screen video above the call's controls: the live mark and state at the top, captions and
+/// notices above the camera buttons. A swipe down on the picture, or Minimize, goes back to the small preview; the
+/// camera and the call go on.
+struct VoiceFullScreenVideoControls: View {
+    /// The state line and, under it, captions and notices. The screen owns what they say.
+    let status: AnyView
+    let notices: AnyView
     let canSwitch: Bool
     let hasTorch: Bool
     let isTorchOn: Bool
+    /// The typed field has the keyboard: a tap or swipe on the picture only puts it away.
+    let isTyping: Bool
+    let onDismissKeyboard: () -> Void
     let onSwitch: () -> Void
     let onTorch: () -> Void
-    let onSmaller: () -> Void
+    let onMinimize: () -> Void
     let onStop: () -> Void
     var onHidePreview: (() -> Void)?
 
     @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
-        VoiceVideoPicture(session: session, feed: feed, isPaused: isPaused)
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(design.palette.lineStrong, lineWidth: VoiceVideoMetrics.tileRing))
-            .contentShape(shape)
-            .onTapGesture(perform: onSmaller)
-            .overlay(alignment: .topLeading) { liveMark.padding(VoiceVideoMetrics.markInset) }
-            .overlay(alignment: .bottom) { bar }
-            .accessibilityElement(children: .contain)
+        ZStack {
+            swipeSurface
+            VStack(spacing: VoiceVideoMetrics.chromeGap) {
+                HStack {
+                    liveMark
+                    Spacer(minLength: 0)
+                }
+                .allowsHitTesting(false)
+                status
+                    .fixedSize(horizontal: false, vertical: true)
+                    .allowsHitTesting(false)
+                Spacer(minLength: 0)
+                // Large text or a long notice scrolls here, so the camera buttons never leave the screen.
+                ViewThatFits(in: .vertical) {
+                    notices
+                    ScrollView { notices }.scrollBounceBehavior(.basedOnSize)
+                }
+                .layoutPriority(1)
+                bar.fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, VoiceScreenMetrics.voiceVideoFrameInset)
+            .padding(.top, VoiceVideoMetrics.markInset)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(.escape, onMinimize)
+    }
+
+    private var swipeSurface: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if isTyping { onDismissKeyboard() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
+                    .onEnded { value in
+                        let direction = VoiceVerticalSwipe(
+                            translation: value.translation,
+                            minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance
+                        )
+                        guard direction == .down else { return }
+                        if isTyping { onDismissKeyboard() } else { onMinimize() }
+                    }
+            )
+            .accessibilityElement()
             .accessibilityLabel(videoText(.videoPreview))
-            .accessibilityAction(named: Text(videoText(.videoSmaller)), onSmaller)
+            .accessibilityIdentifier("voice.video.fullscreen")
+            .accessibilityAction(named: Text(videoText(.videoSmaller)), onMinimize)
     }
 
     private var liveMark: some View {
@@ -287,43 +345,82 @@ struct VoiceVideoFrame: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// The round buttons carry a 44 pt touch area around 36 pt of ground; pull the bar in so the ground sits 10 pt
-    /// from the edges.
+    /// One row when it fits; on a narrow phone or with large text the exits get their own row, then drop their words,
+    /// so no button is ever cut off.
     private var bar: some View {
-        HStack(spacing: VoiceVideoMetrics.barGap) {
-            if canSwitch {
-                JarvisVideoRoundButton(
-                    title: videoText(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera",
-                    identifier: "voice.video.switch", action: onSwitch
-                )
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: VoiceVideoMetrics.barGap) {
+                cameraButtons
+                Spacer(minLength: 0)
+                wordExits
             }
-            if hasTorch {
-                JarvisVideoRoundButton(
-                    title: videoText(.cameraLight),
-                    systemImage: isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill",
-                    identifier: "voice.video.light", action: onTorch
-                )
-                .accessibilityAddTraits(isTorchOn ? .isSelected : [])
+            VStack(spacing: VoiceVideoMetrics.barGap) {
+                HStack(spacing: VoiceVideoMetrics.barGap) {
+                    cameraButtons
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: VoiceVideoMetrics.barGap) {
+                    Spacer(minLength: 0)
+                    wordExits
+                }
             }
-            if let onHidePreview {
-                JarvisVideoRoundButton(
-                    title: LiveVoiceCopy.hidePreview, systemImage: "eye.slash",
-                    identifier: "voice.video.hide", action: onHidePreview
-                )
+            HStack(spacing: VoiceVideoMetrics.barGap) {
+                cameraButtons
+                Spacer(minLength: 0)
+                iconExits
             }
-            Spacer(minLength: 0)
-            JarvisVideoPillButton(
-                title: videoText(.videoSmaller), systemImage: "arrow.down.right.and.arrow.up.left",
-                identifier: "voice.video.smaller", action: onSmaller
-            )
-            JarvisVideoPillButton(
-                title: videoText(.videoStop), systemImage: "video.slash",
-                identifier: "voice.video.stop", action: onStop
+        }
+    }
+
+    @ViewBuilder
+    private var cameraButtons: some View {
+        if canSwitch {
+            JarvisVideoRoundButton(
+                title: videoText(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera",
+                identifier: "voice.video.switch", action: onSwitch
             )
         }
-        .padding(.horizontal, VoiceVideoMetrics.barInset - (JarvisPictureMetrics.touchTarget - JarvisPictureMetrics.onVideoHeight) / 2)
-        .padding(.bottom, VoiceVideoMetrics.barInset - (JarvisPictureMetrics.touchTarget - JarvisPictureMetrics.onVideoHeight) / 2)
+        if hasTorch {
+            JarvisVideoRoundButton(
+                title: videoText(.cameraLight),
+                systemImage: isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill",
+                identifier: "voice.video.light", action: onTorch
+            )
+            .accessibilityAddTraits(isTorchOn ? .isSelected : [])
+        }
+        if let onHidePreview {
+            JarvisVideoRoundButton(
+                title: LiveVoiceCopy.hidePreview, systemImage: "eye.slash",
+                identifier: "voice.video.hide", action: onHidePreview
+            )
+        }
     }
+
+    @ViewBuilder
+    private var wordExits: some View {
+        JarvisVideoPillButton(
+            title: videoText(.videoSmaller), systemImage: Self.minimizeImage,
+            identifier: "voice.video.smaller", action: onMinimize
+        )
+        JarvisVideoPillButton(
+            title: videoText(.videoStop), systemImage: "video.slash",
+            identifier: "voice.video.stop", action: onStop
+        )
+    }
+
+    @ViewBuilder
+    private var iconExits: some View {
+        JarvisVideoRoundButton(
+            title: videoText(.videoSmaller), systemImage: Self.minimizeImage,
+            identifier: "voice.video.smaller", action: onMinimize
+        )
+        JarvisVideoRoundButton(
+            title: videoText(.videoStop), systemImage: "video.slash",
+            identifier: "voice.video.stop", action: onStop
+        )
+    }
+
+    private static let minimizeImage = "arrow.down.right.and.arrow.up.left"
 }
 
 // MARK: - Message frame
