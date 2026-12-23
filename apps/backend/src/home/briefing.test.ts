@@ -12,7 +12,9 @@ import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createMemoryPiSituationStore, createPiSituationService, type PiSituationService } from '../pi/situation.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
 import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './briefing.js';
-import { homeHealthFromProgress, homeHealthSource, type HomeHealth, type HomeHealthProgress } from './health.js';
+import {
+  homeHealthFromProgress, homeHealthSource, type HomeHealth, type HomeHealthProgress, type HomeHealthWeek,
+} from './health.js';
 import type { ProactiveSettings } from '../proactive/types.js';
 import { homeBriefingInstructionLimit } from './instructions.js';
 
@@ -645,7 +647,7 @@ describe('observed source text', () => {
       today: '2026-07-14',
       days: [{ date: '2026-07-14', mealsLogged: 2, steps: null, sleepHours: 6.5 }],
       todayBudget: { kcal: { remainingKcal: null }, protein: { state: 'partial', remainingGrams: 40 } },
-      targets: { steps: 8_000 },
+      targets: { steps: 8_000, sleepHours: 7.25 },
       training: { current: { sessions: [
         { date: '2026-07-14', name: 'chest, triceps', muscleGroups: ['chest', 'triceps'], activeKcal: null },
         { date: '2026-07-13', name: 'Run', muscleGroups: [], activeKcal: 300 },
@@ -653,7 +655,7 @@ describe('observed source text', () => {
     };
     expect(homeHealthFromProgress(progress)).toEqual({
       date: '2026-07-14', mealsLogged: 2, caloriesLeft: null, proteinLeftGrams: 40, proteinPartial: true, steps: null,
-      sleep: { date: '2026-07-14', minutes: 390 },
+      sleep: { date: '2026-07-14', minutes: 390, targetMinutes: 435 },
       workouts: [{ name: 'chest, triceps', muscles: [], caloriesBurned: null }],
     });
   });
@@ -662,21 +664,29 @@ describe('observed source text', () => {
     const progress: HomeHealthProgress = {
       today: '2026-07-14', days: [],
       todayBudget: { kcal: { remainingKcal: null }, protein: { state: 'unknown', remainingGrams: null } },
-      targets: { steps: null }, training: { current: { sessions: [] } },
+      targets: { steps: null, sleepHours: null }, training: { current: { sessions: [] } },
     };
+    const fact = (key: string, comparison: HomeHealthWeek['facts'][number]['comparison'], current: number | null,
+      previous: number | null, currentDays: number | null = null, previousDays: number | null = currentDays) => ({
+      key, comparison, current, previous, currentDays, previousDays, text: `${key} fixture.`,
+      change: (comparison === 'up' || comparison === 'down') && current !== null && previous !== null ? current - previous : null,
+    });
     const facts = [
-      { key: 'fatMass', change: null, text: 'Fat mass 18 kg, not comparable with the week before.' },
-      { key: 'weight', change: -0.2, text: 'Weight 81 kg, down 0.2 kg.' },
-      { key: 'gymSessions', change: -3, text: '0 gym sessions, 3 the week before.' },
-      { key: 'protein', change: 20, text: 'Protein 130 g per logged day, up 20 g.' },
-      { key: 'sleep', change: -0.7, text: 'Sleep 6.4 h per night, down 0.7 h.' },
-      { key: 'runs', change: 2, text: '2 runs, 0 the week before.' },
+      fact('fatMass', 'not_comparable', 18, 30, 3),
+      fact('steps', 'no_previous', 9_000, null, 7, 0),
+      fact('weight', 'down', 81, 81.2, 3),
+      fact('activeKcal', 'up', 600, 300, 7, 1),
+      fact('gymSessions', 'down', 0, 3),
+      fact('runs', 'up', 2, 0),
+      fact('protein', 'up', 130, 110, 5),
+      fact('sleep', 'down', 6.4, 7.1, 6, 3),
+      fact('leanBodyMass', 'up', 62, 61, 2),
     ];
     const read = async () => progress;
     const figures = await homeHealthSource({ read, weeklyAssessment: async () => ({ facts }) })(signal);
     expect(figures.changes).toEqual([
-      { key: 'protein', source: 'nutrition', text: facts[3]!.text },
-      { key: 'sleep', source: 'health', text: facts[4]!.text },
+      { key: 'protein', source: 'nutrition', text: 'protein fixture.' },
+      { key: 'sleep', source: 'health', text: 'sleep fixture.' },
     ]);
     for (const weeklyAssessment of [async () => { throw new Error('fixture'); }, () => new Promise<never>(() => {})]) {
       expect(await homeHealthSource({ read, weeklyAssessment })(signal))
@@ -685,24 +695,27 @@ describe('observed source text', () => {
   });
 
   it('follows changed Settings goals on the next read and names none once they are cleared', async () => {
-    // What the Health service returns as Dan changes his step goal and his budgets.
-    let goals: { steps: number | null; kcal: number | null; protein: number | null } = { steps: 11_500, kcal: 400, protein: 85 };
+    // What the Health service returns as Dan changes his step and sleep goals and his budgets.
+    let goals: { steps: number | null; sleep: number | null; kcal: number | null; protein: number | null } =
+      { steps: 11_500, sleep: 8.5, kcal: 400, protein: 85 };
     const source = homeHealthSource({
       read: async () => ({
         today: '2026-07-14', days: [{ date: '2026-07-14', mealsLogged: 2, steps: 6_300, sleepHours: 6 }],
         todayBudget: { kcal: { remainingKcal: goals.kcal }, protein: { state: 'known', remainingGrams: goals.protein } },
-        targets: { steps: goals.steps }, training: { current: { sessions: [] } },
+        targets: { steps: goals.steps, sleepHours: goals.sleep }, training: { current: { sessions: [] } },
       }),
       weeklyAssessment: async () => ({ facts: [] }),
     });
     const { service } = await quietFeed(() => source(signal));
     const body = async () => (await service.read(signal)).items[0]!.body;
     expect(await body()).toBe('About 400 calories left today after the planned deficit, from 2 logged meals. ' +
-      'About 85 g protein still missing today. Slept 6 h 0 min last night. At least 6,000 steps so far today, target 11,500.');
-    goals = { steps: 13_000, kcal: -150, protein: -5 };
+      'About 85 g protein still missing today. Slept 6 h 0 min last night, target 8 h 30 min. ' +
+      'At least 6,000 steps so far today, target 11,500.');
+    goals = { steps: 13_000, sleep: 7.25, kcal: -150, protein: -5 };
     expect(await body()).toBe("About 150 calories over today's budget after the planned deficit, from 2 logged meals. " +
-      'Protein target reached today. Slept 6 h 0 min last night. At least 6,000 steps so far today, target 13,000.');
-    goals = { steps: null, kcal: null, protein: null };
+      'Protein target reached today. Slept 6 h 0 min last night, target 7 h 15 min. ' +
+      'At least 6,000 steps so far today, target 13,000.');
+    goals = { steps: null, sleep: null, kcal: null, protein: null };
     expect(await body()).toBe('Slept 6 h 0 min last night.');
   });
 

@@ -19,8 +19,8 @@ export type HomeHealth = {
   /** Some logged meals have no protein value, so the remainder is an upper bound. */
   proteinPartial?: boolean;
   steps?: { count: number; target?: number | null } | null;
-  /** The last night, dated by the Europe/Copenhagen day it ended. */
-  sleep?: { date: string; minutes: number } | null;
+  /** The last night, dated by the Europe/Copenhagen day it ended. The target is only ever the one Dan set. */
+  sleep?: { date: string; minutes: number; targetMinutes?: number | null } | null;
   workouts?: readonly { name: string; muscles?: readonly string[]; caloriesBurned?: number | null }[] | null;
   /** Changes the Health service judged meaningful, each one short sentence with a stable key. */
   changes?: readonly { key: string; source: 'health' | 'nutrition'; text: string }[] | null;
@@ -48,7 +48,7 @@ export type HomeHealthProgress = {
     kcal: { remainingKcal: number | null };
     protein: { state: string; remainingGrams: number | null };
   };
-  targets: { steps: number | null };
+  targets: { steps: number | null; sleepHours: number | null };
   training: { current: { sessions: readonly {
     date: string; name: string; muscleGroups: readonly string[]; activeKcal: number | null;
   }[] } };
@@ -65,7 +65,10 @@ export function homeHealthFromProgress(
     proteinLeftGrams: todayBudget.protein.remainingGrams,
     proteinPartial: todayBudget.protein.state === 'partial',
     steps: day?.steps != null ? { count: day.steps, target: targets.steps } : null,
-    sleep: day?.sleepHours ? { date: today, minutes: day.sleepHours * 60 } : null,
+    sleep: day?.sleepHours ? {
+      date: today, minutes: day.sleepHours * 60,
+      targetMinutes: targets.sleepHours ? targets.sleepHours * 60 : null,
+    } : null,
     workouts: training.current.sessions.filter(session => session.date === today).slice(0, 12)
       .map(({ name, muscleGroups, activeKcal }) => ({
         name: name.slice(0, 60).trim() || 'Workout',
@@ -78,20 +81,37 @@ export function homeHealthFromProgress(
 
 /** The part of the Health service's weekly assessment that Home uses. */
 export type HomeHealthWeek = {
-  facts: readonly { key: string; text: string; change: number | null }[];
+  facts: readonly {
+    key: string;
+    text: string;
+    change: number | null;
+    comparison: 'up' | 'down' | 'unchanged' | 'mixed' | 'no_previous' | 'not_comparable';
+    current: number | null;
+    previous: number | null;
+    /** Days or measurements behind each average; null where coverage is unknown. */
+    currentDays: number | null;
+    previousDays: number | null;
+  }[];
 };
 
-// The smallest week-on-week change worth a line on Home. The full comparison is on the Health page.
-const notable: Record<string, number> = {
-  fatMass: 0.5, leanBodyMass: 0.5, muscleMass: 0.5, weight: 0.5,
-  activeKcal: 100, protein: 15, steps: 1_000, sleep: 0.5, gymSessions: 1, runs: 1,
+// The smallest week-on-week change worth a line on Home, and the days or measurements each week needs behind it.
+// The full comparison is on the Health page.
+const notable: Record<string, { change: number; days: number }> = {
+  fatMass: { change: 0.5, days: 2 }, leanBodyMass: { change: 0.5, days: 2 }, muscleMass: { change: 0.5, days: 2 },
+  weight: { change: 0.5, days: 2 }, activeKcal: { change: 100, days: 3 }, protein: { change: 15, days: 3 },
+  steps: { change: 1_000, days: 3 }, sleep: { change: 0.5, days: 3 },
+  gymSessions: { change: 1, days: 0 }, runs: { change: 1, days: 0 },
 };
 
 function changesFromWeek({ facts }: HomeHealthWeek): NonNullable<HomeHealth['changes']> {
   return facts
-    // No change means nothing to compare. A count of zero may only mean nothing was logged.
-    .filter(({ key, text, change }) => change !== null && Math.abs(change) >= (notable[key] ?? Infinity) &&
-      !text.startsWith('0 '))
+    .filter(({ key, change, comparison, current, previous, currentDays, previousDays }) => {
+      const least = notable[key];
+      // A missing or zero side may only mean nothing was recorded, so it is never compared with.
+      return !!least && (comparison === 'up' || comparison === 'down') && !!current && !!previous &&
+        change !== null && Math.abs(change) >= least.change &&
+        (currentDays ?? 0) >= least.days && (previousDays ?? 0) >= least.days;
+    })
     .slice(0, 2)
     .map(({ key, text }) => ({ key: key.toLowerCase(), source: key === 'protein' ? 'nutrition' : 'health', text }));
 }
@@ -162,7 +182,8 @@ const input = z.object({
   proteinLeftGrams: amount,
   proteinPartial: z.boolean().optional().catch(true),
   steps: z.object({ count: z.number().finite().min(0).max(200_000), target: amount }).nullish().catch(null),
-  sleep: z.object({ date: z.iso.date(), minutes: z.number().finite().min(1).max(1_440) }).nullish().catch(null),
+  sleep: z.object({ date: z.iso.date(), minutes: z.number().finite().min(1).max(1_440), targetMinutes: amount })
+    .nullish().catch(null),
   workouts: z.array(workout).max(12).nullish().catch(null),
   changes: z.array(change).max(12).nullish().catch(null),
 });
@@ -210,8 +231,10 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
       !(target != null && target > 0));
   }
   if (data.sleep && data.sleep.date === today) {
-    const minutes = Math.round(data.sleep.minutes);
-    add('sleep', 'health', ['health'], [`sleep:${today}`], `Slept ${Math.floor(minutes / 60)} h ${minutes % 60} min last night.`);
+    const hours = (minutes: number) => `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+    const target = Math.round(data.sleep.targetMinutes ?? 0);
+    add('sleep', 'health', ['health'], [`sleep:${today}`],
+      `Slept ${hours(Math.round(data.sleep.minutes))} last night${target > 0 ? `, target ${hours(target)}` : ''}.`);
   }
   if (data.workouts?.length) {
     const sessions = data.workouts.slice(0, 5).map(({ name, muscles, caloriesBurned }) => {
