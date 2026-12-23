@@ -10,10 +10,11 @@ import { createJevPcActPlanner, type PcActPlanner } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer } from '../pc/pc-tools.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { createPiVoiceTurns, type PiVoiceTurnLog } from '../voice/pi-voice.js';
-import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
+import { createBrowserAgent, createBrowserAgentModule, createJevBrowserPlanner } from './browser-agent.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
+import { createDecisionResolver, microsoftDecisionDeployment } from './decision-provider.js';
 import { coreModule } from './index.js';
 import { createJevReflexClassifier, pcAppTerminal, startWindowsVoiceFastPath, type ReflexClassifier } from './reflex.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
@@ -1501,6 +1502,51 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         }) as typeof fetch,
       );
     }
+
+    it.each([
+      ['jev', 'https://api.typesafe.ai/v1/systemone', 'jev-latest', 'jev-key'],
+      ['microsoft', 'https://foundry.invalid/providers/microsoft/v1/systemone', 'decision-1.1', 'entra-token'],
+    ] as const)('sends Chat PC and browser decisions to the selected %s provider, wired as the server wires it',
+      async (provider, url, model, token) => {
+        const sent: Array<[string, string, string | null]> = [];
+        const routes = [pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act')];
+        const steps: Array<Record<string, string>> = [{ operation: 'click', target: 'element_0' }, { operation: 'done' }];
+        const decisions = createDecisionResolver({
+          getProvider: async () => provider,
+          getJevApiKey: async () => 'jev-key',
+          microsoft: {
+            hosts: ['https://foundry.invalid'], deployment: microsoftDecisionDeployment, getToken: async () => 'entra-token',
+          },
+          fetcher: (async (input: unknown, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body)) as DecisionBody & { model: string; state: { text?: string } };
+            sent.push([String(input), body.model, new Headers(init?.headers).get('authorization')]);
+            if (body.state.text !== undefined) return routes.shift()!(body);
+            const answers = Object.fromEntries(
+              Object.entries(steps.shift() ?? {}).map(([key, value]) => [key, choice(value, 0.99)]));
+            return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }) as typeof fetch,
+        });
+        const h = pcHarness({
+          reflexClassifier: createJevReflexClassifier(
+            decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch),
+          pcActPlanner: createJevPcActPlanner(decisions.resolve, decisions.fetch),
+          async *piStream(input, { callTool }) {
+            await callTool('control_windows', { request: input.text });
+            yield 'Checked.';
+          },
+        });
+
+        for (const text of ['Open Notepad', 'Click the text editor']) await h.sendChat(text);
+        expect(h.pc.commands.map(({ command }) => command)).toContain('uia_act');
+        await createJevBrowserPlanner(decisions.resolve, decisions.fetch).decide({
+          goal: 'Click Home', step: 0, previousActions: [],
+          snapshot: { snapshotId: 's1', title: 'Example', url: 'https://example.com/', elements: [] },
+        } as never, new AbortController().signal);
+
+        expect(sent.length).toBeGreaterThanOrEqual(5);
+        expect(new Set(sent.map((request) => JSON.stringify(request))))
+          .toEqual(new Set([JSON.stringify([url, model, `Bearer ${token}`])]));
+      });
 
     it.each(['voice', 'chat'] as const)(
       'carries one PC journey from %s: switch app, click, type, scroll, stop and return', async (input) => {
