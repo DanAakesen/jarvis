@@ -54,7 +54,7 @@ const rows = async (owner: string) => (await pool.request().input('key', sql.NVa
   .query<{ value: string }>('SELECT value FROM dbo.settings WHERE [key]=@key;')).recordset;
 
 it('saves a first sleep goal without a coach profile and once under concurrent saves', async () => {
-  const { owner, settings, progress } = session();
+  const { owner, settings, chat, progress } = session();
   const other = session();
 
   await expect(settings.read(signal)).resolves.toEqual({ sleepHours: null, updatedAt: null });
@@ -69,6 +69,8 @@ it('saves a first sleep goal without a coach profile and once under concurrent s
 
   await expect(settings.write(0, signal)).resolves.toMatchObject({ sleepHours: 0 });
   await expect(progress()).resolves.toBe(0);
+  await expect(SleepTargetStore.forOwner(pool, owner).read(signal)).resolves.toMatchObject({ sleepHours: 0, updatedAt: expect.any(String) });
+  await expect(chat.profile(signal)).resolves.toMatchObject({ status: 'not-configured', profile: null });
   await expect(other.settings.read(signal)).resolves.toEqual({ sleepHours: null, updatedAt: null });
   await expect(other.progress()).resolves.toBeNull();
 });

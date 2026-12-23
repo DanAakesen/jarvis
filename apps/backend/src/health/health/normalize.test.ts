@@ -52,6 +52,18 @@ describe('sleep nights', () => {
     expect(rejoinNight(full, before!)).toBeNull();
   });
 
+  it('keeps the whole night when an older app re-sends only a longer after-midnight part', () => {
+    const before = segment('core', '2026-12-09T22:00:00Z', '2026-12-09T23:00:00Z');
+    const after = segment('deep', '2026-12-09T23:00:00Z', '2026-12-10T05:00:00Z');
+    const late = segment('rem', '2026-12-10T05:00:00Z', '2026-12-10T05:30:00Z');
+    const stored = (...data: unknown[]) => ({ ...sleep(...data)[0]!, source_json: '["Watch"]' });
+    const [partial] = sleep(after, late);
+    const [whole] = sleep(before, after, late);
+    expect(rejoinNight(stored(before, after), partial!)).toBeNull();
+    expect(rejoinNight(stored(before, after), whole!)).toMatchObject({ sleep_start: '2026-12-09T22:00:00.000Z', total_sleep_hours: 7.5 });
+    expect(rejoinNight(stored(after), whole!)).toMatchObject({ sleep_start: '2026-12-09T22:00:00.000Z', total_sleep_hours: 7.5 });
+  });
+
   it('does not mix two aggregate records', () => {
     const aggregate = (source: string, totalSleep: number, deep?: number) =>
       ({ date: '2026-12-10', totalSleep, source, ...(deep === undefined ? {} : { deep }) });

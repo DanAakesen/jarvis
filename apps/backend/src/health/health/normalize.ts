@@ -180,6 +180,10 @@ export function rejoinNight(stored: HealthObject, incoming: HealthObject): Healt
   // A stored span over 16 hours is an old calendar-day sum of two nights, so it is always replaced.
   if (sources !== JSON.stringify(incoming.source_json) || !(to - from <= 16 * 3_600_000)) return incoming;
   if (start >= from && end <= to && (start > from || end < to)) return null;
+  // A night begun before midnight may be followed by its after-midnight part alone, even with later sleep added.
+  // Only totals are stored, so the two cannot be combined; the stored night stays until a whole one arrives.
+  const date = String(stored.sleep_date);
+  if (start > from && start < to && day(stored.sleep_start) < date && day(stored.sleep_end) >= date) return null;
   if (!(start >= to && start - to <= sessionGapMs)) return incoming;
   const sums = Object.fromEntries(summedSleep.map(key => [key,
     stored[key] === null && incoming[key] === null ? null : rounded(Number(stored[key] ?? 0) + Number(incoming[key] ?? 0))]));
