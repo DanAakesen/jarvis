@@ -31,11 +31,14 @@ public sealed class WindowSwitcher(IWindowSystem system)
     private static readonly TimeSpan FocusTimeout = TimeSpan.FromSeconds(2);
     private readonly List<Remembered> _remembered = [];
 
-    /// <summary>The id that finds this window again while it is open.</summary>
-    public string? Remember(IntPtr handle)
+    /// <summary>
+    /// The id that finds this window again while it is open. Null when its handle now names another window.
+    /// </summary>
+    public string? Remember(WindowIdentity identity)
     {
-        if (handle == IntPtr.Zero || system.Describe(handle) is not { } window) return null;
-        var entry = _remembered.Find(item => item.Identity == window.Identity) ?? new Remembered(window.Identity);
+        if (identity.Handle == IntPtr.Zero || system.Describe(identity.Handle) is not { } window ||
+            window.Identity != identity) return null;
+        var entry = _remembered.Find(item => item.Identity == identity) ?? new Remembered(identity);
         _remembered.Remove(entry);
         _remembered.Add(entry);
         if (_remembered.Count > MaxRemembered) _remembered.RemoveAt(0);
@@ -154,7 +157,7 @@ public sealed class WindowSwitcher(IWindowSystem system)
             {
                 if (IsInFront(window.Handle))
                 {
-                    if (++stable >= StablePolls && Remember(window.Handle) is { } windowId) return new(windowId, true);
+                    if (++stable >= StablePolls && Remember(window) is { } windowId) return new(windowId, true);
                 }
                 else
                 {
@@ -174,7 +177,7 @@ public sealed class WindowSwitcher(IWindowSystem system)
             await system.DelayAsync(Poll, cancellationToken).ConfigureAwait(false);
         }
 
-        return new(last is { } missed && IsSameWindow(missed) ? Remember(missed.Handle) : null, false);
+        return new(last is { } missed ? Remember(missed) : null, false);
     }
 
     private IEnumerable<DesktopWindow> Matching(Func<DesktopWindow, bool> wanted) =>

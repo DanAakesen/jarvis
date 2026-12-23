@@ -1261,8 +1261,11 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
       Number.isInteger(value.windows) && (value.windows as number) >= 1 && (value.windows as number) <= 10;
   }
   // The PC cannot always tell which folder or file VS Code opened, so it may confirm the launch only.
+  // When it can, it names the window it proved has that path.
   if ((command === 'open_folder' || command === 'open_file') && Object.keys(value).length === 2) {
-    return value.launched === true && value.verified === false;
+    return value.opened === true
+      ? isWindowId(value.windowId)
+      : value.launched === true && value.verified === false;
   }
   if (['open_url', 'open_app', 'open_folder', 'open_file'].includes(command)) {
     return Object.keys(value).length === 1 && value.opened === true;

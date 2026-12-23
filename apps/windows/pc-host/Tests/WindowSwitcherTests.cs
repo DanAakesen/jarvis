@@ -94,7 +94,7 @@ public sealed class WindowSwitcherTests
     public void Find_FollowsATitleChange_ButNotAnAmbiguousOne()
     {
         var editor = _desktop.Add(2, "Draft - Editor", "editor");
-        var id = _switcher.Remember(editor)!;
+        var id = Remember(editor)!;
         _desktop.Rename(editor, "Report - Editor");
         Assert.Equal(editor, _switcher.FindByTitle("Draft - Editor")?.Handle);
         Assert.Equal(editor, _switcher.FindById(id)?.Handle);
@@ -108,7 +108,7 @@ public sealed class WindowSwitcherTests
         _desktop.Close(later);
         _desktop.Close(5);
         var second = _desktop.Add(4, "Draft - Editor", "editor");
-        _switcher.Remember(second);
+        Remember(second);
         _desktop.Rename(second, "Notes - Editor");
         Assert.Null(_switcher.FindByTitle("Draft - Editor"));
     }
@@ -117,13 +117,44 @@ public sealed class WindowSwitcherTests
     public void Find_NeverFollowsAClosedOrReusedHandle()
     {
         var editor = _desktop.Add(2, "Draft - Editor", "editor");
-        var id = _switcher.Remember(editor)!;
+        var id = Remember(editor)!;
 
         _desktop.Add(2, "Password manager", "vault", processId: 99);
         Assert.Null(_switcher.FindById(id));
         Assert.Null(_switcher.FindByTitle("Draft - Editor"));
         _desktop.Close(editor);
         Assert.Null(_switcher.FindById(id));
+    }
+
+    [Fact]
+    public async Task Focus_NeverReportsAWindowThatChangedHandsAsItWasRecorded()
+    {
+        var editor = _desktop.Add(2, "Draft - Editor", "editor", processId: 42, started: 10);
+        _desktop.Foreground = editor;
+        var identity = _desktop.Describe(editor)!.Identity;
+        var looks = 0;
+        // Three looks confirm it; by the fourth, which records it, the process id is a new process.
+        _desktop.Described = _ =>
+        {
+            if (++looks == 3) _desktop.Add(2, "Password manager", "vault", processId: 42, started: 20);
+        };
+
+        Assert.Null(await _switcher.FocusAsync(identity, CancellationToken.None));
+        Assert.Empty(_desktop.Activations);
+        Assert.Null(_switcher.FindByTitle("Draft - Editor"));
+    }
+
+    [Fact]
+    public void ProcessCache_NeverKeepsANameForAProcessThatReusedTheId()
+    {
+        long started = 10;
+        var reads = 0;
+        var cache = new ProcessCache(_ => started, _ => (++reads == 1 ? "codex" : "mycodex", string.Empty));
+
+        Assert.Equal((10, "codex", ""), cache.Get(42));
+        Assert.Equal((10, "codex", ""), cache.Get(42));
+        started = 20;
+        Assert.Equal((20, "mycodex", ""), cache.Get(42));
     }
 
     [Fact]
@@ -244,6 +275,16 @@ public sealed class WindowSwitcherTests
         Assert.False(codex(Window("B - Codex", "renderer", "Other_y!App")));
         Assert.False(codex(Window("Codex", "explorer")));
         Assert.False(codex(Window("B - Codex", "windowsterminal")));
+        // A package's app is its id, so a like-named process is not it.
+        Assert.False(codex(Window("Codex", "mycodex", "Other_y!App")));
+        Assert.False(codex(Window("Codex", "codex", "Other_y!App")));
+        Assert.False(codex(Window("Codex", "codex")));
+        // A shortcut that names no executable goes by the process, unless that process belongs to a package.
+        var shortcut = WindowsCommandExecutor.WindowsOf(new InstalledApp("Codex", "Codex.lnk",
+            ExecutablePath: @"C:\Codex\Update.exe"));
+        Assert.True(shortcut(Window("Codex", "codex")));
+        Assert.False(shortcut(Window("Codex", "codex", "Other_y!App")));
+        Assert.False(shortcut(Window("Codex", "mycodex")));
         Assert.False(word(Window("Word", "editor")));
         Assert.False(word(Window("Passwords", "1password")));
         Assert.False(calculator(Window("Calculator", "explorer")));
@@ -466,6 +507,27 @@ public sealed class WindowSwitcherTests
         Assert.Equal([music], _desktop.CloseRequests);
     }
 
+    [Fact]
+    public async Task CloseApp_NeverTakesAnotherPackagesLikeNamedProcessForTheApp()
+    {
+        InstalledApp[] installed =
+        [
+            new("Codex", "OpenAI.Codex_x!App", true),
+            new("Codex (Beta)", "OpenAI.CodexBeta_x!App", true),
+        ];
+        _desktop.Add(2, "Codex", "mycodex", appId: "Other_y!App");
+        _desktop.Add(3, "Codex", "codex", appId: "Other_y!App");
+        _desktop.Add(4, "Codex", "codex", appId: "OpenAI.CodexBeta_x!App");
+
+        Assert.Equal("not_found",
+            (await Assert.ThrowsAsync<CommandRefusedException>(() => Close("Codex", installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var codex = _desktop.Add(5, "New chat", "chatgpt", appId: "OpenAI.Codex_x!App");
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Codex", installed: installed));
+        Assert.Equal([codex], _desktop.CloseRequests);
+    }
+
     private static readonly InstalledApp Calculator = new("Calculator", "Microsoft.WindowsCalculator_x!App", true);
 
     private async Task<string> Close(
@@ -531,13 +593,17 @@ public sealed class WindowSwitcherTests
         var (result, _) = await OpenInEditor(path, () => _desktop.After(2000,
             () => _desktop.Rename(editor, path + " - jarvis - Visual Studio Code")));
 
-        Assert.Equal("""{"opened":true}""", result);
+        var windowId = JsonDocument.Parse(result).RootElement.GetProperty("windowId").GetString()!;
+        Assert.Equal($$"""{"opened":true,"windowId":"{{windowId}}"}""", result);
+        Assert.Equal(editor, _switcher.FindById(windowId)?.Handle);
         Assert.Equal([editor], _desktop.Activations);
 
         (result, var took) = await OpenInEditor(path, () => { });
 
-        Assert.Equal("""{"opened":true}""", result);
+        Assert.Equal($$"""{"opened":true,"windowId":"{{windowId}}"}""", result);
         Assert.InRange(took, 0, 2000);
+        // An older backend takes nothing beside "opened".
+        Assert.Equal("""{"opened":true}""", (await OpenInEditor(path, () => { }, windowIdentity: false)).Result);
     }
 
     [Fact]
@@ -820,6 +886,8 @@ public sealed class WindowSwitcherTests
 
     private static DesktopWindow? TopMost(IReadOnlyList<DesktopWindow> windows) => windows.FirstOrDefault();
 
+    private string? Remember(IntPtr handle) => _switcher.Remember(_desktop.Describe(handle)!.Identity);
+
     private async Task<(string Result, long Milliseconds)> OpenInEditor(
         string path, Action launch, bool windowIdentity = true)
     {
@@ -866,10 +934,11 @@ public sealed class WindowSwitcherTests
         public Func<IntPtr, bool>? CloseRequested { get; set; }
         public List<IntPtr> CloseRequests { get; } = [];
 
-        public IntPtr Add(int number, string title, string process, uint? processId = null, string appId = "")
+        public IntPtr Add(int number, string title, string process, uint? processId = null, string appId = "",
+            long started = 1)
         {
             var handle = (IntPtr)number;
-            _windows[handle] = new(new WindowIdentity(handle, processId ?? (uint)number, 1), title, process, appId);
+            _windows[handle] = new(new WindowIdentity(handle, processId ?? (uint)number, started), title, process, appId);
             if (!_order.Contains(handle)) _order.Add(handle);
             return handle;
         }

@@ -31,8 +31,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private readonly IWindowSystem _windows;
     private readonly WindowSwitcher _switcher;
     private readonly Func<IReadOnlyList<InstalledApp>> _installedApps;
-    // Process lookups are slow enough to cache while one command polls the windows.
-    private readonly Dictionary<uint, (string Name, long Started, string AppId)> _processes = [];
+    private readonly ProcessCache _processes = new(ReadStarted, id => (ReadName(id), ReadAppId(id)));
 
     public WindowsCommandExecutor(KeyboardExecutor? keyboard = null, Control? clipboardDispatcher = null)
         : this(keyboard, clipboardDispatcher, null)
@@ -367,9 +366,9 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         ? executable[..^"proxy".Length]
         : executable;
 
-    // The app's own process or app id identifies its window. A title never does on its own: an Explorer folder,
-    // an editor or a browser window can be titled anything. It counts only inside Windows' frame host, which
-    // shows a packaged app's windows for it.
+    // The app's own app id or exact process identifies its window. A title never does on its own: an Explorer
+    // folder, an editor or a browser window can be titled anything. It counts only inside Windows' frame host,
+    // which shows a packaged app's windows for it.
     internal static Func<DesktopWindow, bool> WindowsOf(InstalledApp app)
     {
         var name = BaseName(app);
@@ -385,14 +384,18 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         // The id a browser puts on all its ordinary windows ("Chrome") names no web app.
         var appId = app.IsPackaged ? app.Target : app.AppUserModelId;
         if (appId is not null && Browsers.Contains(appId)) appId = null;
+        // A package's app is listed by its id, "family!app", and owns only the windows that carry it.
+        var packaged = app.IsPackaged && app.Target.Contains('!');
 
         bool Own(DesktopWindow window)
         {
             if (!string.IsNullOrEmpty(appId) && window.AppId.Equals(appId, StringComparison.OrdinalIgnoreCase))
                 return true;
+            if (packaged) return false;
             var process = InstalledAppMatcher.Normalize(window.ProcessName);
-            return process.Length > 0 && (process == executable || InstalledAppMatcher.IsProcessOf(process, wanted) ||
-                wanted.Length >= 5 && process.EndsWith(wanted, StringComparison.Ordinal));
+            // Another package's process is not this app just because its name says so.
+            return process.Length > 0 && (process == executable ||
+                !window.AppId.Contains('!') && InstalledAppMatcher.IsProcessOf(process, wanted));
         }
 
         bool Hosted(DesktopWindow window) => app.IsPackaged && window.ProcessName == "applicationframehost" &&
@@ -450,7 +453,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     {
         if (!IsWindow(handle)) return null;
         _ = GetWindowThreadProcessId(handle, out var processId);
-        return new WindowIdentity(handle, processId, ReadProcess(processId).Started);
+        return new WindowIdentity(handle, processId, ReadStarted(processId));
     }
 
     internal static WindowIdentity? IdentifyForeground() => Identify(GetForegroundWindow());
@@ -506,11 +509,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var title = ReadTitle(handle);
         if (title.Length == 0) return null;
         _ = GetWindowThreadProcessId(handle, out var processId);
-        if (!_processes.TryGetValue(processId, out var process))
-        {
-            var (name, started) = ReadProcess(processId);
-            _processes[processId] = process = (name, started, ReadAppId(processId));
-        }
+        var process = _processes.Get(processId);
         // A browser's web app windows share one process and differ only in the id each window declares.
         var windowAppId = Browsers.Contains(process.Name) ? WindowsAppIdentity.OfWindow(handle) : string.Empty;
         return new DesktopWindow(new WindowIdentity(handle, processId, process.Started), title, process.Name,
@@ -541,38 +540,31 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     Task IWindowSystem.DelayAsync(TimeSpan delay, CancellationToken cancellationToken) =>
         Task.Delay(delay, cancellationToken);
 
-    private static (string Name, long Started) ReadProcess(uint processId)
+    // Tells a process from an earlier one with the same id; 0 when it cannot be read.
+    private static long ReadStarted(uint processId) =>
+        ReadProcess(processId, process => process.StartTime.ToUniversalTime().Ticks);
+
+    private static string ReadName(uint processId) =>
+        ReadProcess(processId, process => process.ProcessName.ToLowerInvariant()) ?? string.Empty;
+
+    private static T? ReadProcess<T>(uint processId, Func<Process, T> read)
     {
-        var name = string.Empty;
         try
         {
             using var process = Process.GetProcessById((int)processId);
-            name = process.ProcessName.ToLowerInvariant();
-            return (name, process.StartTime.ToUniversalTime().Ticks);
+            return read(process);
         }
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or
                                           System.ComponentModel.Win32Exception)
         {
-            return (name, 0);
+            return default;
         }
     }
 
     private static string ProcessName(IntPtr window)
     {
         _ = GetWindowThreadProcessId(window, out var processId);
-        try
-        {
-            using var process = Process.GetProcessById((int)processId);
-            return process.ProcessName.ToLowerInvariant();
-        }
-        catch (ArgumentException)
-        {
-            return string.Empty;
-        }
-        catch (InvalidOperationException)
-        {
-            return string.Empty;
-        }
+        return ReadName(processId);
     }
 
     // Graceful close: the app receives WM_CLOSE and can still ask to save unsaved work.
@@ -583,17 +575,16 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var self = (uint)Environment.ProcessId;
         var open = _windows.Windows().Select(_windows.Describe).OfType<DesktopWindow>()
             .Where(window => window.Identity.ProcessId != self).ToArray();
-        var targets = open.Where(window => InstalledAppMatcher.IsProcessOf(
-            InstalledAppMatcher.Normalize(window.ProcessName), wanted)).ToArray();
-        // Without such a process, the installed app of exactly this name says which windows are its own
-        // ("Calculator" is hosted by another one). A title alone never does.
-        if (targets.Length == 0)
-        {
-            var owners = _installedApps().Where(candidate =>
-                    InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(BaseName(candidate))) == wanted)
-                .Select(WindowsOf).ToArray();
-            targets = open.Where(window => owners.Any(owns => owns(window))).ToArray();
-        }
+        // The installed app of this name says which windows are its own, so another app's like-named process is
+        // left alone. Only a name no installed app has goes by the process. A title alone never does.
+        var installed = _installedApps();
+        bool IsNamed(string name) => InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(name)) == wanted;
+        var named = installed.Where(candidate => IsNamed(candidate.Name)).ToArray();
+        if (named.Length == 0) named = installed.Where(candidate => IsNamed(BaseName(candidate))).ToArray();
+        var owners = named.Select(WindowsOf).ToArray();
+        var targets = open.Where(window => owners.Length > 0
+            ? owners.Any(owns => owns(window))
+            : InstalledAppMatcher.IsProcessOf(InstalledAppMatcher.Normalize(window.ProcessName), wanted)).ToArray();
         if (targets.Length == 0) throw new CommandRefusedException("not_found");
 
         var closed = 0;
@@ -809,7 +800,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             launch, editors.Count == 0 ? AppTimeout : EditorTimeout, EditorSettle, cancellationToken)
             .ConfigureAwait(false);
         var front = result.InFront ? switcher.FindById(result.WindowId!) : null;
-        if (switcher.Find(proves).Any(window => window.Identity == front)) return new { opened = true };
+        if (switcher.Find(proves).Any(window => window.Identity == front))
+            return windowIdentity ? new { opened = true, windowId = result.WindowId } : new { opened = true };
         // An older backend rejects the unverified receipt, so to it an unconfirmed window is a failure.
         if (!windowIdentity) throw new CommandRefusedException("failed");
         return new { launched = true, verified = false };
@@ -823,10 +815,10 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     private object ReadActiveWindow(bool windowIdentity)
     {
-        var handle = _windows.Foreground;
-        var title = _windows.Describe(handle)?.Title ?? string.Empty;
+        var window = _windows.Describe(_windows.Foreground);
+        var title = window?.Title ?? string.Empty;
         // Remembered even without ids, so the window can be focused by this title after the title changes.
-        var windowId = _switcher.Remember(handle);
+        var windowId = window is null ? null : _switcher.Remember(window.Identity);
         return windowIdentity && windowId is not null ? new { title, windowId } : new { title };
     }
 

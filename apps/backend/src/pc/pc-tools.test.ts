@@ -389,6 +389,17 @@ describe('follow-on input of the same request', () => {
     expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot']);
   });
 
+  it('observes only the VS Code window the PC proved has the folder', async () => {
+    const { app, run, sent, open, lastArguments } = setup();
+    const windowId = randomUUID();
+    await open('101', { target: 'folder', value: 'jarvis' }, { type: 'result', result: { opened: true, windowId } });
+    const acting = rejection(run('101', 'pc_act', goal));
+    await sent(2);
+    expect(lastArguments()).toEqual({ windowId });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await acting).message).toBe(moved);
+  });
+
   it('rechecks and captures that window, and enters nothing once it has left the front', async () => {
     const { app, run, sent, open, lastArguments } = setup();
     const windowId = randomUUID();
