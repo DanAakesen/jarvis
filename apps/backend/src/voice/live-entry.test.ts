@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { AddressInfo } from 'node:net';
 import { basename, dirname, join } from 'node:path';
@@ -850,13 +851,24 @@ describe('Live entry: opt-in, experimental and unregistered unless the host asks
     expect(harness.service.creates).toEqual([]);
   });
 
-  it('is imported by nothing in production code but the trial entry, which only the backend\'s index.ts imports', () => {
+  it('is imported by nothing in production code but the trial entry, which only the backend\'s index.ts imports', async () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const sources = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(entry => (entry.isDirectory() ? sources(join(dir, entry.name)) : [join(dir, entry.name)]));
     const production = sources(join(here, '..')).filter(file => file.endsWith('.ts') && !/\.test(?:kit)?\.ts$/u.test(file));
-    const importing = (pattern: RegExp) => production.filter(file => pattern.test(readFileSync(file, 'utf8'))).map(file => basename(file));
-    expect(importing(/['"]\.{1,2}\/(?:voice\/)?live-entry(?:\.js)?['"]/u)).toEqual(['live-entry-trial.ts']);
-    expect(importing(/['"]\.{1,2}\/(?:voice\/)?live-entry-trial(?:\.js)?['"]/u)).toEqual(['index.ts']);
+    // Check both boundaries in one pass. Bound open files even on a cold Windows checkout.
+    const entryImporters: string[] = [];
+    const trialImporters: string[] = [];
+    const batchSize = 16;
+    for (let offset = 0; offset < production.length; offset += batchSize) {
+      const files = production.slice(offset, offset + batchSize);
+      const contents = await Promise.all(files.map(file => readFile(file, 'utf8')));
+      contents.forEach((source, index) => {
+        if (/['"]\.{1,2}\/(?:voice\/)?live-entry(?:\.js)?['"]/u.test(source)) entryImporters.push(basename(files[index]!));
+        if (/['"]\.{1,2}\/(?:voice\/)?live-entry-trial(?:\.js)?['"]/u.test(source)) trialImporters.push(basename(files[index]!));
+      });
+    }
+    expect(entryImporters).toEqual(['live-entry-trial.ts']);
+    expect(trialImporters).toEqual(['index.ts']);
   });
 });
 
