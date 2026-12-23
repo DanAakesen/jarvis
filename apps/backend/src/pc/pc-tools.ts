@@ -45,7 +45,7 @@ const openedWindowMoved = 'The window this request opened is not in front, so Ja
 const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
 const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
-type TurnTarget = { windowId: string } | { application: 'chrome' } | { unconfirmed: true };
+type TurnTarget = { windowId: string } | { application: 'chrome' | 'vscode' } | { unconfirmed: true };
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -298,7 +298,9 @@ export class PcDispatcher {
   async execute(command: PcCommand, signal: AbortSignal, logger: PcTimingLogger): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
     let outcome: 'ok' | 'refused' | 'error' = 'error';
-    const host = this.desktop?.serves(command.name) ? 'desktop' : this.legacy?.connected ? 'bridge' : undefined;
+    // The older tray app is a different PC host, so a request from the Windows app never falls back to it.
+    const host = this.desktop?.serves(command.name) ? 'desktop'
+      : !windowsTurn.getStore() && this.legacy?.connected ? 'bridge' : undefined;
     try {
       const result = await this.run(host, command, signal);
       outcome = 'ok';
@@ -1067,12 +1069,16 @@ function createTurnTargets() {
   };
 }
 
-function openedTarget(input: unknown, result: Record<string, unknown>): TurnTarget | undefined {
+function openedTarget(input: unknown, result: Record<string, unknown>): TurnTarget {
   // A window id is safe even when the open is unconfirmed: the PC only reads that window while it is in front.
   if (isWindowId(result.windowId)) return { windowId: result.windowId };
   if (result.inFront === false || result.verified === false) return { unconfirmed: true };
-  // The PC names no window for a page and does not confirm Chrome is in front.
-  return isRecord(input) && input.target === 'url' ? { application: 'chrome' } : undefined;
+  // The PC names no window for a page, file or folder, so the app it opens them in has to be in front.
+  const target = isRecord(input) ? input.target : undefined;
+  if (target === 'url') return { application: 'chrome' };
+  if (target === 'file' || target === 'folder') return { application: 'vscode' };
+  // An older PC app names no window for an app or a window it says it opened.
+  return { unconfirmed: true };
 }
 
 async function runCodexPrompt(
@@ -1105,10 +1111,12 @@ async function runCodexPrompt(
   }
   // Acting now would type the prompt into whichever other app is in front.
   if (opened.inFront === false) throw new ToolRefusal('Codex did not come to the front; no prompt was entered.');
+  if (!isWindowId(opened.windowId)) {
+    throw new ToolRefusal('Jarvis could not confirm that Codex is in front, so no prompt was entered.');
+  }
 
   const completedActions = new Set<PcActOperation>();
-  const bridge = guardedPcActBridge(pc, request.log,
-    isWindowId(opened.windowId) ? { windowId: opened.windowId } : undefined, codexMoved);
+  const bridge = guardedPcActBridge(pc, request.log, { windowId: opened.windowId }, codexMoved);
   const result = await runPcAct({ goal }, request, signal, bridge, {
     planner: options.pcActPlanner!,
     confirmOverwrites: false,
@@ -1118,7 +1126,8 @@ async function runCodexPrompt(
       options.onPcActStep?.(activity);
     },
   });
-  if (!completedActions.has('type') || !completedActions.has('click')) {
+  // runPcAct only completes a submit goal after a send or Enter action that followed the typing.
+  if (!completedActions.has('type') && !completedActions.has('type_focused')) {
     throw new ToolRefusal('Codex did not confirm that the prompt was entered and submitted.');
   }
   return result;
@@ -1146,6 +1155,8 @@ function handleAppOpen(result: Record<string, unknown>): Record<string, unknown>
     const { app, windowId } = result;
     return { launched: true, inFront: false, app, ...(windowId ? { windowId } : {}) };
   }
+  // An older PC app answers as soon as it has asked Windows to start the app, and names no window.
+  if (result.opened === true && !isWindowId(result.windowId)) return { launched: true, verified: false, app: result.app };
   return result;
 }
 

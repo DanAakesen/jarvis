@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { DesktopPcChannel, type DesktopPcFrame, type PcCapability } from '../core/desktop-pc.js';
 import { withConfirmationTurn } from '../core/owner-interactions.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { windowsTurn } from '../core/windows-origin.js';
+import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { createPcModule, PcDispatcher, type LegacyPcHost } from './pc-tools.js';
 
 const logger = { info: () => undefined };
@@ -59,6 +61,26 @@ describe('where a PC command goes', () => {
       expect(refused).toBeInstanceOf(ToolRefusal);
       expect(refused.message).toBe('Jarvis is not open on the PC.');
     }
+  });
+
+  it('never hands a request from the Windows app to the older tray app', async () => {
+    const client = randomUUID();
+    const channel = new DesktopPcChannel();
+    const session = randomUUID();
+    channel.connect('owner', session, () => true, client);
+    const tray: LegacyPcHost = {
+      connected: true, controlPaused: false, registerRoutes: () => undefined, close: async () => undefined,
+      execute: vi.fn(async () => ({ opened: true, app: 'Spotify' })),
+    };
+    const pc = new PcDispatcher({ desktop: channel, legacyBridge: () => tray });
+    for (const capabilities of [['media'], []] as PcCapability[][]) {
+      channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities });
+      const refused = await rejection(windowsTurn.run({ ownerId: 'owner', clientId: client, surface: 'desktop' },
+        () => pc.execute(openSpotify, live(), logger)));
+      expect(refused).toBeInstanceOf(ToolRefusal);
+      expect(refused.message).toBe('This version of Jarvis on the PC cannot do that yet.');
+    }
+    expect(tray.execute).not.toHaveBeenCalled();
   });
 
   it('takes an answer only from the app that was asked, and tells it to stop when time runs out', async () => {
@@ -135,6 +157,13 @@ describe('window identity', () => {
     await byTitle;
   });
 
+  it('reports an app an older PC app only asked Windows to start as unverified', async () => {
+    const { app, open } = setup();
+    const opening = open({ target: 'app', value: 'Codex' });
+    app.answer({ type: 'result', result: { opened: true, app: 'Codex' } });
+    expect(await opening).toEqual({ launched: true, verified: false, app: 'Codex' });
+  });
+
   it('reads window ids from the PC and rejects malformed ones', async () => {
     const { app } = setup();
     const pc = new PcDispatcher({ desktop: app.channel });
@@ -167,12 +196,17 @@ describe('codex_prompt', () => {
     expect(app.frames).toEqual([]);
   });
 
-  it('enters no prompt when Codex does not come to the front', async () => {
+  it.each([
+    ['did not come to the front', { opened: true, app: 'Codex', foreground: false },
+      'Codex did not come to the front; no prompt was entered.'],
+    ['was only asked to start by an older PC app', { opened: true, app: 'Codex' },
+      'Jarvis could not confirm that Codex is in front, so no prompt was entered.'],
+  ])('enters no prompt when Codex %s', async (_case, result, message) => {
     const { codex, app } = setup();
     const running = rejection(codex.execute({ prompt: 'Summarise the open pull requests in dan/jarvis' }, request, live()) as Promise<unknown>);
     await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app']));
-    app.answer({ type: 'result', result: { opened: true, app: 'Codex', foreground: false } });
-    expect((await running).message).toBe('Codex did not come to the front; no prompt was entered.');
+    app.answer({ type: 'result', result });
+    expect((await running).message).toBe(message);
     expect(commands(app.frames)).toEqual(['open_app']);
   });
 
@@ -295,26 +329,68 @@ describe('follow-on input of the same request', () => {
     }
   });
 
-  it('requires Chrome in front after opening a page', async () => {
+  it.each([
+    ['a page', { target: 'url', value: 'https://example.com' }, 'open_url'],
+    ['a folder', { target: 'folder', value: 'jarvis' }, 'open_folder'],
+  ])('requires the app that shows %s to be in front after opening it', async (_case, input, command) => {
     const { app, run, sent, open } = setup();
-    await open('101', { target: 'url', value: 'https://example.com' }, { type: 'result', result: { opened: true } });
+    await open('101', input, { type: 'result', result: { opened: true } });
     const acting = rejection(run('101', 'pc_act', goal));
     await sent(2);
     app.answer({ type: 'result', result: noteField() });
     expect((await acting).message).toBe(moved);
-    expect(commands(app.frames)).toEqual(['open_url', 'uia_snapshot']);
+    expect(commands(app.frames)).toEqual([command, 'uia_snapshot']);
   });
 
-  it('binds neither another request nor an open an older PC confirmed without a window id', async () => {
+  it('binds only its own request, and types nothing after an older PC app opens without naming the window', async () => {
     const { app, run, sent, open, lastArguments } = setup();
     await open('101', notepad, { type: 'result', result: { opened: true, app: 'Notepad', windowId: randomUUID() } });
-    await open('103', notepad, { type: 'result', result: { opened: true, app: 'Notepad' } });
-    for (const [turn, count] of [['102', 3], ['103', 4]] as const) {
-      const acting = rejection(run(turn, 'pc_act', goal));
-      await sent(count);
-      expect(lastArguments()).toEqual({});
-      app.answer({ type: 'error', error: 'not_found' });
-      expect((await acting).message).toBe('The foreground Windows app or requested control was not found.');
+    await open('103', { target: 'app', value: 'Codex' }, { type: 'result', result: { opened: true, app: 'Codex' } });
+    await open('104', { target: 'window', value: 'Notes' }, { type: 'result', result: { activated: true } });
+    const acting = rejection(run('102', 'pc_act', goal));
+    await sent(4);
+    expect(lastArguments()).toEqual({});
+    app.answer({ type: 'error', error: 'not_found' });
+    expect((await acting).message).toBe('The foreground Windows app or requested control was not found.');
+    for (const turn of ['103', '104']) {
+      expect((await rejection(run(turn, 'pc_act', goal))).message).toMatch(/nothing was clicked or typed/u);
     }
+    expect(commands(app.frames)).toHaveLength(4);
+  });
+});
+
+describe('a goal that asks to send', () => {
+  const click = (targetIndex: number) => ({ operation: 'click', confidence: 1, targetIndex });
+  const type = { operation: 'type', confidence: 1, targetIndex: 0, text: 'hello' };
+  const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
+  const done = { operation: 'done', confidence: 1 };
+  const send = 'Start a new chat, type "hello" and send it';
+
+  // Codex on the synthetic PC: 0 is the prompt field, 1 the Send button, 2 New chat.
+  async function act(steps: object[], goal = send) {
+    const channel = new DesktopPcChannel();
+    new FakePc(channel).attach();
+    const module = createPcModule({ desktop: channel, pcActPlanner: { decide: async () => steps.shift() } as never });
+    const run = (name: string, input: unknown) =>
+      module.tools.find((tool) => tool.name === name)!.execute(input, request, live()) as Promise<unknown>;
+    return withConfirmationTurn('201', async () => {
+      await run('pc_open', { target: 'app', value: 'Codex' });
+      return run('pc_act', { goal });
+    });
+  }
+
+  it.each([
+    ['nothing after the text', [click(2), type, done]],
+    ['Enter only before the text', [enter, type, done]],
+  ])('is not reported as sent with %s', async (_case, steps) => {
+    expect((await rejection(act(steps))).message).toMatch(/not reported as sent/u);
+  });
+
+  it.each([
+    ['the Send button follows the text', [click(2), type, click(1), done], send],
+    ['Enter follows the text', [click(2), type, enter, done], send],
+    ['sending is only in the quoted text or ruled out', [type, done], 'Type "hello" but don’t send it'],
+  ])('completes when %s', async (_case, steps, goal) => {
+    expect(await act(steps, goal)).toMatchObject({ status: 'completed' });
   });
 });

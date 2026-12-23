@@ -76,8 +76,8 @@ const repoFiles = new Set(['jarvis\\README.md', 'jarvis\\apps\\backend\\package.
 /** A real 1x1 PNG: the capture validators check the PNG signature and the base64 round trip. */
 const onePixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
-/** A stable, valid UUID for a snapshot, so a case can name the snapshot a fresh snapshot call returns. */
-export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab', key: string): string {
+/** A stable, valid UUID for a snapshot or window, so a case can name what a fresh call returns. */
+export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab' | 'window', key: string): string {
   const hex = createHash('sha256').update(`${kind}:${key}`).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
@@ -175,6 +175,12 @@ export class FakePc {
 
   private app(application: string): DesktopApp { return installed.find((entry) => entry.application === application)!; }
   private get front(): DesktopApp { return this.app(this.windows[this.foreground] ?? 'vscode'); }
+  /** A read that names a window is refused once that window is no longer in front. */
+  private observed(args: Args): DesktopApp {
+    const front = this.front;
+    if (args.windowId !== undefined && args.windowId !== snapshotIdFor('window', front.application)) throw new Refused('not_found');
+    return front;
+  }
   private bringToFront(application: string): void {
     if (!this.windows.includes(application)) this.windows.push(application);
     this.foreground = this.windows.indexOf(application);
@@ -189,7 +195,7 @@ export class FakePc {
       case 'media': return { controlled: true, action: args.action };
       case 'open_folder': {
         if (!repoFolders.has(asString(args.relativePath))) throw new Refused('not_found');
-        this.bringToFront('explorer');
+        this.bringToFront('vscode');
         return { opened: true };
       }
       case 'open_file': {
@@ -199,14 +205,15 @@ export class FakePc {
       }
       case 'active_window': return { title: this.front.title };
       case 'focus_window': {
-        const wanted = asString(args.title);
-        const match = this.windows.find((application) => this.app(application).title === wanted);
+        const match = this.windows.find((application) => args.windowId === undefined
+          ? this.app(application).title === asString(args.title)
+          : snapshotIdFor('window', application) === args.windowId);
         if (!match) throw new Refused('not_found');
         this.bringToFront(match);
-        return { activated: true };
+        return { activated: true, windowId: snapshotIdFor('window', match) };
       }
       case 'uia_snapshot': {
-        const front = this.front;
+        const front = this.observed(args);
         return {
           snapshotId: snapshotIdFor('uia', front.application), application: front.application,
           elements: front.controls.map(([role, name], index) => ({ index, role, name })),
@@ -214,7 +221,7 @@ export class FakePc {
       }
       case 'uia_act': return this.uiaAct(args);
       case 'window_capture': {
-        const front = this.front;
+        const front = this.observed(args);
         return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png: onePixelPng };
       }
       case 'click_point': return { acted: true, action: 'click' };
@@ -233,7 +240,7 @@ export class FakePc {
     if (candidates.length > 1) return { opened: false, candidates: candidates.map((entry) => entry.display) };
     const app = candidates[0]!;
     this.bringToFront(app.application);
-    return { opened: true, app: app.display };
+    return { opened: true, app: app.display, windowId: snapshotIdFor('window', app.application) };
   }
 
   private closeApp(wanted: string): Result {

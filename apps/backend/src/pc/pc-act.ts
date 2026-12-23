@@ -42,6 +42,10 @@ const sensitiveNumericPattern = /(?<!\d)\d{4,8}(?!\d)/u;
 const irreversibleActionPattern =
   /\b(?:send|sending|delete|deletion|pay|paid|payment|purchase|post|posting|push|pushing|overwrite|overwriting)\b/iu;
 const overwritePattern = /\b(?:overwrite|overwriting)\b/iu;
+const submissionPattern = /\b(?:send|sends|sending|submit|submits|submitting|press(?:es|ing)? (?:the )?(?:enter|return))\b/iu;
+const negatedSubmissionPattern =
+  /\b(?:don['’]?t|do not|never|without)\b[^.,;!?]{0,30}?\b(?:send|sending|submit|submitting|press|pressing)\b/giu;
+const quotedTextPattern = /"(?:[^"\\]|\\.)*"|“[^”]*”/gu;
 
 export interface PcActElement {
   readonly index: number;
@@ -248,6 +252,16 @@ function quotedValues(goal: string): string[] {
       }
     });
   return [...new Set(quoted.filter(value => value.length > 0 && !hasControlCharacters(value)))].slice(0, 8);
+}
+
+/** True when the goal itself, not the quoted text to type, asks for something to be sent or submitted. */
+function asksToSubmit(goal: string): boolean {
+  return submissionPattern.test(goal.replace(quotedTextPattern, ' ').replace(negatedSubmissionPattern, ' '));
+}
+
+function submits(operation: PcActOperation, keys: readonly string[] | undefined, target: PcActElement | undefined): boolean {
+  if (operation === 'keys') return keys?.some(key => /^(?:ctrl\+)?enter$/iu.test(key)) ?? false;
+  return operation === 'click' && /\b(?:send|submit)\b/iu.test(target?.name ?? '');
 }
 
 function hasLuhnCardNumber(value: string): boolean {
@@ -654,6 +668,9 @@ export async function runPcAct(
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(maxRunMs)]);
   const goal = input.goal.trim();
   const previousActions: string[] = [];
+  const mustSubmit = asksToSubmit(goal);
+  // Set by a send or Enter action and cleared again by later typing, which is then still unsent.
+  let submitted = false;
   for (let step = 1; step <= maxSteps; step += 1) {
     if (deadline.aborted) break;
     let operation: PcActOperation = 'blocked';
@@ -723,6 +740,11 @@ export async function runPcAct(
         throw new ToolRefusal('The decision provider declined the PC action because it is unsafe or unclear.');
       }
       if (operation === 'done') {
+        if (mustSubmit && !submitted) {
+          throw new ToolRefusal(
+            'Jarvis saw no send or submit action, so it is not reported as sent. Check the app before asking again.',
+          );
+        }
         logStep(options.onStep, step, operation, 'completed');
         return {
           status: 'completed',
@@ -838,6 +860,8 @@ export async function runPcAct(
         await runRequested(error.summary, () => action(true), deadline);
       }
 
+      if (operation === 'type' || operation === 'type_focused') submitted = false;
+      else if (submits(operation, decision.keys, target)) submitted = true;
       logStep(options.onStep, step, operation, 'completed');
       previousActions.push(operation === 'type' || operation === 'type_focused'
         ? 'entered the user-provided text'

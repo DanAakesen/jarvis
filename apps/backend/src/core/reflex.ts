@@ -3482,9 +3482,10 @@ export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: un
     return { status: value?.outcomeUnknown === true ? 'unverified' : 'failed', reply };
   }
   if (tool === 'pc_open') {
-    const app = typeof value?.app === 'string' ? value.app : 'the app';
-    if (value?.inFront === false) return { status: 'unverified', reply: `Started ${app}, but Windows did not bring it to the front.` };
-    return { status: 'completed', reply: `Opened ${app}.` };
+    if (value?.inFront === false || value?.verified === false) {
+      return { status: 'unverified', reply: confirmToolCall(tool, outcome, result) };
+    }
+    return { status: 'completed', reply: `Opened ${typeof value?.app === 'string' ? value.app : 'the app'}.` };
   }
   if (tool === 'pc_close') {
     // The PC only posts the close request; the app may still be showing a save prompt.
