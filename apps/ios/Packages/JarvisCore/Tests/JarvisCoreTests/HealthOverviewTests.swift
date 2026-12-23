@@ -304,6 +304,60 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertNil(allowance(failed: false, budget, "2026-12-12"), "another day's figures are not today's")
     }
 
+    func testAnExtendedNightIsResentWholeInOneRequestAcrossDaylightSaving() throws {
+        let calendar = JarvisHealthSyncWindow.calendar
+        // An ordinary night, then the nights the clocks go forward and back: elapsed hours differ, nothing is lost.
+        for (month, dayOfMonth, hours) in [(12, 11, 7.5), (3, 29, 6.5), (10, 25, 8.5)] {
+            let morning = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: month, day: dayOfMonth)))
+            func at(_ hour: Int, _ minute: Int = 0, daysLater: Int = 0) throws -> Date {
+                let day = try XCTUnwrap(calendar.date(byAdding: .day, value: daysLater, to: morning))
+                return try XCTUnwrap(calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day))
+            }
+            func segment(_ id: String, _ stage: String, _ start: Date, _ end: Date) -> JarvisHealthSleepSegment {
+                JarvisHealthSleepSegment(id: id, stage: stage, start: start, end: end)
+            }
+            let night = [
+                segment("evening", "core", try at(23, daysLater: -1), try at(23, 45, daysLater: -1)),
+                segment("midnight", "deep", try at(23, 45, daysLater: -1), try at(1)),
+                segment("morning", "rem", try at(1), try at(6)),
+            ]
+            let nap = segment("nap", "asleep", try at(13, daysLater: -1), try at(14, daysLater: -1))
+            let extended = night + [segment("extension", "core", try at(6), try at(6, 30))]
+            // The night ends on the oldest day of the 30-day window, read again by a later sync.
+            let now = try at(12, daysLater: 29)
+            let readFrom = JarvisHealthSyncWindow.sleepStart(dayStart: JarvisHealthSyncWindow.recentStart(now: now))
+            XCTAssertEqual(calendar.component(.hour, from: readFrom), 18)
+            for read in [night, extended] {
+                let batch = JarvisHealthSyncBatch(
+                    samples: [], sleep: ([nap] + read).filter { $0.end > readFrom && $0.start < now }, workouts: [],
+                    readTypes: ["sleep_analysis"], deniedOrUnreadTypes: [], windowStart: readFrom, windowEnd: now)
+                let requests = JarvisHealthSyncRequest.requests(for: batch, anchor: nil)
+                XCTAssertEqual(requests.map { $0.sleep.map(\.id) }, [read.map(\.id)])
+            }
+            let asleep = extended.reduce(0) { $0 + $1.end.timeIntervalSince($1.start) } / 3_600
+            XCTAssertEqual(asleep, hours, accuracy: 0.001)
+
+            // A night already read back to the evening keeps its own request beside the previous day's nap.
+            let both = JarvisHealthSyncBatch(
+                samples: [], sleep: extended + [nap], workouts: [], readTypes: ["sleep_analysis"],
+                deniedOrUnreadTypes: [], windowStart: readFrom, windowEnd: now)
+            XCTAssertEqual(JarvisHealthSyncRequest.requests(for: both, anchor: nil).map { $0.sleep.map(\.id) },
+                           [["nap"], extended.map(\.id)])
+
+            // Another source sleeping past 18:00 must not pull this source's afternoon away from its night.
+            func sourced(_ id: String, _ start: Date, _ end: Date, _ source: String) -> JarvisHealthSleepSegment {
+                JarvisHealthSleepSegment(id: id, stage: "asleep", start: start, end: end, source: source)
+            }
+            let sources = JarvisHealthSyncBatch(
+                samples: [], sleep: [sourced("night", try at(23, daysLater: -1), try at(6), "Watch"),
+                                     sourced("watch-nap", try at(16), try at(17), "Watch"),
+                                     sourced("phone-nap", try at(16, 30), try at(18, 30), "Phone")],
+                workouts: [], readTypes: ["sleep_analysis"], deniedOrUnreadTypes: [], windowStart: readFrom, windowEnd: now)
+            XCTAssertEqual(JarvisHealthSyncRequest.requests(for: sources, anchor: nil).map { $0.sleep.map(\.id) },
+                           [["night", "watch-nap"], ["phone-nap"]])
+        }
+    }
+
     func testProteinFallsBackToLoadedMealsAndSaysWhenSomeAreUnknown() {
         let protein = JarvisDailyProtein(progress: nil, fallbackTarget: 130, fallbackMeals: [40, nil, 25])
         XCTAssertEqual(protein.eaten, 65)

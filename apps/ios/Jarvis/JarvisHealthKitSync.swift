@@ -78,7 +78,10 @@ struct JarvisHealthKitReader {
         var sleep: [JarvisHealthSleepSegment] = []
         if let type = HKCategoryType.categoryType(forIdentifier: .sleepAnalysis) {
             do {
-                let results = try await readSamples(store: store, predicate: .categorySample(type: type, predicate: window))
+                // A night is replaced as a whole on the server, so every re-read must include the evening it began.
+                let nights = HKQuery.predicateForSamples(
+                    withStart: JarvisHealthSyncWindow.sleepStart(dayStart: min(start, recentStart)), end: now, options: [])
+                let results = try await readSamples(store: store, predicate: .categorySample(type: type, predicate: nights))
                 sleep = results.map {
                     JarvisHealthSleepSegment(
                         id: $0.uuid.uuidString, stage: Self.stage($0.value), start: $0.startDate, end: $0.endDate,
