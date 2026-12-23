@@ -97,13 +97,13 @@ struct JarvisTodayActivityCard: View {
         let isOver = energy.left.map { $0 < 0 } == true
         let left = number(energy.left.map { abs($0) })
         let leftCaption = copy(isOver ? .kcalOver : .kcalLeft)
-        var progress: Double?
-        if let eaten = energy.eaten, let allowance = energy.budget, allowance > 0 { progress = eaten / allowance }
+        var budgetFraction: Double?
+        if let eaten = energy.eaten, let allowance = energy.budget, allowance > 0 { budgetFraction = eaten / allowance }
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.medium))
             : AnyLayout(HStackLayout(alignment: .center, spacing: theme.spacing.large))
         return layout {
-            JarvisRing(progress: progress, value: left, caption: leftCaption,
+            JarvisRing(progress: budgetFraction, value: left, caption: leftCaption,
                        color: isOver ? palette.critical : palette.accent, summary: "\(left) \(leftCaption)")
             VStack(spacing: 0) {
                 JarvisKeyValueRow(label: copy(.restingTarget), value: number(energy.restingTarget))
