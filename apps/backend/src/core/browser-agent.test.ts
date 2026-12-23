@@ -1,11 +1,13 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  createBrowserAgent, createFoundryBrowserTextModel, createJevBrowserPlanner,
+  createBrowserAgent, createBrowserAgentModule, createFoundryBrowserTextModel, createJevBrowserPlanner,
   detectBrowserInterstitial, isNavigationOnlyGoal, navigationMatchesSnapshot,
-  type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
+  type BrowserAgent, type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
 } from './browser-agent.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { windowsTurn } from './windows-origin.js';
+import { pcTurn, type PcTurn } from '../pc/pc-tools.js';
 
 const live = () => new AbortController().signal;
 const snapshot = { tabId: 'tab_1', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', title: 'Wikipedia', url: 'https://en.wikipedia.org/', elements: [] } as BrowserSnapshot;
@@ -359,6 +361,32 @@ describe('navigation-only goal allowlist, URL matching, and interstitial detecti
       previousActions: [],
       step: 1,
     }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.75 });
+  });
+});
+
+describe('a browser tool call forgets the window and document an earlier PC call proved', () => {
+  const agent = { runTask: vi.fn(async () => ({})), runSharedTask: vi.fn(async () => ({})) };
+  const tools = createBrowserAgentModule(agent as unknown as BrowserAgent).tools;
+
+  it.each<[string, string, Record<string, unknown>, 'ran' | 'refused', boolean]>([
+    ['the internal browser', 'browser_do', { goal: 'Read the page' }, 'ran', false],
+    ['the shared tab', 'browser_do_shared', { goal: 'Read the page', mode: 'observe' }, 'ran', true],
+    ['a refused browser_do', 'browser_do', { goal: 'Read the page', newTab: true }, 'refused', false],
+    ['a refused browser_do_shared', 'browser_do_shared', { goal: 'Read the page' }, 'refused', false],
+  ])('%s', async (_case, name, input, end, shared) => {
+    const turn: PcTurn = { used: { windowId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', document: { title: 'Notes' } } };
+    const request = {
+      requireSharedScreenContext: shared,
+      ...(shared ? { sharedScreenContext: { screenDescription: 'A page' } } : {}),
+      server: { ownerObjectId: 'owner-1' },
+    } as unknown as FastifyRequest;
+    const call = pcTurn.run(turn, () => windowsTurn.run(
+      { ownerId: 'owner-1', clientId: 'client-1', surface: 'desktop' },
+      () => tools.find((tool) => tool.name === name)!.execute(input, request, live()) as Promise<unknown>,
+    ));
+    if (end === 'refused') await refusal(call);
+    else await call;
+    expect(turn.used).toEqual({});
   });
 });
 

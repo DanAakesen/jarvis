@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
+import { startPcUse } from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -3282,6 +3283,8 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         sensitive: true,
         wakeRefusal: (input) => (input?.mode === 'observe' ? undefined : 'Acting in the browser requires a live Chat or Voice turn. Nothing was done.'),
         execute: (input, request, signal) => pcActionScope()(async () => {
+          // The internal browser never reaches pc/, so the window an earlier PC call proved is forgotten here.
+          startPcUse();
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
               (input.url !== undefined && typeof input.url !== 'string') ||
@@ -3373,6 +3376,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         sensitive: true,
         wakeRefusal: (input) => (input?.mode === 'observe' ? undefined : 'Shared-screen browser actions require a live turn. Nothing was done.'),
         execute: (input, request, signal) => pcActionScope()(async () => {
+          startPcUse();
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
               (input.url !== undefined && typeof input.url !== 'string') ||
