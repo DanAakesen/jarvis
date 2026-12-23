@@ -64,6 +64,20 @@ enum JarvisAppCache {
         return JarvisRepository(cache: shared, kind: kind, scope: scope, fetch: fetch)
     }
 
+    /// The one cached copy of the shared sleep goal, read by Settings, Home and Health.
+    static func sleepTargetRepository(
+        fetch: @escaping JarvisRepository<JarvisSleepTarget>.Fetch
+    ) async -> JarvisRepository<JarvisSleepTarget> {
+        await repository(.settings, scope: "sleepTarget", fetch: fetch)
+    }
+
+    /// The shared sleep goal. A failed read keeps the last known value, and an older server without the route none.
+    static func sleepTarget(client: JarvisHealthClient?, cacheOnly: Bool = false) async -> Double? {
+        guard let client else { return nil }
+        let repository = await sleepTargetRepository { try await client.fetchSleepTarget(validator: $0) }
+        return await repository.resolve(cacheOnly: cacheOnly, force: !cacheOnly).value?.targets.sleepHours
+    }
+
     static func pinnedSummaries(paths: Set<String>, client: JarvisNotesClient) async -> JarvisRepository<[VaultNoteSummary]> {
         await repository(.notes, scope: "pins") { _ in
             .modified(try await client.noteSummaries(paths: paths.sorted()), validator: nil)

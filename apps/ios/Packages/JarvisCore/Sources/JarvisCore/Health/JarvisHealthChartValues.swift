@@ -70,7 +70,8 @@ public struct JarvisHealthChartValues: Equatable, Sendable {
 }
 
 /// The goals the owner saved under Settings → Health goals, stored on the device. Nil means no goal is set. Protein,
-/// steps, energy and training goals are the server targets from Settings.
+/// steps, energy and training goals are the server targets from Settings. The shared sleep goal wins over the device
+/// one (`JarvisSleepGoal`).
 public struct JarvisHealthGoals: Equatable, Sendable {
     public var sleepHours: Double?
     public var kcal: Double?
@@ -96,8 +97,11 @@ public struct JarvisHealthGoals: Equatable, Sendable {
             let value = store.double(forKey: key.rawValue)
             return value.isFinite && value > 0 ? value : nil
         }
+        // Zero is a valid sleep goal, so only a missing value means unset.
+        let sleep = store.object(forKey: Key.sleepHours.rawValue) == nil
+            ? nil : JarvisSleepGoal.valid(store.double(forKey: Key.sleepHours.rawValue))
         return JarvisHealthGoals(
-            sleepHours: read(.sleepHours),
+            sleepHours: sleep,
             kcal: read(.kcal),
             carbsGrams: read(.carbsGrams),
             fatGrams: read(.fatGrams)

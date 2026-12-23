@@ -3594,6 +3594,50 @@ final class JarvisOwnerControlsTests: XCTestCase {
         VoiceSettingsWire.settings(revision: revision, greeting: greeting, model: model, liveAvailable: liveAvailable, scope: scope)
     }
 
+    func testSharedSleepGoalIsReadAndSavedThroughTheSettingsClient() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/health/sleep-target", 200, sleepJSON("7.25")),
+            ("PATCH", "/api/health/sleep-target", 200, sleepJSON("0")),
+            ("PATCH", "/api/health/sleep-target", 200, sleepJSON("8")),
+            ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
+        ])
+        let client = JarvisSettingsClient(client: try makeClient(transport))
+        let loaded = try await client.loadSleepTarget()
+        XCTAssertEqual(loaded.targets.sleepHours, 7.25)
+        let saved = try await client.saveSleepTarget(0)
+        XCTAssertEqual(saved.targets.sleepHours, 0, "zero is a goal")
+        for failing in [6.5, 6.5] {
+            do {
+                try await client.saveSleepTarget(failing)
+                XCTFail("a different or refused answer is not a save")
+            } catch {
+                XCTAssertNotEqual(error as? JarvisSettingsClientError, .notFound)
+            }
+        }
+        for invalid in [-1, 24.5, Double.nan] {
+            do {
+                try await client.saveSleepTarget(invalid)
+                XCTFail("out of bounds is never sent")
+            } catch {}
+        }
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 4)
+        let body = try XCTUnwrap(requests[1].body)
+        XCTAssertEqual(try JSONDecoder().decode([String: Double].self, from: body), ["sleepHours": 0])
+
+        let older = JarvisSettingsClient(client: try makeClient(OwnerFakeTransport([])))
+        do {
+            _ = try await older.loadSleepTarget()
+            XCTFail("a server without the route has no shared goal")
+        } catch {
+            XCTAssertEqual(error as? JarvisSettingsClientError, .notFound)
+        }
+    }
+
+    private func sleepJSON(_ hours: String) -> Data {
+        Data(#"{"targets":{"sleepHours":\#(hours)},"missing":[],"updatedAt":null}"#.utf8)
+    }
+
     private func budgetJSON(cap: Double, revision: String) -> Data {
         Data("""
         {"effectiveCapDkk":\(cap),"defaultCapDkk":100,"overrideCapDkk":\(cap == 100 ? "null" : String(cap)),"overridden":\(cap != 100),

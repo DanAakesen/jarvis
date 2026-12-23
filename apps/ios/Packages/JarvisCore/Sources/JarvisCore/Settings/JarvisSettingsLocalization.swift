@@ -71,6 +71,7 @@ public enum JarvisSettingsLocalizationKey: String, CaseIterable, Hashable, Senda
     case nutritionTargetsRow = "settings.row.nutritionTargets"
     case healthGoalsRow = "settings.row.healthGoals"
     case sleepGoal = "settings.goal.sleep"
+    case sleepCannotClear = "settings.goal.sleepCannotClear"
     case goalKcal = "settings.goal.kcal"
     case goalProtein = "settings.goal.protein"
     case goalCarbs = "settings.goal.carbs"

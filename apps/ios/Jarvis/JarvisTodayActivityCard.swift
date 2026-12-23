@@ -201,7 +201,7 @@ struct JarvisTodayActivityCard: View {
                 detail = short >= 1.0 / 60
                     ? copy(.sleepShort, JarvisHomeSleep.text(hours: short), JarvisHomeSleep.text(hours: goal))
                     : copy(.goalReached)
-                fraction = total / goal
+                fraction = JarvisSleepGoal.fraction(total: total, goal: goal)
             } else {
                 detail = copy(.noGoal)
             }

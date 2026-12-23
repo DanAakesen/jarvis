@@ -165,7 +165,7 @@ final class JarvisTodayModel: ObservableObject {
             await (force ? briefing.reload() : briefing.ensure())
             return
         }
-        sleepGoal = JarvisHealthGoals.load().sleepHours
+        async let loadedSleepGoal: Void = loadSleepGoal()
         async let loadedCalendar: Void = loadCalendar(force: force)
         async let loadedTasks: Void = loadTasks(force: force)
         async let loadedSteps: Void = loadSteps()
@@ -177,8 +177,16 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedBriefing: Void = force ? briefing.reload() : briefing.ensure()
         trainingTargets = try? await dependencies.healthClient?.trainingTargets()
         _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity, loadedSleep, loadedEnergy,
-                   loadedProgress, loadedBriefing)
+                   loadedProgress, loadedBriefing, loadedSleepGoal)
         lastLoadedAt = dependencies.now()
+    }
+
+    private func loadSleepGoal() async {
+        let device = JarvisHealthGoals.load().sleepHours
+        let cached = await JarvisAppCache.sleepTarget(client: dependencies.healthClient, cacheOnly: true)
+        sleepGoal = JarvisSleepGoal.resolve(shared: cached, device: device)
+        let shared = await JarvisAppCache.sleepTarget(client: dependencies.healthClient)
+        sleepGoal = JarvisSleepGoal.resolve(shared: shared, device: device)
     }
 
     func refreshWorkouts() async {

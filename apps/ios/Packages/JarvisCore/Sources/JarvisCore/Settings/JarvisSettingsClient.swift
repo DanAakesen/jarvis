@@ -733,6 +733,30 @@ public struct JarvisSettingsClient: Sendable {
         return response.credential
     }
 
+    /// The shared sleep goal Home and Health read. `.notFound` means a server that does not share one yet.
+    public func loadSleepTarget() async throws -> JarvisSleepTarget {
+        try await mappingHealthErrors { try await JarvisHealthClient(client: client).sleepTarget() }
+    }
+
+    @discardableResult
+    public func saveSleepTarget(_ hours: Double) async throws -> JarvisSleepTarget {
+        try await mappingHealthErrors { try await JarvisHealthClient(client: client).saveSleepTarget(hours) }
+    }
+
+    private func mappingHealthErrors<Value>(_ work: () async throws -> Value) async throws -> Value {
+        do {
+            return try await work()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch is JarvisHealthClientError {
+            throw JarvisSettingsClientError.invalidResponse
+        } catch {
+            throw Self.map(error)
+        }
+    }
+
     public func loadTrainingTargets() async throws -> JarvisTargetValues {
         let value: JarvisTargetValues = try await send(.get, path: ["health", "training-targets"], idempotent: true)
         try Self.validateTargets(value, keys: ["gymSessionsPerWeek", "runSessionsPerWeek", "dailySteps"])

@@ -258,7 +258,10 @@ struct JarvisHealthOverviewTab: View {
             JarvisRowButton(identifier: "health.overview.sleepToday", action: showSleep) {
                 VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
                     figure("Sleep", night.map { format.hours($0.total) } ?? "—")
-                    JarvisProgressLine(fraction: share(night?.total, of: sleepTarget), color: palette.data4)
+                    JarvisProgressLine(
+                        fraction: night.map { JarvisSleepGoal.fraction(total: $0.total, goal: sleepTarget) } ?? 0,
+                        color: palette.data4
+                    )
                     caption(sleepCaption(night))
                 }
             }

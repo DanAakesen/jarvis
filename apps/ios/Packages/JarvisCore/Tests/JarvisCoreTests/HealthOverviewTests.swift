@@ -12,6 +12,19 @@ final class HealthOverviewTests: XCTestCase {
         JarvisHealthGoals(sleepHours: 9, fatGrams: 55).save(to: store)
         XCTAssertEqual(JarvisHealthGoals.load(from: store), JarvisHealthGoals(sleepHours: 9, fatGrams: 55),
                        "a cleared goal is removed")
+        JarvisHealthGoals(sleepHours: 0).save(to: store)
+        XCTAssertEqual(JarvisHealthGoals.load(from: store).sleepHours, 0, "zero is a goal, not unset")
+    }
+
+    func testSharedSleepGoalWinsAndNeverDividesByZero() {
+        XCTAssertEqual(JarvisSleepGoal.resolve(shared: 6.5, device: 8), 6.5)
+        XCTAssertEqual(JarvisSleepGoal.resolve(shared: 0, device: 8), 0)
+        XCTAssertEqual(JarvisSleepGoal.resolve(shared: nil, device: 8), 8, "the device goal stays until one is shared")
+        XCTAssertNil(JarvisSleepGoal.resolve(shared: nil, device: nil), "unset has no invented goal")
+        XCTAssertEqual(JarvisSleepGoal.resolve(shared: 30, device: 7), 7, "out of bounds is not a goal")
+        XCTAssertEqual(JarvisSleepGoal.fraction(total: 4, goal: 8), 0.5)
+        XCTAssertEqual(JarvisSleepGoal.fraction(total: 4, goal: 0), 1)
+        XCTAssertEqual(JarvisSleepGoal.fraction(total: 4, goal: nil), 0)
     }
 
     func testWeeklyPaceOwesNothingOnTheFirstDayAndNeedsATargetAndData() {

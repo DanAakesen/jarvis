@@ -153,6 +153,7 @@ struct JarvisHealthArea: View {
     private let periodPreset: JarvisHealthPeriodPreset = .thirtyDays
     @State private var sleepTimeline = JarvisSleepTimeline(segments: [])
     @State private var goals = JarvisHealthGoals.load()
+    @State private var sharedSleepHours: Double?
     @State private var refreshVersion = 0
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
@@ -384,11 +385,13 @@ struct JarvisHealthArea: View {
     }
 
     private var snapshot: JarvisHealthSnapshot {
+        var shownGoals = goals
+        shownGoals.sleepHours = JarvisSleepGoal.resolve(shared: sharedSleepHours, device: goals.sleepHours)
         var value = JarvisHealthSnapshot(
             data: withDeviceWorkouts(currentDashboard),
             today: period.endDate,
             now: now,
-            goals: goals,
+            goals: shownGoals,
             night: sleepTimeline,
             language: language
         )
@@ -844,6 +847,7 @@ struct JarvisHealthArea: View {
         }
 
         async let reads: Void = loadDashboardReads(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
+        async let sleepGoal: Void = loadSleepGoal(client: client, mode: mode)
         async let training: Void = loadTrainingTargets(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
         async let nutrition: Void = loadNutritionTargets(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
         async let budget: Void = loadTodayBudget(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
@@ -851,7 +855,13 @@ struct JarvisHealthArea: View {
         _ = await (training, nutrition, budget)
         // A cache-only pass may have found nothing, so only an answer from the network ends the placeholder.
         if !mode.cacheOnly, ownsDashboardLoad(loadID, period: selectedPeriod) { dashboard?.loading = false }
-        _ = await (reads, progress)
+        _ = await (reads, progress, sleepGoal)
+    }
+
+    @MainActor
+    private func loadSleepGoal(client: JarvisHealthClient, mode: JarvisHealthLoadMode) async {
+        let value = await JarvisAppCache.sleepTarget(client: client, cacheOnly: mode.cacheOnly)
+        if !Task.isCancelled { sharedSleepHours = value }
     }
 
     @MainActor
