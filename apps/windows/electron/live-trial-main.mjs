@@ -49,9 +49,9 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
  * frames(body, signal)        -> the authenticated POST /screen/frames of the one frame a typed message carries; its response; absent, a shared view is never sent
  * epoch()                     -> an opaque, synchronous name of the signed-in session, compared and never read: an answer that comes back after it changed settles nothing
  * origin, transport          the Live origin and the transport's own options (connect, timers)
- * windows                    `{ shared(captured), resolve(captured), follow(captured)?, revoke(tabId, grant), holds(tabId, grant) }`; absent means no origin or share can be named (the offer is then exactly `{type, sdp}`):
+ * windows                    `{ shared(captured), resolve(captured), follow(captured)?, place(captured)?, revoke(tabId, grant), holds(tabId, grant) }`; absent means no origin or share can be named (the offer is then exactly `{type, sdp}`):
  *                            `shared` -> `{ tabId, title }` of the tab THIS press shared (the composer's media intent, never the current focus) or nothing, synchronously; `resolve` -> `{ origin: {sessionId, surface,
- *                            tabId?}, grant? }` for that same capture, or throws; `follow` -> where that same Windows app is NOW (`{sessionId, surface, tabId?}`, never a grant), or nothing; `revoke` releases a grant; `holds` says whether the browser panel still shares that tab under that grant (a port without it cannot share:
+ *                            tabId?}, grant? }` for that same capture, or throws; `follow` -> where that same Windows app is NOW (`{sessionId, surface, tabId?}`, never a grant), or nothing; `place` -> the same place without the session, synchronously, as one string (null when unknown), which a typed message is held to; `revoke` releases a grant; `holds` says whether the browser panel still shares that tab under that grant (a port without it cannot share:
  *                            the call is the ordinary one). The trial calls `resolve` with no share when the entry advertised `windowsContext` (origin only), and for a share only when it also advertised `windowsUnshare` (a video share grants no tab). The returned `shareChanged()` is how the
  *                            panel's own stop reaches an open call (owner-service `voiceContextChanged`); `contextChanged()` is how a move reaches it (owner-service's workspace snapshot).
  */
@@ -88,7 +88,7 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     peer,
     realtime: { start: () => realtime.start(media), stop: () => realtime.stop(), sendText: (id, text) => realtime.sendText(id, text) },
     // The context is read from the capture this start was granted (`media`), which is spent when the start returns: a call never takes another one.
-    ...(windows ? { windows: { shared: () => (media ? windows.shared(media) : undefined), resolve: async () => { const captured = media; if (!captured) throw new Error(trialRefusals.control); return windows.resolve(captured); }, ...(typeof windows.follow === "function" ? { follow: async () => (pressed ? windows.follow(pressed) : undefined) } : {}), revoke: (tabId, grant) => windows.revoke(tabId, grant), ...(typeof windows.holds === "function" ? { holds: (tabId, grant) => windows.holds(tabId, grant) } : {}) } } : {}),
+    ...(windows ? { windows: { shared: () => (media ? windows.shared(media) : undefined), resolve: async () => { const captured = media; if (!captured) throw new Error(trialRefusals.control); return windows.resolve(captured); }, ...(typeof windows.follow === "function" ? { follow: async () => (pressed ? windows.follow(pressed) : undefined) } : {}), ...(typeof windows.place === "function" ? { place: () => (pressed ? windows.place(pressed) : null) } : {}), revoke: (tabId, grant) => windows.revoke(tabId, grant), ...(typeof windows.holds === "function" ? { holds: (tabId, grant) => windows.holds(tabId, grant) } : {}) } } : {}),
   });
 
   /** The account a start, a message or History is for. It is checked here and is never handed to the renderer. */

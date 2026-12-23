@@ -304,7 +304,11 @@ reconnect only an accepted receipt or History settles it, never a new id. The he
 reference lives in memory, so a restarted app sends the words as a new message.
 If the preview cannot be read or the upload fails, nothing is sent and the draft stays
 under "View not included"; **Stop sharing** then lets Send go without the view. A server
-without the capability gets the plain message. Offline check:
+without the capability gets the plain message. In a call that began with an origin, the
+message goes only while the host holds the surface or tab that was active at Send: main
+tells the host of a move before it sends the words and the frame. If you move while the frame
+uploads, nothing is sent and the draft stays. A retry in a later call goes only from the
+surface the message was first sent from. Offline check:
 `node --test tests/live-typed-view.test.mjs`.
 The widget's call view has no composer: share before the call, or expand to the full
 window. Offline checks use simulated devices: `scripts/check-visual-input.cjs`.

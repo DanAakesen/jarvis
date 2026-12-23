@@ -128,7 +128,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     held.cancel();
     const answer = held.crossed && result.status === "rejected" ? { status: "unconfirmed" } : result;
     if (answer.status === "accepted") accept(answer.messageId, held.ws, { submissionId: held.id, owner: held.owner, conversationId: held.sentIn });
-    if (answer.status === "unconfirmed") doubt.set(held.id, { text: held.text, visual: held.visual, ws: held.ws, owner: held.owner, conversationId: held.conversationId, sentIn: held.sentIn, crossed: held.crossed });
+    if (answer.status === "unconfirmed") doubt.set(held.id, { text: held.text, visual: held.visual, at: held.at, ws: held.ws, owner: held.owner, conversationId: held.conversationId, sentIn: held.sentIn, crossed: held.crossed });
     else doubt.delete(held.id);
     held.resolve(answer);
   }
@@ -195,8 +195,26 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     }
   }
 
-  /** Types into the running call. Resolves with the receipt (`accepted` = saved, or `rejected`) or `unconfirmed`; throws, having sent nothing. `view` is one frame of what the call is sharing, `{source, frame}`. */
-  async function sendText(clientMessageId, text, view) {
+  /**
+   * The host binds a typed message to the place it was last told, so a message with a frame, or one sent again in a later call, goes only while the host holds the place Dan
+   * pressed Send in (`at`, without the session). Throws, having sent nothing, when he moved since or the host could not be told.
+   */
+  async function placeHeld(current, ws, at, place) {
+    const aborter = current.viewing = new AbortController();
+    const cancel = after(frameWait, () => aborter.abort());
+    const dropped = new Promise(resolve => aborter.signal.addEventListener("abort", resolve, { once: true }));
+    try { await Promise.race([dropped, Promise.resolve(place.settled()).catch(() => undefined)]); }
+    finally { cancel(); current.viewing = undefined; }
+    if (aborter.signal.aborted || at === null || live() !== current || current.phase !== "live" || current.ws !== ws) throw new Error(refusals.reconnecting);
+    const told = current.windowsContextUpdates && typeof current.placeKey === "string" ? JSON.stringify(JSON.parse(current.placeKey).slice(1)) : at;
+    if (place.at() !== at || told !== at) throw new Error(refusals.moved);
+  }
+
+  /**
+   * Types into the running call. Resolves with the receipt (`accepted` = saved, or `rejected`) or `unconfirmed`; throws, having sent nothing. `view` is one frame of what the call is sharing,
+   * `{source, frame}`. `place` is given by a call that told the host where Dan is: `at()` names where he is now (or null when that is unknown), `settled()` waits until the host was told.
+   */
+  async function sendText(clientMessageId, text, view, place) {
     const frame = inputTextFrame(clientMessageId, text);
     if (!frame) throw new Error(refusals.invalid);
     const current = live();
@@ -213,11 +231,16 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const conversationId = earlier?.conversationId ?? current.binding?.jarvisSessionId;
     const sentIn = current.binding?.jarvisSessionId;
     const crossed = !!earlier && (earlier.crossed || earlier.ws !== ws);
+    // Where Dan pressed Send. A retry keeps the first one, and a later call gets it only there: the host would bind a message it never saved to wherever he is now.
+    const now = place?.at();
+    const at = earlier ? earlier.at : now ?? undefined;
+    if (crossed && place && at !== undefined && at !== now) throw new Error(now === null ? refusals.reconnecting : refusals.movedRetry);
     // A retry repeats the view its first frame carried and never takes another.
     const visual = earlier ? earlier.visual : view && current.acceptsVisualFrame ? await upload(current, clientMessageId, view) : undefined;
+    if (place && (crossed || (visual && !earlier))) await placeHeld(current, ws, now, place);
     try { ws.send(JSON.stringify(withView(frame, visual))); } catch { throw new Error(refusals.reconnecting); }
     return new Promise(resolve => {
-      const held = { id: clientMessageId, text, visual, ws, owner, conversationId, sentIn, crossed, resolve, cancel: () => {} };
+      const held = { id: clientMessageId, text, visual, at, ws, owner, conversationId, sentIn, crossed, resolve, cancel: () => {} };
       held.cancel = after(receiptWait, () => { if (pending === held) settleText({ status: "unconfirmed" }); });
       pending = held;
     });

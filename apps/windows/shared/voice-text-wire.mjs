@@ -109,6 +109,8 @@ export const refusals = Object.freeze({
   pending: "Jarvis is still confirming your last message. Your message is still here.",
   invalid: "Enter a message of up to 4,000 characters to send in a call.",
   view: "View not included. Your message is still here. Send again, or stop sharing to send it without the view.",
+  moved: "You changed page while sending, so nothing was sent. Your message is still here. Send again.",
+  movedRetry: "You're on a different page from when you first sent this. Go back to it and send again, or check History.",
   attachments: "Attachments cannot go into a call. Remove them or end the call to send them in Chat.",
   followup: "A Home follow-up cannot go into a call. Clear it or end the call to send it in Chat.",
   changed: "The signed-in account changed. Your message was not sent.",

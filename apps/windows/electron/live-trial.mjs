@@ -29,7 +29,8 @@
 // one for the tab that stays shared, so no call, and no later one, reuses another's grant. `sharing: "taken"` on a started call says only that the host accepted the offer that named it.
 //
 // During a call that began with an origin, `contextChanged()` (owner-service, on each workspace snapshot) reads where Dan is now through `windows.follow()` and the transport tells a host that takes updates
-// (`windowsContextUpdates`). Only the place moves: no grant is sent again, and a tab he shared stays the only tab the call may act on.
+// (`windowsContextUpdates`). Only the place moves: no grant is sent again, and a tab he shared stays the only tab the call may act on. A typed message with a view, or one sent again in a later call,
+// goes only while the host holds the place `windows.place()` named at Send, so the frame and the active window never belong to different pages.
 //
 // Dan can take the tab back and keep the call: the browser panel's own stop (or closing the tab) is reported by owner-service as `shareChanged()`, and a tab whose grant the panel no longer holds (`windows.holds`,
 // which is also false for a share that was ended and started again: a share is one call's) is unshared. The local stop comes first and is immediate: the held grant is dropped and released in the same
@@ -230,7 +231,9 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     const provider = mode === "live" ? transport : mode === "realtime" ? realtime : undefined;
     if (!provider) throw new Error(refusals.idle);
     if (suspect.has(id) && suspect.get(id) !== provider) throw new Error(refusals.unknown);
-    const result = await provider.sendText(id, text, view);
+    // A call that told the host where Dan is also checks that it still holds the place he pressed Send in.
+    const place = provider === transport && placed && typeof windows?.place === "function" ? { at: () => windows.place(), settled: contextChanged } : undefined;
+    const result = await provider.sendText(id, text, view, ...(place ? [place] : []));
     if (result?.status === "unconfirmed") suspect.set(id, provider);
     else suspect.delete(id);
     return result;

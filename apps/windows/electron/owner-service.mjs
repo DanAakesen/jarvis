@@ -181,13 +181,14 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   // `resolve` returns the same origin and, for a share, the same tab grant that Realtime resolves for its own call (`voice-transport.mjs` `contextOf`), released the same way when the call ends.
   // The trial names it on the first offer only when the host's entry frame advertised `windowsContext`, and a grant only with `windowsUnshare` too (live-trial.mjs). `holds` is how the trial learns that Dan took the tab back: the panel
   // no longer shares that tab under that grant (its Share was turned off or started again, or the tab closed), which `voiceContextChanged` below reports to the open call.
-  // `follow` is where the same Windows app is now, without a grant; each workspace snapshot asks the open call to look again.
+  // `follow` is where the same Windows app is now, without a grant; each workspace snapshot asks the open call to look again. `place` is that place read at once, which a typed message is held to.
   const live=liveTrial?.({
     ipcMain,owns,send,origin,
     windows:{
       shared:captured=>captured?.share?{tabId:captured.tabId,title:captured.share.sharedWindowTitle}:undefined,
       resolve:async captured=>({origin:await feed.resolveOrigin(captured),grant:feed.liveGrant(captured)}),
       follow:async captured=>{const now=feed.captureOrigin();return now.lease===captured.lease?await feed.resolveOrigin(now):undefined;},
+      place:captured=>{try{const now=feed.captureOrigin();return now.lease===captured.lease?JSON.stringify([now.surface,now.tabId??null]):null;}catch{return null;}},
       revoke:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},
       holds:(id,grant)=>sharedTab?.(id,grant)?.windowsTab?.grant===grant
     },
