@@ -34,11 +34,11 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     public UiAutomationView? ObserveForInput(CancellationToken cancellationToken) =>
         Read(cancellationToken, holdTabs: true);
 
-    internal static Func<bool>? HoldTabSelection(IntPtr window, CancellationToken cancellationToken)
+    internal static Func<bool>? HoldShownTab(IntPtr window, CancellationToken cancellationToken)
     {
         try
         {
-            return HoldTabSelection(AutomationElement.FromHandle(window), cancellationToken);
+            return HoldShownTab(AutomationElement.FromHandle(window), cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -47,24 +47,37 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         }
     }
 
-    private static Func<bool>? HoldTabSelection(AutomationElement window, CancellationToken cancellationToken)
-    {
-        var started = Stopwatch.StartNew();
-        return UiAutomationExecutor.HoldTabSelection(
-            window,
-            element => Children(element, started),
-            element => element.Current.ControlType == ControlType.Document,
-            element => element.Current.ControlType == ControlType.TabItem,
-            element => element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection) &&
-                ((SelectionItemPattern)selection).Current.IsSelected,
-            cancellationToken);
-    }
+    private static Func<bool>? HoldShownTab(AutomationElement window, CancellationToken cancellationToken) =>
+        ShownTab.Hold(new TabbedWindow(window), window, cancellationToken);
 
-    private static IEnumerable<AutomationElement> Children(AutomationElement element, Stopwatch started)
+    private sealed class TabbedWindow(AutomationElement window) : ITabbedWindow<AutomationElement>
     {
-        for (var child = Walker.GetFirstChild(element); child is not null && started.Elapsed < TabSearchLimit;
-             child = Walker.GetNextSibling(child))
-            yield return child;
+        private readonly Stopwatch _started = Stopwatch.StartNew();
+
+        public bool IsChromium => window.Current.ClassName.StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal);
+        public string Title => window.Current.Name;
+        public bool OutOfTime => _started.Elapsed >= TabSearchLimit;
+
+        // Not limited by the search's time: the check before input reads the same children later.
+        public IEnumerable<AutomationElement> Children(AutomationElement element)
+        {
+            for (var child = Walker.GetFirstChild(element); child is not null; child = Walker.GetNextSibling(child))
+                yield return child;
+        }
+
+        public TabElement Kind(AutomationElement element)
+        {
+            var type = element.Current.ControlType;
+            if (type == ControlType.Document) return TabElement.Document;
+            if (type == ControlType.Tab) return TabElement.TabList;
+            return type == ControlType.TabItem ? TabElement.Tab : TabElement.Other;
+        }
+
+        public bool IsSelected(AutomationElement element) =>
+            element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection) &&
+            ((SelectionItemPattern)selection).Current.IsSelected;
+
+        public string Identify(AutomationElement element) => string.Join('.', element.GetRuntimeId());
     }
 
     private UiAutomationView? Read(CancellationToken cancellationToken, bool holdTabs)
@@ -83,7 +96,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             _ => processName,
         };
         // Held before the controls are read, so a tab switch during the reading fails the check as well.
-        var sameTabs = holdTabs ? HoldTabSelection(root, cancellationToken) : null;
+        var sameTabs = holdTabs ? HoldShownTab(root, cancellationToken) : null;
         var started = Stopwatch.StartNew();
         var controls = new List<UiAutomationControl>();
         var queue = new Queue<(AutomationElement Element, int Depth)>();

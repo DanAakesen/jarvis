@@ -72,7 +72,6 @@ public sealed class UiAutomationExecutor
 {
     private static readonly TimeSpan SnapshotLifetime = TimeSpan.FromSeconds(30);
     private const int MaxElements = 100;
-    private const int MaxTabSearch = 500;
     private readonly IUiAutomationProvider _provider;
     private readonly Func<DateTimeOffset> _clock;
     private volatile SnapshotState? _snapshot;
@@ -194,51 +193,6 @@ public sealed class UiAutomationExecutor
 
         currentControl = current;
         return UiAutomationFreshness.Current;
-    }
-
-    // Another tab keeps the window's handle and can keep its title, so which tabs are selected is held: a switch
-    // unselects the one that was showing, and adding another to a multi-selection shows the added one.
-    // A page's own tabs are inside its document and are not the window's. Null when the window shows no tabs.
-    internal static Func<bool>? HoldTabSelection<T>(
-        T window,
-        Func<T, IEnumerable<T>> children,
-        Func<T, bool> isDocument,
-        Func<T, bool> isTab,
-        Func<T, bool> isSelected,
-        CancellationToken cancellationToken)
-    {
-        var held = new List<(T Element, bool Selected)>();
-        var queue = new Queue<T>([window]);
-        var queued = 1;
-        while (queue.TryDequeue(out var element))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                if (isTab(element)) held.Add((element, isSelected(element)));
-                else if (!isDocument(element))
-                {
-                    foreach (var child in children(element))
-                    {
-                        if (queued == MaxTabSearch) break;
-                        queue.Enqueue(child);
-                        queued++;
-                    }
-                }
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                // An element that vanished during the search has nothing to hold.
-            }
-        }
-
-        if (held.Count == 0) return null;
-        return () => held.TrueForAll(tab =>
-        {
-            try { return isSelected(tab.Element) == tab.Selected; }
-            // A tab closed behind the one that shows is gone without changing what shows.
-            catch { return !tab.Selected; }
-        });
     }
 
     internal void RequireSameTabs(string snapshotId)

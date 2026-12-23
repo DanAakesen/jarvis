@@ -203,7 +203,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         targetHeight = Math.Max(1, (int)Math.Round(height * scale));
         using var source = new Bitmap(width, height, PixelFormat.Format32bppArgb);
         var sameTabs = WindowCaptureExecutor.PictureWithTabs(
-            () => WindowsUiAutomationProvider.HoldTabSelection(handle, cancellationToken),
+            () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
             () =>
             {
                 using var graphics = Graphics.FromImage(source);

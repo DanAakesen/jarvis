@@ -1572,10 +1572,62 @@ public sealed class WindowSwitcherTests
         Assert.Equal([editor], _desktop.Activations);
     }
 
-    // A native element of a window: a tab, a document or whatever holds them.
+    [Theory]
+    [InlineData(true)]
+    // Chromium's tabs that were never read share one empty page, so only the title can tell those apart.
+    [InlineData(false)]
+    public void ShownTab_InAChromiumWindow_IsItsPage_WhateverTheTabStripShows(bool hasContent)
+    {
+        // The strip has no room for the tab that shows, so no tab in it says that it is selected.
+        Element strip = new(children: [.. Enumerable.Range(0, 600).Select(_ => new Element { IsTab = true })])
+        {
+            IsTabList = true,
+        };
+        Element page = new(isDocument: true, children: hasContent ? [new()] : []);
+        Element other = new(isDocument: true, children: [new()]);
+        Element contents = new(children: [page]);
+        Element root = new(children: [new(children: [strip]), new(children: [contents])]);
+        var title = "New Tab - Google Chrome";
+
+        var same = ShownTab.Hold(new FakeTabbedWindow(() => title) { IsChromium = true }, root, default)!;
+        Assert.True(same());
+        title = "Inbox - Google Chrome";
+        Assert.Equal(hasContent, same());
+        title = "New Tab - Google Chrome";
+        contents.Children = [other];
+
+        Assert.False(same());
+        Assert.Equal(0, strip.Read);
+    }
+
+    [Theory]
+    // No tab says that it is the one showing.
+    [InlineData(3, false)]
+    // More than the search reads, so the one showing can be among the rest.
+    [InlineData(600, false)]
+    // No time to find any tab.
+    [InlineData(3, true)]
+    public void ShownTab_WhenItCannotTellWhichTabShows_HoldsTheTitle(int tabs, bool outOfTime)
+    {
+        Element root = new(children: [.. Enumerable.Range(0, tabs).Select(_ => new Element { IsTab = true })]);
+        var title = "New Tab - Editor";
+
+        var same = ShownTab.Hold(new FakeTabbedWindow(() => title) { OutOfTime = outOfTime }, root, default)!;
+        Assert.True(same());
+        title = "Inbox - Editor";
+
+        Assert.False(same());
+    }
+
+    [Fact]
+    public void ShownTab_InAWindowWithoutTabs_HoldsNothing() => Assert.Null(
+        ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), new Element(children: [new()]), default));
+
+    // A native element of a window: a tab, a tab strip, a page or whatever holds them.
     private sealed class Element(bool isDocument = false, params Element[] children)
     {
         private bool _selected;
+        private Element[] _children = children;
 
         public bool Selected
         {
@@ -1585,8 +1637,35 @@ public sealed class WindowSwitcherTests
 
         public bool Closed { get; set; }
         public bool IsTab { get; init; }
-        public bool IsDocument => isDocument;
-        public Element[] Children => children;
+        public bool IsTabList { get; init; }
+        public string Id { get; } = Guid.NewGuid().ToString();
+        public int Read { get; private set; }
+
+        public TabElement Kind => IsTab ? TabElement.Tab
+            : IsTabList ? TabElement.TabList
+            : isDocument ? TabElement.Document
+            : TabElement.Other;
+
+        public Element[] Children
+        {
+            get
+            {
+                Read++;
+                return _children;
+            }
+            set => _children = value;
+        }
+    }
+
+    private sealed class FakeTabbedWindow(Func<string> title) : ITabbedWindow<Element>
+    {
+        public bool IsChromium { get; init; }
+        public bool OutOfTime { get; init; }
+        public string Title => title();
+        public IEnumerable<Element> Children(Element element) => element.Children;
+        public TabElement Kind(Element element) => element.Kind;
+        public bool IsSelected(Element element) => element.Selected;
+        public string Identify(Element element) => element.Id;
     }
 
     // One control and one picture of the editor; the input runs through the same guards as the real providers.
@@ -1615,9 +1694,12 @@ public sealed class WindowSwitcherTests
         // What happens to the window between the reading of its tabs and the end of its picture.
         public Action WhilePictured { get; init; } = () => { };
 
-        private Func<bool>? HoldTabs(CancellationToken cancellationToken) => Tabs is null ? null :
-            UiAutomationExecutor.HoldTabSelection(Tabs, element => element.Children, element => element.IsDocument,
-                element => element.IsTab, element => element.Selected, cancellationToken);
+        private Func<bool>? HoldTabs(CancellationToken cancellationToken) => Tabs is null ? null : ShownTab.Hold(
+            new FakeTabbedWindow(() => desktop.Describe(Editor.Handle)?.Title ?? "")
+            {
+                IsChromium = Application == "chrome",
+            },
+            Tabs, cancellationToken);
 
         public void Act(UiAutomationControl control, UiAutomationAction action, string? value,
             WindowIdentity target, CancellationToken cancellationToken, Action? stillTargeted = null)
