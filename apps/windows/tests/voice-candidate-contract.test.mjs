@@ -93,3 +93,48 @@ test("Windows voice wire matches the shared validators of the candidate backend"
   const models = /const payload: ModelCatalogue = \{([^}]*)\}/u.exec(settings)?.[1] ?? "";
   assert.ok(models.includes("source:") && models.includes("deployments:") && !/codex/iu.test(models), "/models payload is source, deployments and reason only");
 });
+
+test("Windows v4 Live wire matches the shared validators of the candidate backend", { skip }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "jarvis-candidate-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "voice-settings.mjs");
+  writeFileSync(file, show("packages/contracts/src/voice-settings.js"));
+  const c = await import(pathToFileURL(file).href);
+  if (!c.isVoiceSettingsResponseV4) return t.skip("the candidate has no version 4");
+
+  const state = v2({
+    voiceModel: "live",
+    live: { voice: "marin", startupGreetingEnabled: false, reasoningEffort: null, verbosity: null },
+    options: {
+      voiceModels: [{ id: "realtime", available: true }, { id: "live", available: true }],
+      live: { voices: c.voiceLiveVoiceOptions.map(option => ({ ...option })), reasoningEfforts: ["low", "high"], verbosities: ["low", "medium", "high"], startupGreeting: false },
+    },
+  });
+  assert.equal(c.isVoiceSettingsResponseV4(state), true);
+  assert.equal(isVoiceSettings(state), true);
+  assert.equal(workspaceRequest("voiceSettings", { version: 4 }).path, "/settings/voice?scope=windows&version=4");
+
+  const staged = stageVoiceField(state, stageVoiceField(state, {}, "liveReasoningEffort", "low"), "liveVerbosity", "high");
+  const saved = buildVoiceSavePayload(state, staged).payload;
+  assert.deepEqual(saved, { expectedRevision: REV, version: 4, live: { reasoningEffort: "low", verbosity: "high" } });
+  assert.equal(c.isVoiceSettingsPatchV4(workspaceRequest("saveVoiceSettings", saved).body), true);
+  const reset = buildVoiceSavePayload({ ...state, live: { ...state.live, verbosity: "high" } }, { liveVerbosity: null }).payload;
+  assert.equal(c.isVoiceSettingsPatchV4(workspaceRequest("saveVoiceSettings", reset).body), true);
+
+  // A candidate with one model for both devices: Windows reads the flag and can confirm the shown model.
+  if (!show("packages/contracts/src/voice-settings.js").includes("voiceModelShared")) return;
+  const differ = { ...state, voiceModelShared: false };
+  assert.equal(c.isVoiceSettingsResponseV4(differ), true);
+  assert.equal(isVoiceSettings(differ), true);
+  const confirmed = buildVoiceSavePayload(differ, stageVoiceField(differ, {}, "voiceModel", "live")).payload;
+  assert.deepEqual(confirmed, { expectedRevision: REV, version: 4, voiceModel: "live" });
+  assert.equal(c.isVoiceSettingsPatchV4(workspaceRequest("saveVoiceSettings", confirmed).body), true);
+
+  // A candidate that shares every setting: a pick of the shown value is a patch it accepts.
+  const held = { ...state, voiceModelShared: true };
+  for (const [field, value] of [["voice", "cedar"], ["speed", 1], ["interruptResponse", true], ["liveReasoningEffort", null]]) {
+    const again = buildVoiceSavePayload(held, stageVoiceField(held, {}, field, value)).payload;
+    assert.ok(again, `${field} chosen again must build a payload`);
+    assert.equal(c.isVoiceSettingsPatchV4(workspaceRequest("saveVoiceSettings", again).body), true, field);
+  }
+});

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { devicePreferences } from "../ui/device-preferences";
 import { Camera, X } from "@phosphor-icons/react";
 import { Button, IconButton } from "../design/Buttons";
+import { watchStopAll } from "./live-video";
 
 export function CameraCapture({onClose,onPhoto}:{onClose:()=>void;onPhoto:(file:File)=>void}){
   const video=useRef<HTMLVideoElement>(null);
@@ -18,6 +19,7 @@ export function CameraCapture({onClose,onPhoto}:{onClose:()=>void;onPhoto:(file:
     };
     const end=()=>{stop();close.current();};
     const off=window.jarvisWindow?.onMediaStop(end);
+    const offEnd=watchStopAll(end);
     const hidden=()=>{if(document.hidden)end();};
     const escape=(event:KeyboardEvent)=>{
       if(event.key==="Escape"){event.stopImmediatePropagation();end();}
@@ -33,7 +35,7 @@ export function CameraCapture({onClose,onPhoto}:{onClose:()=>void;onPhoto:(file:
       stream.getVideoTracks()[0].onended=end;
     }
     void start().catch(()=>{if(!cancelled)setError("Camera unavailable. Check Windows camera access or choose a photo.");});
-    return ()=>{stop();off?.();document.removeEventListener("visibilitychange",hidden);window.removeEventListener("keydown",escape,true);};
+    return ()=>{stop();off?.();offEnd();document.removeEventListener("visibilitychange",hidden);window.removeEventListener("keydown",escape,true);};
   },[]);
   function capture(){
     const source=video.current;

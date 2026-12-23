@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Microphone, MicrophoneSlash, PhoneDisconnect } from "@phosphor-icons/react";
 import { callClock, voiceCaption } from "../../shared/chat.mjs";
 import { LiveIcon, liveKind } from "../design/LiveIcon";
@@ -6,10 +6,10 @@ import { WaveMark } from "./ComposerDock";
 import { LiveStopButtons, liveBarWords } from "./LiveControls";
 import type { PreviewChat } from "./usePreviewChat";
 
-/** A voice call away from its voice screen, in the composer's place (#2335): the composer is hidden for the call and
- *  comes back when it ends, so the two are never shown together and there is no typing during a call. The bar shows the
- *  state with its live icon, the time, the last line said, Mute and End. The mark and the text open the voice screen.
- *  `compact` is the widget's mini bar, one row high. */
+/** A voice call away from its voice screen in the widget, in the composer's place (#2335): the composer is hidden for
+ *  the call and comes back when it ends, so there is no typing from the bar. It shows the state with its live icon, the
+ *  time, the last line said, Mute and End. The mark and the text open the voice screen. `compact` is the widget's mini
+ *  bar, one row high. The desktop window keeps Chat's composer instead (`CallComposer`). */
 export function VoiceBar({ chat, compact, onOpen, onEnd }: { chat: PreviewChat; compact?: boolean; onOpen?: () => void; onEnd: () => void }) {
   const { state, dispatch, busy, status, voiceSince } = chat;
   const [now, setNow] = useState(() => Date.now());
@@ -48,25 +48,30 @@ export function VoiceBar({ chat, compact, onOpen, onEnd }: { chat: PreviewChat; 
   </div>;
 }
 
-/** The bar of a running call in the desktop window, under every page that has no voice screen of its own (see
- *  `desktopCallBar`). The shell draws this one bar for the whole window, so it stays in place while the owner moves
- *  between pages, and it takes its own room under the page so it covers nothing. Ending the call from the bar gives the
- *  keyboard back to where it was before the bar, or to the current page in the navigation. */
-export function DesktopCallBar({ chat, onOpen }: { chat: PreviewChat; onOpen: () => void }) {
+/** The room a running call takes under a page, so it covers nothing. Ending the call from inside it gives the keyboard
+ *  back to where it was before, or to the current page in the navigation. */
+export function CallSlot({ composer, children }: { composer?: boolean; children: ReactNode }) {
   const root = useRef<HTMLDivElement>(null), before = useRef<HTMLElement | null>(null);
-  // Runs before the bar leaves the page, while it still holds the focus. A voice screen that opens in the same step
+  // Runs before the slot leaves the page, while it still holds the focus. A voice screen that opens in the same step
   // (Open voice, Chat beside the page) focuses its own controls after this.
   useLayoutEffect(() => () => {
-    const bar = root.current;
-    if (!bar?.contains(document.activeElement)) return;
-    const back = before.current?.isConnected && !bar.contains(before.current) ? before.current
+    const slot = root.current;
+    if (!slot?.contains(document.activeElement)) return;
+    const back = before.current?.isConnected && !slot.contains(before.current) ? before.current
       : document.querySelector<HTMLElement>('.jv-rail [aria-current="page"]');
     back?.focus({ preventScroll: true });
   }, []);
-  return <div ref={root} className="jv desktop-call" onFocus={event => {
+  return <div ref={root} className={"jv desktop-call" + (composer ? " is-composer" : "")} onFocus={event => {
     const from = event.relatedTarget;
     if (from instanceof HTMLElement && !event.currentTarget.contains(from)) before.current = from;
   }}>
-    <VoiceBar chat={chat} onOpen={onOpen} onEnd={() => chat.dispatch({ type: "voice", active: false })} />
+    {children}
   </div>;
+}
+
+/** The widget's call bar under Notes and Tasks (see `desktopCallBar`). */
+export function DesktopCallBar({ chat, onOpen }: { chat: PreviewChat; onOpen: () => void }) {
+  return <CallSlot>
+    <VoiceBar chat={chat} onOpen={onOpen} onEnd={() => chat.dispatch({ type: "voice", active: false })} />
+  </CallSlot>;
 }

@@ -523,6 +523,10 @@ struct JarvisSettingsArea: View {
         switch id {
         case .instructions:
             JarvisSettingsInstructionsPage(model: model, language: language)
+        case .liveInstruction:
+            JarvisSettingsPage(title: JarvisSettingsCopy.liveInstructionTitle, model: model) {
+                JarvisSettingsSharedViewPanel(model: model, language: language)
+            }
         case .models:
             modelsPage(initialSection: .models)
         case .roleModels:

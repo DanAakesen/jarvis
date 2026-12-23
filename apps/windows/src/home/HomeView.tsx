@@ -296,7 +296,7 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
         </div> : quiet ? null : <Empty icon={<SquaresFour size={24} aria-hidden="true" />} title="Home has no widgets"
           action={<button type="button" className="jv-btn jv-btn--sm" onClick={() => update(l => l, true)}><Plus size={14} aria-hidden="true" />Add widget</button>}>Add the ones you want to see when Jarvis opens.</Empty>}
       </div>
-      {/* During a call the shell's call bar stands under the page instead; the composer comes back, focused, when it ends. */}
+      {/* During a call the shell's composer stands under the page instead; Home's comes back, focused, when it ends. */}
       {!beside && !chat.state.voice && <ChatComposer chat={chat} full reduced={reduced} composer={input}
         onSend={() => { if (reduced) { navigate("chat"); return; } setLeaving(true); window.setTimeout(() => navigate("chat"), 220); }}
         onVoice={startVoice} />}

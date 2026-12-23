@@ -362,7 +362,27 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(rig.session.phase, .live)
         XCTAssertEqual(rig.session.activeShare, .camera)
         XCTAssertEqual(rig.media.attached, .camera, "the track is on the sender the moment the call is live")
+        XCTAssertEqual(rig.media.attaches, [.camera])
         XCTAssertTrue(rig.broker.sent.isEmpty, "the host starts a declared share at ready: nothing is asked of it")
+    }
+
+    func testAShareStoppedBeforeReadyIsNeverAttachedWhenTheLivePhaseStopsIt() async {
+        let rig = Rig()
+        rig.broker.holdsReplies = true
+        let started = Task { await rig.session.start(offerVideo: true, declaring: .camera) }
+        await rig.settle(until: { rig.broker.waitingCount == 1 })
+        rig.session.stopShare(.camera)
+        // What the app does: a share it no longer shows as on is stopped from inside the live phase's callback.
+        rig.react = { [unowned rig] event in
+            if event == .phase(.live) { rig.session.stopShare(.camera) }
+        }
+        rig.broker.reply(Rig.ready(video: true))
+        await started.value
+
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertEqual(rig.media.attaches, [], "a camera attached now would have nothing left to detach it")
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.share(.camera, started: false)])
     }
 
     func testStoppingStopsCaptureAtOnceAndStartingAgainInTheSameEpochAsksTheHost() async {

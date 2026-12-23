@@ -39,12 +39,14 @@ export function liveBarWords(chat: PreviewChat) {
 
 /** The call's continuous video, as the controller reports it (shared/live-voice.mjs): sharing now with its one Stop, stopped by Dan (the call goes on), or ended by Jarvis (only a new Live call shares again).
     On a call whose host reserved video (`liveVideo`) Dan may choose camera or screen while it is not shared; on any other call only the same source resumes. */
-function LiveVideo({ chat }: { chat: PreviewChat }) {
+function LiveVideo({ chat, full }: { chat: PreviewChat; full: boolean }) {
   const controls = chat.liveControls;
   const share = chat.state.liveShare;
   const choices = chat.state.liveVideo as ("camera" | "screen")[] | null;
   if (!controls) return null;
-  const choose = choices && choices.length > 0 ? "Choose " + choices.join(" or ") : null;
+  // The widget's call view has no composer, so the choice is made after expanding; the call carries on.
+  const where = full ? "" : " in the full window";
+  const choose = choices && choices.length > 0 ? "Choose " + choices.join(" or ") + where : null;
   if (!share) {
     return choose ? <ul className="jv-livework__list" aria-label="Live video">
       <li className="jv-livework__row" data-phase="off">
@@ -59,21 +61,21 @@ function LiveVideo({ chat }: { chat: PreviewChat }) {
     <li className="jv-livework__row" data-phase={share.state}>
       <span className="jv-livework__tool jv-trunc" title={share.label}>{"Video · " + share.label}</span>
       <span className="jv-livework__state">{share.state === "running" ? "Sharing " + what : share.state === "stopped" ? "Stopped" : "Ended by Jarvis"}</span>
-      {share.state === "stopped" && <span className="jv-livework__kind">{choose ? choose + " to share again" : "Choose the same source to resume"}</span>}
+      {share.state === "stopped" && <span className="jv-livework__kind">{choose ? choose + " to share again" : "Choose the same source" + where + " to resume"}</span>}
       {share.state === "running" && <IconButton className="jv-livework__stop" label="Stop video" onClick={() => { void controls.stopVideo(); }}><Stop size={14} /></IconButton>}
     </li>
   </ul>;
 }
 
 /** The work the call announced, one line each with its own Stop, and the note about the last stop asked. The note's region is always present so a change is announced. */
-export function LiveWork({ chat }: { chat: PreviewChat }) {
+export function LiveWork({ chat, full = true }: { chat: PreviewChat; full?: boolean }) {
   const controls = chat.liveControls;
   if (!controls) return null;
   const { liveNote: note, voiceText } = chat.state;
   const rows = rowsOf(chat);
   const off = whyOff(voiceText);
   return <div className="jv-livework">
-    <LiveVideo chat={chat} />
+    <LiveVideo chat={chat} full={full} />
     {rows.length > 0 && <ul className="jv-livework__list" aria-label="Work Jarvis is running">
       {rows.map(row => {
         const name = row.tool || "work";

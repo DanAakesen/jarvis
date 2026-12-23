@@ -1,6 +1,7 @@
 import { prepareHtmlArtifact } from "./html-artifact.mjs";
+import { backdropImageLimits, isBackdropRevision } from "@jarvis/contracts";
 import { workspaceFeed } from "./workspace-feed.mjs";
-import { attachmentForm, attachmentType, validAttachmentId } from "../shared/attachments.mjs";
+import { attachmentForm, attachmentType, backdropForm, validAttachmentId } from "../shared/attachments.mjs";
 import { locateDevice, createDictation, dictationLanguages } from "./dictation.mjs";
 import { createVoiceTransport } from "./voice-transport.mjs";
 import { createChatTransport } from "./chat-transport.mjs";
@@ -11,6 +12,7 @@ import { checkNowRefusal, linkedFeedbackOperations, linkedFeedbackRefusal, voice
 import { validConflict, validRef, validSettingsConflict } from "../shared/home-briefing-wire.mjs";
 import { mailRoute, isMailOperation, mailDownloadLimit } from "../shared/mail-routes.mjs";
 import { desktopCapturer, dialog, ipcMain, net, safeStorage } from "electron";
+import { captureChoices } from "../shared/capture-source.mjs";
 import { authorizeOwner } from "./owner-authorization.mjs";
 import { retryableSignIn } from "./sign-in-browser.mjs";
 import { readFile, writeFile, rename, rm } from "node:fs/promises";
@@ -34,7 +36,7 @@ const liveAccount = session => typeof session.ownerKey === "string" && session.o
   ? session.ownerKey
   : "session:" + createHash("sha256").update("jarvis-windows-live-account\n" + session.token).digest("hex");
 
-export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial }) {
+export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial, jarvisSource, monitors }) {
   const file = join(userData, "owner-session.dat");
   let session;
   let connected=true;
@@ -207,14 +209,16 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if(!await current())throw new Error("Sign in before sharing.");
     const sources=await desktopCapturer.getSources({types:["window","screen"],thumbnailSize:{width:0,height:0}});
     if(epoch!==selectionEpoch)return [];
-    choices=sources.filter(s=>s.name.trim());
+    choices=captureChoices(sources,{jarvis:jarvisSource?.(),displays:monitors?.getAllDisplays(),primary:monitors?.getPrimaryDisplay().id});
     displayUntil=Date.now()+120000;
-    return choices.map(({id,name})=>({id,name}));
+    return choices.map(({kind,id,name})=>({kind,id,name}));
   });
   handle("display-select",id=>{
-    const source=choices.find(s=>s.id===id);
-    if(!source||Date.now()>=displayUntil)throw Error("Choose a window again.");
-    selectedDisplay=source;choices=[];displayUntil=Date.now()+10000;
+    const choice=choices.find(s=>s.id===id);
+    if(!choice||Date.now()>=displayUntil)throw Error("Choose what to share again.");
+    const display=choice.source.display_id;
+    if(choice.kind==="screen"&&display&&monitors&&!monitors.getAllDisplays().some(item=>String(item.id)===display))throw Error("That screen is no longer connected. Choose again.");
+    selectedDisplay=choice.source;choices=[];displayUntil=Date.now()+10000;
   });
   function takeDisplay(){
     const display=Date.now()<displayUntil?selectedDisplay:undefined;
@@ -482,6 +486,22 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if(remember)void cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
     return value;
   });
+  // The sealed Backdrop picture is kept only while it is the picture saved to the account. It is deleted when the account no longer
+  // names it, whether it was removed here or on another device. A failed read, a 304, the sealed profile and a server that does not
+  // offer the Backdrop say nothing about the account, so they leave the picture alone.
+  async function dropBackdropCopy(owner, saved) {
+    try {
+      const copy = await cache.load(owner.token, "backdrop").catch(() => undefined);
+      if (copy === null || copy?.revision === saved) return;
+      await cache.remove(owner.token, "backdrop");
+    } catch { send("owner:offline-error", null); }
+  }
+  function settleBackdropCopy(owner, profile) {
+    const effective = profile?.effective, saved = effective?.["backdrop-image"];
+    if (!owner || !profile?.options?.fields?.["backdrop-image"] || !effective || typeof effective !== "object" || !Object.hasOwn(effective, "backdrop-image")) return;
+    if (saved !== null && !isBackdropRevision(saved)) return;
+    return dropBackdropCopy(owner, saved);
+  }
   handle("appearance", async tag => {
     if (tag != null && (typeof tag !== "string" || tag.length > 200 || /[\r\n]/.test(tag))) throw new Error("Invalid settings revision.");
     const owner=await current();
@@ -490,6 +510,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       if(result.status===304)return {unchanged:true};
       const value={data:await result.json(),etag:result.headers.get("etag")};
       void cache.save(owner.token,"appearance",value).catch(()=>send("owner:offline-error",null));
+      await settleBackdropCopy(owner,value.data);
       return value;
     }catch(error){
       if(owner&&/could not reach/.test(error.message)){
@@ -503,6 +524,33 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if (!changes || typeof changes !== "object" || Array.isArray(changes) || JSON.stringify(changes).length > 12000) throw new Error("Invalid Appearance changes.");
     const res = await ownerRequest("PATCH", "/settings", {settings:{appearance:changes}});
     await res.body?.cancel();
+    // A saved removal or replacement deletes the sealed picture at once, without waiting for the read that verifies the save.
+    const picture = changes["backdrop-image"], owner = Object.hasOwn(changes, "backdrop-image") && (picture === null || isBackdropRevision(picture)) ? await current() : null;
+    if (owner) await dropBackdropCopy(owner, picture);
+  });
+  // The Backdrop picture is uploaded first and only chosen by a later save, so a failed upload never touches the saved choice.
+  handle("backdrop-upload", async (name, bytes) => {
+    const form = backdropForm(name, bytes);
+    const response = await ownerRequest("POST", "/settings/appearance/backdrop", form, {}, [503]);
+    const receipt = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(typeof receipt?.error === "string" ? receipt.error.slice(0, 300) : "The picture could not be stored. Try again.");
+    if (!isBackdropRevision(receipt?.revision)) throw new Error("Jarvis could not read this picture. Choose another.");
+    return { revision: receipt.revision };
+  });
+  // One picture is kept on this PC, sealed like the other offline copies, so the Backdrop shows without a connection after a restart.
+  // Only the saved choice is kept (`keep`); a picture being tried before it is saved is not.
+  handle("backdrop-image", async (revision, keep) => {
+    if (!isBackdropRevision(revision)) throw new Error("Invalid Backdrop picture.");
+    const owner = await current();
+    if (!owner) throw new Error("Sign in to Jarvis to load your Backdrop.");
+    const copy = await cache.load(owner.token, "backdrop").catch(() => null);
+    if (copy?.revision === revision && typeof copy.url === "string") return copy.url;
+    const response = await ownerRequest("GET", "/settings/appearance/backdrop/" + revision);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length < 4 || bytes.length > backdropImageLimits.storedBytes || bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error("The Backdrop picture could not be read.");
+    const url = "data:image/jpeg;base64," + bytes.toString("base64");
+    if (keep === true) void cache.save(owner.token, "backdrop", { revision, url }).catch(() => send("owner:offline-error", null));
+    return url;
   });
   // A share began or ended in the panel. Local first: the grants Jarvis holds are pruned, then an open Live call takes back a tab the panel no longer shares (the host is told after the local stop), then Realtime refreshes.
   return {stopMedia,takeDisplay,voiceContextChanged:()=>{feed.pruneStops();live?.shareChanged?.();void voice.refresh();},canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.ownerKey||session.token).digest("hex"):null,close:()=>clearDevices(true)};

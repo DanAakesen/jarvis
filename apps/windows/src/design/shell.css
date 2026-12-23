@@ -19,15 +19,22 @@
 @keyframes jv-drift { to { transform: translate(24px, 24px); } }
 html[data-motion=calm] .jv-window-backdrop::before { animation: none; }
 
-/* The page area: the pages above, and under them the bar of a running call (DesktopCallBar) in its own room, so it covers
-   nothing. The bar is the composer's call bar, set into the flow instead of floating over a page. */
+/* The page area: the pages above, and under them a running call in its own room, so it covers nothing. That is Chat's
+   composer (CallComposer), set into the flow instead of floating over a page, with its voice band above it; the widget
+   puts its call bar in the same slot. */
 .desktop-stage { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .desktop-call { flex: none; display: flex; justify-content: center; padding: var(--space-2) 0 16px; }
 .desktop-call > .jv-vbar { position: relative; left: auto; bottom: auto; transform: none; animation: jv-call-in var(--jv-slow) var(--jv-ease) both; }
+/* The top padding is the voice band's room (82px and its 8px gap). Width and edge follow Chat's composer. */
+.desktop-call.is-composer { flex-direction: column; align-items: center; container-type: inline-size; }
+.desktop-call.is-composer:has(> .jv-dock) { padding-top: calc(90px + var(--space-2)); }
+.desktop-call.is-composer > .jv-dock { --jv-r-surface: 26px; position: relative !important; left: auto; bottom: auto; transform: none; width: min(900px, calc(100% - 2 * clamp(18px, 6.6cqw, 104px))); min-width: min(100%, 340px); border-color: color-mix(in srgb, var(--accent) 26%, var(--line-strong)); border-radius: 26px; -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); animation: jv-call-in var(--jv-slow) var(--jv-ease) both; }
+.desktop-call.is-composer > .jv-dock.is-focus { border-color: color-mix(in srgb, var(--accent) 58%, var(--line-strong)); }
+.desktop-call > .composer-camera { max-height: 60vh; }
 @keyframes jv-call-in { from { opacity: 0; transform: translateY(8px); } }
-html[data-motion=reduced] .desktop-call > .jv-vbar { animation: none; }
-@media (prefers-reduced-motion: reduce) { .desktop-call > .jv-vbar { animation: none; } }
-/* Home leaves room under its widgets for the floating composer; during a call the composer steps aside for the bar. */
+html[data-motion=reduced] .desktop-call > .jv-vbar, html[data-motion=reduced] .desktop-call.is-composer > .jv-dock { animation: none; }
+@media (prefers-reduced-motion: reduce) { .desktop-call > .jv-vbar, .desktop-call.is-composer > .jv-dock { animation: none; } }
+/* Home leaves room under its widgets for its floating composer; during a call that composer steps aside for the slot's. */
 .desktop-stage[data-call=true] .jv-home { padding-bottom: var(--space-4); }
 /* The opening screen (Appearance, once for each start of the app). The orb arrives out of a blur, a light gathers behind it
    and two rings leave it; the name is set letter by letter with a greeting under it. Then the orb grows and dissolves
@@ -59,6 +66,26 @@ html[data-motion=reduced] .desktop-call > .jv-vbar { animation: none; }
 html[data-background=daylight-studio] .jv-window-backdrop { background: radial-gradient(110% 70% at 50% 0%, color-mix(in srgb, var(--ink) 7%, transparent), transparent 70%), var(--page); }
 html[data-motion=reduced] .jv-window-backdrop::before { animation: none; }
 @media (prefers-reduced-motion: reduce) { .jv-window-backdrop::before { animation: none; } }
+/* Backdrop in Appearance. A colour or a picture replaces the dot grid, the drifting colour and the darkened corners, so what sits
+   behind the text is only what design/backdrop.mjs worked out to be readable. The colour is already adjusted. A picture is drawn to fill
+   the page without stretching, under a cover of the page colour whose strength follows the picture: strong where it is as bright as
+   the text, none where it is dark enough already. */
+html[data-background] .jv-window-backdrop[data-backdrop=color] { background: var(--jv-backdrop-color, var(--page)); }
+html[data-background] .jv-window-backdrop[data-backdrop=image] { background: var(--page); container-type: size; }
+.jv-window-backdrop[data-backdrop=color]::before, .jv-window-backdrop[data-backdrop=image]::before, .jv-window-backdrop[data-backdrop=color]::after, .jv-window-backdrop[data-backdrop=image]::after { display: none; }
+/* The box has the picture's own proportions (--ar, width over height) and is at least as large as the page in both directions, so the
+   picture fills the page the way `cover` does. The veil is drawn over exactly this box, so each cell of it covers the part of the
+   picture it was measured on. */
+.jv-window-backdrop__cover { position: absolute; left: 50%; top: 50%; width: max(100cqw, calc(100cqh * var(--ar))); height: max(100cqh, calc(100cqw / var(--ar))); transform: translate(-50%, -50%); animation: jv-backdrop-in .45s ease-out both; }
+/* The grey is what the app flattens a transparent picture onto, so a picture with transparency looks as it will once it is stored. */
+.jv-window-backdrop__picture { position: absolute; inset: 0; display: block; width: 100%; height: 100%; background: #808080; }
+/* The veil reaches 1 px past the picture so that a picture box at a fractional position never leaves an edge column of the picture less covered than its text needs. */
+.jv-window-backdrop__veil { position: absolute; inset: -1px; opacity: var(--jv-backdrop-scrim, 1); background: var(--page); }
+/* The measured veil is a small mask scaled smoothly to the box; without it, the uniform cover that is safe for any picture stays. */
+.jv-window-backdrop__veil[data-measured=yes] { opacity: 1; -webkit-mask: var(--jv-backdrop-mask) 0 0 / 100% 100% no-repeat; mask: var(--jv-backdrop-mask) 0 0 / 100% 100% no-repeat; }
+@keyframes jv-backdrop-in { from { opacity: 0; } }
+html[data-motion=reduced] .jv-window-backdrop__cover { animation: none; }
+@media (prefers-reduced-motion: reduce) { .jv-window-backdrop__cover { animation: none; } }
 
 /* Title bar: the app's menus, back and forward, the command palette and the window buttons. */
 .full-chat-app .window-titlebar.jv { background: var(--surface-sunken); border-bottom: 1px solid var(--line); font-size: 12px; line-height: 16px; }

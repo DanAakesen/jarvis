@@ -73,11 +73,16 @@ final class LiveVoiceCall {
     private(set) var briefingNotice: LiveBriefingNotice?
     /// Moves each time the system's broadcast sheet is asked for; Voice presents it.
     private(set) var broadcastPickerToken = 0
+    /// Dan hid the picture of what the camera sends. The camera goes on sending, and Voice still says so.
+    private(set) var isPreviewHidden = false
     private var revision = 0
     // What was said in this call, for Voice's captions. Kept in memory only, and dropped by the next start or Dan's End.
     @ObservationIgnored private var captionState = LiveCaptions()
 
     var captions: VoiceCaptions { captionState.captions }
+
+    // The running call's camera, for the picture of what it sends. The call's media owns it.
+    @ObservationIgnored private weak var cameraFeed: (any LiveCameraFeed)?
 
     @ObservationIgnored private var call: LiveEntryCall?
     @ObservationIgnored private var epoch: Int?
@@ -169,6 +174,16 @@ final class LiveVoiceCall {
         return call?.session.typedReplyNotices ?? []
     }
 
+    /// The work the call has seen start and not finish: its own, the lookups for typed messages and what the host kept
+    /// running through a reconnect. A watch registration is left out. Voice only shows it; nothing is said or asked.
+    var runningWork: Set<String> {
+        _ = revision
+        guard isLive, let session = call?.session else { return [] }
+        let running = Array(session.work.values) + session.hostLookups + session.retainedWork
+        return Set(running.filter { $0.tool != "watch_for_change" }
+            .map { "\($0.epoch)/\($0.delegationId ?? "")/\($0.callId)" })
+    }
+
     /// The live call has a video section: the host accepted the offer's video, with a source or with the reservation.
     var hasVideo: Bool {
         _ = revision
@@ -249,6 +264,17 @@ final class LiveVoiceCall {
         }
     }
 
+    /// What the camera is sending, while it is shared. The picture Dan is shown is the track the call sends, so there is
+    /// no second capture, and there is none once the share is over.
+    var cameraPreviewFeed: (any LiveCameraFeed)? {
+        switch status(.camera) {
+        case .starting, .on, .noPicture: cameraFeed
+        case .off, .preparing, .problem: nil
+        }
+    }
+
+    var canFlipCamera: Bool { cameraPreviewFeed?.canFlipCamera == true }
+
     /// The source can be started now, in this call: the call has video (the offer carried it and the host accepted it),
     /// the host has not withdrawn the source, the source is not already running, and the call's own rules allow it.
     /// Another source that is running does not stop it: Dan is switching.
@@ -277,6 +303,7 @@ final class LiveVoiceCall {
             stopSource(waiting)
         }
         callShare = source
+        if source == .camera { isPreviewHidden = false }
         changeVideo { $0.requested(source) }
         videoSerial += 1
         let mine = videoSerial
@@ -329,6 +356,7 @@ final class LiveVoiceCall {
         movedToChat = false
         endReported = false
         callShare = source
+        isPreviewHidden = false
         chatOrigin = origin
         homeBriefing = ref
         isPreparing = true
@@ -510,7 +538,7 @@ final class LiveVoiceCall {
             token: { try await Self.sessionToken() },
             transport: { LiveURLSessionTransport() },
             makeMedia: { [weak self] in
-                LiveVoiceNative.makeMedia(
+                let media = LiveVoiceNative.makeMedia(
                     session: {
                         guard let self, self.serial == mine else { return nil }
                         return self.call?.session
@@ -520,6 +548,8 @@ final class LiveVoiceCall {
                         guard let self, self.serial == mine else { return }
                         self.changeVideo { $0.captureFailed(source) }
                     })
+                if let self, self.serial == mine { self.cameraFeed = media }
+                return media
             },
             typedOwner: Self.typedOwner,
             typedOwnerEpoch: epoch,
@@ -723,6 +753,24 @@ final class LiveVoiceCall {
         videoTask = nil
         stopScreen()
         changeVideo { $0.callEnded() }
+    }
+
+    // MARK: Preview
+
+    func flipCamera() {
+        cameraPreviewFeed?.flipCamera()
+        changed()
+    }
+
+    /// Hiding the picture changes what Dan sees, never what the call sends.
+    func hidePreview() {
+        isPreviewHidden = true
+        changed()
+    }
+
+    func showPreview() {
+        isPreviewHidden = false
+        changed()
     }
 
     // MARK: Watching

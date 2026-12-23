@@ -87,7 +87,7 @@ interface Window {
     mailSave?: (name:string,bytes:Uint8Array)=>Promise<boolean>;
     mailSelect?: (value:{accountId:string;threadId:string;messageId:string;revision:string}|null)=>Promise<void>;
     uploadAttachment:(name:string,bytes:Uint8Array)=>Promise<{id:string;name:string;size:number}>;
-    listDisplays:()=>Promise<{id:string;name:string}[]>;
+    listDisplays:()=>Promise<{kind:"jarvis"|"screen";id:string;name:string}[]>;
     chooseDisplay:(id:string)=>Promise<void>;
     sendChat:(text:string,revision?:number,attachmentIds?:string[],visual?:{source:"camera"|"screen";frame:string},mailSelection?:{accountId:string;threadId:string;messageId:string;revision:string},homeBriefingRef?:{id:string;revision:string},submissionId?:string)=>Promise<void|{draftAlreadySent:DraftAlreadySent}|{draftSuperseded:DraftSuperseded}|{submissionReceived:SubmissionReceived}|{submissionConflict:{submissionId:string}}|{submissionUnproven:true}>;
     resumeChat:()=>Promise<boolean>;
@@ -104,6 +104,8 @@ interface Window {
     signOut: (all?:boolean) => Promise<void>;
     appearance: (etag?:string) => Promise<{unchanged:true} | {data:AppearanceProfile;etag:string|null}>;
     saveAppearance: (changes:AppearanceValues) => Promise<void>;
+    uploadBackdrop: (name:string,bytes:Uint8Array) => Promise<{revision:string}>;
+    backdropImage: (revision:string,keep?:boolean) => Promise<string>;
     getPlacement: () => Promise<Placement>;
     setFullApp: (value: boolean) => Promise<boolean>;
     titleDrag: (phase:"start"|"move"|"end")=>void;

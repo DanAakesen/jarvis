@@ -72,4 +72,26 @@ final class VoiceToolActivityTests: XCTestCase {
         activity.reset()
         XCTAssertFalse(activity.isShown(at: start.addingTimeInterval(11)))
     }
+
+    func testALiveCallsRunningWorkShowsWorkingUntilNoneIsLeft() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var activity = VoiceToolActivity()
+        activity.runs([], at: start)
+        XCTAssertEqual(activity, VoiceToolActivity(), "nothing running changes nothing")
+
+        activity.runs(["lookup"], at: start)
+        activity.runs(["typed"], at: start.addingTimeInterval(2))
+        XCTAssertTrue(activity.isRunning(at: start.addingTimeInterval(2)), "one ended, another still runs")
+        activity.runs(["typed"], at: start.addingTimeInterval(60))
+        XCTAssertFalse(activity.isRunning(at: start.addingTimeInterval(2 + VoiceToolActivity.timeout)),
+                       "the same set again does not keep lost work alive")
+        activity.runs([], at: start.addingTimeInterval(61))
+        XCTAssertFalse(activity.isShown(at: start.addingTimeInterval(61)))
+
+        // A reconnect resets; work still running is shown again when the call returns.
+        activity.runs(["kept"], at: start.addingTimeInterval(70))
+        activity.reset()
+        activity.runs(["kept"], at: start.addingTimeInterval(80))
+        XCTAssertTrue(activity.isRunning(at: start.addingTimeInterval(80)))
+    }
 }

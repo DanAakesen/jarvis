@@ -31,6 +31,8 @@ public struct JarvisGuardedSnapshot<Value: Equatable & Sendable, Revision: Equat
 
 public enum JarvisGuardedWrite<Value: Equatable & Sendable, Revision: Equatable & Sendable>: Equatable, Sendable {
     case saved(JarvisGuardedSnapshot<Value, Revision>)
+    /// Nothing was written: show what the server holds, without a "Saved" line.
+    case unchanged(JarvisGuardedSnapshot<Value, Revision>)
     /// The revision the owner edited from is no longer current; `latest` is what the server has now, when known.
     case conflict(JarvisGuardedSnapshot<Value, Revision>?)
 }
@@ -39,6 +41,7 @@ public enum JarvisGuardedWrite<Value: Equatable & Sendable, Revision: Equatable 
 /// when a value is only read, no write for an unchanged value, one write at a time that never cancels a save in
 /// flight, the last choice wins even when it reverses a save in flight, and a failure never replaces the draft.
 /// A change made elsewhere keeps the draft and stops: only the owner's "Keep mine" sends it over the newer value.
+/// With `asksOnConflict` off, `merge` settles such a change and nothing is asked.
 @MainActor @Observable
 public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: Equatable & Sendable> {
     public typealias Snapshot = JarvisGuardedSnapshot<Value, Revision>
@@ -59,6 +62,7 @@ public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: 
     @ObservationIgnored private let pause: Duration
     @ObservationIgnored private let sleeper: Sleeper
     @ObservationIgnored private let merge: Merge
+    @ObservationIgnored private let asksOnConflict: Bool
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var draftBase: Revision?
     @ObservationIgnored private var wantsFlush = false
@@ -70,11 +74,13 @@ public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: 
         pause: Duration = .milliseconds(800),
         sleeper: @escaping Sleeper = { try await Task.sleep(for: $0) },
         merge: @escaping Merge = { draft, _, _ in draft },
+        asksOnConflict: Bool = true,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.pause = pause
         self.sleeper = sleeper
         self.merge = merge
+        self.asksOnConflict = asksOnConflict
         self.now = now
     }
 
@@ -152,6 +158,8 @@ public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: 
         status = .idle; wantsFlush = false; writeCount = 0
     }
 
+    var isSettled: Bool { pauseTask == nil && task == nil }
+
     func settle() async {
         while pauseTask != nil || task != nil {
             if let pending = pauseTask { await pending.value }
@@ -172,6 +180,12 @@ public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: 
 
     private func rebase(_ current: Value, from: Value, onto snapshot: Snapshot) {
         let rebased = merge(current, from, snapshot.value)
+        if rebased != snapshot.value, !asksOnConflict {
+            // A write already on its way still goes, now with what `merge` kept.
+            draft = rebased
+            draftBase = snapshot.revision
+            return
+        }
         pauseTask?.cancel()
         pauseTask = nil
         wantsFlush = false
@@ -226,20 +240,24 @@ public final class JarvisGuardedAutosave<Value: Equatable & Sendable, Revision: 
                 guard started == generation else { return }
                 writeCount += 1
                 switch result {
-                case .saved(let snapshot):
+                case .saved(let snapshot), .unchanged(let snapshot):
                     saved = snapshot
-                    savedAt = now()
+                    var done = JarvisAutosaveStatus.idle
+                    if case .saved = result {
+                        savedAt = now()
+                        done = .saved
+                    }
                     if draft == sent || draft == snapshot.value {
                         draft = nil
                         draftBase = nil
-                        status = .saved
+                        status = done
                     } else if let held = draft {
                         // Edits made while this save was in flight (a reversal included) are kept; what they
                         // did not change follows the values the server returned.
                         let rebased = merge(held, sent, snapshot.value)
                         if rebased == snapshot.value {
                             clearDraft()
-                            status = .saved
+                            status = done
                         } else {
                             draft = rebased
                             draftBase = snapshot.revision
