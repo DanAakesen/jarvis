@@ -64,8 +64,8 @@ export const supersededGapNotice="Part of this text was already sent in an earli
 export const supersededGapWhy="Part of it is already in an earlier message, so it cannot be sent again as it was.";
 /** The owner removed a held request from the list. It is not sent and not looked for again; it may still be stored, so the conversation is where to check. */
 export const dismissedNotice="Removed from the list. Jarvis may still have received that message, so check the conversation before you write it again.";
-/** The History says this typed Voice message was saved but its call ended before it was handed to Jarvis. It is stored and was never answered; nothing was sent again and the words stay in the box. */
-export const voiceUndispatchedNotice="Jarvis saved this typed message, but the call ended before it reached Jarvis, so it was not answered. Your text is still here and nothing was sent again. Send it yourself when you want an answer.";
+/** The History says this typed Voice message was saved but never handed to Jarvis (the call ended or reconnected, or Dan stopped it first). It was never answered; nothing was sent again and the words stay in the box. */
+export const voiceUndispatchedNotice="This typed message is saved, but Jarvis never received it, so it was not answered. Your text is still here and nothing was sent again. Send it yourself when you want an answer.";
 /** The answer to a Send or Steer never came, so the server may or may not hold it. Nothing is sent again by itself and nothing is
  *  assumed: the words, files and Home message stay where they are until the owner checks the conversation and decides. */
 export const unconfirmedSendNotice="Jarvis did not confirm this message and may already have it. Your text, files and Home message are kept and nothing was sent again. Check the conversation before you send it again.";
