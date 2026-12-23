@@ -142,7 +142,7 @@ const liveEntryEvents = new Set([
   'voice.live_entry.typed_undispatched', 'voice.live_entry.typed_undispatched_failed', 'voice.live_entry.typed_stop',
   'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech', 'voice.live_entry.proactive_context_unavailable',
   'voice.live_entry.windows_context', 'voice.live_entry.home_briefing', 'voice.live_entry.answer_stored', 'voice.live_entry.speech_stored',
-  'voice.live_entry.shared_view',
+  'voice.live_entry.shared_view', 'voice.live_entry.device_stop_not_sent', 'voice.live_entry.typed_picture',
 ]);
 
 const events = new Set([
@@ -496,6 +496,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof value === 'string' && /^[a-z_]{1,40}$/u.test(value)) fields[key] = value;
     }
     if (Number.isSafeInteger(input.tokenMs) && Number(input.tokenMs) >= 0 && Number(input.tokenMs) <= 86_400_000) fields.tokenMs = input.tokenMs;
+    if (typeof input.captionMs === 'number' && Number.isFinite(input.captionMs) &&
+        input.captionMs >= 0 && input.captionMs <= 600_000) fields.captionMs = input.captionMs;
     if (typeof input.failure === 'string' && /^[A-Za-z0-9_]{1,60}$/u.test(input.failure)) fields.failure = input.failure;
     if (Number.isSafeInteger(input.epoch) && Number(input.epoch) >= 1 && Number(input.epoch) <= 1_000) fields.epoch = input.epoch;
     // How a close went: the attempt number, the HTTP status Foundry refused an attach with, the sideband's WebSocket close code, the

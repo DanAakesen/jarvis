@@ -631,6 +631,8 @@ export interface RealtimeSessionConfigOptions {
   readonly language: 'en' | 'da';
   readonly carPlay?: boolean;
   readonly windowsControlAvailable?: boolean;
+  /** The Windows app this session came from is the PC host that opens and closes installed apps. */
+  readonly pcAppsAvailable?: boolean;
   readonly uiNavigationAvailable?: boolean;
   readonly uiNavigationCapabilities?: RealtimeUiNavigationCapabilities;
   readonly proactiveContext?: string;
@@ -678,8 +680,9 @@ export function buildRealtimeInstructions(options: RealtimeSessionConfigOptions)
       'This is a phone call with no server tools or desktop/browser control access. Answer conversationally and concisely; never claim to inspect or control a computer or screen.',
     );
   } else if (options.windowsControlAvailable) {
+    const apps = options.pcAppsAvailable ? ', opening or closing an installed app on this PC' : '';
     suffixes.push(
-      `This session is authenticated from Dan’s Windows app; call ${VOICE_TOOL_CONTROL_WINDOWS} only for explicit Windows desktop or shared browser tab actions (scrolling, stopping scroll, clicking, navigating, opening a tab, switching screens or windows, pausing/resuming). Never use ${VOICE_TOOL_CONTROL_WINDOWS} for calendar, agenda, mail, notes, or general questions, and never retry an uncertain action automatically.`,
+      `This session is authenticated from Dan’s Windows app; call ${VOICE_TOOL_CONTROL_WINDOWS} only for explicit Windows desktop or shared browser tab actions (scrolling, stopping scroll, clicking, navigating, opening a tab, switching screens or windows, pausing/resuming${apps}). Never use ${VOICE_TOOL_CONTROL_WINDOWS} for calendar, agenda, mail, notes, or general questions, and never retry an uncertain action automatically. Give it Dan’s whole request in one call, even when it has several steps; what one control action cannot do is passed to PI automatically, so do not split it or call again.`,
     );
   } else {
     suffixes.push(
@@ -715,6 +718,7 @@ export function buildRealtimeInstructions(options: RealtimeSessionConfigOptions)
 
 export function buildRealtimeTools(options: {
   readonly windowsControlAvailable?: boolean;
+  readonly pcAppsAvailable?: boolean;
   readonly uiNavigationAvailable?: boolean;
   readonly uiNavigationCapabilities?: RealtimeUiNavigationCapabilities;
   readonly phoneMode?: boolean;
@@ -739,10 +743,11 @@ export function buildRealtimeTools(options: {
     },
   ];
   if (options.windowsControlAvailable) {
+    const apps = options.pcAppsAvailable ? ', open or close an installed app on this PC, such as Spotify' : '';
     tools.push({
       type: 'function',
       name: VOICE_TOOL_CONTROL_WINDOWS,
-      description: 'Run one explicit control action on Dan’s connected Windows desktop or shared browser tab (scroll, stop scrolling, click, navigate, open tab, switch view/window). Never use for calendar, agenda, mail, notes, or general questions.',
+      description: `Run one explicit control action on Dan’s connected Windows desktop or shared browser tab (scroll, stop scrolling, click, navigate, open tab, switch view/window${apps}). Never use for calendar, agenda, mail, notes, or general questions.`,
       parameters: {
         type: 'object',
         properties: {

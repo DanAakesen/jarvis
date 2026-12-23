@@ -1,11 +1,13 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  createBrowserAgent, createFoundryBrowserTextModel, createJevBrowserPlanner,
+  createBrowserAgent, createBrowserAgentModule, createFoundryBrowserTextModel, createJevBrowserPlanner,
   detectBrowserInterstitial, isNavigationOnlyGoal, navigationMatchesSnapshot,
-  type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
+  type BrowserAgent, type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
 } from './browser-agent.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { windowsTurn } from './windows-origin.js';
+import { pcTurn, type PcTurn } from '../pc/pc-tools.js';
 
 const live = () => new AbortController().signal;
 const snapshot = { tabId: 'tab_1', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', title: 'Wikipedia', url: 'https://en.wikipedia.org/', elements: [] } as BrowserSnapshot;
@@ -112,6 +114,80 @@ describe('a browser task keeps what already happened when Decision then stops it
     expect(error).toBeInstanceOf(ToolFailure);
     expect(error).toMatchObject({ outcomeUnknown: true });
     expect((error as ToolFailure).message).toMatch(/^Already ran page actions in the external browser \(Chrome\), but choosing the next step failed: BLOCKED: .* Check the page before repeating\.$/u);
+  });
+});
+
+describe('an overtaken request does not pick a Chrome tab by what is in front', () => {
+  const owner = '11111111-2222-4333-8444-555555555555';
+  const text: BrowserTextModel = { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) };
+  const url = 'https://example.org/';
+  const meant = { id: 'tab_old', title: 'Old page', url: 'https://example.com/old', focused: false };
+  const front = { id: 'tab_new', title: 'New page', url, focused: true };
+
+  /** `takeover` stands for a newer request opening its tab while this one is still listing Chrome's tabs. */
+  function harness(tabs: unknown[] = [meant, front]) {
+    let newer = false;
+    const used: { name: string; input: Record<string, unknown> }[] = [];
+    let decisions = 0;
+    const browserDo = createBrowserAgentModule(createBrowserAgent({
+      decide: async () => ({ operation: (decisions += 1) === 1 ? 'click' as const : 'done' as const, targetIndex: 0, confidence: 1 }),
+    }, text)).tools.find((tool) => tool.name === 'browser_do')!;
+    let takeover = false;
+    const answer = (name: string, input: Record<string, unknown>) => {
+      used.push({ name, input });
+      if (name === 'pc_browser_tabs') {
+        if (takeover) newer = true;
+        return { tabs, nextOffset: null };
+      }
+      if (name === 'pc_open') return { opened: true };
+      if (name === 'pc_browser_act') return { acted: true, action: 'click' };
+      return { ...snapshot, tabId: input.tabId, url, elements: [{ index: 0, role: 'button', name: 'Continue', value: '' }] };
+    };
+    const request = {
+      log: { info: () => undefined, warn: () => undefined }, agentPrincipal: null, principal: { objectId: owner },
+      server: {
+        ownerObjectId: owner, workspaceCommands: { execute: async () => undefined },
+        jarvisTools: { get: (name: string) => ({ execute: async (input: Record<string, unknown>) => answer(name, input) }) },
+      },
+    } as unknown as FastifyRequest;
+    const turn = { overtaken: () => newer } as PcTurn;
+    return {
+      used,
+      takeOverWhileListing: () => { takeover = true; },
+      run: (input: Record<string, unknown>) => pcTurn.run(turn, () => browserDo.execute({ surface: 'chrome', goal: 'Click Continue', ...input }, request, live())),
+    };
+  }
+  const touched = (used: { name: string; input: Record<string, unknown> }[]) =>
+    used.filter(({ name }) => name === 'pc_browser_snapshot' || name === 'pc_browser_act').map(({ input }) => input.tabId);
+
+  it.each([
+    ['an action', {}, [meant, front]],
+    ['a look', { mode: 'observe' }, [meant, front]],
+    ['an action with one tab open', {}, [front]],
+  ])('refuses %s queued behind a newer request, without reading or touching the new tab', async (_name, input, tabs) => {
+    const h = harness(tabs);
+    h.takeOverWhileListing();
+    const error = await refusal(h.run(input));
+    expect(error.message).toContain('Nothing was clicked or typed.');
+    expect(touched(h.used)).toEqual([]);
+  });
+
+  it('still uses the tab in front when nothing overtook the request', async () => {
+    const h = harness();
+    await expect(h.run({})).resolves.toMatchObject({ tabId: 'tab_new' });
+    expect(touched(h.used)).toContain('tab_new');
+  });
+
+  it.each([
+    ['a named tab', { tabId: 'tab_old' }, 'tab_old'],
+    ['a url to open', { url }, 'tab_new'],
+  ])('still acts on %s when overtaken', async (_name, input, tab) => {
+    const h = harness();
+    h.takeOverWhileListing();
+    await h.run(input);
+    expect(touched(h.used).length).toBeGreaterThan(0);
+    expect(new Set(touched(h.used))).toEqual(new Set([tab]));
+    expect(h.used.some(({ name }) => name === 'pc_browser_act')).toBe(true);
   });
 });
 
@@ -359,6 +435,32 @@ describe('navigation-only goal allowlist, URL matching, and interstitial detecti
       previousActions: [],
       step: 1,
     }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.75 });
+  });
+});
+
+describe('a browser tool call forgets the window and document an earlier PC call proved', () => {
+  const agent = { runTask: vi.fn(async () => ({})), runSharedTask: vi.fn(async () => ({})) };
+  const tools = createBrowserAgentModule(agent as unknown as BrowserAgent).tools;
+
+  it.each<[string, string, Record<string, unknown>, 'ran' | 'refused', boolean]>([
+    ['the internal browser', 'browser_do', { goal: 'Read the page' }, 'ran', false],
+    ['the shared tab', 'browser_do_shared', { goal: 'Read the page', mode: 'observe' }, 'ran', true],
+    ['a refused browser_do', 'browser_do', { goal: 'Read the page', newTab: true }, 'refused', false],
+    ['a refused browser_do_shared', 'browser_do_shared', { goal: 'Read the page' }, 'refused', false],
+  ])('%s', async (_case, name, input, end, shared) => {
+    const turn: PcTurn = { used: { windowId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', document: { title: 'Notes' } } };
+    const request = {
+      requireSharedScreenContext: shared,
+      ...(shared ? { sharedScreenContext: { screenDescription: 'A page' } } : {}),
+      server: { ownerObjectId: 'owner-1' },
+    } as unknown as FastifyRequest;
+    const call = pcTurn.run(turn, () => windowsTurn.run(
+      { ownerId: 'owner-1', clientId: 'client-1', surface: 'desktop' },
+      () => tools.find((tool) => tool.name === name)!.execute(input, request, live()) as Promise<unknown>,
+    ));
+    if (end === 'refused') await refusal(call);
+    else await call;
+    expect(turn.used).toEqual({});
   });
 });
 

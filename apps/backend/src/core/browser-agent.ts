@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
-import { pcNotOpen } from './desktop-pc.js';
+import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { pcActionScope, pcNotOpen } from './desktop-pc.js';
+import { pcTurn, startPcUse } from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -1502,6 +1503,17 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
   const origin = panel ? windowsTurn.getStore() : undefined;
   if (origin) {
     const broker = request.server.workspaceCommands;
+    // Lets the broker send a newer open past a command of this turn once a later request has had the PC.
+    const turnOptions = () => {
+      const overtaken = pcTurn.getStore()?.overtaken;
+      return overtaken && { overtaken };
+    };
+    // A later request's page may be in the tab or in view now, so an overtaken turn no longer changes either.
+    const assertNotOvertaken = () => {
+      if (pcTurn.getStore()?.overtaken?.() === true) {
+        throw new ToolRefusal('A later request has since used the PC, so Jarvis did not change the internal browser for this one. Tell Dan; do not retry unless he asks again.');
+      }
+    };
     const snapshot = async (tabId: string, signal: AbortSignal) => {
       if (origin.tabId && tabId !== origin.tabId) {
         throw new ToolRefusal(origin.grant
@@ -1514,7 +1526,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
       if (!origin.grant && !panel!.navigated) {
         throw new ToolRefusal('This internal browser tab is not shared with this turn. Ask Dan to share the tab first.');
       }
-      const result = await broker.requestWindowsBrowser(origin, { kind: 'inspect', tabId }, signal);
+      const result = await broker.requestWindowsBrowser(origin, { kind: 'inspect', tabId }, signal, turnOptions());
       if (!validateSnapshot(result, tabId) || !safeUrl(result.url)) throw new ToolFailure('The internal browser tab did not return a readable page.');
       if (origin.grant && origin.tabId === tabId) {
         broker.recordWindowsBrowserSnapshot?.(origin, tabId, {
@@ -1561,13 +1573,15 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         if (input.url) {
           const url = safeUrl(input.url);
           if (!url) throw new ToolRefusal('Choose an HTTP or HTTPS address.');
+          // A tab Dan asked for as new takes nothing from another request.
+          if (!panel!.fresh) assertNotOvertaken();
           if (progress) {
             progress.phase = 'opening';
             if (!signal.aborted) progress.inFlight = 'open';
           }
           const openStartedAt = performance.now();
           const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal,
-            panel!.fresh ? { freshTab: true } : undefined);
+            panel!.fresh ? { freshTab: true, ...turnOptions() } : turnOptions());
           if (progress) {
             progress.inFlight = undefined;
             progress.openMs = performance.now() - openStartedAt;
@@ -1605,6 +1619,8 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         if ((input.action === 'type' || input.action === 'select') && !origin.grant) {
           throw new ToolRefusal('Typing and selecting in the internal browser only work in a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
         }
+        // Stopping a scroll has its own check, and waiting changes nothing.
+        if (input.action !== 'wait' && !(input.action === 'scroll' && 'mode' in input && input.mode === 'stop')) assertNotOvertaken();
         if (input.action === 'scroll' && 'mode' in input) {
           if (!origin.grant || origin.tabId !== input.tabId) {
             throw new ToolRefusal('Continuous scrolling only works on the shared Windows internal browser tab for this turn.');
@@ -1628,6 +1644,8 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
                 mode: 'continuous' as const,
               };
             })();
+          // A turn's stop never ends a scroll that replaced the one Dan meant; nothing is awaited between this check and the send.
+          if (input.mode === 'stop') assertScrollStopStillMeant(request, origin, input.tabId);
           const result = await broker.requestWindowsBrowser(origin, { kind: 'act', tabId: input.tabId, input: payload }, signal);
           const expectedState = input.mode === 'continuous' ? 'running' : 'stopped';
           if (!isRecord(result) || result.acted !== true || result.action !== 'scroll' || result.scrollState !== expectedState) {
@@ -1644,6 +1662,9 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
               direction: input.direction,
               scrollState: 'running',
             });
+            const cue = scrollStopCue.getStore();
+            const started = broker.windowsBrowserScrollState?.(origin, input.tabId)?.motion;
+            if (cue && started) cue.expectedMotion = started;
           } else {
             broker.recordWindowsBrowserScrollAct?.(origin, input.tabId, {
               mode: 'stop',
@@ -1849,6 +1870,11 @@ async function chooseTab(
     });
     if (tab) return tab;
     throw new ToolFailure('The opened tab could not be found in the external browser (Chrome).', { outcomeUnknown: true });
+  }
+  // Read after the listing: a newer request can take the PC while this one waits for it.
+  const turn = pcTurn.getStore() as { overtaken?: () => boolean } | undefined;
+  if (turn?.overtaken?.()) {
+    throw new ToolRefusal('A newer request has used the PC since this one, so the tab in front of Chrome may not be the one Dan meant. Nothing was clicked or typed. Give the url to open, or ask Dan which tab he means.');
   }
   const focused = tabs.filter(({ focused }) => focused);
   if (focused.length === 1) return focused[0]!;
@@ -3276,7 +3302,9 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         reflexSafe: true,
         sensitive: true,
         wakeRefusal: (input) => (input?.mode === 'observe' ? undefined : 'Acting in the browser requires a live Chat or Voice turn. Nothing was done.'),
-        execute: async (input, request, signal) => {
+        execute: (input, request, signal) => pcActionScope()(async () => {
+          // The internal browser never reaches pc/, so the window an earlier PC call proved is forgotten here.
+          startPcUse();
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
               (input.url !== undefined && typeof input.url !== 'string') ||
@@ -3301,10 +3329,14 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             }
             refuseGmailComputerAccess(input.goal, input.url, input.tabTitle);
             const vision = await visionSettings(request);
-            const fresh: WindowsTurnOrigin = { clientId: origin.clientId, ownerId: origin.ownerId, surface: 'desktop' };
+            const fresh: WindowsTurnOrigin = {
+              clientId: origin.clientId, ownerId: origin.ownerId, surface: 'desktop', ...(origin.held ? { held: origin.held } : {}),
+            };
             return windowsTurn.run(fresh, () => panelTask.run({ navigated: false, fresh: true }, () =>
               agent.runTask({ goal: input.goal as string, url: input.url as string }, request, signal, vision)));
           }
+          // A Windows turn whose app could not be verified never falls through to Chrome; only Dan naming Chrome reaches it.
+          if (input.surface !== 'chrome') assertImplicitWindowsTargetAllowed(request.server.ownerObjectId);
           if (input.surface === 'panel' && !origin) {
             throw new ToolRefusal('The internal browser is only available from the Jarvis app on the PC. Leave surface out or use "chrome" to use the external browser (Chrome).');
           }
@@ -3345,7 +3377,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
           return useInternal
             ? panelTask.run({ navigated: false }, () => agent.runTask(task, request, signal, vision))
             : agent.runTask(task, request, signal, vision);
-        },
+        }),
       },
       {
         name: 'browser_do_shared',
@@ -3363,7 +3395,8 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         },
         sensitive: true,
         wakeRefusal: (input) => (input?.mode === 'observe' ? undefined : 'Shared-screen browser actions require a live turn. Nothing was done.'),
-        execute: async (input, request, signal) => {
+        execute: (input, request, signal) => pcActionScope()(async () => {
+          startPcUse();
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
               (input.url !== undefined && typeof input.url !== 'string') ||
@@ -3385,7 +3418,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             ...request.sharedScreenContext,
             ...(input.tabTitle === undefined ? {} : { tabTitle: input.tabTitle }),
           }, request, signal, vision);
-        },
+        }),
       },
     ],
     registerRoutes: async () => {},

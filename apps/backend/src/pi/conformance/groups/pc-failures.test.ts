@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { coreModule } from '../../../core/index.js';
 import { ToolFailure } from '../../../core/tool-registry.js';
@@ -121,6 +121,60 @@ describe('a PC that stops answering', () => {
     left.abort();
     expect(await gone).not.toBeInstanceOf(ToolFailure);
     await bridge.pc.close();
+  });
+});
+
+describe('a PI turn that runs while many others do', () => {
+  it('keeps input to the window it opened, never the one now in front', async () => {
+    // Its own backend: the turns' message ids must not age the turns of the other tests.
+    const own = await buildConformanceWorld({ groups: [() => ({ id: 'core', covers: [], modules: [coreModule] }), pcGroup] });
+    try {
+      const { pc } = pcWorldOf(own.context);
+      const begin = async (id: number) => {
+        own.context.ownerMessage.id = String(id);
+        own.context.ownerMessage.text = 'Open it on my PC and type milk.';
+        const turn = own.client.openTurn();
+        await own.client.find(turn, 'pc_open');
+        return turn;
+      };
+      const long = await begin(800_000);
+      expect((await own.client.call(long, 'pc_open', { target: 'app', value: 'Notepad' })).outcome).toBe('ok');
+      for (let id = 800_001; id <= 800_101; id += 1) {
+        const other = await begin(id);
+        expect((await own.client.call(other, 'pc_open', { target: 'app', value: 'Spotify' })).outcome).toBe('ok');
+        other.close();
+      }
+      const typed = pc.typed.length;
+      // The fixture's store holds one owner message, so it is the long turn's again when that turn acts.
+      own.context.ownerMessage.id = '800000';
+      await own.client.find(long, 'pc_act');
+      const done = await own.client.call(long, 'pc_act', { goal: 'Type "milk" into the note' });
+      long.close();
+      expect(done.raw).toContain('The window this request opened is not in front');
+      expect(pc.typed).toHaveLength(typed);
+    } finally {
+      await own.close();
+    }
+  });
+});
+
+describe('a turn that stops while the PC is working', () => {
+  it('cancels the running command through the real PI door', async () => {
+    const { pc } = pcWorldOf(world.context);
+    const turn = world.client.openTurn();
+    await world.client.find(turn, 'open an app on my PC');
+    world.context.down.add('pc-silent');
+    try {
+      const sent = pc.commands.length;
+      const cancelled = pc.cancelled.length;
+      const call = world.client.call(turn, 'pc_open', { target: 'app', value: 'Spotify' });
+      await vi.waitFor(() => expect(pc.commands.length).toBeGreaterThan(sent));
+      turn.close();
+      await vi.waitFor(() => expect(pc.cancelled.length).toBeGreaterThan(cancelled), { timeout: 2_000 });
+      await call;
+    } finally {
+      world.context.down.delete('pc-silent');
+    }
   });
 });
 
