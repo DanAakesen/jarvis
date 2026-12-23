@@ -86,6 +86,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   const piStartedTurns = new Set<string>();
   // Same for Windows control: one spoken utterance reaches the Windows app at most once, keyed by the stable utterance.
   const windowsStartedTurns = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
+  // The control call of an utterance that was handed to PI, by utterance: that one call may go on as `ask_jarvis`.
+  const handOffTurns = new Map<string, string>();
   // UI navigation keeps no such ledger: repeating it within its own utterance is allowed, and only a competing tool kind is refused.
 
   const navigateUi = async (run: VoiceToolRun): Promise<Outcome> => {
@@ -195,7 +197,22 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
         return abandoned;
       }
-      timingAttempt?.finish({ kind: 'fast_path', fastPath });
+      const handOff = fastPath?.piHandOff === true && request.windowsOrigin.held?.() !== false;
+      timingAttempt?.finish({ kind: 'fast_path', fastPath: handOff ? {} : fastPath });
+      if (handOff) {
+        log.info({ channel: 'voice', callId: request.callId, outcome: 'handed_to_pi', transcriptToDoneMs: Math.round(clock.now() - startedAt) },
+          'voice.fast_path_turn');
+        windowsRun.state = 'settled';
+        windowsRun.uncertain = true;
+        windowsRun.status = 'handed_to_pi';
+        handOffTurns.set(request.turnId, request.callId);
+        return {
+          kind: 'output',
+          output: { ok: false, status: 'handed_to_pi', doNotRetry: true, message: 'Jarvis is passing this request to PI.' },
+          visualAnswer: false,
+          handOff: VOICE_TOOL_ASK_JARVIS,
+        };
+      }
       if (fastPath?.answerNote) {
         rememberFastPathAnswer(ownerId, 'voice', request.sessionId, fastPath.answerNote);
       }
@@ -233,8 +250,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   const askJarvis = async (run: VoiceToolRun): Promise<Outcome> => {
     const { request, signal } = run;
     const dispatchOrigin = request.windowsOrigin;
-    const piClaim = app.uiNavigation.claimTurnExecution(ownerId, request.turnId, 'ask_jarvis');
-    if (!piClaim.allowed) {
+    // A handed-off control call keeps the turn it already owns; every other call has to claim it.
+    const handedOff = handOffTurns.get(request.turnId) === request.callId;
+    const piClaim = handedOff ? undefined : app.uiNavigation.claimTurnExecution(ownerId, request.turnId, 'ask_jarvis');
+    if (piClaim && !piClaim.allowed) {
       return output({
         ok: false,
         status: 'refused_ambiguous',
@@ -279,6 +298,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     }
     // Consumed before the first await below, so a concurrent resumed response of the same utterance cannot start PI twice.
     piStartedTurns.add(request.turnId);
+    // A handed-off request is a control call to its adapter, so a stop reaches PI through the call's own signal.
+    const stopPiTurn = () => piTurns.cancel(request.delegationId ?? request.callId);
+    if (handedOff) signal.addEventListener('abort', stopPiTurn, { once: true });
     try {
       const startedAt = clock.now();
       const proactivePromise = host.refreshProactiveContext();
@@ -368,6 +390,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
       }, result.visualShown === true && result.outcome === 'ok');
     } finally {
+      signal.removeEventListener('abort', stopPiTurn);
       if (draftCommitToken && !draftCommitSettled) {
         // Once PI has started, a write may have been dispatched, so an interrupted turn stays uncertain and is never retried blindly.
         app.uiNavigation.settlePiDraftSave(draftCommitToken, piRunStarted ? 'uncertain' : 'failed_before_write');

@@ -3752,6 +3752,27 @@ export interface ReflexTurnOptions {
   readonly timingHooks?: WindowsVoiceControlTimingHooks;
   /** Invoked at the exact boundary when downstream action dispatch begins so callers can distinguish pre- vs post-dispatch failures. */
   readonly onDispatchStart?: () => void;
+  /** Dan asked for more than one control action and nothing was dispatched (`isBeyondOneCommand`). */
+  readonly onBeyondOneCommand?: () => void;
+}
+
+const beyondOneCommandReasons = new Set(['compound_command', 'compound_edit_and_save', 'partial_request', 'whole_request_uncertain']);
+
+/**
+ * Whether the whole request is more than one control action can do and nothing was sent anywhere, so it may be given to PI once.
+ * A confirmation, a denied or cancelled turn, anything dispatched and an unknown effect never qualify.
+ */
+function isBeyondOneCommand(classification: ReflexClassification | null, action: ReflexActionResult | null): boolean {
+  if (!classification?.addressed || classification.windowsV2?.failure || classification.completeCommand === false ||
+      classification.needsConfirmation) {
+    return false;
+  }
+  if (!action) return classification.intent === 'action' && classification.wholeRequest === false;
+  if (action.safeConversationOnly || action.tool !== 'windows_command') return false;
+  const result = record(action.result);
+  if (result?.dispatched === true || result?.dispatchState === 'uncertain' || result?.outcomeUnknown === true) return false;
+  return beyondOneCommandReasons.has(String(result?.reason)) ||
+    classification.wholeRequest === false && (action.terminalStatus === 'ambiguous' || action.terminalStatus === 'unsupported');
 }
 
 interface InFlightReflexV2Entry {
@@ -4114,6 +4135,10 @@ export async function runReflexTurn(
         actionMs = performance.now() - actionStartedAt;
         options.onLatency?.('reflex_action', actionStartedAt);
       }
+      if (options.source !== 'voice-partial' && !dispatchStarted && !runSignal.aborted && request.server.toolCallStore &&
+          isBeyondOneCommand(classification, action)) {
+        options.onBeyondOneCommand?.();
+      }
       return action;
     } catch {
       if (dispatchStarted) {
@@ -4206,6 +4231,8 @@ export interface WindowsFastPathOutcome {
    */
   readonly safeConversationOnly?: true;
   readonly safeConversationReason?: string;
+  /** Nothing was dispatched and the request is more than one control action, so the caller may give it to PI once. */
+  readonly piHandOff?: true;
 }
 
 function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandTerminalStatus {
@@ -4286,12 +4313,14 @@ export function startWindowsVoiceFastPath(
   const turnRequest = windowsTurnRequest(request, origin);
   const source: 'voice-partial' | 'voice-final' = options.mode === 'partial' ? 'voice-partial' : 'voice-final';
   let dispatchStarted = false;
+  let beyondOneCommand = false;
   const cue = options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion };
   const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
     source,
     budgetMs: windowsReflexBudgetMs,
     rawText: text,
     onDispatchStart: () => { dispatchStarted = true; },
+    onBeyondOneCommand: () => { beyondOneCommand = true; },
     ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
     ...(options.precomputedTargets !== undefined ? { precomputedTargets: options.precomputedTargets } : {}),
@@ -4305,6 +4334,11 @@ export function startWindowsVoiceFastPath(
         );
         finish(unknown);
         return windowsFastPathOutcome(unknown);
+      }
+      if (beyondOneCommand && !dispatchStarted && !signal.aborted) {
+        // PI takes the whole request, so this attempt is not recorded as the message's answer.
+        finish(null);
+        return { ...windowsFastPathOutcome(action), piHandOff: true as const };
       }
       finish(action);
       return windowsFastPathOutcome(action);

@@ -7147,6 +7147,58 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(device.state()).toBe('live');
     });
 
+    it.each([
+      ['during a screen share', true],
+      ['on an audio-only call', false],
+    ])('gives PI a spoken compound request once %s, and Stop cancels the handed-off turn', async (_name, video) => {
+      const decided: string[] = [];
+      const commands: Array<Record<string, unknown>> = [];
+      let pc!: FakePc;
+      const { service, provider, device, sessionId } = await startTrialCall({
+        scope: 'windows', windowsApp: { commands }, reserveVideo: video,
+        beforeDial: (app, lease) => {
+          pc = new FakePc(app.workspaceCommands.desktopPc, { owner: ownerId, client: lease });
+          pc.attach();
+        },
+        reflexClassifier: {
+          classify: async text => {
+            decided.push(text);
+            return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: false, target: null };
+          },
+        },
+      });
+      expect(device.of('jarvis.live.ready')[0]).toMatchObject({ video });
+      const call = (turn: number, offset: number) => {
+        service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'Open Notepad and type hello.', start_ms: offset - 900, end_ms: offset - 100 });
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${turn}`, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'control_windows', arguments: '{"request":"model paraphrase"}' } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${turn}`, event: { type: 'response.completed' } });
+      };
+      const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+        .map(frame => frame.item as { call_id: string; output: string });
+
+      call(1, 1_000);
+      await until(() => provider.runs.length === 1, 'the PI turn');
+      expect(provider.runs[0]!.text).toBe('Open Notepad and type hello.');
+      provider.runs[0]!.finish('Typed hello in Notepad.');
+      await until(() => outputs().length === 1, 'the PI answer');
+      expect(outputs()[0]!.call_id).toBe('call-1');
+      expect(JSON.parse(outputs()[0]!.output)).toMatchObject({ ok: true, answer: 'Typed hello in Notepad.' });
+
+      call(2, 5_000);
+      await until(() => provider.runs.length === 2, 'the second PI turn');
+      const stop = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+      await until(() => provider.runs[1]!.aborted, 'the PI cancel');
+      await device.waitFor(() => device.results.has(stop), 'the stop result');
+      expect(device.results.get(stop)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-2'] } });
+      await quiet();
+      expect(provider.runs).toHaveLength(2);
+      expect(decided).toHaveLength(2);
+      expect(pc.commands).toEqual([]);
+      expect(commands).toEqual([]);
+      expect(device.state()).toBe('live');
+    });
+
     it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {
       const commands: Array<Record<string, unknown>> = [];
       const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };

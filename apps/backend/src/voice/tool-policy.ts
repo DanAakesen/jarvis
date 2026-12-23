@@ -69,6 +69,22 @@ export interface AskJarvisLaneOptions {
 }
 
 /**
+ * Gives a control call that could not act, and dispatched nothing, to PI as `ask_jarvis` under its own identity and Dan's own
+ * words, once. It wraps the lane so the handed-off request queues behind a running PI turn instead of replacing it.
+ */
+export function handOffToPi(executor: VoiceToolExecutor): VoiceToolExecutor {
+  return {
+    async execute(run) {
+      const settlement = await executor.execute(run);
+      if (settlement.kind !== 'output' || !settlement.handOff) return settlement;
+      if (run.signal.aborted || !run.isCurrent()) return abandoned;
+      run.handedToPi?.();
+      return executor.execute({ ...run, request: { ...run.request, tool: settlement.handOff } });
+    },
+  };
+}
+
+/**
  * Runs `ask_jarvis` calls one at a time, in arrival order. Other tools pass straight through. A call waiting its turn that is
  * aborted or no longer current is answered `abandoned` without reaching the executor, so nothing was dispatched for it. An
  * aborted waiter keeps its place until the work ahead of it has ended, so a call behind it never overlaps a PI turn that is

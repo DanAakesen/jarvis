@@ -1548,6 +1548,59 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           .toEqual(new Set([JSON.stringify([url, model, `Bearer ${token}`])]));
       });
 
+    it.each(['jev', 'microsoft'] as const)(
+      'marks only a compound spoken request with nothing sent for PI, with the %s provider', async (provider) => {
+        let overrides: Record<string, unknown> = {};
+        const decisions = createDecisionResolver({
+          getProvider: async () => provider,
+          getJevApiKey: async () => 'jev-key',
+          microsoft: {
+            hosts: ['https://foundry.invalid'], deployment: microsoftDecisionDeployment, getToken: async () => 'entra-token',
+          },
+          fetcher: (async (_url: unknown, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body)) as DecisionBody;
+            const answered = pcDecision('pc_app_open', 'Notepad')(body);
+            const reply = await answered.json() as { answers: Record<string, unknown> };
+            return new Response(JSON.stringify({ answers: { ...reply.answers, ...overrides } }),
+              { status: 200, headers: { 'content-type': 'application/json' } });
+          }) as typeof fetch,
+        });
+        const classifier = createJevReflexClassifier(
+          decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch);
+        const h = pcHarness({ reflexClassifier: classifier, async *piStream() {} });
+        const origin: WindowsTurnOrigin = { ownerId: h.owner, clientId: h.lease, surface: 'desktop' };
+        const speak = (text: string, signal = new AbortController().signal) =>
+          startWindowsVoiceFastPath(voiceRequest(h), classifier, text, randomUUID(), origin, signal);
+
+        overrides = { whole_request: noul(0.02) };
+        expect(await speak('Open Notepad and type hello')).toMatchObject({ piHandOff: true });
+        expect(h.pc.commands).toEqual([]);
+
+        const stopped = new AbortController();
+        stopped.abort();
+        expect(await speak('Open Notepad and type hello', stopped.signal)).not.toHaveProperty('piHandOff');
+        for (const refused of [
+          { addressed: noul(0.01) }, { target: choice('main_agent', 0.99), needs_confirmation: noul(0.99) },
+        ]) {
+          overrides = { whole_request: noul(0.02), ...refused };
+          expect(await speak('Open Notepad and type hello')).not.toHaveProperty('piHandOff');
+        }
+        expect(h.pc.commands).toEqual([]);
+
+        overrides = {};
+        const single = await speak('Open Notepad');
+        expect(single).toMatchObject({ terminalStatus: 'completed' });
+        expect(single).not.toHaveProperty('piHandOff');
+        expect(h.pc.commands.map(({ command }) => command)).toEqual(['open_app']);
+
+        h.pc.mode = 'silent';
+        const cancel = new AbortController();
+        const sent = speak('Open Notepad', cancel.signal);
+        await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2));
+        cancel.abort();
+        expect(await sent).not.toHaveProperty('piHandOff');
+      });
+
     it.each(['voice', 'chat'] as const)(
       'carries one PC journey from %s: switch app, click, type, scroll, stop and return', async (input) => {
         const steps = [

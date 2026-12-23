@@ -42,6 +42,7 @@ import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToo
 import { scrollMotionAtCue } from '../core/reflex.js';
 import { createVoiceCorrections } from './correction.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
+import { handOffToPi } from './tool-policy.js';
 import { createVoiceHistory, VOICE_PROACTIVE_CONTEXT_MS } from './voice-context.js';
 import {
   buildRealtimeSessionMutableUpdate,
@@ -185,7 +186,12 @@ interface PendingToolCallSlot {
   dispatched: boolean;
   effectSent: boolean;
   settled: boolean;
+  /** A control call that went on to PI. From then on it is a lookup: announced, stoppable and not cut by talking over Jarvis. */
+  handedToPi?: boolean;
 }
+
+const isLookupSlot = (slot: PendingToolCallSlot): boolean =>
+  slot.entry.name === VOICE_TOOL_ASK_JARVIS || slot.handedToPi === true;
 
 interface ActiveToolBatch {
   readonly responseId: string;
@@ -2062,7 +2068,7 @@ function registerVoiceRoute(
     // can still be doing. A control that acts on the screen is tied to what Dan was looking at when he spoke, and a request
     // still waiting for its transcript was never confirmed, so both stop when he talks over Jarvis.
     const survivesPlaybackInterrupt = (batch: ActiveToolBatch): boolean =>
-      batch.slots.some(slot => slot.dispatched && slot.entry.name === VOICE_TOOL_ASK_JARVIS);
+      batch.slots.some(slot => slot.dispatched && isLookupSlot(slot));
 
     // Work Dan can interrupt by speaking or typing: what is playing, queued or being created, and any control batch. A lookup or
     // draft is not part of it.
@@ -2597,7 +2603,7 @@ function registerVoiceRoute(
     const publishWork = (): void => {
       if (!workStopAllowed || !providerReady || controller.signal.aborted || !termination.isActive) return;
       const work = [...activeToolBatches].flatMap(batch => batch.slots
-        .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS && !slot.settled)
+        .filter(slot => isLookupSlot(slot) && !slot.settled)
         .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId })));
       const signature = JSON.stringify(work);
       if (signature === announcedWork) return;
@@ -2611,7 +2617,7 @@ function registerVoiceRoute(
       activeToolBatches.delete(batch);
       if (batch.slots.some(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS)) windowsControlTiming.supersedeActive();
       for (const slot of batch.slots) {
-        if (slot.entry.name === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(slot.entry.callId);
+        if (isLookupSlot(slot)) piTurns.cancel(slot.entry.callId);
       }
       settleSupersededToolBatch(batch);
       publishWork();
@@ -2632,7 +2638,7 @@ function registerVoiceRoute(
           (target.responseId === undefined || (batch.responseId === target.responseId && (slot.entry.responseId ?? batch.responseId) === target.responseId)) &&
           (target.delegationId === undefined || slot.entry.callId === target.delegationId));
       const matches = (batch: ActiveToolBatch): boolean =>
-        batch.slots.some(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS && names(batch, slot));
+        batch.slots.some(slot => isLookupSlot(slot) && names(batch, slot));
       const stopped = new Set<ActiveToolBatch>();
       for (const batch of [...activeToolBatches]) {
         if (!matches(batch)) continue;
@@ -2650,7 +2656,7 @@ function registerVoiceRoute(
 
     const activeWork = (): VoiceWorkTarget[] =>
       [...new Set([...activeToolBatches, ...owedResumes])].flatMap(batch => batch.slots
-        .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS)
+        .filter(isLookupSlot)
         .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId, delegationId: slot.entry.callId })));
 
     /**
@@ -2771,7 +2777,7 @@ function registerVoiceRoute(
       return saved();
     };
 
-    const toolExecutor = createVoiceToolExecutor({
+    const toolExecutor = handOffToPi(createVoiceToolExecutor({
       app,
       request,
       log,
@@ -2791,7 +2797,7 @@ function registerVoiceRoute(
       refreshProactiveContext,
       formatVoiceConversationContext,
       voiceConversationMessageIds,
-    });
+    }));
 
     const runCompletedToolBatch = async (
       batch: ActiveToolBatch,
@@ -2882,15 +2888,17 @@ function registerVoiceRoute(
         // The identity this slot was issued under. A Realtime call carries its call id and response id and no outer delegation id.
         const issuedIdentity = voiceToolIdentity({ callId: call.callId, responseId: call.responseId ?? batch.responseId });
         // The lookup is held while it runs, with the Mail selection it started with: a typed correction is checked against it.
-        const untrackCorrections = call.name === VOICE_TOOL_ASK_JARVIS
-          ? corrections.track({
+        let untrackCorrections: (() => void) | undefined;
+        const trackCorrections = (): void => {
+          untrackCorrections = corrections.track({
             rootMessageId: message.id,
             callId: call.callId,
             responseId: batch.responseId,
             sessionId: message.sessionId,
             mail: ownerGroup.mail,
-          })
-          : undefined;
+          });
+        };
+        if (call.name === VOICE_TOOL_ASK_JARVIS) trackCorrections();
         const settlement = await toolExecutor.execute({
           request: {
             tool: call.name,
@@ -2912,6 +2920,11 @@ function registerVoiceRoute(
             slot.effectSent = true;
             if (call.name === VOICE_TOOL_ASK_JARVIS || call.name === VOICE_TOOL_CONTROL_WINDOWS) ownerGroup.ranRequest = call.requestText ?? '';
             maiCounters.dispatches += 1;
+          },
+          handedToPi: () => {
+            slot.handedToPi = true;
+            trackCorrections();
+            publishWork();
           },
           ...(briefing ? {
             resolveBriefing: async (captureSignal: AbortSignal) => {

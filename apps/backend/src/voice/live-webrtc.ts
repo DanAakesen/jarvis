@@ -11,7 +11,7 @@ import {
   type LiveToolCall,
 } from './live-delegation.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolOutput, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
-import { serializeAskJarvis } from './tool-policy.js';
+import { handOffToPi, serializeAskJarvis } from './tool-policy.js';
 
 /*
  * Foundry GPT-Live over WebRTC: the transport broker, offline and unwired. No socket, no HTTP route, no Azure call, no token: every
@@ -917,7 +917,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     };
   };
 
-  const lane = serializeAskJarvis({
+  const lane = handOffToPi(serializeAskJarvis({
     async execute(run) {
       const state = lookupOf.get(run);
       const settlement = await options.executor.execute(run);
@@ -935,7 +935,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       if (hold && settlement.kind === 'output') await holdLane(run.signal, hold, settlement, error => options.onError?.(error, 'tool'));
       return settlement;
     },
-  }, options.freeLaneOn ? { freeLaneOn: options.freeLaneOn } : {});
+  }, options.freeLaneOn ? { freeLaneOn: options.freeLaneOn } : {}));
 
   // A session is reported once, however many paths find it unclosed, and the host's close of it is started once.
   const orphan = (sessionId: string) => {

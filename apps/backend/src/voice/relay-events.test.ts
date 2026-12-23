@@ -1783,6 +1783,54 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         .toEqual(['completed', 'completed', 'completed', 'completed', 'completed', 'missing', 'ambiguous', 'unsupported']);
     }, 30_000);
 
+    it('gives PI a spoken compound request once from its control call, announced as stoppable work, with no second attempt', async () => {
+      const inputs: ConversationAgentInput[] = [];
+      let classified = 0;
+      const relay = await startRelay(
+        storeFor('72059'),
+        { async *stream(input) { inputs.push(input); yield 'Typed hello in Notepad.'; } },
+        undefined,
+        {
+          headers: { 'x-jarvis-voice-scope': 'windows' },
+          reflexClassifier: {
+            classify: async () => {
+              classified += 1;
+              return { addressed: true, intent: 'action', confidence: 0.95, needsConfirmation: false, wholeRequest: false, target: null };
+            },
+          },
+          toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        },
+      );
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      const lease = crypto.randomUUID();
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId,
+        { device: { kind: 'desktop' }, windows: [], contextPanelOpen: false }, lease);
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'desktop' },
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'first audio forwarded');
+
+      const control = async (callId: string) => {
+        relay.sendUpstream(completedToolResponse(callId, VOICE_TOOL_CONTROL_WINDOWS, { request: 'Open Notepad and type hello' }));
+        await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === callId), `tool output ${callId}`);
+        return functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)!.payload;
+      };
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_compound' });
+      await relay.commitTurn('item_compound');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Open Notepad and type hello' });
+
+      expect(await control('call_compound')).toMatchObject({ ok: true, answer: 'Typed hello in Notepad.' });
+      expect(inputs.map(({ text }) => text)).toEqual(['Open Notepad and type hello']);
+      expect(relay.received.filter(e => e.type === 'jarvis.voice.work.active').map(e => e.work)).toContainEqual(
+        [expect.objectContaining({ callId: 'call_compound' })]);
+      // The relay ties an utterance to one response, so a repeated call cannot run either path again.
+      expect(await control('call_resumed')).toMatchObject({ ok: false, status: 'uncorrelated_turn' });
+      expect(inputs).toHaveLength(1);
+      expect(classified).toBe(1);
+    });
+
     it('proves real /voice relay Windows v2 Decision integration: v2 control, show-data, safe PC tool, single-attempt failure receipts (429/404/bad JSON -> 1 POST, 0 PI), mid-utterance grant revocation, replay ledger, and cancellation (#2563)', async () => {
       const choiceAnswer = (choice: string, confidence = 0.99) => ({ type: 'choice' as const, choice, confidence });
       const noulAnswer = (noul: number) => ({ type: 'noul' as const, noul });

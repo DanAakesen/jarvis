@@ -13,6 +13,7 @@ import {
   type VoiceToolRun,
 } from './tool-contract.js';
 import { createVoiceToolExecutor, type VoiceToolHost } from './tool-execution.js';
+import { handOffToPi } from './tool-policy.js';
 
 vi.mock('../core/reflex.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../core/reflex.js')>()),
@@ -214,6 +215,60 @@ describe('Voice tool execution boundary', () => {
     expect(startWindowsVoiceFastPath).toHaveBeenCalledTimes(1);
     expect(fx.events.filter((event) => event === 'dispatched')).toHaveLength(1);
   });
+
+  it('gives PI a compound spoken request that sent nothing, once, under the same call and utterance', async () => {
+    vi.mocked(startWindowsVoiceFastPath).mockResolvedValue({ terminalStatus: 'ambiguous', piHandOff: true } as never);
+    const fx = fixture({ voiceScope: 'windows', holdPi: true });
+    const executor = handOffToPi(createVoiceToolExecutor(fx.host));
+    const handedToPi = vi.fn();
+    const req = request({ tool: VOICE_TOOL_CONTROL_WINDOWS, text: 'Open Notepad and type hello', windowsOrigin });
+    const spoken = run(fx, req, { handedToPi });
+
+    const pending = executor.execute(spoken.run);
+    await vi.waitFor(() => expect(fx.piRuns).toHaveLength(1));
+    const resumed = await executor.execute(run(fx, { ...req, callId: 'call-2' }).run);
+    fx.releasePi();
+
+    expect(await pending).toMatchObject({ kind: 'output', identity: { callId: 'call-1' }, output: { ok: true, answer: 'Done.' } });
+    expect(resumed).toMatchObject({ kind: 'output', output: { status: 'already_executed', doNotRetry: true } });
+    expect(fx.piRuns).toHaveLength(1);
+    expect(fx.piRuns[0]).toMatchObject({
+      text: 'Open Notepad and type hello', messageId: 'message-1', delegationId: 'call-1', windowsOrigin,
+    });
+    expect(handedToPi).toHaveBeenCalledTimes(1);
+    expect(fx.host.piTurns.cancel).not.toHaveBeenCalled();
+  });
+
+  it('cancels the handed-off PI turn when the call is stopped, and withholds its answer', async () => {
+    vi.mocked(startWindowsVoiceFastPath).mockResolvedValue({ piHandOff: true } as never);
+    const fx = fixture({ voiceScope: 'windows', holdPi: true });
+    const spoken = run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS, windowsOrigin }));
+
+    const pending = handOffToPi(createVoiceToolExecutor(fx.host)).execute(spoken.run);
+    await vi.waitFor(() => expect(fx.piRuns).toHaveLength(1));
+    spoken.supersede();
+    fx.releasePi();
+
+    expect(fx.host.piTurns.cancel).toHaveBeenCalledWith('call-1');
+    expect(await pending).toEqual({ kind: 'abandoned' });
+  });
+
+  it.each(['the request is superseded', 'Windows access ends'] as const)(
+    'never gives PI a compound request when %s before the hand-off', async (when) => {
+      let held = true;
+      const fx = fixture({ voiceScope: 'windows' });
+      const origin = { appId: 'windows-app', held: () => held } as unknown as WindowsTurnOrigin;
+      const spoken = run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS, windowsOrigin: origin }));
+      vi.mocked(startWindowsVoiceFastPath).mockImplementation(async () => {
+        if (when === 'Windows access ends') held = false;
+        else spoken.supersede();
+        return { terminalStatus: 'ambiguous', piHandOff: true } as never;
+      });
+
+      await handOffToPi(createVoiceToolExecutor(fx.host)).execute(spoken.run);
+
+      expect(fx.piRuns).toHaveLength(0);
+    });
 
   it.each([
     { name: 'nothing scrolling', cue: null },

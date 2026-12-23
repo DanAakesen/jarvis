@@ -110,6 +110,8 @@ export interface VoiceToolRun {
   isCurrent(): boolean;
   /** Called exactly where an effect may first exist, so an interruption after it is reported as uncertain, never as "not started". */
   dispatched(): void;
+  /** A control call is going on to PI, so the host may treat it as a lookup from here: stoppable and not cut by talking over Jarvis. */
+  handedToPi?(): void;
   /** PI's words before its first tool, for a host that can say them while the work runs. Never part of the answer. */
   progress?(note: string): void;
   /**
@@ -139,6 +141,8 @@ export interface VoiceToolOutputSettlement {
   readonly output: VoiceToolOutput;
   /** A visual on Dan's screen was the whole answer, so the model has nothing to say. */
   readonly visualAnswer: boolean;
+  /** Set only on a control call that did nothing and is owed to PI; `handOffToPi` consumes it, so no adapter sends it. */
+  readonly handOff?: typeof VOICE_TOOL_ASK_JARVIS;
 }
 
 export type VoiceToolSettlement = VoiceToolOutputSettlement | { readonly kind: 'abandoned' };

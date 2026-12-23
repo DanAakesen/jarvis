@@ -682,7 +682,7 @@ export function buildRealtimeInstructions(options: RealtimeSessionConfigOptions)
   } else if (options.windowsControlAvailable) {
     const apps = options.pcAppsAvailable ? ', opening or closing an installed app on this PC' : '';
     suffixes.push(
-      `This session is authenticated from Dan’s Windows app; call ${VOICE_TOOL_CONTROL_WINDOWS} only for explicit Windows desktop or shared browser tab actions (scrolling, stopping scroll, clicking, navigating, opening a tab, switching screens or windows, pausing/resuming${apps}). Never use ${VOICE_TOOL_CONTROL_WINDOWS} for calendar, agenda, mail, notes, or general questions, and never retry an uncertain action automatically.`,
+      `This session is authenticated from Dan’s Windows app; call ${VOICE_TOOL_CONTROL_WINDOWS} only for explicit Windows desktop or shared browser tab actions (scrolling, stopping scroll, clicking, navigating, opening a tab, switching screens or windows, pausing/resuming${apps}). Never use ${VOICE_TOOL_CONTROL_WINDOWS} for calendar, agenda, mail, notes, or general questions, and never retry an uncertain action automatically. Give it Dan’s whole request in one call, even when it has several steps; what one control action cannot do is passed to PI automatically, so do not split it or call again.`,
     );
   } else {
     suffixes.push(
