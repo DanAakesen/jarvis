@@ -75,6 +75,8 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   signOut: all => ipcRenderer.invoke("owner:sign-out",all===true),
   appearance: (etag) => ipcRenderer.invoke("owner:appearance", etag),
   saveAppearance: (changes) => ipcRenderer.invoke("owner:save-appearance", changes),
+  uploadBackdrop: (name,bytes) => ipcRenderer.invoke("owner:backdrop-upload",name,bytes).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
+  backdropImage: (revision,keep) => ipcRenderer.invoke("owner:backdrop-image",revision,keep===true).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
   getPlacement: () => ipcRenderer.invoke("widget:placement"),
   setFullApp: (value) => ipcRenderer.invoke("widget:full-app", value),
   titleDrag: phase => ipcRenderer.send("app:title-drag",phase),
