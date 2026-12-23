@@ -542,6 +542,22 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.workspaceDispatches).toEqual([expect.objectContaining({ commandId: 'explicit-desktop', operation: 'close' })]);
     });
 
+    it('never runs an implicit browser command in Chrome when the turn’s Windows app could not be verified', async () => {
+      const { h, callTool, runUnboundTurn } = await voiceHarness();
+      h.messages.push({ id: '910202', sessionId: '101', role: 'dan', text: 'voice request', model: null, at: new Date() });
+      const results: Array<Record<string, unknown>> = [];
+      await runUnboundTurn('910202', async () => {
+        results.push(await callTool('browser_do', '910202', { goal: 'Scroll down' }));
+        results.push(await callTool('browser_do', '910202', { goal: 'Read this page', mode: 'observe' }));
+        results.push(await callTool('browser_do', '910202', { goal: 'Scroll down', surface: 'chrome' }));
+      });
+      expect(h.browserDispatches).toHaveLength(0);
+      expect(results.slice(0, 2).map((r) => r.outcome)).toEqual(['refused', 'refused']);
+      for (const result of results.slice(0, 2)) expect(JSON.stringify(result)).toMatch(/could not be identified/u);
+      expect(JSON.stringify(results[2])).toMatch(/external browser \(Chrome\)/u);
+      expect(JSON.stringify(results[2])).not.toMatch(/could not be identified/u);
+    });
+
     it('lets PI control Windows once with the authenticated Voice request, refuses without it, and revokes the binding when the turn ends', async () => {
       const { h, callTool, logs, runVoiceTurn } = await voiceHarness((body) =>
         new Response(JSON.stringify(makeDecisionResponse(body, {

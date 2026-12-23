@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
@@ -3312,6 +3312,8 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             return windowsTurn.run(fresh, () => panelTask.run({ navigated: false, fresh: true }, () =>
               agent.runTask({ goal: input.goal as string, url: input.url as string }, request, signal, vision)));
           }
+          // A Windows turn whose app could not be verified never falls through to Chrome; only Dan naming Chrome reaches it.
+          if (input.surface !== 'chrome') assertImplicitWindowsTargetAllowed(request.server.ownerObjectId);
           if (input.surface === 'panel' && !origin) {
             throw new ToolRefusal('The internal browser is only available from the Jarvis app on the PC. Leave surface out or use "chrome" to use the external browser (Chrome).');
           }
