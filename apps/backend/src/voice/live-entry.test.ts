@@ -2146,13 +2146,13 @@ describe('Live entry: a typed Send carries one picture of what Dan shares, uploa
   const frameStores: FrameStore[] = [];
   afterEach(() => { for (const store of frameStores.splice(0)) store.close(); });
 
-  async function sharing() {
+  async function sharing(captionHeld?: Promise<void>) {
     const frameStore = new FrameStore();
     frameStores.push(frameStore);
     const reserved: string[] = [];
     const captioned: string[] = [];
     const screenVision = new ScreenVisionService(
-      { describe: async () => { captioned.push('caption'); return { description: 'A red mug.', inputTokens: 1, outputTokens: 1 }; } },
+      { describe: async () => { captioned.push('caption'); await captionHeld; return { description: 'A red mug.', inputTokens: 1, outputTokens: 1 }; } },
       {
         reserveFrame: async () => { reserved.push('upload'); return 'reserved'; },
         recordTokens: async () => undefined,
@@ -2221,6 +2221,26 @@ describe('Live entry: a typed Send carries one picture of what Dan shares, uploa
     expect(w.provider.runs).toHaveLength(1);
     expect(w.captioned).toHaveLength(1);
     w.provider.runs[0]!.finish('A red mug.');
+  });
+
+  it('a line lost while the picture of a saved typed press is still being captioned records it as never dispatched and never asks PI', async () => {
+    let release = () => {};
+    const w = await sharing(new Promise<void>(resolve => { release = resolve; }));
+    const { frameId, capturedAt } = (await w.upload(w.shareId, typedId(904))).json() as { frameId: string; capturedAt: string };
+    w.send(904, { frameId, capturedAt });
+    await until(() => w.captioned.length === 1 && w.receipts().length === 1, 'the saved press waiting for its caption');
+    expect(w.harness.store.marks).toEqual([]);
+
+    w.device.close();
+    await until(() => w.harness.logged('voice.live_entry.typed_undispatched') === 1, 'the record');
+    release();
+    await quiet();
+
+    expect(w.provider.runs).toEqual([]);
+    expect(w.harness.store.marks).toHaveLength(1);
+    const press = w.harness.store.messages.find(message => message.submission !== undefined)!.submission!;
+    expect((await w.harness.store.store.readSubmission(press.owner, press.id))?.undispatched).toBe(true);
+    expect(w.harness.store.messages.map(message => message.role)).toEqual(['dan']);
   });
 
   it('refuses a frame of a stopped or unknown share, and a picture uploaded before Stop is said as unavailable, never captioned', async () => {
