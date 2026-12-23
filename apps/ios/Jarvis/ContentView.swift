@@ -248,8 +248,11 @@ struct ContentView: View {
         }
         .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
             guard scenePhase == .active, !fixtureMode, let healthClient,
-                  [.chat, .voice, .health].contains(navigation.currentDestination) else { return }
-            await healthSyncModel.syncTodaysActiveEnergy(client: healthClient)
+                  [.today, .chat, .voice, .health].contains(navigation.currentDestination) else { return }
+            if await healthSyncModel.syncTodaysActiveEnergy(client: healthClient),
+               navigation.currentDestination == .today {
+                await todayModel.refreshEnergy()
+            }
         }
         .onDisappear { workspaceRuntime.resetSession() }
         .onChange(of: navigation.currentDestination, initial: true) { _, destination in

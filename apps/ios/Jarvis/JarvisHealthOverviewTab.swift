@@ -36,7 +36,8 @@ struct JarvisHealthOverviewTab: View {
     // MARK: Figures
 
     private var energy: JarvisDailyEnergy {
-        JarvisDailyEnergy(calories: data.todayBudget?.kcal, device: data.dailyActivity?.days[today])
+        JarvisDailyEnergy(calories: data.todayBudget?.kcal,
+                          burn: data.progress.flatMap { $0.date == today ? $0.todayBurn : nil })
     }
 
     private var protein: JarvisDailyProtein {

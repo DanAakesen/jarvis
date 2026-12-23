@@ -60,12 +60,12 @@ struct JarvisTodayActivityCard: View {
 
     private var energy: JarvisDailyEnergy {
         let budget = model.energy.value.flatMap { $0.localDate == todayKey ? $0 : nil }
-        return JarvisDailyEnergy(calories: budget?.kcal, device: model.dailyActivity.value?.days[todayKey])
+        return JarvisDailyEnergy(calories: budget?.kcal, burn: progress?.todayBurn)
     }
 
     private var burned: some View {
         let energy = energy
-        let isLoading = model.dailyActivity.isLoading && model.dailyActivity.value == nil
+        let isLoading = model.progress.isLoading && model.progress.value == nil
         return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
                 caption(copy(.burnedSoFar))
@@ -86,7 +86,7 @@ struct JarvisTodayActivityCard: View {
                 caption(copy(.activeBurnSoFar, number(energy.activeBurned)))
             }
         }
-        .jarvisStale(model.dailyActivity.value != nil && model.dailyActivity.failure != nil)
+        .jarvisStale(model.progress.value != nil && model.progress.failure != nil)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("today.activity.burned")
     }
@@ -106,7 +106,7 @@ struct JarvisTodayActivityCard: View {
                        color: isOver ? palette.critical : palette.accent, summary: "\(left) \(leftCaption)")
             VStack(spacing: 0) {
                 JarvisKeyValueRow(label: copy(.restingTarget), value: number(energy.restingTarget))
-                JarvisKeyValueRow(label: copy(.activeBurnRow), value: energy.activeBurned.map { "+\(number($0))" } ?? "—")
+                JarvisKeyValueRow(label: copy(.activeBurnRow), value: energy.budgetActive.map { "+\(number($0))" } ?? "—")
                 JarvisKeyValueRow(label: copy(.deficitGoal), value: energy.deficit.map { "\u{2212}\(number($0))" } ?? "—")
                 JarvisKeyValueRow(label: copy(.calorieBudget), value: number(energy.budget), showsTopDivider: true)
                 JarvisKeyValueRow(label: copy(.calorieEaten), value: number(energy.eaten))
@@ -215,8 +215,8 @@ struct JarvisTodayActivityCard: View {
 
     /// A failed or offline source offers a retry; a source that is not available does not.
     @ViewBuilder private var sourceNotice: some View {
-        let failures = [model.energy.failure, model.dailyActivity.failure, model.steps.failure, model.sleep.failure,
-                        model.workouts.failure]
+        let failures = [model.energy.failure, model.progress.failure, model.dailyActivity.failure, model.steps.failure,
+                        model.sleep.failure, model.workouts.failure]
         let failure: JarvisTodayFailure? = failures.contains(.offline) ? .offline
             : failures.contains(.failed) ? .failed : nil
         if let failure {

@@ -34,6 +34,12 @@ public struct JarvisHealthProgress: Codable, Equatable, Sendable {
         public let steps: Double?
         public let sleepHours: Double?
     }
+    /// Energy actually burned today, from Apple Health totals; never the resting target.
+    public struct TodayBurn: Codable, Equatable, Sendable {
+        public let restingKcal: Double?
+        public let activeKcal: Double?
+        public let totalKcal: Double?
+    }
 
     public let date: String
     public let days: [Day]
@@ -41,6 +47,8 @@ public struct JarvisHealthProgress: Codable, Equatable, Sendable {
     public let summaries: [String: Summary]
     public let todayBudget: TodayBudget
     public let targets: Targets
+    /// Missing from an older server.
+    public let todayBurn: TodayBurn?
 
     /// One night's length: the server's progress figure whenever progress covers the date (nil is not recorded),
     /// otherwise the stored sleep read's. Never the iPhone's own samples.
@@ -95,35 +103,33 @@ public struct JarvisHealthWeeklyAssessment: Codable, Equatable, Sendable {
     }
 }
 
-/// One day's energy as Home and Health both show it. The budget is the server's: resting target for the full day,
-/// plus active energy so far, minus the planned deficit. Workout energy is already inside active energy.
+/// Today's energy as Home and Health both show it. Burned is what Apple Health recorded. The budget is separate:
+/// resting target for the full day, plus active energy so far, minus the planned deficit. Workout energy is
+/// already inside active energy.
 public struct JarvisDailyEnergy: Equatable, Sendable {
-    /// Apple Health basal energy so far today.
     public let restingBurned: Double?
     public let activeBurned: Double?
+    /// Unknown unless both parts were recorded.
+    public let burned: Double?
     public let restingTarget: Double?
+    public let budgetActive: Double?
     public let deficit: Double?
     public let budget: Double?
     public let eaten: Double?
     public let left: Double?
 
-    public init(calories: JarvisTodayNutritionBudget.Calories?, device: JarvisDailyActivityDay?) {
-        restingBurned = device?.restingKilocalories
-        // The active figure in the burned total is the same one the budget adds.
-        activeBurned = calories?.activeKcal ?? device?.activeKilocalories
+    public init(calories: JarvisTodayNutritionBudget.Calories?, burn: JarvisHealthProgress.TodayBurn?) {
+        restingBurned = burn?.restingKcal
+        activeBurned = burn?.activeKcal
+        burned = burn?.restingKcal != nil && burn?.activeKcal != nil ? burn?.totalKcal : nil
         restingTarget = calories?.restingKcal
+        budgetActive = calories?.activeKcal
         deficit = calories?.deficitKcal
         budget = calories?.allowanceKcal
         eaten = calories?.eatenKcal
         left = calories?.remainingKcal ?? calories?.allowanceKcal.flatMap { allowance in
             calories?.eatenKcal.map { allowance - $0 }
         }
-    }
-
-    /// Only a total when both parts were measured.
-    public var burned: Double? {
-        guard let restingBurned, let activeBurned else { return nil }
-        return restingBurned + activeBurned
     }
 }
 

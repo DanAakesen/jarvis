@@ -394,6 +394,15 @@ final class JarvisTodayModel: ObservableObject {
         await loadActivity()
     }
 
+    /// The burned figures and calorie budget, read again after today's energy totals were uploaded.
+    func refreshEnergy() async {
+        guard !isFixture else { return }
+        now = dependencies.now()
+        async let loadedEnergy: Void = loadEnergy()
+        async let loadedProgress: Void = loadProgress()
+        _ = await (loadedEnergy, loadedProgress)
+    }
+
     private func loadActivity() async {
         let now = self.now
         let localSource = dependencies.dailyActivity

@@ -264,12 +264,24 @@ final class HealthOverviewTests: XCTestCase {
         let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(#"""
         {"localDate":"2026-12-11","kcal":{"restingKcal":1800,"activeKcal":500,"deficitKcal":300,"eatenKcal":2100,"allowanceKcal":2000}}
         """#.utf8))
-        let device = JarvisDailyActivityDay(activeKilocalories: 430, exerciseMinutes: nil,
-                                            observedAt: Date(timeIntervalSince1970: 0), restingKilocalories: 900)
-        let energy = JarvisDailyEnergy(calories: budget.kcal, device: device)
-        XCTAssertEqual(energy.burned, 1_400, "basal so far plus the active energy the budget adds")
+        func burn(_ json: String) throws -> JarvisHealthProgress.TodayBurn {
+            try JSONDecoder().decode(JarvisHealthProgress.TodayBurn.self, from: Data(json.utf8))
+        }
+        let energy = JarvisDailyEnergy(calories: budget.kcal, burn: try burn(
+            #"{"restingKcal":900,"activeKcal":500,"totalKcal":1400,"restingAsOf":"2026-12-11T11:00:00Z"}"#))
+        XCTAssertEqual(energy.burned, 1_400, "recorded resting plus active, not the resting target")
+        XCTAssertEqual(energy.restingTarget, 1_800)
         XCTAssertEqual(energy.left, -100, "full-day resting target + active - deficit - eaten, not clamped")
-        XCTAssertNil(JarvisDailyEnergy(calories: budget.kcal, device: nil).burned)
+
+        let activeOnly = JarvisDailyEnergy(calories: budget.kcal, burn: try burn(#"{"activeKcal":0}"#))
+        XCTAssertEqual(activeOnly.activeBurned, 0)
+        XCTAssertNil(activeOnly.restingBurned, "the target never stands in for recorded resting energy")
+        XCTAssertNil(activeOnly.burned)
+
+        let older = JarvisDailyEnergy(calories: budget.kcal, burn: nil)
+        XCTAssertNil(older.activeBurned)
+        XCTAssertNil(older.burned)
+        XCTAssertEqual(older.budgetActive, 500)
     }
 
     func testProteinFallsBackToLoadedMealsAndSaysWhenSomeAreUnknown() {
@@ -304,6 +316,7 @@ final class HealthOverviewTests: XCTestCase {
         "targets":{"proteinGrams":null,"steps":null,"sleepHours":null}}
         """#.utf8))
         XCTAssertNil(progress.targets.steps)
+        XCTAssertNil(progress.todayBurn, "an older server without burned figures still decodes")
         XCTAssertNil(progress.days[0].weightKg)
         XCTAssertEqual(progress.loggedBudget(from: "2026-12-05", to: "2026-12-11")?.days, 1)
         XCTAssertNil(progress.loggedBudget(from: "2026-12-11", to: "2026-12-11"))

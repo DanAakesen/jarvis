@@ -261,8 +261,10 @@ final class JarvisHealthSyncModel: ObservableObject {
 
     /// Refresh today's burned energy (active and resting) from already permitted, merged day totals, which the
     /// calorie budget and burned figures use. This read asks for no permission and leaves the full sync anchor.
-    func syncTodaysActiveEnergy(client: JarvisHealthClient, now: Date = Date()) async {
-        guard HKHealthStore.isHealthDataAvailable() else { return }
+    /// Returns true when a new total was uploaded.
+    @discardableResult
+    func syncTodaysActiveEnergy(client: JarvisHealthClient, now: Date = Date()) async -> Bool {
+        guard HKHealthStore.isHealthDataAvailable() else { return false }
         let start = JarvisHealthSyncWindow.calendar.startOfDay(for: now)
         let logger = Logger(subsystem: "com.danaakesen.jarvis", category: "HealthSync")
         let store = HKHealthStore()
@@ -275,22 +277,24 @@ final class JarvisHealthSyncModel: ObservableObject {
                 readings += try await JarvisHealthKitActivitySource.dailySamples(store: store,
                     identifier: identifier, metric: metric, unit: .kilocalorie(), unitName: "kcal", from: start, to: now)
             } catch is CancellationError {
-                return
+                return false
             } catch let error as HKError where error.code == .errorAuthorizationNotDetermined || error.code == .errorAuthorizationDenied {
             } catch {
                 logger.notice("Daily energy read failed. The next foreground visit will retry.")
             }
         }
         let pending = uploadedEnergy.pending(readings, day: start)
-        guard !pending.isEmpty, !Task.isCancelled else { return }
+        guard !pending.isEmpty, !Task.isCancelled else { return false }
         do {
             try await client.send(JarvisHealthSyncRequest(anchor: nil, samples: pending))
             uploadedEnergy.record(pending)
             await JarvisAppCache.invalidateAll(.health)
+            return true
         } catch is CancellationError {
         } catch {
             logger.notice("Daily energy refresh failed. The next foreground visit will retry.")
         }
+        return false
     }
 
     init(store: JarvisHealthSyncAnchorStore = JarvisHealthUserDefaultsAnchorStore()) {

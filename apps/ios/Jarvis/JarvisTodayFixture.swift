@@ -24,8 +24,7 @@ struct JarvisTodayFixture {
             days[formatter.string(from: date)] = JarvisDailyActivityDay(
                 activeKilocalories: offset == 0 ? 420 : 360,
                 exerciseMinutes: offset == 0 ? 24 : 30,
-                observedAt: now,
-                restingKilocalories: offset == 0 ? 1_150 : 1_780
+                observedAt: now
             )
         }
         return JarvisDailyActivitySnapshot(days: days, fetchedAt: now)
@@ -53,7 +52,8 @@ struct JarvisTodayFixture {
         let json = """
         {"date":"2026-11-02","days":[],"previousDays":[],"summaries":{},
          "todayBudget":{"protein":{"targetGrams":160,"eatenKnownGrams":112,"unknownProteinMeals":0}},
-         "targets":{"proteinGrams":160,"steps":8000,"sleepHours":7}}
+         "targets":{"proteinGrams":160,"steps":8000,"sleepHours":7},
+         "todayBurn":{"restingKcal":1150,"activeKcal":420,"totalKcal":1570}}
         """
         return try? JSONDecoder().decode(JarvisHealthProgress.self, from: Data(json.utf8))
     }

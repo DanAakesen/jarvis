@@ -173,7 +173,8 @@ enum JarvisHealthFixture {
         "summaries":{"weightKg":\(stat(81.7, -0.4)),"bodyFatPercent":\(stat(18.9, -0.3)),
         "fatMassKg":\(stat(15.5, -0.3)),"leanBodyMassKg":\(stat(66.5, 0.1))},
         "todayBudget":{"protein":{"targetGrams":130,"eatenKnownGrams":86,"unknownProteinMeals":0}},
-        "targets":{"proteinGrams":130,"steps":8000,"sleepHours":7.5}}
+        "targets":{"proteinGrams":130,"steps":8000,"sleepHours":7.5},
+        "todayBurn":{"restingKcal":1150,"activeKcal":520,"totalKcal":1670}}
         """
         return decode(json)
     }
@@ -260,8 +261,7 @@ enum JarvisHealthFixture {
             )
             data.dailyActivity = JarvisDailyActivitySnapshot(
                 days: [today: JarvisDailyActivityDay(
-                    activeKilocalories: 520, exerciseMinutes: 34, observedAt: JarvisHealthPreview.now,
-                    restingKilocalories: 1_150
+                    activeKilocalories: 520, exerciseMinutes: 34, observedAt: JarvisHealthPreview.now
                 )],
                 fetchedAt: JarvisHealthPreview.now
             )
