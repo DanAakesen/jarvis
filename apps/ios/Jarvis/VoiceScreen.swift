@@ -125,7 +125,6 @@ struct VoiceScreenView: View {
                         bottomClearance: controlsTopClearance(insets: insets, size: size),
                         position: $previewPosition,
                         pictureAspect: $previewAspect,
-                        // The expanded video's slot is hidden while the keyboard is up.
                         onExpand: {
                             typedFocused = false
                             videoExpanded = true
@@ -138,7 +137,10 @@ struct VoiceScreenView: View {
                 }
                 if showsFullScreenVideo {
                     fullScreenVideoControls
-                        .frame(height: max(0, size.height - controlsTopClearance(insets: insets, size: size)))
+                        .frame(
+                            height: max(0, size.height - controlsTopClearance(insets: insets, size: size)),
+                            alignment: .bottom
+                        )
                         .transition(.opacity)
                 }
                 // Above the preview, which can be dragged over the sheet's place.
@@ -154,6 +156,8 @@ struct VoiceScreenView: View {
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.sharedPhoto != nil)
         }
+        // Resolve the stage separately from the call lifecycle and presentation modifiers on the phone stack.
+        .jarvisTypeBoundary()
         // Behind the stage and footer, and out to the screen's edges. The camera belongs to the call, not to this view.
         .background {
             Group {

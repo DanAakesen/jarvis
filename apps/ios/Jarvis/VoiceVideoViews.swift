@@ -282,14 +282,16 @@ struct VoiceFullScreenVideoControls: View {
         ZStack {
             swipeSurface
             VStack(spacing: VoiceVideoMetrics.chromeGap) {
-                HStack {
-                    liveMark
-                    Spacer(minLength: 0)
-                }
-                .allowsHitTesting(false)
-                status
-                    .fixedSize(horizontal: false, vertical: true)
+                if !isTyping {
+                    HStack {
+                        liveMark
+                        Spacer(minLength: 0)
+                    }
                     .allowsHitTesting(false)
+                    status
+                        .fixedSize(horizontal: false, vertical: true)
+                        .allowsHitTesting(false)
+                }
                 Spacer(minLength: 0)
                 // Large text or a long notice scrolls here, so the camera buttons never leave the screen.
                 ViewThatFits(in: .vertical) {
