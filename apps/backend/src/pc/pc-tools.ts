@@ -47,7 +47,8 @@ const openedWindowMoved = 'The window this request opened is not in front, so Ja
 const startedWindowMoved = 'The window this task started in is not in front, so Jarvis stopped. Check it before continuing.';
 const applicationChanged = 'The foreground Windows application changed. Observe it again before acting.';
 const tabChanged = 'The page this task started on is no longer showing, so Jarvis stopped. Check it before continuing.';
-const unprovenWindow = 'Jarvis cannot tell this window apart from others, so it stopped after one step. Check it before asking for the next one.';
+const unprovenWindow = 'This PC app did not identify the window, so Jarvis stopped before another step. Updating the Jarvis Windows app may help.';
+const unprovenTab = 'Jarvis cannot tell which Chrome tab is in front, so it stopped before another step.';
 const unconfirmedInput = 'The PC did not confirm an input, so it may or may not have happened.';
 const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
 // The PC matches app names loosely, so only the name in its receipt says that this is Codex.
@@ -774,25 +775,29 @@ async function readBrowserTarget(
   tabId: string | undefined,
   signal: AbortSignal,
   logger: PcTimingLogger,
-): Promise<{ id: string; title: string; url: string }> {
+  everyPage = false,
+): Promise<{ id: string; title: string; url: string; alone: boolean }> {
   let offset = 0;
+  let listedAll = false;
+  const matches: { id: string; title: string; url: string; focused: boolean }[] = [];
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   while (offset <= 5000) {
     const result = await pc.execute({ name: 'browser_tabs', arguments: { offset } }, deadline, logger);
     if (!validBrowserTabs(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
-    const tabs = result.tabs as { id: string; title: string; url: string; focused: boolean }[];
-    const target = tabs.find((tab) => tabId === undefined ? tab.focused : tab.id === tabId);
-    if (target) {
-      refuseGmailComputerAccess(target.url, target.title);
-      if (!target.url) throw new ToolRefusal('The current Chrome site cannot be verified.');
-      return target;
-    }
-    if (result.nextOffset === null) break;
+    const tabs = result.tabs as typeof matches;
+    matches.push(...tabs.filter((tab) => tabId === undefined ? tab.focused : tab.id === tabId));
+    listedAll = result.nextOffset === null;
+    if (listedAll || (matches.length > 0 && !everyPage)) break;
     const next = result.nextOffset as number;
     if (next <= offset) throw new ToolFailure(pcUnreadable, mayHaveHappened);
     offset = next;
   }
-  throw new ToolRefusal('The current Chrome target cannot be verified. List the tabs again before acting.');
+  const [target] = matches;
+  if (!target) throw new ToolRefusal('The current Chrome target cannot be verified. List the tabs again before acting.');
+  // Older PC apps mark every tab with the window's title as focused, so any of them may be the one in front.
+  for (const match of matches) refuseGmailComputerAccess(match.url, match.title);
+  if (!target.url) throw new ToolRefusal('The current Chrome site cannot be verified.');
+  return { ...target, alone: listedAll && matches.length === 1 };
 }
 
 async function readWindowsObservation(
@@ -801,7 +806,7 @@ async function readWindowsObservation(
   signal: AbortSignal,
   logger: PcTimingLogger,
   windowId?: string,
-  onChromeTab?: (tabId: string) => void,
+  onChromeTab?: (tabId: string, alone: boolean) => void,
 ): Promise<Record<string, unknown> & { application: string }> {
   const result = await pc.execute(
     { name: source, arguments: windowId ? { windowId } : {} }, signal, logger);
@@ -814,8 +819,9 @@ async function readWindowsObservation(
     if (/^(?:msedge|edge|firefox|brave|opera|vivaldi|iexplore)$/iu.test(application))
       throw new ToolRefusal('Website controls are supported only in Chrome, where the current site can be verified.');
     if (application === 'chrome') {
-      const tab = await readBrowserTarget(pc, undefined, signal, logger);
-      onChromeTab?.(tab.id);
+      // A run that goes on without a window id needs the whole list, to know whether only one tab can be in front.
+      const tab = await readBrowserTarget(pc, undefined, signal, logger, onChromeTab !== undefined && !windowId);
+      onChromeTab?.(tab.id, tab.alone);
     }
     return source === 'window_capture' ? { application } : { ...result, application };
   } finally {
@@ -837,8 +843,8 @@ function guardedPcActBridge(
   sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
 } {
   let observedApplication: string | undefined;
-  let inputSent = false;
-  // The window pc_open named, or else the one in front when this run first looks. Every later read stays on it.
+  let sent: { evidence: string | undefined } | undefined;
+  // The window pc_open named, or else the first one in front that has an id before anything is sent.
   let windowId = target?.windowId;
   let movedMessage = moved;
   const activeWindow = async (signal: AbortSignal) => {
@@ -855,10 +861,12 @@ function guardedPcActBridge(
   };
   let startTab: string | undefined;
   let tab: string | undefined;
+  let loneTab: string | undefined;
   const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) =>
-    readWindowsObservation(pc, source, signal, logger, windowId, (id) => {
+    readWindowsObservation(pc, source, signal, logger, windowId, (id, alone) => {
       tab = id;
       startTab ??= id;
+      loneTab = alone ? id : undefined;
     }).catch(refuseMoved);
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
@@ -869,12 +877,16 @@ function guardedPcActBridge(
     if (tab !== startTab) throw new ToolRefusal(tabChanged);
   };
   const sendInput = async (command: PcCommand, signal: AbortSignal) => {
-    // Without a window id nothing proves a second input would reach the same window.
-    if (!windowId && inputSent) throw new ToolRefusal(unprovenWindow);
+    // The PC ties each input to the window of its snapshot. A further one also needs proof that it is the same
+    // target as before: the window's id, or else the one Chrome tab that can be in front.
+    const inChrome = observedApplication === 'chrome';
+    const evidence = windowId ?? (inChrome ? loneTab : undefined);
+    if (sent && (!evidence || evidence !== sent.evidence))
+      throw new ToolRefusal(inChrome ? unprovenTab : unprovenWindow);
     signal.throwIfAborted();
     try {
       const result = await pc.execute(command, signal, logger);
-      if (result.acted === true) inputSent = true;
+      if (result.acted === true) sent ??= { evidence };
       return result;
     } catch (error) {
       if (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown)) throw error;
@@ -889,17 +901,22 @@ function guardedPcActBridge(
     captureWindow: (signal) => pc.execute(
       { name: 'window_capture', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
     observe: async (signal) => {
-      if (!windowId && !observedApplication) {
+      const unbound = !windowId;
+      // A window without a title has no id yet, so ask again for as long as nothing has been sent.
+      if (unbound && !sent) {
         const front = await activeWindow(signal);
         if (isWindowId(front.windowId)) {
           windowId = front.windowId;
           movedMessage = startedWindowMoved;
         }
       }
-      const result = await read('uia_snapshot', signal);
+      let result = await read('uia_snapshot', signal);
+      // A tab switch keeps the same window, so retake the snapshot to have the tab read on both sides of it.
+      if (result.application === 'chrome') result = await read('uia_snapshot', signal);
       // An owned dialog keeps a pinned window in front; without an id only the application can be held.
-      if (!windowId && observedApplication && result.application !== observedApplication)
+      if (unbound && observedApplication && result.application !== observedApplication)
         throw new ToolRefusal(applicationChanged);
+      if (result.application === 'chrome' && tab !== startTab) throw new ToolRefusal(tabChanged);
       observedApplication = result.application;
       return result;
     },

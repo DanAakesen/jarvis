@@ -615,6 +615,8 @@ describe('a pc_act run keeps to the window it started in', () => {
     await reply('active_window', { title: 'Notes', windowId });
     await reply('uia_snapshot', field('chrome'));
     await reply('browser_tabs', tabs('tab-1'));
+    await reply('uia_snapshot', field('chrome'));
+    await reply('browser_tabs', tabs('tab-1'));
     await reply('active_window', { title: 'Notes', windowId });
     await reply('browser_tabs', tabs('tab-1'));
     await reply('window_capture', { ...capture(), application: 'chrome' });
@@ -624,7 +626,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it.each([
-    ['the same app', 'Notepad', ['window_capture'], 'cannot tell this window apart'],
+    ['the same app', 'Notepad', ['window_capture'], 'did not identify the window'],
     ['another app', 'Calculator', [], 'application changed'],
   ])('sends one input only when the PC names no window, then shows %s', async (_case, application, recheck, message) => {
     const { acting, reply, inputs } = start();
@@ -636,6 +638,108 @@ describe('a pc_act run keeps to the window it started in', () => {
     for (const command of recheck) await reply(command, capture());
     expect(await acting).toMatchObject({ outcomeUnknown: true, message: expect.stringContaining(message) });
     expect(inputs()).toHaveLength(1);
+  });
+
+  /** A PC that answers from what is in front now, for runs where the order of reads does not matter. */
+  function scripted(...operations: ('click' | 'wait' | 'done')[]) {
+    const front = { application: 'Notepad', windowId: undefined as string | undefined, tabs: ['tab-1'] };
+    const after: { snapshot?: () => void; input?: () => void; wait?: () => void } = {};
+    const planned: string[] = [];
+    let inputs = 0;
+    const channel = new DesktopPcChannel();
+    const session = randomUUID();
+    const answer = (command: string, offset = 0): Record<string, unknown> => {
+      if (command === 'active_window') return { title: 'Notes', ...(front.windowId ? { windowId: front.windowId } : {}) };
+      if (command === 'browser_tabs') {
+        return {
+          tabs: [{ id: front.tabs[offset], title: 'Notes', url: 'https://example.com/', focused: true }],
+          nextOffset: offset + 1 < front.tabs.length ? offset + 1 : null,
+        };
+      }
+      if (command === 'window_capture') return { ...capture(), application: front.application };
+      if (command === 'uia_snapshot') {
+        const snapshot = {
+          ...field(front.application), elements: [{ index: 0, role: 'edit', name: `Note on ${front.tabs[0]}` }],
+        };
+        after.snapshot?.();
+        return snapshot;
+      }
+      inputs += 1;
+      after.input?.();
+      return { acted: true, action: 'click' };
+    };
+    channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-command') return true;
+      const { id, command, arguments: args } = frame.data as { id: string; command: string; arguments: { offset?: number } };
+      queueMicrotask(() => channel.receipt('owner', session, id, { type: 'result', result: answer(command, args.offset) }));
+      return true;
+    });
+    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['windows', 'chrome'] });
+    const decide = async ({ snapshot }: { snapshot: { elements: { name: string }[] } }) => {
+      planned.push(snapshot.elements[0]!.name);
+      const operation = operations.shift();
+      if (operation === 'wait') after.wait?.();
+      return { operation, confidence: 1, ...(operation === 'click' ? { targetIndex: 0 } : {}) };
+    };
+    const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never });
+    const run = () => withConfirmationTurn('301', () => tools.find((entry) => entry.name === 'pc_act')!
+      .execute({ goal: 'Click the note' }, request, live()) as Promise<unknown>);
+    return { front, after, planned, run, inputs: () => inputs };
+  }
+
+  it('keeps going in Chrome without a window id while only one tab can be the one in front', async () => {
+    const pc = scripted('click', 'click', 'done');
+    pc.front.application = 'chrome';
+
+    expect(await pc.run()).toMatchObject({ status: 'completed' });
+    expect(pc.inputs()).toBe(2);
+  });
+
+  it('sends one input in Chrome when another tab could be the one in front', async () => {
+    const pc = scripted('click', 'click', 'done');
+    Object.assign(pc.front, { application: 'chrome', tabs: ['tab-1', 'tab-2'] });
+
+    expect(await rejection(pc.run())).toMatchObject({
+      outcomeUnknown: true, message: expect.stringContaining('which Chrome tab is in front'),
+    });
+    expect(pc.inputs()).toBe(1);
+  });
+
+  it.each(['with', 'without'])('reports nothing done from a tab that took the front, %s a window id', async (identity) => {
+    const pc = scripted('click', 'done');
+    Object.assign(pc.front, { application: 'chrome', windowId: identity === 'with' ? randomUUID() : undefined });
+    pc.after.input = () => { pc.front.tabs = ['tab-2']; };
+
+    // The press may itself have changed the tab, so the receipt is unverified rather than failed.
+    expect(await rejection(pc.run())).toMatchObject({
+      outcomeUnknown: true, message: expect.stringContaining('no longer showing'),
+    });
+    expect(pc.planned).toEqual(['Note on tab-1']);
+  });
+
+  it('plans from the page of the tab it holds when the tab changes during the first look', async () => {
+    const pc = scripted('done');
+    Object.assign(pc.front, { application: 'chrome', windowId: randomUUID() });
+    pc.after.snapshot = () => { pc.front.tabs = ['tab-2']; pc.after.snapshot = undefined; };
+
+    await pc.run();
+    expect(pc.planned).toEqual(['Note on tab-2']);
+  });
+
+  it('holds a window that gets its id before anything was sent', async () => {
+    const pc = scripted('wait', 'click', 'click', 'done');
+    pc.after.wait = () => { pc.front.windowId = randomUUID(); };
+
+    expect(await pc.run()).toMatchObject({ status: 'completed' });
+    expect(pc.inputs()).toBe(2);
+  });
+
+  it('does not move to another app that gets a window id before anything was sent', async () => {
+    const pc = scripted('wait', 'click', 'done');
+    pc.after.wait = () => { Object.assign(pc.front, { application: 'Calculator', windowId: randomUUID() }); };
+
+    expect(await rejection(pc.run())).toMatchObject({ message: expect.stringContaining('application changed') });
+    expect(pc.inputs()).toBe(0);
   });
 
   it('cannot say nothing happened when Stop cuts off the first press before its receipt', async () => {
