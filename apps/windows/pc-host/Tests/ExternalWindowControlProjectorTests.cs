@@ -566,7 +566,8 @@ public sealed class ExternalWindowControlProjectorTests
             UiAutomationAction action,
             string? value,
             WindowIdentity target,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action? stillTargeted = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             Target = target;

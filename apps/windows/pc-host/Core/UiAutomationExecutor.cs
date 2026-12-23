@@ -45,13 +45,15 @@ public interface IUiAutomationProvider
 {
     UiAutomationView? Observe(CancellationToken cancellationToken);
 
-    // Acts only while the target window is still in front.
+    // Acts only while the target window is still in front. stillTargeted runs right before the effect and throws
+    // when the window no longer shows what was named.
     void Act(
         UiAutomationControl control,
         UiAutomationAction action,
         string? value,
         WindowIdentity target,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null);
 }
 
 internal enum UiAutomationFreshness
@@ -221,7 +223,8 @@ public sealed class UiAutomationExecutor
         UiAutomationAction action,
         string? value,
         bool confirmed,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
@@ -250,7 +253,7 @@ public sealed class UiAutomationExecutor
             return false;
 
         cancellationToken.ThrowIfCancellationRequested();
-        _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken);
+        _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken, stillTargeted);
         _snapshot = null;
         return true;
     }

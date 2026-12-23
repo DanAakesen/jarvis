@@ -36,7 +36,8 @@ public sealed record WindowCaptureResult(
 public interface IWindowCaptureProvider
 {
     WindowCaptureFrame? Capture(CancellationToken cancellationToken);
-    void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken);
+    void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken,
+        Action? stillTargeted = null);
 }
 
 // What point input reads and moves on the desktop right before it is sent.
@@ -92,7 +93,8 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         int x,
         int y,
         WindowPointAction action,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
@@ -105,7 +107,7 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             throw new WindowCaptureRefusedException("not_allowed");
 
         _snapshot = null;
-        provider.ActAt(snapshot.Frame, x, y, action, cancellationToken);
+        provider.ActAt(snapshot.Frame, x, y, action, cancellationToken, stillTargeted);
     }
 
     // The sensitive-field check is slow, so focus and the window are read after it, right before the input.
@@ -131,7 +133,8 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         Func<bool> sensitive,
         IPointDesktop desktop,
         Action send,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
     {
         var point = ScreenPoint(frame, x, y, sensitive,
             () => desktop.Foreground, desktop.Identify, desktop.Bounds);
@@ -140,6 +143,7 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         // Hovering can itself raise another window, and Dan can stop the command while the pointer moves.
         var target = RequireInPlace(frame, () => desktop.Foreground, desktop.Identify, desktop.Bounds);
         RequireUnderPointer(target, point, desktop);
+        stillTargeted?.Invoke();
         cancellationToken.ThrowIfCancellationRequested();
         send();
     }

@@ -24,7 +24,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private static readonly TimeSpan EditorSettle = TimeSpan.FromMilliseconds(1500);
     private static readonly HashSet<string> Browsers =
         new(["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"], StringComparer.OrdinalIgnoreCase);
-    private readonly UiAutomationExecutor _uiAutomation = new(new WindowsUiAutomationProvider());
+    private readonly UiAutomationExecutor _uiAutomation;
     private readonly WindowCaptureExecutor _windowCapture;
     private readonly KeyboardExecutor _keyboard;
     private readonly Control? _clipboardDispatcher;
@@ -42,10 +42,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     }
 
     internal WindowsCommandExecutor(KeyboardExecutor? keyboard, Control? clipboardDispatcher, IWindowSystem? windows,
-        Func<IReadOnlyList<InstalledApp>>? installedApps = null)
+        Func<IReadOnlyList<InstalledApp>>? installedApps = null, IUiAutomationProvider? uiAutomation = null,
+        IWindowCaptureProvider? capture = null)
     {
         _installedApps = installedApps ?? FindInstalledApps;
-        _windowCapture = new WindowCaptureExecutor(this);
+        _uiAutomation = new UiAutomationExecutor(uiAutomation ?? new WindowsUiAutomationProvider());
+        _windowCapture = new WindowCaptureExecutor(capture ?? this);
         _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider());
         _clipboardDispatcher = clipboardDispatcher;
         _windows = windows ?? this;
@@ -237,7 +239,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         int x,
         int y,
         WindowPointAction action,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var inputs = action switch
@@ -257,7 +260,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                     _ = SendInput(1, [MouseInputEvent(0, 0x0004)], Marshal.SizeOf<NativeInput>());
                 if (sent != inputs.Length) throw new WindowCaptureRefusedException("failed");
             },
-            cancellationToken);
+            cancellationToken,
+            stillTargeted);
     }
 
     private object ActOnPoint(string command, JsonElement arguments, CancellationToken cancellationToken)
@@ -279,7 +283,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             arguments.GetProperty("x").GetInt32(),
             arguments.GetProperty("y").GetInt32(),
             action,
-            cancellationToken);
+            cancellationToken,
+            () => RequireStillNamed(_capturedWindow));
         var actionName = action switch
         {
             WindowPointAction.Click => "click",
@@ -294,12 +299,18 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private object ActOnUiAutomation(JsonElement arguments, CancellationToken cancellationToken)
     {
         RequireStillNamed(_observedWindow);
+        // Asked again right before the input: the sensitive-field check takes long enough for a tab switch.
+        void StillNamed() => RequireStillNamed(_observedWindow);
         var actionName = arguments.GetProperty("action").GetString()!;
         if (actionName is "keys" or "type_focused")
         {
             var window = _uiAutomation.EnsureCurrentWindow(
                 arguments.GetProperty("snapshotId").GetString()!, cancellationToken);
-            return _keyboard.Execute(actionName, arguments, window, cancellationToken);
+            return _keyboard.Execute(actionName, arguments, window, cancellationToken, () =>
+            {
+                StillNamed();
+                return true;
+            });
         }
         var action = actionName switch
         {
@@ -316,7 +327,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             action == UiAutomationAction.Type ? arguments.GetProperty("text").GetString() : null,
             (action is UiAutomationAction.Click or UiAutomationAction.Type) &&
                 arguments.GetProperty("confirmed").GetBoolean(),
-            cancellationToken);
+            cancellationToken,
+            StillNamed);
         return acted
             ? new { acted = true, action = actionName }
             : new
@@ -422,6 +434,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 !other.Equals(path, StringComparison.OrdinalIgnoreCase))
             .Select(other => InstalledAppMatcher.Normalize(Path.GetFileNameWithoutExtension(other)))
             .ToHashSet(StringComparer.Ordinal);
+        // Shortcuts can also start the very same program with other arguments, such as "Command Prompt" and
+        // "Developer Command Prompt for VS 2022". Then only a title naming the app shows that a window is its.
+        // Browsers and Explorer give their windows other titles and are told apart elsewhere or not at all.
+        var sameProgram = path is not null && executable is not ("" or "explorer") &&
+            !Browsers.Contains(Engine(executable)) &&
+            (installed ?? []).Any(other => !other.IsPackaged &&
+                (other.ExecutablePath ?? other.Target).Equals(path, StringComparison.OrdinalIgnoreCase) &&
+                InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(other.Name)) != wanted);
         // A window carrying another installed app's id is that app's, whatever its process is called. A browser's
         // ids do not count: a profile is still that browser, and its web apps are left out below.
         var others = (installed ?? [])
@@ -440,6 +460,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             return process.Length > 0 && !others.Contains(window.AppId) &&
                 !IsAnotherBrowserApp(process, window.AppId) &&
                 (!shared.Contains(process) || window.ImagePath.Equals(path, StringComparison.OrdinalIgnoreCase)) &&
+                (!sameProgram || process != executable || TitleNames(window.Title, wanted)) &&
                 (process == executable ||
                     !window.AppId.Contains('!') && InstalledAppMatcher.IsProcessOf(process, wanted));
         }
@@ -453,6 +474,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
         return window => Own(window) || Hosted(window);
     }
+
+    // Whether the title, or a part of it, is this app's name, as in "Administrator: Command Prompt - ping".
+    private static bool TitleNames(string title, string wanted) => title
+        .Split([" - ", " – ", " — ", " | ", ": "], StringSplitOptions.None)
+        .Append(title)
+        .Any(part => InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(part)) == wanted);
 
     // A browser's web apps ("Chrome._crx_…") and other channels ("ChromeBeta") share its process but are not it.
     // Its profiles ("Chrome.UserData.Profile1") are.
@@ -650,14 +677,19 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         // left alone. Only a name no installed app has goes by the process. A title alone never does.
         var installed = _installedApps();
         static string Key(string name) => InstalledAppMatcher.Expand(InstalledAppMatcher.Normalize(name));
-        var named = installed.Where(candidate => Key(candidate.Name) == wanted).ToArray();
+        // "Codex" closes only what opening it would open: its command line and shortcuts of that name are not it.
+        var codex = InstalledAppMatcher.IsCodexRequest(app);
+        InstalledApp[] named = codex
+            ? [.. InstalledAppMatcher.FindBestMatches(app, installed)]
+            : [.. installed.Where(candidate => Key(candidate.Name) == wanted)];
         if (named.Length == 0)
         {
+            if (codex) throw new CommandRefusedException("not_found");
             // Without its qualifier a name means an app only while a single installed app fits it.
-            named = installed.Where(candidate => Key(BaseName(candidate)) == wanted).ToArray();
-            if (named.DistinctBy(candidate => Key(candidate.Name)).Count() > 1)
-                throw new CommandRefusedException("not_allowed");
+            named = [.. installed.Where(candidate => Key(BaseName(candidate)) == wanted)];
         }
+        if (named.DistinctBy(candidate => Key(candidate.Name)).Count() > 1)
+            throw new CommandRefusedException("not_allowed");
         var owners = named.Select(candidate => WindowsOf(candidate, installed)).ToArray();
         var targets = open.Where(window =>
         {

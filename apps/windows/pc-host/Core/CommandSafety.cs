@@ -46,11 +46,13 @@ public static class InputGuard
         Func<IntPtr> foreground,
         Func<IntPtr, WindowIdentity?> identify,
         Action effect,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
     {
         if (target.Handle == IntPtr.Zero || !target.IsVerifiable || foreground() != target.Handle ||
             identify(target.Handle) != target)
             throw new UiAutomationRefusedException("stale");
+        stillTargeted?.Invoke();
         cancellationToken.ThrowIfCancellationRequested();
         effect();
     }

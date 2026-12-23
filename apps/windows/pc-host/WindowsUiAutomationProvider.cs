@@ -81,7 +81,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         UiAutomationAction action,
         string? value,
         WindowIdentity target,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? stillTargeted = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (control.NativeElement is not AutomationElement element)
@@ -119,7 +120,8 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
                 throw new CommandRefusedException("not_allowed");
         }
         // Finding the pattern calls into the app, so the window and the cancellation are checked after it.
-        InputGuard.Run(target, GetForegroundWindow, WindowsCommandExecutor.Identify, effect, cancellationToken);
+        InputGuard.Run(target, GetForegroundWindow, WindowsCommandExecutor.Identify, effect, cancellationToken,
+            stillTargeted);
     }
 
     private void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)

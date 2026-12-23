@@ -513,18 +513,18 @@ public sealed class WindowSwitcherTests
     {
         InstalledApp[] installed =
         [
-            new("Codex", "OpenAI.Codex_x!App", true),
-            new("Codex (Beta)", "OpenAI.CodexBeta_x!App", true),
+            new("Codex", CodexId, true),
+            new("Codex (Beta)", "OpenAI.CodexBeta_2p2nqsd0c76g0!App", true),
         ];
         _desktop.Add(2, "Codex", "mycodex", appId: "Other_y!App");
         _desktop.Add(3, "Codex", "codex", appId: "Other_y!App");
-        _desktop.Add(4, "Codex", "codex", appId: "OpenAI.CodexBeta_x!App");
+        _desktop.Add(4, "Codex", "codex", appId: "OpenAI.CodexBeta_2p2nqsd0c76g0!App");
 
         Assert.Equal("not_found",
             (await Assert.ThrowsAsync<CommandRefusedException>(() => Close("Codex", installed: installed))).Code);
         Assert.Empty(_desktop.CloseRequests);
 
-        var codex = _desktop.Add(5, "New chat", "chatgpt", appId: "OpenAI.Codex_x!App");
+        var codex = _desktop.Add(5, "New chat", "chatgpt", appId: CodexId);
         Assert.Equal("""{"closing":true,"windows":1}""", await Close("Codex", installed: installed));
         Assert.Equal([codex], _desktop.CloseRequests);
     }
@@ -643,18 +643,18 @@ public sealed class WindowSwitcherTests
     [Fact]
     public async Task CloseApp_TakesANameWithoutItsQualifierOnlyWhileOneInstalledAppFitsIt()
     {
-        InstalledApp beta = new("Codex (Beta)", "OpenAI.CodexBeta_x!App", true);
-        InstalledApp preview = new("Codex (Preview)", "OpenAI.CodexPreview_x!App", true);
-        var betaWindow = _desktop.Add(2, "Codex", "codex", appId: beta.Target);
-        _desktop.Add(3, "Codex", "codex", appId: preview.Target);
+        InstalledApp beta = new("Studio (Beta)", "Contoso.StudioBeta_x!App", true);
+        InstalledApp preview = new("Studio (Preview)", "Contoso.StudioPreview_x!App", true);
+        var betaWindow = _desktop.Add(2, "Studio", "studio", appId: beta.Target);
+        _desktop.Add(3, "Studio", "studio", appId: preview.Target);
 
         Assert.Equal("not_allowed", (await Assert.ThrowsAsync<CommandRefusedException>(
-            () => Close("Codex", installed: [beta, preview]))).Code);
+            () => Close("Studio", installed: [beta, preview]))).Code);
         Assert.Empty(_desktop.CloseRequests);
 
         // Listed twice, it is still one app.
         foreach (var (name, installed) in new (string, InstalledApp[])[]
-            { ("Codex", [beta, beta]), ("Codex (Beta)", [beta, preview]) })
+            { ("Studio", [beta, beta]), ("Studio (Beta)", [beta, preview]) })
         {
             _desktop.CloseRequests.Clear();
             Assert.Equal("""{"closing":true,"windows":1}""", await Close(name, installed: installed));
@@ -665,12 +665,12 @@ public sealed class WindowSwitcherTests
     [Fact]
     public async Task CloseApp_LeavesAWindowThatCarriesAnotherInstalledAppsId()
     {
-        InstalledApp stable = new("Codex", "Codex.lnk", ExecutablePath: @"C:\Codex\Codex.exe");
-        InstalledApp beta = new("Codex (Beta)", "OpenAI.CodexBeta_x!App", true);
-        var own = _desktop.Add(2, "Codex", "codex");
-        _desktop.Add(3, "Codex", "codex", appId: beta.Target);
+        InstalledApp stable = new("Studio", "Studio.lnk", ExecutablePath: @"C:\Studio\Studio.exe");
+        InstalledApp beta = new("Studio (Beta)", "Contoso.StudioBeta_x!App", true);
+        var own = _desktop.Add(2, "Studio", "studio");
+        _desktop.Add(3, "Studio", "studio", appId: beta.Target);
 
-        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Codex", installed: [stable, beta]));
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close("Studio", installed: [stable, beta]));
         Assert.Equal([own], _desktop.CloseRequests);
     }
 
@@ -1282,6 +1282,138 @@ public sealed class WindowSwitcherTests
         Assert.Equal("failed", Assert.Throws<CommandRefusedException>(() => Json("a", false, false)).Code);
         Assert.Equal("""{"opened":true,"app":"Notepad","foreground":false,"windowId":"a"}""", Json("a", false, true));
         Assert.Equal("""{"opened":true,"app":"Notepad","foreground":false}""", Json(null, false, true));
+    }
+
+    [Theory]
+    [InlineData("type_focused")]
+    [InlineData("keys")]
+    [InlineData("type")]
+    [InlineData("click_point")]
+    public async Task Input_IsRefusedWhenTheDocumentChangesDuringTheLastChecks(string action)
+    {
+        const string path = @"C:\Repo\jarvis\README.md";
+        const string title = path + " - jarvis - Visual Studio Code";
+        var editor = _desktop.Add(7, title, "code", processId: 70);
+        _desktop.Foreground = editor;
+        var sent = 0;
+        var duringChecks = () => { };
+        var input = new SyntheticInput(_desktop, () => { duringChecks(); return false; }, () => sent++);
+        var executor = new WindowsCommandExecutor(
+            new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+                handle => _desktop.Describe(handle)?.Identity, input.Sensitive,
+                events => { sent++; return (uint)events.Length; })),
+            null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), CancellationToken.None));
+
+        var (opened, _) = await OpenInEditor(path, () => { }, switcher: executor.Switcher);
+        var windowId = JsonDocument.Parse(opened).RootElement.GetProperty("windowId").GetString()!;
+        async Task Act()
+        {
+            var observed = await Run(action == "click_point" ? "window_capture" : "uia_snapshot", new { windowId });
+            var snapshotId = observed.GetProperty("SnapshotId").GetString()!;
+            _ = action switch
+            {
+                "click_point" => await Run(action, new { snapshotId, x = 10, y = 20, confirmed = false }),
+                "keys" => await Run("uia_act", new
+                    { snapshotId, action, keys = new[] { "Enter" }, closeIntent = false, confirmed = false }),
+                "type" => await Run("uia_act",
+                    new { snapshotId, action, elementIndex = 0, text = "hi", confirmed = false }),
+                _ => await Run("uia_act", new { snapshotId, action, text = "hi" }),
+            };
+        }
+
+        await Act();
+        Assert.Equal(1, sent);
+
+        // Another tab comes to the front of the same window while the slow checks run.
+        duringChecks = () => _desktop.Rename(editor, @"C:\Repo\jarvis\secrets.md - jarvis - Visual Studio Code");
+        Assert.Equal("stale", (await Assert.ThrowsAsync<CommandRefusedException>(Act)).Code);
+        Assert.Equal(1, sent);
+    }
+
+    // One control and one picture of the editor; the input runs through the same guards as the real providers.
+    private sealed class SyntheticInput(FakeDesktop desktop, Func<bool> sensitive, Action send)
+        : IUiAutomationProvider, IWindowCaptureProvider
+    {
+        private static readonly WindowIdentity Editor = new(7, 70, 1);
+        private readonly FakePointDesktop _pointer = new();
+
+        public Func<bool> Sensitive => sensitive;
+
+        public UiAutomationView? Observe(CancellationToken cancellationToken) => new("code", "7",
+            [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Editor);
+
+        public void Act(UiAutomationControl control, UiAutomationAction action, string? value,
+            WindowIdentity target, CancellationToken cancellationToken, Action? stillTargeted = null)
+        {
+            // Stands for the time the app takes to hand out the control.
+            _ = sensitive();
+            InputGuard.Run(target, () => desktop.Foreground, handle => desktop.Describe(handle)?.Identity, send,
+                cancellationToken, stillTargeted);
+        }
+
+        public WindowCaptureFrame? Capture(CancellationToken cancellationToken) => new(
+            "code", "7", 100, 200, 800, 600, 400, 300, [137, 80, 78, 71, 13, 10, 26, 10], Editor);
+
+        public void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action,
+            CancellationToken cancellationToken, Action? stillTargeted = null) => WindowCaptureExecutor.SendAt(
+            frame, x, y, sensitive, _pointer, send, cancellationToken, stillTargeted);
+    }
+
+    [Fact]
+    public async Task CloseApp_ForCodex_TakesOnlyWhatOpeningWouldTake()
+    {
+        // The Codex command line in terminals titled Codex, and a shortcut of that name that starts one.
+        _desktop.Add(2, "Codex", "codex", path: @"C:\tools\codex.exe");
+        _desktop.Add(3, "Codex", "cmd", path: @"C:\Windows\System32\cmd.exe");
+        InstalledApp terminal = new("Codex", "Codex.lnk", ExecutablePath: @"C:\Windows\System32\cmd.exe");
+        string[] names = ["Codex", "OpenAI Codex", "Codex app"];
+        foreach (var installed in new InstalledApp[][] { [], [terminal] })
+            foreach (var name in names)
+                Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+                    () => Close(name, installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var codex = _desktop.Add(4, "ChatGPT", "chatgpt", appId: CodexId);
+        foreach (var name in names)
+        {
+            _desktop.CloseRequests.Clear();
+            Assert.Equal("""{"closing":true,"windows":1}""",
+                await Close(name, installed: [terminal, new("Codex", CodexId, true)]));
+            Assert.Equal([codex], _desktop.CloseRequests);
+        }
+    }
+
+    [Fact]
+    public async Task ShortcutsSharingOneExecutable_AreToldApartByTheTitleForOpeningAndClosing()
+    {
+        const string cmd = @"C:\Windows\System32\cmd.exe";
+        InstalledApp prompt = new("Command Prompt", "Command Prompt.lnk", ExecutablePath: cmd);
+        InstalledApp developer = new("Developer Command Prompt for VS 2022", "Developer.lnk", ExecutablePath: cmd);
+        InstalledApp[] installed = [prompt, developer];
+        var other = _desktop.Add(2, developer.Name, "cmd", path: cmd);
+
+        // Neither the other shortcut's window nor one that says nothing is switched to or closed.
+        Assert.Equal(default, await OpenApp(prompt, () => { }, installed));
+        Assert.Empty(_desktop.Activations);
+        var unnamed = _desktop.Add(3, cmd, "cmd", path: cmd);
+        Assert.Equal("not_found", (await Assert.ThrowsAsync<CommandRefusedException>(
+            () => Close(prompt.Name, installed: installed))).Code);
+        Assert.Empty(_desktop.CloseRequests);
+
+        var own = _desktop.Add(4, "Administrator: Command Prompt", "cmd", path: cmd);
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close(prompt.Name, installed: installed));
+        Assert.Equal([own], _desktop.CloseRequests);
+        _desktop.CloseRequests.Clear();
+        Assert.Equal("""{"closing":true,"windows":1}""", await Close(developer.Name, installed: installed));
+        Assert.Equal([other], _desktop.CloseRequests);
+
+        // With one shortcut for the executable, all its windows are that app's.
+        _desktop.CloseRequests.Clear();
+        Assert.Equal("""{"closing":true,"windows":3}""", await Close(prompt.Name, installed: [prompt]));
+        Assert.Equal([other, unnamed, own], _desktop.CloseRequests);
     }
 
     private static DesktopWindow? TopMost(IReadOnlyList<DesktopWindow> windows) => windows.FirstOrDefault();

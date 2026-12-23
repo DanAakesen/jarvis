@@ -24,6 +24,13 @@ public static class InstalledAppMatcher
 
     public static bool IsCodexPackage(string target) => CodexPackages.Contains(target);
 
+    // "Codex" means the desktop app alone, however Dan words it.
+    public static bool IsCodexRequest(string requestedName) => RequestWords(requestedName)
+        .Except(["the", "openai", "desktop", "app", "beta", "preview"]).SequenceEqual(["codex"]);
+
+    private static string[] RequestWords(string requestedName) =>
+        Words(requestedName.ToLowerInvariant()).Where(word => word.Length > 0).ToArray();
+
     public static IReadOnlyList<InstalledApp> FindBestMatches(string requestedName, IEnumerable<InstalledApp> apps)
     {
         if (Normalize(requestedName).Length == 0) return [];
@@ -33,11 +40,10 @@ public static class InstalledAppMatcher
 
         // "Codex" means the desktop app alone: "Code", "Codex CLI" or a shortcut of the same name never stands
         // in for it. The backend trusts an opened app's name, so no request may return another app under it.
-        var words = Words(requestedName.ToLowerInvariant()).Where(word => word.Length > 0).ToArray();
-        var codex = words.Except(["the", "openai", "desktop", "app", "beta", "preview"]).SequenceEqual(["codex"]);
+        var codex = IsCodexRequest(requestedName);
         if (codex)
         {
-            var channels = words.Intersect(["beta", "preview"]).ToArray();
+            var channels = RequestWords(requestedName).Intersect(["beta", "preview"]).ToArray();
             qualifiers.AddRange(channels);
             requestedName = string.Join(' ', ["codex", .. channels]);
         }
