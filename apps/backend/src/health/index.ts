@@ -44,7 +44,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
     ...(savedNutrition ? [healthSavedFoodTool(savedNutrition)] : []),
     ...(nutritionTargets ? [healthNutritionTargetsTool(nutritionTargets)] : []),
     ...(nutritionTargets && nutritionSuggestions ? [healthNutritionSuggestTool(nutritionTargets, nutritionSuggestions)] : []),
-    ...(data.health && data.nutrition && data.coach ? healthSourceTools(data, data.nutrition, data.coach) : []),
+    ...(data.health && data.nutrition && data.coach ? healthSourceTools(data, data.nutrition, data.coach, Date.now, nutritionTargets) : []),
   ] : [];
   return [{
     id: healthModuleId,

@@ -39,6 +39,10 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   owner key and needs no coach profile, so it can be set on first use. An older
   coach profile value counts until the first save, and saving never changes the
   profile. Settings, Chat and progress read this one value; it cannot be cleared.
+- `health_coach_status` returns `settingsGoals` (resting burn, deficit, protein,
+  steps, sleep, gym, runs) instead of the coach profile's older copies. A Chat
+  change to steps, gym, runs or sleep writes the Settings value; protein and
+  deficit change through `health_nutrition_targets`.
 - `GET /health/progress` and `/health/progress/weekly` are owner-only reads of
   [`progress/`](progress/model.ts): one SQL batch per selected period, the
   nutrition budget rule and the workout matcher that monthly training history
