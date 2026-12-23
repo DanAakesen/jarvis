@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { coreModule } from '../../../core/index.js';
 import { ToolFailure } from '../../../core/tool-registry.js';
@@ -121,6 +121,26 @@ describe('a PC that stops answering', () => {
     left.abort();
     expect(await gone).not.toBeInstanceOf(ToolFailure);
     await bridge.pc.close();
+  });
+});
+
+describe('a turn that stops while the PC is working', () => {
+  it('cancels the running command through the real PI door', async () => {
+    const { pc } = pcWorldOf(world.context);
+    const turn = world.client.openTurn();
+    await world.client.find(turn, 'open an app on my PC');
+    world.context.down.add('pc-silent');
+    try {
+      const sent = pc.commands.length;
+      const cancelled = pc.cancelled.length;
+      const call = world.client.call(turn, 'pc_open', { target: 'app', value: 'Spotify' });
+      await vi.waitFor(() => expect(pc.commands.length).toBeGreaterThan(sent));
+      turn.close();
+      await vi.waitFor(() => expect(pc.cancelled.length).toBeGreaterThan(cancelled), { timeout: 2_000 });
+      await call;
+    } finally {
+      world.context.down.delete('pc-silent');
+    }
   });
 });
 

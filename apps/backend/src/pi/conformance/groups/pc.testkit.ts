@@ -25,6 +25,7 @@ import {
  *   pc          Jarvis is not open on the PC                 pc-drops    the app disconnects mid-command
  *   pc-failing  it answers its generic "failed" error        pc-garbled  it answers something unreadable
  *   pc-inconsistent  it answers another tab or action than asked   pc-chrome  Chrome automation is off in the app's settings
+ *   pc-silent   it takes a command and never answers
  * Models (Jev's planners, the text and vision deployments) are deterministic fakes (pc-stubs.testkit.ts).
  */
 

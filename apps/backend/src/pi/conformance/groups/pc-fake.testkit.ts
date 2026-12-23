@@ -139,7 +139,7 @@ export class FakePc {
   sync(down: ReadonlySet<string>): void {
     if (down.has('pc')) { this.detach(); return; }
     this.mode = down.has('pc-drops') ? 'drops' : down.has('pc-failing') ? 'failing' : down.has('pc-garbled') ? 'garbled'
-      : down.has('pc-inconsistent') ? 'inconsistent' : 'healthy';
+      : down.has('pc-inconsistent') ? 'inconsistent' : down.has('pc-silent') ? 'silent' : 'healthy';
     this.chromeOff = down.has('pc-chrome');
     if (!this.attached) this.attach();
   }

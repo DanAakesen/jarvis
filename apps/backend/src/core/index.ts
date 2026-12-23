@@ -37,6 +37,7 @@ import {
   isWindowsActionsBlockedForMessage,
   isWindowsScopeUnboundForMessage,
   sharedVoiceTab,
+  toolCancel,
   windowsActionsBlockedToolRefusal,
   windowsActionsBlockedTurn,
   windowsOriginForMessage,
@@ -351,6 +352,9 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
+        const cancel = toolCancel.getStore();
+        if (cancel?.aborted) controller.abort();
+        else cancel?.addEventListener('abort', abortOnRequest, { once: true });
         const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
         const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
           request.headers['x-jarvis-voice-surface'] === 'carplay';
@@ -481,6 +485,7 @@ export const coreModule: BackendModule = {
           phoneVisual = await presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined) ?? undefined;
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);
+          cancel?.removeEventListener('abort', abortOnRequest);
         }
         if (validMessageId) {
           const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&

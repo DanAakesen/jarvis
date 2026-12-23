@@ -98,6 +98,14 @@ export function assertImplicitWindowsTargetAllowed(ownerId: string): void {
   }
 }
 export const windowsTurn = new AsyncLocalStorage<WindowsTurnOrigin | undefined>();
+
+/** `app.inject` drops an abort once the route has read the body, so the PI door hands its signal to the route here. */
+export const toolCancel = new AsyncLocalStorage<AbortSignal | undefined>();
+/** Tools that move Dan's PC, browser or Jarvis: Stop, a correction or a turn timeout has to reach them while they run. */
+export function movesOwnerScreen(tool: { readonly name: string; readonly moduleId?: string }): boolean {
+  return tool.moduleId === 'pc' || tool.name.startsWith('pc_') ||
+    ['control_windows', 'workspace_command', 'browser_do', 'browser_do_shared'].includes(tool.name);
+}
 export const windowsActionsBlockedTurn = new AsyncLocalStorage<
   { readonly ownerId: string; readonly reason: string } | undefined
 >();
