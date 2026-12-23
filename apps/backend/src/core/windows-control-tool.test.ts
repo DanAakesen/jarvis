@@ -1489,15 +1489,34 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.messages.filter(({ role }) => role === 'jarvis')[0]).toMatchObject({ text: 'Opened Notepad.', model: null });
     });
 
-    it('opens one app for a plain Chat message without PI, and tells PI what happened on the next message', async () => {
+    it.each([
+      ['jev', 'https://api.typesafe.ai/v1/systemone', 'jev-latest', 'jev-key'],
+      ['microsoft', 'https://foundry.invalid/providers/microsoft/v1/systemone', 'decision-1.1', 'entra-token'],
+    ] as const)('opens one app for a plain Chat message with one %s request and no PI, then tells PI', async (
+      provider, url, model, token,
+    ) => {
+      const sent: Array<[string, string, string | null]> = [];
+      const decisions = createDecisionResolver({
+        getProvider: async () => provider,
+        getJevApiKey: async () => 'jev-key',
+        microsoft: {
+          hosts: ['https://foundry.invalid'], deployment: microsoftDecisionDeployment, getToken: async () => 'entra-token',
+        },
+        fetcher: (async (input: unknown, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body)) as DecisionBody & { model: string; state: { text?: string } };
+          sent.push([String(input), body.model, new Headers(init?.headers).get('authorization')]);
+          return body.state.text === 'Åbn Spotify' ? pcDecision('pc_app_open', 'Spotify')(body) : decisionResponse(body);
+        }) as typeof fetch,
+      });
       const h = pcHarness({
-        onDecision: (body) => ((body as { state?: { text?: string } }).state?.text === 'Åbn Spotify'
-          ? pcDecision('pc_app_open', 'Spotify')(body) : decisionResponse(body)),
+        reflexClassifier: createJevReflexClassifier(
+          decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch),
         async *piStream() { yield 'Sunny.'; },
       });
 
       const opened = await h.sendChat('Åbn Spotify');
       expect(opened.body).toContain('event: delta\ndata: {"text":"Opened Spotify."}');
+      expect(sent).toEqual([[url, model, `Bearer ${token}`]]);
       expect(h.piInputs).toEqual([]);
       expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Spotify' } }]);
       expect(h.auditRows).toMatchObject([{ tool: 'pc_open', outcome: 'ok' }]);
@@ -1507,7 +1526,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       await h.sendChat('Nice weather?');
       expect(h.piInputs.map((input) => input.fastPathNote)).toEqual([expect.stringContaining('Opened Spotify.')]);
       expect(h.pc.commands).toHaveLength(1);
-      expect(h.getDecisionCalls()).toBe(2);
+      expect(sent).toHaveLength(2);
     });
 
     it('tells PI about the opened app when the next message was steered in while it was still opening', async () => {
