@@ -1101,6 +1101,7 @@ describe('typed input host', () => {
       late(ran, 2);
       ran.saves[0]!.resolve('m-1');
       await settle();
+      ran.asks[0]!.dispatch();
       ran.host.closeSocket();
       ran.saves[1]!.resolve('m-1');
       await settle();
@@ -1119,13 +1120,13 @@ describe('typed input host', () => {
     });
 
     it.each([
-      ['dispatched', async (r: ReturnType<typeof rig>) => { r.asks[0]!.dispatch(); }],
+      ['still running', async (r: ReturnType<typeof rig>) => { r.asks[0]!.dispatch(); }],
+      ['then abandoned', async (r: ReturnType<typeof rig>) => { r.asks[0]!.dispatch(); r.asks[0]!.resolve({ status: 'abandoned' }); }],
+      ['then rejected', async (r: ReturnType<typeof rig>) => { r.asks[0]!.dispatch(); r.asks[0]!.reject(new Error('lost')); }],
       ['answered', async (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'text', text: 'Done.' }); }],
-      ['abandoned', async (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'abandoned' }); }],
       ['timed out', async (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'timeout' }); }],
       ['failed', async (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'failed' }); }],
-      ['still waiting for the lane', async () => undefined],
-    ])('is never named once a Jarvis turn was handed over, %s, whenever the call ends', async (_label, advance) => {
+    ])('is never named once a turn was dispatched or settled with its own outcome, %s', async (_label, advance) => {
       const r = rig();
       r.host.lifecycle(ready(1));
       late(r);
@@ -1137,6 +1138,27 @@ describe('typed input host', () => {
       r.host.closeSocket();
       await settle();
       expect(r.undispatched).toEqual([]);
+    });
+
+    it.each([
+      ['abandoned with the call still open', (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'abandoned' }); }],
+      ['failed before dispatch', (r: ReturnType<typeof rig>) => { r.asks[0]!.reject(new Error('picture')); }],
+      ['still waiting when the call ends', (r: ReturnType<typeof rig>) => { r.host.closeSocket(); }],
+    ])('is named once when a turn handed to the lane was never dispatched: %s', async (_label, end) => {
+      const r = rig();
+      r.host.lifecycle(ready(1));
+      late(r);
+      r.saves[0]!.resolve('m-1');
+      await settle();
+      end(r);
+      await settle();
+      expect(r.undispatched).toEqual([{ clientMessageId: ID(1), messageId: 'm-1', jarvisSessionId: 'js-1', epoch: 1, grantId: 'grant-1' }]);
+      // The lane letting go later, and the call ending again, name nothing more.
+      r.asks[0]!.resolve({ status: 'abandoned' });
+      await settle();
+      r.host.closeSocket();
+      expect(r.undispatched).toHaveLength(1);
+      expect(r.stored).toEqual([]);
     });
 
     it('is never named while the socket is open, even when the grant or epoch changed before the save finished', async () => {

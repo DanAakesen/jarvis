@@ -118,14 +118,15 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * (`saveTypedAnswer`, inside the broker's ask lane) before it is voiced; an answer that already exists is kept in History and is
  * not voiced again, because storage cannot say whether it was heard.
  *
- * A saved press that never ran. If the call ends while the save is still in flight (hangup, End or a lost socket), the typed input
- * never hands the saved press to the model, and it names that press once through `onUndispatched`: only its first writer, only after the
- * socket had closed, never for a `saved`, refused, rejected or run press. The entry then records it through the shared store
- * (`markVoicePressUndispatched`, evidence only), so History can say the message was stored and never sent instead of leaving it as an
- * unanswered message. The record never blocks or delays the call's end, retries nothing and starts nothing; a refused or failed record
- * stays logged and the press stays unknown. A press whose send was attempted, whose receipt was lost or that no mark covers is unknown,
- * never "sent". A press recorded this way that the client sends again is `saved`: it is acknowledged and never run. `acceptsJoins` is
- * left off, so a correction (`joins`) is `invalid` with nothing stored until a Live consumer can take it into running work.
+ * A saved press that never ran. If the call ends while the save is still in flight or the saved turn still waits to be dispatched
+ * (hangup, End or a lost socket), or the turn is abandoned before dispatch, the press never reaches the model, and the typed input
+ * names it once through `onUndispatched`: only its first writer, never for a `saved`, refused or dispatched press. The entry then
+ * records it through the shared store (`markVoicePressUndispatched`, evidence only), so History can say the message was stored and
+ * never sent instead of leaving it as an unanswered message. The record never blocks or delays the call's end, retries nothing and
+ * starts nothing; a refused or failed record stays logged and the press stays unknown. A press that was dispatched or that no mark
+ * covers (an uncertain save, a crash) is unknown, never "sent". A press recorded this way that the client sends again is `saved`: it
+ * is acknowledged and never run. `acceptsJoins` is left off, so a correction (`joins`) is `invalid` with nothing stored until a Live
+ * consumer can take it into running work.
  *
  * The stop Dan had in view. When a typed frame arrives (before any await of its own save) the entry takes the opaque
  * `WorkContext.acceptRequest` view for it, and binds it with `noteRequest(owner, message.id, view)` only for the attempt whose
@@ -802,7 +803,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return { refused: result.status === 'conflict' ? 'conflict' : 'unavailable' };
     };
 
-    // The typed input names a press it saved after the call had ended, so no Jarvis turn was ever handed over. The store records that as
+    // The typed input names a saved press no Jarvis turn was dispatched for, or ever will be (its T19). The store records that as
     // evidence on Dan's own message and does nothing else: no retry, no dispatch, no new press. Nothing waits for it, as nothing waits for
     // the press's own save, and a refusal (no press, already answered, no store) or a failure only leaves the press unknown.
     const markUndispatched = (press: LiveTypedUndispatched): Promise<void> =>

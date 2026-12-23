@@ -6051,6 +6051,26 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(shared.frames).toEqual([]);
   });
 
+  it('a line lost after a typed press is saved, while the real executor has not dispatched it, records it as never dispatched and never asks PI', async () => {
+    let release = () => {};
+    const held = new Promise<undefined>(resolve => { release = () => resolve(undefined); });
+    let reads = 0;
+    const logs: string[] = [];
+    const { store, provider, device } = await startTrialCall({ logs, proactiveRead: () => { reads += 1; return held; } });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next today?');
+    await until(() => reads > 0 && device.typed.view().saved.length === 1, 'the turn waiting before dispatch');
+    device.close();
+    await until(() => logs.some(line => line.includes('"msg":"voice.live_entry.typed_undispatched"')), 'the record');
+    release();
+    await quiet();
+    expect(store.marks).toHaveLength(1);
+    const press = store.messages.find(message => message.submission !== undefined)!.submission!;
+    expect((await store.store.readSubmission(press.owner, press.id))?.undispatched).toBe(true);
+    expect(provider.runs).toEqual([]);
+    expect(store.messages.map(message => message.role)).toEqual(['dan']);
+  });
+
   it('a typed Send on a slow agenda lookup says PI’s note first, then stores and voices the one answer; the voiced note is its own History message', async () => {
     const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall();
     const say = (delta: string, at: number) =>

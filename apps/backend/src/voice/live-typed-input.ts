@@ -122,13 +122,14 @@ import { whenAborted } from './tool-policy.js';
  *     answered, unknown or foreign press), or storage that cannot take it. The receipt is `rejected` (`conflict` or `unavailable`), the
  *     id is forgotten so the same id without `joins` is an ordinary press, the call stays open and nothing runs. This is the relay's
  *     own `pressFailed`. A `persist` that rejects is still an unknown outcome and closes the socket (1011).
- *  T19 `onUndispatched` names a press ONLY when this input was its first writer (`persist` returned a new message), the save finished
- *     after the call's socket had closed (hangup, End, revoke, lost socket: the host's `closeSocket`), and so no Jarvis turn was ever
- *     handed to `run`. It is called at most once per message, synchronously from the save's continuation, and never awaited. Never
- *     for: a message the host already held, a save that was refused or rejected (unknown), or a turn that reached `run` (asked,
- *     dispatched, abandoned, stopped or finished). A turn handed to the ask lane and abandoned there is deliberately not named: this
- *     module cannot prove what the lane did. A reconnect on a valid grant and a replaced epoch leave the socket open, so a save that
- *     finishes after them is asked or answered as T7 says, never named.
+ *  T19 `onUndispatched` names a press ONLY when this input was its first writer (`persist` returned a new message) and no Jarvis turn
+ *     was dispatched for it or ever will be. `run` calls `onDispatched` before anything reaches Jarvis, and the host calls
+ *     `closeSocket` (hangup, End, revoke, lost socket) only after the call's authority is gone. So it is named when the save finished
+ *     after the socket closed, when the socket closed while the turn still waited to be dispatched, or when `run` settled it
+ *     `abandoned` without dispatching it (replaced or ended call, Dan's Stop, no longer current). It is called at most once per
+ *     message, synchronously, and never awaited. Never for: a message the host already held, a save that was refused or rejected
+ *     (unknown), or a turn that was dispatched, answered, timed out or failed. A reconnect on a valid grant and a replaced epoch
+ *     leave the socket open: a turn accepted for the replaced epoch is named when `run` settles it `abandoned`.
  *  T20 The text hash alone does not identify a press (the relay at 16dc06243). A retry of a known id that names another Windows origin or
  *     Mail selection than the first send (`mailSelection: null` against a stored selection, or a malformed one, included) is a
  *     `conflict`, or a close while that id's save is pending; a retry that names neither asserts nothing and is the same press. The
@@ -212,9 +213,8 @@ export type LiveTypedSave =
   | { readonly refused: 'conflict' | 'unavailable' };
 
 /**
- * One press this input was the first writer of, whose save finished after the call had ended, so no Jarvis turn was ever handed over
- * (T19). The binding is the one the press was accepted under, whatever the host's current call is. Evidence for the store's mark only:
- * no retry, no dispatch.
+ * One press this input was the first writer of that no Jarvis turn was dispatched for, or ever will be (T19). The binding is the one
+ * the press was accepted under, whatever the host's current call is. Evidence for the store's mark only: no retry, no dispatch.
  */
 export interface LiveTypedUndispatched {
   readonly clientMessageId: string;
@@ -417,9 +417,9 @@ export interface LiveTypedInputOptions {
    */
   readonly acceptsJoins?: boolean;
   /**
-   * Called once for a press this input was the first writer of whose save finished after the call's socket had closed, so it was
-   * never handed to a Jarvis turn (T19). The host may record that on the stored press; it is evidence, not a retry or a dispatch, and
-   * is never awaited. A throw or a rejection goes to `onError`.
+   * Called once for a press this input was the first writer of that no Jarvis turn was dispatched for, or ever will be (T19). The host
+   * may record that on the stored press; it is evidence, not a retry or a dispatch, and is never awaited. A throw or a rejection goes
+   * to `onError`.
    */
   readonly onUndispatched?: (press: LiveTypedUndispatched) => void | Promise<void>;
   /** Validates and binds `windowsOrigin`, `windowsTabGrant` and `mailSelection` for a turn that will be saved. A string closes the socket (1008). */
@@ -428,9 +428,9 @@ export interface LiveTypedInputOptions {
   readonly answered?: LiveTypedLiveSide & {
     /**
      * The existing Jarvis turn for one saved message (`createLiveTypedAnswer` over `broker.askJarvis`). Called once per saved turn;
-     * `onDispatched` is called when the turn leaves the ask lane and starts. `hold` stores the answer (T13) and hands it to the live
-     * session: a `run` that has an answer calls it INSIDE the ask lane, before the lane is released (T15). One that never calls it
-     * still gets the answer stored, after the lane.
+     * `onDispatched` is called when the turn leaves the ask lane and starts, before anything reaches Jarvis (T19). `hold` stores the
+     * answer (T13) and hands it to the live session: a `run` that has an answer calls it INSIDE the ask lane, before the lane is
+     * released (T15). One that never calls it still gets the answer stored, after the lane.
      */
     readonly run: (request: LiveTypedAnswerRequest, onDispatched: () => void, hold: LiveTypedAnswerHold) => Promise<LiveTypedAnswer>;
     /**
@@ -461,7 +461,10 @@ export interface LiveTypedInput {
    * The one thing it can add is `LiveTypedSpeechEvidence` for an append Foundry acknowledged. Never throws on an event it does not read.
    */
   providerEvent(event: Readonly<Record<string, unknown>>): void;
-  /** The Voice socket closed: no further frame is sent. Saves still in flight finish without a receipt. */
+  /**
+   * The Voice socket closed: no further frame is sent. Saves still in flight finish without a receipt. Call it only once the call's
+   * authority is gone, so that no turn still waiting can be dispatched: such a turn is named undispatched here (T19).
+   */
   closeSocket(): void;
   savedTurns(): readonly LiveTypedSavedTurn[];
   snapshot(): LiveTypedSnapshot;
@@ -706,6 +709,8 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     }
     pending.then(
       result => {
+        // Still `asked` means it was never dispatched, and a turn that ends like this never will be (T19).
+        if (result.status === 'abandoned' && turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
         // A `run` that did not call the hold still gets its answer stored, here and after the lane.
         if (result.status === 'text' && result.text.trim()) return turn.storing ? undefined : store(turn, result.text);
         if (result.status === 'timeout') {
@@ -715,6 +720,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         turn.reply = result.status === 'text' ? 'silent' : result.status;
       },
       (error: unknown) => {
+        if (turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
         turn.reply = 'failed';
         options.onError?.(error);
       },
@@ -723,8 +729,8 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
 
   const saved = (): Turn[] => [...turns.values()].filter(turn => turn.state === 'saved');
 
-  // Names a press that was saved after the call ended and so was never handed to a Jarvis turn (T19). Synchronous and never awaited: the
-  // host's callback cannot delay the save's continuation, and a failure of it is reported and changes nothing here.
+  // Names a press no Jarvis turn was dispatched for, or ever will be (T19). Synchronous and never awaited: the host's callback cannot
+  // delay the caller, and a failure of it is reported and changes nothing here.
   const reportUndispatched = (turn: Turn, messageId: string) => {
     if (!options.onUndispatched || unrun.has(messageId)) return;
     unrun.add(messageId);
@@ -942,6 +948,10 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
 
     closeSocket() {
       socketOpen = false;
+      // Named now, not when the lane settles, so a History read after the drop does not take the press for one still to be answered.
+      for (const turn of turns.values()) {
+        if (turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
+      }
     },
 
     savedTurns() {

@@ -213,9 +213,10 @@ export async function saveTypedAnswer(
 }
 
 /**
- * Records that a press this call just stored (`saveVoicePress` returned `stored`) was never handed to the model, for the one case a
- * transport can prove it: the call had already ended when the save finished, so no dispatch was attempted. Only that first writer may
- * call it, once, and only on that proof. A `saved` replay, a failed or abandoned dispatch, a crash and any other doubt leave the press
+ * Records that a press this call just stored (`saveVoicePress` returned `stored`) was never handed to the model, for the cases a
+ * transport can prove it: no dispatch was or ever will be attempted (the call had already ended when the save finished, it ended
+ * while the turn still waited to be dispatched, or the turn was abandoned before dispatch). Only that first writer may call it, once,
+ * and only on that proof. A `saved` replay, a dispatched turn whatever happened next, a crash and any other doubt leave the press
  * unmarked, which History and replays report as unknown. It adds evidence to the owner's receipt and starts nothing: the press is
  * never sent, retried or replaced, and an `answered` refusal keeps the stored answer and the contradiction as they are.
  */
