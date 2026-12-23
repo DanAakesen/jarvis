@@ -36,6 +36,8 @@ import { findChatReflexReplay } from './reflex.js';
 import {
   isWindowsActionsBlockedForMessage,
   isWindowsScopeUnboundForMessage,
+  scrollStopCue,
+  scrollStopCueForMessage,
   sharedVoiceTab,
   toolCancel,
   windowsActionsBlockedToolRefusal,
@@ -410,8 +412,11 @@ export const coreModule: BackendModule = {
             ? { ownerId: app.ownerObjectId }
             : undefined;
           const run = () => windowsActionsBlockedTurn.run(blockedContext, () => windowsUnboundTurn.run(unboundContext, withVoiceTurn));
+          // PI's browser tools stop only the scroll that ran when Dan's message was accepted, or one this turn started.
+          const stopCue = windowsOrigin ? scrollStopCueForMessage(messageId!) : undefined;
           result = validMessageId
-            ? await windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => withConfirmationTurn(messageId!, run)))
+            ? await windowsTurn.run(windowsOrigin, () => scrollStopCue.run(stopCue,
+              () => phoneTurn.run(phoneOrigin, () => withConfirmationTurn(messageId!, run))))
             : await run();
           if (smoke && tool.name === 'github_read') {
             const issue = isObject(result) ? result : {};

@@ -2941,6 +2941,10 @@ describe('the real Windows Chat turn for a web destination', () => {
     workspaceAck?: boolean;
     openFailure?: 'refused' | 'unverified' | 'failed';
     callControlWindows?: boolean | ((input: ConversationAgentInput) => boolean);
+    /** PI's browser tool calls in its first round, made through the same tool door; `pageUrl` is the page their snapshots report. */
+    piBrowserCall?: { tool: 'browser_do' | 'browser_do_shared'; goals: string[]; pageUrl?: string };
+    decide?: (input: { goal: string; previousActions: readonly unknown[] }) =>
+      Promise<{ operation: 'done' | 'scroll_stop' | 'scroll_continuous_down'; confidence: number }>;
     /** Hold PI's first round until `releaseRound`, so a test can steer while a lookup is still working. */
     holdFirstRound?: boolean;
     /** What PI answers in each round (1-based); the default is "PI answered.". */
@@ -3007,6 +3011,22 @@ describe('the real Windows Chat turn for a web destination', () => {
           yield reply;
           return;
         }
+        if (options.piBrowserCall && piInputs.length === 1) {
+          for (const goal of options.piBrowserCall.goals) {
+            const response = await app.inject({
+              method: 'POST',
+              url: `/tools/${options.piBrowserCall.tool}`,
+              headers: {
+                authorization: `Bearer ${piAuth.dispatch.token}`,
+                'x-jarvis-message-id': input.messageId,
+                'x-jarvis-pi': 'turn',
+                'content-type': 'application/json',
+              },
+              payload: { goal },
+            });
+            controlResults.push(response.json() as Record<string, unknown>);
+          }
+        }
         yield options.piReply?.(input, piInputs.length) ?? 'PI answered.';
       },
     };
@@ -3018,7 +3038,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           target: targets.find(({ choice }) => choice === 'open_web_youtube') ?? null };
       },
     };
-    const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const decide = vi.fn(options.decide ?? (async () => ({ operation: 'done' as const, confidence: 1 })));
     const browserAgent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) });
     const rows: unknown[] = [];
     const logger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
@@ -3076,7 +3096,10 @@ describe('the real Windows Chat turn for a web destination', () => {
               : frame.kind === 'act' && frame.input.mode === 'continuous'
                 ? { acted: true, action: 'scroll', scrollState: 'running' }
                 : { tabId: frame.tabId, snapshotId: randomUUID(), title: 'YouTube',
-                  url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
+                  ...(options.piBrowserCall ? { supportsContinuousScroll: true } : {}),
+                  url: options.piBrowserCall?.pageUrl ?? 'https://www.youtube.com/', elements: [options.piBrowserCall
+                    ? { index: 0, role: 'scroll area', name: 'Page', value: 'more below' }
+                    : { index: 0, role: 'link', name: 'Home', value: '' }] });
       }));
       return true;
     });
@@ -3346,10 +3369,13 @@ describe('the real Windows Chat turn for a web destination', () => {
     const passage = { load: '1735689600000.5', anchor: { id: 'p120' }, digest };
 
     /** `passage` is what the app adds to `stoppedPassage`; the app also names the tab, the motion and the stop, as it does on the wire. Leave it out for an app that sent nothing. */
-    async function scrollingLookupChat(options: { passage?: Record<string, unknown>; stopReceipt?: Record<string, unknown>; conversation?: ConversationModuleOptions; classify?: ReflexClassifier['classify']; callControlWindows?: boolean } = {}) {
+    async function scrollingLookupChat(options: { passage?: Record<string, unknown>; stopReceipt?: Record<string, unknown>; conversation?: ConversationModuleOptions; classify?: ReflexClassifier['classify']; callControlWindows?: boolean; piBrowserCall?: { tool: 'browser_do' | 'browser_do_shared'; goals: string[] } } = {}) {
       let startedMotion = '';
       const chat = await windowsChatApp({
         callControlWindows: options.callControlWindows ?? false, holdFirstRound: true,
+        ...(options.piBrowserCall
+          ? { piBrowserCall: { ...options.piBrowserCall, pageUrl }, decide: async () => ({ operation: 'scroll_stop' as const, confidence: 1 }) }
+          : {}),
         stopReceipt: options.stopReceipt ?? (options.passage
           ? (frame) => ({ stoppedPassage: { tabId: frame.tabId, motionId: startedMotion, stopId: frame.id, ...options.passage } })
           : {}),
@@ -3450,6 +3476,34 @@ describe('the real Windows Chat turn for a web destination', () => {
       expect(chat.controlResults).toEqual([expect.objectContaining({
         result: expect.objectContaining({ ok: false, message: expect.stringContaining('a newer one is running') }),
       })]);
+    });
+
+    it.each(['browser_do_shared', 'browser_do'] as const)('refuses PI\'s own %s stop once the scroll Dan asked about was replaced', async (tool) => {
+      const chat = await scrollingLookupChat({ piBrowserCall: { tool, goals: ['stop scrolling'] } });
+      const pending = chat.turn('Hold the page there', { shared: true });
+      try {
+        await chat.firstRoundStarted;
+        await replaceScroll(chat);
+      } finally {
+        chat.releaseRound();
+        await pending;
+      }
+      expect(stopActs(chat)).toEqual([]);
+      expect(JSON.stringify(chat.controlResults)).toContain('a newer one is running');
+    });
+
+    it('lets PI stop a scroll it started itself in the same turn', async () => {
+      const chat = await windowsChatApp({
+        piBrowserCall: { tool: 'browser_do_shared', goals: ['scroll down slowly', 'stop scrolling'], pageUrl },
+        decide: async ({ goal, previousActions }) => ({
+          operation: goal.startsWith('stop') ? 'scroll_stop' : previousActions.length ? 'done' : 'scroll_continuous_down',
+          confidence: 1,
+        }),
+      });
+      chat.broker.recordWindowsBrowserSnapshot({ ownerId: chat.owner, clientId: chat.lease, surface: 'browser', tabId: chat.tabId, grant: chat.grant },
+        chat.tabId, { supportsContinuousScroll: true, snapshotId: 'snap-stop', url: pageUrl });
+      await chat.turn('Scroll down a moment, then hold it', { shared: true });
+      expect(stopActs(chat)).toHaveLength(1);
     });
 
     it('lets the lookup finish, stores its answer, and records which motion and stop ended and which passage anchor the page said it rested at', async () => {

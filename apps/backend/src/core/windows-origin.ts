@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FastifyRequest } from 'fastify';
 import { ToolRefusal } from './tool-registry.js';
+import type { SharedTabScrollState } from './windows-browser.js';
 import type { StopMotion } from './work-context.js';
 
 export type WindowsSurface = 'widget' | 'desktop' | 'browser';
@@ -54,8 +55,49 @@ export const windowsOriginSchema = {
 // Separate PI tool requests inherit only the origin (and live owner Chat request) bound by the authenticated turn handler.
 const turns = new Map<string, WindowsTurnOrigin>();
 const turnOwnerRequests = new Map<string, FastifyRequest>();
-// The shared-tab scroll Dan saw when the message of this turn was accepted (`scrollMotionAtCue`), so a later PI stop never ends a newer one.
-const turnScrollCues = new Map<string, StopMotion | null>();
+/**
+ * The shared-tab scroll a turn's stop is meant for: the one running when Dan's words were accepted (`scrollMotionAtCue`), or `null`
+ * for none. A scroll the turn starts itself replaces it, so the turn can still stop what it started.
+ */
+export interface ScrollStopCue { expectedMotion: StopMotion | null }
+/** Read where a stop is sent, wherever the turn chose it: the fast path, or PI's own browser tools. */
+export const scrollStopCue = new AsyncLocalStorage<ScrollStopCue | undefined>();
+const turnScrollCues = new Map<string, ScrollStopCue>();
+
+const sameMotion = (left: StopMotion | undefined, right: StopMotion | null): boolean =>
+  left !== undefined && right !== null &&
+  left.workspaceSessionId === right.workspaceSessionId && left.tabId === right.tabId && left.motionId === right.motionId;
+
+/**
+ * Whether the scroll a caller named is still the one a stop would end, read from the broker's current state. `expected` is the cue:
+ * a motion, `null` for none at the cue (any scroll now is newer), or `undefined` when the caller named nothing and nothing is pinned.
+ */
+export function motionPinBlock(
+  state: SharedTabScrollState | undefined,
+  expected: StopMotion | null | undefined,
+): 'not_running' | 'stale_motion' | undefined {
+  if (expected === undefined) return undefined;
+  if (state?.continuousScrollActive) return sameMotion(state.motion, expected) ? undefined : 'stale_motion';
+  return expected === null ? undefined : 'not_running';
+}
+
+/**
+ * Refuses the shared-tab stop of a turn that named what Dan meant when the scroll he meant can no longer be stopped. It runs in the
+ * same tick the stop is sent. The refusal is the turn's own reply, so the turn ends and nothing falls through to a fresh, unpinned stop.
+ */
+export function assertScrollStopStillMeant(request: FastifyRequest, origin: WindowsTurnOrigin, tabId: string): void {
+  const cue = scrollStopCue.getStore();
+  if (!cue) return;
+  const broker = request.server.workspaceCommands;
+  const unreachable = broker?.windowsBrowserTabUnreachable?.(origin);
+  if (unreachable === 'revoked') throw new ToolRefusal('Sharing that tab has ended, so nothing was stopped.');
+  if (unreachable) throw new ToolRefusal('The Windows app that shared that tab is no longer connected, so nothing was stopped.');
+  const block = motionPinBlock(broker?.windowsBrowserScrollState?.(origin, tabId), cue.expectedMotion);
+  if (block === 'stale_motion') {
+    throw new ToolRefusal('The scroll changed since you spoke: a newer one is running, so it was left alone and nothing was stopped.');
+  }
+  if (block === 'not_running') throw new ToolRefusal('The scroll changed since you spoke: it had already ended, so nothing was stopped.');
+}
 // Turns that fell back to PI for safe conversation only (unclassified pre-dispatch failure or close noncommand):
 // PI may answer conversationally, but Windows app, browser, and PC action tools are refused server-side for that turn.
 const blockedActionTurns = new Map<string, { readonly ownerId: string; readonly reason: string }>();
@@ -143,10 +185,13 @@ export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin, ow
     turnOwnerRequests.delete(messageId);
   }
   if (expectedMotion === undefined) turnScrollCues.delete(messageId);
-  else turnScrollCues.set(messageId, expectedMotion);
+  else turnScrollCues.set(messageId, { expectedMotion });
+}
+export function scrollStopCueForMessage(messageId: string): ScrollStopCue | undefined {
+  return turnScrollCues.get(messageId);
 }
 export function windowsScrollCueForMessage(messageId: string): StopMotion | null | undefined {
-  return turnScrollCues.get(messageId);
+  return turnScrollCues.get(messageId)?.expectedMotion;
 }
 export function blockWindowsActionsForTurn(messageId: string, ownerId: string, reason: string) {
   turns.delete(messageId);

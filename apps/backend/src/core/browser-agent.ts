@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
@@ -1628,6 +1628,8 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
                 mode: 'continuous' as const,
               };
             })();
+          // A turn's stop never ends a scroll that replaced the one Dan meant; nothing is awaited between this check and the send.
+          if (input.mode === 'stop') assertScrollStopStillMeant(request, origin, input.tabId);
           const result = await broker.requestWindowsBrowser(origin, { kind: 'act', tabId: input.tabId, input: payload }, signal);
           const expectedState = input.mode === 'continuous' ? 'running' : 'stopped';
           if (!isRecord(result) || result.acted !== true || result.action !== 'scroll' || result.scrollState !== expectedState) {
@@ -1644,6 +1646,9 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
               direction: input.direction,
               scrollState: 'running',
             });
+            const cue = scrollStopCue.getStore();
+            const started = broker.windowsBrowserScrollState?.(origin, input.tabId)?.motion;
+            if (cue && started) cue.expectedMotion = started;
           } else {
             broker.recordWindowsBrowserScrollAct?.(origin, input.tabId, {
               mode: 'stop',
