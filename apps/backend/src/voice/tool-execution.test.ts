@@ -663,46 +663,58 @@ describe('Voice tool execution boundary', () => {
     expect(say.windows).toEqual(['notepad', 'chrome', 'paint', 'word']);
   });
 
-  it.each([
-    { name: 'a later control command', later: 'control', expected: 'notepad' },
-    { name: 'a later PI turn that used the PC', later: 'pi', expected: 'chrome' },
-    { name: 'a later PI turn that proved no window', later: 'unproven', expected: undefined },
-    // Nothing newer was done on the PC, so the late command is still what happened there.
-    { name: 'a later PI turn without PC use', later: 'talk', expected: 'word' },
-    { name: 'access being taken back', later: 'revoked', expected: undefined },
-  ] as const)('keeps what $name left when an earlier control command lands late', async ({ later, expected }) => {
-    const fx = fixture({ voiceScope: 'windows' });
-    const say = conversation(fx);
-    let land!: () => void;
-    vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(() => {
-      Object.assign(pcUsedWindow.getStore()!, { windowId: 'word' });
-      return new Promise((resolve) => { land = () => resolve(completed as never); });
-    });
-    const earlier = say.say(VOICE_TOOL_CONTROL_WINDOWS, {});
-    // Dan talks over it.
-    earlier.supersede();
-    let finish = (): void => {};
-    let running: Promise<unknown> = Promise.resolve();
-    if (later === 'control') await say.control(completed, 'notepad');
-    else if (later === 'revoked') {
-      await say.ask(undefined, { windowsOrigin: { ...pcOrigin('pc-1'), held: () => false } });
-    } else {
-      say.pi((pc) => {
-        if (later === 'pi') uses('chrome')(pc);
-        if (later === 'unproven') uses()(pc);
-        return new Promise((resolve) => { finish = () => resolve(okTurn); });
-      });
-      running = say.say(VOICE_TOOL_ASK_JARVIS, {}).done;
-      await vi.waitFor(() => expect(say.windows).toHaveLength(1));
-    }
-    land();
-    await earlier.done;
-    finish();
-    await running;
-    say.pi(() => okTurn);
-    await say.ask();
+  describe.each(['control command', 'PI turn'] as const)('when an earlier %s lands late', (earlierRoute) => {
+    it.each([
+      { name: 'a later control command', later: 'control', expected: 'notepad' },
+      { name: 'a later PI turn that used the PC', later: 'pi', expected: 'chrome' },
+      { name: 'a later PI turn that proved no window', later: 'unproven', expected: undefined },
+      // Nothing newer was done on the PC, so the late command is still what happened there.
+      { name: 'a later PI turn without PC use', later: 'talk', expected: 'word' },
+      { name: 'a stop alone', later: 'stop', expected: 'word' },
+      { name: 'access being taken back', later: 'revoked', expected: undefined },
+    ] as const)('keeps what $name left', async ({ later, expected }) => {
+      const fx = fixture({ voiceScope: 'windows' });
+      const say = conversation(fx);
+      let land!: () => void;
+      if (earlierRoute === 'control command') {
+        vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(() => {
+          Object.assign(pcUsedWindow.getStore()!, { windowId: 'word' });
+          return new Promise((resolve) => { land = () => resolve(completed as never); });
+        });
+      } else {
+        say.pi((pc) => {
+          uses('word')(pc);
+          return new Promise((resolve) => { land = () => resolve({ ...okTurn, outcome: 'superseded' }); });
+        });
+      }
+      const earlier = say.say(earlierRoute === 'PI turn' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS, {});
+      await vi.waitFor(() => expect(land).toBeDefined());
+      // Dan talks over it.
+      earlier.supersede();
+      let finish = (): void => {};
+      let running: Promise<unknown> = Promise.resolve();
+      if (later === 'control') await say.control(completed, 'notepad');
+      else if (later === 'revoked') {
+        await say.ask(undefined, { windowsOrigin: { ...pcOrigin('pc-1'), held: () => false } });
+      } else if (later !== 'stop') {
+        const before = say.windows.length;
+        say.pi((pc) => {
+          if (later === 'pi') uses('chrome')(pc);
+          if (later === 'unproven') uses()(pc);
+          return new Promise((resolve) => { finish = () => resolve(okTurn); });
+        });
+        running = say.say(VOICE_TOOL_ASK_JARVIS, {}).done;
+        await vi.waitFor(() => expect(say.windows).toHaveLength(before + 1));
+      }
+      land();
+      await earlier.done;
+      finish();
+      await running;
+      say.pi(() => okTurn);
+      await say.ask();
 
-    expect(say.windows.at(-1)).toBe(expected);
+      expect(say.windows.at(-1)).toBe(expected);
+    });
   });
 
   it('keeps a later control command\'s window when an earlier PI turn lands late, and lets no looking replace either', async () => {
