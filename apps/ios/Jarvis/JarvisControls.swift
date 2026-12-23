@@ -847,6 +847,7 @@ enum JarvisButtonRole {
 private struct JarvisLabelledContent: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     var subtitle: String?
     var systemImage: String?
@@ -892,7 +893,7 @@ private struct JarvisLabelledContent: View {
             } else {
                 Text(title)
                     .font(JarvisFont.font(size: isCompact ? 12 : 13, weight: isSelected ? .semibold : .medium))
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
             }
             if isLeading { Spacer(minLength: 0) }
             if let trailingSystemImage {
@@ -1160,7 +1161,7 @@ private struct JarvisSelectionLens: ViewModifier {
 /// segmented control (12 pt medium, 20 pt segments inside a 2 pt field) and chips. Each segment keeps a 44 pt
 /// touch target around the drawn control.
 private struct JarvisSelectionRow<Tag: Hashable>: View {
-    enum Layout { case segments, period, scrolling }
+    enum Layout { case segments, period, scrolling, stacked }
     @Namespace private var namespace
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -1193,26 +1194,38 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
     }
 
     private static func hitSlop(_ layout: Layout) -> CGFloat {
-        layout == .scrolling ? 0
+        layout == .scrolling || layout == .stacked ? 0
             : max(0, (JarvisSwiftUITheme.baseline.size.touchTarget - (JarvisControlMetrics.controlSmallHeight - 6)) / 2)
+    }
+
+    private var segmentHeight: CGFloat {
+        switch layout {
+        case .scrolling: 28
+        case .stacked: JarvisSwiftUITheme.baseline.size.touchTarget
+        case .segments, .period: JarvisControlMetrics.controlSmallHeight - 6
+        }
     }
 
     private var choices: some View {
         let palette = design.palette
-        return HStack(spacing: layout == .scrolling ? 6 : 1) {
+        let isStacked = layout == .stacked
+        let spacing: CGFloat = layout == .scrolling ? 6 : 1
+        let line = isStacked ? AnyLayout(VStackLayout(spacing: spacing)) : AnyLayout(HStackLayout(spacing: spacing))
+        return line {
             ForEach(Array(items.enumerated()), id: \.element.tag) { index, item in
                 let isSelected = selection == item.tag
                 Button { selection = item.tag } label: {
                     Text(item.title)
                         .font(JarvisFont.font(size: layout == .scrolling ? 13 : 12, weight: .medium))
                         .foregroundStyle(isSelected ? palette.ink : palette.inkMuted)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .lineLimit(isStacked ? nil : 1)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: !isStacked, vertical: isStacked)
                         .padding(.horizontal, CGFloat(JarvisDesignTokens.Space.s2))
                         .frame(
                             minWidth: 28,
-                            maxWidth: layout == .segments ? .infinity : nil,
-                            minHeight: layout == .scrolling ? 28 : JarvisControlMetrics.controlSmallHeight - 6
+                            maxWidth: layout == .segments || isStacked ? .infinity : nil,
+                            minHeight: segmentHeight
                         )
                         .modifier(JarvisSelectionLens(namespace: namespace, isSelected: isSelected,
                                                       isSeparate: layout == .scrolling))
@@ -1256,10 +1269,19 @@ struct JarvisSegmentedBar<Tag: Hashable>: View {
     let identifierPrefix: String
     let items: [JarvisTabItem<Tag>]
     @Binding var selection: Tag
+    /// One choice per line, at any text size, instead of a sideways scroll when the segments do not fit.
+    var stacksWhenNarrow = false
 
     @ViewBuilder
     var body: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+        if stacksWhenNarrow {
+            ViewThatFits(in: .horizontal) {
+                JarvisSelectionRow(title: title, identifierPrefix: identifierPrefix,
+                                   items: items, selection: $selection, layout: .segments)
+                JarvisSelectionRow(title: title, identifierPrefix: identifierPrefix,
+                                   items: items, selection: $selection, layout: .stacked)
+            }
+        } else if dynamicTypeSize.isAccessibilitySize {
             JarvisTabStrip(title: title, identifierPrefix: identifierPrefix,
                            items: items, selection: $selection)
         } else {
