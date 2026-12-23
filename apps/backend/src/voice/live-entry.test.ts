@@ -6090,13 +6090,16 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     provider.runs[0]!.finish('Your next meeting is at ten.');
     await until(() => commentary().length === 1, 'the answer written to Foundry');
     expect(store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the first completion on the device');
     expect(device.of('jarvis.live.work.finished')).toEqual([expect.objectContaining({ callId: 'typed_1', outcome: 'answered' })]);
 
     // A second lookup is held, then stopped by name: the executor's own cancel, keyed as the executor keys it, reaches only that turn.
     device.sendTyped('And after that?');
     await until(() => provider.runs.length === 2, 'the second typed turn');
+    await device.waitFor(() => device.of('jarvis.live.work.started').length === 2, 'the second start on the device');
     const secondCallId = String(device.of('jarvis.live.work.started').at(-1)!.callId);
     expect(secondCallId).not.toBe('typed_1');
+    expect(secondCallId).toBe('typed_' + provider.runs[1]!.messageId);
     const id = device.control('jarvis.live.stop', { target: { kind: 'retained_work', epoch: 1, callId: secondCallId } }, {});
     await device.waitFor(() => device.results.has(id), 'the stop result');
     expect(device.results.get(id)!.result).toMatchObject({ status: 'applied', stoppedCallIds: [secondCallId] });
