@@ -142,11 +142,11 @@ struct JarvisSettingsAppearancePage: View {
             backdropUploadTask?.cancel()
             flushEdits()
         }) {
-            themePanel
+            themePanel.jarvisTypeBoundary()
             modePanel
             dialsPanel
             switchesPanel
-            backdropPanel
+            backdropPanel.jarvisTypeBoundary()
             factoryPanel
             noticeLine
             resetPanel
