@@ -1,4 +1,5 @@
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
+import type { ConversationMessage } from '../../core/conversation-store.js';
 import { isPiWake } from '../../core/pi-authority.js';
 import { dayKey } from '../../proactive/time.js';
 import { approvalDeciderFor, type ApprovalModelPort } from '../../core/approval-interpreter.js';
@@ -124,7 +125,9 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             return null;
           }
         };
-        const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel, describePhoto }, signal);
+        const turnLogged = async (turn: ConversationMessage) =>
+          !!await nutrition(request).intake(foodMessageIdentity(owner, turn).key, signal);
+        const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel, describePhoto, turnLogged }, signal);
         return { history: history.messages, answer };
       };
       const saveApproved = async (store: ReturnType<InternalNutrition>, channel: string,

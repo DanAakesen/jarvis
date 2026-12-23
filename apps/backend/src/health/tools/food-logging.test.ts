@@ -17,9 +17,10 @@ function setup(channel: 'chat' | 'voice' = 'chat', model?: ApprovalModelPort, of
   const nutrition = new FakeNutrition({ owner } as never, changes as never, () => new Date(clock).toISOString());
   const approvalInterpreter = createApprovalInterpreter(model ? { model } : {});
   const messages: { id: string; at: Date; role: 'dan' | 'jarvis'; text: string; sessionId: string; attachments: typeof photo[];
-    metadata?: { visualContext: object } }[] = [];
+    metadata?: { visualContext: object }; replyToTurnId?: string | undefined }[] = [];
   function assistant(text: string) {
-    messages.push({ id: String(messages.length + 1), sessionId: '7', role: 'jarvis', text, at: new Date(++clock), attachments: [] });
+    messages.push({ id: String(messages.length + 1), sessionId: '7', role: 'jarvis', text, at: new Date(++clock), attachments: [],
+      replyToTurnId: messages.filter(message => message.role === 'dan').at(-1)?.id });
   }
   function turn(text: string, attachments: typeof photo[] = [], sessionId = '7') {
     clock += 1000;
@@ -92,9 +93,39 @@ describe('logging a photo estimate already shown in Chat', () => {
     expect(changes.publish).toHaveBeenCalledTimes(1);
   });
 
+  it.each(operations)('never saves a picture its own turn already logged, through %s', async operation => {
+    const world = setup('chat', undefined, approve, { read: async () => ({ status: 'ready', content: 'A label.' }) });
+    const asked = world.turn('Log this', [photo]);
+    expect(await world.exact.execute({ operation: 'log_exact',
+      label: { mealName: 'proteindrik', energyKcal: 101, proteinGrams: 24, carbohydratesGrams: 0, fatGrams: 0 } }, asked, signal))
+      .toMatchObject({ status: 'committed' });
+    world.assistant(shown);
+    const request = world.turn('Log den');
+    Object.assign(request, { jarvisPi: 'turn' });
+    expect(await world.review.execute({ change: operation === 'confirm_estimate' ? { operation }
+      : { operation, food: { mealName: 'Chokoladeshake', energyKcal: 101, proteinGrams: 24, fatGrams: 0 } } }, request, signal))
+      .not.toMatchObject({ status: 'committed' });
+    expect(world.changes.publish).toHaveBeenCalledTimes(1);
+  });
+
   it('asks again when the numbers to save differ from the ones shown', async () => {
     const { log, changes } = scenario('upload', 'En flaske proteindrik.');
     expect(await log('log_estimate', 40)).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false });
+    expect(changes.publish).not.toHaveBeenCalled();
+  });
+
+  it.each(operations)('never saves a daily total as the pictured meal through %s', async operation => {
+    const totalApproved: ApprovalModelPort = async prompt => JSON.stringify({ status: 'approved',
+      offerMessageId: (JSON.parse(prompt.user).history as { id: string }[]).at(-1)!.id, mealType: null, mealDate: null, localTime: null,
+      food: { mealName: 'proteindrik', energyKcal: { value: 1800, quote: '1800 kcal' }, proteinGrams: null,
+        carbohydratesGrams: null, fatGrams: null, fiberGrams: null } });
+    const { turn, assistant, review, changes } = setup('chat', undefined, totalApproved);
+    turn('', [photo]);
+    assistant('I dag har du spist 1800 kcal.');
+    const request = turn('Log den');
+    Object.assign(request, { jarvisPi: 'turn' });
+    const change = operation === 'confirm_estimate' ? { operation } : { operation, food: { mealName: 'Dag', energyKcal: 1800 } };
+    expect(await review.execute({ change }, request, signal)).not.toMatchObject({ status: 'committed' });
     expect(changes.publish).not.toHaveBeenCalled();
   });
 

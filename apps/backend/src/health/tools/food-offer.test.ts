@@ -124,19 +124,21 @@ describe('approving an estimate of a photo', () => {
   const sent = message('3', 'dan', '', '2026-12-01T12:00:00Z');
   const uploaded = { ...sent, attachments: [upload] };
   const seen = { ...sent, metadata: { visualContext: look } };
-  const shown = message('4', 'jarvis', 'For 220 ml anslår jeg: Protein: 24 g Kalorier: ca. **101** kcal Fedt: 0 g', '2026-12-01T12:00:02Z');
+  const shown = { ...message('4', 'jarvis', 'For 220 ml anslår jeg: Protein: 24 g Kalorier: ca. **101** kcal Fedt: 0 g',
+    '2026-12-01T12:00:02Z'), replyToTurnId: '3' };
   const banana = message('1', 'dan', 'How much is a banana?', '2026-12-01T08:00:00Z');
   const bananaOffer = message('2', 'jarvis', 'A banana is about 90 kcal.', '2026-12-01T08:00:02Z');
   const yes = message('9', 'dan', 'Log den', '2026-12-01T12:01:00Z');
   const output = (mealName: string, offerMessageId = '4') => ({ status: 'approved', offerMessageId, mealType: null, mealDate: null,
     localTime: null, food: { mealName, energyKcal: { value: 101, quote: '101 kcal' }, proteinGrams: { value: 24, quote: '24 g' },
       carbohydratesGrams: null, fatGrams: { value: 0, quote: '0 g' }, fiberGrams: null } });
-  async function resolve(history: ConversationMessage[], mealName: string, describePhoto?: () => Promise<string | null>,
-    offerMessageId = '4') {
+  type History = Parameters<typeof resolveFoodOffer>[0]['history'];
+  async function resolve(history: History, mealName: string, describePhoto?: () => Promise<string | null>,
+    answer: object = output(mealName)) {
     let prompt = '';
     const result = await resolveFoodOffer({ source: yes, history, describePhoto, model: async (input) => {
       prompt = input.user;
-      return JSON.stringify(output(mealName, offerMessageId));
+      return JSON.stringify(answer);
     } }, signal);
     return { result, asked: (JSON.parse(prompt).history as { id: string; photo?: string }[]) };
   }
@@ -184,6 +186,38 @@ describe('approving an estimate of a photo', () => {
     const { result } = await resolve([uploaded, shown, message('5', 'dan', 'And soup?', '2026-12-01T12:00:30Z'), newer],
       'proteindrik', async () => 'proteindrik');
     expect(result).toEqual({ status: 'unanswered' });
+  });
+
+  const total = { ...shown, text: 'I dag har du spist 1800 kcal.' };
+  const macroTotal = { ...shown, text: 'I dag har du spist 1800 kcal og 90 g protein.' };
+  const diaryRead = { ...uploaded, toolCalls: [{ id: '1', tool: 'health_query', outcome: 'ok' as const, taskId: null }] };
+  it.each<[string, History]>([
+    ['a bare daily total', [uploaded, total]],
+    ['a total Jarvis read from the diary', [diaryRead, macroTotal]],
+    ['a summary that answers no turn', [uploaded, { ...macroTotal, replyToTurnId: undefined }]],
+  ])('does not save %s as the pictured meal', async (_, history) => {
+    const answer = output('proteindrik');
+    Object.assign(answer.food, { energyKcal: { value: 1800, quote: '1800 kcal' }, proteinGrams: null, fatGrams: null });
+    expect((await resolve(history, 'proteindrik', async () => 'proteindrik', answer)).result).toEqual({ status: 'unanswered' });
+  });
+
+  it('drops the picture once Jarvis has looked at something newer', async () => {
+    const newer = [{ ...seen, id: '5', at: shown.at, metadata: { visualContext: { ...look, description: 'A banana.' } } },
+      message('6', 'jarvis', 'Det ligner en banan.', '2026-12-01T12:00:30Z')];
+    expect((await resolve([seen, shown, ...newer], 'proteindrik')).result).toEqual({ status: 'unanswered' });
+  });
+
+  it('does not let one shown figure stand for two nutrients', async () => {
+    for (const quote of ['24 g', 'Protein: 24 g']) {
+      const answer = output('proteindrik');
+      Object.assign(answer.food, { carbohydratesGrams: { value: 24, quote } });
+      expect((await resolve([seen, shown], 'proteindrik', undefined, answer)).result).toEqual({ status: 'unanswered' });
+    }
+    const equal = output('proteindrik');
+    Object.assign(equal.food, { proteinGrams: { value: 10, quote: '10 g' }, fatGrams: { value: 10, quote: '10 g' } });
+    const offer = { ...shown, text: '101 kcal. Protein: 10 g Fedt: 10 g' };
+    expect((await resolve([seen, offer], 'proteindrik', undefined, equal)).result)
+      .toMatchObject({ status: 'approved', food: { proteinGrams: 10, fatGrams: 10 } });
   });
 
   it('still requires the shown numbers', async () => {

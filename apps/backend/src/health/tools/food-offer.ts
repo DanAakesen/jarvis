@@ -4,7 +4,7 @@ import type { ConversationHistoryMessage, ConversationMessage } from '../../core
 import { dayKey, localDateTimeInstant, localTimeLabel } from '../../proactive/time.js';
 import type { MealInput, Nutrients } from '../nutrition/model.js';
 import { mealDatesSchema } from '../nutrition/review.js';
-import { energyTextPattern } from './food-label.js';
+import { bareMassOrVolPattern, energyTextPattern } from './food-label.js';
 
 type FoodOfferStatus = 'declined' | 'new' | 'revised' | 'unanswered' | 'no_offer' | 'unavailable';
 export type FoodOfferResolution = { status: FoodOfferStatus } | {
@@ -15,7 +15,7 @@ export type FoodOfferResolution = { status: FoodOfferStatus } | {
   requestedDates: readonly string[];
   food: Nutrients & { mealName: string; mealType: string | null; occurredAt: string };
 };
-type OfferMessage = ConversationMessage & Partial<Pick<ConversationHistoryMessage, 'attachments'>>;
+type OfferMessage = ConversationMessage & Partial<Pick<ConversationHistoryMessage, 'attachments' | 'toolCalls'>>;
 /** The description already stored for an uploaded picture, or null when there is none. */
 export type DescribeFoodPhoto = (attachmentId: string) => Promise<string | null>;
 interface ResolveFoodOfferInput {
@@ -24,6 +24,8 @@ interface ResolveFoodOfferInput {
   draft?: { messageId: string; meal: MealInput } | null | undefined;
   model?: ApprovalModelPort | undefined;
   describePhoto?: DescribeFoodPhoto | undefined;
+  /** Whether that turn's own intake is already saved. */
+  turnLogged?: ((turn: ConversationMessage) => Promise<boolean>) | undefined;
 }
 
 const unanswered = { status: 'unanswered' } as const;
@@ -81,18 +83,25 @@ const statedNumber = (literal: string, value: number, tolerance = 0) =>
 const numberLiterals = /\d+(?:[.,]\d+)*/gu;
 const tolerance = (value: number) => Math.max(1, value * 0.02);
 
-// Require the quantity itself to occur in its cited source. The interpreter associates that excerpt with a nutrient.
-function supportsQuantity(message: string, evidence: z.infer<typeof numericEvidence>, maximum: number) {
-  if (evidence.value > maximum) return false;
+const plain = (value: string) => value.replace(/\*\*|__/gu, '');
+
+// Where the cited excerpt states this quantity. The interpreter associates that excerpt with a nutrient.
+function quantityPositions(message: string, evidence: z.infer<typeof numericEvidence>, maximum: number): number[] {
+  if (evidence.value > maximum) return [];
   // Chat emphasis ("**520** kcal") is not part of the quoted words.
-  const plain = (value: string) => value.replace(/\*\*|__/gu, '');
   const text = plain(message);
   const quote = plain(evidence.quote);
-  const start = text.indexOf(quote);
-  if (start < 0) return false;
-  return Array.from(text.matchAll(numberLiterals)).some(({ 0: literal, index }) =>
-    index >= start && index + literal.length <= start + quote.length && statedNumber(literal, evidence.value));
+  if (!quote) return [];
+  const starts: number[] = [];
+  for (let start = text.indexOf(quote); start >= 0; start = text.indexOf(quote, start + 1)) starts.push(start);
+  return Array.from(text.matchAll(numberLiterals)).flatMap(({ 0: literal, index }) =>
+    statedNumber(literal, evidence.value) && starts.some(start => index >= start && index + literal.length <= start + quote.length)
+      ? [index] : []);
 }
+
+// Whether every quantity can have a figure of its own.
+const ownFigures = (positions: readonly number[][], used: readonly number[] = []): boolean => !positions.length ||
+  positions[0]!.some(at => !used.includes(at) && ownFigures(positions.slice(1), [...used, at]));
 
 /** Whether Jarvis actually showed this energy total in one of these messages. */
 export function showsEnergy(history: readonly ConversationMessage[], energyKcal: number): boolean {
@@ -101,7 +110,7 @@ export function showsEnergy(history: readonly ConversationMessage[], energyKcal:
 }
 
 const showsCalories = (message: ConversationMessage) => message.role === 'jarvis' &&
-  energyTextPattern.test(message.text.replace(/\*\*|__/gu, ''));
+  energyTextPattern.test(plain(message.text));
 const uploadedImages = (message: OfferMessage) =>
   message.attachments?.filter(attachment => attachment.contentType.startsWith('image/')) ?? [];
 function seenCameraLook(message: OfferMessage) {
@@ -112,15 +121,23 @@ function seenCameraLook(message: OfferMessage) {
 const lastIndex = <T>(items: readonly T[], matches: (item: T) => boolean) =>
   items.reduce((found, item, index) => matches(item) ? index : found, -1);
 
-// The picture behind Jarvis's latest estimate: on Dan's last message before it, with no newer upload since.
+// Reads that put recorded totals or targets, rather than the pictured meal, into a reply.
+const diaryReads = new Set(['health_query', 'health_show', 'health_nutrition_targets', 'health_nutrition_suggest']);
+
+// The picture behind Jarvis's latest estimate. The reply must answer that turn, which read no recorded figures, and state a
+// portion or gram figure beside the calories; nothing newer may have been uploaded or looked at since.
 function estimatedPhoto(source: OfferMessage, prior: readonly OfferMessage[]) {
   const at = lastIndex(prior, showsCalories);
+  const offer = prior[at];
   const before = prior.slice(0, Math.max(at, 0));
   const turn = before[lastIndex(before, message => message.role === 'dan')];
-  if (!turn || !uploadedImages(turn).length && !seenCameraLook(turn) ||
-      [...prior.slice(at + 1), source].some(message => message.role === 'dan' && uploadedImages(message).length)) return null;
+  if (!offer || !turn || !uploadedImages(turn).length && !seenCameraLook(turn) ||
+      offer.replyToTurnId !== turn.id || !bareMassOrVolPattern.test(plain(offer.text)) ||
+      turn.toolCalls?.some(call => call.outcome === 'ok' && diaryReads.has(call.tool)) ||
+      prior.slice(at + 1).some(message => message.role === 'dan' && (uploadedImages(message).length || seenCameraLook(message))) ||
+      uploadedImages(source).length) return null;
   // Only words about this meal may name it: nothing up to an earlier estimate.
-  return { offerId: prior[at]!.id, turn, words: prior.slice(lastIndex(before, showsCalories) + 1, at + 1) };
+  return { offerId: offer.id, turn, words: prior.slice(lastIndex(before, showsCalories) + 1, at + 1) };
 }
 
 async function photoDescription(turn: OfferMessage, describe: DescribeFoodPhoto | undefined): Promise<string | null> {
@@ -131,12 +148,11 @@ async function photoDescription(turn: OfferMessage, describe: DescribeFoodPhoto 
 const mentions = (texts: readonly string[], name: string) =>
   texts.some(text => text.toLocaleLowerCase().includes(name.toLocaleLowerCase()));
 
-function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extractedFood>): Nutrients | null {
+function quotedNumbers(offer: ConversationMessage, food: z.infer<typeof extractedFood>, pictured: boolean): Nutrients | null {
   const fields = ['energyKcal', 'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams'] as const;
-  for (const field of fields) {
-    const evidence = food[field];
-    if (evidence && !supportsQuantity(offer.text, evidence, field === 'energyKcal' ? 10000 : 1000)) return null;
-  }
+  const positions = fields.flatMap(field => food[field]
+    ? [quantityPositions(offer.text, food[field], field === 'energyKcal' ? 10000 : 1000)] : []);
+  if (positions.some(found => !found.length) || pictured && !ownFigures(positions)) return null;
   return { energyKcal: food.energyKcal.value, proteinGrams: food.proteinGrams?.value ?? null,
     carbohydratesGrams: food.carbohydratesGrams?.value ?? null, fatGrams: food.fatGrams?.value ?? null,
     fiberGrams: food.fiberGrams?.value ?? null };
@@ -159,7 +175,7 @@ function restatesDraft(offerId: string, numbers: Nutrients | null, draft: { mess
   return offerId === shown?.id && offerId === replies.at(-1)?.id;
 }
 
-export async function resolveFoodOffer({ source, history, draft, model, describePhoto }: ResolveFoodOfferInput,
+export async function resolveFoodOffer({ source, history, draft, model, describePhoto, turnLogged }: ResolveFoodOfferInput,
   signal: AbortSignal): Promise<FoodOfferResolution> {
   signal.throwIfAborted();
   if (source.role !== 'dan' || !/^[1-9]\d{0,18}$/u.test(source.id) || !source.text.trim() || Buffer.byteLength(source.text) > 10_000) return unanswered;
@@ -167,7 +183,8 @@ export async function resolveFoodOffer({ source, history, draft, model, describe
   const prior = priorMessages(source, history);
   if (!draft && !prior.some(message => message.role === 'jarvis')) return { status: 'no_offer' };
   if (!model) return { status: 'unavailable' };
-  const photo = estimatedPhoto(source, prior);
+  const estimated = estimatedPhoto(source, prior);
+  const photo = estimated && !await turnLogged?.(estimated.turn) ? estimated : null;
   const pictured = photo ? await photoDescription(photo.turn, describePhoto) : null;
   signal.throwIfAborted();
   const describe = ({ id, role, text, at }: ConversationMessage) => ({ id, role, text, date: dayKey(at), time: localTimeLabel(at),
@@ -199,7 +216,7 @@ export async function resolveFoodOffer({ source, history, draft, model, describe
         mealName = name;
       }
     }
-    const numbers = mealName ? quotedNumbers(offer!, answer.food!) : null;
+    const numbers = mealName ? quotedNumbers(offer!, answer.food!, photo?.offerId === offer!.id) : null;
     let meal: Nutrients & { mealName: string; mealType: string | null };
     let originalTime: Date;
     const namesDraft = draft && answer.offerMessageId === draft.messageId;

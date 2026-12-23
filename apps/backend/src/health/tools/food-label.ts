@@ -903,7 +903,7 @@ function parseBasisPortion(basis: LabelBasis | undefined): RequestedPortion | nu
     : 'invalid';
 }
 
-const bareMassOrVolPattern = new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}(?![\\p{L}\\d])`, 'iu');
+export const bareMassOrVolPattern = new RegExp(`(?<![\\p{L}\\d.,])${num}\\s*${massUnit}(?![\\p{L}\\d])`, 'iu');
 
 function quoteMatchesEvidence(quoted: PortionEvidence, evidence: PortionEvidence, quoteText: string): boolean {
   if (quoted.kind === 'none' && evidence.kind === 'none') {
