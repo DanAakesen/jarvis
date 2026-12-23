@@ -65,7 +65,7 @@ test("an unconfirmed sleep goal save is read back fresh and never sent twice", a
   const unread = await save(7.5, "The server could not confirm the change. Refresh before retrying.", new Error("offline"));
   assert.equal("hours" in unread, false);
   assert.match(unread.message, /could not confirm the save/);
-  assert.match((await save(7.5, "Coach profile first.", null)).message, /Not saved to Jarvis\. Coach profile first\./);
+  assert.match((await save(7.5, "Jarvis is limiting requests.", null)).message, /Not saved to Jarvis\. Jarvis is limiting requests\./);
   assert.deepEqual(await save(7.5, "Jarvis returned HTTP 404."), { message: "Not saved. Jarvis's sleep goal is unavailable.", calls: ["saveSleepTarget"] });
 });
 

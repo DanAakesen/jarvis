@@ -148,7 +148,7 @@ export async function saveSleepGoal(api, value) {
     try { hours = await readSleepGoal(api); }
     catch { return { message: "Jarvis could not confirm the save. Press Enter to check it and retry." }; }
     if (hours === value) return { hours };
-    // A refusal carries Jarvis's own reason, such as a missing coach profile.
+    // A refusal carries its own reason.
     return { hours, message: /HTTP 5\d\d|could not confirm/.test(reason)
       ? "Not saved. Jarvis " + (hours === null ? "has no sleep goal" : "still has " + hours + " h") + ". Press Enter to retry."
       : "Not saved to Jarvis. " + reason };
