@@ -3,7 +3,7 @@ import { healthQuerySources, isHealthQuery } from '@jarvis/contracts';
 import type { HealthCursor } from '../health/read-model.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { dateOnly } from '../health/value.js';
-import { activeEnergyMetrics, pickDailyEnergy, restingEnergyMetrics } from '../nutrition/budget.js';
+import { activeEnergyMetrics, pickDailyEnergy, restingEnergyMetrics, withoutPartialTotals } from '../nutrition/budget.js';
 import { progressRanges } from '../progress/model.js';
 import type { NutritionStore } from '../nutrition/store.js';
 import { instant as nutritionInstant, text as nutritionText } from '../nutrition/model.js';
@@ -137,13 +137,17 @@ async function trainingSessions(data: HealthData, today: string, signal: AbortSi
   }
 }
 // workoutCount stays the gym + runs figure the weekly goals use; allSessions is every session.
-function sessionCounts(sessions: Awaited<ReturnType<typeof trainingSessions>>, from: string) {
-  if (!sessions) return { allSessions: null, workoutCount: null, gymSessions: null, runs: null, otherSessions: null };
+function sessionBreakdown(sessions: Awaited<ReturnType<typeof trainingSessions>>, from: string) {
+  if (!sessions) return { allSessions: null, workoutCount: null, gymSessions: null, runs: null, otherSessions: null, sessions: null };
   const counts = { gym: 0, run: 0, other: 0 };
-  for (const session of sessions) if (session.date >= from) counts[session.category] += 1;
-  return { allSessions: counts.gym + counts.run + counts.other, workoutCount: counts.gym + counts.run,
-    gymSessions: counts.gym, runs: counts.run, otherSessions: counts.other };
+  const counted = sessions.filter(session => session.date >= from);
+  for (const session of counted) counts[session.category] += 1;
+  return { allSessions: counted.length, workoutCount: counts.gym + counts.run,
+    gymSessions: counts.gym, runs: counts.run, otherSessions: counts.other, sessions: counted };
 }
+
+// Says that a legacy `workouts` list has no Jarvis-only sessions; `sessions` is the matched list the counts use.
+const syncedOnly = 'synced_apple_health_only';
 
 // Every stored row in the range: one page of all metrics can end after a few weeks.
 async function metricHistory(health: ReturnType<NonNullable<HealthData['health']>>,
@@ -178,11 +182,14 @@ async function healthSummary(data: HealthData, request: FastifyRequest, signal: 
   const workoutRows = rows(workouts);
   const weeklyRows = rows(weeklyWorkouts);
   return {
-    status: metricRows.length || sleepRows.length || workoutRows.length ? 'available' : 'empty',
+    status: metricRows.length || sleepRows.length || workoutRows.length || sessions?.some(session => session.date === today)
+      ? 'available' : 'empty',
     timeZone: 'Europe/Copenhagen',
-    today: { date: today, metrics: metricRows, sleep: sleepRows, workouts: workoutRows },
-    thisWeek: { startDate: monday, endDate: today, ...sessionCounts(sessions, monday) },
-    rolling7: { startDate: weekStart, endDate: today, workouts: weeklyRows, ...sessionCounts(sessions, weekStart) },
+    today: { date: today, metrics: metricRows.map(withoutPartialTotals), sleep: sleepRows,
+      workouts: workoutRows, workoutsScope: syncedOnly },
+    thisWeek: { startDate: monday, endDate: today, ...sessionBreakdown(sessions, monday) },
+    rolling7: { startDate: weekStart, endDate: today, workouts: weeklyRows, workoutsScope: syncedOnly,
+      ...sessionBreakdown(sessions, weekStart) },
     sync: { feeds: sync.feeds, heartbeat: sync.heartbeat, inbox: sync.inbox },
     targets: data.trainingTargets
       ? await data.trainingTargets(request).read(signal).then(presentTrainingTargets, () => {
@@ -291,10 +298,10 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
     },
   });
   const healthSummaryTool = readTool('health_summary',
-    'Read today’s retained Health metrics, sleep, workouts and upload freshness, plus workout counts and the owner’s configured training targets. For “this week” use thisWeek (Monday to today); use rolling7 only for the last 7 days. Both count sessions from Apple Health and the Jarvis log, matched as on the Health page. For how many workouts, use allSessions (gym, runs and every other activity, such as cycling); only gymSessions and runs count towards the weekly goals, and workoutCount is just those two added. Null means unavailable, and rolling7.workouts lists only synced rows. Unset targets remain null and are listed as missing; no defaults are inferred. Unknown or absent data stays explicit; freshness is processing evidence, not proof of source completeness. No fixed renderer, estimate, or live-device claim.',
+    'Read today’s retained Health metrics, sleep, workouts and upload freshness, plus workout sessions, their counts and the owner’s configured training targets. For “this week” use thisWeek (Monday to today); use rolling7 only for the last 7 days. Both count and list (sessions) the sessions from Apple Health and the Jarvis log, matched as on the Health page. For how many workouts, use allSessions (gym, runs and every other activity, such as cycling); only gymSessions and runs count towards the weekly goals, and workoutCount is just those two added. Answer which workouts from sessions; the workouts lists (today and rolling7) hold only synced Apple Health rows. A metric with dailyTotal unknown is a partial or invalid upload: say the day’s total is unknown, never add it up or call it zero. Null means unavailable. Unset targets remain null and are listed as missing; no defaults are inferred. Unknown or absent data stays explicit; freshness is processing evidence, not proof of source completeness. No fixed renderer, estimate, or live-device claim.',
     schema(), async (_input, request, signal) => healthSummary(data, request, signal, now()));
   const healthHistoryTool = readTool('health_history',
-    'Read retained health metrics, sleep and workouts in at most one 93-date Europe/Copenhagen window per call. Replay coverage.continuation with the same explicit requested dates; exhausted categories are not replayed. Defaults to the latest 30 days. Future dates are refused.',
+    'Read retained health metrics, sleep and workouts in at most one 93-date Europe/Copenhagen window per call. Replay coverage.continuation with the same explicit requested dates; exhausted categories are not replayed. Defaults to the latest 30 days. Future dates are refused. A metric with dailyTotal unknown is a partial or invalid upload: treat that day’s total as unknown, not zero. Workouts are synced Apple Health rows only; Jarvis-logged sessions are not in them.',
     schema({ ...rangeProperties, limit: { type: 'integer', minimum: 1, maximum: 100 }, continuation: continuationSchema }), async (raw, request, signal) => {
       const input = toolInput(raw, ['startDate', 'endDate', 'limit', 'continuation']);
       const { requestedPeriod, period, cursors } = historyScope(input, now(), 'health');
@@ -314,7 +321,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       return {
         status: coverage.hasMore ? 'partial' : coverage.returned ? 'available' : 'empty',
         period, requestedPeriod, timezone: period.timeZone, coverage,
-        metrics: { items: metrics.items, next: metrics.next, hasMore: metrics.truncated, units: 'retained per-record unit' },
+        metrics: { items: metrics.items.map(withoutPartialTotals), next: metrics.next, hasMore: metrics.truncated, units: 'retained per-record unit' },
         sleep: { items: sleep.items, next: sleep.next, hasMore: sleep.truncated, units: 'hours as retained by the source processor' },
         workouts: { items: workouts.items, next: workouts.next, hasMore: workouts.truncated, units: 'retained per-record unit' },
         sourceProcessedCommittedAt: sync.feeds,
@@ -582,7 +589,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
   };
   return [
     grouped('health_summary',
-      'Read source-compatible health summary or historical health. Set operation to get_health_summary or get_health_history. The summary’s thisWeek (Monday to today) answers “this week”; rolling7 is only the last 7 days. For workouts in general use allSessions; workoutCount is only the gym and run goal sessions. Each history call reads one window of at most 93 dates/100 rows per category. For wider periods or more rows, replay coverage.continuation with the original explicit startDate/endDate until exhausted or the assistant tool/time budget is reached. Null category cursors mean exhausted, not restart. Fetch subsequent pages when the answer requires them; otherwise disclose actual loaded windows/records and remaining limits. A first page is not the full year/history; failed, interrupted or budget-limited traversal is partial. Source completeness stays unknown even after retained exhaustion.',
+      'Read source-compatible health summary or historical health. Set operation to get_health_summary or get_health_history. The summary’s thisWeek (Monday to today) answers “this week”; rolling7 is only the last 7 days. For workouts in general use allSessions; workoutCount is only the gym and run goal sessions. Name them from thisWeek.sessions or rolling7.sessions, not the synced-only workouts lists. A metric with dailyTotal unknown has an unknown day total, not zero. Each history call reads one window of at most 93 dates/100 rows per category. For wider periods or more rows, replay coverage.continuation with the original explicit startDate/endDate until exhausted or the assistant tool/time budget is reached. Null category cursors mean exhausted, not restart. Fetch subsequent pages when the answer requires them; otherwise disclose actual loaded windows/records and remaining limits. A first page is not the full year/history; failed, interrupted or budget-limited traversal is partial. Source completeness stays unknown even after retained exhaustion.',
       [{ operation: 'get_health_summary', tool: healthSummaryTool },
         { operation: 'get_health_history', tool: healthHistoryTool }]),
     {

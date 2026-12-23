@@ -1,10 +1,13 @@
+import { healthQuerySources } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import type sql from 'mssql';
 import { describe, expect, it, vi } from 'vitest';
 import { createOwnerInteractionService } from '../../core/owner-interactions.js';
 import { HealthReadModel } from '../health/read-model.js';
 import { buildProgress, type ProgressRows } from '../progress/model.js';
-import type { HealthData } from '../query.js';
+import { HealthQueryService, type HealthData } from '../query.js';
+import { healthQueryTool } from './query.js';
+import { healthShowTool } from './show.js';
 import { healthSourceTools } from './source-tools.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
@@ -232,14 +235,29 @@ describe('Chat totals match the Health pages', () => {
 
   it('counts every session this week and over seven days, keeping gym and runs apart from other activities', async () => {
     const sunday = await summary('2026-11-22', reader('2026-11-22'));
-    expect(sunday.thisWeek).toEqual({ startDate: '2026-11-16', endDate: '2026-11-22', ...counts(4, 2, 1, 1) });
+    expect(sunday.thisWeek).toEqual({ startDate: '2026-11-16', endDate: '2026-11-22', ...counts(4, 2, 1, 1), sessions: expect.any(Array) });
     expect(progressAt('2026-11-22', training, 'week').training.current).toMatchObject({ gymSessions: 2, runs: 1, otherSessions: 1 });
     expect(sunday.rolling7).toMatchObject(counts(4, 2, 1, 1));
     expect(sunday.rolling7.workouts).toHaveLength(3);
+    expect(sunday.rolling7.workoutsScope).toBe('synced_apple_health_only');
+    // The same matched sessions as the Health page: the watch gym session once, and the Jarvis-only one present.
+    for (const block of [sunday.thisWeek, sunday.rolling7]) {
+      expect(block.sessions).toEqual(progressAt('2026-11-22', training, '7d').training.current.sessions);
+      expect((block.sessions as { date: string; category: string; source: string }[])
+        .map(session => [session.date, session.category, session.source]).sort()).toEqual([
+        ['2026-11-16', 'gym', 'both'], ['2026-11-17', 'other', 'apple_health'],
+        ['2026-11-18', 'gym', 'jarvis'], ['2026-11-22', 'run', 'apple_health'],
+      ]);
+    }
 
     const monday = await summary('2026-11-23', reader('2026-11-23'));
-    expect(monday.thisWeek).toEqual({ startDate: '2026-11-23', endDate: '2026-11-23', ...counts(0, 0, 0, 0) });
+    expect(monday.thisWeek).toEqual({ startDate: '2026-11-23', endDate: '2026-11-23', ...counts(0, 0, 0, 0), sessions: [] });
     expect(monday.rolling7).toMatchObject({ startDate: '2026-11-17', ...counts(3, 1, 1, 1) });
+    expect(monday.rolling7.sessions).toHaveLength(3);
+
+    // A day with only a Jarvis log is not empty.
+    const logged = await summary('2026-11-18', reader('2026-11-18'));
+    expect(logged.status).toBe('available');
   });
 
   it('shows a cycling-only week as workouts that count towards neither goal', async () => {
@@ -247,17 +265,20 @@ describe('Chat totals match the Health pages', () => {
     const result = await summary('2026-11-22', reader('2026-11-22', cycling), signal(), cycling);
     expect(result.thisWeek).toMatchObject(counts(2, 0, 0, 2));
     expect(result.rolling7).toMatchObject(counts(2, 0, 0, 2));
+    expect(result.thisWeek.sessions).toMatchObject([
+      { category: 'other', source: 'apple_health' }, { category: 'other', source: 'apple_health' },
+    ]);
   });
 
   it('separates no recorded sessions from counts that cannot be read, and keeps cancellation', async () => {
     const empty = await summary('2026-11-22', reader('2026-11-22', none), signal(), none);
-    expect(empty).toMatchObject({ status: 'empty', thisWeek: counts(0, 0, 0, 0) });
+    expect(empty).toMatchObject({ status: 'empty', thisWeek: { ...counts(0, 0, 0, 0), sessions: [] } });
 
     const failing = { readWithReadableGoals: async () => { throw new Error('synthetic'); } };
     for (const progress of [failing, undefined]) {
       const result = await summary('2026-11-22', progress);
-      expect(result.thisWeek).toMatchObject(counts(null, null, null, null));
-      expect(result.rolling7).toMatchObject(counts(null, null, null, null));
+      expect(result.thisWeek).toMatchObject({ ...counts(null, null, null, null), sessions: null });
+      expect(result.rolling7).toMatchObject({ ...counts(null, null, null, null), sessions: null });
       expect(result.rolling7.workouts).toHaveLength(3);
     }
 
@@ -305,5 +326,74 @@ describe('Chat totals match the Health pages', () => {
         .toMatchObject({ activeKcal: day.activeKcal, restingKcal: day.restingKcal });
     }
     expect(result.totals).toMatchObject({ intakeKcal: 6_000, expenditureKcal: null, netKcal: null });
+  });
+
+  it('never hands Chat a partial iPhone figure as a day total, on any history page', async () => {
+    const reading = (name: string, value: number, ingestion: string, aggregation: string, merged = false) => ({
+      metric_name: name, metric_date: new Date('2026-11-21'), unit: 'u', value, min_value: value, avg_value: value,
+      max_value: value, ingestion_id: ingestion, updated_at: new Date('2026-11-21T11:00:00Z'),
+      read_aggregation: aggregation, read_merged_daily_total: merged ? 'true' : null,
+    });
+    db.metrics = [
+      reading('active_energy', -5, 'export-1', 'sum'),
+      reading('active_energy_burned', 500, 'ios-new', 'sum', true),
+      reading('apple_exercise_time', 7, 'ios-old', 'sum'),
+      reading('basal_energy_burned', 120, 'ios-new', 'sum'),
+      reading('heart_rate', 61, 'ios-new', 'average'),
+      reading('step_count', 4_000, 'export-1', 'sum'),
+      reading('walking_running_distance', 0.4, 'ios-new', 'sum'),
+    ];
+    const figures = {
+      active_energy: null, active_energy_burned: 500, apple_exercise_time: null, basal_energy_burned: null,
+      heart_rate: 61, step_count: 4_000, walking_running_distance: null,
+    };
+    const health = HealthReadModel.forOwner({} as sql.ConnectionPool, owner);
+    const data = { health: () => health } as unknown as HealthData;
+    const tools = healthSourceTools(data, () => ({}) as never, (() => ({})) as never, () => Date.parse('2026-11-21T12:00:00Z'));
+    type Row = { metric_name: keyof typeof figures } & Record<string, unknown>;
+    const check = (items: Row[]) => {
+      expect(items.map(row => row.metric_name)).toEqual(Object.keys(figures));
+      for (const row of items) {
+        const value = figures[row.metric_name];
+        expect([row.value, row.min_value, row.avg_value, row.max_value]).toEqual([value, value, value, value]);
+        expect(row.dailyTotal).toBe(value === null ? 'unknown' : undefined);
+        expect(row.dailyTotalReason).toBe(value !== null ? undefined
+          : row.metric_name === 'active_energy' ? 'invalid_value' : 'partial_iphone_upload');
+      }
+    };
+
+    const today = await tools.find(tool => tool.name === 'health_summary')!
+      .execute({ operation: 'get_health_summary' }, request, signal()) as { today: { metrics: Row[] } };
+    check(today.today.metrics);
+
+    const history = tools.find(tool => tool.name === 'health_summary')!;
+    const paged: Row[] = [];
+    let continuation: unknown;
+    let pages = 0;
+    do {
+      const page = await history.execute({ operation: 'get_health_history', startDate: '2026-11-21', endDate: '2026-11-21', limit: 3,
+        ...(continuation ? { continuation } : {}) }, request, signal()) as {
+          metrics: { items: Row[] }; coverage: { continuation: unknown };
+        };
+      paged.push(...page.metrics.items);
+      continuation = page.coverage.continuation;
+      pages += 1;
+    } while (continuation && pages < 5);
+    expect(pages).toBe(3);
+    check(paged);
+
+    const query = healthQueryTool(new HealthQueryService({ health: () => health } as never));
+    const first = await query.execute({ source: healthQuerySources.metrics, startDate: '2026-11-21', endDate: '2026-11-21', limit: 4 },
+      request, signal()) as { items: Row[]; coverage: { next: unknown } };
+    const second = await query.execute({ source: healthQuerySources.metrics, startDate: '2026-11-21', endDate: '2026-11-21', limit: 4,
+      cursor: first.coverage.next }, request, signal()) as { items: Row[] };
+    check([...first.items, ...second.items]);
+
+    const workspace = { ...request, headers: {}, server: { ownerObjectId: owner, jarvisTools: { list: () => [] },
+      workspaceCommands: { isConnected: () => true, execute: async () => 'chat' } } } as unknown as FastifyRequest;
+    const shown = await healthShowTool(new HealthQueryService({ health: () => health } as never))
+      .execute({ source: healthQuerySources.metrics, startDate: '2026-11-21', endDate: '2026-11-21' }, workspace, signal()) as
+      { result: { items: Row[] } };
+    check(shown.result.items);
   });
 });

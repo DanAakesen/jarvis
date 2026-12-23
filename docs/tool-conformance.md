@@ -54,7 +54,7 @@ and when this file no longer matches the registry.
 | 12 | `health_saved_food` | 489 | 489 | 686 |
 | 13 | `health_nutrition_history` | 447 | 447 | 686 |
 | 14 | `message_dan` | 444 | 444 | 880 |
-| 15 | `health_query` | 391 | 391 | 1182 |
+| 15 | `health_query` | 391 | 391 | 1209 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
 

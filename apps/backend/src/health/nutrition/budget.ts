@@ -10,6 +10,7 @@
  * reason code and leaves the dependent figure null; it is never treated as zero. The owner's figures are private
  * health data, so tests use synthetic numbers and nothing here carries a default.
  */
+import { healthkitDailyTotalMetrics } from '../health/normalize.js';
 import { nutrients, text, type Suggestion } from './model.js';
 import type { NutritionTargets } from './targets.js';
 
@@ -29,6 +30,27 @@ const dateKey = (value: unknown): string | null => value instanceof Date
 function count(value: unknown): number | null {
   const parsed = typeof value === 'bigint' ? Number(value) : typeof value === 'string' && /^\d{1,15}$/u.test(value) ? Number(value) : value;
   return typeof parsed === 'number' && Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/** An unmarked iPhone batch holds only the samples since its last sync, never a day total. */
+export const partialPhoneBatch = (merged: boolean, ingestionId: unknown): boolean =>
+  !merged && optionalText(ingestionId)?.startsWith('ios-') === true;
+
+const energyMetrics: readonly unknown[] = [...activeEnergyMetrics, ...restingEnergyMetrics];
+
+/**
+ * Blanks every figure of a stored metric row that cannot be read as that day's total. The row stays, so paging
+ * is unchanged, and no figure is left for a reader or chart to fall back on.
+ */
+export function withoutPartialTotals<Row extends Record<string, unknown>>(row: Row): Row {
+  const fields = row.fields as { aggregation?: unknown; mergedDailyTotal?: unknown } | null | undefined;
+  const energy = energyMetrics.includes(row.metric_name);
+  const summed = energy || fields?.aggregation === 'sum' || healthkitDailyTotalMetrics.includes(String(row.metric_name));
+  const reason = summed && partialPhoneBatch(fields?.mergedDailyTotal === true, row.ingestion_id) ? 'partial_iphone_upload'
+    : energy && typeof row.value === 'number' && !(row.value >= 0 && Number.isFinite(row.value)) ? 'invalid_value'
+      : null;
+  return reason === null ? row
+    : { ...row, value: null, min_value: null, avg_value: null, max_value: null, dailyTotal: 'unknown', dailyTotalReason: reason };
 }
 
 export type ActiveEnergyReason =
@@ -79,7 +101,7 @@ export function pickDailyEnergy<Metric extends string>(
     if (!row) continue;
     const merged = (row.fields as { mergedDailyTotal?: unknown } | null)?.mergedDailyTotal === true;
     // Exporters aggregate energy per day. An unmarked iOS batch may contain only recent intervals.
-    if (!merged && optionalText(row.ingestion_id)?.startsWith('ios-')) {
+    if (partialPhoneBatch(merged, row.ingestion_id)) {
       reason = 'active_energy_invalid';
       continue;
     }

@@ -14,7 +14,8 @@ import { muscleGroupsFromLegacySessionType, workoutSessionTypes } from '../gym/w
 import { matchWorkouts } from '../health/workout-match.js';
 import { classifyManualWorkout, classifySyncedWorkout, normalizeAppleWorkoutType, type CountedWorkoutCategory } from '../health/workout-type.js';
 import {
-  activeEnergyMetrics, deriveBudget, pickActiveEnergy, pickDailyEnergy, restingEnergyMetrics, totalMeals, type ActiveEnergy,
+  activeEnergyMetrics, deriveBudget, partialPhoneBatch, pickActiveEnergy, pickDailyEnergy, restingEnergyMetrics, totalMeals,
+  type ActiveEnergy,
 } from '../nutrition/budget.js';
 import { copenhagenDate } from '../nutrition/model.js';
 import type { NutritionTargets } from '../nutrition/targets.js';
@@ -139,7 +140,7 @@ function measurement(rows: readonly ProgressMetricRow[], names: readonly string[
 function stepCount(rows: readonly ProgressMetricRow[]): number | null {
   const row = rows.find(item => item.metric_name === stepMetric && item.unit === 'count');
   // Same rule as active energy: an unmarked iPhone batch holds only part of the day.
-  if (!row || row.merged !== 'true' && row.ingestion_id?.startsWith('ios-')) return null;
+  if (!row || partialPhoneBatch(row.merged === 'true', row.ingestion_id)) return null;
   return typeof row.value === 'number' && Number.isFinite(row.value) && row.value >= 0 ? round2(row.value) : null;
 }
 

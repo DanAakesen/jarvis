@@ -34,9 +34,18 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   (last 7 days) counts from the progress reader's matched synced and
   Jarvis-logged sessions: `allSessions` is every session (`gymSessions`, `runs`,
   `otherSessions`), and `workoutCount` stays gym plus runs, the goal figures.
-  All are null when that read fails. Calorie balance
-  uses the food budget's daily energy rule over every metric page in the range,
-  so an unmarked iPhone active or resting row is unknown, as in progress.
+  Both blocks list those same sessions in `sessions`. All counts and `sessions`
+  are null when that read fails. The older `today.workouts` and
+  `rolling7.workouts` stay synced Apple Health only, labelled by `workoutsScope`.
+  Calorie balance uses the food budget's daily energy rule over every metric page
+  in the range, so an unmarked iPhone active or resting row is unknown, as in
+  progress.
+- Chat metric reads (`health_summary` today, `health_history`, `health_query`
+  and `health_show`) blank the values of a row that is not a day total and set
+  `dailyTotal: unknown` with `dailyTotalReason`: a summed or energy figure from
+  an unmarked iPhone upload (`partial_iphone_upload`), or negative energy
+  (`invalid_value`). Latest and average readings, other exporters and the
+  `/health/query` and HTTP read contracts are unchanged.
 - `GET` and `PATCH /health/training-targets` are Settings routes for the signed-in
   owner. Unset weekly gym/run or daily steps targets stay null. A patch changes
   only the supplied fields; null clears a field. The `daily.health.training-targets`
