@@ -49,7 +49,11 @@ struct JarvisHealthOverviewTab: View {
     }
 
     private var steps: Double? { derived.stepValues[today] }
-    private var stepTarget: Double? { data.progress?.targets.steps ?? derived.dailyStepTarget }
+    /// The server's step goal; an unset goal in progress is no goal.
+    private var stepTarget: Double? {
+        let target: Double? = data.progress.map(\.targets.steps) ?? derived.dailyStepTarget
+        return target.flatMap { $0 > 0 ? $0 : nil }
+    }
     private var sleepTarget: Double? { data.progress?.targets.sleepHours.flatMap { $0 > 0 ? $0 : nil } }
 
     private var weekSessions: [JarvisHealthSession] {
@@ -425,20 +429,14 @@ struct JarvisHealthOverviewTab: View {
         }
     }
 
-    /// The server's night, or for last night the iPhone's own samples until the server has it.
+    /// The server's night with its stored stages. The month's days cover the rolling week the chart shows.
     private func night(on day: String) -> Night? {
-        if let night = derived.nights[day], let total = night.total {
-            return Night(date: day, total: total, awake: night.awake, rem: night.rem, core: night.light, deep: night.deep)
-        }
-        let timeline = snapshot.night
-        guard day == today, !timeline.segments.isEmpty, timeline.asleepHours > 0 else { return nil }
-        func hours(_ stage: String) -> Double? {
-            let seconds = timeline.segments.filter { $0.stage == stage }
-                .reduce(0) { $0 + $1.end.timeIntervalSince($1.start) }
-            return seconds > 0 ? seconds / 3600 : nil
-        }
-        return Night(date: day, total: timeline.asleepHours, awake: hours("awake"), rem: hours("rem"),
-                     core: hours("core"), deep: hours("deep"))
+        let stored = derived.nights[day]
+        guard let total = JarvisHealthProgress.nightHours(
+            on: day, in: [data.progress, data.monthProgress], stored: stored?.total
+        ) else { return nil }
+        return Night(date: day, total: total, awake: stored?.awake, rem: stored?.rem, core: stored?.light,
+                     deep: stored?.deep)
     }
 
     private var weekNights: [(day: String, night: Night?)] {

@@ -167,8 +167,8 @@ struct JarvisTodayActivityCard: View {
         let steps = model.steps.value.map {
             Double(JarvisTodayActivity.todaySteps($0, now: model.now, calendar: calendar))
         }
-        let goal = (model.progress.value?.targets.steps ?? model.trainingTargets?.targets.dailySteps)
-            .flatMap { $0 > 0 ? $0 : nil }
+        let target: Double? = progress.map(\.targets.steps) ?? model.trainingTargets?.targets.dailySteps
+        let goal = target.flatMap { $0 > 0 ? $0 : nil }
         var value = "—"
         var detail = copy(.notAvailable)
         var fraction = 0.0
@@ -188,7 +188,10 @@ struct JarvisTodayActivityCard: View {
 
     private var sleepRow: some View {
         let night = model.sleep.value?.last
-        let total = night?.date == todayKey ? night?.total : nil
+        let total = JarvisHealthProgress.nightHours(
+            on: todayKey, in: [progress], stored: night?.date == todayKey ? night?.total : nil
+        )
+        let failure = progress != nil ? model.progress.failure : model.sleep.failure
         let goal = model.progress.value?.targets.sleepHours.flatMap { $0 > 0 ? $0 : nil }
         var detail = copy(.notRecorded)
         var fraction = 0.0
@@ -205,7 +208,7 @@ struct JarvisTodayActivityCard: View {
         }
         return goalRow(.vitalSleep, systemImage: "moon", color: palette.data4,
                        value: total.map(JarvisHomeSleep.text(hours:)) ?? "—", fraction: fraction, detail: detail,
-                       isStale: total != nil && model.sleep.failure != nil, identifier: "sleep")
+                       isStale: total != nil && failure != nil, identifier: "sleep")
     }
 
     // MARK: Failures

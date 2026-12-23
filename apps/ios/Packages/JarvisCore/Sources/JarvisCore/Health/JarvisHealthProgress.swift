@@ -11,6 +11,7 @@ public struct JarvisHealthProgress: Codable, Equatable, Sendable {
         public let bodyFatPercent: Double?
         public let fatMassKg: Double?
         public let leanBodyMassKg: Double?
+        public let sleepHours: Double?
     }
     public struct Stat: Codable, Equatable, Sendable {
         public let average: Double?
@@ -40,6 +41,15 @@ public struct JarvisHealthProgress: Codable, Equatable, Sendable {
     public let summaries: [String: Summary]
     public let todayBudget: TodayBudget
     public let targets: Targets
+
+    /// One night's length: the server's progress figure whenever progress covers the date (nil is not recorded),
+    /// otherwise the stored sleep read's. Never the iPhone's own samples.
+    public static func nightHours(on date: String, in progress: [JarvisHealthProgress?], stored: Double?) -> Double? {
+        for case let value? in progress {
+            if let day = value.days.first(where: { $0.date == date }) { return day.sleepHours }
+        }
+        return stored
+    }
 
     /// Budget and eaten over the days in the range that have logged meals and a known budget.
     public func loggedBudget(from start: String, to end: String) -> (days: Int, budgetKcal: Double, eatenKcal: Double)? {

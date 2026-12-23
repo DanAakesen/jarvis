@@ -56,7 +56,7 @@ struct JarvisHypnogram: View {
             .frame(height: JarvisHealthLayout.hypnogramHeight)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Last night's sleep stages, \(format.hours(timeline.asleepHours)) asleep")
+        .accessibilityLabel("Last night's sleep stages")
     }
 }
 

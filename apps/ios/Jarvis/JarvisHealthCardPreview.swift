@@ -156,7 +156,8 @@ enum JarvisHealthFixture {
                 return """
                 {"date":"\(day(first - offset))","eatenKcal":\(1_900 + offset * 40),"mealsLogged":3,"budgetKcal":2000,
                 "weightKg":\(82.0 - step * 0.1),"bodyFatPercent":\(19.0 - step * 0.05),
-                "fatMassKg":\(15.6 - step * 0.05),"leanBodyMassKg":\(66.4 + step * 0.02)}
+                "fatMassKg":\(15.6 - step * 0.05),"leanBodyMassKg":\(66.4 + step * 0.02),
+                "sleepHours":\(6.1 + Double((first - offset) * 7 % 9) * 0.25)}
                 """
             }
             .joined(separator: ",")

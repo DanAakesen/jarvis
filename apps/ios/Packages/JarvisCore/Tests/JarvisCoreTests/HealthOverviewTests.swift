@@ -233,7 +233,8 @@ final class HealthOverviewTests: XCTestCase {
     func testAMissingHealthGoalInProgressStaysMissing() throws {
         let progress = try JSONDecoder().decode(JarvisHealthProgress.self, from: Data(#"""
         {"date":"2026-12-11","days":[{"date":"2026-12-10","eatenKcal":1900,"mealsLogged":3,"budgetKcal":2000,
-        "weightKg":null,"bodyFatPercent":null,"fatMassKg":null,"leanBodyMassKg":null}],"previousDays":[],"summaries":{},
+        "weightKg":null,"bodyFatPercent":null,"fatMassKg":null,"leanBodyMassKg":null},
+        {"date":"2026-12-11","mealsLogged":0,"sleepHours":6.5}],"previousDays":[],"summaries":{},
         "todayBudget":{"protein":{"targetGrams":null,"eatenKnownGrams":null,"unknownProteinMeals":0}},
         "targets":{"proteinGrams":null,"steps":null,"sleepHours":null}}
         """#.utf8))
@@ -241,5 +242,9 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertNil(progress.days[0].weightKg)
         XCTAssertEqual(progress.loggedBudget(from: "2026-12-05", to: "2026-12-11")?.days, 1)
         XCTAssertNil(progress.loggedBudget(from: "2026-12-11", to: "2026-12-11"))
+        // A covered day without a night stays not recorded; only an uncovered day reads the stored sleep.
+        XCTAssertNil(JarvisHealthProgress.nightHours(on: "2026-12-10", in: [nil, progress], stored: 7))
+        XCTAssertEqual(JarvisHealthProgress.nightHours(on: "2026-12-09", in: [progress], stored: 7), 7)
+        XCTAssertEqual(JarvisHealthProgress.nightHours(on: "2026-12-11", in: [progress], stored: 7), 6.5)
     }
 }
