@@ -153,10 +153,6 @@ struct JarvisHealthGoalsSettingsView: View {
             sleepBaseline = sleep
             sleepUnshared = true
             return
-        } catch JarvisSettingsClientError.httpStatus(400) {
-            // The value is already in range, so the server refuses because it has no coach profile to hold it.
-            error = copy(.sleepNeedsProfile)
-            return
         } catch {
             self.error = copy(.saveFailed)
             onFailure(error)

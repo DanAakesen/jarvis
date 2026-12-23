@@ -3602,7 +3602,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
             ("PATCH", "/api/health/sleep-target", 200, sleepJSON("8")),
             ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
             ("GET", "/api/health/sleep-target", 200, sleepJSON("8")),
-            ("PATCH", "/api/health/sleep-target", 400, Data(#"{"error":"no coach profile"}"#.utf8)),
             ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
             ("GET", "/api/health/sleep-target", 200, sleepJSON("8.5")),
             ("PATCH", "/api/health/sleep-target", 503, Data(#"{"error":"down"}"#.utf8)),
@@ -3616,7 +3615,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let unset = try await client.loadSleepTarget()
         XCTAssertNil(unset.targets.sleepHours, "no goal set is an answer, not a missing route")
         var refusals: [JarvisSettingsClientError?] = []
-        for hours in [6.5, 6.5, 0] {
+        for hours in [6.5, 6.5] {
             do {
                 try await client.saveSleepTarget(hours)
                 XCTFail("a different or refused answer is not a save")
@@ -3624,7 +3623,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
                 refusals.append(error as? JarvisSettingsClientError)
             }
         }
-        XCTAssertEqual(refusals, [.invalidResponse, .unavailable, .httpStatus(400)], "none reads as a missing route")
+        XCTAssertEqual(refusals, [.invalidResponse, .unavailable], "neither reads as a missing route")
         let written = try await client.saveSleepTarget(8.5)
         XCTAssertEqual(written.targets.sleepHours, 8.5, "a 503 after the write is read back, not written again")
         do {
@@ -3640,7 +3639,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
             } catch {}
         }
         let requests = await transport.requests
-        XCTAssertEqual(requests.count, 11)
+        XCTAssertEqual(requests.count, 10)
         let body = try XCTUnwrap(requests[1].body)
         XCTAssertEqual(try JSONDecoder().decode([String: Double].self, from: body), ["sleepHours": 7.5])
 
