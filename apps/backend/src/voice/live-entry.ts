@@ -1341,13 +1341,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           onError: (error, where) => { log.warn({ where, failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });
         transport = created;
-        if (options.vision) {
+        if (options.vision?.openShare && typedMode === 'answered') {
           visuals = createLiveTypedVisuals({
             captioner: options.vision,
             ownerObjectId,
             sessionId: jarvisSessionId,
+            grantId: minted.grantId,
             snapshot: () => transport?.snapshot(),
             signal: abort.signal,
+            announce: frame => { hold(() => { send({ ...frame }); }); },
             record: (messageId, visualContext) => store.setVisualContext?.({ sessionId: jarvisSessionId, messageId, visualContext }),
             log: (outcome, captionMs) => { log.info({ outcome, ...(captionMs !== undefined ? { captionMs } : {}) }, 'voice.live_entry.typed_picture'); },
             onError: error => { log.warn({ where: 'typed_picture', failure: safeFailure(error) }, 'voice.live_entry.error'); },
@@ -1368,7 +1370,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // is dropped when its run settles. The broker settles a stopped lookup after it has called `stopRunningWork`, so a stop finds it.
         const answered: typeof answeredTurn = {
           ...answeredTurn,
-          ...(visuals ? { visual: visuals.resolve } : {}),
+          ...(visuals ? { visual: visuals.resolve, confirmVisual: visuals.confirm } : {}),
           run: (request, onDispatched, hold) => {
             const callId = `${TYPED_CALL_PREFIX}${request.messageId}`;
             if (typedTurns.has(callId)) return answeredTurn.run(request, onDispatched, hold);

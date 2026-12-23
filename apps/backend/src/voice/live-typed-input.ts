@@ -335,6 +335,8 @@ export interface LiveTypedAnswerRequest {
   readonly grantId: string;
   /** Present when the message named a picture (T21): the description, or that it is unavailable. */
   readonly resolveVisual?: () => Promise<VisualContext>;
+  /** Asked at the handoff to the Jarvis turn: a description whose share ended since is unavailable. */
+  readonly confirmVisual?: (context: VisualContext) => VisualContext;
 }
 
 /**
@@ -441,6 +443,8 @@ export interface LiveTypedInputOptions {
     readonly speak: (content: string, eventId: string) => LiveContextOutcome;
     /** Reads the picture a message named (T21). Never rejects. Only with it does `ready` carry `acceptsVisualFrame` and `visual` pass. */
     readonly visual?: (turn: LiveTypedVisualTurn) => Promise<VisualContext>;
+    /** The last look at what `visual` resolved, at the handoff to the Jarvis turn. */
+    readonly confirmVisual?: (context: VisualContext) => VisualContext;
   };
   /** Each transition of a stored answer's spoken append and the provider-transcript evidence for it (T12). Never awaited; a throw goes to `onError`. */
   readonly onOutcome?: (outcome: LiveTypedOutcome) => void;
@@ -693,7 +697,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         jarvisSessionId: options.jarvisSessionId,
         epoch: turn.epoch,
         grantId: turn.grantId,
-        ...(picture ? { resolveVisual: () => picture } : {}),
+        ...(picture ? { resolveVisual: () => picture, ...(answered.confirmVisual ? { confirmVisual: answered.confirmVisual } : {}) } : {}),
       }, () => {
         if (turn.reply === 'asked') turn.reply = 'running';
       }, text => store(turn, text));
@@ -1009,6 +1013,7 @@ export function createLiveTypedAnswer(options: {
       isCurrent: options.isCurrent,
       dispatched: onDispatched,
       ...(request.resolveVisual ? { resolveVisual: request.resolveVisual } : {}),
+      ...(request.confirmVisual ? { confirmVisual: request.confirmVisual } : {}),
     }, keep && (async held => {
       // The lane runs this after the answer and before it frees the lane, so a spoken follow-up behind this turn sees the stored answer.
       const answer = answerOf(held);

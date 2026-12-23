@@ -465,7 +465,7 @@ export function createScreenVisionModule(service: ScreenVisionService, frameStor
             });
       const frameRequests = new WeakMap<object, { capturedAt: Date; question?: string; turnId?: string }>();
       app.post<{
-        Body: { sessionId: string; frame: string; question?: string; turnId?: string; mode?: 'handle' };
+        Body: { sessionId: string; frame: string; question?: string; turnId?: string; mode?: 'handle'; liveShareId?: string };
       }>('/screen/frames', {
         bodyLimit: SCREEN_QUESTION_FRAME_BODY_LIMIT,
         onRequest: async (request) => {
@@ -502,6 +502,7 @@ export function createScreenVisionModule(service: ScreenVisionService, frameStor
               question: { type: 'string', maxLength: MAX_SCREEN_QUESTION_CHARACTERS },
               turnId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$', maxLength: 128 },
               mode: { type: 'string', enum: ['handle'] },
+              liveShareId: { type: 'string', pattern: '^[A-Za-z0-9_-]{16,64}$', maxLength: 64 },
             },
             required: ['sessionId', 'frame'],
             additionalProperties: false,
@@ -524,6 +525,16 @@ export function createScreenVisionModule(service: ScreenVisionService, frameStor
             400: { type: 'object', properties: { error: { type: 'string' } }, required: ['error'], additionalProperties: false },
             401: { type: 'object', properties: { error: { type: 'string' } }, required: ['error'], additionalProperties: false },
             404: { type: 'object', properties: { error: { type: 'string' } }, required: ['error'], additionalProperties: false },
+            409: {
+              type: 'object',
+              properties: {
+                error: { type: 'string' },
+                code: { type: 'string', enum: ['share_ended'] },
+                turnId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$', maxLength: 128 },
+              },
+              required: ['error', 'code'],
+              additionalProperties: false,
+            },
             429: {
               type: 'object',
               properties: {
@@ -546,14 +557,22 @@ export function createScreenVisionModule(service: ScreenVisionService, frameStor
         if (request.principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
           return reply.code(403).send({ error: 'Unauthorized' });
         }
-        const { sessionId, frame: encodedFrame } = request.body;
+        const { sessionId, frame: encodedFrame, liveShareId } = request.body;
         request.body.frame = '';
         if (!validSessionId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID.' });
+        if (liveShareId !== undefined && request.body.mode !== 'handle') {
+          return reply.code(400).send({ error: 'A Live share frame is uploaded as a handle.' });
+        }
         if (!app.settingsStore) return reply.code(503).send({ error: 'Screen inspection is unavailable.' });
         if (frameStore) {
           const session = await app.conversationStore?.getSession(sessionId);
           if (!session || session.endedAt) return reply.code(404).send({ error: 'Active conversation session not found.' });
         }
+        const shareEnded = () => reply.code(409).send({ error: 'The share this frame was taken from has ended.',
+          code: 'share_ended', ...(frameRequest?.turnId === undefined ? {} : { turnId: frameRequest.turnId }) });
+        const share = liveShareId === undefined ? undefined
+          : frameStore?.share(liveShareId, { ownerObjectId: request.principal.objectId, sessionId });
+        if (liveShareId !== undefined && frameStore && !share) return shareEnded();
 
         let image: Buffer;
         try {
@@ -574,14 +593,16 @@ export function createScreenVisionModule(service: ScreenVisionService, frameStor
           const settings = await readSettings(app.settingsStore, await app.modelCatalogue.read());
           if (request.body.mode === 'handle') {
             if (!frameStore) throw new ScreenVisionError(503, 'Private frame storage is unavailable.');
+            const signal = share ? AbortSignal.any([controller.signal, share.signal]) : controller.signal;
             await service.upload({ sessionId, model: settings.roles.vision.model,
-              dailyCap: settings.global.screenShareDailyFrameCap, signal: controller.signal });
-            if (controller.signal.aborted) throw new ScreenVisionError(503, 'Screen upload was cancelled.');
+              dailyCap: settings.global.screenShareDailyFrameCap, signal });
+            if (signal.aborted) throw new ScreenVisionError(503, 'Screen upload was cancelled.');
             const capturedAt = frameRequest?.capturedAt ?? service.requestReceivedAt();
             const frameId = await frameStore.put({ image, ownerObjectId: request.principal.objectId,
-              sessionId, capturedAt: capturedAt.getTime(),
+              sessionId, capturedAt: capturedAt.getTime(), ...(share ? { share } : {}),
               ...(frameRequest?.question === undefined ? {} : { question: frameRequest.question }),
               ...(frameRequest?.turnId === undefined ? {} : { turnId: frameRequest.turnId }) });
+            if (share?.signal.aborted) return shareEnded();
             return reply.send({ frameId, capturedAt: capturedAt.toISOString(), question: frameRequest?.question ?? null,
               ...(frameRequest?.turnId === undefined ? {} : { turnId: frameRequest.turnId }) });
           }
@@ -606,6 +627,7 @@ export function createScreenVisionModule(service: ScreenVisionService, frameStor
           }
           return reply.send({ ...result, ...(frameId === undefined ? {} : { frameId }) });
         } catch (error) {
+          if (share?.signal.aborted) return shareEnded();
           if (error instanceof ScreenVisionError) {
             return reply.code(error.statusCode).send({
               error: error.message,

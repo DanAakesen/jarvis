@@ -57,6 +57,10 @@ import { buildRealtimeInstructions, buildRealtimeTools, GPT_REALTIME_DEPLOYMENT 
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
 import { voiceToolIdentity, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRun } from './tool-contract.js';
 import { createVoiceToolExecutor, type VoiceToolHost } from './tool-execution.js';
+import sharp from 'sharp';
+import { FrameStore } from '../vision/frame-store.js';
+import { createScreenVisionModule, ScreenVisionService, type ScreenFrameUsageStore } from '../vision/screen.js';
+import { createVoiceFrameCaptioner, UNAVAILABLE_DESCRIPTION, type VoiceFrameCaptioner } from './iphone-vision.js';
 
 /*
  * The authenticated host entry to the GPT-Live trial, through the REAL Fastify app, the real Voice authentication and the real
@@ -376,6 +380,8 @@ interface HarnessOptions {
   readonly realTurns?: PiVoiceAgent;
   /** Offer the trial entry's shared-view tools on the call, over the app's own Decision classifier and Windows channel. */
   readonly sharedView?: boolean;
+  /** The app's real `/screen/frames` route and the entry's captioner, over one frame store. */
+  readonly screen?: { readonly module: BackendModule; readonly vision: VoiceFrameCaptioner };
 }
 
 interface Harness {
@@ -486,6 +492,7 @@ function simulatedProvider() {
     readonly earlierTurns: string | undefined;
     /** The History messages PI was told those earlier turns are. */
     readonly earlierTurnIds: readonly string[] | undefined;
+    readonly visualContext: VisualContext | undefined;
     readonly aborted: boolean;
     /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
     readonly homeBriefing: BriefingTurn | undefined;
@@ -522,6 +529,7 @@ function simulatedProvider() {
         proactiveContext: input.proactiveContext,
         earlierTurns: input.voiceConversationContext,
         earlierTurnIds: input.voiceConversationMessageIds,
+        visualContext: input.visualContext,
         get aborted() { return signal.aborted; },
         homeBriefing: input.homeBriefing,
         carried: [],
@@ -658,6 +666,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       ...(options.windowsOrigin ? { windowsOrigin: options.windowsOrigin } : {}),
       ...(options.homeBriefing ? { homeBriefing: () => options.homeBriefing } : {}),
       ...(options.stopLink ? { stopLink: options.stopLink === 'throws' ? unbuildableStopLink : stopLink } : {}),
+      ...(options.screen ? { vision: options.screen.vision } : {}),
       bind: context => {
         binds.push(context);
         // The join owner's spoken storage: it takes the request view FIRST, stores Dan's utterance once, pins the stop in view only
@@ -706,6 +715,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       },
     }),
   ];
+  if (options.screen) modules.push(options.screen.module);
   if (options.windowsRoutes) {
     modules.push({
       id: 'windows-stream',
@@ -747,9 +757,12 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
     piAgent: { warm: async () => undefined, async *stream() { yield 'unused'; } },
     modules,
     ...(options.classifier ? { reflexClassifier: options.classifier } : {}),
+    ...(options.screen ? { settingsStore: { read: async () => ({}), write: async () => undefined } as SettingsStore } : {}),
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const port = (app.server.address() as AddressInfo).port;
+  // The frame route asks the conversation store whether the conversation is still open.
+  if (options.screen) store.store.getSession = async id => ({ id, endedAt: null }) as ConversationSession;
 
   cleanups.push(async () => {
     sessionEnd.abort();
@@ -2112,6 +2125,113 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     // Nothing the host sends changed: the one null-delegation commentary is still the only extra frame for this answer.
     expect(commentary(harness, call.sessionId)).toHaveLength(1);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+  });
+});
+
+describe('Live entry: a typed Send carries one picture of what Dan shares, uploaded through /screen/frames', () => {
+  const frameStores: FrameStore[] = [];
+  afterEach(() => { for (const store of frameStores.splice(0)) store.close(); });
+
+  async function sharing() {
+    const frameStore = new FrameStore();
+    frameStores.push(frameStore);
+    const reserved: string[] = [];
+    const captioned: string[] = [];
+    const screenVision = new ScreenVisionService(
+      { describe: async () => { captioned.push('caption'); return { description: 'A red mug.', inputTokens: 1, outputTokens: 1 }; } },
+      {
+        reserveFrame: async () => { reserved.push('upload'); return 'reserved'; },
+        recordTokens: async () => undefined,
+        reserveImage: async () => { reserved.push('caption'); return 'reserved'; },
+        recordImageTokens: async () => undefined,
+      } as unknown as ScreenFrameUsageStore,
+    );
+    const provider = simulatedProvider();
+    const harness = await startHarness({
+      realTurns: provider.agent,
+      screen: {
+        module: createScreenVisionModule(screenVision, frameStore),
+        vision: createVoiceFrameCaptioner({ frameStore, screenVision, readVisionSettings: async () => ({ model: 'gpt-6-luna', limitUsd: 2 }) }),
+      },
+    });
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1, ['audio', 'video', 'application']), { share: 'camera' });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    await until(() => harness.service.attached(harness.sid()), 'the sideband');
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    const bound = async (count: number) => {
+      await device.waitFor(() => device.of('jarvis.live.share.bound').length === count, `share generation ${count}`);
+      return device.of('jarvis.live.share.bound')[count - 1]!.shareId as string;
+    };
+    const shareId = await bound(1);
+    const image = (await sharp({ create: { width: 8, height: 8, channels: 3, background: '#123456' } }).jpeg().toBuffer()).toString('base64');
+    const upload = (liveShareId: string, turnId: string, extra: Record<string, unknown> = { mode: 'handle' }) => harness.app.inject({
+      method: 'POST', url: '/screen/frames', headers: { authorization: `Bearer ${iphoneToken}` },
+      payload: { sessionId: device.binding()!.jarvisSessionId, frame: image, turnId, liveShareId, ...extra },
+    });
+    // The upload response has more fields than `visual` takes; only these two are copied.
+    const send = (n: number, { frameId, capturedAt }: Record<string, unknown>) => device.sendRaw(JSON.stringify({
+      type: TYPED, clientMessageId: typedId(n), text: 'What is this?', visual: { source: 'camera', turnId: typedId(n), frameId, capturedAt },
+    }));
+    const receipts = () => device.of(`${TYPED}.receipt`);
+    const stop = async () => {
+      const id = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await device.waitFor(() => device.results.has(id), 'the share to stop');
+    };
+    const start = async () => {
+      const id = device.control('jarvis.live.share', { source: 'camera', state: 'started' });
+      await device.waitFor(() => device.results.has(id), 'the share to start');
+    };
+    return { harness, device, provider, shareId, bound, upload, send, receipts, stop, start, reserved, captioned };
+  }
+
+  it('hands Jarvis the description of the uploaded view once, and a retry only repeats the receipt', async () => {
+    const w = await sharing();
+    const uploaded = await w.upload(w.shareId, typedId(901));
+    expect(uploaded.statusCode).toBe(200);
+    const { frameId, capturedAt } = uploaded.json() as { frameId: string; capturedAt: string };
+    w.send(901, { frameId, capturedAt });
+    await until(() => w.provider.runs.length === 1, 'the Jarvis turn');
+    expect(w.provider.runs[0]!.visualContext).toEqual({ source: 'camera', capturedAt, turnId: typedId(901), description: 'A red mug.' });
+    await w.device.waitFor(() => w.receipts().length === 1, 'the receipt');
+
+    w.send(901, { frameId, capturedAt });
+    await w.device.waitFor(() => w.receipts().length === 2, 'the receipt of the retry');
+    // Another picture under the same message ID is a different press.
+    const other = (await w.upload(w.shareId, typedId(901))).json() as { frameId: string; capturedAt: string };
+    w.send(901, other);
+    await w.device.waitFor(() => w.receipts().length === 3, 'the changed retry to be refused');
+    expect(w.receipts()[2]).toMatchObject({ clientMessageId: typedId(901), status: 'rejected', reason: 'conflict' });
+    await quiet();
+    expect(w.provider.runs).toHaveLength(1);
+    expect(w.captioned).toHaveLength(1);
+    w.provider.runs[0]!.finish('A red mug.');
+  });
+
+  it('refuses a frame of a stopped or unknown share, and a picture uploaded before Stop is said as unavailable, never captioned', async () => {
+    const w = await sharing();
+    expect((await w.upload(w.shareId, typedId(902), {})).statusCode).toBe(400);
+    expect((await w.upload('a'.repeat(32), typedId(902))).json()).toMatchObject({ code: 'share_ended' });
+    expect(w.reserved).toEqual([]);
+    const uploaded = await w.upload(w.shareId, typedId(902));
+    expect(uploaded.statusCode).toBe(200);
+
+    await w.stop();
+    const late = await w.upload(w.shareId, typedId(903));
+    expect(late.statusCode).toBe(409);
+    expect(late.json()).toMatchObject({ code: 'share_ended', turnId: typedId(903) });
+    await w.start();
+    expect(await w.bound(2)).not.toBe(w.shareId);
+    expect((await w.upload(w.shareId, typedId(903))).statusCode).toBe(409);
+    expect(w.reserved).toEqual(['upload']);
+
+    w.send(902, uploaded.json() as { frameId: string; capturedAt: string });
+    await until(() => w.provider.runs.length === 1, 'the Jarvis turn');
+    expect(w.provider.runs[0]!.visualContext).toMatchObject({ turnId: typedId(902), description: UNAVAILABLE_DESCRIPTION });
+    expect(w.captioned).toEqual([]);
+    expect(w.reserved).toEqual(['upload']);
+    w.provider.runs[0]!.finish('I could not see it.');
   });
 });
 

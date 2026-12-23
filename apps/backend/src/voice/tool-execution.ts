@@ -310,10 +310,12 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const visualContext = run.resolveVisual ? typedVisual : dispatchOrigin ? windowsOrigin && windowsCapture : iphoneCapture?.context;
       const screenNote = windowsOrigin ? app.workspaceCommands.windowsScreen(windowsOrigin) : undefined;
       const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
+      // The last synchronous look before the handoff: Dan may have stopped sharing while the awaits above ran.
+      const handedVisual = visualContext && run.confirmVisual ? run.confirmVisual(visualContext) : visualContext;
       run.dispatched();
       piRunStarted = true;
       const result = await piTurns.run({
-        ...(visualContext ? { visualContext } : {}),
+        ...(handedVisual ? { visualContext: handedVisual } : {}),
         text: request.text,
         messageId: request.messageId,
         sessionId: request.sessionId,
