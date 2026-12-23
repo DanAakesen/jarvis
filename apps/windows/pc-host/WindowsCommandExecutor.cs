@@ -302,17 +302,21 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // Dan uses Chrome only: never hand a website to the Windows default browser (Edge).
     private object ActOnUiAutomation(JsonElement arguments, CancellationToken cancellationToken)
     {
-        RequireStillNamed(_observedWindow);
+        var snapshotId = arguments.GetProperty("snapshotId").GetString()!;
         // Asked again right before the input: the sensitive-field check takes long enough for a tab switch.
-        void StillNamed() => RequireStillNamed(_observedWindow);
+        void StillTargeted()
+        {
+            RequireStillNamed(_observedWindow);
+            _uiAutomation.RequireSameTabs(snapshotId);
+        }
+        StillTargeted();
         var actionName = arguments.GetProperty("action").GetString()!;
         if (actionName is "keys" or "type_focused")
         {
-            var window = _uiAutomation.EnsureCurrentWindow(
-                arguments.GetProperty("snapshotId").GetString()!, cancellationToken);
+            var window = _uiAutomation.EnsureCurrentWindow(snapshotId, cancellationToken);
             return _keyboard.Execute(actionName, arguments, window, cancellationToken, () =>
             {
-                StillNamed();
+                StillTargeted();
                 return true;
             });
         }
@@ -325,14 +329,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             _ => throw new CommandRefusedException("not_allowed"),
         };
         var acted = _uiAutomation.Act(
-            arguments.GetProperty("snapshotId").GetString()!,
+            snapshotId,
             arguments.GetProperty("elementIndex").GetInt32(),
             action,
             action == UiAutomationAction.Type ? arguments.GetProperty("text").GetString() : null,
             (action is UiAutomationAction.Click or UiAutomationAction.Type) &&
                 arguments.GetProperty("confirmed").GetBoolean(),
             cancellationToken,
-            StillNamed);
+            StillTargeted);
         return acted
             ? new { acted = true, action = actionName }
             : new

@@ -12,6 +12,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     private const int MaxVisitedElements = 1_000;
     private const int MaxTreeDepth = 12;
     private static readonly TimeSpan ObservationLimit = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan TabSearchLimit = TimeSpan.FromMilliseconds(500);
     private static readonly TreeWalker Walker = TreeWalker.ControlViewWalker;
 
     public static bool IsSensitiveControlFocused()
@@ -28,9 +29,33 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         }
     }
 
-    public UiAutomationView? Observe(CancellationToken cancellationToken)
+    public UiAutomationView? Observe(CancellationToken cancellationToken) => Read(cancellationToken, holdTabs: false);
+
+    public UiAutomationView? ObserveForInput(CancellationToken cancellationToken) =>
+        Read(cancellationToken, holdTabs: true);
+
+    private static Func<bool>? HoldSelectedTabs(AutomationElement window, CancellationToken cancellationToken)
     {
         var started = Stopwatch.StartNew();
+        return UiAutomationExecutor.HoldSelectedTabs(
+            window,
+            element => Children(element, started),
+            element => element.Current.ControlType == ControlType.Document,
+            element => element.Current.ControlType == ControlType.TabItem &&
+                element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection) &&
+                ((SelectionItemPattern)selection).Current.IsSelected,
+            cancellationToken);
+    }
+
+    private static IEnumerable<AutomationElement> Children(AutomationElement element, Stopwatch started)
+    {
+        for (var child = Walker.GetFirstChild(element); child is not null && started.Elapsed < TabSearchLimit;
+             child = Walker.GetNextSibling(child))
+            yield return child;
+    }
+
+    private UiAutomationView? Read(CancellationToken cancellationToken, bool holdTabs)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         var handle = GetForegroundWindow();
         if (handle == IntPtr.Zero) return null;
@@ -44,6 +69,9 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             "explorer" => "explorer",
             _ => processName,
         };
+        // Held before the controls are read, so a tab switch during the reading fails the check as well.
+        var sameTabs = holdTabs ? HoldSelectedTabs(root, cancellationToken) : null;
+        var started = Stopwatch.StartNew();
         var controls = new List<UiAutomationControl>();
         var queue = new Queue<(AutomationElement Element, int Depth)>();
         queue.Enqueue((root, 0));
@@ -73,7 +101,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         }
 
         return new UiAutomationView(application, handle.ToInt64().ToString(), controls,
-            WindowsCommandExecutor.Identify(handle) ?? default);
+            WindowsCommandExecutor.Identify(handle) ?? default, sameTabs);
     }
 
     public void Act(

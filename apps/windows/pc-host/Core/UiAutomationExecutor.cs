@@ -39,11 +39,15 @@ public sealed record UiAutomationView(
     string Application,
     string WindowId,
     IReadOnlyList<UiAutomationControl> Controls,
-    WindowIdentity Identity = default);
+    WindowIdentity Identity = default,
+    Func<bool>? SameTabs = null);
 
 public interface IUiAutomationProvider
 {
     UiAutomationView? Observe(CancellationToken cancellationToken);
+
+    // The reading input is bound to. It also holds the window's selected tabs, such as the Chrome tab.
+    UiAutomationView? ObserveForInput(CancellationToken cancellationToken) => Observe(cancellationToken);
 
     // Acts only while the target window is still in front. stillTargeted runs right before the effect and throws
     // when the window no longer shows what was named.
@@ -68,6 +72,7 @@ public sealed class UiAutomationExecutor
 {
     private static readonly TimeSpan SnapshotLifetime = TimeSpan.FromSeconds(30);
     private const int MaxElements = 100;
+    private const int MaxTabSearch = 500;
     private readonly IUiAutomationProvider _provider;
     private readonly Func<DateTimeOffset> _clock;
     private volatile SnapshotState? _snapshot;
@@ -191,10 +196,58 @@ public sealed class UiAutomationExecutor
         return UiAutomationFreshness.Current;
     }
 
+    // Another tab keeps the window's handle and can keep its title, so the selected tab itself is held.
+    // A page's own tabs are inside its document and are not the window's. Null when the window shows no tabs.
+    internal static Func<bool>? HoldSelectedTabs<T>(
+        T window,
+        Func<T, IEnumerable<T>> children,
+        Func<T, bool> isDocument,
+        Func<T, bool> isSelectedTab,
+        CancellationToken cancellationToken)
+    {
+        var held = new List<T>();
+        var queue = new Queue<T>([window]);
+        var queued = 1;
+        while (queue.TryDequeue(out var element))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                if (isSelectedTab(element)) held.Add(element);
+                else if (!isDocument(element))
+                {
+                    foreach (var child in children(element))
+                    {
+                        if (queued == MaxTabSearch) break;
+                        queue.Enqueue(child);
+                        queued++;
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // An element that vanished during the search has nothing to hold.
+            }
+        }
+
+        if (held.Count == 0) return null;
+        return () =>
+        {
+            try { return held.TrueForAll(tab => isSelectedTab(tab)); }
+            catch { return false; }
+        };
+    }
+
+    internal void RequireSameTabs(string snapshotId)
+    {
+        if (_snapshot is { } snapshot && snapshot.Id == snapshotId && snapshot.View.SameTabs?.Invoke() == false)
+            throw new UiAutomationRefusedException("stale");
+    }
+
     public UiAutomationSnapshot Observe(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var view = _provider.Observe(cancellationToken);
+        var view = _provider.ObserveForInput(cancellationToken);
         if (view is null) throw new UiAutomationRefusedException("not_found");
         if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
             throw new UiAutomationRefusedException("not_allowed");
