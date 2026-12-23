@@ -180,7 +180,9 @@ describe('a replaced PC host', () => {
       pcActPlanner: { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1, text: 'milk' }) } as never,
     }).tools.find((tool) => tool.name === 'pc_act')!;
     const acting = rejection(pcAct.execute({ goal: 'Type "milk" into the note' }, request, live()) as Promise<unknown>);
-    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['uia_snapshot']));
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['active_window']));
+    app.answer({ type: 'result', result: { title: 'Note', windowId: randomUUID() } });
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['active_window', 'uia_snapshot']));
     app.answer({ type: 'result', result: {
       snapshotId: randomUUID(), application: 'Notepad', elements: [{ index: 0, role: 'edit', name: 'Note' }],
     } });
@@ -499,15 +501,13 @@ describe('follow-on input of the same request', () => {
 
   it.each([
     ['a page', { target: 'url', value: 'https://example.com' }, 'open_url'],
+    ['a file', { target: 'file', value: 'jarvis/README.md' }, 'open_file'],
     ['a folder', { target: 'folder', value: 'jarvis' }, 'open_folder'],
-  ])('requires the app that shows %s to be in front when the receipt names no window', async (_case, input, command) => {
-    const { app, run, sent, open } = setup();
+  ])('reads and types nothing after %s opens without naming its window', async (_case, input, command) => {
+    const { app, run, open } = setup();
     await open('101', input, { type: 'result', result: { opened: true } });
-    const acting = rejection(run('101', 'pc_act', goal));
-    await sent(2);
-    app.answer({ type: 'result', result: noteField() });
-    expect((await acting).message).toBe(moved);
-    expect(commands(app.frames)).toEqual([command, 'uia_snapshot']);
+    expect((await rejection(run('101', 'pc_act', goal))).message).toMatch(/nothing was clicked or typed/u);
+    expect(commands(app.frames)).toEqual([command]);
   });
 
   it('binds only its own request, and types nothing after an older PC app opens without naming the window', async () => {
@@ -517,13 +517,121 @@ describe('follow-on input of the same request', () => {
     await open('104', { target: 'window', value: 'Notes' }, { type: 'result', result: { activated: true } });
     const acting = rejection(run('102', 'pc_act', goal));
     await sent(4);
+    app.answer({ type: 'result', result: { title: 'Other' } });
+    await sent(5);
     expect(lastArguments()).toEqual({});
     app.answer({ type: 'error', error: 'not_found' });
     expect((await acting).message).toBe('The foreground Windows app or requested control was not found.');
     for (const turn of ['103', '104']) {
       expect((await rejection(run(turn, 'pc_act', goal))).message).toMatch(/nothing was clicked or typed/u);
     }
-    expect(commands(app.frames)).toHaveLength(4);
+    expect(commands(app.frames)).toHaveLength(5);
+  });
+});
+
+describe('a pc_act run keeps to the window it started in', () => {
+  const note = 'Jarvis had already sent typing or a press to the app, so check it before trying again.';
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+  const field = (application = 'Notepad') => ({ snapshotId: randomUUID(), application, elements: [{ index: 0, role: 'edit', name: 'Note' }] });
+  const capture = () => ({ snapshotId: randomUUID(), application: 'Notepad', width: 1, height: 1, png });
+
+  function start() {
+    const app = desktopApp(['windows', 'chrome']);
+    const steps = [
+      { operation: 'click', confidence: 1, targetIndex: 0 },
+      { operation: 'type', confidence: 1, targetIndex: 0, text: 'milk' },
+    ];
+    const { tools } = createPcModule({ desktop: app.channel, pcActPlanner: { decide: async () => steps.shift() } as never });
+    const stop = new AbortController();
+    const run = () => tools.find((entry) => entry.name === 'pc_act')!
+      .execute({ goal: 'Click the note and type "milk"' }, request, stop.signal) as Promise<unknown>;
+    const acting = rejection(withConfirmationTurn('301', run));
+    let count = 0;
+    const sent = async (command: string) => {
+      count += 1;
+      await vi.waitFor(() => expect(commands(app.frames)).toHaveLength(count));
+      expect(commands(app.frames).at(-1)).toBe(command);
+      return (app.frames.at(-1)!.data as { arguments: unknown }).arguments;
+    };
+    const reply = async (command: string, result: Record<string, unknown>) => {
+      const args = await sent(command);
+      app.answer({ type: 'result', result });
+      return args;
+    };
+    const inputs = () => commands(app.frames).filter((command) => command === 'uia_act');
+    return { app, stop, acting, sent, reply, inputs };
+  }
+
+  it('enters nothing in another window that takes the front between two steps', async () => {
+    const { app, acting, sent, reply, inputs } = start();
+    const windowId = randomUUID();
+    await reply('active_window', { title: 'Notes', windowId });
+    expect(await reply('uia_snapshot', field())).toEqual({ windowId });
+    expect(await reply('window_capture', capture())).toEqual({ windowId });
+    await reply('uia_act', { acted: true, action: 'click' });
+    expect(await sent('uia_snapshot')).toEqual({ windowId });
+    app.answer({ type: 'error', error: 'not_found' });
+    expect(await acting).toMatchObject({
+      outcomeUnknown: true,
+      message: `The window this task started in is not in front, so Jarvis stopped. Check it before continuing. ${note}`,
+    });
+    expect(inputs()).toHaveLength(1);
+  });
+
+  it('types nothing into another Chrome tab than the one it started on', async () => {
+    const { acting, reply, inputs } = start();
+    const windowId = randomUUID();
+    const tabs = (id: string) => ({
+      tabs: [{ id, title: 'Notes', url: 'https://example.com/', focused: true }], nextOffset: null,
+    });
+    await reply('active_window', { title: 'Notes', windowId });
+    await reply('uia_snapshot', field('chrome'));
+    await reply('browser_tabs', tabs('tab-1'));
+    await reply('active_window', { title: 'Notes', windowId });
+    await reply('browser_tabs', tabs('tab-1'));
+    await reply('window_capture', { ...capture(), application: 'chrome' });
+    await reply('browser_tabs', tabs('tab-2'));
+    expect(await acting).toMatchObject({ message: expect.stringContaining('no longer showing') });
+    expect(inputs()).toEqual([]);
+  });
+
+  it.each([
+    ['the same app', 'Notepad', ['window_capture'], 'cannot tell this window apart'],
+    ['another app', 'Calculator', [], 'application changed'],
+  ])('sends one input only when the PC names no window, then shows %s', async (_case, application, recheck, message) => {
+    const { acting, reply, inputs } = start();
+    await reply('active_window', { title: 'Notes' });
+    await reply('uia_snapshot', field());
+    await reply('window_capture', capture());
+    await reply('uia_act', { acted: true, action: 'click' });
+    await reply('uia_snapshot', field(application));
+    for (const command of recheck) await reply(command, capture());
+    expect(await acting).toMatchObject({ outcomeUnknown: true, message: expect.stringContaining(message) });
+    expect(inputs()).toHaveLength(1);
+  });
+
+  it('cannot say nothing happened when Stop cuts off the first press before its receipt', async () => {
+    const { stop, acting, sent, reply } = start();
+    await reply('active_window', { title: 'Notes', windowId: randomUUID() });
+    await reply('uia_snapshot', field());
+    await reply('window_capture', capture());
+    await sent('uia_act');
+    stop.abort();
+    expect(await acting).toMatchObject({
+      name: 'ToolFailure', outcomeUnknown: true, message: `PC task stopped before completion. ${note}`,
+    });
+  });
+
+  it('stops cleanly when Stop arrives before the press was sent', async () => {
+    const { stop, acting, sent, reply, inputs } = start();
+    await reply('active_window', { title: 'Notes', windowId: randomUUID() });
+    await reply('uia_snapshot', field());
+    await sent('window_capture');
+    stop.abort();
+    const stopped = await acting;
+    expect(stopped).toBeInstanceOf(ToolRefusal);
+    expect(stopped.message).toBe('PC task stopped before completion.');
+    expect(inputs()).toEqual([]);
   });
 });
 
@@ -563,7 +671,7 @@ describe('what pc_act and codex_prompt can say about typing and sending', () => 
     ['a button', [type(), click(1), done], 'unverified'],
     ['a search or feedback control', [type(), click(2), done], 'unverified'],
     ['Enter', [type(), enter, done], 'unverified'],
-    ['more typing after a press', [type(), enter, type(), done], 'not_attempted'],
+    ['more typing after a press', [type(), enter, type(), done], 'unverified'],
   ])('never verifies a submission after %s', async (_case, steps, submission) => {
     expect(await act(steps)).toMatchObject({
       status: 'unverified', textEntered: true, submission, result: expect.stringContaining('cannot verify'),

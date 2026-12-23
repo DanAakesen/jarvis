@@ -7036,13 +7036,13 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pc.mode = 'healthy';
       call(3, 9_000, 'Click the File menu.');
       await until(() => choose !== undefined, 'the step choice');
-      expect(pc.commands.map(({ command }) => command)).toEqual(['open_app', 'open_app', 'uia_snapshot']);
+      expect(pc.commands.map(({ command }) => command)).toEqual(['open_app', 'open_app', 'active_window', 'uia_snapshot']);
       const stopAct = device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
       await device.waitFor(() => device.results.has(stopAct), 'the second stop result');
       expect(device.results.get(stopAct)).toMatchObject({ result: { status: 'applied', stoppedCallIds: ['call-3'] } });
       choose!({ operation: 'click', confidence: 0.99, targetIndex: 1 });
       await quiet();
-      expect(pc.commands).toHaveLength(3);
+      expect(pc.commands).toHaveLength(4);
 
       expect(commands).toEqual([]);
       expect(provider.runs).toEqual([]);

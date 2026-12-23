@@ -250,12 +250,19 @@ function quotedValues(goal: string): string[] {
   return [...new Set(quoted.filter(value => value.length > 0 && !hasControlCharacters(value)))].slice(0, 8);
 }
 
+/** An input that left for the PC without a definite answer, so it may or may not have been applied. */
+export class UnconfirmedInput extends ToolFailure {
+  constructor(message: string) {
+    super(message, { outcomeUnknown: true });
+  }
+}
+
 /** Once input reached the app, a later stop must not read as "nothing happened": a repeat could send twice. */
 function afterInput(error: unknown, usedApp: boolean): unknown {
   if (!usedApp || !(error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown))) {
     return error;
   }
-  const note = 'Jarvis had already typed or pressed something in the app, so check it before trying again.';
+  const note = 'Jarvis had already sent typing or a press to the app, so check it before trying again.';
   return new ToolFailure(`${error.message.slice(0, 499 - note.length)} ${note}`, { outcomeUnknown: true });
 }
 
@@ -660,7 +667,7 @@ export interface PcActResult {
   readonly status: 'completed' | 'unverified';
   readonly steps: number;
   readonly textEntered: boolean;
-  /** `not_attempted` when no control or key was pressed after the last typing. */
+  /** `unverified` once a control or key was pressed after any typing, even if more was typed afterwards. */
   readonly submission: 'not_attempted' | 'unverified';
   readonly result: string;
 }
@@ -676,7 +683,7 @@ function pcActResult(steps: number, textEntered: boolean, maySend: boolean, pres
     status: maySend ? 'unverified' : 'completed',
     steps,
     textEntered,
-    submission: pressedSinceTyping ? 'unverified' : 'not_attempted',
+    submission: maySend || pressedSinceTyping ? 'unverified' : 'not_attempted',
     result,
   };
 }
@@ -894,11 +901,13 @@ export async function runPcAct(
           : `${operation} on observed ${target!.role}`);
     } catch (error) {
       logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
+      // Scrolling sends nothing, so only an unanswered type or press leaves the outcome open.
+      const unconfirmed = error instanceof UnconfirmedInput && !operation.startsWith('scroll');
       throw afterInput(
         signal.aborted ? new ToolRefusal('PC task stopped before completion.')
           : deadline.aborted ? new ToolRefusal('PC task reached its 30-second time limit before completion.')
             : error,
-        textEntered || pressed,
+        textEntered || pressed || unconfirmed,
       );
     }
   }

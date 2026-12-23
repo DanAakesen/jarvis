@@ -25,6 +25,7 @@ import {
   checkPcActGoal,
   isObservedApplication,
   runPcAct,
+  UnconfirmedInput,
   type PcActBridge,
   type PcActOptions,
   type PcActPlanner,
@@ -40,14 +41,19 @@ const controlActions = new Set<PcCommand['name']>([
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
 const captureNotFound = 'The foreground Windows window is unavailable.';
-const unconfirmedOpen = 'The app or window this request opened was not confirmed in front, so nothing was clicked or typed. Open or switch to it with pc_open first.';
+const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
 const openedWindowMoved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
+const startedWindowMoved = 'The window this task started in is not in front, so Jarvis stopped. Check it before continuing.';
+const applicationChanged = 'The foreground Windows application changed. Observe it again before acting.';
+const tabChanged = 'The page this task started on is no longer showing, so Jarvis stopped. Check it before continuing.';
+const unprovenWindow = 'Jarvis cannot tell this window apart from others, so it stopped after one step. Check it before asking for the next one.';
+const unconfirmedInput = 'The PC did not confirm an input, so it may or may not have happened.';
 const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
 // The PC matches app names loosely, so only the name in its receipt says that this is Codex.
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
 /** Where pc_open said follow-on input of the same turn may go. */
-type TurnTarget = { windowId: string } | { application: 'chrome' | 'vscode' } | { unconfirmed: true };
+type TurnTarget = { windowId: string } | { unconfirmed: true };
 
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -422,7 +428,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     targets.set({ unconfirmed: true });
     const result = await runPcOpen(pc, input, signal, logger);
     // Another app than the caller asked for never becomes the target of follow-on input.
-    if (accepts(result)) targets.set(openedTarget(input, result));
+    if (accepts(result)) targets.set(openedTarget(result));
     return result;
   };
   return {
@@ -656,7 +662,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             },
             actPoint: async (action, commandSignal) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
-              return pc.execute(
+              return guarded.sendInput(
               action.action === 'click'
                 ? {
                   name: 'click_point',
@@ -677,7 +683,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                   },
                 },
               commandSignal,
-              request.log,
               );
             },
           }, {
@@ -764,7 +769,7 @@ async function readBrowserTarget(
   tabId: string | undefined,
   signal: AbortSignal,
   logger: PcTimingLogger,
-): Promise<{ title: string; url: string }> {
+): Promise<{ id: string; title: string; url: string }> {
   let offset = 0;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   while (offset <= 5000) {
@@ -791,6 +796,7 @@ async function readWindowsObservation(
   signal: AbortSignal,
   logger: PcTimingLogger,
   windowId?: string,
+  onChromeTab?: (tabId: string) => void,
 ): Promise<Record<string, unknown> & { application: string }> {
   const result = await pc.execute(
     { name: source, arguments: windowId ? { windowId } : {} }, signal, logger);
@@ -802,7 +808,10 @@ async function readWindowsObservation(
     refuseGmailComputerAccess(application);
     if (/^(?:msedge|edge|firefox|brave|opera|vivaldi|iexplore)$/iu.test(application))
       throw new ToolRefusal('Website controls are supported only in Chrome, where the current site can be verified.');
-    if (application === 'chrome') await readBrowserTarget(pc, undefined, signal, logger);
+    if (application === 'chrome') {
+      const tab = await readBrowserTarget(pc, undefined, signal, logger);
+      onChromeTab?.(tab.id);
+    }
     return source === 'window_capture' ? { application } : { ...result, application };
   } finally {
     if (source === 'window_capture' && typeof result.png === 'string') {
@@ -820,47 +829,79 @@ function guardedPcActBridge(
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
   captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
+  sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
 } {
   let observedApplication: string | undefined;
-  const windowTitle = async (signal: AbortSignal) => {
+  let inputSent = false;
+  // The window pc_open named, or else the one in front when this run first looks. Every later read stays on it.
+  let windowId = target?.windowId;
+  let movedMessage = moved;
+  const activeWindow = async (signal: AbortSignal) => {
     const result = await pc.execute({ name: 'active_window', arguments: {} }, signal, logger);
     if (typeof result.title !== 'string') throw new ToolRefusal('The foreground Windows window cannot be verified.');
-    return result.title;
+    return { title: result.title, windowId: result.windowId };
   };
   // A bound read is refused once another window takes the front, so input cannot follow it there.
-  const windowId = target && 'windowId' in target ? target.windowId : undefined;
   const refuseMoved = (error: unknown): never => {
     if (windowId && error instanceof ToolRefusal &&
         (error.message === observationNotFound || error.message === captureNotFound))
-      throw new ToolRefusal(moved);
+      throw new ToolRefusal(movedMessage);
     throw error;
   };
-  const read = async (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) => {
-    const current = await readWindowsObservation(pc, source, signal, logger, windowId).catch(refuseMoved);
-    if (target && 'application' in target && current.application !== target.application)
-      throw new ToolRefusal(moved);
-    return current;
-  };
+  let startTab: string | undefined;
+  let tab: string | undefined;
+  const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal) =>
+    readWindowsObservation(pc, source, signal, logger, windowId, (id) => {
+      tab = id;
+      startTab ??= id;
+    }).catch(refuseMoved);
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
     const current = await read(source, signal);
     if (!observedApplication || current.application !== observedApplication)
-      throw new ToolRefusal('The foreground Windows application changed. Observe it again before acting.');
+      throw new ToolRefusal(applicationChanged);
+    // One Chrome window shows many tabs, so the tab this run started on has to still be showing.
+    if (tab !== startTab) throw new ToolRefusal(tabChanged);
+  };
+  const sendInput = async (command: PcCommand, signal: AbortSignal) => {
+    // Without a window id nothing proves a second input would reach the same window.
+    if (!windowId && inputSent) throw new ToolRefusal(unprovenWindow);
+    signal.throwIfAborted();
+    try {
+      const result = await pc.execute(command, signal, logger);
+      if (result.acted === true) inputSent = true;
+      return result;
+    } catch (error) {
+      if (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown)) throw error;
+      // The command left for the PC, so a stop, time limit or lost reply does not mean nothing happened.
+      throw new UnconfirmedInput(error instanceof ToolFailure ? error.message : unconfirmedInput);
+    }
   };
   return {
-    windowTitle,
+    windowTitle: async (signal) => (await activeWindow(signal)).title,
     checkWindow,
+    sendInput,
     captureWindow: (signal) => pc.execute(
       { name: 'window_capture', arguments: windowId ? { windowId } : {} }, signal, logger).catch(refuseMoved),
     observe: async (signal) => {
+      if (!windowId && !observedApplication) {
+        const front = await activeWindow(signal);
+        if (isWindowId(front.windowId)) {
+          windowId = front.windowId;
+          movedMessage = startedWindowMoved;
+        }
+      }
       const result = await read('uia_snapshot', signal);
+      // An owned dialog keeps a pinned window in front; without an id only the application can be held.
+      if (!windowId && observedApplication && result.application !== observedApplication)
+        throw new ToolRefusal(applicationChanged);
       observedApplication = result.application;
       return result;
     },
     browserContext: (signal) => readBrowserTarget(pc, undefined, signal, logger),
     act: async (action, signal) => {
       await checkWindow(signal);
-      return pc.execute({ name: 'uia_act', arguments: action }, signal, logger);
+      return sendInput({ name: 'uia_act', arguments: action }, signal);
     },
   };
 }
@@ -1076,16 +1117,10 @@ function createTurnTargets() {
   };
 }
 
-function openedTarget(input: unknown, result: Record<string, unknown>): TurnTarget {
-  // A window id is safe even when the open is unconfirmed: the PC only reads that window while it is in front.
-  if (isWindowId(result.windowId)) return { windowId: result.windowId };
-  if (result.inFront === false || result.verified === false) return { unconfirmed: true };
-  // No window is named for a page, or for a file or folder by an older PC app, so the app it opens them in has to be in front.
-  const target = isRecord(input) ? input.target : undefined;
-  if (target === 'url') return { application: 'chrome' };
-  if (target === 'file' || target === 'folder') return { application: 'vscode' };
-  // An older PC app names no window for an app or a window it says it opened.
-  return { unconfirmed: true };
+function openedTarget(result: Record<string, unknown>): TurnTarget {
+  // Only a window id proves where follow-on input would land: the PC reads that window only while it is in front.
+  // A page open names none, and nor does an older PC app, so another window of the same app is never accepted.
+  return isWindowId(result.windowId) ? { windowId: result.windowId } : { unconfirmed: true };
 }
 
 async function runCodexPrompt(

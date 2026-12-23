@@ -203,7 +203,7 @@ export class FakePc {
         this.bringToFront('vscode');
         return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
-      case 'active_window': return { title: this.front.title };
+      case 'active_window': return { title: this.front.title, windowId: snapshotIdFor('window', this.front.application) };
       case 'focus_window': {
         const match = this.windows.find((application) => args.windowId === undefined
           ? this.app(application).title === asString(args.title)
