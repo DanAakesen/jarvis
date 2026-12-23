@@ -55,6 +55,10 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   from its neighbours is left out and named in `excludedReadings`; body averages
   too far apart give no change. Total burned is actual resting plus active energy
   from merged day totals; the resting target never stands in for a missing reading.
+  A goal that cannot be read fails `/health/progress`, so a client never shows it
+  as unset. Home reads with `readWithReadableGoals`, which keeps the records and
+  other goals and leaves that goal and anything computed from it out. Weekly
+  facts use no goal.
 - [Nutrition](nutrition/README.md) owns the meal ledger and its owner-facing
   tools. [Health upload](health-upload/README.md) owns ingestion and delivery
   receipts. See the [native contract](../../../../docs/ios/integration-contract.md)

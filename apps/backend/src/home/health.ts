@@ -84,7 +84,7 @@ export function homeHealthFromProgress(
     steps: day?.steps != null ? { count: day.steps, target: targets.steps } : null,
     sleep: day?.sleepHours ? {
       date: today, minutes: day.sleepHours * 60,
-      targetMinutes: targets.sleepHours ? targets.sleepHours * 60 : null,
+      targetMinutes: targets.sleepHours === null ? null : targets.sleepHours * 60,
     } : null,
     workouts: training.current.sessions.filter(session => session.date === today).slice(0, 12)
       .map(({ name, muscleGroups, activeKcal }) => ({

@@ -777,20 +777,31 @@ describe('observed source text', () => {
   });
 
   // Production's wiring over fake SQL: the real Health service reads stored rows and Home builds its card from them.
-  const sqlDay = (rows: { metrics?: [string, number][]; meal?: boolean; sleepHours?: number; fail?: boolean }) => {
+  type GoalStore = 'sleep' | 'training' | 'nutrition';
+  const sqlDay = (rows: { metrics?: [string, number][]; meal?: boolean; sleepHours?: number; fail?: boolean;
+    unreadable?: GoalStore[]; zeroGoals?: boolean }) => {
     // What Settings has saved. There is no coach profile.
-    let sleepGoal: string | null = null;
-    let training: Record<string, unknown> | null = null;
+    let sleepGoal: string | null = rows.zeroGoals ? '0' : null;
+    let training: Record<string, unknown> | null = rows.zeroGoals
+      ? { gym_sessions_per_week: 0, run_sessions_per_week: 0, daily_steps: 0, updated_at: null } : null;
+    const readable = (store: GoalStore) => {
+      if (rows.unreadable?.includes(store)) throw new Error('fixture');
+    };
     const query = vi.fn(async (command: string, inputs: Record<string, unknown>) => {
       if (rows.fail) throw new Error('fixture');
       if (command.includes('AS coach_hours')) {
+        readable('sleep');
         if (command.startsWith('MERGE')) sleepGoal = String(inputs.value);
         return { recordset: [{ saved_hours: sleepGoal, saved_at: null, coach_hours: null, coach_at: null }] };
       }
-      if (command.includes('dbo.settings')) return { recordset: ([['deficitKcal', 500], ['restingKcal', 2_100],
-        ['proteinGrams', 160]] as const).map(([field, value]) =>
-        ({ key: nutritionTargetKey(owner, field), value: String(value), updated_at: null })) };
+      if (command.includes('dbo.settings')) {
+        readable('nutrition');
+        return { recordset: ([['deficitKcal', rows.zeroGoals ? 0 : 500], ['restingKcal', 2_100],
+          ['proteinGrams', 160]] as const).map(([field, value]) =>
+          ({ key: nutritionTargetKey(owner, field), value: String(value), updated_at: null })) };
+      }
       if (command.includes('daily.training_targets')) {
+        readable('training');
         if (/^(?:INSERT|UPDATE)/u.test(command)) training = {
           gym_sessions_per_week: inputs.gym, run_sessions_per_week: inputs.run, daily_steps: inputs.steps, updated_at: null,
         };
@@ -886,6 +897,33 @@ describe('observed source text', () => {
     await assessment.publish(signal);
     expect((await service.read(signal)).items.map(i => i.headline)).toEqual([f.item.headline]);
     expect(failing.query).toHaveBeenCalled();
+  });
+
+  it('keeps every other fact when one goal cannot be read, without a stand-in goal or budget', async () => {
+    const stored = { metrics: [...both, ['step_count', 4_730] as [string, number]], meal: true, sleepHours: 7.5 };
+    const day = async (unreadable: GoalStore[]) => {
+      // Goals are saved as zero, so an unreadable one must become null instead of staying zero.
+      const health = sqlDay({ ...stored, unreadable, zeroGoals: true });
+      return health.port(true)!(signal);
+    };
+    const all = await day([]);
+    expect(all).toMatchObject({ steps: { count: 4_730, target: 0 }, sleep: { minutes: 450, targetMinutes: 0 } });
+
+    expect(await day(['sleep'])).toEqual({ ...all, sleep: { ...all.sleep, targetMinutes: null } });
+    expect(await day(['training'])).toEqual({ ...all, steps: { count: 4_730, target: null } });
+    expect(await day(['nutrition'])).toEqual({ ...all, caloriesLeft: null, proteinLeftGrams: null });
+
+    expect(await cardBody(sqlDay({ ...stored, unreadable: ['sleep', 'training', 'nutrition'] }).port(true))).toBe(
+      '1,509 calories burned so far today (as of 07:00), workouts included. Slept 7 h 30 min last night.');
+    await expect(sqlDay({ fail: true }).port(true)!(signal)).rejects.toThrow('Health progress is unavailable.');
+  });
+
+  it('computes with a goal of zero but never words it as a target to reach', async () => {
+    const health = sqlDay({ metrics: [...both, ['step_count', 4_730]], meal: true, sleepHours: 7.5, zeroGoals: true });
+    // 2,100 resting + 465.2 active - 0 deficit - 900 eaten = 1,665.
+    expect(await cardBody(health.port(true))).toBe(
+      '1,665 calories left today after the planned deficit, from 1 logged meal. 100 g protein still missing today. ' +
+      '1,509 calories burned so far today (as of 07:00), workouts included. Slept 7 h 30 min last night.');
   });
 
   it('keeps mail label-only and offers the newest text after a source reports again', async () => {

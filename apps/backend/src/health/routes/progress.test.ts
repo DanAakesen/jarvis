@@ -12,6 +12,7 @@ describe('health progress routes', () => {
   const app = Fastify();
   let now = '2026-03-28T23:30:00Z';
   let fail = false;
+  let failGoals = false;
   const saved = {
     restingKcal: 2000, deficitKcal: 400, proteinGrams: null as number | null,
     dailySteps: null as number | null, gym: null as number | null, runs: null as number | null,
@@ -26,7 +27,7 @@ describe('health progress routes', () => {
         input: (name: string, _type: unknown, value: unknown) => { inputs[name] = value; return request; },
         cancel: () => {},
         query: async (command: string) => {
-          if (fail) throw new Error('database detail');
+          if (fail || failGoals && command.includes('daily.training_targets')) throw new Error('database detail');
           if (command.includes('AS coach_hours')) {
             if (command.startsWith('MERGE')) saved.sleepHours = JSON.parse(String(inputs.value)) as number;
             return { recordset: [{
@@ -148,6 +149,15 @@ describe('health progress routes', () => {
     expect(response.json()).toMatchObject({
       current: { from: '2026-10-18', to: '2026-10-24' }, previous: { from: '2026-10-11', to: '2026-10-17' },
     });
+  });
+
+  it('never shows an unreadable goal as unset, while the week, which uses none, still reads', async () => {
+    failGoals = true;
+    const day = await get('/health/progress?period=day');
+    expect(day.statusCode).toBe(503);
+    expect(day.json()).toEqual({ error: 'Health progress is unavailable.' });
+    expect((await get('/health/progress/weekly')).statusCode).toBe(200);
+    failGoals = false;
   });
 
   it('refuses agents, anonymous callers, bad input and hides failures', async () => {

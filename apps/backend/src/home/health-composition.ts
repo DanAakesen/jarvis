@@ -6,6 +6,7 @@ import { homeHealthSource } from './health.js';
 export function composeHomeHealth(
   config: { healthEnabled?: boolean; auth: { ownerObjectId: string } }, pool: sql.ConnectionPool, now?: () => string,
 ) {
-  return config.healthEnabled === true
-    ? { health: homeHealthSource(createHealthProgress(pool, config.auth.ownerObjectId, now)) } : {};
+  if (config.healthEnabled !== true) return {};
+  const progress = createHealthProgress(pool, config.auth.ownerObjectId, now);
+  return { health: homeHealthSource({ read: progress.readWithReadableGoals, weeklyAssessment: progress.weeklyAssessment }) };
 }
