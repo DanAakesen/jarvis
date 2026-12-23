@@ -125,8 +125,8 @@ extension View {
     }
 }
 
-/// The dock surface (`.jv-float.jv-dock`): the frost blur behind, surface-raised mixed with the page by Glass but
-/// never under `composerSurfaceFloor` (#2455), line-strong, radius card and the float shadow. Its corners are
+/// The dock surface (`.jv-float.jv-dock`): the frost blur behind, the floating ground mixed with what is behind by
+/// Glass but never under `composerSurfaceFloor` (#2455), line-strong, radius card and the float shadow. Its corners are
 /// circular so the composer's lights run exactly on its edge. The lights show focus; when they cannot move (Reduce Motion) the caller asks for the plain focus border.
 struct JarvisDockSurface: ViewModifier {
     var isFocused = false
@@ -140,8 +140,8 @@ struct JarvisDockSurface: ViewModifier {
         content.background {
             JarvisFrostFill(shape: shape)
                 .overlay {
-                    shape.fill(palette.surfaceRaised.opacity(
-                        design.legibleOpacity(0.72, floor: JarvisControlMetrics.composerSurfaceFloor)))
+                    JarvisFloatingFill(shape: shape)
+                        .opacity(design.legibleOpacity(0.72, floor: JarvisControlMetrics.composerSurfaceFloor))
                 }
                 .overlay {
                     shape.strokeBorder(isFocused ? palette.focus : palette.lineStrong,
@@ -1169,6 +1169,7 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
     @Namespace private var namespace
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisSegmentsFloat) private var isFloating
     let title: String
     let identifierPrefix: String
     let items: [JarvisTabItem<Tag>]
@@ -1188,6 +1189,7 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                         shape.fill(palette.fillField)
                             .overlay { shape.strokeBorder(palette.line, lineWidth: JarvisControlMetrics.hairline) }
                     }
+                    .jarvisFloatingBackdrop(shape, isEnabled: isFloating)
                     .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .contentShape(Rectangle())
             }
@@ -1593,15 +1595,17 @@ private struct JarvisControlGlyph: View {
 }
 
 /// The surface of a control that floats above the page (the floating bar, a lone floating button, the search bar):
-/// Frost blur, the raised surface at the Glass setting but never under `JarvisControlMetrics.barSurfaceFloor` (#2455),
-/// one strong hairline and the float shadow. Solid with Reduce Transparency. One fill and one border; controls inside
-/// it draw no surface of their own (`jarvisInsideFloatingSurface`).
+/// Frost blur, the floating ground (`JarvisFloatingFill`) at the Glass setting but never under
+/// `JarvisControlMetrics.barSurfaceFloor` (#2455), one strong hairline and the float shadow. Solid with Reduce
+/// Transparency. One fill and one border; controls inside it draw no surface of their own
+/// (`jarvisInsideFloatingSurface`).
 struct JarvisFloatingSurface<S: InsettableShape>: View {
     let shape: S
     @Environment(\.jarvisDesign) private var design
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.jarvisFloatingBarOpaque) private var isOpaqueBar
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.jarvisShowsBackdrop) private var showsBackdrop
 
     var body: some View {
         let palette = design.palette
@@ -1610,7 +1614,11 @@ struct JarvisFloatingSurface<S: InsettableShape>: View {
         ZStack {
             if isOpaque { shape.fill(palette.surfaceRaised) } else { JarvisFrostFill(shape: shape) }
         }
-        .overlay { shape.fill(isOpaque ? Color.clear : palette.surfaceRaised.opacity(tint)) }
+        .overlay {
+            if showsBackdrop || !isOpaque {
+                JarvisFloatingFill(shape: shape).opacity(isOpaqueBar ? 1 : tint)
+            }
+        }
         .overlay { shape.strokeBorder(palette.lineStrong, lineWidth: JarvisControlMetrics.hairline) }
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.75 : 0.18), radius: 14, y: 14)
     }
@@ -1620,7 +1628,17 @@ private struct JarvisFloatingBarOpaqueKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct JarvisSegmentsFloatKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
+    /// Set on a segmented control that floats above scrolling content without a floating bar around it.
+    var jarvisSegmentsFloat: Bool {
+        get { self[JarvisSegmentsFloatKey.self] }
+        set { self[JarvisSegmentsFloatKey.self] = newValue }
+    }
+
     /// A page whose rows scroll under its floating bar and search field sets this so the surface is solid and
     /// nothing behind it can be read. The default keeps the blurred surface.
     var jarvisFloatingBarOpaque: Bool {

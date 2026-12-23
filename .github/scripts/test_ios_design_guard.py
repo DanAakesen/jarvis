@@ -10,7 +10,27 @@ assert SPEC.loader
 SPEC.loader.exec_module(guard)
 
 
+APP = Path(__file__).resolve().parents[2] / "apps/ios/Jarvis"
+
+
 class DesignGuardTests(unittest.TestCase):
+    def test_floating_panels_keep_the_shared_backdrop_ground(self):
+        # A panel above the navigation that paints its own surface hides the personal backdrop.
+        for name, start, ground in (
+            ("JarvisControls.swift", "struct JarvisDockSurface", "JarvisFloatingFill("),
+            ("JarvisControls.swift", "struct JarvisFloatingSurface", "JarvisFloatingFill("),
+            ("JarvisControls.swift", "private struct JarvisSelectionRow", ".jarvisFloatingBackdrop("),
+            ("JarvisDesignComponents.swift", "struct JarvisToast", "JarvisFloatingFill("),
+            ("JarvisSearchResults.swift", "struct JarvisSearchResultsOverlay", "JarvisFloatingFill("),
+            ("VoiceScreen.swift", "private var controls: some View", "JarvisFloatingFill("),
+            ("WorkspacesView.swift", "private var searchField", ".jarvisFloatingBackdrop("),
+        ):
+            with self.subTest(panel=start):
+                source = (APP / name).read_text(encoding="utf-8")
+                body = source[source.index(start):]
+                end = body.find("\n}\n")
+                self.assertIn(ground, body[:end] if end >= 0 else body)
+
     def test_seeded_glass_violation_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
