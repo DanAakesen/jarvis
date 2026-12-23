@@ -295,6 +295,13 @@ draggable preview; **Stop sharing** is on it and above the composer. In the widg
 preview keeps clear of the mark and bar. A Realtime call
 takes one frame per spoken request, a sent message takes one frame, and a Live call
 takes the track itself. Windows can show its capture indicator while sharing.
+A message typed during a sharing Live call also carries one frame of the preview, when
+the server offers `acceptsVisualFrame`: it is read on Send, uploaded once to
+`/screen/frames` and referenced by the message, and a retry repeats that reference.
+If the preview cannot be read or the upload fails, nothing is sent and the draft stays
+under "View not included"; **Stop sharing** then lets Send go without the view. A server
+without the capability gets the plain message. Offline check:
+`node --test tests/live-typed-view.test.mjs`.
 The widget's call view has no composer: share before the call, or expand to the full
 window. Offline checks use simulated devices: `scripts/check-visual-input.cjs`.
 `npx electron scripts/check-live-view-delivery.cjs` captures a hidden fixture window of

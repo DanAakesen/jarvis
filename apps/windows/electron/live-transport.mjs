@@ -22,7 +22,8 @@
 //     that the start settled, or that the call has since reconnected: the controls (stop, stopRetained, share, hangup) never wait for it.
 //   - Typed text is one message at a time on this socket; `accepted` means saved and nothing more (never dispatched, never heard). A message whose receipt
 //     is lost, or whose call ends, is `unconfirmed` and its id stays in doubt across calls: it is sent again only on the same socket and under the same text
-//     (the host replays the saved receipt), never on another one. It is settled only by the host's receipt for that id, by `settleFromHistory` (the whole storage
+//     (the host replays the saved receipt), never on another one. While Dan shares on a call whose typed-ready frame said `acceptsVisualFrame: true`, the message carries one frame of that share (shared/voice-text-wire.mjs): it is uploaded first
+//     through the `frames` port, and Stop, a switch, a withdrawn consent, a reconnect, End or a failed upload drops it with nothing sent. A retry repeats the same `visual` block. It is settled only by the host's receipt for that id, by `settleFromHistory` (the whole storage
 //     binding of a04ce632a: the owner, the original conversation, kind `voice`, its own id and a sourceTurnId; the same words alone never settle it), or by
 //     Dan saying it is not there (`forget`). Another accepted press, with the same words or others, never settles it. Every unresolved id is kept, however many
 //     there are: nothing is evicted to make room and nothing replaces the old cap. Only a sign-out or a new account (`reset`) clears them, and the owner an
@@ -63,10 +64,10 @@
 //     screen mid-call, the device announcing each `started` itself (a host that did not advertise it never sees the key). A video share is no grant of the browser: the tab's grant travels only with `windowsUnshare` (above), whatever `share` or `reserve` says. `ready` says whether the host negotiated
 //     the video. `share(source, "stopped")` only tells the host the device stopped its capture (the host stops no work and does not cut the provider's view of the track, which only the device's own stop does) and `started` in the same epoch
 //     resumes it, or on a reservation starts the other source (a switch the host records as one `stopped` then one `started`). `jarvis.live.share.revoke` withdraws the consent for that source in that epoch: `share(source, "started")` is then refused
-//     HERE (`revoked`) and only a new offer that declares or reserves the source can share again. The backend never sees a frame, so nothing here says the model perceived it.
+//     HERE (`revoked`) and only a new offer that declares or reserves the source can share again. The backend never sees the video track (only the one frame of a typed message above), so nothing here says the model perceived it.
 // Nothing here is a provider command, and nothing says the call was heard: no playback or speech frame exists on this wire.
 import { WINDOWS_VOICE_SCOPE_HEADER, connectVoiceWebSocket } from "./voice-transport.mjs";
-import { inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady as validTypedReady, validReceipt, validReplyUnavailable } from "../shared/voice-text-wire.mjs";
+import { acceptsVisualFrames, inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady as validTypedReady, validReceipt, validReplyUnavailable, validView, visualRef, withView } from "../shared/voice-text-wire.mjs";
 import { briefingNoticeType, contextKey, controlFrame, createMotionLedger, endFrame, executorOf, historyVerdict, liveRoute, liveTypes, lookupEnded, lookupFailed, lookupMessageId, offerFrame, publicEvent, publicResult, stopTargets, unshareFrame, validBriefingNotice, validBroker, validContextResult, validControlResult, validEnded, validEntry, validLiveReady, validRefused, validRequestId, validUnshared, windowsContextFrame, workKey } from "../shared/live-wire.mjs";
 
 export const liveRefusals = Object.freeze({
@@ -92,7 +93,7 @@ const holdsShare = key => key !== undefined && JSON.parse(key)[3] !== null;
 // The ends that are about the call and not about an unshare: these become `unshare_failed` while an unshare is waiting for the host's word.
 const unshareLost = new Set(["failed", "disconnected", "timeout"]);
 
-export function createLiveTransport({ origin, owner, emit = () => {}, connect = connectVoiceWebSocket, receiptWait = receiptWaitMs, controlWait = 5000, endWait = 3000, entryWait = 15000, offerWait = 45000, after = afterTimer }) {
+export function createLiveTransport({ origin, owner, emit = () => {}, connect = connectVoiceWebSocket, frames, receiptWait = receiptWaitMs, controlWait = 5000, endWait = 3000, entryWait = 15000, offerWait = 45000, frameWait = 15000, after = afterTimer }) {
   const url = new URL(liveRoute, origin);
   if (url.protocol !== "https:") throw new Error(liveRefusals.secure);
   url.protocol = "wss:";
@@ -123,7 +124,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     pending = undefined;
     held.cancel();
     if (result.status === "accepted") accept(result.messageId, held.ws, { submissionId: held.id, owner: held.owner, conversationId: held.conversationId });
-    if (result.status === "unconfirmed") doubt.set(held.id, { text: held.text, ws: held.ws, owner: held.owner, conversationId: held.conversationId });
+    if (result.status === "unconfirmed") doubt.set(held.id, { text: held.text, visual: held.visual, ws: held.ws, owner: held.owner, conversationId: held.conversationId });
     else doubt.delete(held.id);
     held.resolve(result);
   }
@@ -166,8 +167,31 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     return unsure.get(id)?.owner === ownerId && unsure.delete(id);
   }
 
-  /** Types into the running call. Resolves with the receipt (`accepted` = saved, or `rejected`) or `unconfirmed`; throws, having sent nothing. */
-  async function sendText(clientMessageId, text) {
+  /** Drops a frame still being uploaded: its message is not sent. */
+  const dropView = current => current.viewing?.abort();
+
+  /** Uploads the one frame a typed message carries and returns its `visual` block. Throws with nothing sent when that fails, or the share or the call changed meanwhile. */
+  async function upload(current, turnId, view) {
+    if (!frames || !validView(view)) throw new Error(refusals.view);
+    const aborter = current.viewing = new AbortController();
+    const cancel = after(frameWait, () => aborter.abort());
+    const dropped = new Promise((_, reject) => aborter.signal.addEventListener("abort", () => reject(new Error()), { once: true }));
+    try {
+      const body = { sessionId: current.binding.jarvisSessionId, frame: view.frame, turnId, mode: "handle" };
+      const answer = await Promise.race([dropped, Promise.resolve(frames(body, aborter.signal)).then(response => response.json())]);
+      const visual = visualRef(view.source, turnId, answer);
+      if (!visual || aborter.signal.aborted || live() !== current || current.phase !== "live") throw new Error();
+      return visual;
+    } catch {
+      throw new Error(refusals.view);
+    } finally {
+      cancel();
+      current.viewing = undefined;
+    }
+  }
+
+  /** Types into the running call. Resolves with the receipt (`accepted` = saved, or `rejected`) or `unconfirmed`; throws, having sent nothing. `view` is one frame of what the call is sharing, `{source, frame}`. */
+  async function sendText(clientMessageId, text, view) {
     const frame = inputTextFrame(clientMessageId, text);
     if (!frame) throw new Error(refusals.invalid);
     const current = live();
@@ -175,7 +199,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (current.phase === "connecting" || current.phase === "entry" || current.phase === "offering") throw new Error(refusals.connecting);
     if (current.phase === "between") throw new Error(refusals.reconnecting);
     if (!current.typedReady) throw new Error(refusals.waiting);
-    if (pending) throw new Error(refusals.pending);
+    if (pending || current.viewing) throw new Error(refusals.pending);
     const earlier = doubt.get(clientMessageId);
     if (earlier && earlier.ws !== current.ws) throw new Error(refusals.unknown);
     if (earlier && earlier.text !== text) throw new Error(refusals.invalid);
@@ -183,9 +207,11 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     // The account and the conversation the press was sent in: the only ones History may settle it for, whatever call is running when it is read.
     const owner = earlier?.owner ?? current.ownerId;
     const conversationId = earlier?.conversationId ?? current.binding?.jarvisSessionId;
-    try { ws.send(JSON.stringify(frame)); } catch { throw new Error(refusals.reconnecting); }
+    // A retry repeats the view its first frame carried and never takes another.
+    const visual = earlier ? earlier.visual : view && current.acceptsVisualFrame ? await upload(current, clientMessageId, view) : undefined;
+    try { ws.send(JSON.stringify(withView(frame, visual))); } catch { throw new Error(refusals.reconnecting); }
     return new Promise(resolve => {
-      const held = { id: clientMessageId, text, ws, owner, conversationId, resolve, cancel: () => {} };
+      const held = { id: clientMessageId, text, visual, ws, owner, conversationId, resolve, cancel: () => {} };
       held.cancel = after(receiptWait, () => { if (pending === held) settleText({ status: "unconfirmed" }); });
       pending = held;
     });
@@ -242,6 +268,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (unsharing && unshareLost.has(reason)) reason = "unshare_failed";
     current.finished = true;
     current.reason = reason;
+    dropView(current);
     for (const cancel of [current.entryTimer, current.offerTimer, current.endTimer, unsharing?.cancel]) cancel?.();
     if (pending?.ws === current.ws) settleText({ status: "unconfirmed" });
     settleControls(current, { status: "unconfirmed" });
@@ -374,6 +401,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     // One call keeps one session and one grant; only the epoch moves, and only forward.
     if (before && (before.jarvisSessionId !== ready.binding.jarvisSessionId || before.grantId !== ready.binding.grantId || ready.binding.epoch <= before.epoch)) { fail(current, "failed"); return; }
     current.offerTimer?.();
+    dropView(current);
     current.binding = ready.binding;
     if (!before) { current.contextKey = current.offering.key; current.placeKey = current.offering.place; current.briefed = current.offering.briefed; }
     // The declaration belongs to the epoch this answer opens, and so does a withdrawal of it: a new epoch starts with none withdrawn.
@@ -397,7 +425,8 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   function onTypedReady(current, frame) {
     if (!validTypedReady(frame) || !current.binding) return;
     current.typedReady = true;
-    notify({ type: inputTextReadyType, maxChars: frame.maxChars, interruptResponse: interruptsResponse(frame) });
+    current.acceptsVisualFrame = acceptsVisualFrames(frame);
+    notify({ type: inputTextReadyType, maxChars: frame.maxChars, interruptResponse: interruptsResponse(frame), ...(current.acceptsVisualFrame ? { acceptsVisualFrame: true } : {}) });
   }
 
   function onControlResult(current, frame) {
@@ -453,6 +482,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
           const known = current.work.get(callId);
           current.retained.set(retainedKey(broker.binding.epoch, callId), { epoch: broker.binding.epoch, callId, delegationId: known?.delegationId, tool: known?.tool, finished: false });
         }
+        dropView(current);
         if (current.phase === "live") { current.typedReady = false; phase(current, "between"); }
         break;
       case liveTypes.sessionResumed: {
@@ -491,6 +521,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
       case liveTypes.shareRevoke:
         // Consent is withdrawn for this epoch: this call never sends `started` for it again (`share`), and only a new offer that declares the source can share it.
         current.revoked?.add(broker.source);
+        dropView(current);
         break;
       default:
         break;
@@ -690,6 +721,8 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   function share(source, state) {
     if (!["camera", "screen"].includes(source) || !["started", "stopped"].includes(state)) return Promise.resolve({ status: "rejected", reason: "malformed", local: true });
     if (state === "started" && live()?.revoked?.has(source)) return Promise.resolve({ status: "rejected", reason: "revoked", local: true });
+    // Stop or a switch: a frame of the old share must not leave after it.
+    if (live()) dropView(live());
     return control(liveTypes.share, { source, state }, nextRequest());
   }
 
@@ -709,6 +742,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   /** The call is going away: nothing new is sent on it, and a host that says nothing does not hold Dan's End. */
   function closing(current, reason) {
     current.ending = true;
+    dropView(current);
     current.endPromise = new Promise(resolve => { current.endResolve = resolve; });
     current.endTimer = after(endWait, () => finish(current, reason));
     return current.endPromise;
@@ -722,6 +756,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const current = live();
     if (!current || current.ending) return end();
     if (current.phase !== "live" || !current.binding || (requestId !== undefined && !validRequestId(requestId))) return end();
+    dropView(current);
     current.asked = true;
     const result = await control(liveTypes.hangup, {}, requestId);
     if (result.status === "applied") current.acknowledged = true;

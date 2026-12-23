@@ -46,6 +46,7 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
  * realtime                   { start(media), stop(), sendText(id, text) }: the shipped Voice path, used only for a provider switch (a Live Start never falls back to it)
  * history()                  -> the newest page of GET /conversation/history, read as the signed-in owner ({ messages } with the route's own field names); absent where no History reader exists
  * lookup(path)                -> the authenticated GET of one press by its own id (/conversation/submissions/{id}); a response for 404, 409 and 503, a throw for a lost connection; absent without it
+ * frames(body, signal)        -> the authenticated POST /screen/frames of the one frame a typed message carries; its response; absent, a shared view is never sent
  * epoch()                     -> an opaque, synchronous name of the signed-in session, compared and never read: an answer that comes back after it changed settles nothing
  * origin, transport          the Live origin and the transport's own options (connect, timers)
  * windows                    `{ shared(captured), resolve(captured), follow(captured)?, revoke(tabId, grant), holds(tabId, grant) }`; absent means no origin or share can be named (the offer is then exactly `{type, sdp}`):
@@ -54,7 +55,7 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
  *                            the call is the ordinary one). The trial calls `resolve` with no share when the entry advertised `windowsContext` (origin only), and for a share only when it also advertised `windowsUnshare` (a video share grants no tab). The returned `shareChanged()` is how the
  *                            panel's own stop reaches an open call (owner-service `voiceContextChanged`); `contextChanged()` is how a move reaches it (owner-service's workspace snapshot).
  */
-export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, epoch, windows, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
+export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, frames, epoch, windows, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
   // The account the next start was checked for: the transport reads it once, so a call is made for exactly the account that was checked.
   let pinned;
   let media;
@@ -62,7 +63,7 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
   let pressed;
   let entering = false;
   let stopRequested = false;
-  const transport = createLiveTransport({ origin, owner: async () => { const who = pinned; pinned = undefined; return who ?? null; }, emit: event => send("owner:live-event", event), after, ...transportOptions });
+  const transport = createLiveTransport({ origin, owner: async () => { const who = pinned; pinned = undefined; return who ?? null; }, emit: event => send("owner:live-event", event), frames, after, ...transportOptions });
 
   // The renderer's RTCPeerConnection is a port: each request is matched by its id, and none outlives a reset.
   const waiting = new Map();
@@ -140,9 +141,9 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     }
   });
   handle("stop", () => { if (entering) stopRequested = true; return trial.stop(); });
-  handle("text", (id, text) => {
-    if (!validClientMessageId(id) || typeof text !== "string") throw new Error(trialRefusals.control);
-    return trial.sendText(id, text);
+  handle("text", (id, text, view) => {
+    if (!validClientMessageId(id) || typeof text !== "string" || (view !== undefined && typeof view?.frame !== "string")) throw new Error(trialRefusals.control);
+    return trial.sendText(id, text, view);
   });
   handle("control", request => {
     const kind = request && typeof request === "object" ? request.kind : undefined;

@@ -27,7 +27,7 @@ import {
 import { devicePreferences } from "../ui/device-preferences";
 import { callEnded } from "../ui/call-end";
 import { useDesktopVoice, type LateReceipt, type ReplyUnavailable } from "./useDesktopVoice";
-import { useLiveTrialVoice } from "./useLiveTrialVoice";
+import { useLiveTrialVoice, type Look } from "./useLiveTrialVoice";
 import { maxText, refusals, rejectionText, unconfirmedNotice } from "../../shared/voice-text-wire.mjs";
 import { useAttachments } from "./useAttachments";
 import { useSharedDraft } from "./useSharedDraft";
@@ -498,7 +498,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   }
   // Typing in a live call is a message to that call, over its own session. It is never a Chat turn and never a steer, and
   // nothing falls back to Chat: a call that cannot take it leaves the draft where it is and says why.
-  const sendVoice=async(text:string)=>{
+  const sendVoice=async(text:string,look?:Look)=>{
     if(!api||!owner||voiceSending.current)return;
     const generation=owner;
     if(!text.trim()||text.length>maxText){setError(refusals.invalid);return;}
@@ -512,7 +512,8 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     voiceState(true);
     try{
       mailTurnSubmitted("voice");
-      const result=await voice.sendText(id,text);
+      // A retry keeps the view its first send carried; only a new press reads the preview.
+      const result=await voice.sendText(id,text,retry?undefined:look);
       if(activeOwner.current!==generation)return;
       voiceSending.current=false;
       if(result.stale){
@@ -715,7 +716,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     }
     if(event.type==="draft"){typedEdits.current++;shared.edit(String(event.text??""));return;}
     if(event.type==="send"){
-      if(state.voice){void sendVoice(String(event.text??state.draft));return;}
+      if(state.voice){void sendVoice(String(event.text??state.draft),event.look as Look|undefined);return;}
       // Enter and Send never steer, even a reply this app started: while one is running nothing is posted and the draft stays as it is.
       if(isBusy(state.phase)){setError(runningRef.current?busyNotice:startingNotice);return;}
       void sendLive(String(event.text??state.draft),false,event.visual as Parameters<typeof sendLive>[2],(event.mailSelection??getMailSelection()??undefined) as Parameters<typeof sendLive>[3]);return;

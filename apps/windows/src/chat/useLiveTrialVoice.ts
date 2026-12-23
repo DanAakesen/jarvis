@@ -29,7 +29,9 @@ const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);ret
  * A tab Dan shared is shown as "Sharing" only while a Live call holds it (the host took it: shared/live-voice.mjs `shared`), through the same `sharedTab` and `stopSharing` the Realtime
  * controls use. "Stop sharing" ends the share in the browser panel at once (the panel then refuses the old grant), and the row clears when the panel says the share or the tab is gone.
  */
-export type LiveTrial=Realtime&{controls:LiveControls|null;starting:boolean};
+/** One frame of what is shared, read from the page's preview. */
+export type Look=()=>{source:"camera"|"screen";frame:string}|undefined;
+export type LiveTrial=Omit<Realtime,"sendText">&{sendText:(id:string,text:string,look?:Look)=>ReturnType<Realtime["sendText"]>;controls:LiveControls|null;starting:boolean};
 export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime:Realtime):LiveTrial{
   const live=window.jarvisLive,api=window.jarvisWindow;
   const sink=useRef(callbacks);sink.current=callbacks;
@@ -155,6 +157,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     sharedTab:sharedTab??realtime.sharedTab,
     stopSharing:()=>{if(sharedTab)stopSharing();else shipped.current.stopSharing();},
     mute(value){if(control.active())control.mute(value);else shipped.current.mute(value);},
-    sendText(id,text){return control.active()?control.sendText(id,text):shipped.current.sendText(id,text);}
+    // Only a Live call takes a view with the message; Realtime asks for its own frames.
+    sendText(id,text,look){return control.active()?control.sendText(id,text,look):shipped.current.sendText(id,text);}
   };
 }

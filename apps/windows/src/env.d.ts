@@ -138,7 +138,7 @@ interface Window {
     providePeer:(peer:{createOffer:(options?:{shares:("camera"|"screen")[];reserveVideo?:true})=>Promise<string|{sdp:string;share?:"camera"|"screen";reserveVideo?:true}>;applyAnswer:(sdp:string,options?:{video:boolean})=>Promise<void>;close:()=>void})=>void;
     start:(briefing?:{id:string;revision:string})=>Promise<{status:"started";mode:"live";video:boolean;share?:"camera"|"screen";reserved?:("camera"|"screen")[];sharing?:"taken"|"unavailable"}|{status:"started";mode:"realtime";fallback?:string}|{status:"refused";reason?:string;message?:string}|{status:"busy";mode?:string}|{status:"ended";mode?:string;reason?:string}>;
     stop:()=>Promise<{status:string;mode?:string}>;
-    sendText:(clientMessageId:string,text:string)=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
+    sendText:(clientMessageId:string,text:string,view?:{source:"camera"|"screen";frame:string})=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
     stopSpeech:()=>Promise<unknown>;
     stopAllWork:()=>Promise<unknown>;
     stopWork:(delegationId:string)=>Promise<unknown>;

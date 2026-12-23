@@ -225,11 +225,11 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     return { status: "idle" };
   }
 
-  async function sendText(id, text) {
+  async function sendText(id, text, view) {
     const provider = mode === "live" ? transport : mode === "realtime" ? realtime : undefined;
     if (!provider) throw new Error(refusals.idle);
     if (suspect.has(id) && suspect.get(id) !== provider) throw new Error(refusals.unknown);
-    const result = await provider.sendText(id, text);
+    const result = await provider.sendText(id, text, view);
     if (result?.status === "unconfirmed") suspect.set(id, provider);
     else suspect.delete(id);
     return result;
