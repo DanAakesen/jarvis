@@ -1498,7 +1498,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       });
       relay.sendUpstream(completedToolResponse('call_heard', VOICE_TOOL_ASK_JARVIS, { request: 'Request heard' }));
       await until(() => inputs.length === 2, 'heard utterance dispatched');
-      expect(bound[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: first });
+      expect(bound[1]).toEqual({ clientId: lease, ownerId: relay.owner, surface: 'browser', tabId: first, held: expect.any(Function) });
+      expect(bound[1]!.held!()).toBe(false);
       expect(inputs[1]?.windowsVoiceTabShared).toBeUndefined();
 
       // Next utterance picks up `second` + `next`.
@@ -1937,8 +1938,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         return functionOutputs(relay.upstreamEvents).find(o => o.callId === callId)!.payload;
       };
 
-      // 1. Mid-utterance grant revocation before control_windows dispatch -> pinned surface 'browser', grant stripped,
-      //    1 Decision POST, 1 workspace command, 0 PI, recorded in windowsAppTurnLedger by call_id!
+      // 1. The share of the tab Dan spoke on ends before control_windows dispatch -> that request has no Windows
+      //    access at all: no Decision POST, no workspace command, no PI fallback.
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_rev_1' });
       await relay.commitTurn('item_rev_1');
       relay.sendMai({
@@ -1975,18 +1976,26 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
       };
+      relay.sendUpstream(completedToolResponse('call_v2_ended', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v2_ended'), 'ended share output');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_v2_ended')!.payload)
+        .toMatchObject({ ok: false, status: 'unavailable' });
+      expect(decisionFetchCalls).toBe(0);
+      expect(workspaceCommandsSent).toHaveLength(0);
+      expect(piInputs).toHaveLength(0);
+
+      // The next words are heard under the new desktop context and work: recorded in windowsAppTurnLedger once.
       const claimSpy = vi.spyOn(relay.app.uiNavigation, 'claimTurnExecution');
-      relay.sendUpstream(completedToolResponse('call_v2_ctrl_1', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Turn on Dark mode' }));
-      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_v2_ctrl_1'), 'v2 control output');
+      expect(await runControl('call_v2_ctrl_1', 'Turn on Dark mode')).toMatchObject({ ok: true });
       expect(decisionFetchCalls).toBe(1);
-      expect(decisionBodies[0]!.state.windows_surface).toBe('browser');
+      expect(decisionBodies[0]!.state.windows_surface).toBe('desktop');
       expect(decisionBodies[0]!.state.windows_tab_shared).toBe(false);
       expect(workspaceCommandsSent).toHaveLength(1);
       expect(workspaceCommandsSent[0]).toMatchObject({ operation: 'control', ref: 'dark_mode', action: 'enable' });
       expect(piInputs).toHaveLength(0);
 
       // Verify turn ledger recorded call_v2_ctrl_1 for once-only replay protection
-      const pinnedOrigin: WindowsTurnOrigin = { clientId: lease, ownerId: relay.owner, surface: 'browser', tabId };
+      const pinnedOrigin: WindowsTurnOrigin = { clientId: lease, ownerId: relay.owner, surface: 'desktop' };
       const fakeReq = { principal: { objectId: relay.owner }, server: relay.app } as unknown as Parameters<typeof lookupSequentialWindowsAppDecisionOutcome>[0];
       // The ledger is keyed by the stable spoken-utterance group, not by the provider call ID.
       const utteranceGroupId = claimSpy.mock.calls.find(call => call[2] === 'control_windows')![1];
@@ -8607,13 +8616,17 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       live.relay!.owner, live.sessionId!, { kind: 'inspect', tabId }, new AbortController().signal, grant,
     );
     const bound: Array<WindowsTurnOrigin | undefined> = [];
-    const pi = lookups({ 'What is on this tab?': 'I could not read the tab any more.' }, {
-      'What is on this tab?': async input => {
-        bound.push(windowsOriginForMessage(live.relay!.owner, input.messageId));
-        await expect(read()).rejects.toThrow(/Sharing ended/u);
-      },
+    const pi = lookups({ 'What is on this tab?': 'I could not read the tab any more.', 'And now?': 'A forecast.' }, {
+      'What is on this tab?': async () => { await expect(read()).rejects.toThrow(/Sharing ended/u); },
     });
-    const relay = await startRelay(storeFor('wk4'), pi.agent, undefined, { workControl: work.host });
+    // The origin as the turn was started with it, which is what its tools check for the rest of the run.
+    const agent: PiVoiceAgent = {
+      stream: (input, instructions, signal) => {
+        bound.push(windowsOriginForMessage(live.relay!.owner, input.messageId));
+        return pi.agent.stream(input, instructions, signal);
+      },
+    };
+    const relay = await startRelay(storeFor('wk4'), agent, undefined, { workControl: work.host });
     live.relay = relay;
     micOn(relay);
     const lease = crypto.randomUUID();
@@ -8633,16 +8646,29 @@ describe('work that keeps running when Dan interrupts the audio', () => {
     await until(() => pi.ran.length === 1, 'lookup started');
     await speaks(relay, 'item_cut', 'Hold on');
     expect(pi.aborted('What is on this tab?')).toBe(false);
+    expect(bound[0]!.held?.()).not.toBe(false);
 
     // Dan stops sharing the tab: access ends at once, the lookup itself is not cancelled and reports what happened.
     relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision: 2, windowsOrigin: origin }));
     await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.revision === 2 && e.applied === true), 'tab unshared');
     await expect(read()).rejects.toThrow(/Sharing ended/u);
     expect(pi.aborted('What is on this tab?')).toBe(false);
+    // Nor PC apps or Notes: the running turn does not fall back to what an unshared request may do.
+    expect(bound[0]!.held?.()).toBe(false);
     pi.finish('What is on this tab?');
     await until(() => outputOf(relay, 'tab') !== undefined, 'lookup answered');
     expect(outputOf(relay, 'tab')).toEqual({ ok: true, outcome: 'ok', answer: 'I could not read the tab any more.' });
     expect(bound[0]).toMatchObject({ tabId, grant });
+
+    const shared = crypto.randomUUID();
+    relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision: 3, windowsOrigin: origin, windowsTabGrant: shared }));
+    await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.revision === 3 && e.applied === true), 'tab shared again');
+    await ask(relay, 'again', 'And now?');
+    await until(() => pi.ran.length === 2, 'next lookup started');
+    expect(bound[1]).toMatchObject({ tabId, grant: shared });
+    expect(bound[1]!.held?.()).not.toBe(false);
+    expect(bound[0]!.held?.()).toBe(false);
+    pi.finish('And now?');
   });
 
   it('ends every running lookup when the call ends, and delivers nothing afterwards', async () => {

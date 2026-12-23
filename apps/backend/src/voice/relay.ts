@@ -1819,16 +1819,20 @@ function registerVoiceRoute(
         ...(origin.tabId ? { tabId: origin.tabId } : {}),
       });
       if (!bound.grant) return stripGrant(bound);
+      // A share that ends before or during the request leaves it no Windows access, as in Chat and Live, never the
+      // access an unshared request has.
+      const startingGrant = bound.grant;
+      const held = () => !app.workspaceCommands.windowsBrowser.isRevoked(startingGrant);
       const live = windowsOrigin;
       if (!live || live.ownerId !== bound.ownerId || live.clientId !== bound.clientId) {
-        return stripGrant(bound);
+        return { ...stripGrant(bound), held };
       }
       const boundGrantValid =
         live.grant === bound.grant &&
         live.surface === bound.surface &&
         live.tabId === bound.tabId &&
-        !app.workspaceCommands.windowsBrowser.isRevoked(bound.grant);
-      return boundGrantValid ? bound : stripGrant(bound);
+        held();
+      return { ...(boundGrantValid ? bound : stripGrant(bound)), held };
     };
 
     const wakeTranscriptionWaiters = (group: InputGroup) => {
@@ -3984,8 +3988,8 @@ function registerVoiceRoute(
     /**
      * A later Windows context for this call (#2553): what Dan now shares or looks at, sent on share, unshare and surface or
      * tab change once the first audio bound the call to a Windows app. Context changes apply to the next utterance; an
-     * in-flight utterance keeps its starting surface and tab and only revalidates its starting grant at dispatch so
-     * revoked, dropped, or replaced grants are never used. A grant it drops, replaces or that comes with a refused update
+     * in-flight utterance keeps its starting surface and tab, and loses all Windows access once its starting grant is
+     * revoked, dropped or replaced. A grant it drops, replaces or that comes with a refused update
      * is revoked at once, also for reads and actions already waiting under it. A duplicate, reordered or early update
      * changes nothing, and none of it ever reaches the audio provider, a model or a log.
      */

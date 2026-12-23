@@ -210,13 +210,19 @@ test("a tab shared mid-call reaches Voice as a confirmed update, and moving away
     socket.receive({ type: "jarvis.voice.windows.context.result", revision: 4, applied: true });
     socket.receive({ type: "jarvis.voice.windows.context.result", revision: 5, applied: false });
     assert.deepEqual(c.shares().at(-1), { type: "windows-share", tab: null, refused: true });
+    // The server ended the refused grant, so neither Voice nor Chat may name it again; the tab stays shared under a new one.
+    assert.equal(c.panel.sharedContext(c.B, second), undefined);
+    const third = grantOf(c.B);
+    assert.equal(c.feed.captureOrigin().share.windowsTab.grant, third);
     await c.focus(c.B); await c.focus(c.B);
-    assert.deepEqual(socket.sent.slice(-2), [update(5, c.B, second), update(6, c.B, second)]);
+    assert.deepEqual(socket.sent.slice(-2), [update(5, c.B, second), update(6, c.B, third)]);
+    socket.receive({ type: "jarvis.voice.windows.context.result", revision: 6, applied: true });
+    assert.deepEqual(c.shares().at(-1), { type: "windows-share", tab: { id: c.B, title: "DR" } });
 
     // Ending the call ends its grant before the server confirms the end; the tab stays shared.
     c.voice.stop();
     assert.deepEqual(socket.sent.at(-1), { type: "jarvis.session.end" });
-    assert.equal(c.panel.sharedContext(c.B, second), undefined);
+    assert.equal(c.panel.sharedContext(c.B, third), undefined);
     assert.ok(c.panel.sharedContext(c.B));
   } finally { await c.close(); }
 });
