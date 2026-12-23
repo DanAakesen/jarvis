@@ -1,5 +1,6 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
+import { createOwnerInteractionService } from '../../core/owner-interactions.js';
 import type { HealthData } from '../query.js';
 import { healthSourceTools } from './source-tools.js';
 
@@ -46,25 +47,34 @@ describe('coach goals come from Settings', () => {
       recovery: vi.fn(async () => []),
       updateProfile: vi.fn(),
     };
+    const training = {
+      read: vi.fn(async () => ({ targets: { gymSessionsPerWeek: 5, runSessionsPerWeek: null, dailySteps: saved.dailySteps }, updatedAt: null })),
+      write: vi.fn(async (patch: { dailySteps?: number }) => { Object.assign(saved, patch); }),
+    };
+    const sleep = {
+      read: vi.fn(async () => ({ sleepHours: saved.sleepHours, updatedAt: null })),
+      write: vi.fn(async (sleepHours: number) => { saved.sleepHours = sleepHours; }),
+    };
+    const food = { read: vi.fn(async () => ({ targets: { restingKcal: 1900, deficitKcal: 500, proteinGrams: 160 }, updatedAt: null })) };
     const data = {
-      trainingTargets: () => ({
-        read: async () => ({ targets: { gymSessionsPerWeek: 5, runSessionsPerWeek: null, dailySteps: saved.dailySteps }, updatedAt: null }),
-        write: async (patch: { dailySteps?: number }) => { Object.assign(saved, patch); },
+      health: () => ({
+        history: async () => ({ items: [], next: null, truncated: false }),
+        sync: async () => ({ feeds: [], heartbeat: null, inbox: null }),
       }),
-      sleepTarget: () => ({
-        read: async () => ({ sleepHours: saved.sleepHours, updatedAt: null }),
-        write: async (sleepHours: number) => { saved.sleepHours = sleepHours; },
-      }),
+      trainingTargets: () => training,
+      sleepTarget: () => sleep,
     } as unknown as HealthData;
-    const tool = healthSourceTools(data, () => ({}) as never, () => coach as never, Date.now,
-      () => ({ read: async () => ({ targets: { restingKcal: 1900, deficitKcal: 500, proteinGrams: 160 }, updatedAt: null }) }) as never)
-      .find((entry) => entry.name === 'health_coach_status')!;
+    const tool = healthSourceTools(data, () => ({ days: async () => ({ rows: [] }) }) as never, () => coach as never, Date.now,
+      () => food as never).find((entry) => entry.name === 'health_coach_status')!;
+    // The real interaction service: its store is empty, so any approval step would fail the call.
+    const interactions = createOwnerInteractionService({ ownerObjectId: owner, store: {} as never });
     const request = {
       agentPrincipal: { kind: 'jarvis-agent' },
-      server: { ownerObjectId: owner, ownerInteractions: { runRequested: async (_kind: string, _summary: string, run: () => Promise<unknown>) => run() } },
+      server: { ownerObjectId: owner, ownerInteractions: interactions },
     } as unknown as FastifyRequest;
     const call = (input: Record<string, unknown>) => tool.execute(input, request, signal());
-    return { saved, coach, call };
+    const update = (patch: Record<string, unknown>) => call({ operation: 'update_coach_profile', patch });
+    return { saved, coach, training, sleep, food, call, update };
   }
 
   it('shows Settings goals instead of the profile copies, unset staying null', async () => {
@@ -90,6 +100,64 @@ describe('coach goals come from Settings', () => {
     await expect(call({ operation: 'update_coach_profile', patch: { stepsTarget: 9_000, displayName: 'Other' } })).rejects.toThrow(/separately/u);
     expect(saved).toEqual({ dailySteps: null, sleepHours: null });
     expect(coach.updateProfile).not.toHaveBeenCalled();
+  });
+
+  it('checks every goal before the first write', async () => {
+    const { training, sleep, update } = coachSetup();
+    for (const patch of [
+      { stepsTarget: 9_000, sleepTargetHours: '8' }, { sleepTargetHours: '8' }, { sleepTargetHours: 25 },
+      { stepsTarget: '9000', sleepTargetHours: 8 }, { gymTargetWeekly: 30, sleepTargetHours: 8 },
+    ]) await expect(update(patch)).rejects.toMatchObject({ name: 'ToolRefusal' });
+    expect(training.write).not.toHaveBeenCalled();
+    expect(sleep.write).not.toHaveBeenCalled();
+    await expect(update({ sleepTargetHours: 7.5 })).resolves.toMatchObject({ settingsGoals: { sleepHours: 7.5 } });
+  });
+
+  it('lists a goal that cannot be read as unavailable and keeps the others', async () => {
+    const { sleep, call } = coachSetup();
+    sleep.read.mockRejectedValue(new Error('synthetic'));
+    for (const operation of ['get_coach_profile', 'get_coach_status']) {
+      const result = await call({ operation }) as { settingsGoals: Record<string, unknown> };
+      expect(result.settingsGoals).toMatchObject({ steps: null, proteinGrams: 160, unavailable: ['sleepHours'] });
+      expect(result.settingsGoals).not.toHaveProperty('sleepHours');
+    }
+  });
+
+  it('keeps Status when the training goals cannot be read', async () => {
+    const { training, call } = coachSetup();
+    training.read.mockRejectedValue(new Error('synthetic'));
+    await expect(call({ operation: 'get_coach_status' })).resolves.toMatchObject({
+      health: { targets: { status: 'unavailable' } },
+      settingsGoals: { proteinGrams: 160, sleepHours: null, unavailable: ['steps', 'gymSessionsPerWeek', 'runsPerWeek'] },
+    });
+  });
+
+  it('reports a save as committed when reading the goals afterwards fails', async () => {
+    const { saved, training, sleep, food, update } = coachSetup();
+    for (const store of [training, sleep, food]) store.read.mockRejectedValue(new Error('synthetic'));
+    const result = await update({ stepsTarget: 9_000, sleepTargetHours: 8 }) as { settingsGoals: { unavailable: string[] } };
+    expect(result).toMatchObject({ status: 'committed' });
+    expect(result.settingsGoals.unavailable).toHaveLength(7);
+    expect(saved).toEqual({ dailySteps: 9_000, sleepHours: 8 });
+  });
+
+  it('says what is confirmed and what is unknown when a write fails', async () => {
+    const { training, sleep, update } = coachSetup();
+    sleep.write.mockRejectedValue(new Error('synthetic'));
+    await expect(update({ stepsTarget: 9_000, sleepTargetHours: 8 })).rejects.toMatchObject({
+      outcomeUnknown: true,
+      message: 'Confirmed saved: daily steps 9000. Unknown whether saved: sleep hours 8. Read the Settings goals before retrying.',
+    });
+    await expect(update({ sleepTargetHours: 0 })).rejects.toMatchObject({
+      outcomeUnknown: true, message: 'Unknown whether saved: sleep hours 0. Read the Settings goals before retrying.',
+    });
+    sleep.write.mockClear();
+    training.write.mockRejectedValue(new Error('synthetic'));
+    await expect(update({ stepsTarget: 9_000, sleepTargetHours: 8 })).rejects.toMatchObject({
+      outcomeUnknown: true,
+      message: 'Unknown whether saved: daily steps 9000. Not saved, not attempted: sleep hours 8. Read the Settings goals before retrying.',
+    });
+    expect(sleep.write).not.toHaveBeenCalled();
   });
 });
 

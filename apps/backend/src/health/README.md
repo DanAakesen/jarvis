@@ -42,7 +42,11 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
 - `health_coach_status` returns `settingsGoals` (resting burn, deficit, protein,
   steps, sleep, gym, runs) instead of the coach profile's older copies. A Chat
   change to steps, gym, runs or sleep writes the Settings value; protein and
-  deficit change through `health_nutrition_targets`.
+  deficit change through `health_nutrition_targets`. Every value is checked
+  before the first write. A goal whose store cannot be read is listed in
+  `unavailable` (null means unset). A save whose follow-up read fails is still
+  committed; a failed write reports what is confirmed and what is unknown with
+  `outcomeUnknown`.
 - `GET /health/progress` and `/health/progress/weekly` are owner-only reads of
   [`progress/`](progress/model.ts): one SQL batch per selected period, the
   nutrition budget rule and the workout matcher that monthly training history

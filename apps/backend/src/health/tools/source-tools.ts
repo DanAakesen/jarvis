@@ -14,6 +14,7 @@ import { profilePatch } from '../coach-store.js';
 import { resolveHealthOwner } from '../owner.js';
 import type { NutritionTargetsAccess } from '../nutrition/targets-store.js';
 import { parseTrainingTargetsPatch, presentTrainingTargets } from '../training/targets.js';
+import { parseSleepHours } from '../sleep-target.js';
 
 type Input = Record<string, unknown>;
 type CoachAccess = (request: FastifyRequest) => HealthCoachStore;
@@ -149,7 +150,10 @@ async function healthSummary(data: HealthData, request: FastifyRequest, signal: 
     rolling7: { startDate: weekStart, endDate: today, workouts: weeklyRows, workoutCount: weeklyWorkouts.truncated ? null : countedWeeklyWorkouts.length },
     sync: { feeds: sync.feeds, heartbeat: sync.heartbeat, inbox: sync.inbox },
     targets: data.trainingTargets
-      ? presentTrainingTargets(await data.trainingTargets(request).read(signal))
+      ? await data.trainingTargets(request).read(signal).then(presentTrainingTargets, () => {
+        signal.throwIfAborted();
+        return { status: 'unavailable' };
+      })
       : { status: 'unavailable' },
     coverage: {
       sourceCompleteness: 'unknown',
@@ -169,17 +173,32 @@ const profileGoalFields = new Set([...nutritionGoalFields, ...Object.keys(traini
 const withoutGoals = (profile: Record<string, unknown> | null) => profile &&
   Object.fromEntries(Object.entries(profile).filter(([field]) => !profileGoalFields.has(field)));
 
+// Never rejects: a goal that cannot be read is listed in `unavailable`, which is not the same as an unset (null) goal.
 async function settingsGoals(data: HealthData, nutritionTargets: NutritionTargetsAccess | undefined, request: FastifyRequest, signal: AbortSignal) {
-  if (!nutritionTargets || !data.trainingTargets || !data.sleepTarget) return { status: 'unavailable' as const };
-  const [food, training, sleep] = await Promise.all([
-    nutritionTargets(request).read(signal), data.trainingTargets(request).read(signal), data.sleepTarget(request).read(signal),
-  ]);
-  return {
-    restingKcal: food.targets.restingKcal, deficitKcal: food.targets.deficitKcal, proteinGrams: food.targets.proteinGrams,
-    steps: training.targets.dailySteps, sleepHours: sleep.sleepHours,
-    gymSessionsPerWeek: training.targets.gymSessionsPerWeek, runsPerWeek: training.targets.runSessionsPerWeek,
-  };
+  const reads = [
+    { fields: ['restingKcal', 'deficitKcal', 'proteinGrams'], read: async () => {
+      const { targets } = await nutritionTargets!(request).read(signal);
+      return { restingKcal: targets.restingKcal, deficitKcal: targets.deficitKcal, proteinGrams: targets.proteinGrams };
+    } },
+    { fields: ['steps', 'gymSessionsPerWeek', 'runsPerWeek'], read: async () => {
+      const { targets } = await data.trainingTargets!(request).read(signal);
+      return { steps: targets.dailySteps, gymSessionsPerWeek: targets.gymSessionsPerWeek, runsPerWeek: targets.runSessionsPerWeek };
+    } },
+    { fields: ['sleepHours'], read: async () => ({ sleepHours: (await data.sleepTarget!(request).read(signal)).sleepHours }) },
+  ];
+  const results = await Promise.allSettled(reads.map(entry => entry.read()));
+  const goals: Record<string, number | null> = {};
+  const unavailable: string[] = [];
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') Object.assign(goals, result.value);
+    else unavailable.push(...reads[index]!.fields);
+  });
+  return { ...goals, ...(unavailable.length ? { unavailable } : {}) };
 }
+
+const goalLabels: Record<string, string> = {
+  stepsTarget: 'daily steps', gymTargetWeekly: 'gym sessions per week', runTargetWeekly: 'runs per week', sleepTargetHours: 'sleep hours',
+};
 
 async function saveGoals(data: HealthData, patch: Record<string, unknown>, request: FastifyRequest, signal: AbortSignal) {
   const fields = Object.keys(patch);
@@ -189,23 +208,35 @@ async function saveGoals(data: HealthData, patch: Record<string, unknown>, reque
   if (fields.some(field => nutritionGoalFields.includes(field))) {
     throw new ToolRefusal('Protein and deficit goals are the Settings nutrition targets; use health_nutrition_targets. Nothing was changed.');
   }
-  const training = Object.fromEntries(fields.filter(field => field in trainingGoalFields).map(field => [trainingGoalFields[field]!, patch[field]]));
-  const parsed = Object.keys(training).length ? parseTrainingTargetsPatch(training) : undefined;
-  if (parsed && !parsed.ok) throw new ToolRefusal(parsed.reason);
-  const sleepHours = patch.sleepTargetHours as number | undefined;
+  const trainingFields = fields.filter(field => field in trainingGoalFields);
+  const training = Object.fromEntries(trainingFields.map(field => [trainingGoalFields[field]!, patch[field]]));
+  const parsed = trainingFields.length ? parseTrainingTargetsPatch(training) : undefined;
+  if (parsed && !parsed.ok) throw new ToolRefusal(`${parsed.reason} Nothing was changed.`);
+  const sleepHours = fields.includes('sleepTargetHours') ? parseSleepHours(patch.sleepTargetHours) : undefined;
+  if (sleepHours === null) throw new ToolRefusal('Sleep per night must be a number from 0 to 24 h. Nothing was changed.');
   if (parsed && !data.trainingTargets || sleepHours !== undefined && !data.sleepTarget) {
     throw new ToolFailure('Settings goals are unavailable. Nothing was changed.');
   }
   const interactions = request.server.ownerInteractions;
   if (!interactions) throw new ToolRefusal('Action execution is unavailable. No goal was changed.');
+  const named = (names: readonly string[]) => names.map(field => `${goalLabels[field]} ${String(patch[field])}`).join(', ');
+  const uncertain = (report: string) =>
+    new ToolFailure(`${report} Read the Settings goals before retrying.`, { outcomeUnknown: true });
   await interactions.runRequested('other', `Review this exact Settings goal change in Now.\n${JSON.stringify({ patch })}`, async () => {
-    if (parsed) await data.trainingTargets!(request).write(parsed.patch, signal);
+    if (parsed) {
+      try {
+        await data.trainingTargets!(request).write(parsed.patch, signal);
+      } catch {
+        throw uncertain(`Unknown whether saved: ${named(trainingFields)}.` +
+          (sleepHours === undefined ? '' : ` Not saved, not attempted: ${named(['sleepTargetHours'])}.`));
+      }
+    }
     if (sleepHours === undefined) return;
     try {
       await data.sleepTarget!(request).write(sleepHours, signal);
-    } catch (error) {
-      if (!parsed) throw error;
-      throw new ToolFailure('The training goals were saved, but the sleep goal was not. Read the coach profile before retrying.');
+    } catch {
+      throw uncertain((parsed ? `Confirmed saved: ${named(trainingFields)}. ` : '') +
+        `Unknown whether saved: ${named(['sleepTargetHours'])}.`);
     }
   }, signal, { channel: 'browser', lifetimeSeconds: 120 });
 }
