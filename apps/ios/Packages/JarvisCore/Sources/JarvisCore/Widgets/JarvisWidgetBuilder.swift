@@ -103,8 +103,9 @@ public enum JarvisWidgetBuilder {
         return days.keys.sorted().compactMap { day in days[day].map { .init(day: day, value: $0) } }
     }
 
-    /// "Needs you" is a pending approval or an issue labelled `needs-decision` (the delivery overview), the same rule
-    /// the board uses. A paused or stopped task without one waits for a technical reason.
+    /// A decision is a pending approval or an issue labelled `needs-decision` (the delivery overview), the same rule
+    /// the board uses. An `awaiting-test` issue is a test instead, counted apart. A paused or stopped task with neither
+    /// waits for a technical reason.
     public static func factory(
         now: Date,
         calendar: Calendar,
@@ -130,20 +131,56 @@ public enum JarvisWidgetBuilder {
         for (offset, item) in decisions.items.filter({ $0.tone == .needsDan }).enumerated() {
             rows.append(.init(id: "decision-\(offset)", title: "#\(item.id) \(item.title)", detail: item.line, status: .awaiting))
         }
+        for (offset, item) in decisions.items.filter({ $0.tone == .test }).enumerated() {
+            rows.append(.init(id: "test-\(offset)", title: "#\(item.id) \(item.title)", detail: item.line, status: .test))
+        }
         let decisionIssues = Set(decisions.items.filter { $0.tone == .needsDan }.map(\.id))
+        let testIssues = Set(decisions.testIssues ?? [])
+        let heldIssues = Set(decisions.heldIssues ?? [])
+        var failingTests = Set(decisions.failingTests ?? [])
         func pullRequestLine(_ number: Int, _ checks: JarvisWidgetCopy?) -> String {
             let name = JarvisWidgetCopy.pullRequest.formatted(String(number), language: language)
             return checks.map { "\(name) · \(text($0))" } ?? name
         }
+        /// A pull request that is still open and has failed checks; closed, merged or finished work no longer counts.
+        func failingPullRequest(_ task: FactoryTaskRecord) -> FactoryTaskPullRequest? {
+            guard task.checkConclusion == "failure", let pullRequest = task.pullRequest,
+                  task.state != .done, task.state != .cancelled,
+                  pullRequest.state != "closed", pullRequest.state != "merged" else { return nil }
+            return pullRequest
+        }
         for task in tasks {
+            // Work waiting for a test is drawn from the delivery copy; a task still claimed for it is not running or
+            // stuck, but failed checks stay a failure. The task's own labels cover an issue the copy left out.
+            let key = task.issueNumber.map { "\(task.projectId)#\($0)" }
+            let isListedTest = key.map(testIssues.contains) ?? false
+            let isHeld = key.map(heldIssues.contains) ?? false
+            if isListedTest || (!isHeld && FactoryAwaitingTest.marks(labels: task.issueLabels)) {
+                // The task speaks for its issue here; a cancelled one is not failing, as on the Floor.
+                if let number = task.issueNumber, task.state == .cancelled || failingPullRequest(task) != nil {
+                    failingTests.remove("\(task.projectId)#\(number)")
+                }
+                if let pullRequest = failingPullRequest(task) {
+                    failed += 1
+                    let shown = decisions.items.contains {
+                        $0.tone == .test && $0.id == task.issueNumber
+                            && $0.line.hasPrefix(FactoryAwaitingTest.failedChecks)
+                    }
+                    if !shown {
+                        rows.append(.init(
+                            id: task.id, title: task.title, detail: pullRequestLine(pullRequest.number, .checksFailed),
+                            status: .failed
+                        ))
+                    }
+                }
+                continue
+            }
             let listedAsDecision = task.issueNumber.map(decisionIssues.contains) ?? false
             let stopped = task.state == .paused || task.state == .needsAttention
             let crashed = task.state == .needsAttention && task.latestSessionEndReason == .crashed
             // As on the Floor, failed checks on a pull request that is still open make the task failed, whether it
             // runs or is stopped. A crashed task is already counted below.
-            if task.checkConclusion == "failure", let pullRequest = task.pullRequest, !crashed,
-               task.state != .done, task.state != .cancelled,
-               pullRequest.state != "closed", pullRequest.state != "merged" {
+            if let pullRequest = failingPullRequest(task), !crashed {
                 failed += 1
                 if !(stopped && listedAsDecision) {
                     rows.append(.init(
@@ -195,11 +232,14 @@ public enum JarvisWidgetBuilder {
                 break
             }
         }
+        failed += failingTests.count
 
         let today = calendar.startOfDay(for: now)
         let days = (0..<JarvisWidgetSnapshot.days).reversed().compactMap { calendar.date(byAdding: .day, value: -$0, to: today) }
         let finished = tasks.filter { $0.state == .done }.compactMap { $0.finishedAt.flatMap(parseDate) }
-        let order: [JarvisFactoryWidgetData.Status: Int] = [.awaiting: 0, .failed: 1, .waiting: 2, .running: 3, .review: 4]
+        let order: [JarvisFactoryWidgetData.Status: Int] = [
+            .awaiting: 0, .failed: 1, .test: 2, .waiting: 3, .running: 4, .review: 5,
+        ]
         return JarvisFactoryWidgetData(
             generatedAt: decisions.generatedAt,
             isStale: decisions.isStale,
@@ -213,7 +253,8 @@ public enum JarvisWidgetBuilder {
             tasks: rows.enumerated().sorted {
                 let (left, right) = (order[$0.element.status] ?? 9, order[$1.element.status] ?? 9)
                 return left == right ? $0.offset < $1.offset : left < right
-            }.map(\.element)
+            }.map(\.element),
+            tests: decisions.count(.test)
         )
     }
 
@@ -255,7 +296,7 @@ public enum JarvisWidgetBuilder {
     /// What needs the user (approvals and decisions) and what is running, taken from the Factory numbers so both always agree.
     public static func home(factory: JarvisFactoryWidgetData) -> JarvisHomeWidgetData {
         JarvisHomeWidgetData(generatedAt: factory.generatedAt, isStale: factory.isStale == true,
-                             approvals: factory.awaiting, running: factory.running)
+                             approvals: factory.awaiting, running: factory.running, tests: factory.tests)
     }
 
     /// The calendar entries that touch today or tomorrow, from a list the app already loaded. With the calendars the

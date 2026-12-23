@@ -9,11 +9,15 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
     }
 
     public struct Counts: Codable, Equatable, Sendable {
-        public let needsDan: Int
-        public let working: Int
-        public let queued: Int
-        public let done: Int
+        public internal(set) var needsDan: Int
+        public internal(set) var working: Int
+        public internal(set) var queued: Int
+        public internal(set) var done: Int
         public let total: Int
+        /// The part of `needsDan` that only waits for a test. Sent with `include=tests`, absent on older servers.
+        public internal(set) var awaitingTest: Int?
+        /// Not sent by the backend; `separatingTests` moves them out of the other buckets.
+        public internal(set) var tests: Int?
     }
 
     public struct Drift: Codable, Equatable, Sendable {
@@ -34,10 +38,10 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
     public let generatedAt: String
     public let reconciledAt: String?
     public let reason: Reason
-    public let stale: Bool
+    public internal(set) var stale: Bool
     public let doneWindowHours: Int
-    public let counts: Counts
-    public let items: [FactoryOverviewItem]
+    public internal(set) var counts: Counts
+    public internal(set) var items: [FactoryOverviewItem]
     public let truncated: Bool
     public let drift: [Drift]
 
@@ -47,8 +51,12 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
     /// The same checks `isFactoryOverview` runs in the contracts package, so a half-understood payload is an error
     /// and never a wrong figure.
     public var isConsistent: Bool {
-        [counts.needsDan, counts.working, counts.queued, counts.done].allSatisfy { (0...10_000).contains($0) }
-            && counts.needsDan + counts.working + counts.queued + counts.done == counts.total
+        let awaiting = counts.awaitingTest ?? 0
+        let flagged = items.filter { $0.awaitingTest == true }.count
+        return [counts.needsDan, counts.working, counts.queued, counts.done].allSatisfy { (0...10_000).contains($0) }
+            && counts.needsDan + counts.working + counts.queued + counts.done + (counts.tests ?? 0) == counts.total
+            && awaiting >= 0 && awaiting <= counts.needsDan
+            && flagged <= awaiting && (truncated || flagged == awaiting)
             && (1...336).contains(doneWindowHours)
             && items.count <= Self.maximumItems
             && items.count <= counts.total
@@ -61,6 +69,8 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
 
 public enum FactoryOverviewTone: String, Codable, CaseIterable, Sendable {
     case needsDan = "needs_dan"
+    /// Set on the phone from the `awaiting-test` label; it also needs Dan, but to test rather than decide.
+    case test
     case working
     case queued
     case done
@@ -96,7 +106,7 @@ public enum FactoryOverviewStepID: String, Codable, CaseIterable, Sendable {
 
 public struct FactoryOverviewStep: Codable, Equatable, Identifiable, Sendable {
     public enum State: String, Codable, Sendable {
-        case complete, current, pending, unknown
+        case complete, current, pending, unknown, test
         case needsDan = "needs_dan"
     }
 
@@ -152,27 +162,35 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
     public let area: Area?
     public let milestone: String?
     public let phase: String?
-    public let tone: FactoryOverviewTone
-    public let headline: String
-    public let action: String?
-    public let steps: [FactoryOverviewStep]
+    public internal(set) var tone: FactoryOverviewTone
+    public internal(set) var headline: String
+    public internal(set) var action: String?
+    public internal(set) var steps: [FactoryOverviewStep]
     public let pr: PullRequest?
     public let rollout: FactoryOverviewRollout?
     public let updatedAt: String
     public let evidenceAt: String
     public let stale: Bool
+    /// Sent with `include=tests`: this Needs Dan item only waits for a test.
+    public internal(set) var awaitingTest: Bool?
 
     public var id: Int { issue.number }
 
     /// Red is for what Dan must do or decide, so `action` exists exactly when the tone is `needsDan`.
     public var isConsistent: Bool {
         (tone == .needsDan) == (action != nil)
+            && (awaitingTest == nil || awaitingTest == true && tone == .needsDan)
             && (steps.isEmpty || steps.map(\.id) == FactoryOverviewStepID.allCases)
+    }
+
+    /// Failed checks on a pull request that has not merged. They stay visible whatever else the item waits for.
+    public var hasFailedChecks: Bool {
+        pr?.checks == .failing && !steps.contains { $0.id == .merged && $0.state == .complete }
     }
 
     /// The step the work is at: the one that needs Dan, else the current one, else the last complete one.
     public var activeStep: FactoryOverviewStep? {
-        steps.first { $0.state == .needsDan }
+        steps.first { $0.state == .needsDan || $0.state == .test }
             ?? steps.first { $0.state == .current }
             ?? steps.last { $0.state == .complete }
     }
@@ -187,9 +205,9 @@ public extension FactoryOverview {
         items.filter { $0.tone == tone }
     }
 
-    /// The compact widget and Floor line: what needs Dan, else what is working, else what is queued.
+    /// The compact widget and Floor line: a decision, else a test, else what is working.
     var attention: FactoryOverviewItem? {
-        items(in: .needsDan).first ?? items(in: .working).first
+        items(in: .needsDan).first ?? items(in: .test).first ?? items(in: .working).first
     }
 }
 
@@ -209,6 +227,7 @@ public enum FactoryOverviewCopy {
     public static func tone(_ tone: FactoryOverviewTone) -> String {
         switch tone {
         case .needsDan: "Needs you"
+        case .test: "Awaiting test"
         case .working: "Working"
         case .queued: "Queued"
         case .done: "Done"
@@ -235,7 +254,7 @@ public enum FactoryOverviewCopy {
 
     /// "Step 4 of 7: Checks" for the line under a row; nil when the backend sent no steps.
     public static func progress(_ item: FactoryOverviewItem) -> String? {
-        guard let active = item.activeStep, !item.steps.isEmpty,
+        guard item.tone != .test, let active = item.activeStep, !item.steps.isEmpty,
               let index = item.steps.firstIndex(where: { $0.id == active.id }) else { return nil }
         return "Step \(index + 1) of \(item.steps.count): \(step(active.id))"
     }

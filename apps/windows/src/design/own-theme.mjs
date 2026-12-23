@@ -65,10 +65,11 @@ export function fit(colour, against, min) {
   return at(ok);
 }
 
-const fitBoth = (/** @type {string} */ colour, /** @type {string[]} */ surfaces, /** @type {number} */ min) => surfaces.reduce((now, surface) => fit(now, surface, min), colour);
+/** `fit` against several surfaces at once. @param {string} colour @param {string[]} against @param {number} min */
+export const fitBoth = (colour, against, min) => against.reduce((now, surface) => fit(now, surface, min), colour);
 
-// The card and the page of the designed themes; an accent has to read on both.
-const surfaces = { dark: ["#1d1b19", "#141211"], light: ["#ffffff", "#f7f5f4"] };
+// The card and the page of the designed themes; a colour of the owner's own has to read on both.
+export const surfaces = { dark: ["#1d1b19", "#141211"], light: ["#ffffff", "#f7f5f4"] };
 /** The accent and the second accent of each designed theme, as drawn on dark. */
 export const designed = { orange: ["#ffb45c", "#5f9ff9"], red: ["#f66e5d", "#5f9ff9"], teal: ["#14cba5", "#f0b24f"], blue: ["#629dfd", "#ffb45c"] };
 

@@ -51,7 +51,8 @@ public final class JarvisFactoryClient: Sendable {
         guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
         return try await client.conditionalGet(
             path: ["factory", "overview"],
-            queryItems: [URLQueryItem(name: "project", value: projectId)],
+            // `include=tests` adds which of Needs Dan waits for a test; older servers ignore it.
+            queryItems: [URLQueryItem(name: "project", value: projectId), URLQueryItem(name: "include", value: "tests")],
             validator: validator
         ) { try Self.parseOverview($0, projectId: projectId) }
     }

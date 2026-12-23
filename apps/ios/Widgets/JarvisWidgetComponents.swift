@@ -12,11 +12,48 @@ enum JarvisWidgetPalette {
 
     static func status(_ status: JarvisFactoryWidgetData.Status) -> Color {
         switch status {
-        case .running: JarvisWidgetTone.data2
-        case .awaiting: JarvisWidgetTone.accent
+        case .running: JarvisWidgetTone.factory(.working)
+        case .awaiting: JarvisWidgetTone.factory(.decision)
+        case .test: JarvisWidgetTone.factory(.test)
         case .review, .waiting: JarvisWidgetTone.inkFaint
         case .failed: JarvisWidgetTone.critical
         }
+    }
+}
+
+/// What waits on Dan, drawn the same on every widget: the total takes the decision colour only for real decisions and
+/// the test colour for tests alone, and its two parts stay named.
+enum JarvisWidgetNeedsYou {
+    static func colour(decisions: Int, tests: Int) -> Color {
+        switch JarvisNeedsYouTone(decisions: decisions, tests: tests) {
+        case .decision: JarvisWidgetTone.factory(.decision)
+        case .test: JarvisWidgetTone.factory(.test)
+        case .quiet: JarvisWidgetTone.ink
+        }
+    }
+
+    static func breakdown(decisions: Int, tests: Int) -> Text {
+        let awaiting = Text(verbatim: FactoryAwaitingTest.tests(tests))
+            .foregroundStyle(tests > 0 ? JarvisWidgetTone.factory(.test) : JarvisWidgetTone.ink)
+        let decided = Text(verbatim: FactoryAwaitingTest.decisions(decisions))
+            .foregroundStyle(decisions > 0 ? JarvisWidgetTone.factory(.decision) : JarvisWidgetTone.ink)
+        return Text("\(awaiting) \u{00b7} \(decided)")
+    }
+
+    /// "● 3 Needs you": one figure of a counts line.
+    static func count(_ count: Int, _ label: String, dot: Color, number: Color = JarvisWidgetTone.ink) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(dot).frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text("\(count)")
+                .font(JarvisWidgetType.text(13, .semibold))
+                .foregroundStyle(number)
+            Text(label)
+                .font(JarvisWidgetType.text(11))
+                .foregroundStyle(JarvisWidgetTone.ink)
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -113,6 +150,7 @@ struct JarvisWidgetBarChart: View {
     let values: [Int]
     let labels: [String]
     var target: Int?
+    var colour: Color?
     var accessibilityText: String
 
     var body: some View {
@@ -122,8 +160,9 @@ struct JarvisWidgetBarChart: View {
                 ZStack(alignment: .bottom) {
                     JarvisThemeHStack(alignment: .bottom, spacing: .xSmall) {
                         ForEach(values.indices, id: \.self) { index in
+                            let fill = colour ?? JarvisWidgetTone.accent
                             RoundedRectangle(cornerRadius: 2)
-                                .fill(index == values.count - 1 ? JarvisWidgetTone.accent : JarvisWidgetTone.accent.opacity(0.4))
+                                .fill(index == values.count - 1 ? fill : fill.opacity(0.4))
                                 .frame(height: max(2, proxy.size.height * Double(values[index]) / ceiling))
                                 .widgetAccentable(index == values.count - 1)
                         }

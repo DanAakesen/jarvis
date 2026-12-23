@@ -44,8 +44,14 @@ enum JarvisWidgetTone {
     static var positive: Color { palette.positive }
     static var critical: Color { palette.critical }
     static var caution: Color { palette.caution }
+    static var info: Color { palette.info }
     static var data1: Color { palette.data1 }
     static var data2: Color { palette.data2 }
+
+    /// The Factory state colour chosen in Settings, read from the App Group like the theme.
+    static func factory(_ role: JarvisFactoryColorRole) -> Color {
+        JarvisPalette.shared.persistedFactoryColors.color(role)
+    }
 
     /// The colour of a calendar's slot, as the Calendar page draws it. Without a slot every entry takes the one blue.
     static func calendar(slot: Int?) -> Color {
@@ -70,6 +76,10 @@ enum JarvisIslandTone {
     static var critical: Color { dark.critical.color }
     static var track: Color { dark.ink.color.opacity(0.15) }
     static var fillControl: Color { dark.ink.color.opacity(0.11) }
+
+    static func factory(_ role: JarvisFactoryColorRole) -> Color {
+        JarvisPalette.shared.persistedFactoryColors.darkColor(role)
+    }
 }
 
 /// Geist, the face of every Jarvis screen. A face that is not installed falls back to the system font.
@@ -129,16 +139,21 @@ struct JarvisWidgetHeader: View {
     let title: String
     private let trailing: Text?
     private let trailingIsAccent: Bool
+    private let trailingColour: Color?
 
-    init(title: String, trailing: String? = nil, trailingIsAccent: Bool = false) {
-        self.init(title: title, trailingText: trailing.map { Text(verbatim: $0) }, trailingIsAccent: trailingIsAccent)
+    init(title: String, trailing: String? = nil, trailingIsAccent: Bool = false, trailingColour: Color? = nil) {
+        self.init(
+            title: title, trailingText: trailing.map { Text(verbatim: $0) }, trailingIsAccent: trailingIsAccent,
+            trailingColour: trailingColour
+        )
     }
 
     /// The right-hand line as a `Text`, for a date style that the system keeps current without a new entry.
-    init(title: String, trailingText: Text?, trailingIsAccent: Bool = false) {
+    init(title: String, trailingText: Text?, trailingIsAccent: Bool = false, trailingColour: Color? = nil) {
         self.title = title
         self.trailing = trailingText
         self.trailingIsAccent = trailingIsAccent
+        self.trailingColour = trailingColour
     }
 
     var body: some View {
@@ -154,7 +169,7 @@ struct JarvisWidgetHeader: View {
                 // The line on the right is the news; it always shows in full and the title gives way.
                 trailing
                     .font(JarvisWidgetType.text(11.5))
-                    .foregroundStyle(trailingIsAccent ? JarvisWidgetTone.accent : JarvisWidgetTone.ink)
+                    .foregroundStyle(trailingColour ?? (trailingIsAccent ? JarvisWidgetTone.accent : JarvisWidgetTone.ink))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
@@ -174,11 +189,12 @@ struct JarvisWidgetDivider: View {
 
 struct JarvisWidgetFooter: View {
     let text: String
+    var colour: Color?
 
     var body: some View {
         Text(text)
             .font(JarvisWidgetType.text(11.5))
-            .foregroundStyle(JarvisWidgetTone.ink)
+            .foregroundStyle(colour ?? JarvisWidgetTone.ink)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
     }

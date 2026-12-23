@@ -190,6 +190,8 @@ public struct FactoryTaskRecord: Codable, Equatable, Identifiable, Sendable {
     public let createdAt: String
     public let startedAt: String?
     public let finishedAt: String?
+    /// The linked issue's labels; nil when the backend could not read them.
+    public let issueLabels: [String]?
 }
 
 public indirect enum FactoryJSONValue: Codable, Equatable, Sendable {

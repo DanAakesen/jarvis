@@ -1,36 +1,53 @@
-import { useCallback, useId, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 import { ArrowSquareOut, CaretDown, CaretRight, Kanban } from "@phosphor-icons/react";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "../chat/FactoryReadStatus";
 import { refreshDim, refreshLine } from "../design/Loading";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
+import { useFactoryBoard } from "./FactoryIssues";
 import {
-  areaSourceNames, checkNames, clockTime, doneWindow, evidenceAge, facts, freshLabel, freshness, nowLine, priorityNames, progress, rolloutNames, sampleOverview, stepName, stepStateName,
-  toneCounts, toneNames, validOverview, type Overview, type OverviewItem, type OverviewTone,
+  areaSourceNames, checkNames, classifyOverview, clockTime, doneWindow, evidenceAge, facts, forDan, freshLabel, freshness, nowLine, priorityNames, progress, rolloutNames, sampleOverview, stepName, stepStateName,
+  toneCounts, testsSorted, toneNames, validOverview, type Overview, type ShownItem, type ShownTone,
 } from "./overview";
 
 type OverviewRead = ReturnType<typeof useFactoryOverview>;
+const labelsLost = "Could not read the issue labels, so tests and decisions are not told apart.";
 
-/** The delivery overview of one project. GitHub is the source: it refreshes when the board changes and at least every 30 seconds while the window is visible. */
+/** The delivery overview of one project, with tests told apart from decisions by the issue labels of the board. GitHub is the source:
+ *  it refreshes when the board changes and at least every 30 seconds while the window is visible. */
 export function useFactoryOverview(account: string | null, project: string, enabled = true) {
   const valid = useCallback((value: Overview) => validOverview(value, project), [project]);
-  const read = useLastAvailable(useWorkspaceRead<Overview>(account, "factoryOverview", { project }, sampleOverview, valid, enabled));
-  useFactoryRefresh(read.refresh);
-  return read;
+  const report = useLastAvailable(useWorkspaceRead<Overview>(account, "factoryOverview", { project }, sampleOverview, valid, enabled));
+  const board = useLastAvailable(useFactoryBoard(account, project, 0, enabled));
+  useFactoryRefresh(report.refresh);
+  // Nothing is drawn until the labels are read or have failed, so a test is never shown red first.
+  const data = useMemo(() => {
+    if (!report.data || !(board.data || board.error)) return undefined;
+    const shown = classifyOverview(report.data, board.data);
+    return board.data && board.error ? { ...shown, stale: true } : shown;
+  }, [report.data, board.data, board.error]);
+  const labels = useMemo(() => new Map(board.data?.columns.flatMap(column => column.cards.map(({ issue }) => [issue.number, issue.labels] as const))), [board.data]);
+  return {
+    key: report.key, data, labels, error: report.error, loading: report.loading || board.loading,
+    // A report that has sorted its tests is complete without the labels, so their loss leaves nothing unsorted.
+    labelsError: !board.data && board.error && !(report.data && testsSorted(report.data)) ? labelsLost : undefined,
+    refresh: () => { report.refresh(); board.refresh(); },
+  };
 }
 
-const dot = (tone: OverviewTone) => <i className={"jv-dlv__dot is-" + tone} aria-hidden="true" />;
-const statusClass = { needs_dan: "critical", working: "caution", queued: "idle", done: "positive" } as const;
-const Tone = ({ tone }: { tone: OverviewTone }) => <span className={"jv-status jv-status--" + statusClass[tone]}>{dot(tone)}{toneNames[tone]}</span>;
+const dot = (tone: ShownTone, none?: boolean) => <i className={"jv-dlv__dot is-" + tone + (none ? " is-none" : "")} aria-hidden="true" />;
+const statusClass = { needs_dan: "decision", test: "test", needs_you: "idle", working: "working", queued: "queued", done: "done" } as const;
+const Tone = ({ tone }: { tone: ShownTone }) => <span className={"jv-status jv-status--" + statusClass[tone]}>{dot(tone)}{toneNames[tone]}</span>;
 
-/** The seven steps as one small track. Done is green, the step in progress takes the colour of the item, a step that needs Dan is red with a diamond. */
-function Track({ item }: { item: OverviewItem }) {
+/** The seven steps as one small track. Done and the step in progress take their Factory colours (hollow for a test),
+ *  a step that needs a decision is a diamond. */
+function Track({ item }: { item: ShownItem }) {
   if (!item.steps.length) return <span className="jv-dlv__track is-none" aria-hidden="true" />;
   return <span className={"jv-dlv__track is-" + item.tone} role="img" aria-label={progress(item) ?? toneNames[item.tone]}>
     {item.steps.map(step => <i key={step.id} className={"is-" + step.state} title={stepName(step) + ": " + stepStateName(step, item.tone) + (step.detail ? ". " + step.detail : "")} />)}
   </span>;
 }
 
-function Facts({ item }: { item: OverviewItem }) {
+function Facts({ item }: { item: ShownItem }) {
   const { pr, rollout } = item;
   return <div className="jv-dlv__facts">
     <span>Priority</span><b>{item.priority ? priorityNames[item.priority] : "Not set"}</b>
@@ -45,7 +62,7 @@ function Facts({ item }: { item: OverviewItem }) {
   </div>;
 }
 
-function Detail({ item, id, onOpen, link }: { item: OverviewItem; id: string; onOpen: (taskId: string) => void; link: (url: string) => void }) {
+function Detail({ item, id, onOpen, link }: { item: ShownItem; id: string; onOpen: (taskId: string) => void; link: (url: string) => void }) {
   const canLink = !!window.jarvisWindow;
   return <div className="jv-dlv__detail" id={id} role="region" aria-label={"Details of issue " + item.issue.number}>
     {item.steps.length > 0 && <ol className="jv-dlv__steps">{item.steps.map(step => <li key={step.id} className={"is-" + step.state}>
@@ -59,7 +76,7 @@ function Detail({ item, id, onOpen, link }: { item: OverviewItem; id: string; on
   </div>;
 }
 
-function Row({ item, open, toggle, onOpen, link }: { item: OverviewItem; open: boolean; toggle: () => void; onOpen: (taskId: string) => void; link: (url: string) => void }) {
+function Row({ item, open, toggle, onOpen, link }: { item: ShownItem; open: boolean; toggle: () => void; onOpen: (taskId: string) => void; link: (url: string) => void }) {
   const detail = useId(), about = facts(item);
   return <div className={"jv-dlv__item is-" + item.tone + (open ? " is-open" : "")}>
     <button type="button" className="jv-dlv__row" aria-expanded={open} aria-controls={detail}
@@ -76,23 +93,27 @@ function Row({ item, open, toggle, onOpen, link }: { item: OverviewItem; open: b
 
 /** The delivery overview as a Floor panel: counts that filter, one row per issue with its steps and what it needs, the details one click down. */
 export function DeliveryPanel({ read, onOpen }: { read: OverviewRead; onOpen: (taskId: string) => void }) {
-  const [filter, setFilter] = useState<OverviewTone | null>(null), [opened, setOpened] = useState<number | null>(null), [linkError, setLinkError] = useState("");
+  const [chosen, setFilter] = useState<ShownTone | null>(null), [opened, setOpened] = useState<number | null>(null), [linkError, setLinkError] = useState("");
   const overview = read.data, sample = !window.jarvisWindow;
   const link = (url: string) => { setLinkError(""); void window.jarvisWindow?.openWebLink(url).catch(() => setLinkError("Could not open GitHub.")); };
+  const counts = overview ? toneCounts(overview) : [];
+  // The unread-labels count goes once they are read, and its filter with it.
+  const filter = counts.some(count => count.tone === chosen) ? chosen : null;
   const shown = overview ? overview.items.filter(item => !filter || item.tone === filter) : [];
+  const problem = read.error ?? read.labelsError;
   return <section className="jv-panel jv-dlvpanel" aria-label="Delivery">
     <header className={"jv-panel__head" + (read.loading && overview ? refreshLine : "")}><h3>Delivery</h3>
       {overview && <span className="jv-sub">{overview.counts.total} issues · finished work stays for {doneWindow(overview.doneWindowHours)}</span>}<span className="jv-grow" />
       {overview && <span className={"jv-fresh" + (freshness(overview, !!read.error) ? " is-stale" : "")} title={overview.reconciledAt ? "Checked against GitHub at " + clockTime(overview.reconciledAt) : "Not checked against GitHub yet"}>
         {freshLabel(overview, !!read.error, sample)}</span>}</header>
     {!overview ? <FactoryState read={read} what="the delivery overview" /> : <>
-      {read.error && <FactoryState read={read} what="the delivery overview" />}
+      {problem && <FactoryState read={{ ...read, error: problem }} what="the delivery overview" />}
       <div className="jv-dlv__counts" role="group" aria-label="Show">
-        {toneCounts(overview).map(({ tone, name, count }) => <button type="button" key={tone} className="jv-chip" aria-pressed={filter === tone} onClick={() => setFilter(filter === tone ? null : tone)}>{dot(tone)}{name}<b>{count}</b></button>)}
+        {counts.map(({ tone, name, count }) => <button type="button" key={tone} className="jv-chip" aria-pressed={filter === tone} onClick={() => setFilter(filter === tone ? null : tone)}>{dot(tone, tone === "needs_dan" && !count)}{name}<b>{count}</b></button>)}
       </div>
       <div className={"jv-dlv__rows jv-scroll" + (read.loading ? refreshDim : "")}>
         {shown.map(item => <Row key={item.issue.number} item={item} open={opened === item.issue.number} toggle={() => setOpened(opened === item.issue.number ? null : item.issue.number)} onOpen={onOpen} link={link} />)}
-        {!shown.length && <div className="jv-empty"><Kanban aria-hidden="true" /><strong>{filter ? "Nothing is " + toneNames[filter].toLowerCase() : "Nothing open"}</strong>
+        {!shown.length && <div className="jv-empty"><Kanban aria-hidden="true" /><strong>{!filter ? "Nothing open" : (forDan(filter) ? "Nothing " : "Nothing is ") + toneNames[filter].toLowerCase()}</strong>
           <span>{filter ? "Choose the count again to show everything." : "No issue is open and nothing finished in the last " + doneWindow(overview.doneWindowHours) + "."}</span></div>}
       </div>
       {(overview.truncated || overview.drift.length > 0 || linkError) && <footer className="jv-dlv__foot">

@@ -1,7 +1,7 @@
 export type Project={id:string;name:string;repo:string;default_branch:string;default_agent:string;policy:string};
 export type Job={id:string;projectId:string;title:string;request:string;state:string;agent:string;activity?:string;branch?:string;attemptCount:number;createdAt:string;startedAt?:string|null;finishedAt?:string|null;issueNumber?:number;issueLabels?:string[];latestSessionEndReason?:string;checks?:string|null;checkConclusion?:string|null;pullRequest?:{number:number;url?:string;state?:string|null}|null;usageSummary?:{inputTokens:number|null;outputTokens:number|null;costDkk:number|null}|null};
 export type JobDetail=Job&{events:{id:string;type:string;at:string;summary?:string;source:string}[];usage:{id?:string;at:string;source:string;metric:string;quantity:number;costDkk?:number;estimated:boolean}[]};
-export type BoardCard={issue:{number:number;title:string;labels:string[];state:string;updatedAt:string;blockedBy:number[];worker?:string};pr?:{number:number;draft:boolean;checks:string}|null;task?:{id:string;agent:string;state:string;activity?:string}|null};
+export type BoardCard={issue:{number:number;title:string;labels:string[];state:string;updatedAt:string;blockedBy:number[];worker?:string};pr?:{number:number;draft:boolean;checks:string}|null;task?:{id:string;agent:string;state:string;activity?:string;latestSessionEndReason?:string|null}|null};
 export type Board={project:{id:string;repo:string};fetchedAt:string;stale:boolean;columns:{id:string;cards:BoardCard[]}[]};
 export type Releases={project:{id:string};releases:{id:string;version:string;sha:string;status:string;createdAt:string}[];pullRequests:{id:string;number:number;branch:string;headSha:string;state:string;checks:string;taskId?:string}[];workflowRuns:{id:string;workflow:string;headSha:string;startedAt?:string;completedAt?:string;status:string;conclusion?:string;releaseId?:string;pullRequestNumber?:number;taskId?:string}[];deployments:{id:string;releaseId:string;environment:string;status:string;at:string}[];graph?:{truncated:boolean;commits:{sha:string;message:string;author:string;committedAt:string;parents?:string[]}[]}};
 export const columns:Record<string,string>={backlog:"Backlog",needs_dan:"Needs you",in_progress:"In progress",in_review:"In review",ready:"Ready",done:"Done"};
@@ -31,7 +31,7 @@ export const sampleProjects=()=>projects.map(p=>({...p}));
 export const sampleJobs=()=>({tasks:jobs.map(j=>({...j})),limit:50,offset:0});
 export const sampleDetail=(id:string):JobDetail=>({...jobs.find(j=>j.id===id)!,events:events.get(id)??[{id:"1",type:"task_created",source:"backend",at:iso,summary:"Task created"}],usage:[]});
 export function sampleBoard():Board{
-  const result:Board={project:{id:"1",repo:projects[0].repo},stale:false,fetchedAt:iso,columns:Object.keys(columns).map(id=>({id,cards:[]}))};
+  const result:Board={project:{id:"1",repo:projects[0].repo},stale:false,fetchedAt:new Date().toISOString(),columns:Object.keys(columns).map(id=>({id,cards:[]}))};
   const labels:Record<number,string[]>={37:["bug","desktop"],42:["enhancement"],51:["feature"]};
   for(const j of jobs.filter(j=>j.issueNumber)){
     const col=j.state==="Running"?"in_progress":j.state==="NeedsAttention"?"needs_dan":j.state==="Done"?"done":"ready";

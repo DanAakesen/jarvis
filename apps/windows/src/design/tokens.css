@@ -59,12 +59,15 @@
   --positive: #67d283;
   --caution: #f1bf4e;
   --critical: #ff645f;
+  /* Blue in every theme: something for him to test, never a decision. --accent-2 is amber in teal and blue. */
+  --info: #5f9ff9;
   --focus: var(--accent-ink);
   --scrim: #00000099;
   --shadow-card: 0 1px 2px 0 #00000033;
   --shadow-float: 0 0 0 1px #ffffff1c, inset 0 1px 0 0 #ffffff14, 0 4px 12px -4px #00000080, 0 24px 56px -12px #000000e6;
 }
 html[data-theme=light] .jv {
+  --info: #286bc6;
   color-scheme: light;
   --page: #f7f5f4;
   --surface: #ffffff;
