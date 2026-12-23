@@ -81,7 +81,8 @@ describe('health progress routes', () => {
   });
 
   it('keeps a goal of zero instead of treating it as unset', async () => {
-    Object.assign(saved, { deficitKcal: 0, sleepHours: 0 });
+    saved.deficitKcal = 0;
+    expect((await saveSleep({ sleepHours: 0 })).json()).toMatchObject({ targets: { sleepHours: 0 }, missing: [] });
     const response = await get('/health/progress?period=day');
     expect(response.json()).toMatchObject({ targets: { deficitKcal: 0, sleepHours: 0 } });
     Object.assign(saved, defaults);
@@ -141,5 +142,14 @@ describe('health progress routes', () => {
     const failed = await get('/health/progress?period=30d');
     expect(failed.statusCode).toBe(503);
     expect(failed.json()).toEqual({ error: 'Health progress is unavailable.' });
+
+    for (const [response, error] of [
+      [await get('/health/sleep-target'), 'The sleep goal is unavailable.'],
+      [await saveSleep({ sleepHours: 9 }), 'The sleep goal could not be saved. Read it to check the current value before retrying.'],
+    ] as const) {
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({ error });
+    }
+    expect(saved.sleepHours).toBe(7.5);
   });
 });
