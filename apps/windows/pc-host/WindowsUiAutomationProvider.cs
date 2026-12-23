@@ -34,15 +34,28 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
     public UiAutomationView? ObserveForInput(CancellationToken cancellationToken) =>
         Read(cancellationToken, holdTabs: true);
 
-    private static Func<bool>? HoldSelectedTabs(AutomationElement window, CancellationToken cancellationToken)
+    internal static Func<bool>? HoldTabSelection(IntPtr window, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return HoldTabSelection(AutomationElement.FromHandle(window), cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // A window UI Automation cannot read can still be pictured and clicked.
+            return null;
+        }
+    }
+
+    private static Func<bool>? HoldTabSelection(AutomationElement window, CancellationToken cancellationToken)
     {
         var started = Stopwatch.StartNew();
-        return UiAutomationExecutor.HoldSelectedTabs(
+        return UiAutomationExecutor.HoldTabSelection(
             window,
             element => Children(element, started),
             element => element.Current.ControlType == ControlType.Document,
-            element => element.Current.ControlType == ControlType.TabItem &&
-                element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection) &&
+            element => element.Current.ControlType == ControlType.TabItem,
+            element => element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection) &&
                 ((SelectionItemPattern)selection).Current.IsSelected,
             cancellationToken);
     }
@@ -70,7 +83,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             _ => processName,
         };
         // Held before the controls are read, so a tab switch during the reading fails the check as well.
-        var sameTabs = holdTabs ? HoldSelectedTabs(root, cancellationToken) : null;
+        var sameTabs = holdTabs ? HoldTabSelection(root, cancellationToken) : null;
         var started = Stopwatch.StartNew();
         var controls = new List<UiAutomationControl>();
         var queue = new Queue<(AutomationElement Element, int Depth)>();

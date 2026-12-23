@@ -1291,12 +1291,15 @@ public sealed class WindowSwitcherTests
     [InlineData("type_focused")]
     [InlineData("keys")]
     [InlineData("type")]
+    [InlineData("click_point")]
+    [InlineData("scroll_point")]
     public async Task Input_GoesOnlyToTheTabThatWasObserved(string action)
     {
         // Both tabs have the title the window shows, so no switch below changes the window at all.
         var chrome = _desktop.Add(7, "New Tab - Google Chrome", "chrome", processId: 70);
         _desktop.Foreground = chrome;
-        Element first = new() { Selected = true }, second = new(), pageTab = new() { Selected = true };
+        Element first = new() { IsTab = true, Selected = true }, second = new() { IsTab = true };
+        Element pageTab = new() { IsTab = true, Selected = true };
         var sent = 0;
         var duringChecks = () => { };
         var input = new SyntheticInput(_desktop, () => { duringChecks(); return false; }, () => sent++)
@@ -1313,20 +1316,27 @@ public sealed class WindowSwitcherTests
                 handle => _desktop.Describe(handle)?.Identity, input.Sensitive,
                 events => { sent++; return (uint)events.Length; })),
             null, _desktop, uiAutomation: input, capture: input);
+        var point = action is "click_point" or "scroll_point";
         async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
             await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
                 JsonSerializer.SerializeToElement(arguments)), CancellationToken.None));
         async Task<string> Observe() =>
-            (await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
-        Task<JsonElement> Act(string snapshotId) => Run("uia_act", action switch
+            (await Run(point ? "window_capture" : "uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+        Task<JsonElement> Act(string snapshotId) => action switch
         {
-            "keys" => new { snapshotId, action, keys = new[] { "Enter" }, closeIntent = false, confirmed = false },
-            "type" => new { snapshotId, action, elementIndex = 0, text = "hi", confirmed = false },
-            _ => (object)new { snapshotId, action, text = "hi" },
-        });
-        async Task Refused(string snapshotId) => Assert.Equal("stale",
-            (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Act(snapshotId))).Code);
-        void Select(Element tab) => (first.Selected, second.Selected) = (tab == first, tab == second);
+            "click_point" => Run(action, new { snapshotId, x = 10, y = 20, confirmed = false }),
+            "scroll_point" => Run(action, new { snapshotId, x = 10, y = 20, direction = "down" }),
+            "keys" => Run("uia_act",
+                new { snapshotId, action, keys = new[] { "Enter" }, closeIntent = false, confirmed = false }),
+            "type" => Run("uia_act",
+                new { snapshotId, action, elementIndex = 0, text = "hi", confirmed = false }),
+            _ => Run("uia_act", new { snapshotId, action, text = "hi" }),
+        };
+        async Task Refused(string snapshotId) => Assert.Equal("stale", point
+            ? (await Assert.ThrowsAsync<WindowCaptureRefusedException>(() => Act(snapshotId))).Code
+            : (await Assert.ThrowsAsync<UiAutomationRefusedException>(() => Act(snapshotId))).Code);
+        void Select(params Element[] tabs) =>
+            (first.Selected, second.Selected) = (tabs.Contains(first), tabs.Contains(second));
 
         // A tab inside the page is not one of the window's tabs.
         var observed = await Observe();
@@ -1338,21 +1348,71 @@ public sealed class WindowSwitcherTests
         Select(second);
         await Refused(observed);
 
+        // A new reading takes the tab that is showing then, and the one it replaces stays refused.
+        Select(first);
+        var replaced = await Observe();
+        Select(second);
+        observed = await Observe();
+        await Refused(replaced);
+        await Act(observed);
+        Assert.Equal(2, sent);
+
         observed = await Observe();
         duringChecks = () => Select(first);
         await Refused(observed);
         duringChecks = () => { };
-        Assert.Equal(1, sent);
 
-        // A new reading takes the tab that is showing then, such as one switched to on purpose.
-        await Act(await Observe());
-        Assert.Equal(2, sent);
+        // Adding a tab to the selection shows it, while the one that was showing stays selected.
+        observed = await Observe();
+        Select(first, second);
+        await Refused(observed);
+        observed = await Observe();
+        await Act(observed);
+        Assert.Equal(3, sent);
+        observed = await Observe();
+        Select(first);
+        await Refused(observed);
 
+        // Closing a tab behind the one that shows changes nothing; closing the one that shows does.
+        observed = await Observe();
+        second.Closed = true;
+        await Act(observed);
+        Assert.Equal(4, sent);
         observed = await Observe();
         first.Closed = true;
         await Refused(observed);
-        Assert.Equal(2, sent);
+        Assert.Equal(4, sent);
         Assert.Empty(_desktop.Activations);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task APictureTakenWhileTheTabsChanged_TakesNoInput(bool switchedBack)
+    {
+        var chrome = _desktop.Add(7, "New Tab - Google Chrome", "chrome", processId: 70);
+        _desktop.Foreground = chrome;
+        Element first = new() { IsTab = true, Selected = true }, second = new() { IsTab = true };
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            Application = "chrome",
+            Tabs = new(children: [first, second]),
+            WhilePictured = () => (first.Selected, second.Selected) = (false, true),
+        };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        Task<object> Run(string command, object arguments) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)),
+            CancellationToken.None);
+
+        // The picture can still be looked at.
+        var snapshotId = JsonSerializer.SerializeToElement(await Run("window_capture", new { }))
+            .GetProperty("SnapshotId").GetString()!;
+        if (switchedBack) (first.Selected, second.Selected) = (true, false);
+
+        Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(
+            () => Run("click_point", new { snapshotId, x = 10, y = 20, confirmed = false }))).Code);
+        Assert.Equal(0, sent);
     }
 
     [Theory]
@@ -1524,6 +1584,7 @@ public sealed class WindowSwitcherTests
         }
 
         public bool Closed { get; set; }
+        public bool IsTab { get; init; }
         public bool IsDocument => isDocument;
         public Element[] Children => children;
     }
@@ -1549,11 +1610,14 @@ public sealed class WindowSwitcherTests
             [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Seen);
 
         public UiAutomationView? ObserveForInput(CancellationToken cancellationToken) =>
-            Observe(cancellationToken)! with
-            {
-                SameTabs = Tabs is null ? null : UiAutomationExecutor.HoldSelectedTabs(Tabs, element => element.Children,
-                    element => element.IsDocument, element => element.Selected, cancellationToken),
-            };
+            Observe(cancellationToken)! with { SameTabs = HoldTabs(cancellationToken) };
+
+        // What happens to the window between the reading of its tabs and the end of its picture.
+        public Action WhilePictured { get; init; } = () => { };
+
+        private Func<bool>? HoldTabs(CancellationToken cancellationToken) => Tabs is null ? null :
+            UiAutomationExecutor.HoldTabSelection(Tabs, element => element.Children, element => element.IsDocument,
+                element => element.IsTab, element => element.Selected, cancellationToken);
 
         public void Act(UiAutomationControl control, UiAutomationAction action, string? value,
             WindowIdentity target, CancellationToken cancellationToken, Action? stillTargeted = null)
@@ -1565,7 +1629,8 @@ public sealed class WindowSwitcherTests
         }
 
         public WindowCaptureFrame? Capture(CancellationToken cancellationToken) => new(
-            "code", "7", 100, 200, 800, 600, 400, 300, [137, 80, 78, 71, 13, 10, 26, 10], Seen);
+            Application, "7", 100, 200, 800, 600, 400, 300, [137, 80, 78, 71, 13, 10, 26, 10], Seen,
+            WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured));
 
         public void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action,
             CancellationToken cancellationToken, Action? stillTargeted = null) => WindowCaptureExecutor.SendAt(

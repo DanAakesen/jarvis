@@ -24,7 +24,8 @@ public sealed record WindowCaptureFrame(
     int Width,
     int Height,
     byte[] Png,
-    WindowIdentity Identity = default);
+    WindowIdentity Identity = default,
+    Func<bool>? SameTabs = null);
 
 public sealed record WindowCaptureResult(
     string SnapshotId,
@@ -112,6 +113,15 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         provider.ActAt(snapshot.Frame, x, y, action, cancellationToken, stillTargeted);
     }
 
+    // The tabs are held before the picture is taken and read again right after it, so a picture taken while they
+    // changed takes no input, even once they have changed back. Looking at it is still allowed.
+    internal static Func<bool>? PictureWithTabs(Func<Func<bool>?> holdTabs, Action takePicture)
+    {
+        var sameTabs = holdTabs();
+        takePicture();
+        return sameTabs?.Invoke() == false ? () => false : sameTabs;
+    }
+
     // The sensitive-field check is slow, so focus and the window are read after it, right before the input.
     internal static (int X, int Y) ScreenPoint(
         WindowCaptureFrame frame,
@@ -142,6 +152,8 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             () => desktop.Foreground, desktop.Identify, desktop.Bounds);
         cancellationToken.ThrowIfCancellationRequested();
         if (!desktop.MoveCursor(point.X, point.Y)) throw new WindowCaptureRefusedException("failed");
+        // Reading the tabs takes longer than the window checks below, so it comes before them.
+        if (frame.SameTabs?.Invoke() == false) throw new WindowCaptureRefusedException("stale");
         // Hovering can itself raise another window, and Dan can stop the command while the pointer moves.
         var target = RequireInPlace(frame, () => desktop.Foreground, desktop.Identify, desktop.Bounds);
         RequireUnderPointer(target, point, desktop);

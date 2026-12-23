@@ -202,8 +202,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         targetWidth = Math.Max(1, (int)Math.Round(width * scale));
         targetHeight = Math.Max(1, (int)Math.Round(height * scale));
         using var source = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(source))
-            graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(width, height), CopyPixelOperation.SourceCopy);
+        var sameTabs = WindowCaptureExecutor.PictureWithTabs(
+            () => WindowsUiAutomationProvider.HoldTabSelection(handle, cancellationToken),
+            () =>
+            {
+                using var graphics = Graphics.FromImage(source);
+                graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(width, height),
+                    CopyPixelOperation.SourceCopy);
+            });
 
         byte[] png;
         for (;;)
@@ -235,7 +241,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         };
         return new WindowCaptureFrame(
             app, handle.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture),
-            rect.Left, rect.Top, width, height, targetWidth, targetHeight, png, Identify(handle) ?? default);
+            rect.Left, rect.Top, width, height, targetWidth, targetHeight, png, Identify(handle) ?? default,
+            sameTabs);
     }
 
     public void ActAt(

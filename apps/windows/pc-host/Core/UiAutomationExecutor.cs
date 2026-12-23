@@ -196,16 +196,18 @@ public sealed class UiAutomationExecutor
         return UiAutomationFreshness.Current;
     }
 
-    // Another tab keeps the window's handle and can keep its title, so the selected tab itself is held.
+    // Another tab keeps the window's handle and can keep its title, so which tabs are selected is held: a switch
+    // unselects the one that was showing, and adding another to a multi-selection shows the added one.
     // A page's own tabs are inside its document and are not the window's. Null when the window shows no tabs.
-    internal static Func<bool>? HoldSelectedTabs<T>(
+    internal static Func<bool>? HoldTabSelection<T>(
         T window,
         Func<T, IEnumerable<T>> children,
         Func<T, bool> isDocument,
-        Func<T, bool> isSelectedTab,
+        Func<T, bool> isTab,
+        Func<T, bool> isSelected,
         CancellationToken cancellationToken)
     {
-        var held = new List<T>();
+        var held = new List<(T Element, bool Selected)>();
         var queue = new Queue<T>([window]);
         var queued = 1;
         while (queue.TryDequeue(out var element))
@@ -213,7 +215,7 @@ public sealed class UiAutomationExecutor
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                if (isSelectedTab(element)) held.Add(element);
+                if (isTab(element)) held.Add((element, isSelected(element)));
                 else if (!isDocument(element))
                 {
                     foreach (var child in children(element))
@@ -231,11 +233,12 @@ public sealed class UiAutomationExecutor
         }
 
         if (held.Count == 0) return null;
-        return () =>
+        return () => held.TrueForAll(tab =>
         {
-            try { return held.TrueForAll(tab => isSelectedTab(tab)); }
-            catch { return false; }
-        };
+            try { return isSelected(tab.Element) == tab.Selected; }
+            // A tab closed behind the one that shows is gone without changing what shows.
+            catch { return !tab.Selected; }
+        });
     }
 
     internal void RequireSameTabs(string snapshotId)
