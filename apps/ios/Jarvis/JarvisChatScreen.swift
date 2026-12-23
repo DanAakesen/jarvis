@@ -1339,8 +1339,8 @@ struct JarvisChatScreen: View {
             Task { await model.refreshActivity() }
         }
         .background {
-            RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
-                .fill(design.palette.surface)
+            JarvisFloatingFill(shape: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous),
+                               color: design.palette.surface)
                 .frame(height: JarvisControlMetrics.controlHeight)
         }
         .jarvisPadding(.horizontal, .large)
