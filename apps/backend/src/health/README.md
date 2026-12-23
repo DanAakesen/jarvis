@@ -40,7 +40,8 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   uses. `createHealthProgress` gives Home and the Health briefing the same
   weekly facts in process, without a request or a model call. A body reading far
   from its neighbours is left out and named in `excludedReadings`; body averages
-  too far apart give no change.
+  too far apart give no change. Total burned is actual resting plus active energy
+  from merged day totals; the resting target never stands in for a missing reading.
 - [Nutrition](nutrition/README.md) owns the meal ledger and its owner-facing
   tools. [Health upload](health-upload/README.md) owns ingestion and delivery
   receipts. See the [native contract](../../../../docs/ios/integration-contract.md)

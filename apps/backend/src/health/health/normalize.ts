@@ -9,10 +9,12 @@ export interface NormalizedHealth {
   feedKinds: ('metrics' | 'workouts')[]; counts: Record<string, number>;
 }
 type Point = { row: HealthObject; unit: string | null; factor: number; order: string };
+/** Metrics the iPhone may send as one merged Apple Health total per day. */
+export const healthkitDailyTotalMetrics: readonly string[] = ['step_count', 'active_energy_burned', 'active_energy', 'apple_exercise_time', 'basal_energy_burned'];
 const metricStrategy = (n: string) => /(^|_)(body_mass|body_weight|weight|height|body_mass_index|bmi|body_fat_percentage|lean_body_mass|waist_circumference|temperature|blood_glucose)$/u.test(n) ? 'latest' :
   /(^|_)(step_count|flights_climbed|(active|basal|resting|total)_energy(_burned)?|(walking_running|walking_and_running|cycling|swimming|wheelchair)_distance|distance|(exercise|stand|move)_time|(swimming_)?stroke_count|push_count)$/u.test(n) ? 'sum' : 'average';
 function mergedPoints(points: Point[], metric: string): Point[] {
-  const daily = ['step_count', 'active_energy_burned', 'active_energy', 'apple_exercise_time'].includes(metric)
+  const daily = healthkitDailyTotalMetrics.includes(metric)
     ? points.filter(point => point.row.healthkitDailyTotal === true) : [];
   if (daily.length) {
     // These are replacement day totals, not individual samples. Choose the newest coverage window.
@@ -22,7 +24,7 @@ function mergedPoints(points: Point[], metric: string): Point[] {
   return points;
 }
 function stats(points: Point[], metric: string) {
-  const daily = ['step_count', 'active_energy_burned', 'active_energy', 'apple_exercise_time'].includes(metric)
+  const daily = healthkitDailyTotalMetrics.includes(metric)
     && points.some(point => point.row.healthkitDailyTotal === true);
   const scaled = (point: Point, ...keys: string[]) => { const v = firstNumber(...keys.map(k => point.row[k])); return v === null ? null : rounded(v * point.factor); };
   const values = points.map(p => scaled(p, 'qty', 'Avg', 'avg', 'average', 'value'));

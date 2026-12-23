@@ -294,6 +294,10 @@ export interface HealthProgressDay {
   /** True only for today, whose totals are still growing. */
   readonly partial: boolean;
   readonly activeKcal: number | null;
+  /** Resting energy actually recorded by Apple Health; never the resting target. */
+  readonly restingKcal: number | null;
+  /** `restingKcal` + `activeKcal`; null unless both are known. Workout calories are already inside `activeKcal`. */
+  readonly burnedKcal: number | null;
   readonly eatenKcal: number | null;
   readonly mealsLogged: number;
   readonly proteinGrams: number | null;
@@ -332,6 +336,24 @@ export interface HealthProgressLoggedBudget {
   readonly budgetKcal: number | null;
   readonly eatenKcal: number | null;
   readonly leftKcal: number | null;
+}
+/** Burned totals over days that have both actual resting and active energy. */
+export interface HealthProgressEnergyBurned {
+  readonly days: number;
+  /** The days all three totals are summed over. */
+  readonly dates: readonly string[];
+  readonly restingKcal: number | null;
+  readonly activeKcal: number | null;
+  readonly totalKcal: number | null;
+}
+/** Today's actual burn so far. Separate from the food allowance, which uses the full-day resting target. */
+export interface HealthProgressTodayBurn {
+  readonly restingKcal: number | null;
+  readonly activeKcal: number | null;
+  /** Null unless both parts are known. */
+  readonly totalKcal: number | null;
+  readonly restingAsOf: string | null;
+  readonly activeAsOf: string | null;
 }
 /** The same figures as `GET /health/nutrition-budget`. */
 export interface HealthProgressTodayBudget {
@@ -421,7 +443,9 @@ export interface HealthProgress {
   readonly previousDays: readonly HealthProgressDay[];
   readonly summaries: Readonly<Record<HealthProgressMetric, HealthProgressSummary>>;
   readonly loggedDayBudget: { readonly current: HealthProgressLoggedBudget; readonly previous: HealthProgressLoggedBudget };
+  readonly energyBurned: { readonly current: HealthProgressEnergyBurned; readonly previous: HealthProgressEnergyBurned };
   readonly todayBudget: HealthProgressTodayBudget;
+  readonly todayBurn: HealthProgressTodayBurn;
   readonly targets: HealthProgressTargets;
   readonly training: { readonly current: HealthProgressTraining; readonly previous: HealthProgressTrainingCounts };
   readonly strength: readonly HealthProgressStrength[];

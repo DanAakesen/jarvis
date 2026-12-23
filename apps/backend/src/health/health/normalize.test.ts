@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeHealth, rejoinNight } from './normalize.js';
+import { deviceSyncPayload, parseDeviceSync } from '../sync/device-sync.js';
 
 // Synthetic nights only. Copenhagen is UTC+1 on these dates.
 const segment = (stage: string, startDate: string, endDate: string, source = 'Watch') => ({
@@ -56,5 +57,19 @@ describe('sleep nights', () => {
       ({ date: '2026-12-10', totalSleep, source, ...(deep === undefined ? {} : { deep }) });
     expect(sleep(aggregate('A', 6, 2), aggregate('B', 7))[0])
       .toMatchObject({ total_sleep_hours: 7, deep_hours: null, source_json: ['B'] });
+  });
+});
+
+describe('iPhone resting energy', () => {
+  it('stores a merged day total instead of adding per-source samples to it', () => {
+    const sample = (id: string, value: number, aggregation?: 'daily_total') => ({
+      id, metric: 'basal_energy_burned', unit: 'kcal', start: '2026-12-09T23:00:00Z', end: '2026-12-10T11:00:00Z', value,
+      ...(aggregation ? { aggregation } : {}),
+    });
+    const parsed = parseDeviceSync({ samples: [sample('watch', 700), sample('scale', 1700), sample('total', 900, 'daily_total')] });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(normalizeHealth(deviceSyncPayload(parsed.value)).metrics).toEqual([expect.objectContaining({
+      metric_name: 'basal_energy_burned', value: 900, fields_json: expect.objectContaining({ healthkit_daily_total: true }),
+    })]);
   });
 });

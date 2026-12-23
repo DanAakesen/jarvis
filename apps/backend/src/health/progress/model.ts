@@ -4,7 +4,7 @@
  */
 import {
   isWorkoutMuscleGroup, workoutMuscleGroups,
-  type HealthProgress, type HealthProgressDay, type HealthProgressLift, type HealthProgressLoggedBudget,
+  type HealthProgress, type HealthProgressDay, type HealthProgressEnergyBurned, type HealthProgressLift, type HealthProgressLoggedBudget,
   type HealthProgressMetric, type HealthProgressPeriod, type HealthProgressRange, type HealthProgressSession,
   type HealthProgressStrength, type HealthProgressSummary, type HealthProgressTargets, type HealthProgressTraining,
   type HealthProgressTrainingCounts, type HealthWeeklyAssessment, type HealthWeeklyFactKey, type WorkoutMuscleGroup,
@@ -13,7 +13,9 @@ import {
 import { muscleGroupsFromLegacySessionType, workoutSessionTypes } from '../gym/workouts.js';
 import { matchWorkouts } from '../health/workout-match.js';
 import { classifyManualWorkout, classifySyncedWorkout, normalizeAppleWorkoutType, type CountedWorkoutCategory } from '../health/workout-type.js';
-import { activeEnergyMetrics, deriveBudget, pickActiveEnergy, totalMeals } from '../nutrition/budget.js';
+import {
+  activeEnergyMetrics, deriveBudget, pickActiveEnergy, pickDailyEnergy, restingEnergyMetrics, totalMeals, type ActiveEnergy,
+} from '../nutrition/budget.js';
 import { copenhagenDate } from '../nutrition/model.js';
 import type { NutritionTargets } from '../nutrition/targets.js';
 
@@ -24,7 +26,7 @@ export const leanMassMetric = 'lean_body_mass';
 /** Only a genuine muscle-mass measurement counts; lean body mass is never relabelled as muscle. */
 export const muscleMassMetrics = ['skeletal_muscle_mass', 'muscle_mass'] as const;
 export const progressMetricNames = [
-  ...activeEnergyMetrics, stepMetric, ...weightMetrics, bodyFatMetric, leanMassMetric, ...muscleMassMetrics,
+  ...activeEnergyMetrics, ...restingEnergyMetrics, stepMetric, ...weightMetrics, bodyFatMetric, leanMassMetric, ...muscleMassMetrics,
 ];
 
 export interface ProgressMetricRow extends Record<string, unknown> {
@@ -149,9 +151,30 @@ export interface BuildContext {
 
 function dayBudget(metrics: readonly ProgressMetricRow[], meals: readonly Record<string, unknown>[], date: string, context: BuildContext) {
   const totals = totalMeals(meals, true);
-  const burn = pickActiveEnergy(metrics.map(row => ({ ...row, fields: { mergedDailyTotal: row.merged === 'true' } })),
-    { today: date, now: context.now, complete: true });
-  return { totals, figures: deriveBudget({ targets: context.targets, burn, meals: totals }) };
+  const rows = metrics.map(row => ({ ...row, fields: { mergedDailyTotal: row.merged === 'true' } }));
+  const read = { today: date, now: context.now, complete: true };
+  const active = pickActiveEnergy(rows, read);
+  // Resting energy actually recorded. The resting target only feeds the food allowance, never this.
+  const resting = pickDailyEnergy(restingEnergyMetrics, rows, read);
+  return { totals, active, resting, figures: deriveBudget({ targets: context.targets, burn: active, meals: totals }) };
+}
+
+const burned = (restingKcal: number | null, activeKcal: number | null) =>
+  restingKcal === null || activeKcal === null ? null : round2(restingKcal + activeKcal);
+
+/** When the figure was true: the end of a native total, otherwise when Jarvis stored it. */
+function energyAsOf(metrics: readonly ProgressMetricRow[], energy: ActiveEnergy<string>): string | null {
+  if (!energy.known) return null;
+  const merged = metrics.some(row => row.metric_name === energy.metric && row.merged === 'true');
+  return (merged ? energy.sourceEndAt : null) ?? energy.storedAt;
+}
+
+export function energyBurned(days: readonly HealthProgressDay[]): HealthProgressEnergyBurned {
+  const complete = days.filter(day => day.burnedKcal !== null);
+  if (!complete.length) return { days: 0, dates: [], restingKcal: null, activeKcal: null, totalKcal: null };
+  const restingKcal = round2(complete.reduce((total, day) => total + day.restingKcal!, 0));
+  const activeKcal = round2(complete.reduce((total, day) => total + day.activeKcal!, 0));
+  return { days: complete.length, dates: complete.map(day => day.date), restingKcal, activeKcal, totalKcal: round2(restingKcal + activeKcal) };
 }
 
 function bodyReading(rows: readonly ProgressMetricRow[]) {
@@ -221,7 +244,8 @@ export function buildDays(rows: ProgressRows, period: HealthProgressRange, conte
   const sleep = new Map(rows.sleep.map(row => [row.day, row.hours]));
   return datesIn(period).map(date => {
     const dayMetrics = metrics.get(date) ?? [];
-    const { totals, figures } = dayBudget(dayMetrics, meals.get(date) ?? [], date, context);
+    const { totals, figures, resting } = dayBudget(dayMetrics, meals.get(date) ?? [], date, context);
+    const restingKcal = resting.known ? resting.kcal : null;
     const isToday = date === context.today;
     // A past day without logged meals is unknown, not a day without food.
     const unlogged = totals.meals === 0 && !isToday;
@@ -233,6 +257,8 @@ export function buildDays(rows: ProgressRows, period: HealthProgressRange, conte
       date,
       partial: isToday,
       activeKcal: figures.kcal.activeKcal,
+      restingKcal,
+      burnedKcal: burned(restingKcal, figures.kcal.activeKcal),
       eatenKcal: unlogged ? null : figures.kcal.eatenKcal,
       mealsLogged: totals.meals,
       proteinGrams: unlogged || totals.meals > 0 && totals.unknownProteinMeals === totals.meals ? null : totals.countedProteinGrams,
@@ -451,15 +477,22 @@ export function buildProgress({ period, date, today, now, targets, rows }: Build
   const context: BuildContext = { today, now, targets };
   const days = buildDays(rows, current, context);
   const previousDays = buildDays(rows, previous, context);
-  const todayFigures = dayBudget(rows.metrics.filter(row => row.metric_date === today),
-    rows.meals.filter(row => row.day === today), today, context).figures;
+  const todayMetrics = rows.metrics.filter(row => row.metric_date === today);
+  const { figures: todayFigures, active, resting } = dayBudget(todayMetrics, rows.meals.filter(row => row.day === today), today, context);
+  const restingKcal = resting.known ? resting.kcal : null;
+  const activeKcal = active.known ? active.kcal : null;
   return {
     period, periodKind: periodKinds[period], date, today, timeZone: 'Europe/Copenhagen', asOf: now,
     targetsBasis: 'current',
     current, previous, days, previousDays,
     summaries: summarize(days, previousDays),
     loggedDayBudget: { current: loggedBudget(days), previous: loggedBudget(previousDays) },
+    energyBurned: { current: energyBurned(days), previous: energyBurned(previousDays) },
     todayBudget: todayFigures,
+    todayBurn: {
+      restingKcal, activeKcal, totalKcal: burned(restingKcal, activeKcal),
+      restingAsOf: energyAsOf(todayMetrics, resting), activeAsOf: energyAsOf(todayMetrics, active),
+    },
     targets,
     training: buildTraining(rows, current, previous),
     strength: strengthProgress(rows.lifts, current, previous),

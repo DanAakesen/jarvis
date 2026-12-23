@@ -134,6 +134,28 @@ describe('daily figures and totals', () => {
     expect(past.todayBudget.protein.remainingGrams).toBe(125);
   });
 
+  it('shows actual burn as resting plus active and never fills resting from the target', () => {
+    const burn = build({
+      metrics: [
+        ...rows.metrics,
+        metric('2026-05-11', 'basal_energy_burned', 1700, 'kcal'),
+        metric('2026-05-13', 'basal_energy_burned', 900, 'kcal', { end_at: '2026-05-13T11:00:00Z' }),
+        // Raw iPhone samples are not a day total.
+        metric('2026-05-12', 'basal_energy_burned', 2600, 'kcal', { merged: null }),
+      ],
+      workouts: [workout('apple-run', '2026-05-13', '07:00', 'running', 400)],
+    });
+    expect(burn.days.map(day => [day.restingKcal, day.activeKcal, day.burnedKcal]))
+      .toEqual([[1700, 600, 2300], [null, 800, null], [900, 100, 1000]]);
+    expect(burn.energyBurned.current).toEqual({
+      days: 2, dates: ['2026-05-11', '2026-05-13'], restingKcal: 2600, activeKcal: 700, totalKcal: 3300,
+    });
+    expect(burn.todayBurn).toMatchObject({ restingKcal: 900, activeKcal: 100, totalKcal: 1000, restingAsOf: '2026-05-13T11:00:00Z' });
+    // The allowance keeps the full-day resting target.
+    expect(burn.todayBudget.kcal).toMatchObject({ restingKcal: 2000, allowanceKcal: 1700 });
+    expect(progress.todayBurn).toMatchObject({ restingKcal: null, activeKcal: 100, totalKcal: null, restingAsOf: null });
+  });
+
   it('reports zero eaten today before the first meal, without counting it as a logged day', () => {
     const early = build({});
     expect(early.days.at(-1)).toMatchObject({ eatenKcal: 0, proteinGrams: 0, activeKcal: null, leftKcal: null });

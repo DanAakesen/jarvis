@@ -14,6 +14,7 @@ import { nutrients, text, type Suggestion } from './model.js';
 import type { NutritionTargets } from './targets.js';
 
 export const activeEnergyMetrics = ['active_energy_burned', 'active_energy'] as const;
+export const restingEnergyMetrics = ['basal_energy_burned', 'resting_energy', 'basal_energy'] as const;
 type ActiveEnergyMetric = typeof activeEnergyMetrics[number];
 
 // "+ 0" turns a rounded -0 into 0, so JSON output and equality checks agree.
@@ -37,10 +38,10 @@ export type ActiveEnergyReason =
   | 'active_energy_invalid'
   | 'active_energy_unit_unknown';
 
-export type ActiveEnergy =
+export type ActiveEnergy<Metric extends string = ActiveEnergyMetric> =
   | {
     readonly known: true;
-    readonly metric: ActiveEnergyMetric;
+    readonly metric: Metric;
     readonly kcal: number;
     readonly sampleCount: number | null;
     /** Verbatim source range; a day-level export may carry a bucket time rather than the last sample. */
@@ -60,11 +61,20 @@ export function pickActiveEnergy(
   rows: readonly Record<string, unknown>[],
   context: { readonly today: string; readonly now: string; readonly complete: boolean },
 ): ActiveEnergy {
+  return pickDailyEnergy(activeEnergyMetrics, rows, context);
+}
+
+/** The same day-total rule for any energy metric, resting energy included. */
+export function pickDailyEnergy<Metric extends string>(
+  metrics: readonly Metric[],
+  rows: readonly Record<string, unknown>[],
+  context: { readonly today: string; readonly now: string; readonly complete: boolean },
+): ActiveEnergy<Metric> {
   if (!context.complete) return { known: false, reason: 'health_scan_incomplete' };
-  let selected: Extract<ActiveEnergy, { known: true }> | undefined;
+  let selected: Extract<ActiveEnergy<Metric>, { known: true }> | undefined;
   let latest = -Infinity;
   let reason: ActiveEnergyReason = 'health_no_row_today';
-  for (const metric of activeEnergyMetrics) {
+  for (const metric of metrics) {
     const row = rows.find(item => item.metric_name === metric && dateKey(item.metric_date) === context.today);
     if (!row) continue;
     const merged = (row.fields as { mergedDailyTotal?: unknown } | null)?.mergedDailyTotal === true;
