@@ -61,7 +61,7 @@ const maxTurnTargets = 100;
 // `carried`: the window an earlier request used, which a follow-up is held to.
 type TurnTarget =
   | { windowId: string; document?: PcDocument; carried?: true }
-  // `held`: what the turn was on before this open, which it stays on until the open is confirmed.
+  // `held`: what the turn was on before an open that was refused, which it stays on.
   | { unconfirmed: true; held?: PcWindowUse }
   | { unnamed: true };
 /**
@@ -75,7 +75,7 @@ const documentTitle = (title: string): string => title.replace(/^[\s*●]+/u, ''
 const forgottenOpen = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
 /** A live turn's own window. Its owner holds it, so it lasts exactly as long as the turn, however many others run. */
 // `used`: what the turn's latest PC call leaves it on. Unset without a PC call, empty when nothing holds it.
-// Pending, refused or failed input keeps the held window, so a refusal never reads as a release.
+// Pending, refused or failed input and a refused open keep the held window, so a refusal never reads as a release.
 export type PcTurn = { target?: TurnTarget; used?: PcWindowUse };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
 /** Where a direct control call records the window its PC action used. */
@@ -481,17 +481,26 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     const use = holdUse();
     const held = use ? { ...use } : undefined;
     // Until this open is confirmed, follow-on input must not fall back to whatever is in front.
-    targets.set({ unconfirmed: true, ...(held ? { held } : {}) });
-    const result = await runPcOpen(pc, input, signal, logger);
+    const pending: TurnTarget = { unconfirmed: true };
+    targets.set(pending);
+    // Naming another window lets go of the held one at once: a stopped or unverified open may already have moved the PC.
+    recordUse(use, {});
+    let result: Record<string, unknown>;
+    try {
+      result = await runPcOpen(pc, input, signal, logger);
+    } catch (error) {
+      // A refusal opened nothing, so the turn stays where it was.
+      if (held && error instanceof ToolRefusal && targets.get() === pending) {
+        targets.set({ unconfirmed: true, held });
+        recordUse(use, held);
+      }
+      throw error;
+    }
     // Another app than the caller asked for never becomes the target of follow-on input.
     if (accepts(result)) {
       const opened = openedTarget(result);
-      if ('unconfirmed' in opened) {
-        targets.set({ ...opened, ...(held ? { held } : {}) });
-      } else {
-        targets.set(opened);
-        recordUse(use, heldWindow(opened));
-      }
+      targets.set(opened);
+      recordUse(use, heldWindow(opened));
       const used = pcUsedWindow.getStore();
       if (used && isWindowId(result.windowId)) {
         used.windowId = result.windowId;

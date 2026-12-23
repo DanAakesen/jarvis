@@ -688,7 +688,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       application: 'Notepad', windowId: undefined as string | undefined, tabs: ['tab-1'],
       title: 'Notes', url: 'https://example.com/', unreadable: false,
     };
-    const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void } = {};
+    const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void; focus?: () => void } = {};
     const planned: string[] = [];
     let inputs = 0;
     const channel = new DesktopPcChannel();
@@ -705,7 +705,10 @@ describe('a pc_act run keeps to the window it started in', () => {
         };
       }
       if (command === 'media') return { controlled: true, action: 'mute' };
-      if (command === 'focus_window') return { activated: true, windowId: front.windowId };
+      if (command === 'focus_window') {
+        after.focus?.();
+        return { activated: true, windowId: front.windowId };
+      }
       if (command === 'open_app') return { opened: true, app: 'Codex', windowId: front.windowId };
       if (command === 'window_capture') return { ...capture(), application: front.application };
       if (command === 'uia_snapshot') {
@@ -742,8 +745,8 @@ describe('a pc_act run keeps to the window it started in', () => {
       };
     };
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never });
-    const call = (name: string, input: unknown = {}) => withConfirmationTurn('301', () =>
-      tools.find((entry) => entry.name === name)!.execute(input, request, live()) as Promise<unknown>);
+    const call = (name: string, input: unknown = {}, signal = live()) => withConfirmationTurn('301', () =>
+      tools.find((entry) => entry.name === name)!.execute(input, request, signal) as Promise<unknown>);
     const run = () => call('pc_act', { goal: 'Click the note' });
     const named = async () => {
       const current = front.windowId;
@@ -856,7 +859,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     const held = { windowId, document: { tabId: 'tab-1', url: 'https://example.com/' } };
     pc.front.tabs = ['tab-2'];
     const turn: PcTurn = { target: { ...held, carried: true } };
-    const use = (name: string, input?: unknown) => pcTurn.run(turn, () => pc.call(name, input));
+    const use = (name: string, input?: unknown, signal?: AbortSignal) => pcTurn.run(turn, () => pc.call(name, input, signal));
     const act = () => use('pc_act', { goal: 'Click the note' });
     return { pc, windowId, held, turn, use, act };
   };
@@ -886,7 +889,21 @@ describe('a pc_act run keeps to the window it started in', () => {
     await acting;
   });
 
-  it('keeps the held tab when an open fails, and moves only when Dan names another window', async () => {
+  it('lets go of the held tab once an open was sent and then stopped', async () => {
+    const { pc, turn, use, act } = await heldToTabA();
+    const stop = new AbortController();
+    pc.after.focus = () => stop.abort();
+
+    const opening = rejection(use('pc_open', { target: 'window', value: 'Chrome' }, stop.signal));
+    expect(turn.used).toEqual({});
+    await opening;
+    expect(turn.used).toEqual({});
+    await rejection(act());
+    expect(turn.used).toEqual({});
+    expect(pc.inputs()).toBe(0);
+  });
+
+  it('keeps the held tab when an open is refused, and moves only when Dan names another window', async () => {
     const { pc, windowId, held, turn, use, act } = await heldToTabA();
 
     await rejection(use('pc_open', { target: 'file', value: '..\\outside' }));
