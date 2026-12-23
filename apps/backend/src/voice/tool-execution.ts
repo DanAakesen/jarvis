@@ -4,7 +4,7 @@ import type { BriefingTurn } from '../home/briefing.js';
 import type { VisualContext } from '../core/visual-context.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer, type WindowsVoiceFastPathOptions } from '../core/reflex.js';
 import {
-  pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcTurn, type PcWindowUse,
+  pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
 } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { IphoneVoiceVision } from './iphone-vision.js';
@@ -89,6 +89,9 @@ export const followUpWindowMs = 2 * 60_000;
 
 /** A PI turn on Dan's PC, and the turn its PC tools write what they are on to. */
 type PiPcRun = { readonly order: number; readonly sessionId: string; readonly clientId: string; readonly pcTurn: PcTurn };
+// A request whose PC tools are at work. A control call's `opening` is known once it makes its first PC call.
+// `supersededBy`: the oldest later request that finished an open, so its own no longer counts for requests after that.
+type PcWork = PiPcRun & { readonly opening?: Promise<PcOpening | undefined>; supersededBy?: number };
 
 // A tab an open named before Chrome showed a window is held without one; `unverified` lets no input through.
 type HeldUse =
@@ -192,7 +195,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   const claims: Claim[] = [];
   let claimsMade = 0;
   // Requests whose PC tools are at work.
-  const atWork = new Set<Pick<PiPcRun, 'order' | 'pcTurn'>>();
+  const atWork = new Set<PcWork>();
   // UI navigation keeps no such ledger: repeating it within its own utterance is allowed, and only a competing tool kind is refused.
 
   const rememberControl = (
@@ -264,6 +267,20 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     overtaken: (): boolean => windowBy > order || touchedBy > order || [...atWork].some(later =>
       later.order > order && later.pcTurn.used !== undefined),
   });
+  // What earlier requests of this client are still opening, latest first: input said after them goes there.
+  const opensBefore = (order: number, sessionId: string, clientId: string): Promise<PcOpening | undefined>[] =>
+    [...atWork]
+      .filter(job => job.sessionId === sessionId && job.clientId === clientId &&
+        job.order > revokedBy && job.order < order && (job.supersededBy ?? order) >= order)
+      .sort((a, b) => b.order - a.order)
+      .flatMap(job => job.opening ? [job.opening] : job.pcTurn.opening ? [Promise.resolve(job.pcTurn.opening)] : []);
+  const finishWork = (job: PcWork): void => {
+    atWork.delete(job);
+    if (!job.pcTurn.opening || job.pcTurn.opening.refused) return;
+    for (const earlier of atWork) {
+      if (earlier.order < job.order) earlier.supersededBy = Math.min(earlier.supersededBy ?? job.order, job.order);
+    }
+  };
 
   const navigateUi = async (run: VoiceToolRun): Promise<Outcome> => {
     const { request, signal } = run;
@@ -379,13 +396,18 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         options,
       );
       const held = heldTo(previous);
-      const job = { order, pcTurn: overtakable(order, held ?? {}) };
+      const pcTurn = overtakable(order, held ?? {});
+      const after = opensBefore(order, request.sessionId, clientId);
+      if (after.length) pcTurn.after = after;
+      const firstCall = new Promise<void>(resolve => { pcTurn.onCall = resolve; });
+      const job = { order, sessionId: request.sessionId, clientId, pcTurn, opening: firstCall.then(() => pcTurn.opening) };
       atWork.add(job);
       let fastPath: Awaited<ReturnType<typeof start>>;
       try {
         fastPath = await pcUsedWindow.run(used, () => pcTurnScope.run(job.pcTurn, start));
       } finally {
-        atWork.delete(job);
+        pcTurn.onCall?.();
+        finishWork(job);
         if (job.pcTurn.acted) touch(order);
       }
       const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
@@ -583,6 +605,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         : overtaken ? controlOf(request.sessionId, windowsOrigin.clientId, undefined, windowSaidOver(place, windowsOrigin.clientId))
           : previousControl(request.sessionId, windowsOrigin.clientId);
       const pcTurn = overtakable(order, heldTo(previous) ?? {});
+      const after = windowsOrigin ? opensBefore(order, request.sessionId, windowsOrigin.clientId) : [];
+      if (after.length) pcTurn.after = after;
       const pcRun = windowsOrigin ? { order, sessionId: request.sessionId, clientId: windowsOrigin.clientId, pcTurn } : undefined;
       // Access Dan took back also ends what he was referring to.
       if (dispatchOrigin && !windowsOrigin) forgetControl();
@@ -595,7 +619,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // PI's turn is what the next follow-up refers to, unless a later request has taken its place.
       const settlePcTurn = (answered: boolean): void => {
         if (!pcRun) return;
-        atWork.delete(pcRun);
+        finishWork(pcRun);
         if (pcTurn.acted) touch(pcRun.order);
         if (runningPi === pcRun) runningPi = undefined;
         if (windowsOrigin?.held?.() === false) return forgetControl();

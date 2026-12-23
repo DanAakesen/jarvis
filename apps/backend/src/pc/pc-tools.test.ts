@@ -395,8 +395,8 @@ describe('follow-on input of the same request', () => {
       pcActPlanner: { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1, text: 'milk' }) } as never,
       pcActVisionModel: { locateElements },
     });
-    const run = (turn: string, name: string, input: unknown) => withConfirmationTurn(turn, async () =>
-      module.tools.find((tool) => tool.name === name)!.execute(input, request, live()));
+    const run = (turn: string, name: string, input: unknown, signal = live()) => withConfirmationTurn(turn, async () =>
+      module.tools.find((tool) => tool.name === name)!.execute(input, request, signal));
     const sent = (count: number) => vi.waitFor(() => expect(commands(app.frames)).toHaveLength(count));
     const open = async (turn: string, input: unknown, reply: Record<string, unknown>) => {
       const count = commands(app.frames).length + 1;
@@ -589,6 +589,80 @@ describe('follow-on input of the same request', () => {
     expect(lastArguments()).toEqual({});
     app.answer({ type: 'error', error: 'not_found' });
     await standalone;
+  });
+
+  describe('while an earlier request is still opening', () => {
+    const unproven = 'The app or window Dan asked to open just before was not confirmed, so nothing was clicked or typed. If you know which window he meant, switch to it with pc_open target window first; otherwise tell him.';
+    const earlier = { windowId: randomUUID(), carried: true } as const;
+    /** Another request's open, sent and unanswered, and the turn of input said after it. */
+    async function pending(signal = live()) {
+      const pc = setup();
+      const opener: PcTurn = {};
+      const opening = pcTurn.run(opener, () => pc.run('101', 'pc_open', notepad, signal)).catch((error: unknown) => error);
+      await pc.sent(1);
+      // The first of the earlier requests opened nothing.
+      const turn: PcTurn = { target: earlier, after: [Promise.resolve(undefined), Promise.resolve(opener.opening)] };
+      return { ...pc, opening, turn };
+    }
+    const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+    it('holds input until the open proves its window, and only to that window', async () => {
+      const { app, run, sent, lastArguments, opening, turn } = await pending();
+      const typing = rejection(pcTurn.run(turn, () => run('102', 'pc_act', goal)));
+      await settled();
+      expect(commands(app.frames)).toEqual(['open_app']);
+
+      const windowId = randomUUID();
+      app.answer({ type: 'result', result: { opened: true, app: 'Notepad', windowId } });
+      await opening;
+      await sent(2);
+      expect(lastArguments()).toEqual({ windowId });
+      app.answer({ type: 'error', error: 'not_found' });
+      expect((await typing).message).toBe(moved);
+    });
+
+    it.each(['fails', 'is stopped', 'names no window, as an older app does'])('types nothing when that open %s', async (how) => {
+      const stop = new AbortController();
+      const { app, run, opening, turn } = await pending(stop.signal);
+      const typing = rejection(pcTurn.run(turn, () => run('102', 'pc_act', goal)));
+      await settled();
+      if (how === 'is stopped') stop.abort();
+      else app.answer(how === 'fails' ? { type: 'error', error: 'failed' } : { type: 'result', result: { opened: true, app: 'Notepad' } });
+      await opening;
+
+      expect((await typing).message).toBe(unproven);
+      expect(commands(app.frames)).toEqual(['open_app']);
+      expect(turn.used).toBeUndefined();
+    });
+
+    it('gives up its own wait when stopped, and types nothing once the open lands', async () => {
+      const { app, run, opening, turn } = await pending();
+      const stop = new AbortController();
+      const typing = rejection(pcTurn.run(turn, () => run('102', 'pc_act', goal, stop.signal)));
+      await settled();
+      stop.abort();
+      expect((await typing).message).toBe('PC command was cancelled');
+      app.answer({ type: 'result', result: { opened: true, app: 'Notepad', windowId: randomUUID() } });
+      await opening;
+      await settled();
+
+      expect(commands(app.frames)).toEqual(['open_app']);
+      expect(turn.used).toBeUndefined();
+    });
+
+    it('does not wait once its own request opens or switches to another app', async () => {
+      const { app, run, sent, lastArguments, turn } = await pending();
+      const windowId = randomUUID();
+      const retargeting = pcTurn.run(turn, () => run('102', 'pc_open', { target: 'app', value: 'Spotify' }));
+      await sent(2);
+      app.answer({ type: 'result', result: { opened: true, app: 'Spotify', windowId } });
+      await retargeting;
+      const typing = rejection(pcTurn.run(turn, () => run('102', 'pc_act', goal)));
+      await sent(3);
+      expect(lastArguments()).toEqual({ windowId });
+      app.answer({ type: 'error', error: 'not_found' });
+      expect((await typing).message).toBe(moved);
+    });
   });
 });
 

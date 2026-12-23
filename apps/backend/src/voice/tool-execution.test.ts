@@ -815,6 +815,37 @@ describe('Voice tool execution boundary', () => {
       expect(say.windows).toEqual(['notepad', 'notepad']);
     });
 
+    it('still waits for the open it was said after once a later command has opened something else', async () => {
+      const { fx, say } = setup();
+      const finishBusy = await busy(say);
+      const notepad = { verified: new Promise<undefined>(() => {}) };
+      let finishOpen!: () => void;
+      vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(() => new Promise((resolve) => {
+        const turn = pcTurn.getStore()!;
+        turn.opening = notepad;
+        turn.onCall!();
+        finishOpen = () => resolve(completed as never);
+      }));
+      const opening = say.say(VOICE_TOOL_CONTROL_WINDOWS, {});
+      await vi.waitFor(() => expect(finishOpen).toBeDefined());
+      const waiting = say.say(VOICE_TOOL_ASK_JARVIS, {});
+      vi.mocked(startWindowsVoiceFastPath).mockImplementationOnce(async () => {
+        pcTurn.getStore()!.opening = { verified: Promise.resolve(undefined) };
+        return completed as never;
+      });
+      await say.say(VOICE_TOOL_CONTROL_WINDOWS, {}).done;
+      await finishBusy();
+      await waiting.done;
+      await say.ask();
+
+      const after = await Promise.all(fx.piRuns[1]!.pcTurn!.after!);
+      expect(after).toHaveLength(1);
+      expect(after[0]).toBe(notepad);
+      expect(fx.piRuns[2]!.pcTurn!.after).toBeUndefined();
+      finishOpen();
+      await opening.done;
+    });
+
     it('runs nothing for a cancelled wait, and gives the next command the newest window', async () => {
       const { say } = setup();
       await say.control(completed, 'notepad');

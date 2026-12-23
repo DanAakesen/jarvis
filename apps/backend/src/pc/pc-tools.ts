@@ -8,7 +8,7 @@ import {
   type ClipboardReadResult,
 } from '@jarvis/contracts';
 import {
-  mayHaveHappened, pcActionScope, pcCommandFailed, pcNotOpen, pcPaused, pcUnreadable,
+  mayHaveHappened, pcActionScope, pcCancellation, pcCommandFailed, pcNotOpen, pcPaused, pcUnreadable,
   type DesktopPcChannel, type DesktopPcStatus,
 } from '../core/desktop-pc.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
@@ -46,6 +46,7 @@ const captureNotFound = 'The foreground Windows window is unavailable.';
 const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
 const overtakenRequest = 'A later request has since used the PC, so nothing was clicked or typed for this one. If you know which window Dan meant, switch to it with pc_open target window first; otherwise tell him.';
 const overtakenRun = 'A later request has since used the PC, so Jarvis stopped before another step. Check what was already done before continuing.';
+const unopenedRequest = 'The app or window Dan asked to open just before was not confirmed, so nothing was clicked or typed. If you know which window he meant, switch to it with pc_open target window first; otherwise tell him.';
 const openedWindowMoved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
 const startedWindowMoved = 'The window this task started in is not in front, so Jarvis stopped. Check it before continuing.';
 const carriedWindowMoved = 'The window Jarvis last used for Dan is not in front, so nothing was clicked or typed. If he means another window, switch to it with pc_open target window first; otherwise ask him.';
@@ -86,7 +87,14 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 // Pending, refused or failed input and a refused open keep the held window, so a refusal never reads as a release.
 // `acted`: the PC confirmed input or an open in the turn, which is what renews a window carried to a follow-up.
 // `overtaken`: asked at the moment of use, true once a later request has had the PC.
-export type PcTurn = { target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean };
+// `opening`: this turn's latest open. `after`: the opens of earlier requests still at work, latest first, which input
+// goes after unless this turn opens something itself. `onCall`: told of each PC call.
+export type PcTurn = {
+  target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean;
+  opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void;
+};
+// `verified`: what the open proved it landed on, if anything. `refused`: nothing opened.
+export type PcOpening = { readonly verified: Promise<PcWindowUse | undefined>; refused?: true };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
 const isOvertaken = (): boolean => pcTurn.getStore()?.overtaken?.() === true;
 // A window or Chrome tab of its own proves where input goes, whatever a later request brings forward.
@@ -97,8 +105,17 @@ export const pcUsedWindow = new AsyncLocalStorage<PcWindowUse>();
 /** Every tool that works on the PC or in a Jarvis browser calls this first, so it cannot leave an older use standing. */
 export function startPcUse(): void {
   const turn = pcTurn.getStore();
-  if (turn) turn.used = {};
+  if (!turn) return;
+  turn.used = {};
+  turn.onCall?.();
 }
+
+const untilAborted = <T>(pending: Promise<T>, signal: AbortSignal): Promise<T> => new Promise((resolve, reject) => {
+  const abort = () => reject(pcCancellation(signal));
+  if (signal.aborted) return abort();
+  signal.addEventListener('abort', abort, { once: true });
+  void pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+});
 
 function heldWindow(target: TurnTarget | undefined): PcWindowUse {
   if (!target || 'unnamed' in target) return {};
@@ -499,9 +516,44 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     if (use) recordUse(use, heldWindow(targets.get()));
     return use;
   };
-  const open = async (
+  // Input said while an earlier request is still opening something goes where that open proves, never to what was in
+  // front before it. A window this turn named itself stands.
+  const followOpen = async (use: PcWindowUse | undefined, signal: AbortSignal): Promise<void> => {
+    const turn = pcTurn.getStore();
+    const after = turn?.after;
+    if (!turn || !after) return;
+    const own = targets.get();
+    if (own && !('carried' in own && own.carried)) return;
+    let asked = false;
+    let found: PcWindowUse | undefined;
+    try {
+      for (const entry of after) {
+        const opening = await untilAborted(entry, signal);
+        if (!opening) continue;
+        asked = true;
+        found = await untilAborted(opening.verified, signal);
+        // A refused open opened nothing, so an earlier one still counts.
+        if (found || !opening.refused) break;
+      }
+    } catch (error) {
+      // A stopped wait used nothing, so it does not take the PC from the request still opening.
+      delete turn.used;
+      throw error;
+    }
+    if (turn.after !== after) return;
+    delete turn.after;
+    if (!asked) return;
+    if (!found) {
+      targets.set({ unconfirmed: true });
+      delete turn.used;
+      throw new ToolRefusal(unopenedRequest);
+    }
+    targets.set(found.windowId ? { ...found, windowId: found.windowId } : { document: found.document! });
+    recordUse(use, found);
+  };
+  const openTarget = async (
     input: unknown, signal: AbortSignal, logger: PcTimingLogger,
-    accepts: (result: Record<string, unknown>) => boolean = () => true,
+    accepts: (result: Record<string, unknown>) => boolean,
   ) => {
     const use = holdUse();
     const held = use ? { ...use } : undefined;
@@ -552,6 +604,31 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       }
     }
     return result;
+  };
+  const open = async (
+    input: unknown, signal: AbortSignal, logger: PcTimingLogger,
+    accepts: (result: Record<string, unknown>) => boolean = () => true,
+  ) => {
+    const turn = pcTurn.getStore();
+    if (!turn) return openTarget(input, signal, logger, accepts);
+    // This turn names its own target now, so earlier requests no longer say where its input goes.
+    delete turn.after;
+    let proven: PcWindowUse | undefined;
+    let settle!: () => void;
+    const opening: PcOpening = turn.opening = {
+      verified: new Promise((resolve) => { settle = () => resolve(proven); }),
+    };
+    try {
+      const result = await openTarget(input, signal, logger, accepts);
+      const target = targets.get();
+      if (target && !('unconfirmed' in target) && !('unnamed' in target)) proven = heldWindow(target);
+      return result;
+    } catch (error) {
+      if (error instanceof ToolRefusal) opening.refused = true;
+      throw error;
+    } finally {
+      settle();
+    }
   };
   return {
     id: 'pc',
@@ -776,6 +853,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         sensitive: true,
         execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
           const use = holdUse();
+          await followOpen(use, signal);
           const target = targets.get();
           const unnamed = target !== undefined && 'unnamed' in target;
           // An app that names windows shows it in this read, before anything is typed.

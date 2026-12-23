@@ -7757,6 +7757,75 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       provider.runs[2]!.finish('Spotify was opened meanwhile.');
     });
 
+    it.each([
+      ['the quick control', 'lands', ['vscode', 'notepad']],
+      ['PI', 'lands', ['vscode', 'notepad']],
+      ['the quick control', 'fails', ['vscode']],
+      ['the quick control', 'is overtaken by a later one', ['vscode', 'spotify']],
+    ])('types words said while %s is still opening an app only into what it opens, when the open %s', async (by, how, into) => {
+      const typedInto: string[] = [];
+      const { pc, provider, say, outputs, tool } = await spokenPcCall(
+        { decide: async ({ goal, previousActions, snapshot }): Promise<PcActDecision> => {
+          if (previousActions.length > 0) return { operation: 'done', confidence: 1 };
+          typedInto.push(snapshot.application);
+          return { operation: 'type', targetIndex: snapshot.elements.find(({ role }) => role === 'edit')!.index,
+            text: /"([^"]+)"/u.exec(goal)![1]!, confidence: 1 };
+        } },
+        { classify: async (text, targets) => {
+          const opening = /^Open (\w+)/u.exec(text)?.[1];
+          const found = text.startsWith('Pause') ? targets.find(({ arguments: args }) => args.action === 'play_pause')
+            : targets.find(({ choice }) => choice === (opening ? 'pc_app_open' : 'pc_app_act'));
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: !found || text.startsWith('Pause') ? found ?? null
+              : { ...found, arguments: { ...found.arguments, ...(opening ? { value: opening } : { goal: text }) } } };
+        } },
+      );
+      // The PC holds back its answer to the Notepad open until the test lets it through.
+      const fake = pc as unknown as { receive: (session: string, message: { command: string; arguments: { app?: string } }) => void };
+      const receive = fake.receive.bind(pc);
+      let answerOpen: (() => void) | undefined;
+      fake.receive = (session, message) => {
+        if (message.command === 'open_app' && message.arguments.app === 'Notepad') answerOpen = () => receive(session, message);
+        else receive(session, message);
+      };
+      const status = (turn: number) => {
+        const sent = outputs().map(frame => frame.item as { call_id?: string; output: string })
+          .find(item => item.call_id === `call-${turn}`);
+        return sent && (JSON.parse(sent.output) as { status?: string }).status;
+      };
+
+      say(1, 1_000, 'Type "milk".', 'control_windows');
+      await until(() => status(1) !== undefined, 'the first words');
+      let piOpen: Promise<unknown> | undefined;
+      if (by === 'PI') {
+        say(2, 5_000, 'Get my notes ready.');
+        await until(() => provider.runs.length === 1, 'the PI turn');
+        piOpen = tool(provider.runs[0]!, 'pc_open', { target: 'app', value: 'Notepad' });
+      } else say(2, 5_000, 'Open Notepad.', 'control_windows');
+      await until(() => answerOpen !== undefined, 'the open reaching the PC');
+      if (how === 'is overtaken by a later one') {
+        say(3, 9_000, 'Open Spotify.', 'control_windows');
+        await until(() => status(3) === 'completed', 'the later open');
+      }
+
+      say(4, 13_000, 'Type "hello".', 'control_windows');
+      // Other commands go on meanwhile.
+      say(5, 17_000, 'Pause the music.', 'control_windows');
+      await until(() => status(5) === 'completed', 'the unrelated command');
+      await quiet();
+      expect(typedInto).toEqual(into.length === 2 && into[1] === 'spotify' ? into : ['vscode']);
+
+      if (how === 'fails') pc.mode = 'failing';
+      answerOpen!();
+      pc.mode = 'healthy';
+      await until(() => status(4) !== undefined, 'the waiting words');
+      expect(status(4)).toBe(into.length === 2 ? 'completed' : 'refused');
+      expect(typedInto).toEqual(into);
+      expect(pc.typed).toEqual(into.length === 2 ? ['milk', 'hello'] : ['milk']);
+      await piOpen;
+      if (by === 'PI') provider.runs[0]!.finish('Notepad is open.');
+    });
+
     it('stops a shared tab\'s running scroll while a spoken lookup is still working, and the lookup still answers', async () => {
       const commands: Array<Record<string, unknown>> = [];
       const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
