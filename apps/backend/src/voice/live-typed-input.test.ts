@@ -27,6 +27,8 @@ import {
   type LiveTypedTurn,
   type LiveTypedUndispatched,
 } from './live-typed-input.js';
+import type { VisualContext } from '../core/visual-context.js';
+import type { LiveTypedVisualTurn } from './live-typed-visual.js';
 import type { LiveAnswerHold, LiveContextOutcome, LiveLifecycleEvent, LiveTransport, LiveTransportSnapshot } from './live-webrtc.js';
 import type { VoiceToolRun, VoiceToolSettlement } from './tool-contract.js';
 
@@ -188,8 +190,8 @@ function createWorld(scope: LiveTypedScope, spec: HostSpec = {}): World {
             grantId: () => (state.epoch === undefined ? undefined : state.grantId),
             newEventId: () => `say-${++state.eventIds}`,
             run: (request: LiveTypedAnswerRequest, onDispatched: () => void) => {
-              // What answeredFromTransport does at the transport: a turn accepted in another call is not started in this one.
-              if (state.epoch !== request.epoch || state.grantId !== request.grantId) return Promise.resolve<LiveTypedAnswer>({ status: 'abandoned' });
+              // What answeredFromTransport does at the transport: a turn accepted under another grant, or with no call live, is not started.
+              if (state.epoch === undefined || state.grantId !== request.grantId) return Promise.resolve<LiveTypedAnswer>({ status: 'abandoned' });
               log.asked.push({
                 text: request.text, messageId: request.messageId, epoch: request.epoch, clientMessageId: request.clientMessageId, grantId: request.grantId,
               });
@@ -458,6 +460,7 @@ function rig(config: {
   readonly mode?: 'answered' | 'unsupported';
   readonly bounds?: Partial<LiveTypedBounds>;
   readonly options?: Partial<LiveTypedInputOptions>;
+  readonly visual?: (turn: LiveTypedVisualTurn) => Promise<VisualContext>;
 } = {}) {
   const frames: Array<{ frame: Frame; epoch: number | undefined; grantId: string | undefined }> = [];
   const closes: Array<[number, string]> = [];
@@ -499,6 +502,7 @@ function rig(config: {
           grantId: () => (world.epoch === undefined ? undefined : world.grantId),
           newEventId: () => `ev-${++world.ids}`,
           ...(config.bounds ? { bounds: config.bounds } : {}),
+          ...(config.visual ? { visual: config.visual } : {}),
           run: (request: LiveTypedAnswerRequest, dispatch: () => void) => new Promise<LiveTypedAnswer>((resolve, reject) => {
             asks.push({ request, dispatch, resolve, reject });
           }),
@@ -963,6 +967,75 @@ describe('typed input host', () => {
     });
   });
 
+  describe('a Send that names the picture it was made with', () => {
+    const visual = (turnId: string, extra: Frame = {}): Frame => ({
+      source: 'camera', turnId, frameId: 'A'.repeat(32), capturedAt: '2026-05-01T10:00:00.000Z', ...extra,
+    });
+    const described = (turn: LiveTypedVisualTurn): VisualContext => ({
+      source: turn.visual.source, capturedAt: turn.visual.capturedAt, turnId: turn.visual.turnId, description: `seen for ${turn.messageId}`,
+    });
+    const seeing = (scope: LiveTypedScope = 'iphone') => {
+      const read: LiveTypedVisualTurn[] = [];
+      const r = rig({ scope, visual: turn => { read.push(turn); return Promise.resolve(described(turn)); } });
+      r.host.lifecycle(ready(1));
+      return { r, read };
+    };
+
+    it('is advertised only when the host reads pictures; otherwise the key is invalid and nothing is saved', () => {
+      expect(seeing().r.frames[0]!.frame).toMatchObject({ type: 'jarvis.voice.input_text.ready', acceptsVisualFrame: true });
+      const blind = rig();
+      blind.host.lifecycle(ready(1));
+      expect(blind.frames[0]!.frame).not.toHaveProperty('acceptsVisualFrame');
+      blind.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1)) }));
+      expect(blind.receipts()).toEqual([rejected(ID(1), 'invalid')]);
+      expect(blind.saves).toHaveLength(0);
+    });
+
+    it.each(['iphone', 'windows'] as const)('saves it with the %s press and gives it to that one turn only', async scope => {
+      const { r, read } = seeing(scope);
+      r.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1)) }));
+      r.host.receive(input(ID(2), 'and now'));
+      expect(r.saves[0]!.turn.context).toEqual({ visual: visual(ID(1)) });
+      expect(r.saves[1]!.turn.context).toEqual({});
+      expect(read).toEqual([]);
+      r.saves[0]!.resolve('m-1');
+      r.saves[1]!.resolve('m-2');
+      await settle();
+      expect(read).toEqual([{ visual: visual(ID(1)), messageId: 'm-1', text: 'what is this', epoch: 1, grantId: 'grant-1' }]);
+      await expect(r.asks[0]!.request.resolveVisual!()).resolves.toMatchObject({ description: 'seen for m-1' });
+      expect(r.asks[1]!.request).not.toHaveProperty('resolveVisual');
+      expect(r.receipts()).toEqual([accepted(ID(1), 'm-1'), accepted(ID(2), 'm-2')]);
+    });
+
+    it.each([
+      ['uploaded for another message', visual(ID(2))],
+      ['with an extra key', visual(ID(1), { description: 'a cat' })],
+      ['with no capture time', { source: 'camera', turnId: ID(1), frameId: 'A'.repeat(32) }],
+      ['from an unknown source', visual(ID(1), { source: 'photos' })],
+      ['that is not an object', 'camera'],
+    ])('refuses a picture %s, saving and reading nothing', (_label, named) => {
+      const { r, read } = seeing();
+      r.host.receive(input(ID(1), 'what is this', { visual: named }));
+      expect(r.receipts()).toEqual([rejected(ID(1), 'invalid')]);
+      expect(r.saves).toHaveLength(0);
+      expect(read).toEqual([]);
+    });
+
+    it('never reads a retry again, and refuses one that names another picture', async () => {
+      const { r, read } = seeing();
+      r.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1)) }));
+      r.saves[0]!.resolve('m-1');
+      await settle();
+      r.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1)) }));
+      r.host.receive(input(ID(1), 'what is this'));
+      r.host.receive(input(ID(1), 'what is this', { visual: visual(ID(1), { frameId: 'B'.repeat(32) }) }));
+      expect(r.receipts()).toEqual([accepted(ID(1), 'm-1'), accepted(ID(1), 'm-1'), accepted(ID(1), 'm-1'), rejected(ID(1), 'conflict')]);
+      expect(r.saves).toHaveLength(1);
+      expect(r.asks).toHaveLength(1);
+      expect(read).toHaveLength(1);
+    });
+  });
+
   describe('a press saved after the call ended', () => {
     const late = (r: ReturnType<typeof rig>, n = 1, extra: Frame = {}) => {
       r.host.receive(input(ID(n), `late ${n}`, extra));
@@ -1029,6 +1102,7 @@ describe('typed input host', () => {
       late(ran, 2);
       ran.saves[0]!.resolve('m-1');
       await settle();
+      ran.asks[0]!.dispatch();
       ran.host.closeSocket();
       ran.saves[1]!.resolve('m-1');
       await settle();
@@ -1047,13 +1121,13 @@ describe('typed input host', () => {
     });
 
     it.each([
-      ['dispatched', async (r: ReturnType<typeof rig>) => { r.asks[0]!.dispatch(); }],
+      ['still running', async (r: ReturnType<typeof rig>) => { r.asks[0]!.dispatch(); }],
+      ['then abandoned', async (r: ReturnType<typeof rig>) => { r.asks[0]!.dispatch(); r.asks[0]!.resolve({ status: 'abandoned' }); }],
+      ['then rejected', async (r: ReturnType<typeof rig>) => { r.asks[0]!.dispatch(); r.asks[0]!.reject(new Error('lost')); }],
       ['answered', async (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'text', text: 'Done.' }); }],
-      ['abandoned', async (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'abandoned' }); }],
       ['timed out', async (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'timeout' }); }],
       ['failed', async (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'failed' }); }],
-      ['still waiting for the lane', async () => undefined],
-    ])('is never named once a Jarvis turn was handed over, %s, whenever the call ends', async (_label, advance) => {
+    ])('is never named once a turn was dispatched or settled with its own outcome, %s', async (_label, advance) => {
       const r = rig();
       r.host.lifecycle(ready(1));
       late(r);
@@ -1067,6 +1141,27 @@ describe('typed input host', () => {
       expect(r.undispatched).toEqual([]);
     });
 
+    it.each([
+      ['abandoned with the call still open', (r: ReturnType<typeof rig>) => { r.asks[0]!.resolve({ status: 'abandoned' }); }],
+      ['failed before dispatch', (r: ReturnType<typeof rig>) => { r.asks[0]!.reject(new Error('picture')); }],
+      ['still waiting when the call ends', (r: ReturnType<typeof rig>) => { r.host.closeSocket(); }],
+    ])('is named once when a turn handed to the lane was never dispatched: %s', async (_label, end) => {
+      const r = rig();
+      r.host.lifecycle(ready(1));
+      late(r);
+      r.saves[0]!.resolve('m-1');
+      await settle();
+      end(r);
+      await settle();
+      expect(r.undispatched).toEqual([{ clientMessageId: ID(1), messageId: 'm-1', jarvisSessionId: 'js-1', epoch: 1, grantId: 'grant-1' }]);
+      // The lane letting go later, and the call ending again, name nothing more.
+      r.asks[0]!.resolve({ status: 'abandoned' });
+      await settle();
+      r.host.closeSocket();
+      expect(r.undispatched).toHaveLength(1);
+      expect(r.stored).toEqual([]);
+    });
+
     it('is never named while the socket is open, even when the grant or epoch changed before the save finished', async () => {
       const r = rig();
       r.host.lifecycle(ready(1));
@@ -1075,17 +1170,19 @@ describe('typed input host', () => {
       late(r, 3);
       r.world.grantId = 'grant-2';
       r.saves[0]!.resolve('m-1');
+      await settle();
       r.world.epoch = 3;
       r.saves[1]!.resolve('m-2');
+      await settle();
       r.world.epoch = undefined;
       r.saves[2]!.resolve('m-3');
       await settle();
-      // The receipt keeps the binding it was accepted under and the turn is handed to the run lane, which is what abandons a stale one.
+      // The receipt keeps the binding it was accepted under. The run lane abandons a stale grant; with no call live, nothing is handed over.
       expect(r.receipts()).toEqual([accepted(ID(1), 'm-1'), accepted(ID(2), 'm-2'), accepted(ID(3), 'm-3')]);
       expect(r.frames.filter(entry => entry.frame.type === 'jarvis.voice.input_text.receipt').map(entry => [entry.epoch, entry.grantId])).toEqual([
         [1, 'grant-1'], [1, 'grant-1'], [1, 'grant-1'],
       ]);
-      expect(r.asks).toHaveLength(3);
+      expect(r.asks.map(ask => ask.request.messageId)).toEqual(['m-1', 'm-2']);
       expect(r.undispatched).toEqual([]);
     });
 
@@ -1409,6 +1506,33 @@ describe('typed input host', () => {
       expect(state(sent)).toMatchObject({ handoff: 'sent' });
     });
 
+    it('a message saved while no call is live is not asked, and Dan is told once that no reply is coming', async () => {
+      const r = rig();
+      r.host.lifecycle(ready(1));
+      r.host.receive(input(ID(1), 'turn 1'));
+      r.world.epoch = undefined;
+      r.saves[0]!.resolve();
+      await settle();
+      expect(r.receipts()).toEqual([accepted(ID(1), 'm-1')]);
+      expect(r.asks).toEqual([]);
+      expect(state(r)).toMatchObject({ reply: 'abandoned', noReplyFrame: 'sent', noReplyReason: 'timeout' });
+      r.world.epoch = 2;
+      r.host.lifecycle(ready(2));
+      r.host.receive(input(ID(1), 'turn 1'));
+      expect(r.asks).toEqual([]);
+      expect(r.frames.filter(entry => entry.frame.type === 'jarvis.voice.reply.unavailable').map(entry => entry.frame))
+        .toEqual([{ type: 'jarvis.voice.reply.unavailable', messageId: 'm-1', reason: 'timeout' }]);
+
+      // Saved once the new call is live, it is asked.
+      r.host.receive(input(ID(2), 'turn 2'));
+      r.host.lifecycle({ kind: 'ended', epoch: 2, reason: 'peer_lost', reconnectable: true, closeSent: false, unfinishedCallIds: [], retainedCallIds: [] });
+      r.world.epoch = 3;
+      r.host.lifecycle(ready(3));
+      r.saves[1]!.resolve();
+      await settle();
+      expect(r.asks.map(ask => ask.request.messageId)).toEqual(['m-2']);
+    });
+
     it('a real timeout says "no reply" once, after the receipt and in the call it belongs to, and never when there is an answer', async () => {
       const r = rig();
       await saved(r);
@@ -1588,13 +1712,16 @@ describe('the answered side wired to one grant\'s transport', () => {
     expect([none.epoch(), none.grantId(), none.speak('x', 'e')]).toEqual([undefined, undefined, 'unavailable']);
   });
 
-  it('asks Jarvis on the transport\'s lane in the call it was accepted for, and abandons it for any other', async () => {
+  it('asks Jarvis on the transport\'s lane under the grant it was accepted for, after a reconnect too, and abandons it otherwise', async () => {
     const same = fake({});
     await expect(wire(same.transport).run(request, () => undefined, async () => undefined)).resolves.toEqual({ status: 'text', text: 'Yes.' });
     expect(same.runs.map(run => run.request.callId)).toEqual(['typed_m-1']);
     // The answer write rides the same lane call, so the lane stays held while it runs.
     expect(same.holds).toEqual([expect.any(Function)]);
-    for (const view of [{ grantId: 'grant-2' }, { epoch: 2 }, { revoked: true }, { phase: 'ended' }] as const) {
+    const reconnected = fake({ epoch: 2 });
+    await expect(wire(reconnected.transport).run(request, () => undefined, async () => undefined)).resolves.toEqual({ status: 'text', text: 'Yes.' });
+    expect(reconnected.runs.map(run => run.request.callId)).toEqual(['typed_m-1']);
+    for (const view of [{ grantId: 'grant-2' }, { revoked: true }, { phase: 'ended' }] as const) {
       const other = fake(view);
       await expect(wire(other.transport).run(request, () => undefined, async () => undefined)).resolves.toEqual({ status: 'abandoned' });
       expect(other.runs).toEqual([]);

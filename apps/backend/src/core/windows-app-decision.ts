@@ -64,6 +64,13 @@ export const WINDOWS_APP_DEFAULT_NONCOMMAND_CONFIDENCE = 0.75;
 export const WINDOWS_APP_DEFAULT_NONCOMMAND_MARGIN = 0.25;
 export const WINDOWS_APP_DEFAULT_NONCOMMAND_MAX_COMPETING = 0.2;
 export const WINDOWS_APP_DEFAULT_NONCOMMAND_NO_MAP_CONFIDENCE = 0.8;
+// Added to Decision's wording only while app actions on the turn's own PC are among the targets.
+export const PC_APP_WHOLE_REQUEST_NOTE =
+  ' Exception: opening or closing an app on this PC, or doing one thing inside it, counts as one standalone command here, not external work or another installed PC app.';
+export const PC_APP_TARGET_NOTE =
+  ' Opening or closing an app on this PC, or doing one thing inside it, is a listed pc_app_ action (category group_tools when categories are offered), not external work or another installed PC app. A Jarvis page, panel or window with its own listed target is never a pc_app_ action.';
+const PC_APP_ROUTE_NOTE =
+  ' Opening or closing another app on this PC, or doing one thing inside it, is `noncommand` here, not a Jarvis screen control.';
 
 export interface DecisionNoulQuestion {
   readonly type: 'noul';
@@ -1616,6 +1623,13 @@ export function alignWholeRequestQuestionForV2(
   if (!isPlainRecord(question) || question.type !== 'noul' || typeof question.instructions !== 'string') {
     return question;
   }
+  if (question.instructions.includes(PC_APP_WHOLE_REQUEST_NOTE)) {
+    const aligned = alignWholeRequestQuestionForV2(
+      { ...question, instructions: question.instructions.replace(PC_APP_WHOLE_REQUEST_NOTE, '') },
+      sharedState,
+    ) as { readonly instructions: string };
+    return { ...aligned, instructions: `${aligned.instructions}${PC_APP_WHOLE_REQUEST_NOTE}` };
+  }
   const targetInstructions = sharedState?.sharedTab
     ? buildSharedTabV2WholeRequestInstructions(
       sharedState.hasScrollState,
@@ -1917,6 +1931,13 @@ export function augmentDecisionRequest<TRequest extends ReflexDecisionRequestSha
   };
   if (sharedState.sharedTab && Object.hasOwn(mergedQuestions, Q_ROUTE)) {
     mergedQuestions[Q_ROUTE] = alignRouteQuestionForSharedTab(mergedQuestions[Q_ROUTE], sharedState);
+  }
+  const wholeRequest = baseRequest.questions.whole_request;
+  const route = mergedQuestions[Q_ROUTE];
+  if (isPlainRecord(wholeRequest) && typeof wholeRequest.instructions === 'string' &&
+    wholeRequest.instructions.includes(PC_APP_WHOLE_REQUEST_NOTE) &&
+    isPlainRecord(route) && typeof route.instructions === 'string') {
+    mergedQuestions[Q_ROUTE] = { ...route, instructions: `${route.instructions}${PC_APP_ROUTE_NOTE}` };
   }
 
   for (const [questionKey, question] of Object.entries(mergedQuestions)) {

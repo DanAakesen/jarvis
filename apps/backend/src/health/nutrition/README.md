@@ -108,6 +108,19 @@ retain the `daily` namespace.
   estimate. Approval after midnight keeps the requested meal date unless Dan changes it.
   When a newer conversation offer is accepted, it supersedes an unanswered draft for
   an earlier meal. Retrying the same message returns the same meal.
+  A food name must come from the conversation, except for an estimate of a picture. That
+  means Jarvis's latest calorie reply answers the turn carrying the upload or camera look,
+  that turn read no recorded health figures and saved no intake itself, the reply states a
+  portion beside the calories, and nothing newer was uploaded or looked at. A portion is any
+  volume ("Flaske: 220 ml", "## 220 ml") except water, fluid intake or a bare "drukket 2 l", or
+  grams introduced as one ("For 220 g …", "… kcal for 220 g", "Portion:", "Serving size:") or
+  heading the estimate ("220 g: 101 kcal …"), and never a figure named as a nutrient amount.
+  The reply interpreter then also sees the description Chat already stored for the picture and
+  may take the name from it. If nothing names the food, the confirmed totals are saved as
+  `Photo meal`; the interpreter's own wording is never saved. Every reply to a picture turn,
+  with or without a portion, needs a fitting unit for each total (a macro never one that names
+  another nutrient). Unless the conversation itself names the food, each macro amount must also
+  stand beside its own name.
   A follow-up that asks to log a shown estimate is that approval, whether PI calls
   `confirm_estimate` or `log_estimate`. From `log_estimate`, the reply interpreter reads
   Dan's words only when PI restates an energy total Jarvis already showed, so a new estimate

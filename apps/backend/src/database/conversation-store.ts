@@ -1125,7 +1125,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             CASE WHEN tc.tool = N'image_generation' AND tc.outcome = N'ok'
               THEN TRY_CONVERT(varchar(36), TRY_CONVERT(uniqueidentifier, JSON_VALUE(tc.result, '$.artifactId')))
               ELSE NULL END AS artifact_id,
-            CASE WHEN tc.tool IN (N'browser_do', N'browser_do_shared') AND tc.outcome = N'ok'
+            CASE WHEN tc.tool IN (N'browser_do', N'browser_do_shared', N'pc_open') AND tc.outcome = N'ok'
               AND JSON_VALUE(tc.result, '$.status') = N'opened_unverified'
               THEN N'opened_unverified'
               ELSE NULL END AS status

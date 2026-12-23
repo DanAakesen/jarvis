@@ -12,6 +12,7 @@ import type { ReadNutritionLabelPhoto } from './nutrition/photo-label.js';
 import type { NutritionSuggestionSources } from './nutrition/suggestion-adapter.js';
 import { NutritionTargetsStore, type NutritionTargetsAccess } from './nutrition/targets-store.js';
 import { resolveHealthOwner } from './owner.js';
+import { createHealthProgress } from './progress/service.js';
 import { createHealthData } from './query.js';
 import type { HealthGymVault } from './query.js';
 
@@ -45,7 +46,8 @@ export function composeHealth(options: HealthCompositionOptions): BackendModule 
   const data = { ...createHealthData(pool, options.ownerObjectId, Date.now, new FridaLookupAdapter(),
     options.gymVault), ...(options.healthTextModel ? { healthTextModel: options.healthTextModel } : {}),
     ...(options.mealPhotoEstimate ? { mealPhotoEstimate: options.mealPhotoEstimate } : {}),
-    ...(options.nutritionLabelPhoto ? { nutritionLabelPhoto: options.nutritionLabelPhoto } : {}) };
+    ...(options.nutritionLabelPhoto ? { nutritionLabelPhoto: options.nutritionLabelPhoto } : {}),
+    progress: createHealthProgress(pool, options.ownerObjectId) };
   // createHealthData applies this check to its own accessors; the two composed here get the same one.
   const owned = (request: FastifyRequest) => {
     if (resolveHealthOwner(request).toLowerCase() !== options.ownerObjectId.toLowerCase()) throw new AuthenticationDenied(403);

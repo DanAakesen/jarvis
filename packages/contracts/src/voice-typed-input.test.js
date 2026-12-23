@@ -60,6 +60,24 @@ test('Voice typed input wire examples', () => {
   }
 });
 
+test('Voice typed input picture', () => {
+  const typed = { type: 'jarvis.voice.input_text', clientMessageId, text: 'Hej' };
+  const visual = { source: 'screen', turnId: clientMessageId, frameId: 'A'.repeat(32), capturedAt: '2026-05-01T10:00:00.000Z' };
+  contracts.voiceInputTextReadySchema.parse({ type: 'jarvis.voice.input_text.ready', maxChars: 4000, acceptsVisualFrame: true });
+  assert.equal(contracts.voiceInputTextReadySchema.safeParse({
+    type: 'jarvis.voice.input_text.ready', maxChars: 4000, acceptsVisualFrame: false,
+  }).success, false);
+  for (const schema of [contracts.voiceInputTextSchema, contracts.voiceInputTextIphoneSchema]) {
+    schema.parse({ ...typed, visual });
+    for (const change of [
+      { source: 'photos' }, { turnId: 'a b' }, { frameId: 'A'.repeat(31) }, { capturedAt: 'now' }, { capturedAt: undefined },
+      { description: 'a cat' },
+    ]) {
+      assert.equal(schema.safeParse({ ...typed, visual: { ...visual, ...change } }).success, false);
+    }
+  }
+});
+
 test('Voice control capability and typed frame gate', () => {
   const ready = { type: 'jarvis.voice.control.ready', workStop: true };
   contracts.voiceControlReadySchema.parse(ready);

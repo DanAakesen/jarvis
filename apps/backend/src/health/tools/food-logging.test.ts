@@ -10,20 +10,24 @@ const photo = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'label.jpg', c
 const signal = new AbortController().signal;
 const owner = '11111111-1111-4111-8111-111111111111';
 
-function setup(channel: 'chat' | 'voice' = 'chat', model?: ApprovalModelPort) {
+function setup(channel: 'chat' | 'voice' = 'chat', model?: ApprovalModelPort, offerModel?: ApprovalModelPort,
+  conversationAttachments?: object) {
   let clock = Date.parse('2026-11-30T12:00:00Z');
   const changes = { publish: vi.fn() };
   const nutrition = new FakeNutrition({ owner } as never, changes as never, () => new Date(clock).toISOString());
   const approvalInterpreter = createApprovalInterpreter(model ? { model } : {});
-  const messages: { id: string; at: Date; role: 'dan' | 'jarvis'; text: string; sessionId: string; attachments: typeof photo[] }[] = [];
+  const messages: { id: string; at: Date; role: 'dan' | 'jarvis'; text: string; sessionId: string; attachments: typeof photo[];
+    metadata?: { visualContext: object }; replyToTurnId?: string | undefined }[] = [];
   function assistant(text: string) {
-    messages.push({ id: String(messages.length + 1), sessionId: '7', role: 'jarvis', text, at: new Date(++clock), attachments: [] });
+    messages.push({ id: String(messages.length + 1), sessionId: '7', role: 'jarvis', text, at: new Date(++clock), attachments: [],
+      replyToTurnId: messages.filter(message => message.role === 'dan').at(-1)?.id });
   }
   function turn(text: string, attachments: typeof photo[] = [], sessionId = '7') {
     clock += 1000;
     const message = { id: String(messages.length + 1), sessionId, text, role: 'dan' as const, at: new Date(clock), attachments };
     messages.push(message);
     return { headers: { 'x-jarvis-message-id': message.id }, agentPrincipal: { kind: 'jarvis-agent' }, server: { ownerObjectId: owner, approvalInterpreter,
+      conversationAttachments,
       conversationStore: {
         getHistory: async ({ before, sessionId }: { before: string; sessionId?: string }) => ({
           messages: messages.filter(m => +m.id < +before && (!sessionId || m.sessionId === sessionId)),
@@ -35,13 +39,102 @@ function setup(channel: 'chat' | 'voice' = 'chat', model?: ApprovalModelPort) {
     } } as unknown as FastifyRequest;
   }
   const exact = healthFoodTool(() => nutrition, () => clock);
-  const review = healthFoodReviewTool(() => nutrition, () => clock);
+  const review = healthFoodReviewTool(() => nutrition, () => clock, undefined, offerModel);
+  function look(request: FastifyRequest, description: string) {
+    messages.find(message => message.id === request.headers['x-jarvis-message-id'])!.metadata = { visualContext: {
+      source: 'camera', capturedAt: new Date(clock).toISOString(), description, visualPath: 'caption' } };
+  }
   const estimate = (request: FastifyRequest, energyKcal = 330) => review.execute({
     change: { operation: 'log_estimate', food: { mealName: 'Pasta', energyKcal } },
   }, request, signal);
   const confirm = (request: FastifyRequest) => review.execute({ change: { operation: 'confirm_estimate' } }, request, signal);
-  return { turn, assistant, exact, estimate, confirm, changes, nutrition, advance: (ms: number) => { clock += ms; } };
+  return { turn, assistant, look, review, exact, estimate, confirm, changes, nutrition, advance: (ms: number) => { clock += ms; } };
 }
+
+describe('logging a photo estimate already shown in Chat', () => {
+  const shown = 'For 220 ml anslår jeg: Protein: 24 g Kalorier: ca. 101 kcal Fedt: 0 g';
+  const operations = ['confirm_estimate', 'log_estimate'] as const;
+  // The interpreter copies the name from the picture description when it has one, and otherwise makes one up.
+  const approve: ApprovalModelPort = async prompt => {
+    const history = JSON.parse(prompt.user).history as { id: string; photo?: string }[];
+    return JSON.stringify({ status: 'approved', offerMessageId: history.at(-1)!.id, mealType: null, mealDate: null, localTime: null,
+      food: { mealName: history.some(entry => entry.photo?.includes('proteindrik')) ? 'proteindrik' : 'skyr',
+        energyKcal: { value: 101, quote: 'ca. 101 kcal' }, proteinGrams: { value: 24, quote: '24 g' },
+        carbohydratesGrams: null, fatGrams: { value: 0, quote: '0 g' }, fiberGrams: null } });
+  };
+  function scenario(picture: 'camera' | 'upload', description: string, model: ApprovalModelPort = approve) {
+    const world = setup('chat', undefined, model, { read: async () => ({ status: 'ready', content: description }) });
+    const asked = world.turn('', picture === 'upload' ? [photo] : []);
+    if (picture === 'camera') world.look(asked, description);
+    world.assistant(shown);
+    const request = world.turn('Log den');
+    Object.assign(request, { jarvisPi: 'turn' });
+    const log = (operation: typeof operations[number], proteinGrams = 24) => world.review.execute({ change:
+      operation === 'confirm_estimate' ? { operation }
+        : { operation, food: { mealName: 'Chokoladeshake', energyKcal: 101, proteinGrams, fatGrams: 0 } } }, request, signal);
+    return { ...world, log };
+  }
+  const cases = (['camera', 'upload'] as const).flatMap(picture => operations.map(operation => [picture, operation] as const));
+
+  it.each(cases)('saves a %s picture’s food once through %s', async (picture, operation) => {
+    const { log, changes } = scenario(picture, 'En flaske proteindrik.');
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await log(operation)).toMatchObject({ status: 'committed',
+        record: { meal_name: 'proteindrik', energy_kcal: 101, protein_grams: 24, fat_grams: 0 } });
+    }
+    expect(changes.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(cases)('saves a %s picture nothing names without inventing a name, through %s', async (picture, operation) => {
+    const { log, changes } = scenario(picture, 'A bottle.');
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await log(operation)).toMatchObject({ status: 'committed', record: { meal_name: 'Photo meal', energy_kcal: 101 } });
+    }
+    expect(changes.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(operations)('never saves a picture its own turn already logged, through %s', async operation => {
+    const world = setup('chat', undefined, approve, { read: async () => ({ status: 'ready', content: 'A label.' }) });
+    const asked = world.turn('Log this', [photo]);
+    expect(await world.exact.execute({ operation: 'log_exact',
+      label: { mealName: 'proteindrik', energyKcal: 101, proteinGrams: 24, carbohydratesGrams: 0, fatGrams: 0 } }, asked, signal))
+      .toMatchObject({ status: 'committed' });
+    world.assistant(shown);
+    const request = world.turn('Log den');
+    Object.assign(request, { jarvisPi: 'turn' });
+    expect(await world.review.execute({ change: operation === 'confirm_estimate' ? { operation }
+      : { operation, food: { mealName: 'Chokoladeshake', energyKcal: 101, proteinGrams: 24, fatGrams: 0 } } }, request, signal))
+      .not.toMatchObject({ status: 'committed' });
+    expect(world.changes.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks again when the numbers to save differ from the ones shown', async () => {
+    const { log, changes } = scenario('upload', 'En flaske proteindrik.');
+    expect(await log('log_estimate', 40)).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false });
+    expect(changes.publish).not.toHaveBeenCalled();
+  });
+
+  it.each(operations)('never saves a daily total as the pictured meal through %s', async operation => {
+    const totalApproved: ApprovalModelPort = async prompt => JSON.stringify({ status: 'approved',
+      offerMessageId: (JSON.parse(prompt.user).history as { id: string }[]).at(-1)!.id, mealType: null, mealDate: null, localTime: null,
+      food: { mealName: 'proteindrik', energyKcal: { value: 1800, quote: '1800 kcal' }, proteinGrams: null,
+        carbohydratesGrams: null, fatGrams: null, fiberGrams: null } });
+    const { turn, assistant, review, changes } = setup('chat', undefined, totalApproved);
+    turn('', [photo]);
+    assistant('I dag har du spist 1800 kcal.');
+    const request = turn('Log den');
+    Object.assign(request, { jarvisPi: 'turn' });
+    const change = operation === 'confirm_estimate' ? { operation } : { operation, food: { mealName: 'Dag', energyKcal: 1800 } };
+    expect(await review.execute({ change }, request, signal)).not.toMatchObject({ status: 'committed' });
+    expect(changes.publish).not.toHaveBeenCalled();
+  });
+
+  it('saves nothing when the reply is a question', async () => {
+    const { log, changes } = scenario('camera', 'A bottle.', async () => '{"status":"unanswered"}');
+    expect(await log('confirm_estimate')).toMatchObject({ status: 'needs_clarification', intakeLogged: false });
+    expect(changes.publish).not.toHaveBeenCalled();
+  });
+});
 
 describe('owner food logging', () => {
   it.each(['chat', 'voice'] as const)('uses the meaning of a free-form later approval in %s, including after a clarification', async channel => {

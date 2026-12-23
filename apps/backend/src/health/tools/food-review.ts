@@ -1,4 +1,5 @@
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
+import type { ConversationMessage } from '../../core/conversation-store.js';
 import { isPiWake } from '../../core/pi-authority.js';
 import { dayKey } from '../../proactive/time.js';
 import { approvalDeciderFor, type ApprovalModelPort } from '../../core/approval-interpreter.js';
@@ -115,7 +116,18 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         ]);
         if (later.length) throw new ToolRefusal('A newer owner message superseded this food reply.');
         if (energyKcal !== undefined && !showsEnergy(history.messages, energyKcal)) return null;
-        const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel }, signal);
+        const describePhoto = async (attachmentId: string) => {
+          try {
+            const file = await request.server.conversationAttachments?.read(owner, attachmentId);
+            return file?.status === 'ready' ? file.content : null;
+          } catch {
+            signal.throwIfAborted();
+            return null;
+          }
+        };
+        const turnLogged = async (turn: ConversationMessage) =>
+          !!await nutrition(request).intake(foodMessageIdentity(owner, turn).key, signal);
+        const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel, describePhoto, turnLogged }, signal);
         return { history: history.messages, answer };
       };
       const saveApproved = async (store: ReturnType<InternalNutrition>, channel: string,

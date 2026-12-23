@@ -5,7 +5,7 @@ import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from 
 import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
-import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
+import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
@@ -36,7 +36,10 @@ import { findChatReflexReplay } from './reflex.js';
 import {
   isWindowsActionsBlockedForMessage,
   isWindowsScopeUnboundForMessage,
+  scrollStopCue,
+  scrollStopCueForMessage,
   sharedVoiceTab,
+  toolCancel,
   windowsActionsBlockedToolRefusal,
   windowsActionsBlockedTurn,
   windowsOriginForMessage,
@@ -351,6 +354,9 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
+        const cancel = toolCancel.getStore();
+        if (cancel?.aborted) controller.abort();
+        else cancel?.addEventListener('abort', abortOnRequest, { once: true });
         const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
         const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
           request.headers['x-jarvis-voice-surface'] === 'carplay';
@@ -406,8 +412,11 @@ export const coreModule: BackendModule = {
             ? { ownerId: app.ownerObjectId }
             : undefined;
           const run = () => windowsActionsBlockedTurn.run(blockedContext, () => windowsUnboundTurn.run(unboundContext, withVoiceTurn));
+          // PI's browser tools stop only the scroll that ran when Dan's message was accepted, or one this turn started.
+          const stopCue = windowsOrigin ? scrollStopCueForMessage(messageId!) : undefined;
           result = validMessageId
-            ? await windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => withConfirmationTurn(messageId!, run)))
+            ? await windowsTurn.run(windowsOrigin, () => scrollStopCue.run(stopCue,
+              () => phoneTurn.run(phoneOrigin, () => withConfirmationTurn(messageId!, run))))
             : await run();
           if (smoke && tool.name === 'github_read') {
             const issue = isObject(result) ? result : {};
@@ -481,11 +490,12 @@ export const coreModule: BackendModule = {
           phoneVisual = await presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined) ?? undefined;
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);
+          cancel?.removeEventListener('abort', abortOnRequest);
         }
         if (validMessageId) {
           const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
-            (tool.name === 'browser_do' || tool.name === 'browser_do_shared') &&
-            isOpenedUnverifiedBrowserResult(result)
+            (((tool.name === 'browser_do' || tool.name === 'browser_do_shared') && isOpenedUnverifiedBrowserResult(result)) ||
+              isOpenedUnverifiedPcResult(tool.name, result))
             ? 'opened_unverified'
             : undefined;
           try {

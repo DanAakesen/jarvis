@@ -1,7 +1,15 @@
 import { createHash } from 'node:crypto';
-import { voiceInputTextMaxChars } from '@jarvis/contracts';
+import { voiceInputTextMaxChars, voiceInputVisualSchema, type VoiceInputVisual } from '@jarvis/contracts';
+import type { FastifyRequest } from 'fastify';
+import { rememberFastPathAnswer, scrollMotionAtCue } from '../core/reflex.js';
+import { stopSharedScrollForTurn } from '../core/scroll-stop.js';
+import type { VisualContext } from '../core/visual-context.js';
+import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import type { StopMotion } from '../core/work-context.js';
+import type { LiveTypedVisualTurn } from './live-typed-visual.js';
 import { lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
-import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
+import { whenAborted } from './tool-policy.js';
 
 /*
  * Typed text beside a Foundry GPT-Live call: the host side of `jarvis.voice.input_text`, offline and unwired. It is the existing
@@ -37,11 +45,12 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *     media, so a typed frame is `not_ready` and the draft stays with the client (the relay's own rule when the provider is down).
  *  T5 `jarvis.voice.reply.unavailable` keeps the meaning the relay gives it (relay.ts `flushReplyUnavailable`): an accepted turn that
  *     has no reply, `timeout` (the create watchdog) or `ambiguous` (the ownership guard), once per accepted message. Both clients show
- *     "Message saved. No reply received." for it (that the clients handle the two reasons alike is theirs to confirm). This module
- *     sends it in two cases only, once, after the accepted receipt, stamped with the turn's binding, and never when the answer is
- *     stored: `timeout` for an actual no-reply timeout of the existing Jarvis turn (`outcome: 'timeout'`), and `ambiguous` for an
- *     answer whose store was rejected (T15), where nothing says whether the reply landed in History. A failed, stopped or silent turn,
- *     an `existing` stored reply and a refused or undelivered audio handoff send no frame and are host-only outcomes in `snapshot()`.
+ *     "Message saved. No reply received." for `timeout`; the Windows app words a Live `ambiguous` as an unconfirmed reply. This module
+ *     sends it in three cases only, once, after the accepted receipt, stamped with the turn's binding, and never when the answer is
+ *     stored: `timeout` for an actual no-reply timeout of the existing Jarvis turn (`outcome: 'timeout'`), `timeout` for a message
+ *     saved while no call was live, which is not asked (T7), and `ambiguous` for an answer whose store was rejected (T15), where
+ *     nothing says whether the reply landed in History. A failed, stopped or silent turn, an `existing` stored reply and a refused or
+ *     undelivered audio handoff send no frame and are host-only outcomes in `snapshot()`.
  *     There is no new reason and no production prompt rule. In a Live call the relay must not run its own create watchdog for a typed
  *     turn (it has no Realtime response to wait for), or the clients would be told twice, or wrongly.
  *  T6 History has no `clientMessageId`, so after a reconnect the host cannot say whether an id was saved. Its dedupe memory ends with
@@ -50,6 +59,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *     response request and no second append. Live starts a session without the earlier one's context (W7) and nothing is replayed into
  *     a new epoch: a turn is bound to the epoch and the grant it was accepted in, and an answer for a session that is gone is stored,
  *     reported `not_delivered` and never replayed.
+ *     A reconnect of the same grant never drops a saved message: it is asked in the new call, without the old call's Windows origin,
+ *     or, saved while no call is live, it is not asked and the client is told there is no reply (T5).
  *  T8 `microphoneSuspended` (boolean) is accepted on both scopes, as 28fea0668 does, and passed to `busy` as a hint. A client may
  *     send it only after a `ready` that carried `acceptsMicrophoneSuspended: true`; this module advertises that only when the host
  *     says its `busy` uses it (`acceptsMicrophoneSuspended`, default off), because Live shows no speech events (T2) and so
@@ -61,7 +72,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *  T10 `windowsOrigin`, `windowsTabGrant` and `mailSelection` are on the frame that binds the call only (Windows 04b44a9ce). This
  *     module does not know which frame that is; `bindContext` is the host's and a refusal closes the socket.
  *  T11 A typed turn answered through the existing Jarvis turn is `ask_jarvis` with `typed: true` on the transport's one ask lane (W14),
- *     text only: the Windows origin and Mail selection are bound by the host's `bindContext` and are not forwarded here.
+ *     text only: the frame's Windows origin and Mail selection are bound by the host's `bindContext` and are never forwarded. The
+ *     turn's Windows origin is the one the host verified for the call (`createLiveTypedWorkspace`).
  *  T12 A session-level `session.thinking.append` (`delegation_id: null`) that names the typed message and the finished answer and asks
  *     for it to be said aloud is assumed to make the live model say it. UNVERIFIED on a real call: OpenAI documents this "reply aloud"
  *     use of `thinking.append`, Microsoft Learn does not, and a `session.commentary.append` of the answer alone was silent in Dan's
@@ -114,17 +126,25 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *     answered, unknown or foreign press), or storage that cannot take it. The receipt is `rejected` (`conflict` or `unavailable`), the
  *     id is forgotten so the same id without `joins` is an ordinary press, the call stays open and nothing runs. This is the relay's
  *     own `pressFailed`. A `persist` that rejects is still an unknown outcome and closes the socket (1011).
- *  T19 `onUndispatched` names a press ONLY when this input was its first writer (`persist` returned a new message), the save finished
- *     after the call's socket had closed (hangup, End, revoke, lost socket: the host's `closeSocket`), and so no Jarvis turn was ever
- *     handed to `run`. It is called at most once per message, synchronously from the save's continuation, and never awaited. Never
- *     for: a message the host already held, a save that was refused or rejected (unknown), or a turn that reached `run` (asked,
- *     dispatched, abandoned, stopped or finished). A turn handed to the ask lane and abandoned there is deliberately not named: this
- *     module cannot prove what the lane did. A reconnect on a valid grant and a replaced epoch leave the socket open, so a save that
- *     finishes after them is run and abandoned by the wired side, never named.
+ *  T19 `onUndispatched` names a press ONLY when this input was its first writer (`persist` returned a new message) and no Jarvis turn
+ *     was dispatched for it or ever will be. `run` calls `onDispatched` before anything reaches Jarvis (and, for a typed stop
+ *     that was all Dan asked, when that stop is sent to his PC), and the host calls
+ *     `closeSocket` (hangup, End, revoke, lost socket) only after the call's authority is gone. So it is named when the save finished
+ *     after the socket closed, when the socket closed while the turn still waited to be dispatched, or when `run` settled it
+ *     `abandoned` without dispatching it (replaced or ended call, Dan's Stop, no longer current). It is called at most once per
+ *     message, synchronously, and never awaited. Never for: a message the host already held, a save that was refused or rejected
+ *     (unknown), or a turn that was dispatched, answered, timed out or failed. A reconnect on a valid grant and a replaced epoch
+ *     leave the socket open: a turn accepted for the replaced epoch is named when `run` settles it `abandoned`.
  *  T20 The text hash alone does not identify a press (the relay at 16dc06243). A retry of a known id that names another Windows origin or
  *     Mail selection than the first send (`mailSelection: null` against a stored selection, or a malformed one, included) is a
  *     `conflict`, or a close while that id's save is pending; a retry that names neither asserts nothing and is the same press. The
  *     pieces are compared as sent (object keys sorted), never rebound, rewritten or forwarded again. Only the first send is bound.
+ *  T21 A frame may name the picture of the running camera or screen share that Dan saw at Send (`visual`, live-typed-visual.ts), only when
+ *     the host can read it (`answered.visual`), which is what `ready.acceptsVisualFrame` advertises; otherwise the key is `invalid`.
+ *     `visual.turnId` is that frame's `clientMessageId`. It is part of the press (saved with it, and a retry naming another picture is a
+ *     `conflict` as in T20) and is read once, as soon as the message is saved, for that message's one Jarvis turn. A picture that cannot
+ *     be used reaches the turn as unavailable; the answer, receipt and speech are otherwise unchanged. A frame without `visual` carries
+ *     no picture claim at all.
  * Every bound is a PROPOSAL (`PROPOSED_LIVE_TYPED_BOUNDS`): proposed and not confirmed by the owner, yet it IS what a typed Send uses
  * (`maxAppendBytes` and `maxTurns` below) unless a host passes `answered.bounds`; `index.ts` passes none.
  *
@@ -174,11 +194,13 @@ export type LiveTypedBounds = { -readonly [K in keyof typeof PROPOSED_LIVE_TYPED
 export type LiveTypedScope = 'windows' | 'iphone';
 export type LiveTypedRejection = 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict';
 
-/** The only context a Windows frame may carry (iPhone: none). The host interprets it; this module only passes it on. */
+/** The only context a frame may carry (iPhone: `visual` alone). The host interprets it; this module only passes it on. */
 export interface LiveTypedContext {
   readonly windowsOrigin?: Readonly<Record<string, unknown>>;
   readonly windowsTabGrant?: string;
   readonly mailSelection?: unknown;
+  /** Validated here and only present when the host reads pictures (T21). */
+  readonly visual?: VoiceInputVisual;
 }
 
 export interface LiveTypedTurn {
@@ -206,9 +228,8 @@ export type LiveTypedSave =
   | { readonly refused: 'conflict' | 'unavailable' };
 
 /**
- * One press this input was the first writer of, whose save finished after the call had ended, so no Jarvis turn was ever handed over
- * (T19). The binding is the one the press was accepted under, whatever the host's current call is. Evidence for the store's mark only:
- * no retry, no dispatch.
+ * One press this input was the first writer of that no Jarvis turn was dispatched for, or ever will be (T19). The binding is the one
+ * the press was accepted under, whatever the host's current call is. Evidence for the store's mark only: no retry, no dispatch.
  */
 export interface LiveTypedUndispatched {
   readonly clientMessageId: string;
@@ -327,6 +348,10 @@ export interface LiveTypedAnswerRequest {
   readonly jarvisSessionId: string;
   readonly epoch: number;
   readonly grantId: string;
+  /** Present when the message named a picture (T21): the description, or that it is unavailable. */
+  readonly resolveVisual?: () => Promise<VisualContext>;
+  /** Asked at the handoff to the Jarvis turn: a description whose share ended since, or that is withheld, is unavailable. */
+  readonly confirmVisual?: (context: VisualContext, withheld?: boolean) => VisualContext;
 }
 
 /**
@@ -407,9 +432,9 @@ export interface LiveTypedInputOptions {
    */
   readonly acceptsJoins?: boolean;
   /**
-   * Called once for a press this input was the first writer of whose save finished after the call's socket had closed, so it was
-   * never handed to a Jarvis turn (T19). The host may record that on the stored press; it is evidence, not a retry or a dispatch, and
-   * is never awaited. A throw or a rejection goes to `onError`.
+   * Called once for a press this input was the first writer of that no Jarvis turn was dispatched for, or ever will be (T19). The host
+   * may record that on the stored press; it is evidence, not a retry or a dispatch, and is never awaited. A throw or a rejection goes
+   * to `onError`.
    */
   readonly onUndispatched?: (press: LiveTypedUndispatched) => void | Promise<void>;
   /** Validates and binds `windowsOrigin`, `windowsTabGrant` and `mailSelection` for a turn that will be saved. A string closes the socket (1008). */
@@ -418,9 +443,9 @@ export interface LiveTypedInputOptions {
   readonly answered?: LiveTypedLiveSide & {
     /**
      * The existing Jarvis turn for one saved message (`createLiveTypedAnswer` over `broker.askJarvis`). Called once per saved turn;
-     * `onDispatched` is called when the turn leaves the ask lane and starts. `hold` stores the answer (T13) and hands it to the live
-     * session: a `run` that has an answer calls it INSIDE the ask lane, before the lane is released (T15). One that never calls it
-     * still gets the answer stored, after the lane.
+     * `onDispatched` is called when the turn leaves the ask lane and starts, before anything reaches Jarvis (T19). `hold` stores the
+     * answer (T13) and hands it to the live session: a `run` that has an answer calls it INSIDE the ask lane, before the lane is
+     * released (T15). One that never calls it still gets the answer stored, after the lane.
      */
     readonly run: (request: LiveTypedAnswerRequest, onDispatched: () => void, hold: LiveTypedAnswerHold) => Promise<LiveTypedAnswer>;
     /**
@@ -431,6 +456,10 @@ export interface LiveTypedInputOptions {
     readonly store: (reply: LiveTypedStoredReply) => Promise<LiveTypedStoreResult>;
     /** `broker.appendContext` with `liveTypedReplyAloud`: it asks Live to say the answer (T12). Never "heard". */
     readonly speak: (content: string, eventId: string) => LiveContextOutcome;
+    /** Reads the picture a message named (T21). Never rejects. Only with it does `ready` carry `acceptsVisualFrame` and `visual` pass. */
+    readonly visual?: (turn: LiveTypedVisualTurn) => Promise<VisualContext>;
+    /** The last look at what `visual` resolved, at the handoff to the Jarvis turn. */
+    readonly confirmVisual?: (context: VisualContext, withheld?: boolean) => VisualContext;
   };
   /** Each transition of a stored answer's reply-aloud append and the provider-transcript evidence for it (T12). Never awaited; a throw goes to `onError`. */
   readonly onOutcome?: (outcome: LiveTypedOutcome) => void;
@@ -447,7 +476,10 @@ export interface LiveTypedInput {
    * The one thing it can add is `LiveTypedSpeechEvidence` for an append Foundry acknowledged. Never throws on an event it does not read.
    */
   providerEvent(event: Readonly<Record<string, unknown>>): void;
-  /** The Voice socket closed: no further frame is sent. Saves still in flight finish without a receipt. */
+  /**
+   * The Voice socket closed: no further frame is sent. Saves still in flight finish without a receipt. Call it only once the call's
+   * authority is gone, so that no turn still waiting can be dispatched: such a turn is named undispatched here (T19).
+   */
   closeSocket(): void;
   savedTurns(): readonly LiveTypedSavedTurn[];
   snapshot(): LiveTypedSnapshot;
@@ -462,8 +494,13 @@ const piece = (value: unknown): string =>
     inner !== null && typeof inner === 'object' && !Array.isArray(inner)
       ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
       : inner);
-// A retry naming another Windows origin or Mail selection than the first send is not that press (T20); one naming neither is.
-const retryChangesContext = (frame: Readonly<Record<string, unknown>>, known: { readonly origin?: string; readonly mail?: string }): boolean => {
+// A retry naming another Windows origin, Mail selection or picture than the first send is not that press (T20, T21); one naming
+// none is.
+const retryChangesContext = (
+  frame: Readonly<Record<string, unknown>>,
+  known: { readonly origin?: string; readonly mail?: string; readonly picture?: VoiceInputVisual },
+): boolean => {
+  if (frame.visual !== undefined && piece(frame.visual) !== piece(known.picture)) return true;
   if (frame.windowsOrigin !== undefined && piece(frame.windowsOrigin) !== known.origin) return true;
   if (frame.mailSelection === null) return known.mail !== undefined;
   return frame.mailSelection !== undefined && piece(frame.mailSelection) !== known.mail;
@@ -484,6 +521,8 @@ interface Turn {
   /** The Windows origin and Mail selection the first send named, canonical: a retry that names another is a conflict (T20). */
   readonly origin?: string;
   readonly mail?: string;
+  /** The picture the first send named (T21). */
+  readonly picture?: VoiceInputVisual;
   /** The live epoch and grant the turn was accepted under: a Send with neither is `not_ready`, so a turn always has both. */
   readonly epoch: number;
   readonly grantId: string;
@@ -517,6 +556,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
   // `joins` is allowed only when the host's store takes it (T17).
   const allowedKeys = new Set(KEYS[options.scope]);
   if (options.acceptsJoins === true) allowedKeys.add('joins');
+  if (answered?.visual) allowedKeys.add('visual');
   let socketOpen = true;
   let readySent = 0;
   let unreceipted = 0;
@@ -661,6 +701,14 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     ran.add(turn.messageId as string);
     let pending: Promise<LiveTypedAnswer>;
     try {
+      // The frame is short-lived and the ask lane may be busy, so it is read now, once, for this message only (T21).
+      const picture = turn.picture && answered.visual?.({
+        visual: turn.picture,
+        messageId: turn.messageId as string,
+        text: turn.text,
+        epoch: turn.epoch,
+        grantId: turn.grantId,
+      });
       pending = answered.run({
         clientMessageId: turn.clientMessageId,
         messageId: turn.messageId as string,
@@ -668,6 +716,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         jarvisSessionId: options.jarvisSessionId,
         epoch: turn.epoch,
         grantId: turn.grantId,
+        ...(picture ? { resolveVisual: () => picture, ...(answered.confirmVisual ? { confirmVisual: answered.confirmVisual } : {}) } : {}),
       }, () => {
         if (turn.reply === 'asked') turn.reply = 'running';
       }, text => store(turn, text));
@@ -676,6 +725,8 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     }
     pending.then(
       result => {
+        // Still `asked` means it was never dispatched, and a turn that ends like this never will be (T19).
+        if (result.status === 'abandoned' && turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
         // A `run` that did not call the hold still gets its answer stored, here and after the lane.
         if (result.status === 'text' && result.text.trim()) return turn.storing ? undefined : store(turn, result.text);
         if (result.status === 'timeout') {
@@ -685,6 +736,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         turn.reply = result.status === 'text' ? 'silent' : result.status;
       },
       (error: unknown) => {
+        if (turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
         turn.reply = 'failed';
         options.onError?.(error);
       },
@@ -693,8 +745,8 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
 
   const saved = (): Turn[] => [...turns.values()].filter(turn => turn.state === 'saved');
 
-  // Names a press that was saved after the call ended and so was never handed to a Jarvis turn (T19). Synchronous and never awaited: the
-  // host's callback cannot delay the save's continuation, and a failure of it is reported and changes nothing here.
+  // Names a press no Jarvis turn was dispatched for, or ever will be (T19). Synchronous and never awaited: the host's callback cannot
+  // delay the caller, and a failure of it is reported and changes nothing here.
   const reportUndispatched = (turn: Turn, messageId: string) => {
     if (!options.onUndispatched || unrun.has(messageId)) return;
     unrun.add(messageId);
@@ -734,7 +786,14 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     }
     turn.receipt = 'sent';
     send({ type: 'jarvis.voice.input_text.receipt', clientMessageId: turn.rawId, status: 'accepted', messageId }, turn.epoch, turn.grantId);
-    if (!existing) answer(turn);
+    if (existing) return;
+    // Saved while no call was live: asked now it would run unlisted, where Stop cannot reach it, so it is not asked and Dan is told.
+    if (answered && answered.epoch() === undefined) {
+      turn.reply = 'abandoned';
+      ran.add(messageId);
+      return unavailable(turn, 'timeout');
+    }
+    answer(turn);
   };
 
   const accept = (turn: Turn, context: LiveTypedContext) => {
@@ -784,6 +843,12 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         return reject(rawId, 'invalid');
       }
       const joins = named as string | undefined;
+      // The picture is this message's own: the handle must have been uploaded under its clientMessageId (T21).
+      const picture = frame.visual === undefined ? undefined : voiceInputVisualSchema.safeParse(frame.visual).data;
+      if (frame.visual !== undefined && picture?.turnId !== rawId) {
+        if (awaiting) return closeSession(1008, 'Invalid voice event');
+        return reject(rawId, 'invalid');
+      }
       const trimmed = text.trim();
       const hash = createHash('sha256').update(trimmed).digest('hex');
       if (known) {
@@ -812,13 +877,13 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
       if (epoch === undefined || grantId === undefined) return reject(rawId, 'not_ready');
       if (options.busy?.({ captureSuspended: frame.microphoneSuspended === true })) return reject(rawId, 'busy');
       if (turns.size >= bounds.maxTurns) return reject(rawId, 'unavailable');
-      const context: LiveTypedContext = {
+      const bindable: LiveTypedContext = {
         ...(frame.windowsOrigin !== undefined ? { windowsOrigin: frame.windowsOrigin as Readonly<Record<string, unknown>> } : {}),
         ...(frame.windowsTabGrant !== undefined ? { windowsTabGrant: frame.windowsTabGrant as string } : {}),
         ...(frame.mailSelection !== undefined ? { mailSelection: frame.mailSelection } : {}),
       };
-      if (Object.keys(context).length > 0) {
-        const refusal = options.bindContext?.(context);
+      if (Object.keys(bindable).length > 0) {
+        const refusal = options.bindContext?.(bindable);
         if (refusal !== undefined) return closeSession(1008, refusal);
       }
       accept({
@@ -829,6 +894,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         ...(joins !== undefined ? { joins } : {}),
         ...(frame.windowsOrigin !== undefined ? { origin: piece(frame.windowsOrigin) } : {}),
         ...(frame.mailSelection !== undefined && frame.mailSelection !== null ? { mail: piece(frame.mailSelection) } : {}),
+        ...(picture ? { picture } : {}),
         epoch,
         grantId,
         state: 'saving',
@@ -836,7 +902,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         reply: 'none',
         handoff: 'none',
         noReplyFrame: 'none',
-      }, context);
+      }, picture ? { ...bindable, visual: picture } : bindable);
     },
 
     lifecycle(event) {
@@ -851,6 +917,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
           maxChars: voiceInputTextMaxChars,
           interruptResponse: false,
           ...(options.acceptsMicrophoneSuspended ? { acceptsMicrophoneSuspended: true } : {}),
+          ...(answered.visual ? { acceptsVisualFrame: true } : {}),
         }, event.epoch, lastGrant);
         return;
       }
@@ -897,6 +964,10 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
 
     closeSocket() {
       socketOpen = false;
+      // Named now, not when the lane settles, so a History read after the drop does not take the press for one still to be answered.
+      for (const turn of turns.values()) {
+        if (turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
+      }
     },
 
     savedTurns() {
@@ -956,7 +1027,7 @@ export function createLiveTypedAnswer(options: {
     const settlement = await options.askJarvis({
       request: {
         tool: VOICE_TOOL_ASK_JARVIS,
-        callId: `typed_${request.messageId}`,
+        callId: typedCallId(request.messageId),
         turnId: request.clientMessageId,
         text: request.text,
         messageId: request.messageId,
@@ -967,6 +1038,8 @@ export function createLiveTypedAnswer(options: {
       signal: options.signal,
       isCurrent: options.isCurrent,
       dispatched: onDispatched,
+      ...(request.resolveVisual ? { resolveVisual: request.resolveVisual } : {}),
+      ...(request.confirmVisual ? { confirmVisual: request.confirmVisual } : {}),
     }, keep && (async held => {
       // The lane runs this after the answer and before it frees the lane, so a spoken follow-up behind this turn sees the stored answer.
       const answer = answerOf(held);
@@ -1008,14 +1081,188 @@ export function answeredFromTransport(options: {
     newEventId: options.newEventId,
     ...(options.bounds ? { bounds: options.bounds } : {}),
     run: (request, onDispatched, hold) => {
-      // The turn is asked in the call it was accepted for, and only there.
+      // Asked only under the grant it was accepted for. After a reconnect it is still asked, without a Windows origin and unspoken.
       const current = snapshot();
-      if (!current || current.view.grantId !== request.grantId || current.view.epoch !== request.epoch) {
+      if (!current || current.view.grantId !== request.grantId) {
         return Promise.resolve({ status: 'abandoned' as const });
       }
       return ask(request, onDispatched, hold);
     },
     store: options.store,
     speak: (content, eventId) => options.transport()?.appendContext(content, eventId) ?? 'unavailable',
+  };
+}
+
+/** The call id the transport lists a typed turn's lookup under. */
+export const typedCallId = (messageId: string): string => `typed_${messageId}`;
+
+interface TypedSend {
+  /** Absent without a verified Windows origin: the turn then only has to be cancellable. */
+  readonly origin?: WindowsTurnOrigin;
+  readonly expectedMotion?: StopMotion | null;
+  /** The grant and epoch the turn was accepted under, and its stored message, known once it is asked. */
+  call?: Pick<LiveTypedAnswerRequest, 'grantId' | 'epoch' | 'messageId'>;
+  /** Pending while Decision says whether the message is a stop. The turn's lookup waits for it before it is dispatched. */
+  decision?: Promise<string | undefined>;
+  /** The host's own reply, once a stop was all Dan asked. */
+  reply?: string;
+  /** Dan's Stop. */
+  cancelled?: true;
+}
+
+/**
+ * Binds a typed turn to the Windows workspace Dan typed it in. The origin and the running scroll are read when Send is accepted, from
+ * the host's verified call and never from the frame. The turn gets them only if, when its lookup runs, the call is still in the same
+ * epoch and the share has not been revoked; otherwise it gets no Windows origin at all, not a narrower one. Without an origin (an
+ * iPhone call, or no verified origin) it is only made cancellable.
+ *
+ * While a scroll runs on the shared tab, a typed stop goes to the Windows app at once, past a busy lookup, bound to that scroll. The
+ * turn joins the ask lane before Decision, so it is listed in Send order and Dan's Stop reaches it, and it is not dispatched before
+ * Decision has answered. Dan's Stop, a reconnect or a revoke during Decision sends nothing. A stop that was all Dan asked and was lost
+ * to a reconnect or a revoke is answered by the host; any other message goes on to Jarvis without a Windows origin.
+ */
+export function createLiveTypedWorkspace(options: {
+  /** The entry socket's authenticated request. Absent: no scroll is read and no targeted stop is sent. */
+  readonly request?: FastifyRequest | undefined;
+  readonly ownerId: string;
+  /** The call's signal. */
+  readonly signal: AbortSignal;
+  /** The origin a spoken ask of this call would carry now. */
+  readonly origin: () => WindowsTurnOrigin | undefined;
+  readonly isRevoked: (grant: string) => boolean;
+  /** Whether this grant and epoch are still the live call. */
+  readonly isCurrent: (grantId: string, epoch: number) => boolean;
+  /** The origin with this turn's Live name on it, as a spoken call's carries one, so Dan's Stop finds what the turn leaves moving. */
+  readonly named?: (origin: WindowsTurnOrigin, turn: Pick<LiveTypedAnswerRequest, 'grantId' | 'epoch' | 'messageId'>) => WindowsTurnOrigin;
+  /** The host carried out a typed stop that was all Dan asked, so the turn's lookup is over. */
+  readonly answeredByHost?: (messageId: string) => void;
+  readonly onError?: (error: unknown) => void;
+}): {
+  readonly persist: (inner: LiveTypedInputOptions['persist']) => LiveTypedInputOptions['persist'];
+  readonly answered: (inner: NonNullable<LiveTypedInputOptions['answered']>) => NonNullable<LiveTypedInputOptions['answered']>;
+  readonly executor: (inner: VoiceToolExecutor) => VoiceToolExecutor;
+  /** Dan's Live Stop, once the transport applied it: typed turns still saving, deciding or waiting are never dispatched. */
+  readonly stop: (target: Readonly<Record<string, unknown>>) => void;
+} {
+  const sends = new Map<string, TypedSend>();
+  const inCall = (send: TypedSend): boolean =>
+    !options.signal.aborted && send.call !== undefined && options.isCurrent(send.call.grantId, send.call.epoch);
+  const shareEnded = (send: TypedSend): boolean => send.origin?.grant !== undefined && options.isRevoked(send.origin.grant);
+  const mayStop = (send: TypedSend): boolean => !send.cancelled && inCall(send) && !shareEnded(send);
+  // Why a stop Decision chose could not be sent, when the turn lost the right to send it. Jarvis would have no tab to stop it on.
+  const lostStop = (send: TypedSend): string | undefined => {
+    if (send.cancelled || options.signal.aborted) return undefined;
+    if (shareEnded(send)) return 'Sharing that tab has ended, so nothing was stopped.';
+    return inCall(send) ? undefined : 'The call connection changed before the stop was sent, so nothing was stopped.';
+  };
+
+  // Resolves to the reply when the stop was all Dan asked, and to `undefined` when the message still belongs to Jarvis.
+  const stopAtSend = (turn: LiveTypedAnswerRequest, send: TypedSend, onDispatched: () => void): Promise<string | undefined> | undefined => {
+    const { request } = options;
+    const classifier = request?.server.reflexClassifier;
+    const { origin, expectedMotion } = send;
+    // Only a scroll known to be running at Send is stopped: with none, or none known, one found later is newer.
+    if (!request || !classifier || !origin?.tabId || !origin.grant || !expectedMotion || send.cancelled || options.signal.aborted) return undefined;
+    let whole = false;
+    return stopSharedScrollForTurn(request, classifier, {
+      text: turn.text,
+      origin,
+      turnId: turn.clientMessageId,
+      signal: options.signal,
+      expectedMotion,
+      stillWanted: () => mayStop(send),
+      onStopChosen: wholeRequest => { whole = wholeRequest; },
+      // A stop that was all Dan asked is now going to his PC, so this press is not one that never ran (T19).
+      timingHooks: { now: Date.now, onDispatchStart: () => { if (whole) onDispatched(); } },
+    }).then(
+      result => {
+        if (result.status === 'not_stopped') return whole ? lostStop(send) : undefined;
+        rememberFastPathAnswer(options.ownerId, 'voice', turn.jarvisSessionId, result.outcome.note);
+        return result.outcome.wholeRequest ? result.outcome.reply : undefined;
+      },
+      (error: unknown) => {
+        options.onError?.(error);
+        return undefined;
+      },
+    );
+  };
+
+  // What the turn is dispatched with, decided when its lookup runs; `null` when it is not dispatched at all.
+  const bind = (run: VoiceToolRun): VoiceToolRun | null | Promise<VoiceToolRun | null> => {
+    const send = run.request.typed ? sends.get(run.request.turnId) : undefined;
+    if (!send) return run;
+    const bound = (): VoiceToolRun | null => {
+      if (send.cancelled) return null;
+      const { origin, expectedMotion, call } = send;
+      if (!origin) return run;
+      const held = () => inCall(send) && !shareEnded(send);
+      // The message's picture goes with that Windows access: lost before the handoff, it is withheld.
+      const { confirmVisual } = run;
+      const seen = confirmVisual ? { ...run, confirmVisual: (context: VisualContext) => confirmVisual(context, !held()) } : run;
+      if (!held()) return seen;
+      // The call or its tab share can end after this check, while Jarvis is still preparing or running the turn.
+      const windowsOrigin = { ...(call ? options.named?.(origin, call) ?? origin : origin), held };
+      return { ...seen, request: { ...seen.request, windowsOrigin, ...(expectedMotion !== undefined ? { expectedMotion } : {}) } };
+    };
+    if (!send.decision) return bound();
+    const aborting = whenAborted(run.signal);
+    return Promise.race([send.decision, aborting.aborted]).finally(aborting.stop)
+      .then(() => (run.signal.aborted || send.reply !== undefined ? null : bound()));
+  };
+
+  return {
+    persist: inner => turn => {
+      const origin = options.origin();
+      const expectedMotion = origin && options.request ? scrollMotionAtCue(options.request, origin) : undefined;
+      sends.set(turn.clientMessageId, { ...(origin ? { origin } : {}), ...(expectedMotion !== undefined ? { expectedMotion } : {}) });
+      return inner(turn);
+    },
+    answered: inner => ({
+      ...inner,
+      run: (turn, onDispatched, hold) => {
+        const send = sends.get(turn.clientMessageId);
+        if (!send) return inner.run(turn, onDispatched, hold);
+        const forget = () => { if (sends.get(turn.clientMessageId) === send) sends.delete(turn.clientMessageId); };
+        if (send.cancelled) {
+          forget();
+          return Promise.resolve({ status: 'abandoned' as const });
+        }
+        send.call = { grantId: turn.grantId, epoch: turn.epoch, messageId: turn.messageId };
+        const stopping = stopAtSend(turn, send, onDispatched);
+        if (stopping) {
+          send.decision = stopping.then(reply => {
+            if (reply === undefined) return undefined;
+            send.reply = reply;
+            options.answeredByHost?.(turn.messageId);
+            return reply;
+          });
+        }
+        const asked = inner.run(turn, onDispatched, hold).finally(forget);
+        if (!send.decision) return asked;
+        const decided = send.decision.then(reply => (reply === undefined ? asked : { status: 'text' as const, text: reply }));
+        // Dan's Stop ends the wait at once, without Decision; the host's own reply outlives the lookup it closed.
+        const stopped = asked.then(result => (result.status === 'abandoned' && send.reply === undefined ? result : decided));
+        return Promise.race([decided, stopped]);
+      },
+    }),
+    executor: inner => ({
+      execute: run => {
+        const dispatch = (bound: VoiceToolRun | null): Promise<VoiceToolSettlement> =>
+          bound ? inner.execute(bound) : Promise.resolve({ kind: 'abandoned' });
+        const bound = bind(run);
+        return bound instanceof Promise ? bound.then(dispatch) : dispatch(bound);
+      },
+      // A typed request gets its Windows origin only after the lane, so its place is taken with the message's own.
+      arrive: run => {
+        const origin = run.request.typed ? sends.get(run.request.turnId)?.origin : undefined;
+        inner.arrive?.(origin ? { ...run, request: { ...run.request, windowsOrigin: origin } } : run);
+      },
+    }),
+    stop: target => {
+      for (const send of sends.values()) {
+        const named = target.kind === 'retained_work' && send.call !== undefined && target.callId === typedCallId(send.call.messageId);
+        if (target.kind === 'all_work' || named) send.cancelled = true;
+      }
+    },
   };
 }

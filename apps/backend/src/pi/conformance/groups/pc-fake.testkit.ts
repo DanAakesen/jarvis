@@ -76,13 +76,13 @@ const repoFiles = new Set(['jarvis\\README.md', 'jarvis\\apps\\backend\\package.
 /** A real 1x1 PNG: the capture validators check the PNG signature and the base64 round trip. */
 const onePixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
-/** A stable, valid UUID for a snapshot, so a case can name the snapshot a fresh snapshot call returns. */
-export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab', key: string): string {
+/** A stable, valid UUID for a snapshot or window, so a case can name what a fresh call returns. */
+export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab' | 'window', key: string): string {
   const hex = createHash('sha256').update(`${kind}:${key}`).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-const owner = 'conformance-pc-owner';
+const conformanceOwner = 'conformance-pc-owner';
 const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/gu, '');
 const asString = (value: unknown): string => {
   if (typeof value !== 'string') throw new Refused('not_allowed');
@@ -98,23 +98,32 @@ export class FakePc {
   clipboard = 'Meeting notes: call Anna at 10 about the invoice';
   readonly tabs: ChromeTab[] = initialTabs();
   readonly typed: string[] = [];
+  /** Ids of commands the backend told the PC to abandon. */
+  readonly cancelled: string[] = [];
   private readonly windows: string[] = [...running];
   private foreground = 0;
   private nextTab = 104;
   private close: (() => void) | undefined;
+  private readonly owner: string;
 
-  constructor(private readonly channel: DesktopPcChannel) {}
+  constructor(
+    private readonly channel: DesktopPcChannel,
+    private readonly identity: { readonly owner?: string; readonly client?: string } = {},
+  ) {
+    this.owner = identity.owner ?? conformanceOwner;
+  }
 
   get attached(): boolean { return this.close !== undefined; }
 
   /** Jarvis opens on Dan's PC: the app takes the PC host role on its event stream and says what it serves. */
   attach(): void {
     const session = randomUUID();
-    this.close = this.channel.connect(owner, session, (frame) => {
+    this.close = this.channel.connect(this.owner, session, (frame) => {
       if (frame.event === 'pc-command') this.receive(session, frame.data);
+      if (frame.event === 'pc-cancel') this.cancelled.push(frame.data.id);
       return true;
-    });
-    this.channel.updateStatus(owner, session, {
+    }, this.identity.client);
+    this.channel.updateStatus(this.owner, session, {
       controlPaused: false, wakeWord: false, capabilities: ['apps', 'media', 'clipboard', 'windows', 'chrome'],
     });
   }
@@ -130,7 +139,7 @@ export class FakePc {
   sync(down: ReadonlySet<string>): void {
     if (down.has('pc')) { this.detach(); return; }
     this.mode = down.has('pc-drops') ? 'drops' : down.has('pc-failing') ? 'failing' : down.has('pc-garbled') ? 'garbled'
-      : down.has('pc-inconsistent') ? 'inconsistent' : 'healthy';
+      : down.has('pc-inconsistent') ? 'inconsistent' : down.has('pc-silent') ? 'silent' : 'healthy';
     this.chromeOff = down.has('pc-chrome');
     if (!this.attached) this.attach();
   }
@@ -152,7 +161,7 @@ export class FakePc {
         reply = { type: 'error', error: error.code };
       }
     }
-    setImmediate(() => { this.channel.receipt(owner, session, message.id, reply); });
+    setImmediate(() => { this.channel.receipt(this.owner, session, message.id, reply); });
   }
 
   /** An answer the reply check accepts but that is not what was asked: another tab's snapshot, another action's acknowledgement. */
@@ -166,6 +175,12 @@ export class FakePc {
 
   private app(application: string): DesktopApp { return installed.find((entry) => entry.application === application)!; }
   private get front(): DesktopApp { return this.app(this.windows[this.foreground] ?? 'vscode'); }
+  /** A read that names a window is refused once that window is no longer in front. */
+  private observed(args: Args): DesktopApp {
+    const front = this.front;
+    if (args.windowId !== undefined && args.windowId !== snapshotIdFor('window', front.application)) throw new Refused('not_found');
+    return front;
+  }
   private bringToFront(application: string): void {
     if (!this.windows.includes(application)) this.windows.push(application);
     this.foreground = this.windows.indexOf(application);
@@ -180,24 +195,25 @@ export class FakePc {
       case 'media': return { controlled: true, action: args.action };
       case 'open_folder': {
         if (!repoFolders.has(asString(args.relativePath))) throw new Refused('not_found');
-        this.bringToFront('explorer');
-        return { opened: true };
+        this.bringToFront('vscode');
+        return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
       case 'open_file': {
         if (!repoFiles.has(asString(args.relativePath))) throw new Refused('not_found');
         this.bringToFront('vscode');
-        return { opened: true };
+        return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
-      case 'active_window': return { title: this.front.title };
+      case 'active_window': return { title: this.front.title, windowId: snapshotIdFor('window', this.front.application) };
       case 'focus_window': {
-        const wanted = asString(args.title);
-        const match = this.windows.find((application) => this.app(application).title === wanted);
+        const match = this.windows.find((application) => args.windowId === undefined
+          ? this.app(application).title === asString(args.title)
+          : snapshotIdFor('window', application) === args.windowId);
         if (!match) throw new Refused('not_found');
         this.bringToFront(match);
-        return { activated: true };
+        return { activated: true, windowId: snapshotIdFor('window', match) };
       }
       case 'uia_snapshot': {
-        const front = this.front;
+        const front = this.observed(args);
         return {
           snapshotId: snapshotIdFor('uia', front.application), application: front.application,
           elements: front.controls.map(([role, name], index) => ({ index, role, name })),
@@ -205,7 +221,7 @@ export class FakePc {
       }
       case 'uia_act': return this.uiaAct(args);
       case 'window_capture': {
-        const front = this.front;
+        const front = this.observed(args);
         return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png: onePixelPng };
       }
       case 'click_point': return { acted: true, action: 'click' };
@@ -224,7 +240,7 @@ export class FakePc {
     if (candidates.length > 1) return { opened: false, candidates: candidates.map((entry) => entry.display) };
     const app = candidates[0]!;
     this.bringToFront(app.application);
-    return { opened: true, app: app.display };
+    return { opened: true, app: app.display, windowId: snapshotIdFor('window', app.application) };
   }
 
   private closeApp(wanted: string): Result {

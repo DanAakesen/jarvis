@@ -49,6 +49,8 @@ const REQUESTED_OR_QUEUED_STATUSES: ReadonlySet<string> = new Set([
   'requested', 'queued', 'pending', 'dispatched', 'rerun_requested', 'accepted', 'running', 'building', 'pausing',
   // A Voice correction the provider answered: it was handed over, and that does not say the answer used it.
   'delivered',
+  // A spoken control request passed to PI because one control action could not do it.
+  'handed_to_pi',
   // Live's own close of an orphaned session that Foundry has not confirmed yet: asked for, not known to be over.
   'closing',
 ]);

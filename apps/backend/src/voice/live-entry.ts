@@ -27,9 +27,12 @@ import {
   type LiveStopLinkFactory,
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import {
   answeredFromTransport,
   createLiveTypedInput,
+  createLiveTypedWorkspace,
+  typedCallId,
   type LiveTypedContext,
   type LiveTypedInput,
   type LiveTypedSave,
@@ -38,6 +41,7 @@ import {
   type LiveTypedTurn,
   type LiveTypedUndispatched,
 } from './live-typed-input.js';
+import { createLiveTypedVisuals, type LiveTypedVisuals } from './live-typed-visual.js';
 import {
   createLiveTransport,
   LIVE_PROGRESS_EVENT_PREFIX,
@@ -46,6 +50,7 @@ import {
   type LiveCallGrant,
   type LiveClock,
   type LiveConnectResult,
+  type LiveControlResult,
   type LiveGrantedToolCall,
   type LiveLifecycleEvent,
   type LiveOrphanOutcome,
@@ -97,7 +102,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
  * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
  * to `persist`) and BEFORE any model or tool effect, and only a `stored` result may dispatch. The press hashes the context both
- * transports share (`voicePressContext`: the Windows origin and Mail selection exactly as sent, never a grant, call or epoch), and
+ * transports share (`voicePressContext`: the Windows origin and Mail selection, and a typed Send's picture handle, exactly as sent,
+ * never a grant, call or epoch), and
  * the broker's `bindContext` still revalidates the current tab grant on every frame. A `saved` result (the same press, same
  * conversation) proves STORAGE only: it is acknowledged with `existing: true` and the message it saved, nothing is dispatched,
  * pinned or voiced for it, and it is never read as acceptance, dispatch, completion, speech or permission to replay. A definitive
@@ -112,14 +118,15 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * (`saveTypedAnswer`, inside the broker's ask lane) before it is voiced; an answer that already exists is kept in History and is
  * not voiced again, because storage cannot say whether it was heard.
  *
- * A saved press that never ran. If the call ends while the save is still in flight (hangup, End or a lost socket), the typed input
- * never hands the saved press to the model, and it names that press once through `onUndispatched`: only its first writer, only after the
- * socket had closed, never for a `saved`, refused, rejected or run press. The entry then records it through the shared store
- * (`markVoicePressUndispatched`, evidence only), so History can say the message was stored and never sent instead of leaving it as an
- * unanswered message. The record never blocks or delays the call's end, retries nothing and starts nothing; a refused or failed record
- * stays logged and the press stays unknown. A press whose send was attempted, whose receipt was lost or that no mark covers is unknown,
- * never "sent". A press recorded this way that the client sends again is `saved`: it is acknowledged and never run. `acceptsJoins` is
- * left off, so a correction (`joins`) is `invalid` with nothing stored until a Live consumer can take it into running work.
+ * A saved press that never ran. If the call ends while the save is still in flight or the saved turn still waits to be dispatched
+ * (hangup, End or a lost socket), or the turn is abandoned before dispatch, the press never reaches the model, and the typed input
+ * names it once through `onUndispatched`: only its first writer, never for a `saved`, refused or dispatched press. The entry then
+ * records it through the shared store (`markVoicePressUndispatched`, evidence only), so History can say the message was stored and
+ * never sent instead of leaving it as an unanswered message. The record never blocks or delays the call's end, retries nothing and
+ * starts nothing; a refused or failed record stays logged and the press stays unknown. A press that was dispatched or that no mark
+ * covers (an uncertain save, a crash) is unknown, never "sent". A press recorded this way that the client sends again is `saved`: it
+ * is acknowledged and never run. `acceptsJoins` is left off, so a correction (`joins`) is `invalid` with nothing stored until a Live
+ * consumer can take it into running work.
  *
  * The stop Dan had in view. When a typed frame arrives (before any await of its own save) the entry takes the opaque
  * `WorkContext.acceptRequest` view for it, and binds it with `noteRequest(owner, message.id, view)` only for the attempt whose
@@ -141,7 +148,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * client sends is read as a stamp. The stamp is not a stop: Dan's tap-stop of the motion, cancelling a call that has not returned
  * (`jarvis.live.stop`, which is the broker's own and is never sent to Realtime) and stopping unrelated work are different things, and
  * only the device's own accepted receipt says the motion stopped. A stop that was refused, cancelled, late or cut off by a
- * disconnect reports nothing. Nothing in the entry initiates a device stop: the host has no caller of `stops.stop` yet.
+ * disconnect reports nothing. Dan's `jarvis.live.stop` (all work, one delegation or one retained call) also asks the link to stop
+ * the motion those calls are still moving, after the broker has cancelled what was running; the receipt remains the only proof.
  *
  * Returning after a lost socket. A call is one socket's grant; the conversation it was in is not. A socket that closes without an End,
  * after the client has learned the conversation id (the `ready` it sent, or the id a return offer named), ends only that call: its grant,
@@ -192,9 +200,20 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * the same context or say nothing, never change or add one. The bound origin reaches the join owner as `bindContext.windowsOrigin()`
  * (the trial puts it on Dan's spoken words, where `resolveOwnerWords` stamps the call's name on it); a grant that has been revoked since
  * is left off it, and the grant is revoked when the call ends however it ends, as a Realtime connection's close does. The iPhone origin
- * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection and later
- * tab or selection changes (they go stale in a long call and need a revisioned update frame), screenshots, UI navigation and draft
- * context, and any origin for a typed press (a typed lookup has no `delegationId`, so the Windows app cannot confirm a stamp for it).
+ * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection, screenshots,
+ * UI navigation and draft context. A typed press gets the same verified origin, read at Send and dropped whole if the share is revoked or the epoch is
+ * replaced before its turn runs (`createLiveTypedWorkspace`). Its motions are named `typed_<messageId>` in the epoch it was sent
+ * on, so a device receipt joins its lookup and Dan's Live Stop reaches them; the Windows app is sent no frame to confirm, as it
+ * never had a typed lookup.
+ *
+ * Where Dan goes during the call. `jarvis.live.windows.context {revision, windowsOrigin}` on the entry socket moves the bound origin to
+ * the surface and tab Dan is on now (advertised by `windowsContextUpdates: true`; a host without it ends the entry as `invalid`, so a
+ * client sends it only after seeing that). It takes the same origin shape, never a grant, a selection or a shared tab: it can neither add
+ * nor move authority. `revision` is a positive safe integer; only a newer one applies. It is verified like the first offer and must name
+ * the same app runtime that started the call, or the call has NO origin until a later update verifies (a command then says the app could not
+ * be identified; it never lands where Dan no longer is). The shared tab's grant travels only when Dan is on that very tab. The host answers
+ * `jarvis.live.windows.context.result {revision, applied}`. A spoken request keeps the place Dan was at when his words first arrived, so
+ * a tab change during or after his sentence never retargets it.
  *
  * The Home briefing Dan discusses. The FIRST offer of either scope may carry `homeBriefingRef {id, revision}`, the shared ref (`homeBriefingRefSchema`)
  * of the one Home card he opened Live from. The entry frame says `homeBriefingVersion: 1` (the Realtime ready frame's word) only when the host can read Home
@@ -226,8 +245,26 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * never an instruction, W4a) is disabled: this host does not set it, because it has no proven production caller and nothing here
  * handles a refused write, so a refusal would be lost without a trace.
  * What the model perceives in the video, and whether it acts on it, are Foundry's and cannot be observed here: the backend never
- * receives a frame, and an `ask_jarvis` call with no spoken request stays `uncorrelated` ("please repeat"), never a stop, whatever is
- * shared. The shared-view tool `report_observation` needs no spoken words, and a call it makes still carries no authority.
+ * receives a frame from the media track, and an `ask_jarvis` call with no spoken request stays `uncorrelated` ("please repeat"), never a
+ * stop, whatever is shared. The shared-view tool `report_observation` needs no spoken words, and a call it makes still carries no authority.
+ * A typed Send is Jarvis's alone to answer, so its client may name the picture it shows at Send (`input_text.visual`): a `/screen/frames`
+ * handle that is captioned once for that message, while the same share runs, and handed to the turn as text (live-typed-visual.ts, only when
+ * the host has `vision`). Nothing is captured or kept without that Send.
+ *
+ * Ending a share in mid-call. `jarvis.live.windows.unshare {requestId?}` on the entry socket (the owner's authenticated session; it is
+ * not a control, so it names no grant or epoch and is never ignored as stale) revokes the ONE shared tab the host verified for this
+ * call, on the app's own channel (`LiveWindowsOriginPort.revoke`): reads and actions waiting under it stop as "sharing ended", a later
+ * request that still carries it is refused, and the next spoken ask carries the origin without the grant (`windowsOriginNow`). The
+ * host answers `jarvis.live.windows.unshared {requestId?, status}`: `ended` (the share is revoked, confirmed on the channel before the
+ * word is sent) or `none` (the call carries no shared tab: never shared, origin only, already ended, or no offer yet). Both mean there
+ * is no tab grant on this call from now on, and it never echoes the grant. A port that does not confirm the revocation fails the call
+ * (`failed`, the grant ends with it); success is never reported unverified. It only ever ends a share: it never adds, changes or
+ * revives one, a reconnect that repeats the first offer's context keeps the share ended, and a new share is a new call (a return to the
+ * conversation included) with a fresh grant. A typed press still waiting under the ended share runs with no Windows origin, and one
+ * sent afterwards gets the origin without the grant, so neither a muted nor a typed turn can use it. The frame is for the Windows
+ * scope only and is advertised by `windowsUnshare: true` on the entry
+ * frame; an older host ends the entry as `invalid` for it, so a client sends it, and offers a `windowsTabGrant`, only after seeing
+ * that flag.
  *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before
@@ -285,12 +322,12 @@ export interface LiveEntryBindContext {
   /** The authenticated request of the socket that opened this call, for a join whose tools act for that owner session. Absent on a host built without one. */
   readonly request?: FastifyRequest | undefined;
   /**
-   * The Windows origin the host verified for this call's first offer (a Windows scope that named a running Windows app of this owner,
-   * and optionally its shared tab), read again at each spoken request: a tab grant revoked since is dropped from it, the origin is
-   * never rebuilt from a later frame. Undefined for a call that named none, so a request is then `windowsScopeUnbound`. It is for
-   * SPOKEN requests only; a typed turn never carries it (`bindContext` refuses typed context).
+   * Where Dan is for this Windows call: the origin the host verified for its first offer, moved by each verified
+   * `jarvis.live.windows.context` update (undefined after an update that did not verify). It is read again at each use; `at` reads it as
+   * it was at an earlier moment, such as when Dan's words began. The shared tab's grant is on it only on that very tab and is dropped once
+   * revoked. Undefined for a call that named none, so a request is then `windowsScopeUnbound`. A typed turn gets it from the host at Send, never from its frame.
    */
-  readonly windowsOrigin?: () => WindowsTurnOrigin | undefined;
+  readonly windowsOrigin?: (at?: WindowsTurnOrigin) => WindowsTurnOrigin | undefined;
   /** Whether Dan is sharing this source right now (camera or screen), read from the transport's own record and never from a frame. False before the transport exists. */
   readonly sharing: (source: LiveShareSource) => boolean;
   /**
@@ -329,8 +366,11 @@ export interface LiveWindowsOriginPort {
 export interface LiveEntryHostOptions {
   /** Provider ports. Loopback only unless the host that built them opted out; this module never builds them. */
   readonly ports: LiveFoundryTrialPorts;
-  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. Read once per call. */
-  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
+  /**
+   * Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. `windows` says the first offer named a
+   * Windows origin this host verified. It may read a saved setting first. Read once per call.
+   */
+  readonly sessionConfig: (grant: LiveCallGrant, call: { readonly windows: boolean; readonly origin?: WindowsTurnOrigin }) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
   /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
   readonly bindContext?: (context: LiveTypedContext) => string | undefined;
@@ -352,6 +392,11 @@ export interface LiveEntryHostOptions {
   readonly bounds?: LiveBounds;
   /** `answered` (default): saved text becomes one `ask_jarvis` turn on the broker's lane. `unsupported`: no typed input; it is never announced. */
   readonly typed?: 'answered' | 'unsupported';
+  /**
+   * Reads the picture a typed Send names (`input_text.visual`, live-typed-visual.ts): the app's `/screen/frames` captioner that Chat and
+   * Voice use. Absent: typed input never advertises or accepts a picture.
+   */
+  readonly vision?: VoiceFrameCaptioner;
   readonly newId?: () => string;
   /**
    * Records each call's provider-reported seconds and closure once per provider session, so the Usage report can show them next to
@@ -441,7 +486,9 @@ const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
 };
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const TYPED = 'jarvis.voice.input_text';
-
+const UNSHARE = 'jarvis.live.windows.unshare';
+const CONTEXT = 'jarvis.live.windows.context';
+const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const hasOnlyKeys = (frame: Readonly<Record<string, unknown>>, allowed: readonly string[]) =>
   Object.keys(frame).every(key => allowed.includes(key));
 
@@ -621,6 +668,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // The Live usage hook for this call's grant. Its writes outlive the call (a close receipt and an orphan close arrive after it).
     let usageRecorder: ReturnType<typeof createLiveUsageRecorder> | undefined;
     let typed: LiveTypedInput | undefined;
+    // The pictures this grant's typed Sends name, and which share each belongs to.
+    let visuals: LiveTypedVisuals | undefined;
     let grant: LiveCallGrant | undefined;
     let conversation: Promise<string> | undefined;
     let teardown: Promise<void> = Promise.resolve();
@@ -645,9 +694,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let handedOver = false;
     const ownerKey = ownerObjectId.toLowerCase();
     let stops: LiveGrantStops | undefined;
+    // Cancels the typed turns still unfinished when Dan's Live Stop applies (`createLiveTypedWorkspace`).
+    let stopTyped: ReturnType<typeof createLiveTypedWorkspace>['stop'] | undefined;
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
-    // offer can only repeat them. Set once, when the grant is minted; no later frame rebinds it, and the client's words are never a stamp.
+    // offer can only repeat them. Set once, when the grant is minted; no later offer rebinds it, and the client's words are never a stamp.
     let windowsContext: VerifiedOfferContext | undefined;
+    // Where the latest context update says Dan is; its origin is undefined when that update did not verify.
+    let here: { readonly origin: WindowsTurnOrigin | undefined } | undefined;
+    let contextRevision = 0;
+    // The shared-tab grants the host verified for this entry's offers (one, or more when an offer was refused after it checked out), kept
+    // only so `unshare` can end them. Never a client's word and never sent back.
+    const sharedTabs = new Set<string>();
     let openingContext: string | undefined;
     // The Home briefing this call's first offer named, by the offer's own words, so a reconnect offer can only repeat them. It is only
     // a record of what was named: nothing is bound from it after the call begins, and `begin` has already found it current.
@@ -669,21 +726,21 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // Windows scope and an origin built for THIS owner carry it, and every call that has such an origin does: Live cannot tell which
     // tool moves a device, and an unstamped call can never be confirmed. Anything already on the origin is overwritten or, where
     // this call may not carry one, removed: a name never comes from a client, and the transport accepts only this grant, epoch and call.
+    const namedOrigin = (origin: WindowsTurnOrigin, name: ReturnType<typeof liveWorkName>): WindowsTurnOrigin => {
+      const unnamed = { ...origin };
+      delete unnamed.liveWork;
+      const trusted = scope === 'windows' && typeof origin.ownerId === 'string' && origin.ownerId.toLowerCase() === ownerKey;
+      return trusted ? { ...unnamed, liveWork: name } : unnamed;
+    };
     const stampLiveWork = (call: LiveGrantedToolCall, owner: LiveOwnerWordsResult): LiveOwnerWordsResult => {
       if (owner.kind !== 'final') return owner;
       const origin = owner.words.windowsOrigin;
       if (origin === undefined) return owner;
-      const unnamed = { ...origin };
-      delete unnamed.liveWork;
-      const trusted = scope === 'windows' && typeof origin.ownerId === 'string' && origin.ownerId.toLowerCase() === ownerKey;
-      return {
-        kind: 'final',
-        words: { ...owner.words, windowsOrigin: trusted ? { ...unnamed, liveWork: liveWorkName(call) } : unnamed },
-      };
+      return { kind: 'final', words: { ...owner.words, windowsOrigin: namedOrigin(origin, liveWorkName(call)) } };
     };
 
-    // What a press means besides its words, in the one shape both transports hash (`voicePressContext`): the Windows origin and the
-    // Mail selection exactly as the client sent them. The tab grant is a per-connection authorization that `bindContext` revalidates
+    // What a press means besides its words, in the one shape both transports hash (`voicePressContext`): the Windows origin, the Mail
+    // selection and the picture handle exactly as the client sent them. The tab grant is a per-connection authorization that `bindContext` revalidates
     // on every frame, so it is neither part of the press nor of its hash (neither are grant, call or epoch). A context the host's
     // `bindContext` let through but that is not that shape is `malformed`, never silently dropped from the press's identity.
     const pressContext = (context: LiveTypedContext): VoicePressContext | undefined | 'malformed' => {
@@ -701,6 +758,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return voicePressContext({
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(mailSelection ? { mailSelection } : {}),
+        ...(context.visual ? { visual: context.visual } : {}),
       });
     };
 
@@ -745,7 +803,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return { refused: result.status === 'conflict' ? 'conflict' : 'unavailable' };
     };
 
-    // The typed input names a press it saved after the call had ended, so no Jarvis turn was ever handed over. The store records that as
+    // The typed input names a saved press no Jarvis turn was dispatched for, or ever will be (its T19). The store records that as
     // evidence on Dan's own message and does nothing else: no retry, no dispatch, no new press. Nothing waits for it, as nothing waits for
     // the press's own save, and a refusal (no press, already answered, no store) or a failure only leaves the press unknown.
     const markUndispatched = (press: LiveTypedUndispatched): Promise<void> =>
@@ -956,6 +1014,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const lifecycle = (event: LiveLifecycleEvent) => {
       logEpoch(event);
       if (finished) return;
+      // Recorded at once, never held: a typed Send checks its picture against the share running now.
+      visuals?.lifecycle(event);
       // Only these two end the whole call at once. Every other end of an epoch leaves it open for a new offer.
       if (event.kind === 'ended' && (event.reason === 'hangup' || event.reason === 'content')) {
         const reason = event.reason;
@@ -1057,12 +1117,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       hold(() => { send({ type: 'jarvis.voice.home_briefing', status }); });
     };
 
-    // The origin a spoken request carries: the one verified at the offer, minus a shared-tab grant that has been revoked since (the
-    // Windows app ended the share, or the call that carried it ended). It is never rebuilt from a frame and never gains a grant.
-    const windowsOriginNow = (): WindowsTurnOrigin | undefined => {
+    // The origin a spoken request carries: where Dan was `at` (his words), or is now. The first offer's shared-tab grant goes only with
+    // that tab, and not once revoked (the Windows app ended the share, or the call that carried it ended). No update adds one. A share
+    // that ended after Dan spoke leaves that request no Windows access, never the access an unshared request has.
+    const windowsOriginNow = (at?: WindowsTurnOrigin): WindowsTurnOrigin | undefined => {
       const bound = windowsContext?.origin;
-      if (!bound?.grant || !options.windowsOrigin?.isRevoked(bound.grant)) return bound;
-      return { clientId: bound.clientId, ownerId: bound.ownerId, surface: bound.surface, ...(bound.tabId ? { tabId: bound.tabId } : {}) };
+      const place = at ?? (here ? here.origin : bound);
+      if (!bound || !place) return undefined;
+      const grant = bound.grant !== undefined && place.surface === 'browser' && place.tabId === bound.tabId && !options.windowsOrigin?.isRevoked(bound.grant)
+        ? bound.grant : undefined;
+      const ended = at?.grant !== undefined && options.windowsOrigin?.isRevoked(at.grant) === true;
+      return { clientId: place.clientId, ownerId: place.ownerId, surface: place.surface, ...(place.tabId ? { tabId: place.tabId } : {}), ...(grant ? { grant } : {}), ...(ended ? { held: () => false } : {}) };
     };
 
     // Whether `wanted` is a conversation this very owner, on this device kind and owner session, may return to: the one a lost socket
@@ -1214,22 +1279,55 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             },
           }, signal),
         };
+        // The Jarvis turn for a saved typed message, on the transport's one ask lane. A message a `saved` press found already stored
+        // belongs to an earlier dispatch: the broker acknowledges it as existing and never runs it here a second time.
+        const answeredTurn = answeredFromTransport({
+          transport: () => transport,
+          signal: abort.signal,
+          isCurrent: () => !finished,
+          newEventId: newId,
+          store: storeAnswer,
+        });
+        // A typed turn reaches the Windows workspace verified for this call, never one that has been revoked before it runs.
+        const typedWorkspace = createLiveTypedWorkspace({
+          request: connection.request,
+          ownerId: ownerObjectId,
+          signal: abort.signal,
+          origin: windowsOriginNow,
+          isRevoked: grant => options.windowsOrigin?.isRevoked(grant) === true,
+          isCurrent: (grantId, epoch) => answeredTurn.grantId() === grantId && answeredTurn.epoch() === epoch,
+          named: (origin, { grantId, epoch, messageId }) =>
+            namedOrigin(origin, liveWorkName({ grantId, epoch, identity: { callId: typedCallId(messageId) } })),
+          answeredByHost: messageId => { created.answerLookup(typedCallId(messageId)); },
+          onError: error => { log.warn({ where: 'typed_stop', failure: safeFailure(error) }, 'voice.live_entry.error'); },
+        });
+        stopTyped = typedWorkspace.stop;
+        // Like a typed turn, spoken words act on Windows only while the connection that heard them, and any share they carried, are held.
+        const holdSpoken = (call: LiveGrantedToolCall, owner: LiveOwnerWordsResult): LiveOwnerWordsResult => {
+          const stamped = stampLiveWork(call, owner);
+          if (stamped.kind !== 'final' || stamped.words.windowsOrigin === undefined) return stamped;
+          const origin = stamped.words.windowsOrigin;
+          const held = () => origin.held?.() !== false && !abort.signal.aborted && answeredTurn.grantId() === call.grantId &&
+            answeredTurn.epoch() === call.epoch && !(origin.grant !== undefined && options.windowsOrigin?.isRevoked(origin.grant) === true);
+          return { kind: 'final', words: { ...stamped.words, windowsOrigin: { ...origin, held } } };
+        };
         // Read once per call: a reconnect keeps what the call started with, and a saved change reaches the next call.
         let callSession: ReturnType<LiveEntryHostOptions['sessionConfig']> | undefined;
         const created: LiveTransport = createLiveTransport({
           ...transportBindings,
+          executor: typedWorkspace.executor(transportBindings.executor),
           ...(bindings.stopRunningWork ? { stopRunningWork: guardTypedStop(bindings.stopRunningWork) } : {}),
           // The host's trusted words, with this call's name on the Windows origin when (and only when) this grant may stamp it.
           resolveOwnerWords: (call, signal) => {
             const resolved = bindings.resolveOwnerWords(call, signal);
-            return isPromise(resolved) ? resolved.then(owner => stampLiveWork(call, owner)) : stampLiveWork(call, resolved);
+            return isPromise(resolved) ? resolved.then(owner => holdSpoken(call, owner)) : holdSpoken(call, resolved);
           },
           grant: minted,
           session: options.ports.session,
           sideband,
           clock,
           bounds,
-          sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant),
+          sessionConfig: callGrant => callSession ??= options.sessionConfig(callGrant, { windows: windowsContext !== undefined, ...(windowsContext ? { origin: windowsContext.origin } : {}) }),
           client: frame => { hold(() => { send(frame); }); },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
           onLifecycle: event => {
@@ -1257,6 +1355,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           onError: (error, where) => { log.warn({ where, failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });
         transport = created;
+        if (options.vision?.openShare && typedMode === 'answered') {
+          visuals = createLiveTypedVisuals({
+            captioner: options.vision,
+            ownerObjectId,
+            sessionId: jarvisSessionId,
+            grantId: minted.grantId,
+            snapshot: () => transport?.snapshot(),
+            signal: abort.signal,
+            announce: frame => { hold(() => { send({ ...frame }); }); },
+            record: (messageId, visualContext) => store.setVisualContext?.({ sessionId: jarvisSessionId, messageId, visualContext }),
+            log: (outcome, captionMs) => { log.info({ outcome, ...(captionMs !== undefined ? { captionMs } : {}) }, 'voice.live_entry.typed_picture'); },
+            onError: error => { log.warn({ where: 'typed_picture', failure: safeFailure(error) }, 'voice.live_entry.error'); },
+          });
+        }
         // ONE stop binding for this grant, before the first connect so no receipt can arrive earlier. It lives until the grant ends
         // (`finish`); a reconnect of the same grant keeps it. A receipt reaches only this transport.
         if (options.stopLink) {
@@ -1267,24 +1379,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             onError: error => { log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error'); },
           });
         }
-        // The Jarvis turn for a saved typed message, on the transport's one ask lane. A message a `saved` press found already stored
-        // belongs to an earlier dispatch: the broker acknowledges it as existing and never runs it here a second time.
-        const answeredTurn = answeredFromTransport({
-          transport: () => transport,
-          signal: abort.signal,
-          isCurrent: () => !finished,
-          newEventId: newId,
-          store: storeAnswer,
-        });
         // The same turn, recorded for the one thing the broker's stop cannot tell the join: which turn it was, for which grant and epoch.
         // A record is made only for an id with no open record, so a reused id never replaces the turn Dan's stop must still reach, and it
         // is dropped when its run settles. The broker settles a stopped lookup after it has called `stopRunningWork`, so a stop finds it.
         const answered: typeof answeredTurn = {
           ...answeredTurn,
+          ...(visuals ? { visual: visuals.resolve, confirmVisual: visuals.confirm } : {}),
           run: (request, onDispatched, hold) => {
             const callId = `${TYPED_CALL_PREFIX}${request.messageId}`;
             if (typedTurns.has(callId)) return answeredTurn.run(request, onDispatched, hold);
-            const turn: TypedTurn = { grantId: request.grantId, epoch: request.epoch, dispatched: false, cancelled: false };
+            // The broker lists the lookup under the epoch live when it is asked, which a reconnect since Send has moved on.
+            const turn: TypedTurn = { grantId: request.grantId, epoch: answeredTurn.epoch() ?? request.epoch, dispatched: false, cancelled: false };
             typedTurns.set(callId, turn);
             return answeredTurn.run(request, () => { turn.dispatched = true; onDispatched(); }, hold).finally(() => {
               if (typedTurns.get(callId) === turn) typedTurns.delete(callId);
@@ -1294,7 +1399,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         typed = createLiveTypedInput({
           scope,
           jarvisSessionId,
-          persist: persistTurn,
+          persist: typedWorkspace.persist(persistTurn),
           onUndispatched: markUndispatched,
           send: (frame, binding) => {
             // The binding is the host's scoping and never leaves the server; a frame another call owns is not this socket's to send.
@@ -1303,7 +1408,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           },
           close: (code, reason) => { finish('typed', { code, reason }); },
           bindContext: options.bindContext ?? refuseWindowsContext,
-          ...(typedMode === 'answered' ? { answered } : {}),
+          ...(typedMode === 'answered' ? { answered: typedWorkspace.answered(answered) } : {}),
           // What happened to a stored answer's reply-aloud append, and what the provider's transcript showed after it: fixed words and the
           // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
           onOutcome: outcome => {
@@ -1410,7 +1515,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         }
         const tabGrant = origin.grant;
         // A shared tab lasts as long as the call that carried it, however the call ends: the same rule as a Realtime connection's close.
-        if (tabGrant) abort.signal.addEventListener('abort', () => { port.revoke(tabGrant); }, { once: true });
+        if (tabGrant) {
+          abort.signal.addEventListener('abort', () => { port.revoke(tabGrant); }, { once: true });
+          sharedTabs.add(tabGrant);
+        }
         verified = { origin, key: named.key };
       }
       opening = true;
@@ -1419,6 +1527,25 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       openingContext = named?.key;
       openingBriefing = card?.key;
       void begin(sdp, wanted, verified, video, card && homePort ? { briefing: card, port: homePort } : undefined);
+    };
+
+    // Dan's stop also ends the device motion this grant's calls are still moving, a finished call's included: stopping only the call
+    // would leave the page scrolling. Only the app's receipt says it stopped; a refusal (nothing moving, busy tab) claims nothing.
+    const stopDeviceMotion = (frame: Readonly<Record<string, unknown>>) => {
+      const target = frame.target !== null && typeof frame.target === 'object' ? frame.target as Readonly<Record<string, unknown>> : undefined;
+      if (!stops || !transport || target === undefined || target.kind === 'speech') return;
+      const bound = stops;
+      const ledger = transport.snapshot().ledger;
+      const signal = new AbortController().signal;
+      const calls = () => target.kind === 'retained_work'
+        ? [{ epoch: target.epoch as number, callId: target.callId as string }]
+        : ledger.filter(entry => entry.delegationId === target.delegationId && entry.mayMoveDevice === true);
+      const sent = target.kind === 'all_work'
+        ? [bound.stopAll(ownerObjectId, signal)]
+        : calls().map(call => bound.stop(ownerObjectId, call, signal));
+      for (const stop of sent) {
+        stop.catch((error: unknown) => { log.info({ failure: safeFailure(error) }, 'voice.live_entry.device_stop_not_sent'); });
+      }
     };
 
     const control = (frame: Readonly<Record<string, unknown>>) => {
@@ -1434,13 +1561,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
       immediate = true;
       hangingUp = frame.type === 'jarvis.live.hangup';
+      let outcome: LiveControlResult | undefined;
       try {
-        transport.fromClient(frame);
+        outcome = transport.fromClient(frame);
       } catch (error) {
         fail(error);
       } finally {
         immediate = false;
         hangingUp = false;
+      }
+      // After the broker: it has just cancelled what was still running on the tab, so the stop is not refused as busy.
+      if (frame.type === 'jarvis.live.stop' && outcome && outcome.status !== 'rejected' && !outcome.duplicate) {
+        const target = frame.target !== null && typeof frame.target === 'object' ? frame.target as Readonly<Record<string, unknown>> : undefined;
+        if (target) stopTyped?.(target);
+        stopDeviceMotion(frame);
       }
       // A hangup or content close ends the call after its control result went out, not before.
       const reason = pendingFinish;
@@ -1470,6 +1604,61 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       send({ type: `${TYPED}.receipt`, clientMessageId: frame.clientMessageId, status: 'rejected', reason: 'not_ready' });
     };
 
+    // Dan stops sharing a tab in mid-call. It ends every shared-tab grant this entry verified, on the app's own channel, and answers only
+    // after the channel confirms each one is revoked: a port that does not fails the call (its grants end with it) instead of reporting
+    // an unverified success. It answers over the entry socket's own authority, names nothing and echoes nothing, and it never shares.
+    const unshare = (frame: Readonly<Record<string, unknown>>) => {
+      const requestId = frame.requestId;
+      if (scope !== 'windows' || !hasOnlyKeys(frame, ['type', 'requestId']) || (requestId !== undefined && (typeof requestId !== 'string' || !REQUEST_ID.test(requestId)))) {
+        finish('invalid');
+        return;
+      }
+      const port = options.windowsOrigin;
+      const ending = [...sharedTabs];
+      let confirmed: boolean;
+      try {
+        for (const grant of ending) port?.revoke(grant);
+        confirmed = ending.every(grant => port?.isRevoked(grant) === true);
+      } catch {
+        confirmed = false;
+      }
+      if (!confirmed) {
+        log.warn({ scope, outcome: 'unconfirmed' }, 'voice.live_entry.windows_context');
+        finish('failed');
+        return;
+      }
+      sharedTabs.clear();
+      const status = ending.length > 0 ? 'ended' : 'none';
+      log.info({ scope, outcome: 'unshared', why: status }, 'voice.live_entry.windows_context');
+      send({ type: 'jarvis.live.windows.unshared', ...(requestId === undefined ? {} : { requestId }), status });
+    };
+
+    // Dan moved to another surface or tab. The place is verified as the first offer's was, and must be in the same app runtime; one that is
+    // not leaves the call with no origin rather than the old one.
+    const moveContext = (frame: Readonly<Record<string, unknown>>) => {
+      const { revision, windowsOrigin: input } = frame;
+      if (scope !== 'windows' || !options.windowsOrigin || !hasOnlyKeys(frame, ['type', 'revision', 'windowsOrigin']) ||
+        typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1 || !isWindowsOriginInput(input)) {
+        finish('invalid');
+        return;
+      }
+      const bound = windowsContext?.origin;
+      let applied = false;
+      if (bound && revision > contextRevision) {
+        contextRevision = revision;
+        let moved: WindowsTurnOrigin | undefined;
+        try {
+          moved = options.windowsOrigin.resolve(ownerObjectId, input, undefined);
+        } catch {
+          moved = undefined;
+        }
+        applied = moved !== undefined && moved.clientId === bound.clientId && moved.ownerId.toLowerCase() === ownerKey;
+        here = { origin: applied ? moved : undefined };
+        log.info({ scope, outcome: applied ? 'moved' : 'unverified' }, 'voice.live_entry.windows_context');
+      }
+      send({ type: `${CONTEXT}.result`, revision, applied });
+    };
+
     const entry: LiveEntry & ActiveCall = {
       receive(frame) {
         if (finished) return;
@@ -1480,6 +1669,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           else finish('end');
         } else if (typeof type === 'string' && CONTROL_TYPES.has(type)) control(frame);
         else if (type === TYPED) typedInput(frame);
+        else if (type === UNSHARE) unshare(frame);
+        else if (type === CONTEXT) moveContext(frame);
         else finish('invalid');
       },
       socketClosed() {
@@ -1521,7 +1712,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       experimental: true,
       scope,
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
-      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
+      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true, windowsUnshare: true, windowsContextUpdates: true } : {}),
       ...(options.homeBriefing?.() ? { homeBriefingVersion: 1 } : {}),
       shares: ['camera', 'screen'],
       reserveVideo: true,
