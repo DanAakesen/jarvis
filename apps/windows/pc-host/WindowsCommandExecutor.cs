@@ -10,7 +10,7 @@ using Jarvis.PcHost.Core;
 
 namespace Jarvis.PcHost;
 
-public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSystem
+public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSystem, IPointDesktop
 {
     private const string RepoRoot = @"C:\Repo";
     private const int MaxCapturePngBytes = 750_000;
@@ -230,11 +230,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             _ => throw new WindowCaptureRefusedException("not_allowed"),
         };
         WindowCaptureExecutor.SendAt(frame, x, y,
-            WindowsUiAutomationProvider.IsSensitiveControlFocused, GetForegroundWindow, Identify,
-            handle => !IsIconic(handle) && GetWindowRect(handle, out var rect)
-                ? (rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top)
-                : null,
-            SetCursorPos,
+            WindowsUiAutomationProvider.IsSensitiveControlFocused, this,
             () =>
             {
                 var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
@@ -452,6 +448,33 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     IntPtr IWindowSystem.Foreground => GetForegroundWindow();
 
     IntPtr IWindowSystem.RootOwner(IntPtr handle) => GetAncestor(handle, 3);
+
+    IntPtr IPointDesktop.Foreground => GetForegroundWindow();
+
+    WindowIdentity? IPointDesktop.Identify(IntPtr handle) => Identify(handle);
+
+    (int Left, int Top, int Width, int Height)? IPointDesktop.Bounds(IntPtr handle) =>
+        !IsIconic(handle) && GetWindowRect(handle, out var rect)
+            ? (rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top)
+            : null;
+
+    bool IPointDesktop.MoveCursor(int x, int y) => SetCursorPos(x, y);
+
+    (int X, int Y)? IPointDesktop.Cursor() => GetCursorPos(out var point) ? (point.X, point.Y) : null;
+
+    IntPtr IPointDesktop.WindowAt(int x, int y) => WindowFromPoint(new NativePoint { X = x, Y = y });
+
+    IntPtr IPointDesktop.Root(IntPtr handle) => GetAncestor(handle, 2);
+
+    IntPtr IPointDesktop.Owner(IntPtr handle) => GetWindow(handle, 4);
+
+    string IPointDesktop.ClassName(IntPtr handle)
+    {
+        var name = new StringBuilder(64);
+        return GetClassName(handle, name, name.Capacity) > 0 ? name.ToString() : string.Empty;
+    }
+
+    uint IPointDesktop.Thread(IntPtr handle) => GetWindowThreadProcessId(handle, out _);
 
     IReadOnlyList<IntPtr> IWindowSystem.Windows()
     {
@@ -964,6 +987,26 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PostMessage(IntPtr handle, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr handle, uint command);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr handle, StringBuilder name, int maxCount);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect

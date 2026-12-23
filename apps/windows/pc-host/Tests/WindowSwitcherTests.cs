@@ -439,22 +439,115 @@ public sealed class WindowSwitcherTests
     [Fact]
     public void PointInput_ChecksTheWindowAndTheCancellationAgainAfterThePointerMoved()
     {
-        var identity = new WindowIdentity(7, 70, 1);
-        var frame = new WindowCaptureFrame("notepad", "7", 100, 200, 800, 600, 400, 300, [], identity);
-        IntPtr front = 7;
+        var desktop = new FakePointDesktop();
         using var stop = new CancellationTokenSource();
-        var sent = 0;
-        void Send(Func<bool> moved) => WindowCaptureExecutor.SendAt(frame, 10, 20, () => false, () => front,
-            _ => identity, _ => (100, 200, 800, 600), (_, _) => moved(), () => sent++, stop.Token);
 
-        Send(() => true);
-        Assert.Equal(1, sent);
-        Assert.Equal("failed", Assert.Throws<WindowCaptureRefusedException>(() => Send(() => false)).Code);
-        Assert.Equal("stale", Assert.Throws<WindowCaptureRefusedException>(() =>
-            Send(() => { front = 8; return true; })).Code);
-        front = 7;
-        Assert.ThrowsAny<OperationCanceledException>(() => Send(() => { stop.Cancel(); return true; }));
-        Assert.Equal(1, sent);
+        desktop.Send(stop.Token);
+        Assert.Equal(1, desktop.Sent);
+        desktop.Moved = () => false;
+        Assert.Equal("failed", desktop.Refusal(stop.Token));
+        desktop.Moved = () => { desktop.Foreground = 8; return true; };
+        Assert.Equal("stale", desktop.Refusal(stop.Token));
+        (desktop.Foreground, desktop.Moved) = (7, () => { stop.Cancel(); return true; });
+        Assert.ThrowsAny<OperationCanceledException>(() => desktop.Send(stop.Token));
+        Assert.Equal(1, desktop.Sent);
+
+        // Stopped while the window under the pointer is being looked up.
+        using var late = new CancellationTokenSource();
+        desktop.Moved = () => true;
+        desktop.Hit = () => { late.Cancel(); return 7; };
+        Assert.ThrowsAny<OperationCanceledException>(() => desktop.Send(late.Token));
+        Assert.Equal(1, desktop.Sent);
+    }
+
+    [Theory]
+    [InlineData(7, true)] // the window itself
+    [InlineData(70, true)] // a control inside it
+    [InlineData(80, true)] // a drop-down it owns
+    [InlineData(81, true)] // a submenu of that drop-down
+    [InlineData(90, true)] // a Win32 menu of its UI thread
+    [InlineData(91, false)] // another program's menu
+    [InlineData(50, false)] // a notification on top
+    [InlineData(51, false)] // another window of the same UI thread
+    [InlineData(0, false)]
+    public void PointInput_GoesOnlyToTheWindowItsControlsAndItsPopups(int hit, bool allowed)
+    {
+        var desktop = new FakePointDesktop { Hit = () => hit };
+        desktop.Roots[70] = 7;
+        desktop.Owners[80] = 7;
+        desktop.Owners[81] = 80;
+        desktop.Classes[90] = desktop.Classes[91] = "#32768";
+        desktop.Threads[7] = desktop.Threads[90] = desktop.Threads[51] = 1;
+        desktop.Threads[91] = 2;
+
+        if (allowed) desktop.Send(CancellationToken.None);
+        else Assert.Equal("stale", desktop.Refusal(CancellationToken.None));
+
+        Assert.Equal(allowed ? 1 : 0, desktop.Sent);
+    }
+
+    [Fact]
+    public void PointInput_IsRefusedWhenThePointerWasMovedAway()
+    {
+        var desktop = new FakePointDesktop();
+
+        // Screen scaling can round the pointer by a pixel; the window there is still the one checked.
+        desktop.Drift = (1, -1);
+        desktop.Send(CancellationToken.None);
+        Assert.Equal([(122, 240)], desktop.HitTests);
+
+        desktop.Drift = (40, 0);
+        Assert.Equal("stale", desktop.Refusal(CancellationToken.None));
+        desktop.CursorReadable = false;
+        Assert.Equal("stale", desktop.Refusal(CancellationToken.None));
+        Assert.Equal(1, desktop.Sent);
+    }
+
+    private sealed class FakePointDesktop : IPointDesktop
+    {
+        private static readonly WindowIdentity Target = new(7, 70, 1);
+        private (int X, int Y) _cursor;
+
+        public IntPtr Foreground { get; set; } = 7;
+        public Func<bool> Moved { get; set; } = () => true;
+        public Func<IntPtr> Hit { get; set; } = () => 7;
+        public (int X, int Y) Drift { get; set; }
+        public bool CursorReadable { get; set; } = true;
+        public int Sent { get; private set; }
+        public List<(int X, int Y)> HitTests { get; } = [];
+        public Dictionary<IntPtr, IntPtr> Roots { get; } = [];
+        public Dictionary<IntPtr, IntPtr> Owners { get; } = [];
+        public Dictionary<IntPtr, string> Classes { get; } = [];
+        public Dictionary<IntPtr, uint> Threads { get; } = [];
+
+        public void Send(CancellationToken cancellationToken) => WindowCaptureExecutor.SendAt(
+            new WindowCaptureFrame("notepad", "7", 100, 200, 800, 600, 400, 300, [], Target),
+            10, 20, () => false, this, () => Sent++, cancellationToken);
+
+        public string Refusal(CancellationToken cancellationToken) =>
+            Assert.Throws<WindowCaptureRefusedException>(() => Send(cancellationToken)).Code;
+
+        public WindowIdentity? Identify(IntPtr handle) => Target;
+        public (int Left, int Top, int Width, int Height)? Bounds(IntPtr handle) => (100, 200, 800, 600);
+
+        public bool MoveCursor(int x, int y)
+        {
+            _cursor = (x + Drift.X, y + Drift.Y);
+            return Moved();
+        }
+
+        public (int X, int Y)? Cursor() => CursorReadable ? _cursor : null;
+
+        public IntPtr WindowAt(int x, int y)
+        {
+            HitTests.Add((x, y));
+            return Hit();
+        }
+
+        public IntPtr Root(IntPtr handle) => Roots.GetValueOrDefault(handle, handle);
+        public IntPtr Owner(IntPtr handle) => Owners.GetValueOrDefault(handle);
+        public string ClassName(IntPtr handle) => Classes.GetValueOrDefault(handle, "Window");
+        public uint Thread(IntPtr handle) => Threads.GetValueOrDefault(handle);
     }
 
     [Fact]

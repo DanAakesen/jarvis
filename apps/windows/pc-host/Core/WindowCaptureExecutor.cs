@@ -39,6 +39,22 @@ public interface IWindowCaptureProvider
     void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken);
 }
 
+// What point input reads and moves on the desktop right before it is sent.
+internal interface IPointDesktop
+{
+    IntPtr Foreground { get; }
+    WindowIdentity? Identify(IntPtr handle);
+    (int Left, int Top, int Width, int Height)? Bounds(IntPtr handle);
+    bool MoveCursor(int x, int y);
+    (int X, int Y)? Cursor();
+    // The window that takes mouse input at this point, which may be a control inside another window.
+    IntPtr WindowAt(int x, int y);
+    IntPtr Root(IntPtr handle);
+    IntPtr Owner(IntPtr handle);
+    string ClassName(IntPtr handle);
+    uint Thread(IntPtr handle);
+}
+
 public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
 {
     private const int MaxImageWidth = 1280;
@@ -113,23 +129,45 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         int x,
         int y,
         Func<bool> sensitive,
-        Func<IntPtr> foreground,
-        Func<IntPtr, WindowIdentity?> identify,
-        Func<IntPtr, (int Left, int Top, int Width, int Height)?> bounds,
-        Func<int, int, bool> move,
+        IPointDesktop desktop,
         Action send,
         CancellationToken cancellationToken)
     {
-        var (screenX, screenY) = ScreenPoint(frame, x, y, sensitive, foreground, identify, bounds);
+        var point = ScreenPoint(frame, x, y, sensitive,
+            () => desktop.Foreground, desktop.Identify, desktop.Bounds);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!move(screenX, screenY)) throw new WindowCaptureRefusedException("failed");
+        if (!desktop.MoveCursor(point.X, point.Y)) throw new WindowCaptureRefusedException("failed");
         // Hovering can itself raise another window, and Dan can stop the command while the pointer moves.
-        RequireInPlace(frame, foreground, identify, bounds);
+        var target = RequireInPlace(frame, () => desktop.Foreground, desktop.Identify, desktop.Bounds);
+        RequireUnderPointer(target, point, desktop);
         cancellationToken.ThrowIfCancellationRequested();
         send();
     }
 
-    private static void RequireInPlace(
+    // Input goes to whatever is under the pointer, not to the window in front: a notification can cover that
+    // window, and Dan can move the mouse. Scaling between screens can shift the pointer by a pixel or two.
+    private static void RequireUnderPointer(IntPtr target, (int X, int Y) point, IPointDesktop desktop)
+    {
+        if (desktop.Cursor() is not { } cursor ||
+            Math.Abs(cursor.X - point.X) > 2 || Math.Abs(cursor.Y - point.Y) > 2 ||
+            !IsPartOf(desktop.WindowAt(cursor.X, cursor.Y), target, desktop))
+            throw new WindowCaptureRefusedException("stale");
+    }
+
+    // The window itself, a control in it, or a popup, list or menu it shows.
+    private static bool IsPartOf(IntPtr hit, IntPtr target, IPointDesktop desktop)
+    {
+        var top = desktop.Root(hit);
+        // Win32 menus and combo box lists are not always owned by their window.
+        if (top != IntPtr.Zero && desktop.ClassName(top) is "#32768" or "ComboLBox" &&
+            desktop.Thread(top) == desktop.Thread(target))
+            return true;
+        for (var depth = 0; top != IntPtr.Zero && depth < 8; depth++, top = desktop.Root(desktop.Owner(top)))
+            if (top == target) return true;
+        return false;
+    }
+
+    private static IntPtr RequireInPlace(
         WindowCaptureFrame frame,
         Func<IntPtr> foreground,
         Func<IntPtr, WindowIdentity?> identify,
@@ -141,6 +179,7 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         if (foreground() != handle || identify(handle) != frame.Identity ||
             bounds(handle) != (frame.Left, frame.Top, frame.WindowWidth, frame.WindowHeight))
             throw new WindowCaptureRefusedException("stale");
+        return handle;
     }
 
     private static bool IsValidFrame(WindowCaptureFrame frame) =>
