@@ -17,8 +17,8 @@ export interface HealthProgressQuery {
 export interface HealthProgressReader {
   read(query: HealthProgressQuery, signal: AbortSignal): Promise<HealthProgress>;
   /**
-   * `read` for Home: a goal whose store fails or is too slow to answer is null, so the records and other goals
-   * still come through. Not for clients, which could not tell it from a goal that is unset.
+   * `read` for server readers: a goal whose store fails or is too slow to answer is null, so the records and other
+   * goals still come through. Not for clients, which could not tell it from a goal that is unset.
    */
   readWithReadableGoals(query: HealthProgressQuery, signal: AbortSignal): Promise<HealthProgress>;
   /** The last 7 completed days against the 7 before, for Home and the Health briefing. */

@@ -124,6 +124,10 @@ function composeHealthModule(context: Parameters<GroupFactory>[0], healthTextMod
       workouts: ((request: FastifyRequest) => { owned(request); resolveHealthConversationOwner(request); return workoutStore; }) as never,
     },
     health: health as never, nutrition: nutrition as never, coach: ((request: FastifyRequest) => { owned(request); return coachStore; }) as never,
+    // Session matching has its own tests; the summary only needs the sessions to count.
+    progress: { readWithReadableGoals: async () => ({ training: { current: { sessions: [
+      { date: shiftDay(day, -1), category: 'run' }, { date: shiftDay(day, -3), category: 'gym' },
+    ] } } }) } as never,
     foodLookup,
     ...(healthTextModel ? { healthTextModel } : {}),
   };

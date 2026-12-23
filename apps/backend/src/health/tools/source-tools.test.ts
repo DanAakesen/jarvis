@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createOwnerInteractionService } from '../../core/owner-interactions.js';
+import { buildProgress, type ProgressRows } from '../progress/model.js';
 import type { HealthData } from '../query.js';
 import { healthSourceTools } from './source-tools.js';
 
@@ -161,41 +162,108 @@ describe('coach goals come from Settings', () => {
   });
 });
 
-describe('health_summary workoutCount', () => {
-  it('counts only gym sessions and runs in rolling7.workoutCount while preserving raw workouts', async () => {
-    const weeklyRows = [
-      { id: 'w-walk', workout_type: 'walking', activity_identifier: 'HKWorkoutActivityType(rawValue: 52)' },
-      { id: 'w-cycle', workout_type: 'cycling', activity_identifier: '13' },
-      { id: 'w-hiit', workout_type: 'high_intensity_interval_training', activity_identifier: '63' },
-      { id: 'w-gym', workout_type: 'traditional_strength_training', activity_identifier: '50' },
-      { id: 'w-run', workout_type: 'running', activity_identifier: '37' },
-    ];
-    const healthModel = {
-      history: vi.fn(async (kind: string, query: { startDate?: string }) => {
-        if (kind === 'workouts' && query.startDate === '2026-11-15') {
-          return { items: weeklyRows, truncated: false, hasMore: false, nextCursor: null };
-        }
-        return { items: [], truncated: false, hasMore: false, nextCursor: null };
-      }),
+describe('Chat totals match the Health pages', () => {
+  const targets = { restingKcal: 1900, deficitKcal: 500, proteinGrams: 160, steps: null, sleepHours: null, gymSessionsPerWeek: 5, runsPerWeek: 2 };
+  const none: ProgressRows = { metrics: [], sleep: [], meals: [], workouts: [], entries: [], lifts: [] };
+  const request = { agentPrincipal: { kind: 'jarvis-agent' }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
+  const progressAt = (today: string, rows: ProgressRows, period: 'day' | 'week' | '7d', date = today) =>
+    buildProgress({ period, date, today, now: `${today}T12:00:00Z`, targets, rows });
+
+  const workout = (id: string, day: string, type: string, activity: string) => ({
+    id, workout_type: type, activity_identifier: activity, day, start_at: `${day}T06:00:00Z`, end_at: `${day}T07:00:00Z`,
+    duration_seconds: 3_600, active_energy_value: 400, active_energy_unit: 'kcal',
+  });
+  const training: ProgressRows = {
+    ...none,
+    workouts: [
+      workout('w-gym', '2026-11-16', 'traditional_strength_training', '50'),
+      workout('w-walk', '2026-11-17', 'walking', '52'),
+      workout('w-run', '2026-11-22', 'running', '37'),
+    ],
+    entries: [{ id: 'logged-gym', session_type: 'chest_triceps_core', title: null, started_at: '2026-11-18T17:00:00Z',
+      day: '2026-11-18', duration_minutes: 60, muscle_groups_csv: 'chest' }],
+  };
+  const summary = (today: string, progress: unknown, abort = signal()) => {
+    const health = {
+      history: vi.fn(async (kind: string, query: { startDate: string; endDate: string }) => ({
+        items: kind === 'workouts' ? training.workouts.filter(row => row.day >= query.startDate && row.day <= query.endDate) : [],
+        truncated: false, next: null,
+      })),
       sync: vi.fn(async () => ({ feeds: [], heartbeat: null, inbox: null })),
     };
-    const tools = healthSourceTools(
-      { health: () => healthModel as never } as unknown as HealthData,
-      () => ({}) as never,
-      (() => ({})) as never,
-      () => Date.parse('2026-11-21T12:00:00Z'),
-    );
-    const request = {
-      agentPrincipal: { kind: 'jarvis-agent' },
-      server: { ownerObjectId: owner },
-    } as unknown as FastifyRequest;
+    return healthSourceTools({ health: () => health, progress } as unknown as HealthData, () => ({}) as never,
+      (() => ({})) as never, () => Date.parse(`${today}T12:00:00Z`))
+      .find((tool) => tool.name === 'health_summary')!
+      .execute({ operation: 'get_health_summary' }, request, abort) as Promise<{
+        thisWeek: Record<string, unknown>; rolling7: { workouts: unknown[] } & Record<string, unknown>;
+      }>;
+  };
+  const reader = (today: string) => ({
+    readWithReadableGoals: async (query: { period: '7d'; date: string }) => progressAt(today, training, query.period, query.date),
+  });
 
-    const result = await tools.find((tool) => tool.name === 'health_summary')!
-      .execute({ operation: 'get_health_summary' }, request, signal()) as {
-        rolling7: { workouts: unknown[]; workoutCount: number | null };
-      };
+  it('counts this week from Monday and the last seven days separately, with logged sessions', async () => {
+    const sunday = await summary('2026-11-22', reader('2026-11-22'));
+    expect(sunday.thisWeek).toEqual({ startDate: '2026-11-16', endDate: '2026-11-22', workoutCount: 3, gymSessions: 2, runs: 1 });
+    expect(progressAt('2026-11-22', training, 'week').training.current).toMatchObject({ gymSessions: 2, runs: 1 });
+    expect(sunday.rolling7).toMatchObject({ workoutCount: 3 });
+    expect(sunday.rolling7.workouts).toHaveLength(3);
 
-    expect(result.rolling7.workouts).toHaveLength(5);
-    expect(result.rolling7.workoutCount).toBe(2);
+    const monday = await summary('2026-11-23', reader('2026-11-23'));
+    expect(monday.thisWeek).toEqual({ startDate: '2026-11-23', endDate: '2026-11-23', workoutCount: 0, gymSessions: 0, runs: 0 });
+    expect(monday.rolling7).toMatchObject({ startDate: '2026-11-17', workoutCount: 2, gymSessions: 1, runs: 1 });
+  });
+
+  it('reports unknown counts when sessions cannot be read, and keeps cancellation', async () => {
+    const failing = { readWithReadableGoals: async () => { throw new Error('synthetic'); } };
+    const result = await summary('2026-11-22', failing);
+    expect(result.thisWeek).toMatchObject({ workoutCount: null, gymSessions: null, runs: null });
+    expect(result.rolling7).toMatchObject({ workoutCount: null });
+    expect(result.rolling7.workouts).toHaveLength(3);
+
+    const controller = new AbortController();
+    const aborting = { readWithReadableGoals: async () => { controller.abort(new Error('synthetic abort')); throw new Error('synthetic'); } };
+    await expect(summary('2026-11-22', aborting, controller.signal)).rejects.toThrow('synthetic abort');
+  });
+
+  it('uses the progress energy rule across every metric page, so a partial iPhone day stays unknown', async () => {
+    const reading = (date: string, name: string, value: number, ingestion: string, merged = false) =>
+      ({ metric_name: name, metric_date: date, unit: 'kcal', value, ingestion_id: ingestion, merged: merged ? 'true' : null });
+    const metrics = [
+      reading('2026-10-01', 'active_energy', 90, 'ios-old'),
+      reading('2026-10-01', 'resting_energy', 120, 'ios-old'),
+      reading('2026-11-19', 'active_energy', 500, 'ios-new', true),
+      reading('2026-11-19', 'resting_energy', 1_800, 'ios-new', true),
+      reading('2026-11-20', 'active_energy', 450, 'export-1'),
+      reading('2026-11-20', 'resting_energy', 300, 'ios-old'),
+    ];
+    const stored = metrics.map(({ merged, metric_date, ...row }) =>
+      ({ ...row, metric_date: new Date(metric_date), fields: merged ? { mergedDailyTotal: true } : {} }));
+    const health = {
+      history: vi.fn(async (_kind: string, query: { after?: { key: string } }) => {
+        const at = Number(query.after?.key ?? 0);
+        const more = at + 2 < stored.length;
+        return { items: stored.slice(at, at + 2), truncated: more, next: more ? { date: '2026-10-01', key: String(at + 2) } : null };
+      }),
+    };
+    const meals = ['2026-10-01', '2026-11-19', '2026-11-20'].map(meal_date => ({ meal_date, energy_kcal: 2_000, unknown_nutrients: [] }));
+    const tool = healthSourceTools({ health: () => health } as unknown as HealthData,
+      () => ({ days: async () => ({ rows: meals, next: null }) }) as never, (() => ({ recovery: async () => [] })) as never,
+      () => Date.parse('2026-11-21T12:00:00Z')).find((item) => item.name === 'health_nutrition_history')!;
+    const balance = (startDate: string, endDate: string) =>
+      tool.execute({ operation: 'get_calorie_balance', startDate, endDate }, request, signal()) as Promise<{
+        status: string; daily: { date: string; activeKcal: number | null; restingKcal: number | null }[]; totals: Record<string, number | null>;
+      }>;
+
+    const result = await balance('2026-10-01', '2026-11-20');
+    expect(result.status).toBe('available');
+    expect(result.daily.map(day => [day.date, day.activeKcal, day.restingKcal])).toEqual([
+      ['2026-10-01', null, null], ['2026-11-19', 500, 1_800], ['2026-11-20', 450, null],
+    ]);
+    for (const day of result.daily) {
+      expect(progressAt('2026-11-21', { ...none, metrics }, 'day', day.date).days[0])
+        .toMatchObject({ activeKcal: day.activeKcal, restingKcal: day.restingKcal });
+    }
+    expect(result.totals).toMatchObject({ intakeKcal: 6_000, expenditureKcal: null, netKcal: null });
   });
 });

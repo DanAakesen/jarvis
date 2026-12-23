@@ -27,9 +27,14 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
 - Apple Health `daily.health_workouts.workout_type` is normalised on read in
   [`health/workout-type.ts`](health/workout-type.ts) without rewriting stored
   rows. That same module owns the shared narrow workout classifier (`gym` and
-  `run` only) used by monthly training history, `health_summary` 7-day
-  `workoutCount`, and proactive weekly progress / `training:workouts` facts; raw
+  `run` only) used by monthly training history, `health_summary`
+  counts, and proactive weekly progress / `training:workouts` facts; raw
   activity queries (`daily.health.workouts`) keep all retained activities.
+- Chat `health_summary` returns `thisWeek` (Monday to today) and `rolling7`
+  (last 7 days) counts from the progress reader's matched synced and
+  Jarvis-logged sessions; they are null when that read fails. Calorie balance
+  uses the food budget's daily energy rule over every metric page in the range,
+  so an unmarked iPhone active or resting row is unknown, as in progress.
 - `GET` and `PATCH /health/training-targets` are Settings routes for the signed-in
   owner. Unset weekly gym/run or daily steps targets stay null. A patch changes
   only the supplied fields; null clears a field. The `daily.health.training-targets`
