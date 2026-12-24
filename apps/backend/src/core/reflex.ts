@@ -340,12 +340,6 @@ function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: numbe
   };
   let bytes = Buffer.byteLength(JSON.stringify(questions), 'utf8');
   const positions: AppOpenQuestions['positions'][number][] = [];
-  const stepQuestions: Record<string, unknown> = {
-    app_order_needs_success: {
-      type: 'noul',
-      instructions: 'Looking only at state.text, does an app Dan asks to have opened later make sense only if an earlier one has actually opened? Answer 0 when he only states the order to open them in, or no order. Answer 1 when the later one needs the earlier one, or he asks for it only if the earlier one opens.',
-    },
-  };
   for (let start = 0; start < words.length; start += 1) {
     const spans = appNameSpansAt(text, words, start).slice(0, maxChoices - 1);
     if (spans.length === 0) continue;
@@ -360,21 +354,47 @@ function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: numbe
     if (bytes > maxBytes) return null;
     questions[key] = question;
     positions.push({ key, start, names });
-    stepQuestions[`app_step_at_${start + 1}`] = {
-      type: 'choice',
-      instructions: `Looking only at state.text, suppose the name of an app or installed browser Dan asks to have opened on this PC begins at word ${start + 1} (${JSON.stringify(words[start]![0])}). When may it be opened? Judge by the order he states and by what the apps need from each other, not by the order of the words.`,
-      criteria: {
-        step_1: 'At once: no other opening has to come before it. He states no order for it, or it comes first in his order.',
-        step_2: 'Second: it comes after one other opening.',
-        step_3: 'Third: it comes after two openings, one after the other.',
-        step_4: 'Fourth: it comes after three openings, one after the other.',
-        blocked: 'Not from the apps alone: it waits on other work, an answer, a condition or a later time, or comes later than fourth.',
-      },
-    };
   }
   if (positions.length === 0) return null;
-  // Only when they fit beside every app name question; without them, only apps Dan names together start at once.
-  if (bytes + Buffer.byteLength(JSON.stringify(stepQuestions), 'utf8') <= maxBytes) Object.assign(questions, stepQuestions);
+  // As many steps as there are places an app name can start, so no length of chain is left out.
+  const steps = Math.min(positions.length, maxChoices - 1, DECISION_CHOICE_MAX_OPTIONS - 1);
+  const stepCriteria = {
+    step_1: 'At once: no other opening comes before it.',
+    ...Object.fromEntries(Array.from({ length: steps - 1 }, (_, index) => [`step_${index + 2}`, `After ${index + 1} in turn.`])),
+    blocked: 'It waits on other work, an answer, a condition or a later time.',
+  };
+  const followUps: Record<string, unknown>[] = [
+    {
+      app_order_needs_success: {
+        type: 'noul',
+        instructions: 'Looking only at state.text, does an app Dan asks to have opened later make sense only if an earlier one has actually opened? Answer 0 when he only states the order to open them in, or no order. Answer 1 when the later one needs the earlier one, or he asks for it only if the earlier one opens.',
+      },
+      ...Object.fromEntries(positions.map(({ start }) => [`app_step_at_${start + 1}`, {
+        type: 'choice',
+        instructions: `Looking only at state.text, suppose an app Dan asks to have opened begins at word ${start + 1} (${JSON.stringify(words[start]![0])}). When may it be opened, judged by the order he states and what the apps need from each other, not the order of the words?`,
+        criteria: stepCriteria,
+      }])),
+    },
+    {
+      app_new_document: {
+        type: 'choice',
+        instructions: 'Looking only at state.text, in which app that Dan asks to have opened now does he want a new, empty document, tab or note, or new text of his typed into it when it is a plain-text note editor? Choose none if he asks for neither, or for more than one such app.',
+        criteria: {
+          ...Object.fromEntries(positions.map(({ start }) => [
+            `word_${start + 1}`, `The app whose name begins at word ${start + 1} (${words[start]![0]}).`,
+          ])),
+          none: 'No such app.',
+        },
+      },
+    },
+  ];
+  // Each only when it fits beside every app name question. Without the steps, only apps Dan names together start at once.
+  for (const followUp of followUps) {
+    const size = Buffer.byteLength(JSON.stringify(followUp), 'utf8');
+    if (bytes + size > maxBytes) continue;
+    bytes += size;
+    Object.assign(questions, followUp);
+  }
   return { questions, positions };
 }
 
@@ -1945,6 +1965,8 @@ export function createJevReflexClassifier(
         };
         const names: string[] = [];
         const stepChoices = new Map<string, string | undefined>();
+        const documentWord = confidentChoice('app_new_document');
+        let newDocumentApp: string | undefined;
         let covered = 0;
         let unsure = 0;
         for (const { key, start, names: offered } of appOpenQuestions.positions) {
@@ -1956,6 +1978,7 @@ export function createJevReflexClassifier(
             continue;
           }
           covered = start + app.split(/\s+/u).length;
+          if (documentWord === `word_${start + 1}`) newDocumentApp = app;
           if (!names.some((name) => isSameApp(name, app))) {
             names.push(app);
             stepChoices.set(app, confidentChoice(`app_step_at_${start + 1}`));
@@ -1991,10 +2014,10 @@ export function createJevReflexClassifier(
             const step = stepOf(app);
             return step === undefined ? [] : [{ app, step }];
           }).sort((left, right) => left.step - right.step);
-          // "Not at once" while every step says at once: the judgments disagree, so none is taken.
+          // Leaning "not at once" while every step says at once: the order is uncertain, so none is taken.
           const togetherScore = answer(answers, 'app_opens_together', 'noul')?.noul;
           const contradicted = stepped.length > 1 && stepped.every(({ step }) => step === 1) &&
-            validProbability(togetherScore) && togetherScore <= 1 - reflexCompleteCommandThreshold;
+            validProbability(togetherScore) && togetherScore < 0.5;
           const launchable: typeof stepped = [];
           for (const item of contradicted ? [] : stepped) {
             // A later step starts only when every app is known and the step before it is started here too.
@@ -2014,12 +2037,17 @@ export function createJevReflexClassifier(
             confidently('only_app_opens');
           // They only open apps: none carries a turn-ending reply or scope.
           const { choice: appChoice, tool, description, ownerTextArgument, arguments: args } = appTarget;
+          const wantsNewDocument = (app: unknown): boolean => newDocumentApp !== undefined &&
+            typeof app === 'string' && isSameApp(app, newDocumentApp);
+          if (target?.choice === 'pc_app_open' && wantsNewDocument(target.arguments[ownerTextArgument])) {
+            target = { ...target, arguments: { ...target.arguments, newDocument: true } };
+          }
           if (launchable.length > 0) {
             appOpens = {
               targets: launchable.map(({ app, step }) => ({
                 choice: appChoice, tool, ownerTextArgument,
                 ...(description === undefined ? {} : { description }),
-                arguments: { ...args, [ownerTextArgument]: app },
+                arguments: { ...args, [ownerTextArgument]: app, ...(wantsNewDocument(app) ? { newDocument: true } : {}) },
                 ...(step === 1 ? {} : {
                   launchAfter: {
                     step,
@@ -3740,6 +3768,8 @@ export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: un
     return { status: value?.outcomeUnknown === true ? 'unverified' : 'failed', reply };
   }
   if (tool === 'pc_open') {
+    // Why no new empty document was made, so that nothing was typed.
+    if (value?.newDocument === false && typeof value.note === 'string') return { status: 'unverified', reply: value.note };
     if (value?.inFront === false || value?.verified === false) {
       return { status: 'unverified', reply: confirmToolCall(tool, outcome, result) };
     }
@@ -4785,7 +4815,14 @@ function launchApps(
   }
   if (launches.size === 0) return undefined;
   const started = [...new Set(launches.values())];
-  return { note: appLaunchNote(started.map((launch) => launch.app)), launches: started };
+  const blank = targets.flatMap((target) => target.arguments.newDocument === true ? [String(target.arguments.value)] : []);
+  return {
+    note: appLaunchNote(
+      started.map((launch) => launch.app),
+      started.map((launch) => launch.app).filter((app) => blank.some((name) => isSameApp(name, app))),
+    ),
+    launches: started,
+  };
 }
 
 /** Opens the apps a message asks for now without waiting for them, while PI handles the whole message. */
@@ -4949,7 +4986,9 @@ export async function runWindowsChatAppOpen(
         if (!direct || classification?.terminalCommand ||
             reflexSkipReason(classification, request, decisionSignal, 'final')) return null;
         actionStartedAt = performance.now();
-        action = await executeReflexAction(classification, request, messageId, signal, 'final', { onDispatchStart });
+        // The internal browser is the one this turn came from.
+        const turnRequest = target.tool.name === 'browser_do' ? windowsTurnRequest(request, origin) : request;
+        action = await executeReflexAction(classification, turnRequest, messageId, signal, 'final', { onDispatchStart });
         // A media key has no reply of its own, so it is given one here: PI must not press a toggle a second time.
         if (action && !action.reply && target.tool.name === 'pc_media') {
           action = { ...action, reply: pcAppTerminal('pc_media', action.outcome, action.result).reply };

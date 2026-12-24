@@ -60,6 +60,10 @@ export function appLaunchOutcome(
   app: string, outcome: 'ok' | 'refused' | 'error', result: unknown,
 ): AppLaunchOutcome {
   const value = typeof result === 'object' && result !== null ? result as Record<string, unknown> : {};
+  // A PC app too old to make a new document refused before it opened anything.
+  if (outcome === 'ok' && value.newDocument === false && value.opened !== true && typeof value.note === 'string') {
+    return { state: 'refused', message: `I could not open ${app}: ${value.note}` };
+  }
   if (outcome === 'ok') return { state: 'opened', receipt: value };
   const reason = outcome === 'refused' ? value.refused : value.outcomeUnknown === true ? undefined : value.failure;
   if (outcome === 'refused' || typeof reason === 'string') {
@@ -99,10 +103,13 @@ export async function heldAppLaunch(
 }
 
 /** What the turn that does the rest of the message is told. */
-export const appLaunchNote = (apps: readonly string[]): string =>
+export const appLaunchNote = (apps: readonly string[], newDocuments: readonly string[] = []): string =>
   `[Opening ${listedApps(apps)} for this message now. Not confirmed yet. ` +
   `Do not open ${apps.length > 1 ? 'them' : 'it'} again. Do the rest of Dan's request. ` +
-  `Only when text must go into a new, empty document there, pc_open that app with newDocument true first.]`;
+  (newDocuments.length
+    ? `A new empty document is being made in ${listedApps(newDocuments)}; type only there. ` +
+      `pc_open with newDocument true returns that document without opening another.]`
+    : `Only when text must go into a new, empty document there, pc_open that app with newDocument true first.]`);
 
 /** What Dan must be told once every launch has settled; nothing when all the apps opened. */
 export async function appLaunchProblem(started: readonly AppLaunch[]): Promise<string | undefined> {

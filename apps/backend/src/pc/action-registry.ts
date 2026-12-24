@@ -15,7 +15,7 @@ export interface PcActionRoute {
 }
 
 export const pcToolRoutes = {
-  pc_open: { family: 'open', chat: 'apps', live: 'apps', agentOnly: 'websites in Chrome, folders, files, windows, newDocument' },
+  pc_open: { family: 'open', chat: 'apps', live: 'apps', agentOnly: 'websites in Chrome, folders, files, windows, and a new document Decision did not mark' },
   pc_close: { family: 'close', chat: 'whole', live: 'yes', agentOnly: 'several apps, or with other work' },
   pc_media: { family: 'media', chat: 'whole', live: 'yes', agentOnly: 'with other work' },
   pc_act: { family: 'input', chat: 'no', live: 'yes', agentOnly: 'Chat (through control_windows or directly)' },
@@ -26,7 +26,8 @@ export const pcToolRoutes = {
   pc_browser_snapshot: { family: 'read', chat: 'no', live: 'no', agentOnly: 'all' },
   pc_browser_act: { family: 'input', chat: 'no', live: 'no', agentOnly: 'all' },
   codex_prompt: { family: 'code', chat: 'no', live: 'no', agentOnly: 'all' },
-  browser_do: { family: 'navigate', chat: 'no', live: 'yes', agentOnly: 'Chat, and multi-step work on a page' },
+  // Chat: opening a website in the internal browser. A shared tab's page is left to PI there.
+  browser_do: { family: 'navigate', chat: 'whole', live: 'yes', agentOnly: 'with other work, and multi-step work on a page' },
   browser_do_shared: { family: 'input', chat: 'no', live: 'no', agentOnly: 'all' },
 } as const satisfies Record<string, PcActionRoute>;
 

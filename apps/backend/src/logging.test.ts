@@ -1857,7 +1857,7 @@ describe('structured log export', () => {
     }
     logger.info({ step: 2, state: 'blocked', ms: 12, app: 'app-secret' }, 'app.open_step');
     expect(JSON.parse(records[5]!)).toMatchObject({ step: 2, state: 'blocked', ms: 12 });
-    logger.info({ step: 9, state: 'state-secret', ms: 600_001 }, 'app.open_step');
+    logger.info({ step: 300, state: 'state-secret', ms: 600_001 }, 'app.open_step');
     for (const field of ['step', 'state', 'ms']) expect(JSON.parse(records[6]!)).not.toHaveProperty(field);
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');

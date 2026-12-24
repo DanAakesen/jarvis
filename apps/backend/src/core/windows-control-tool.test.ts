@@ -1951,7 +1951,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     function alsoOpens(
       apps: string | readonly string[], options: {
         only?: boolean; together?: boolean; count?: number; needsSuccess?: boolean;
-        steps?: Readonly<Record<string, number | 'blocked'>>;
+        steps?: Readonly<Record<string, number | 'blocked'>>; newDocument?: string;
       } = {},
     ) {
       const names = [apps].flat();
@@ -1971,9 +1971,14 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           if (!key.startsWith('app_at_') || !criteria) continue;
           const id = Object.keys(criteria).find((choiceId) => names.some((name) => criteria[choiceId] === JSON.stringify(name)));
           answers[key] = choice(id ?? 'none', 0.99);
+          if (id && options.newDocument && criteria[id] === JSON.stringify(options.newDocument)) {
+            answers.app_new_document = choice(`word_${key.slice('app_at_'.length)}`, 0.99);
+          }
           const step = options.steps?.[names.find((name) => criteria[id ?? ''] === JSON.stringify(name)) ?? ''] ?? 1;
           const stepKey = key.replace('app_at_', 'app_step_at_');
-          if (body.questions?.[stepKey]) answers[stepKey] = choice(step === 'blocked' ? step : `step_${step}`, 0.99);
+          const offered = body.questions?.[stepKey]?.criteria;
+          const wanted = step === 'blocked' ? step : `step_${step}`;
+          if (offered) answers[stepKey] = choice(wanted in offered ? wanted : 'blocked', 0.99);
         }
         return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
       };
@@ -2252,6 +2257,68 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(piRuns[0]!.fastPath?.note).toContain('Opening Spotify for this message now.');
     });
 
+    it.each(['supported', 'older'] as const)(
+      'opens "a new tab" itself in Chat and Live with no planner, and tells the truth on a %s PC app',
+      async (mode) => {
+        const piRuns: PiVoiceTurn[] = [];
+        const decide = alsoOpens('Notepad', { only: true, newDocument: 'Notepad' });
+        const chat = pcHarness({ onDecision: decide, async *piStream() {} });
+        const live = pcHarness({ onDecision: decide, async *piStream() {} });
+        chat.pc.newDocuments = mode;
+        live.pc.newDocuments = mode;
+
+        await chat.sendChat('Open Notepad in a new tab');
+        const spoken = await speak(live, piRuns, VOICE_TOOL_CONTROL_WINDOWS, 'Open Notepad in a new tab');
+
+        const sent = [{ command: 'open_app', arguments: { app: 'Notepad', newDocument: true } }];
+        expect([chat.pc.commands, live.pc.commands]).toStrictEqual([sent, sent]);
+        const said = mode === 'older' ? 'nothing was typed' : 'Opened Notepad.';
+        expect(chat.messages.at(-1)!.text).toContain(said);
+        expect(JSON.stringify(spoken)).toContain(said);
+        expect([...chat.piInputs, ...piRuns]).toEqual([]);
+      },
+    );
+
+    it('opens a website in the internal browser itself for a whole Chat message, without the planner', async () => {
+      const h = pcHarness({
+        onDecision: (body) => {
+          const overrides: Record<string, unknown> = { target: choice('group_tools', 0.99), whole_request: noul(0.99) };
+          for (const [key, { criteria }] of Object.entries(body.questions ?? {})) {
+            const web = Object.keys(criteria ?? {}).find((id) => id === 'open_web_youtube');
+            if (web) overrides[key] = choice(web, 0.99);
+          }
+          return decisionResponse(body, overrides);
+        },
+        onBrowserFrame: (frame) => frame.kind === 'open' ? { tabId: frame.tabId } : {
+          tabId: frame.tabId, snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/', elements: [],
+        },
+        async *piStream() { yield 'Not used.'; },
+      });
+
+      await h.sendChat('Open YouTube');
+
+      expect(h.browserDispatches.filter(({ kind }) => kind === 'open')).toHaveLength(1);
+      expect(h.piInputs).toEqual([]);
+      expect(h.messages.at(-1)).toMatchObject({ role: 'jarvis', model: null });
+    });
+
+    it('keeps more than four openings in Dan\'s order in Chat and Live without the planner', async () => {
+      const piRuns: PiVoiceTurn[] = [];
+      const apps = ['Paint', 'Spotify', 'Codex', 'Notepad', 'Chrome', 'Edge'];
+      const decide = alsoOpens(apps, {
+        only: true, needsSuccess: false, steps: { Spotify: 2, Codex: 3, Notepad: 4, Chrome: 5, Edge: 6 },
+      });
+      const chat = pcHarness({ onDecision: decide, async *piStream() {} });
+      const live = pcHarness({ onDecision: decide, async *piStream() {} });
+      const text = 'Open Paint, then Spotify, then Codex, then Notepad, then Chrome, then Edge';
+
+      await chat.sendChat(text);
+      await speak(live, piRuns, VOICE_TOOL_CONTROL_WINDOWS, text);
+
+      expect([opened(chat), opened(live)]).toEqual([apps, apps]);
+      expect([...chat.piInputs, ...piRuns]).toEqual([]);
+    });
+
     it('runs ordered opens beside PI\'s other work, without PI waiting to be given the message', async () => {
       let asked = false;
       const h = pcHarness({
@@ -2469,7 +2536,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         { reason: 'executed', appTogether: '0.5–0.8', appsNamed: 2, appsHeld: 0 }],
       ['neither their order nor "together" is sure', { together: 0.7, step: 0.6 }, [],
         { reason: 'low_confidence', appTogether: '0.5–0.8', appsNamed: 2, appsHeld: 2 }],
-      ['the steps contradict "together"', { together: 0.02 }, [],
+      ['the steps contradict "together"', { together: 0.3 }, [],
         { appTogether: '<0.5', appsNamed: 2, appsHeld: 2 }],
       ['one name is unsure', { chromeName: 0.6 }, ['Spotify'],
         { reason: 'app_opens_selected', appTogether: '≥0.9', appsNamed: 1, appsUnsure: 1 }],
@@ -2637,9 +2704,14 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       ['Live Voice', 'Åbn Notepad og skriv min kalender for næste uge i en ny tom fane',
         'Man 09:00 Standup; Ons 13:00 Tandlæge'],
       ['Live Voice', 'Open Notepad and write my vault tasks in a new blank tab', 'Call the dentist; Finish the report'],
+      // Decision names the new document itself, so the one launch already makes it.
+      ['Chat', 'Åbn Notesblok i en ny tom fane og skriv præcis to linjer, Fyrtårn på første linje og Havbrise på '
+        + 'anden linje. Gem ikke dokumentet.', 'Fyrtårn\nHavbrise', 'Notesblok'],
+      ['Live Voice', 'Åbn Notesblok i en ny tom fane og skriv præcis to linjer, Fyrtårn på første linje og Havbrise '
+        + 'på anden linje. Gem ikke dokumentet.', 'Fyrtårn\nHavbrise', 'Notesblok'],
     ] as const)(
       'opens Notepad at once in %s for "%s", reads meanwhile, and writes once into a new empty document',
-      async (channel, message, content) => {
+      async (channel, message, content, blank?: string) => {
         const goal = `In Notepad, open a new blank tab with Ctrl+T, then type "${content}" into the text editor`;
         // The planner is not offered the chord that would open a second tab beside the empty one.
         expect(keySequencesFor('notepad', goal).flat()).toContain('Ctrl+T');
@@ -2661,14 +2733,15 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           opened.push(await call('pc_open', { target: 'app', value: 'Notepad' }));
           written.push(await call('pc_act', { goal }));
         };
+        const lines = content.includes('\n');
         const script = scriptedPcAct([
-          { operation: 'type_focused', text_value: 'value_0' },
+          lines ? typeIntoEditor : { operation: 'type_focused', text_value: 'value_0' },
           { operation: 'done' },
         ]);
         const decide = vi.fn<PcActPlanner['decide']>((input, signal) => script.decide(input, signal));
         const h = pcHarness({
           extraTools: [readTool],
-          onDecision: alsoOpens('Notepad'),
+          onDecision: alsoOpens(blank ?? 'Notepad', blank ? { newDocument: blank } : {}),
           pcActPlanner: { decide },
           async *piStream(input, { callTool }) {
             notes.push(input.fastPathNote);
@@ -2713,8 +2786,10 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
         // The launch is sent and the read is running, although neither has answered.
         await vi.waitFor(() => expect(reading).toBe(true), { timeout: 10_000 });
-        expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
-        expect(notes).toEqual([expect.stringContaining('Opening Notepad for this message now.')]);
+        const launch = blank ? { app: blank, newDocument: true } : { app: 'Notepad' };
+        expect(h.pc.commands).toStrictEqual([{ command: 'open_app', arguments: launch }]);
+        expect(notes).toEqual([expect.stringContaining(`Opening ${launch.app} for this message now.`)]);
+        expect(notes[0]).toContain(blank ? `A new empty document is being made in ${blank}` : 'newDocument true first');
         finishRead();
         await new Promise((resolve) => setTimeout(resolve, 50));
         expect(h.pc.commands).toHaveLength(1);
@@ -2724,14 +2799,14 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
         expect(written).toMatchObject([{ outcome: 'ok' }]);
         expect(opened).toMatchObject([
-          { outcome: 'ok', result: { newDocument: true } },
+          { outcome: 'ok', result: { newDocument: true, ...(blank ? { alreadyOpened: true } : {}) } },
           { outcome: 'ok', result: { newDocument: true, alreadyOpened: true } },
         ]);
         expect(h.pc.commands.filter(({ command }) => command === 'open_app').map(({ arguments: args }) => args))
-          .toStrictEqual([{ app: 'Notepad' }, { app: 'Notepad', newDocument: true }]);
+          .toStrictEqual(blank ? [launch] : [launch, { app: 'Notepad', newDocument: true }]);
         expect(h.pc.typed).toEqual([content]);
         const inputs = h.pc.commands.filter(({ command }) => command === 'uia_act').map(({ arguments: args }) => args);
-        expect(inputs).toMatchObject([{ action: 'type_focused', text: content }]);
+        expect(inputs).toMatchObject([{ action: lines ? 'type' : 'type_focused', text: content }]);
         expect(decide.mock.calls.map(([input]) => input.newDocument)).toEqual([true, true]);
       },
     );

@@ -1306,7 +1306,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
         input.latencyMs >= 0 && input.latencyMs <= 600_000) fields.latencyMs = input.latencyMs;
   }
   if (input.msg === 'app.open_step') {
-    if (typeof input.step === 'number' && Number.isInteger(input.step) && input.step >= 1 && input.step <= 4) {
+    if (typeof input.step === 'number' && Number.isInteger(input.step) && input.step >= 1 && input.step <= 255) {
       fields.step = input.step;
     }
     if (['dispatched', 'opened', 'refused', 'unknown', 'blocked'].includes(String(input.state))) fields.state = input.state;
