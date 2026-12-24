@@ -211,6 +211,16 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(days.dayCounts(), [.chest: 1, .back: 1, .core: 1])
         let first = try XCTUnwrap(JarvisHealthPeriod(startDate: "2026-10-26", endDate: "2026-10-28"))
         XCTAssertEqual(days.dayCounts(in: first), [.chest: 1, .back: 1])
+
+        // 23:30 Sunday and 00:30 Monday in Copenhagen, on the night after the clocks went back.
+        let weekend = try JarvisMuscleDays([
+            log("sunday", "2026-10-25T22:30:00Z", [.quads]),
+            log("monday", "2026-10-25T23:30:00Z", [.calves]),
+        ])
+        let ending = try XCTUnwrap(JarvisHealthPeriod(startDate: "2026-10-19", endDate: "2026-10-25"))
+        let starting = try XCTUnwrap(JarvisHealthPeriod(startDate: "2026-10-26", endDate: "2026-11-01"))
+        XCTAssertEqual(weekend.dayCounts(in: ending), [.quads: 1])
+        XCTAssertEqual(weekend.dayCounts(in: starting), [.calves: 1])
     }
 
     func testEmptiedMinutesSendNullAndAnUntouchedFieldSendsNothing() throws {
