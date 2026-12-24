@@ -568,7 +568,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const appTarget: Promise<ReflexTarget | undefined> = handedOff ? Promise.resolve(handOff.independentAppOpen)
         : dispatchOrigin && dispatchOrigin.held?.() !== false && app.reflexClassifier && !draftCommitToken &&
             !request.mail && !run.resolveBriefing && !run.resolveVisual && app.workspaceCommands.desktopPc &&
-            mayOpenWindowsApp(ownerRequest, dispatchOrigin, request.text)
+            mayOpenWindowsApp(ownerRequest, dispatchOrigin)
           ? findIndependentAppOpen(ownerRequest, app.reflexClassifier, request.text, dispatchOrigin, captureSignal)
           : Promise.resolve(undefined);
       const iphoneCapture = !run.resolveVisual && !dispatchOrigin && host.iphoneVision
@@ -645,7 +645,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // Started inside this turn, so the app it opens is the window the turn is on. PI is not held up by it.
       const opening = independentTarget && windowsOrigin && !draftCommitToken
         ? pcTurnScope.run(pcTurn, () => startIndependentAppOpen(
-            ownerRequest, independentTarget, request.messageId, windowsOrigin, request.text, signal,
+            ownerRequest, independentTarget, request.messageId, windowsOrigin, signal,
           ))
         : undefined;
       const fastPathNote = [earlierAnswer, opening?.note].filter(Boolean).join('\n');

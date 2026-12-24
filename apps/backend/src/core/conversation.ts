@@ -1015,12 +1015,12 @@ return {
             recordChatScrollStop(request, scrollStop, { sessionId, revision: userMessage.id, chainId: userMessage.id });
           }
           const stopAnswered = scrollStop?.wholeRequest === true;
-          // The other one: a short message from a computer that can open apps may be just that, and PI takes seconds to do it.
+          // The other one: a message from a computer that can open apps may ask for one, and PI takes seconds to do it.
           let contextRead: Promise<string | undefined> | undefined;
           let appOpen: ReflexActionResult | null = null;
           if (!scrollStop && piRequested && turnWindowsOrigin && app.reflexClassifier && !session.runtimeTest &&
               attachmentContext.length === 0 && !visualContext && !homeBriefing && !selection &&
-              request.body.sharedScreenContext === undefined && mayOpenWindowsApp(request, turnWindowsOrigin, text)) {
+              request.body.sharedScreenContext === undefined && mayOpenWindowsApp(request, turnWindowsOrigin)) {
             // Read beside the check, so a message that goes on to PI does not wait for both in turn.
             contextRead = app.proactiveConversationContext?.read(request.principal!.objectId);
             void contextRead?.catch(() => {});

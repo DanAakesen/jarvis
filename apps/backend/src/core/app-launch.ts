@@ -6,8 +6,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { currentConfirmationTurn } from './owner-interactions.js';
 import { ToolFailure } from './tool-registry.js';
 
-/** The longest message that may open an app before the rest of it is handled. The only length rule for that. */
-export const appOpenMaxChars = 200;
 const maxTurns = 64;
 
 export type AppLaunchOutcome =

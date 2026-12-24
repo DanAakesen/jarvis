@@ -1397,9 +1397,12 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           if (question.criteria && route in question.criteria) overrides[key] = choice(route, 0.99);
         }
         if (appName) {
-          const names = body.questions?.app_name?.criteria ?? {};
-          const id = Object.keys(names).find((key) => names[key] === JSON.stringify(appName));
-          overrides.app_name = choice(id ?? 'none', appConfidence);
+          // A long message spreads the words over several app name questions.
+          for (const [question, { criteria }] of Object.entries(body.questions ?? {})) {
+            if (!question.startsWith('app_name') || !criteria) continue;
+            const id = Object.keys(criteria).find((key) => criteria[key] === JSON.stringify(appName));
+            overrides[question] = choice(id ?? 'none', appConfidence);
+          }
         }
         return decisionResponse(body, overrides);
       };
@@ -2012,13 +2015,118 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(launches(h)).toBe(opens);
     });
 
-    it('opens nothing ahead of a message over the length limit', async () => {
-      const h = pcHarness({ onDecision: alsoOpens('Chrome'), async *piStream() { yield 'On it.'; } });
+    /** Well past 200 characters and 40 words, over several lines, with work to be done in Dan's order. */
+    const orderedRequest = [
+      'Åbn Visual Studio Code, mens du gør resten af det her for mig i den rækkefølge jeg skriver det:',
+      '',
+      '1. Find en billig flybillet fra København til Barcelona i næste uge, helst uden mellemlanding og med afgang om formiddagen.',
+      '2. Når du har fundet den, så tjek min kalender for onsdag og torsdag og se, om afgangen passer med mine møder.',
+      '3. Skriv derefter en kort note med pris, afgangstid og flyselskab.',
+      '4. Og slå til sidst lyden fra på computeren, når noten er skrevet.',
+    ].join('\n');
 
-      await h.sendChat(`Åbn Chrome og ${'find en flybillet '.repeat(12)}`);
+    it('opens the app a long multi-line Chat message asks for once, and gives PI every instruction in order', async () => {
+      const bodies: DecisionBody[] = [];
+      let asked = false;
+      const h = pcHarness({
+        onDecision: (body) => { bodies.push(body); return alsoOpens('Visual Studio Code')(body); },
+        async *piStream(_input, { callTool }) {
+          asked = true;
+          await callTool('pc_open', { target: 'app', value: 'Visual Studio Code' });
+          await callTool('pc_media', { action: 'mute' });
+          yield 'Done in order.';
+        },
+      });
+      const release = heldReceipts(h);
 
-      expect(h.piInputs.map((input) => input.fastPathNote)).toEqual([undefined]);
-      expect(h.pc.commands).toEqual([]);
+      const turn = h.sendChat(orderedRequest);
+      await vi.waitFor(() => expect(asked).toBe(true), { timeout: 10_000 });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      // Nothing that depends on the message's later steps runs ahead of PI.
+      expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Visual Studio Code' } }]);
+      release();
+      expect((await turn).statusCode).toBe(200);
+
+      expect(orderedRequest.length).toBeGreaterThan(200);
+      expect(h.piInputs.map((input) => input.text)).toEqual([orderedRequest]);
+      expect(h.piInputs[0]!.fastPathNote).toContain('Opening Visual Studio Code for this message now.');
+      expect(bodies).toHaveLength(1);
+      expect((bodies[0] as { state: { text: string } }).state.text).toBe(orderedRequest);
+      expect(launches(h)).toBe(1);
+      expect(h.pc.commands.map(({ command }) => command).filter((command) => command === 'media')).toHaveLength(1);
+      expect(h.pc.commands.at(-1)).toMatchObject({ command: 'media' });
+    });
+
+    it('splits a very long message\'s app names within the choice limit, and names no app when parts disagree', async () => {
+      const nameQuestions: Array<Array<Record<string, string>>> = [];
+      let second = '';
+      const h = pcHarness({
+        onDecision: async (body) => {
+          const parts = Object.entries(body.questions ?? {}).filter(([key]) => key.startsWith('app_name'));
+          nameQuestions.push(parts.map(([, question]) => question.criteria!));
+          const reply = await (await alsoOpens('Chrome')(body)).json() as { answers: Record<string, unknown> };
+          const [key, question] = parts.at(-1)!;
+          if (second) {
+            const id = Object.keys(question.criteria!)
+              .find((candidate) => question.criteria![candidate] === JSON.stringify(second));
+            reply.answers[key] = choice(id!, 0.99);
+          }
+          return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+        async *piStream() { yield 'On it.'; },
+      });
+      const long = `Åbn Chrome og læs det her: ${Array.from({ length: 200 }, (_, index) => `ord${index}`).join(' ')} Spotify`;
+
+      await h.sendChat(long);
+      expect(nameQuestions[0]!.length).toBeGreaterThan(1);
+      expect(nameQuestions[0]!.every((criteria) => Object.keys(criteria).length <= 255)).toBe(true);
+      expect(launches(h)).toBe(1);
+
+      second = 'Spotify';
+      await h.sendChat(long);
+      expect(launches(h)).toBe(1);
+      expect(h.piInputs.map((input) => input.text)).toEqual([long, long]);
+      expect(h.piInputs[1]!.fastPathNote).toBeUndefined();
+    });
+
+    it.each([
+      ['a control call handed to PI', VOICE_TOOL_CONTROL_WINDOWS],
+      ['a direct ask_jarvis call', VOICE_TOOL_ASK_JARVIS],
+    ] as const)('passes a long multi-line spoken request to PI whole, with one launch, for %s', async (_case, tool) => {
+      const piRuns: PiVoiceTurn[] = [];
+      const h = pcHarness({ onDecision: alsoOpens('Visual Studio Code'), async *piStream() {} });
+      const host = {
+        app: h.app, request: voiceRequest(h), log: h.app.log, clock: { now: () => 0 }, language: 'da',
+        sessionSignal: new AbortController().signal, ownerId: h.owner, ownerSessionId: undefined,
+        uiNavSessionId: 'voice-nav', voiceScope: 'windows',
+        piTurns: {
+          run: async (turn: PiVoiceTurn) => {
+            piRuns.push(turn);
+            return { outcome: 'ok', reply: 'Done in order.', acknowledged: true };
+          },
+          cancel: () => {},
+        },
+        windowsControlTiming: { beginAttempt: () => undefined }, iphoneVision: undefined,
+        captureWindowsScreen: () => undefined, getActiveUiNavSession: () => undefined, emitToolState: () => {},
+        refreshProactiveContext: async () => undefined, formatVoiceConversationContext: () => undefined,
+      } as unknown as VoiceToolHost;
+
+      const result = await handOffToPi(createVoiceToolExecutor(host)).execute({
+        request: {
+          tool, callId: 'call-1', turnId: 'turn-1', text: orderedRequest, messageId: '4711', sessionId: '101',
+          carPlay: false, typed: false,
+          windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+        },
+        signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+      });
+
+      expect(result).toMatchObject({ kind: 'output', output: { ok: true, answer: 'Done in order.' } });
+      expect(piRuns).toHaveLength(1);
+      expect(piRuns[0]).toMatchObject({
+        text: orderedRequest,
+        fastPath: { note: expect.stringContaining('Opening Visual Studio Code for this message now.') },
+      });
+      expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Visual Studio Code' } }]);
     });
 
     it.each([
