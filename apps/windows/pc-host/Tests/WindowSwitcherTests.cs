@@ -994,6 +994,52 @@ public sealed class WindowSwitcherTests
     public void Matcher_StillTakesAPlainNameWithFillerWords(string wanted, string installed) =>
         Assert.Single(InstalledAppMatcher.FindBestMatches(wanted, [new InstalledApp(installed, installed)]));
 
+    private static readonly InstalledApp Edge = new("Microsoft Edge", "Microsoft Edge.lnk",
+        ExecutablePath: @"C:\Edge\Application\msedge.exe", AppUserModelId: "MSEdge");
+
+    [Theory]
+    [InlineData("Edge")]
+    [InlineData("Microsoft Edge")]
+    [InlineData("msedge")]
+    public void Matcher_OpensEdgeItselfOnlyWhenAskedForByName(string wanted)
+    {
+        var listed = new InstalledApp("Microsoft Edge", "MSEdge", IsPackaged: true);
+        InstalledApp[] installed = [new("Solid Edge", "SolidEdge.lnk"), Edge, listed];
+
+        Assert.Equal(Edge, Assert.Single(InstalledAppMatcher.FindOpenMatches(wanted, installed)));
+        Assert.Equal(listed, Assert.Single(InstalledAppMatcher.FindOpenMatches(wanted, [listed])));
+        // Closing and everything else that matches names still never get it.
+        Assert.Empty(InstalledAppMatcher.FindBestMatches(wanted, [Edge, listed]));
+    }
+
+    [Fact]
+    public void Matcher_KeepsOtherEdgeEntriesExcluded()
+    {
+        InstalledApp[] others =
+        [
+            new("Microsoft Edge", "Edge.lnk", ExecutablePath: @"C:\Edge\msedge_proxy.exe"),
+            new("Microsoft Edge", "Edge.lnk", ExecutablePath: @"C:\Edge\msedge.exe",
+                AppUserModelId: "MSEdge._crx_site"),
+            new("Microsoft Edge", "MSEdge._crx_site", IsPackaged: true),
+            new("Edge", "Edge.lnk", ExecutablePath: @"C:\Edge\msedge_proxy.exe"),
+        ];
+
+        Assert.Empty(InstalledAppMatcher.FindOpenMatches("Microsoft Edge", others));
+        foreach (var wanted in new[] { "Microsoft", "Edge Beta", "Microsoft Edge (Work)", "Edg" })
+            Assert.Empty(InstalledAppMatcher.FindOpenMatches(wanted, [Edge]));
+    }
+
+    [Fact]
+    public void OpenApp_TakesAnEdgeWindowButNotAnEdgeWebAppAsProof()
+    {
+        var edge = WindowsCommandExecutor.WindowsOf(Edge, [Edge]);
+        DesktopWindow Window(string appId) => new(default, "New tab", "msedge", appId);
+
+        Assert.True(edge(Window("MSEdge")));
+        Assert.True(edge(Window("MSEdge.UserData.Profile1")));
+        Assert.False(edge(Window("MSEdge._crx_site")));
+    }
+
     [Fact]
     public async Task OpenInEditor_TheNamedWindowStopsCountingOnceItShowsAnotherDocument()
     {

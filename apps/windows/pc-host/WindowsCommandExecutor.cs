@@ -444,12 +444,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     {
         var started = Stopwatch.GetTimestamp();
         var installed = await _openableApps.Load().WaitAsync(cancellationToken).ConfigureAwait(false);
-        var matches = InstalledAppMatcher.FindBestMatches(app, installed);
+        var matches = InstalledAppMatcher.FindOpenMatches(app, installed);
         if (matches.Count == 0)
         {
             // A kept list is never why an app is reported missing.
             installed = await _openableApps.Load(fresh: true).WaitAsync(cancellationToken).ConfigureAwait(false);
-            matches = InstalledAppMatcher.FindBestMatches(app, installed);
+            matches = InstalledAppMatcher.FindOpenMatches(app, installed);
         }
         if (matches.Count == 0) throw new CommandRefusedException("not_found");
         if (matches.Count > 1)

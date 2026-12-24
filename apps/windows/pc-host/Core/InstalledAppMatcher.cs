@@ -31,6 +31,13 @@ public static class InstalledAppMatcher
     private static string[] RequestWords(string requestedName) =>
         Words(requestedName.ToLowerInvariant()).Where(word => word.Length > 0).ToArray();
 
+    // What opening may start: FindBestMatches never returns Edge, so only asking for the browser itself gets it.
+    public static IReadOnlyList<InstalledApp> FindOpenMatches(string requestedName, IReadOnlyList<InstalledApp> apps) =>
+        Normalize(requestedName) is "edge" or "microsoftedge" or "msedge" &&
+        apps.FirstOrDefault(IsEdgeBrowser) is { } edge
+            ? [edge]
+            : FindBestMatches(requestedName, apps);
+
     public static IReadOnlyList<InstalledApp> FindBestMatches(string requestedName, IEnumerable<InstalledApp> apps)
     {
         if (Normalize(requestedName).Length == 0) return [];
@@ -197,6 +204,14 @@ public static class InstalledAppMatcher
             executable is not null && (executable.Equals("msedge.exe", StringComparison.OrdinalIgnoreCase) ||
                 executable.Equals("msedge_proxy.exe", StringComparison.OrdinalIgnoreCase));
     }
+
+    // The browser's own entry, under its own name: not a web app, a proxy, a profile or another channel.
+    private static bool IsEdgeBrowser(InstalledApp app) => Normalize(app.Name) == "microsoftedge" &&
+        (app.IsPackaged
+            ? app.Target.Equals("MSEdge", StringComparison.OrdinalIgnoreCase)
+            : app.ExecutablePath?.Replace('\\', '/').Split('/').Last()
+                  .Equals("msedge.exe", StringComparison.OrdinalIgnoreCase) == true &&
+              app.AppUserModelId?.Contains("_crx_", StringComparison.OrdinalIgnoreCase) != true);
 
     // "+" and "#" are part of a name ("Notepad++", "C#"), so they read as the words Dan says for them.
     public static string Normalize(string value) =>
