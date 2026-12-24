@@ -238,6 +238,69 @@ describe('the picture of a typed Send', () => {
     expect(w.records.at(-1)!.context).toMatchObject({ visualReason: 'frame_unavailable', ...gone });
   });
 
+  describe('retried after the call was lost', () => {
+    // The first call uploaded the picture and never took the Send; the returning one has the same store and conversation.
+    const lost = async (close: (a: ReturnType<typeof world>) => void, config: Config = {}) => {
+      const a = world();
+      a.share('started');
+      const frameId = await a.upload();
+      const turn = a.turn(frameId);
+      close(a);
+      a.clock.now += 5_000;
+      const b = world({ ...config, after: a, grantId: 'grant-2' });
+      b.view.sharing = [];
+      return { a, b, frameId, retry: { ...turn, grantId: 'grant-2' } };
+    };
+    const lostLine = (a: ReturnType<typeof world>) => { a.visuals.close(true); a.controller.abort(); };
+
+    it('describes the send-time picture once, without a running share', async () => {
+      const { a, b, frameId, retry } = await lost(lostLine);
+      const context = await b.visuals.resolve(retry);
+      expect(context).toEqual({ source: 'camera', turnId: TURN, capturedAt: new Date(NOW).toISOString(), description: 'A red mug.' });
+      expect(b.visuals.confirm(context)).toBe(context);
+      expect([a.captions.length, b.captions.length]).toEqual([0, 1]);
+      expect(unused(b.frameStore, frameId)).toBe(false);
+    });
+
+    it.each([
+      ['the first call was ended instead', (a: ReturnType<typeof world>) => { a.visuals.close(false); }, () => {}],
+      ['Dan stops the source on the returning call', lostLine, (b: ReturnType<typeof world>) => { b.share('stopped'); }],
+      ['Dan ends the returning call', lostLine, (b: ReturnType<typeof world>) => { b.visuals.close(false); }],
+      ['the frame expired', lostLine, (b: ReturnType<typeof world>) => { b.clock.now += 55_000; }],
+    ])('is unavailable and unread when %s', async (_label, close, change) => {
+      const { b, frameId, retry } = await lost(close);
+      change(b);
+      await expect(b.visuals.resolve(retry)).resolves.toMatchObject(gone);
+      expect(b.captions).toEqual([]);
+      expect(unused(b.frameStore, frameId)).toBe(false);
+    });
+
+    it('is withdrawn when Dan stops the source while it is being read', async () => {
+      const model = gate();
+      const { b, retry } = await lost(lostLine, { model: async () => { await model.pass(); return 'A red mug.'; } });
+      const pending = b.visuals.resolve(retry);
+      await model.arrived;
+      b.share('stopped');
+      model.release();
+      await expect(pending).resolves.toMatchObject(gone);
+      expect(JSON.stringify(b.records)).not.toContain('red mug');
+    });
+
+    it.each([
+      ['sideband_lost', 'A red mug.'],
+      ['hangup', UNAVAILABLE_DESCRIPTION],
+    ])('follows why the epoch ended: %s', async (reason, description) => {
+      const w = world();
+      w.share('started');
+      const frameId = await w.upload();
+      const turn = w.turn(frameId);
+      w.visuals.lifecycle({ kind: 'ended', epoch: 1, reason } as never);
+      w.view.epoch = 2;
+      w.share('started');
+      await expect(w.visuals.resolve({ ...turn, epoch: 2 })).resolves.toMatchObject({ description });
+    });
+  });
+
   it('says the picture is unavailable when it cannot be described, keeping why', async () => {
     const w = world({ model: () => Promise.reject(new ScreenVisionError(429, 'Budget spent.', 'budget_exhausted')) });
     w.share('started');

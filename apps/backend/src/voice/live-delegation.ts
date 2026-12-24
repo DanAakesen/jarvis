@@ -138,6 +138,8 @@ export type LiveOwnerWords = Omit<VoiceToolRequest, keyof VoiceToolIdentity | 't
  */
 export type LiveOwnerWordsResult =
   | { readonly kind: 'final'; readonly words: LiveOwnerWords }
+  /** The call may come from the model reading a typed answer, with no new spoken words. */
+  | { readonly kind: 'typed_answer' }
   /** No spoken request is associated with the call. */
   | { readonly kind: 'uncorrelated' }
   /** Those words already went with an earlier request; `by` names the delegations that got them. */
@@ -257,6 +259,13 @@ export interface LiveDelegationAdapter {
   detach(keep: (identity: VoiceToolIdentity & { readonly delegationId: string }, tool: string) => boolean): readonly LiveDetachedCall[];
 }
 
+// Live only. The model must not fill the air after the typed answer, so this never asks for a repeat on its own.
+const TYPED_ANSWER: VoiceToolOutput = {
+  ok: false,
+  status: 'typed_answer_only',
+  doNotRetry: true,
+  message: 'Nothing was run: the typed message is already answered. Add nothing to that answer. Only if Dan also asked aloud for something that is not done, ask him to say it again.',
+};
 // The same refusals Realtime gives (relay.ts), so the model hears one wording on both families.
 const UNCORRELATED: VoiceToolOutput = {
   ok: false,
@@ -457,6 +466,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       if (side.tool.needsOwnerWords) {
         const resolved = await ownerWords(slot, slot.tool);
         if (slot.settled) return;
+        if (resolved.kind === 'typed_answer') return answer(slot, TYPED_ANSWER);
         if (resolved.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
         if (resolved.kind === 'taken') return answer(slot, taken(resolved.by));
         if (resolved.kind === 'unavailable') return answer(slot, unavailableWords(resolved.recognitionDown));
@@ -491,6 +501,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       if (!isVoiceServerToolName(call.name)) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: call.name }, 'unsupported_tool').output);
       const owner = await ownerWords(slot, call.name);
       if (slot.settled) return;
+      if (owner.kind === 'typed_answer') return answer(slot, TYPED_ANSWER);
       if (owner.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
       if (owner.kind === 'taken') return answer(slot, taken(owner.by));
       if (owner.kind === 'unavailable') return answer(slot, unavailableWords(owner.recognitionDown));

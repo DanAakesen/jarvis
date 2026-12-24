@@ -300,6 +300,8 @@ LiveTransportOptions,
   readonly beforeTypedSave?: () => Promise<unknown>;
   /** Called once a typed turn's answer is in History, with the turn's `clientMessageId` and the answer's message id. */
   readonly typedAnswerStored?: (clientMessageId: string, messageId: string) => void;
+  /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
+  readonly typedAnswerHandedOff?: (epoch: number, eventId: string) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -906,6 +908,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error');
       }
       cancelReoffer?.();
+      // A lost socket is the one end that leaves the conversation for its owner to return to, and only once the client has learned its id
+      // (a `ready` went out, or it named the id itself). End, hangup, content, a replacement, a revocation, a shutdown and a failure never
+      // do.
+      const retain = reason === 'socket' && own !== undefined && (readySent || returned);
+      // Before `abort`, which would discard the frames a return to this conversation may still need.
+      visuals?.close(retain || (reason === 'replaced' && handedOver));
       abort.abort();
       if (slot.active === entry) slot.active = undefined;
       held.length = 0;
@@ -921,15 +929,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       settle(transport);
       typed?.closeSocket();
       const [code, text] = close ? [close.code, close.reason] as const : CLOSE[reason];
-      // A lost socket is the one end that leaves the conversation for its owner to return to, and only once the client has learned its id
-      // (a `ready` went out, or it named the id itself). End, hangup, content, a replacement, a revocation, a shutdown and a failure never
-      // do. It is recorded before anything awaits, so a return that arrives at once finds it; the call's own grant, transport, stop link
-      // and runs are closed above and are never carried over.
-      let retain = false;
-      if (reason === 'socket' && own !== undefined && (readySent || returned)) {
-        retain = true;
-        slot.retained = { ...own, store, log };
-      }
+      // Recorded before anything awaits, so a return that arrives at once finds it; the call's own grant, transport, stop link and runs
+      // are closed above and are never carried over.
+      if (retain) slot.retained = { ...own!, store, log };
       if (reason !== 'socket') {
         try {
           if (NOTIFIED.has(reason)) {
@@ -1261,10 +1263,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedAnswerHandedOff, ...transportBindings } = bindings;
         beforeTypedSave = saidFirst;
         typedAnswerStored = answerNamed;
-        // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
+        // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's reply-aloud append
         // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
         const sideband: LiveSidebandPort = {
           attach: (sessionId, handlers, signal) => options.ports.sideband.attach(sessionId, {
@@ -1385,6 +1387,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         const answered: typeof answeredTurn = {
           ...answeredTurn,
           ...(visuals ? { visual: visuals.resolve, confirmVisual: visuals.confirm } : {}),
+          speak: (content, eventId) => {
+            const epoch = answeredTurn.epoch();
+            const outcome = answeredTurn.speak(content, eventId);
+            if (epoch !== undefined && (outcome === 'sent' || outcome === 'queued')) {
+              try { typedAnswerHandedOff?.(epoch, eventId); } catch (error) { log.warn({ where: 'typed_handed_off', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+            }
+            return outcome;
+          },
           run: (request, onDispatched, hold) => {
             const callId = `${TYPED_CALL_PREFIX}${request.messageId}`;
             if (typedTurns.has(callId)) return answeredTurn.run(request, onDispatched, hold);
@@ -1409,7 +1419,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           close: (code, reason) => { finish('typed', { code, reason }); },
           bindContext: options.bindContext ?? refuseWindowsContext,
           ...(typedMode === 'answered' ? { answered: typedWorkspace.answered(answered) } : {}),
-          // What happened to a stored answer's spoken append, and what the provider's transcript showed after it: fixed words and the
+          // What happened to a stored answer's reply-aloud append, and what the provider's transcript showed after it: fixed words and the
           // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
           onOutcome: outcome => {
             if (outcome.kind === 'handoff') {
