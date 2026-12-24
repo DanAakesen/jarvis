@@ -417,8 +417,8 @@ test("the Activity Day view links a workout only when there is one, draws no bar
   try {
     const { ActivityDay } = await vite.ssrLoadModule("/src/home/ActivityDay.tsx");
     const none = { value: null, target: null, note: "Not synced" };
-    const day = (workouts, sleep) => renderToStaticMarkup(createElement(ActivityDay, { show: () => true, kcal: undefined, restingBurned: null, activeBurned: null, budgetNote: null, protein: undefined,
-      steps: none, sleep, workouts, log: new Map(), openHealth() {}, openTargets() {} }));
+    const day = (workouts, sleep, muscles = []) => renderToStaticMarkup(createElement(ActivityDay, { show: () => true, kcal: undefined, restingBurned: null, activeBurned: null, budgetNote: null, protein: undefined,
+      steps: none, sleep, workouts, muscles, log: new Map(), openHealth() {}, openTargets() {} }));
     const goal = (html, id) => html.split('data-home-goal="' + id + '"')[1].split("</button>")[0];
 
     const empty = day([], { value: 7, target: null, note: "" });
@@ -426,6 +426,11 @@ test("the Activity Day view links a workout only when there is one, draws no bar
     assert.doesNotMatch(empty, /View workout/);
     assert.match(goal(empty, "sleep"), /jv-kpi__bar is-none/, "7 hours with no target draws no bar");
     assert.doesNotMatch(day(null, none), /View workout/);
+
+    const logged = day([], none, ["Chest", "Triceps"]);
+    assert.match(logged, /No workout today/);
+    assert.match(logged, /Chest, Triceps/);
+    assert.doesNotMatch(logged, /View workout/, "muscles logged without a workout are not a session");
 
     const trained = day([{ id: "a", source: "healthkit", activeKcal: 300, type: "Running", name: "Run" }], { value: 7, target: 8, note: "" });
     assert.match(trained, /View workout/);
