@@ -1287,7 +1287,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       const value = input[key];
       if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
     }
-    for (const key of ['appIntent', 'appIndependent', 'appTogether', 'appOnly', 'appCount']) {
+    for (const key of ['appIntent', 'appIndependent', 'appTogether', 'appOnly', 'appCount', 'appLiteral']) {
       if (appGateBands.has(String(input[key]))) fields[key] = input[key];
     }
     for (const key of ['appsCounted', 'appsNamed', 'appsUnsure', 'appsHeld', 'appSteps']) {

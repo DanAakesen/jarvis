@@ -2815,6 +2815,161 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     const taskLines = 'Call the dentist\nFinish the report\nBook the train';
     const typeIntoEditor = { operation: 'type', target: 'element_0', text_value: 'value_0' };
 
+    const literalMessage = 'Åbn Notesblok i en ny tom fane og skriv præcis to linjer, Fyrtårn på første linje og '
+      + 'Havbrise på anden linje. Gem ikke dokumentet.';
+
+    /** `alsoOpens` for that message, plus Decision's labels when the lines are asked for. */
+    function literalDecision(options: { literal?: boolean; unsureWords?: boolean; unsureName?: boolean } = {}) {
+      const opens = alsoOpens('Notesblok', { newDocument: 'Notesblok' });
+      return async (body: DecisionBody) => {
+        const tokens = (body as { state?: { tokens?: readonly string[] } }).state?.tokens;
+        if (tokens) {
+          return decisionResponse(body, {
+            literal_lines: choice('count_2', 0.99),
+            literal_in_order: noul(options.unsureWords ? 0.02 : 0.99),
+            ...Object.fromEntries(['Fyrtårn', 'Havbrise'].map((word) =>
+              [`literal_at_${tokens.indexOf(word)}`, choice('line_start', 0.99)])),
+          });
+        }
+        const { answers } = await (await opens(body)).json() as { answers: Record<string, unknown> };
+        for (const [key, value] of Object.entries(answers)) {
+          if (options.unsureName && key.startsWith('app_at_')) answers[key] = { ...value as object, confidence: 0.4 };
+        }
+        return new Response(JSON.stringify({ answers: {
+          ...answers, app_literal_write: noul(options.literal === false ? 0.02 : 0.99),
+        } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+    }
+
+    const literalChannels = ['Chat', 'Live control_windows', 'Live ask_jarvis'] as const;
+
+    /** One owner turn in that channel, with PI (when it is asked) opening and writing as its note tells it to. */
+    function literalTurn(channel: typeof literalChannels[number], decide: (body: DecisionBody) => Promise<Response>) {
+      const bodies: DecisionBody[] = [];
+      const piNotes: Array<string | undefined> = [];
+      const piResults: unknown[] = [];
+      const work = async (call: (name: string, payload: Record<string, unknown>) => Promise<unknown>) => {
+        piResults.push(await call('pc_open', { target: 'app', value: 'Notesblok', newDocument: true }));
+        piResults.push(await call('pc_act', { goal: 'Type "Fyrtårn\nHavbrise" into the text editor' }));
+      };
+      const h = pcHarness({
+        onDecision: (body) => { bodies.push(body); return decide(body); },
+        pcActPlanner: scriptedPcAct([typeIntoEditor, { operation: 'done' }]),
+        async *piStream(input, { callTool }) {
+          piNotes.push(input.fastPathNote);
+          await work(async (name, payload) => (await callTool(name, payload)).body);
+          yield 'Written.';
+        },
+      });
+      const run = async () => {
+        if (channel === 'Chat') return h.sendChat(literalMessage);
+        // Production stores the spoken message before anything runs; pc_act verifies it.
+        h.messages.push({ id: '4711', sessionId: '101', role: 'dan', text: literalMessage, model: null, at: new Date() });
+        return handOffToPi(createVoiceToolExecutor({
+          ...liveHost(h, []),
+          piTurns: createPiVoiceTurns({
+            agent: {
+              async *stream(input) {
+                piNotes.push(input.fastPathNote);
+                await work(async (name, payload) => (await h.app.inject({
+                  method: 'POST', url: `/tools/${name}`, payload,
+                  headers: {
+                    authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                    'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711',
+                  },
+                })).json());
+                yield 'Written.';
+              },
+            },
+            signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+          }),
+        })).execute({
+          request: {
+            tool: channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS,
+            callId: 'call-1', turnId: 'turn-1', text: literalMessage, messageId: '4711', sessionId: '101',
+            carPlay: false, typed: false, windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+          },
+          signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+        });
+      };
+      return { h, run, bodies, piNotes, piResults };
+    }
+
+    const inputs = (h: ReturnType<typeof pcHarness>) =>
+      h.pc.commands.filter(({ command }) => command === 'uia_act').map(({ arguments: args }) => args);
+
+    it.each(literalChannels)(
+      'opens one new tab and types the given lines once in %s, without PI or a lookup', async (channel) => {
+        const { h, run, bodies, piNotes } = literalTurn(channel, literalDecision());
+        const release = heldReceipts(h);
+
+        const turn = run();
+        await vi.waitFor(() => expect(launches(h)).toBe(1), { timeout: 10_000 });
+        await settle();
+        // Nothing is typed until the PC proves the empty document.
+        expect(h.pc.commands).toStrictEqual(
+          [{ command: 'open_app', arguments: { app: 'Notesblok', newDocument: true } }]);
+        release();
+        const result = await turn;
+
+        expect(piNotes).toEqual([]);
+        expect(launches(h)).toBe(1);
+        expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
+        expect(inputs(h)).toMatchObject([{ action: 'type', text: 'Fyrtårn\nHavbrise' }]);
+        // One call to route the message and one to select the words.
+        expect(bodies).toHaveLength(2);
+        // The PC reports the app by its own name.
+        const opened = 'Opened Notepad. Typed it in the app on your PC; I pressed nothing after it.';
+        if (channel === 'Chat') expect(h.messages.at(-1)).toMatchObject({ text: opened, model: null });
+        else {
+          expect(result).toMatchObject({
+            output: channel === 'Live ask_jarvis' ? { ok: true, answer: opened } : { ok: true, message: opened },
+          });
+        }
+      },
+    );
+
+    it.each(literalChannels)(
+      'hands %s to PI when Decision is unsure of the words, keeping the one open', async (channel) => {
+        const { h, run, piNotes, piResults } = literalTurn(channel, literalDecision({ unsureWords: true }));
+
+        await run();
+
+        expect(piNotes).toEqual([expect.stringContaining('Notesblok')]);
+        expect(launches(h)).toBe(1);
+        expect(piResults).toMatchObject([{ outcome: 'ok', result: { alreadyOpened: true } }, { outcome: 'ok' }]);
+        expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
+        expect(inputs(h)).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      ['the words need more than copying', { literal: false }],
+      ['the app name is unsure', { unsureName: true }],
+    ] as const)('selects no words itself in Chat when %s', async (_case, options) => {
+      const { h, run, bodies, piNotes } = literalTurn('Chat', literalDecision(options));
+
+      await run();
+
+      expect(bodies.filter((body) => (body as { state?: { tokens?: unknown } }).state?.tokens)).toEqual([]);
+      expect(piNotes).toHaveLength(1);
+      expect(launches(h)).toBe(1);
+      expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
+    });
+
+    it.each(literalChannels)(
+      'types nothing and does not ask PI again in %s when the open proves nothing', async (channel) => {
+        const { h, run, piNotes } = literalTurn(channel, literalDecision());
+        h.pc.mode = 'garbled';
+
+        await run();
+
+        expect(piNotes).toEqual([]);
+        expect(launches(h)).toBe(1);
+        expect(h.pc.typed).toEqual([]);
+      },
+    );
+
     it.each([
       ['vault tasks in straight quotes', `Type "${taskLines}" into the text editor`, taskLines],
       ['vault tasks with escaped breaks', `Type ${JSON.stringify(taskLines)} into the text editor`, taskLines],
