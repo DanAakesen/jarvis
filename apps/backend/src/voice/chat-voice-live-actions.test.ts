@@ -4,6 +4,9 @@ import { deviceOnlyRefusal } from '../core/apple-maps.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { travelLegIds } from '../google/tools.js';
 import { createOwnerInteractionsFake } from '../pi/conformance/groups/core-stubs.testkit.js';
+import { factoryGroup } from '../pi/conformance/groups/factory.testkit.js';
+import { projectIds } from '../pi/conformance/groups/factory-seed.testkit.js';
+import type { createFakeTaskController, createFakeTaskStore } from '../pi/conformance/groups/factory-stores.testkit.js';
 import { createFakeGoogle } from '../pi/conformance/groups/google-fake.testkit.js';
 import { NOW, OWNER, TIME_ZONE, draftIds, eventIds, googleSeed, labelIds, mailIds } from '../pi/conformance/groups/google-seed.testkit.js';
 import { composeHealthModule } from '../pi/conformance/groups/health.testkit.js';
@@ -58,6 +61,7 @@ interface Domain {
   /** Attaches fakes that need the running app, such as the iPhone. */
   readonly connect?: (world: ParityWorld) => Promise<void>;
   readonly external?: () => readonly unknown[];
+  readonly close?: () => void;
   readonly actions: readonly Action[];
 }
 
@@ -125,6 +129,11 @@ const calendar = () => google(fake => [
     tool: 'calendar_today_agenda', said: 'what is on my calendar today?', read: true, writes: 0, args: {},
     verify: result => { expect(JSON.stringify(result.events)).toContain('Sync with Anna'); },
   },
+  {
+    tool: 'calendar_find_free_slots', said: 'when am I free for an hour today?', read: true, writes: 0,
+    args: { startDateTime: '2026-11-23T08:00:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00', durationMinutes: 60 },
+    verify: result => { expect(result.slots.length).toBeGreaterThan(0); },
+  },
 ]);
 
 const mail = () => google(fake => [
@@ -146,6 +155,11 @@ const mail = () => google(fake => [
     tool: 'mail_label', said: 'label the train receipt as Receipts and mark it as read', writes: 1,
     args: { messageId: mailIds.labelMe, add: ['Receipts'], remove: ['UNREAD'] },
     verify: () => { expect(fake.message(mailIds.labelMe)?.labelIds).toContain(labelIds.receipts); },
+  },
+  {
+    tool: 'mail_update_draft', said: 'change my draft to Anna to say I will pay by Friday and want a receipt', writes: 1,
+    args: { draftId: draftIds.invoiceReply, to: ['anna@example.com'], subject: 'Re: Invoice 2026-114 for November', body: 'Hi Anna, I will pay by Friday. Please send the receipt. Dan' },
+    verify: () => { expect(fake.drafts().find(draft => draft.draftId === draftIds.invoiceReply)?.body).toContain('send the receipt'); },
   },
   {
     tool: 'mail_delete_draft', said: 'delete my meeting notes draft', writes: 1, args: { draftId: draftIds.notes },
@@ -213,6 +227,19 @@ function notes(): Domain {
         tool: 'memory_search', said: 'How do I take my coffee?', read: true, args: { query: 'coffee' },
         verify: result => { expect(JSON.stringify(result)).toContain('coffee black'); },
       },
+      {
+        tool: 'memory_correct', said: 'Actually the Jarvis backend now runs in Sweden Central',
+        args: { memoryId: '2', content: 'The Jarvis backend runs on Azure Container Apps in Sweden Central.' },
+        verify: () => { expect(JSON.stringify([...fixtures.memory.records.values()])).toContain('in Sweden Central'); },
+      },
+      {
+        tool: 'memory_list', said: 'What do you remember about me?', read: true, args: {},
+        verify: result => { expect(result.count).toBeGreaterThanOrEqual(3); },
+      },
+      {
+        tool: 'inbox_items', said: 'What is in my inbox?', read: true, args: {},
+        verify: result => { expect(JSON.stringify(result.items)).toContain('Compare bike lights for winter'); },
+      },
     ],
   };
 }
@@ -261,10 +288,130 @@ function health(): Domain {
         tool: 'gym_sessions', said: 'show my latest workouts', read: true, args: { operation: 'list' },
         verify: result => { expect(result.items.length).toBeGreaterThanOrEqual(4); },
       },
+      {
+        tool: 'health_saved_food', said: 'what is saved for my protein shake?', read: true, args: { operation: 'lookup_saved', name: 'Protein shake' },
+        verify: result => { expect(result).toMatchObject({ status: 'available', source: 'favorite', intakeLogged: false }); },
+      },
+      {
+        tool: 'health_nutrition_suggest', said: 'how much protein do I still need today?', read: true, args: {},
+        verify: result => { expect(result).toMatchObject({ kcal: { state: 'ready' }, protein: { state: 'ready' } }); },
+      },
+      {
+        tool: 'health_nutrition_history', said: 'what did I eat that weekend?', read: true,
+        // Meals logged here take the message time, which the test world pins to 21 November.
+        args: { operation: 'get_nutrition_history', startDate: '2026-11-21', endDate: '2026-11-22' },
+        verify: result => { expect(JSON.stringify(result.meals)).toContain('yoghurt'); },
+      },
+      {
+        tool: 'health_summary', said: 'how is my week of training going?', read: true, args: { operation: 'get_health_summary' },
+        verify: result => { expect(result.status).toBe('available'); },
+      },
     ],
   };
   // Every health turn compares the meal log, and each meal records whether it was typed or spoken.
   return { ...domain, actions: domain.actions.map(action => ({ ...action, channelKeys: ['capture_method'] })) };
+}
+
+const nativeFetch = globalThis.fetch;
+
+/** Dan's own project work: the production Factory tools over in-memory stores and the fake GitHub. */
+function projectWork(): Domain {
+  // The GitHub stand-in passes other hosts to the fetch it replaces; the world's loopback fakes need the real one.
+  globalThis.fetch = (input, init) => nativeFetch(input, init);
+  const group = factoryGroup({ config, owner: parityOwner, down: new Set<string>(), ownerMessage: { id: '0', text: '', sessionId: '0' } });
+  const fetchGitHub = globalThis.fetch;
+  const { taskStore, taskController } = group.appOptions as unknown as {
+    readonly taskStore: ReturnType<typeof createFakeTaskStore>;
+    readonly taskController: ReturnType<typeof createFakeTaskController>;
+  };
+  const github = async (path: string) => (await fetchGitHub(`https://api.github.com/repos/DanAakesen/jarvis${path}`, {
+    headers: { authorization: 'Bearer fixture' },
+  })).json() as Promise<Result[]>;
+  const openIssues = async () => (await github('/issues?state=all&per_page=100'))
+    .map(issue => ({ number: issue.number, title: issue.title, state: issue.state, comments: issue.comments }));
+  const tasks = async () => (await taskStore.list({ limit: 100, offset: 0 }))
+    .map(task => ({ id: task.id, state: task.state, title: task.title, issueNumber: task.issueNumber }));
+  const taskState = async (id: string) => (await taskStore.get(id, 1, 0))!.state;
+  return {
+    options: { modules: () => group.modules, appOptions: group.appOptions },
+    writes: () => [],
+    state: async () => ({ issues: await openIssues(), tasks: await tasks(), steered: [...taskController.steered] }),
+    close: () => { group.close?.(); globalThis.fetch = nativeFetch; },
+    actions: [
+      {
+        tool: 'get_work_status', said: 'how is issue 701 going in Jarvis', read: true, args: { project: 'Jarvis', issueNumber: 701 },
+        verify: result => { expect(result).toMatchObject({ verdict: 'in_progress', pullRequests: [{ number: 705 }] }); },
+      },
+      {
+        tool: 'list_tasks', said: 'what is running right now', read: true, args: { state: 'Running' },
+        verify: result => { expect(result.tasks.map((task: Result) => task.id)).toEqual(expect.arrayContaining(['101', '102', '105', '107'])); },
+      },
+      {
+        tool: 'get_task', said: 'what is task 101 doing', read: true, args: { taskId: '101' },
+        verify: result => { expect(result).toMatchObject({ state: 'Running', activity: 'Running the web tests' }); },
+      },
+      {
+        tool: 'pr_get', said: 'show me pull request 705', read: true, args: { number: 705 },
+        verify: result => { expect(JSON.stringify(result)).toContain('jarvis/p11-02'); },
+      },
+      {
+        tool: 'list_releases', said: 'what has been released in Jarvis', read: true, args: { projectId: projectIds.jarvis },
+        verify: result => { expect(result.releases).toHaveLength(1); },
+      },
+      {
+        tool: 'get_deployment_status', said: 'is Jarvis deployed', read: true, args: { projectId: projectIds.jarvis },
+        verify: result => { expect(JSON.stringify(result)).toContain('success'); },
+      },
+      {
+        tool: 'create_issue', said: 'create an issue for a weekly workout summary in Jarvis',
+        args: { title: 'Show a weekly workout summary', body: 'One line per week with sessions and total minutes.', executor: 'none' },
+        verify: async (result) => {
+          expect((await openIssues()).filter(issue => issue.title.includes('Show a weekly workout summary'))).toHaveLength(1);
+          expect(result.url).toContain('/DanAakesen/jarvis/issues/');
+        },
+      },
+      {
+        tool: 'issue_comment', said: 'comment on issue 700 that the fix is in progress', args: { issueNumber: 700, text: 'The fix is in progress.' },
+        verify: async (result) => {
+          expect(result).toMatchObject({ status: 'commented', number: 700 });
+          expect((await github('/issues/700/comments')).filter(comment => comment.body.includes('The fix is in progress.'))).toHaveLength(1);
+        },
+      },
+      {
+        tool: 'start_issue', said: 'start work on issue 703', args: { issue: 703 },
+        verify: result => { expect(result.issue.number).toBe(703); expect(result.task.id).toMatch(/^\d+$/u); },
+      },
+      {
+        tool: 'steer_task', said: 'tell task 107 to search titles first', args: { taskId: '107', message: 'Search titles first.' },
+        verify: () => { expect(taskController.steered.filter(entry => entry.taskId === '107')).toHaveLength(1); },
+      },
+      {
+        tool: 'pause_task', said: 'pause task 102', args: { taskId: '102' },
+        verify: async () => { expect(await taskState('102')).toBe('Paused'); },
+      },
+      {
+        tool: 'resume_task', said: 'resume task 103', args: { taskId: '103' },
+        verify: async () => { expect(await taskState('103')).toBe('Running'); },
+      },
+      {
+        tool: 'cancel_task', said: 'cancel task 105', args: { taskId: '105' },
+        verify: async () => { expect(await taskState('105')).toBe('Cancelled'); },
+      },
+      {
+        tool: 'create_task', said: 'create a coding task to add a watering schedule page to Garden Notes',
+        args: { projectId: projectIds.garden, prompt: 'Add a watering schedule page to Garden Notes.' },
+        verify: result => { expect(result.task.state).toBe('Ready'); },
+      },
+      {
+        tool: 'repo_issues', said: 'are there open issues about the login?', read: true, args: { state: 'open', kind: 'issue', query: 'login' },
+        verify: result => { expect(result.results.map((row: Result) => row.number)).toContain(704); },
+      },
+      {
+        tool: 'checks_list', said: 'did the checks pass on pull request 705?', read: true, args: { number: 705 },
+        verify: result => { expect(result.checks).toHaveLength(2); },
+      },
+    ],
+  };
 }
 
 const phoneMaps: Readonly<Record<Surface, number>> = { chat: 1, voice: 2, live: 2 };
@@ -689,6 +836,7 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
     return said;
   } finally {
     await world.close();
+    domain.close?.();
   }
 }
 
@@ -700,6 +848,7 @@ describe('everyday actions through Chat, Voice and Live', () => {
     ['mail actions', mail],
     ['notes, memory, inbox and reminders', notes],
     ['food and workout logging', health],
+    ['Jarvis project work', projectWork],
     ['Maps and drives with the iPhone', mapsOnIphone],
     ['Maps and drives without an iPhone', mapsOnServer],
     ['drives Dan adjusted or removed', adjustedDrives],

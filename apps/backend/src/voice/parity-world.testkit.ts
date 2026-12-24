@@ -1,7 +1,7 @@
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
-import { buildApp } from '../app.js';
+import { buildApp, type BuildAppOptions } from '../app.js';
 import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import type { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
@@ -83,6 +83,8 @@ export interface WorldOptions {
   readonly googleFake?: { readonly client: GoogleApiClient; readonly now: () => Date };
   /** Modules in place of the daily-core ones (vault, gym, Jarvis work, nutrition), built over this world's conversation store. */
   readonly modules?: (store: MemoryConversationStore) => readonly BackendModule[];
+  /** Stores and services those modules read through the app; the world's own options win. */
+  readonly appOptions?: BuildAppOptions;
   /** Told of every tool handler run, before any dedupe inside the handler or its store. */
   readonly onToolRun?: (tool: string) => void;
   /** The delete-approval service some tools require; the app has none by default. */
@@ -575,6 +577,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   });
 
   const app = buildApp(liveService ? liveConfig : config, logger, {
+    ...options.appOptions,
     approvalInterpreter: createApprovalInterpreter({ model: async () =>
       JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     auth: async () => ({ objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
