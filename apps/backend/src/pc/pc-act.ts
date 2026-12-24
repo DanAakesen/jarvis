@@ -271,6 +271,21 @@ function quotedValues(goal: string, multiline = false): string[] {
 /** Whether a new-document goal names text to write. */
 export const hasQuotedText = (goal: string): boolean => quotedValues(goal, true).length > 0;
 
+/**
+ * The first write of a new document when there is nothing to decide: one quoted value of several lines is text,
+ * never a label, and can only be set into the one editor. The PC refuses any other control before typing.
+ */
+export function newDocumentWrite(goal: string, snapshot: PcActSnapshot): PcActDecision | undefined {
+  const [text, ...others] = quotedValues(goal, true);
+  if (!text?.includes('\n') || others.length || snapshot.visual) return undefined;
+  const fields = snapshot.elements.filter(({ role }) => role === 'control' || role === 'edit');
+  const named = fields.filter(({ name }) => /editor/iu.test(name));
+  const [editor, ...rest] = named.length ? named : fields;
+  return editor && !rest.length
+    ? { operation: 'type', targetIndex: editor.index, text, confidence: 1 }
+    : undefined;
+}
+
 /** How far the last step of a run got. */
 export interface PcActStepReached {
   asked?: PcActDecisionInput;

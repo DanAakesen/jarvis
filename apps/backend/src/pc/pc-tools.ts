@@ -32,6 +32,7 @@ import {
   describePcActStop,
   hasQuotedText,
   isObservedApplication,
+  newDocumentWrite,
   runPcAct,
   UnconfirmedInput,
   type PcActBridge,
@@ -1192,7 +1193,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const planner: PcActPlanner = {
             decide: async (choice, commandSignal) => {
               step = { asked: choice };
-              const decision = await options.pcActPlanner!.decide(choice, commandSignal);
+              const bound = writing && !writing.text && !guarded.sent()
+                ? newDocumentWrite(choice.goal, choice.snapshot) : undefined;
+              const decision = bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
               step.decision = decision;
               // Nothing has been written, so a quoted text cannot already be there.
               if (writing && !writing.text && !guarded.sent() && decision && !isJevFailure(decision) &&

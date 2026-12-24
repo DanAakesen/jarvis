@@ -6,7 +6,7 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import { createJevPcActPlanner, type PcActPlanner, type PcActStop } from '../pc/pc-act.js';
+import { createJevPcActPlanner, newDocumentWrite, type PcActPlanner, type PcActStop } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer, pcTurn } from '../pc/pc-tools.js';
 import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { isSameApp } from './app-launch.js';
@@ -2504,7 +2504,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([typeIntoEditor, { operation: 'done' }, typeIntoEditor, typeIntoEditor]),
+        pcActPlanner: scriptedPcAct([{ operation: 'done' }, typeIntoEditor, typeIntoEditor]),
         async *piStream(_input, { callTool }) {
           await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
           for (let attempt = 0; attempt < 3; attempt += 1) results.push((await callTool('pc_act', { goal })).body);
@@ -2530,6 +2530,72 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     const twoLines = 'Fyrtårn\nHavbrise';
     const twoLineGoal = `Type ${JSON.stringify(twoLines)} into the text editor`;
+    const oneLineGoal = 'Type "Fyrtårn" into the text editor';
+
+    it('writes the two lines without asking Jev, so its refusal cannot stop them', async () => {
+      const results: unknown[] = [];
+      const decide = vi.fn<PcActPlanner['decide']>(async ({ step }) =>
+        ({ operation: step === 1 ? 'blocked' : 'done', confidence: 0.99 }));
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: { decide },
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'ok' }]);
+      expect(h.pc.typed).toEqual([twoLines]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
+      expect(decide.mock.calls.map(([input]) => input.step)).toEqual([2]);
+    });
+
+    it('never sends the two lines again after the PC refuses the editor', async () => {
+      const results: unknown[] = [];
+      const stops: PcActStop[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([typeIntoEditor, typeIntoEditor]),
+        onPcActStop: (stop) => stops.push(stop),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          for (let attempt = 0; attempt < 2; attempt += 1)
+            results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          yield 'Checked.';
+        },
+      });
+      const record = h.pc.commands.push.bind(h.pc.commands);
+      h.pc.commands.push = (...sent) => {
+        if (sent[0]?.command === 'uia_act') (sent[0].arguments as Record<string, unknown>).snapshotId = 'outdated';
+        return record(...sent);
+      };
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'refused' }]);
+      expect(h.pc.typed).toEqual([]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
+      expect(stops).toEqual([expect.objectContaining({ reason: 'pc_refused', multiline: true })]);
+    });
+
+    it.each([
+      ['a Danish editor among other controls', twoLineGoal,
+        [['tab', 'Uden titel'], ['control', 'Teksteditor'], ['control', 'Statuslinje']], 1],
+      ['the only field, whatever it is called', twoLineGoal, [['button', 'Luk'], ['control', '']], 1],
+      ['two fields, neither named an editor', twoLineGoal, [['control', 'A'], ['edit', 'B']], undefined],
+      ['two editors', twoLineGoal, [['control', 'Text editor'], ['edit', 'Text editor']], undefined],
+      ['one line, which may be a label', oneLineGoal, [['control', 'Text editor']], undefined],
+      ['a second quoted value', `${twoLineGoal} and then click "Edit"`, [['control', 'Text editor']], undefined],
+    ])('binds the first write without Jev only when unambiguous: %s', (_case, goal, controls, targetIndex) => {
+      const elements = controls.map(([role, name], index) => ({ index, role: role!, name: name! }));
+
+      expect(newDocumentWrite(goal, { snapshotId: 'snapshot', application: 'notepad', elements })).toStrictEqual(
+        targetIndex === undefined ? undefined : { operation: 'type', targetIndex, text: twoLines, confidence: 1 });
+    });
 
     it.each([
       ['Jev declines', 'declined', { operation: 'blocked' }, 0.99],
@@ -2547,7 +2613,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         async *piStream(_input, { callTool }) {
           await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
           for (let attempt = 0; attempt < 2; attempt += 1)
-            results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+            results.push((await callTool('pc_act', { goal: oneLineGoal })).body);
           yield 'Checked.';
         },
       });
@@ -2559,8 +2625,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(script).toHaveLength(2);
       expect(h.pc.commands.map(({ command }) => command)).toEqual(['open_app', 'uia_snapshot']);
       expect(stops).toEqual([expect.objectContaining(
-        { reason, newDocument: true, quotedValues: 1, multiline: true })]);
-      expect(JSON.stringify(stops)).not.toMatch(/Fyrt|Havbrise|editor/u);
+        { reason, newDocument: true, quotedValues: 1, multiline: false })]);
+      expect(JSON.stringify(stops)).not.toMatch(/Fyrt|editor/u);
     });
 
     it('records a stopped turn as cancelled and writes nothing afterwards', async () => {
@@ -2574,9 +2640,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         onPcActStop: (stopped) => stops.push(stopped),
         async *piStream(_input, { callTool }) {
           await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
-          await callTool('pc_act', { goal: twoLineGoal }, { signal: stop.signal }).catch(() => undefined);
+          await callTool('pc_act', { goal: oneLineGoal }, { signal: stop.signal }).catch(() => undefined);
           await vi.waitFor(() => expect(stops).toHaveLength(1));
-          results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          results.push((await callTool('pc_act', { goal: oneLineGoal })).body);
           yield 'Checked.';
         },
       });
@@ -2622,7 +2688,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     it.each([
       ['an ordinary window', false, typeIntoEditor, `Type "${taskLines}" into Notepad`],
       ['an ordinary window, escaped', false, typeIntoEditor, `Type ${JSON.stringify(taskLines)} into Notepad`],
-      ['typed keys', true, { operation: 'type_focused', text_value: 'value_0' }, `Type "${taskLines}" into Notepad`],
+      // A second quoted value leaves the choice to Jev.
+      ['typed keys', true, { operation: 'type_focused', text_value: 'value_0' }, `Type "${taskLines}" into "Notepad"`],
       ['a new document holding a card number split over lines', true, typeIntoEditor,
         'Type "411\n111\n111\n111\n111\n1" into Notepad'],
     ])('sends no text of several lines to %s', async (_case, newDocument, step, goal) => {
