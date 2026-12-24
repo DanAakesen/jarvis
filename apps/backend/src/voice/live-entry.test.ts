@@ -6512,10 +6512,53 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     };
   };
 
+  it.each(['End', 'hangup'])('keeps the sentence Dan is still saying as one message when %s comes after a quiet spell', async how => {
+    const { service, store, device, sessionId, clock } = await startTrialCall();
+    const say = (side: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>
+      service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta, start_ms, end_ms });
+    say('input', 'Do not', 1_000, 1_500);
+    say('output', 'I see a file.', 1_300, 1_800);
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    if (how === 'hangup') device.control('jarvis.live.hangup', {});
+    device.end();
+    await quiet(200);
+    // The rest of the sentence is transcribed only now.
+    say('input', ' delete it.', 1_500, 2_200);
+    await quiet(200);
+    service.closeSession(sessionId, 'close_requested');
+    await until(() => store.messages.some(message => message.role === 'jarvis'), 'the speech saved');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual(['dan: Do not delete it.', 'jarvis: I see a file.']);
+  });
+
+  it('keeps a sentence Jarvis spoke over whole when the tool call comes before the speech is saved, and quotes it whole afterwards', async () => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const say = (side: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>
+      service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta, start_ms, end_ms });
+    say('input', 'Do not', 1_000, 1_500);
+    say('output', 'I see a file.', 1_300, 1_800);
+    say('input', ' delete it.', 1_800, 2_200);
+    live.handoff(1, 2_400);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Here it is.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual(['dan: Do not delete it.', 'jarvis: I see a file.', 'jarvis: Here it is.']);
+    expect(provider.runs[0]!.messageId).toBe(store.messages[0]!.id);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the follow-up');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: Do not delete it.\nJarvis: Here it is.');
+  });
+
   it.each<{ name: string; saved: string; asked: string; lines: string[]; talk: (live: ReturnType<typeof speaker>) => void }>([
     {
-      name: 'words he adds while Jarvis answers', saved: 'Check my calendar please', asked: 'Check my calendar',
-      lines: ['dan/-: Check my calendar please', 'jarvis/gpt-live-1.2: Sure.'],
+      name: 'words he adds while Jarvis answers', saved: 'Check my calendar', asked: 'Check my calendar',
+      lines: ['dan/-: Check my calendar', 'dan/-: please', 'jarvis/gpt-live-1.2: Sure.'],
       talk: live => { live.dan('Check my calendar', 1_000); live.handoff(1, 1_900); live.dan(' please', 2_000); live.jarvis('Sure.', 3_000); },
     },
     {
@@ -6593,7 +6636,70 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => store.messages.some(message => message.text === `Answer ${n}.`), 'the answer stored');
     }
     expect(provider.runs.map(run => run.text)).toEqual(['Check my calendar.', 'And my mail.']);
-    expect(provider.runs[1]!.messageId).not.toBe(provider.runs[0]!.messageId);
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Check my calendar.', 'dan: And my mail.', 'jarvis: Sure.', 'jarvis: Answer 1.', 'jarvis: Answer 2.',
+    ]);
+    expect(provider.runs.map(run => run.messageId)).toEqual(store.messages.slice(0, 2).map(message => message.id));
+  });
+
+  it.each(['before', 'after'])('keeps two turns around a greeting apart when Jarvis is transcribed late, %s the handoff', async when => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan('Good morning.', 1_000);
+    live.dan('Check my calendar.', 4_000);
+    if (when === 'before') live.jarvis('How can I help?', 2_200);
+    live.handoff(1, 4_900);
+    if (when === 'after') live.jarvis('How can I help?', 2_200);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Here it is.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Good morning.', 'jarvis: How can I help?', 'dan: Check my calendar.', 'jarvis: Here it is.',
+    ]);
+    expect(provider.runs[0]).toMatchObject({ messageId: store.messages[2]!.id, text: 'Check my calendar.' });
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the follow-up');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: Check my calendar.\nJarvis: Here it is.');
+  });
+
+  it.each<{ name: string; announced?: number[]; order: number[]; spoke?: boolean }>([
+    { name: 'the later call comes first', order: [2, 1] },
+    { name: 'the calls come in order', order: [1, 2] },
+    { name: 'his words are saved before either call comes', order: [2, 1], spoke: true },
+    { name: 'the later handoff is announced first', announced: [2, 1], order: [2, 1] },
+  ])('keeps each request once when both handoffs come before their words and $name', async ({ announced = [1, 2], order, spoke }) => {
+    const { service, store, provider, device, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    for (const n of announced) live.handoff(n, n * 1_000 + 900);
+    live.dan('Check my calendar.', 1_000);
+    live.dan(' And my mail.', 2_000);
+    if (spoke) {
+      live.jarvis('Sure.', 3_000);
+      await quiet(200);
+      clock.advance(LIVE_SPEECH_QUIET_MS);
+      await until(() => store.messages.some(message => message.role === 'jarvis'), 'the speech saved');
+    }
+    for (const n of order) live.toolCall(n);
+    for (const index of [0, 1]) {
+      await until(() => provider.runs.length === index + 1, 'the spoken turn');
+      provider.runs[index]!.finish(`Answer to ${provider.runs[index]!.text}`);
+      await until(() => store.messages.filter(message => message.model === 'pi').length === index + 1, 'the answer stored');
+    }
+    await quiet(200);
+    const said = store.messages.filter(message => message.role === 'dan');
+    expect(said.map(message => message.text)).toEqual(['Check my calendar.', 'And my mail.']);
+    for (const run of provider.runs) expect(run.messageId).toBe(said.find(message => message.text === run.text)?.id);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 3, 'the follow-up');
+    expect(provider.runs[2]!.earlierTurns!.split('\n').filter(line => line.startsWith('Dan:')))
+      .toEqual(['Dan: Check my calendar.', 'Dan: And my mail.']);
   });
 
   /** The device offers again: the broker opens a second provider session, whose speaker this returns once its sideband is up. */
@@ -6753,6 +6859,82 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const texts = store.messages.map(message => message.text);
     expect(texts.indexOf('It is ready')).toBeGreaterThan(texts.indexOf('What about the second file?'));
     expect(store.messages.filter(message => message.model === 'gpt-live-1.2').map(message => message.text)).toEqual(['It is ready.', 'It is ready']);
+  });
+
+  // Dan says calendar at 1000 and mail at 4000; Jarvis greets at 2200 and replies at 4900, less than a speech gap apart. Handoff
+  // and call 1 are the calendar's, 2 the mail's. `quiet` lets what Jarvis has said be saved.
+  it.each([
+    ['Jarvis is transcribed after both and the calendar handoff comes after the mail lookup', 'calendar mail H2 greeting reply T2 H1 T1'],
+    ['Jarvis is transcribed after both and the calls come in order', 'calendar mail H1 H2 greeting reply T1 T2'],
+    ['Jarvis is transcribed before either handoff', 'calendar mail greeting reply H2 T2 H1 T1'],
+    ['Jarvis is transcribed before either request', 'greeting reply calendar mail H2 T2 H1 T1'],
+    ['Jarvis is transcribed between the two requests and his words', 'calendar greeting reply mail H2 T2 H1 T1'],
+    ['Jarvis is saved before either request is transcribed', 'greeting reply quiet calendar mail H2 T2 H1 T1'],
+    ['everything comes in timeline order', 'calendar H1 greeting mail H2 reply T1 T2'],
+    ['Jarvis replies over the end of his words', 'calendar mail H2 greeting earlyReply T2 H1 T1'],
+  ])('saves and quotes each request once when %s', async (_name, order) => {
+    const { service, store, provider, device, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const asked = ['Check my calendar.', 'Check my mail.'];
+    const speech = () => store.messages.filter(message => message.model !== 'pi').map(message => `${message.role}: ${message.text}`);
+    const steps: Record<string, () => void> = {
+      calendar: () => live.dan(asked[0]!, 1_000),
+      mail: () => live.dan(asked[1]!, 4_000),
+      greeting: () => live.jarvis('How can I help?', 2_200),
+      reply: () => live.jarvis('Sure.', 4_900),
+      earlyReply: () => live.jarvis('Sure.', 4_500),
+      H1: () => live.handoff(1, 1_900),
+      H2: () => live.handoff(2, 4_850),
+    };
+    let calls = 0;
+    for (const step of order.split(' ')) {
+      if (step === 'quiet') {
+        await quiet(200);
+        clock.advance(LIVE_SPEECH_QUIET_MS);
+        await until(() => store.messages.length === 1, 'the speech saved');
+      } else if (step.startsWith('T')) {
+        live.toolCall(Number(step.slice(1)));
+        calls += 1;
+        await until(() => provider.runs.length === calls, 'the spoken turn');
+        provider.runs[calls - 1]!.finish(`Answer ${calls}.`);
+        await until(() => store.messages.some(message => message.text === `Answer ${calls}.`), 'the answer stored');
+      } else steps[step]!();
+    }
+    await quiet(200);
+    const said = store.messages.filter(message => message.role === 'dan');
+    expect(said.map(message => message.text)).toEqual(asked);
+    expect(provider.runs.map(run => run.text).sort()).toEqual(asked);
+    for (const run of provider.runs) expect(run.messageId).toBe(said.find(message => message.text === run.text)?.id);
+    if (!order.includes('quiet')) {
+      expect(speech()).toEqual([`dan: ${asked[0]}`, 'jarvis: How can I help?', `dan: ${asked[1]}`, 'jarvis: Sure.']);
+    }
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 3, 'the follow-up');
+    expect(provider.runs[2]!.earlierTurns!.split('\n').filter(line => line.startsWith('Dan:')))
+      .toEqual(asked.map(text => `Dan: ${text}`));
+  });
+
+  // Jarvis speaks on through the pause inside his sentence, so part of its speech has none of his words over it.
+  it.each(['before', 'after'])('keeps a sentence Jarvis spoke over whole when Jarvis is transcribed %s it', async when => {
+    const { service, store, provider, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const jarvis = () => { live.jarvis('I see', 1_500); live.jarvis(' a file.', 2_300); };
+    if (when === 'before') jarvis();
+    live.dan('Check', 1_000);
+    live.dan(' my mail.', 3_100);
+    if (when === 'after') jarvis();
+    live.handoff(1, 4_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Here it is.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Check my mail.', 'jarvis: I see a file.', 'jarvis: Here it is.',
+    ]);
+    expect(provider.runs[0]!.messageId).toBe(store.messages[0]!.id);
   });
 
   it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {

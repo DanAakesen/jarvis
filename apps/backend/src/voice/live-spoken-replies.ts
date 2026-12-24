@@ -6,16 +6,21 @@
  * Documented (Microsoft Learn, GPT-Live events): a fragment carries `start_ms`/`end_ms` on the session timeline, fragment boundaries
  * follow audio cadence rather than turns, both sides' fragments can interleave, and no transcript-done event exists. So the cut is
  * ours and unverified against a real call. A Jarvis message ends after a quiet spell, at a gap on the timeline, when Dan speaks after
- * it, at a request Dan made over it, when a PI answer reaches the model, before a typed message, when the session drops or ends, and at a
- * length cap. A message of Dan's ends when Jarvis has spoken after it, after a long quiet spell, at a request (below), before a typed
- * message, when the session ends and at a length cap. Each message is handed over once, when it ends; there are no partial messages.
+ * it or in a pause of it, at a request Dan made over it, when a PI answer reaches the model, before a typed message, when the session
+ * drops or ends, and at a length cap. A message of Dan's ends where a stretch of Jarvis's speech that none of Dan's words are over
+ * starts, after a long quiet spell, at every handoff to the backend, before a typed message, when the session ends and at a length
+ * cap. Each message is handed over once, when it ends; there are no partial messages.
+ * Both cuts are judged by place on the timeline, so it does not matter which side is transcribed first. A message already stored is
+ * never taken back: Jarvis speech written before Dan's words over or around it arrive stays where it is.
  * Messages are handed over in the order they started, so speech that began over Dan's follows his. Words of his that arrive after the
  * call ended, before Foundry's `session.closed`, are still taken: a sentence he was saying at the end waits for them.
  *
- * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at those bounds and
+ * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at the handoff and
  * gives back the message that holds those fragments, even when it was saved before the tool call came and holds more than them, so
  * the request is in History once. It goes by place on the timeline, never by text: the same words said twice stay two messages. A
- * message is one request's only, and a new handoff ends the words of the one before it.
+ * message is one request's only. A word he adds after a handoff is its own message, whether or not the request was saved yet. Where
+ * the request's words begin never cuts his message by itself: G1 may start them where Jarvis's speech ended, and speech over him
+ * must not split his sentence in History.
  *
  * Nothing links speech to a PI answer, so a message counts as that answer said aloud only when all of it repeats the answer word for
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
@@ -36,6 +41,7 @@ export const LIVE_HEARD_QUIET_MS = 15_000;
 const ANSWERS_KEPT = 4;
 const REPEAT_WORDS = 3;
 const DAN_FRAGMENTS_KEPT = 32;
+const JARVIS_FRAGMENTS_KEPT = 256;
 const HEARD_KEPT = 8;
 
 // Lower case words between single spaces, with a space at each end so a match starts and ends on a whole word.
@@ -58,9 +64,10 @@ export interface LiveSpokenReplies {
   /** Everything said so far is handed over, so that something else (a typed message) can follow it. */
   flush(): void;
   /**
-   * A delegated request is Dan's words that start in [from, at): what he said before them is handed over as its own message. Returns
-   * the latest unclaimed message of his holding any of them, with `stored` resolving undefined when it could not be stored, or
-   * nothing when there is none.
+   * A delegated request is Dan's words that start in [from, at): his message ends at `at`, still holding what he said before them
+   * since the handoff before.
+   * Returns the latest unclaimed message of his holding any of them, with `stored` resolving undefined when it could not be stored,
+   * or nothing when there is none.
    */
   claim(from: number, at: number): { readonly text: string; readonly stored: Promise<string | undefined> } | undefined;
   lifecycle(event: LiveLifecycleEvent): void;
@@ -74,7 +81,9 @@ export function createLiveSpokenReplies(options: {
   /** Stores a message of Dan's and resolves with its id. */
   readonly heard: (text: string) => Promise<string | undefined>;
 }): LiveSpokenReplies {
-  let open: { text: string; readonly start: number; end: number; readonly since: number } | undefined;
+  let open: { start: number; end: number; readonly since: number; readonly parts: LiveFragment[] } | undefined;
+  // Where on the timeline Jarvis has spoken, whichever of its messages that speech is in.
+  const jarvisSaid: LiveFragment[] = [];
   let cancelQuiet: (() => void) | undefined;
   // `read` is where the last repeated piece of the answer ended. Dan's words that start after `from` on the timeline are new to it.
   const answers: Array<{ readonly words: string; readonly stored: Promise<boolean>; until: number; read: number; from: number }> = [];
@@ -86,8 +95,8 @@ export function createLiveSpokenReplies(options: {
   let heardAt = 0;
   let cancelHeard: (() => void) | undefined;
   const heard: Array<{ readonly text: string; readonly said: readonly LiveFragment[]; claimed?: boolean; stored?: Promise<string | undefined> }> = [];
-  // Where on the timeline Dan's latest handoff to the backend was made.
-  let handedOff = -1;
+  // Where on the timeline Dan's latest handoffs to the backend were made, in order.
+  const handoffs: number[] = [];
   // Messages that have ended, waiting until nothing that started before them is still being said.
   const held: Array<{ readonly start: number; readonly write: () => void }> = [];
   let ended = false;
@@ -99,7 +108,7 @@ export function createLiveSpokenReplies(options: {
     while (held.length && held[0]!.start <= Math.max(through, speaking)) held.shift()!.write();
   };
 
-  const closeDan = (before = Infinity): void => {
+  const cutDan = (before: number): void => {
     const said = dan.filter(fragment => fragment.start < before);
     if (!said.length) return;
     dan = dan.filter(fragment => fragment.start >= before);
@@ -110,6 +119,29 @@ export function createLiveSpokenReplies(options: {
     heard.push(message);
     if (heard.length > HEARD_KEPT) heard.shift();
     held.push({ start: said[0]!.start, write: () => { message.stored = options.heard(text); } });
+  };
+
+  const danBegan = (from: number, to: number): boolean =>
+    [dan, danWords].some(words => words.some(word => word.start >= from && word.start < to));
+
+  // Where each stretch of Jarvis's speech that none of Dan's words are over starts. A stretch ends at a speech gap, or at a pause
+  // Dan began to speak in.
+  const spokeAlone = (): number[] => {
+    const stretches: Array<{ readonly start: number; end: number }> = [];
+    for (const part of jarvisSaid) {
+      const last = stretches.at(-1);
+      if (last && part.start - last.end < LIVE_SPEECH_GAP_MS && !danBegan(last.end, part.start)) last.end = Math.max(last.end, part.end);
+      else stretches.push({ start: part.start, end: part.end });
+    }
+    return stretches.filter(({ start, end }) => dan.every(word => word.end <= start || word.start >= end)).map(stretch => stretch.start);
+  };
+
+  // Each handoff ends the words before it, also words transcribed only after it or after a later one, and so does speech of Jarvis's
+  // alone. Cutting at the latest one too keeps a request's words apart from the next when they are saved before that next handoff
+  // is known.
+  const closeDan = (before = Infinity): void => {
+    for (const at of [...handoffs, ...spokeAlone()].sort((left, right) => left - right)) if (at < before) cutDan(at);
+    cutDan(before);
   };
 
   const hear = (fragment: LiveFragment): void => {
@@ -142,18 +174,34 @@ export function createLiveSpokenReplies(options: {
     return undefined;
   };
 
+  // Hands over one of Jarvis's messages, with what Dan said before speech of Jarvis's alone, which is cut off first.
+  const finish = (parts: readonly LiveFragment[], since: number): void => {
+    const text = parts.map(part => part.text).join('').trim();
+    if (!text) return;
+    const start = parts[0]!.start;
+    const alone = spokeAlone().filter(at => at <= parts.at(-1)!.start).at(-1);
+    if (alone !== undefined) closeDan(alone);
+    const voices = repeatOf(text, start, since);
+    held.push({ start, write: () => { options.emit({ text, ...(voices ? { voices } : {}) }); } });
+  };
+
   const close = (): void => {
     cancelQuiet?.();
     cancelQuiet = undefined;
     const segment = open;
     open = undefined;
-    const text = segment?.text.trim();
-    if (segment && text) {
-      // What Dan had finished saying when this speech started is its own message.
-      if (dan.every(fragment => fragment.end <= segment.start)) closeDan();
-      const voices = repeatOf(text, segment.start, segment.since);
-      held.push({ start: segment.start, write: () => { options.emit({ text, ...(voices ? { voices } : {}) }); } });
-    }
+    if (segment) finish(segment.parts, segment.since);
+    release();
+  };
+
+  // Dan's words that began in a pause of Jarvis's end its message there, also when they are transcribed after what it said next.
+  const divide = (at: number): void => {
+    if (!open) return;
+    const next = open.parts.findIndex(part => part.start > at);
+    if (next < 1 || open.parts[next - 1]!.end > at) return;
+    const before = open.parts.splice(0, next);
+    open.start = open.parts[0]!.start;
+    finish(before, open.since);
     release();
   };
 
@@ -167,11 +215,13 @@ export function createLiveSpokenReplies(options: {
     observe: event => {
       if (event.type === 'session.delegation.created') {
         const at = event.offset_ms;
-        if (typeof at === 'number' && at > handedOff) {
+        if (typeof at === 'number' && !handoffs.includes(at)) {
+          handoffs.push(at);
+          handoffs.sort((left, right) => left - right);
+          if (handoffs.length > HEARD_KEPT) handoffs.shift();
           // Each handoff keeps its own words, so two late tool calls never need the same message.
-          closeDan(handedOff);
+          closeDan(handoffs.at(-2) ?? -1);
           release();
-          handedOff = at;
         }
         // Speech Dan has since talked over goes before his request; speech that began after his words stays open.
         if (open && open.start < danStart) close();
@@ -197,17 +247,21 @@ export function createLiveSpokenReplies(options: {
           if (danWords.length > DAN_FRAGMENTS_KEPT) danWords.shift();
           // Words that overlap Jarvis's (an "mm-hmm", a barge-in) do not cut its sentence.
           if (open && fragment.start >= open.end) close();
+          else divide(fragment.start);
         }
         hear(fragment);
         return;
       }
-      if (open && (fragment.start - open.end >= LIVE_SPEECH_GAP_MS || open.text.length + fragment.text.length > LIVE_SPEECH_MAX_CHARACTERS)) close();
+      if (open && (fragment.start - open.end >= LIVE_SPEECH_GAP_MS || danBegan(open.end, fragment.start)
+        || open.parts.reduce((total, part) => total + part.text.length, fragment.text.length) > LIVE_SPEECH_MAX_CHARACTERS)) close();
       if (!open) {
         if (!fragment.text.trim()) return;
-        open = { text: '', start: fragment.start, end: fragment.end, since: options.clock.now() };
+        open = { start: fragment.start, end: fragment.end, since: options.clock.now(), parts: [] };
       }
-      open.text += fragment.text;
+      open.parts.push(fragment);
       open.end = Math.max(open.end, fragment.end);
+      jarvisSaid.push(fragment);
+      if (jarvisSaid.length > JARVIS_FRAGMENTS_KEPT) jarvisSaid.shift();
       cancelQuiet?.();
       cancelQuiet = options.clock.after(LIVE_SPEECH_QUIET_MS, close);
     },
@@ -223,7 +277,9 @@ export function createLiveSpokenReplies(options: {
     },
     flush,
     claim: (from, at) => {
-      closeDan(from);
+      // Speech Dan has spoken after is over, also when its transcript came only after those words.
+      const speaking = open;
+      if (speaking && dan.some(fragment => fragment.start >= speaking.end)) close();
       closeDan(at);
       const request = [...heard].reverse().find(message => !message.claimed && message.said.some(word => word.start >= from && word.start < at));
       if (request) request.claimed = true;
@@ -232,13 +288,15 @@ export function createLiveSpokenReplies(options: {
     },
     lifecycle: event => {
       if (ended) return;
-      if (event.kind === 'degraded') close();
+      // A hangup is followed by `end`, where the sentence he is saying waits for its last words.
+      if (event.kind === 'degraded' || (event.kind === 'ended' && event.reason === 'hangup')) close();
       else if (event.kind === 'ended') {
         flush();
         // The next provider session starts its own timeline. `seen` stays: a replaced session can send a fragment again.
         danStart = -1;
-        handedOff = -1;
+        handoffs.length = 0;
         danWords.length = 0;
+        jarvisSaid.length = 0;
         answers.length = 0;
         heard.length = 0;
       }
@@ -247,9 +305,8 @@ export function createLiveSpokenReplies(options: {
       if (ended) return;
       close();
       ended = true;
-      // If he was still speaking, the rest of the sentence can arrive before `session.closed`: it stays one message.
-      if (options.clock.now() - heardAt >= LIVE_SPEECH_GAP_MS) closeDan();
-      else if (dan.length) {
+      // The rest of his sentence can arrive before `session.closed`, however long ago its last words did: it stays one message.
+      if (dan.length) {
         cancelHeard?.();
         cancelHeard = options.clock.after(LIVE_SPEECH_QUIET_MS, () => { closeDan(); release(); });
       }
