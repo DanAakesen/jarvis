@@ -987,12 +987,12 @@ return {
         const uiDraftRevisionHeader = readHeader(uiNavigationHeaders.draftRevision);
         const uiDraftTargetRefHeader = readHeader(uiNavigationHeaders.targetRef);
         let toolStarted = false;
-        // An app opened beside the PI turn (`startIndependentAppOpen`), which its ledger does not count.
+        // Apps opened beside the PI turn (`startAppOpens`), which its ledger does not count.
         let independentOpen: IndependentAppOpen | undefined;
         // From the server's own tool ledger when the engine reports it (the PI gateway always does): whether the round could have changed anything.
         let effectsPossible: boolean | undefined;
         const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible) &&
-          (!independentOpen || independentOpen.launch.outcome?.state === 'refused');
+          (!independentOpen || independentOpen.launches.every((launch) => launch.outcome?.state === 'refused'));
         // A failure that gave no words. Without the ledger the engine may have done part of it; with it, a retry can be known to be safe.
         // The message is one plain sentence in the owner's language, and it warns only when something may have changed.
         const cutOffCopy = () => failureWords(detectLanguage([text]), !nothingRan());
@@ -1385,7 +1385,7 @@ return {
             }
             // Dan hears it when the app opened beside this reply did not open, or may not have.
             if (independentOpen && turnMessageId === userMessage.id) {
-              const problem = appLaunchProblem(await independentOpen.launch.settled);
+              const problem = await appLaunchProblem(independentOpen.launches);
               if (controller.signal.aborted) break;
               if (problem) {
                 const added = partial.trim() ? `\n\n${problem}` : problem;

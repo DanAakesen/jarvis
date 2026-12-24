@@ -14,7 +14,7 @@ import {
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { isJevFailure } from '../core/jev.js';
 import { currentConfirmationTurn } from '../core/owner-interactions.js';
-import { afterAppLaunch, isLaunchingApp, repeatedAppOpen, turnAppLaunch } from '../core/app-launch.js';
+import { afterAppLaunches, isLaunchingApp, repeatedAppOpen, turnAppLaunches } from '../core/app-launch.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { windowsTurn, windowsUnboundTurn } from '../core/windows-origin.js';
 import { listReadout } from '../core/list-readout.js';
@@ -521,9 +521,12 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       if (!options.desktop) pc.bind(request.server.workspaceCommands.desktopPc);
       startPcUse();
       const run = () => pcActionScope()(() => tool.execute(input, request, signal));
-      // Nothing of this turn works on the PC before the app it launched has its receipt.
-      const launch = turnAppLaunch(request.server?.toolCallStore ?? undefined);
-      return launch ? untilAborted(launch.settled, signal).then(() => afterAppLaunch(launch, run)) : run();
+      // Nothing of this turn works on the PC before the apps it launched have their receipts.
+      const launched = turnAppLaunches(request.server?.toolCallStore ?? undefined);
+      return launched.length
+        ? untilAborted(Promise.all(launched.map((launch) => launch.settled)), signal)
+          .then(() => afterAppLaunches(launched, run))
+        : run();
     },
   });
   const targets = createTurnTargets();
@@ -595,7 +598,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     const tab = typeof namedTab === 'string' ? namedTab : undefined;
     // A later open of this turn has replaced this one, so this receipt no longer says where follow-on input goes.
     const current = targets.get();
-    if (current && current !== pending) return result;
+    if (current && current !== pending) {
+      // Another app of the same request opened too; it just is not the one follow-on input goes to.
+      if (isLaunchingApp()) markActed();
+      return result;
+    }
     // Another app than the caller asked for never becomes the target of follow-on input.
     if (accepts(result)) {
       const opened = openedTarget(result, tab, isRecord(input) && input.target === 'url');
@@ -626,12 +633,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     input: unknown, signal: AbortSignal, logger: PcTimingLogger,
     accepts: (result: Record<string, unknown>) => boolean = () => true,
   ) => {
+    let requested = input;
     if (isRecord(input) && input.target === 'app' && typeof input.value === 'string') {
       const already = repeatedAppOpen(input.value, () => heldWindow(targets.get()).windowId);
-      if (already) return already;
+      if (already && 'receipt' in already) return already.receipt;
+      if (already) requested = { target: 'window', value: already.switchTo };
     }
     const turn = pcTurn.getStore();
-    if (!turn) return openTarget(input, signal, logger, accepts);
+    if (!turn) return openTarget(requested, signal, logger, accepts);
     // This turn names its own target now, so earlier requests no longer say where its input goes.
     delete turn.after;
     let proven: PcWindowUse | undefined;
@@ -640,7 +649,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       verified: new Promise((resolve) => { settle = () => resolve(proven); }),
     };
     try {
-      const result = await openTarget(input, signal, logger, accepts);
+      const result = await openTarget(requested, signal, logger, accepts);
       const target = targets.get();
       if (target && !('unconfirmed' in target) && !('unnamed' in target)) proven = heldWindow(target);
       return result;

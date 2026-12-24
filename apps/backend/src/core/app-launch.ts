@@ -1,6 +1,6 @@
 /**
- * One app opened ahead of the rest of a message: PI handles the whole request while the PC opens the app. The launch is
- * reserved for that message, so the app is opened once and PC work of the same turn starts after its receipt.
+ * Apps opened directly for a message, also while PI handles the whole request. Each launch is reserved for that message,
+ * so an app is opened once and PC work of the same turn starts after the receipts.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { currentConfirmationTurn } from './owner-interactions.js';
@@ -20,24 +20,32 @@ export interface AppLaunch {
 }
 
 // Keyed by the server's tool ledger, so separate servers never share a turn.
-const launches = new WeakMap<object, Map<string, AppLaunch>>();
+const launches = new WeakMap<object, Map<string, AppLaunch[]>>();
 const launching = new AsyncLocalStorage<AppLaunch>();
-const earlierLaunch = new AsyncLocalStorage<AppLaunch>();
+const earlierLaunches = new AsyncLocalStorage<readonly AppLaunch[]>();
 
 const unknownAppLaunch = (app: string): string =>
   `${app} may or may not have opened. Check your PC before asking again.`;
 
-/** Starts the message's one app launch without waiting for it. Undefined when the message already has one. */
+export const listedApps = (apps: readonly string[]): string =>
+  apps.length < 2 ? apps.join('') : `${apps.slice(0, -1).join(', ')} and ${apps.at(-1)}`;
+
+/** Starts a launch of this app for the message without waiting for it, or returns the one the message already has. */
 export function startAppLaunch(
   scope: object, messageId: string, app: string, open: () => Promise<AppLaunchOutcome>,
-): AppLaunch | undefined {
+): AppLaunch {
   let turns = launches.get(scope);
   if (!turns) launches.set(scope, turns = new Map());
-  if (turns.has(messageId)) return undefined;
+  let started = turns.get(messageId);
+  const existing = started?.find((launch) => isSameApp(app, launch.app));
+  if (existing) return existing;
+  if (!started) {
+    turns.set(messageId, started = []);
+    if (turns.size > maxTurns) turns.delete(turns.keys().next().value!);
+  }
   let settle!: (outcome: AppLaunchOutcome) => void;
   const launch: AppLaunch = { app, settled: new Promise((resolve) => { settle = resolve; }) };
-  turns.set(messageId, launch);
-  if (turns.size > maxTurns) turns.delete(turns.keys().next().value!);
+  started.push(launch);
   const finish = (outcome: AppLaunchOutcome): void => {
     launch.outcome = outcome;
     settle(outcome);
@@ -63,22 +71,24 @@ export function appLaunchOutcome(
 }
 
 /** What the turn that does the rest of the message is told. */
-export const appLaunchNote = (app: string): string =>
-  `[Opening ${app} for this message now. Not confirmed yet. Do not open it again. Do the rest of Dan's request.]`;
+export const appLaunchNote = (apps: readonly string[]): string =>
+  `[Opening ${listedApps(apps)} for this message now. Not confirmed yet. ` +
+  `Do not open ${apps.length > 1 ? 'them' : 'it'} again. Do the rest of Dan's request.]`;
 
-/** What Dan must be told once the launch has settled; nothing when the app opened. */
-export const appLaunchProblem = (outcome: AppLaunchOutcome): string | undefined =>
-  outcome.state === 'opened' ? undefined : outcome.message;
-
-/** The launch a PC call of this turn must wait for: the turn's own, unless this call is that launch. */
-export function turnAppLaunch(scope: object | undefined): AppLaunch | undefined {
-  const turn = currentConfirmationTurn();
-  if (!turn || !scope) return undefined;
-  const launch = launches.get(scope)?.get(turn);
-  return launch === launching.getStore() ? undefined : launch;
+/** What Dan must be told once every launch has settled; nothing when all the apps opened. */
+export async function appLaunchProblem(started: readonly AppLaunch[]): Promise<string | undefined> {
+  const outcomes = await Promise.all(started.map((launch) => launch.settled));
+  return outcomes.flatMap((outcome) => outcome.state === 'opened' ? [] : [outcome.message]).join(' ') || undefined;
 }
 
-export const afterAppLaunch = <T>(launch: AppLaunch, run: () => T): T => earlierLaunch.run(launch, run);
+/** The launches a PC call of this turn must wait for: the turn's own, unless this call is one of them. */
+export function turnAppLaunches(scope: object | undefined): readonly AppLaunch[] {
+  const turn = currentConfirmationTurn();
+  if (!turn || !scope || launching.getStore()) return [];
+  return [...launches.get(scope)?.get(turn) ?? []];
+}
+
+export const afterAppLaunches = <T>(started: readonly AppLaunch[], run: () => T): T => earlierLaunches.run(started, run);
 
 export const isLaunchingApp = (): boolean => launching.getStore() !== undefined;
 
@@ -99,17 +109,20 @@ export function isSameApp(first: string, second: string): boolean {
 }
 
 /**
- * The answer to a PC call that asks again for the app this turn already launched: its receipt, or the unknown outcome,
- * which is never retried. Undefined means the call may run, also when it switches back from another window.
+ * The answer to a PC call that asks again for an app this turn already launched: its receipt, or the unknown outcome,
+ * which is never retried. When another window is held, `switchTo` names that app's window, so it is brought forward
+ * instead of launched again. Undefined means the call may run.
  */
-export function repeatedAppOpen(app: string, heldWindowId: () => string | undefined): Record<string, unknown> | undefined {
-  const launch = earlierLaunch.getStore();
-  const outcome = launch?.outcome;
-  if (!launch || !outcome || outcome.state === 'refused') return undefined;
-  const receipt = outcome.state === 'opened' ? outcome.receipt : undefined;
-  if (!isSameApp(app, launch.app) && !(typeof receipt?.app === 'string' && isSameApp(app, receipt.app))) return undefined;
-  if (outcome.state === 'unknown') throw new ToolFailure(outcome.message, { outcomeUnknown: true });
+export function repeatedAppOpen(
+  app: string, heldWindowId: () => string | undefined,
+): { readonly receipt: Record<string, unknown> } | { readonly switchTo: string } | undefined {
+  const outcome = earlierLaunches.getStore()?.find((launch) => isSameApp(app, launch.app) ||
+    launch.outcome?.state === 'opened' && typeof launch.outcome.receipt.app === 'string' &&
+      isSameApp(app, launch.outcome.receipt.app))?.outcome;
+  if (!outcome || outcome.state === 'refused') return undefined;
+  if (outcome.state !== 'opened') throw new ToolFailure(outcome.message, { outcomeUnknown: true });
   const held = heldWindowId();
-  if (held && typeof receipt!.windowId === 'string' && receipt!.windowId !== held) return undefined;
-  return { ...receipt, alreadyOpened: true };
+  const windowId = outcome.receipt.windowId;
+  if (held && typeof windowId === 'string' && windowId !== held) return { switchTo: windowId };
+  return { receipt: { ...outcome.receipt, alreadyOpened: true } };
 }

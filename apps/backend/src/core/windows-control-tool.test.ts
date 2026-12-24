@@ -1932,12 +1932,30 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
     });
 
-    /** A longer message that asks for one app now and for work that need not wait for it. */
-    function alsoOpens(appName: string) {
+    /**
+     * Decision's answers for a message that asks for these apps now. `only` when it asks for nothing else, `together`
+     * false when Dan gives the opens an order.
+     */
+    function alsoOpens(
+      apps: string | readonly string[], options: { only?: boolean; together?: boolean; count?: number } = {},
+    ) {
+      const names = [apps].flat();
       return async (body: DecisionBody) => {
-        const reply = await pcDecision('pc_app_open', appName, 0.99, 0.02)(body).json() as { answers: Record<string, unknown> };
-        return new Response(JSON.stringify({ answers: { ...reply.answers, independent_app_open: noul(0.99) } }),
-          { status: 200, headers: { 'content-type': 'application/json' } });
+        const reply = await pcDecision('pc_app_open', names[0], 0.99, options.only ? 0.99 : 0.02)(body)
+          .json() as { answers: Record<string, unknown> };
+        const answers: Record<string, unknown> = {
+          ...reply.answers,
+          independent_app_open: noul(0.99),
+          app_opens_together: noul(options.together === false ? 0.02 : 0.99),
+          only_app_opens: noul(options.only ? 0.99 : 0.02),
+          app_open_count: choice(`count_${options.count ?? names.length}`, 0.99),
+        };
+        for (const [key, { criteria }] of Object.entries(body.questions ?? {})) {
+          if (!key.startsWith('app_at_') || !criteria) continue;
+          const id = Object.keys(criteria).find((choiceId) => names.some((name) => criteria[choiceId] === JSON.stringify(name)));
+          answers[key] = choice(id ?? 'none', 0.99);
+        }
+        return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
       };
     }
 
@@ -2057,36 +2075,184 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.commands.at(-1)).toMatchObject({ command: 'media' });
     });
 
-    it('splits a very long message\'s app names within the choice limit, and names no app when parts disagree', async () => {
-      const nameQuestions: Array<Array<Record<string, string>>> = [];
-      let second = '';
+    const filler = (count: number) => Array.from({ length: count }, (_, index) => `ord${index}`).join(' ');
+
+    it('finds apps far apart in a long message, and leaves one past the Decision budget to PI', async () => {
+      const bodies: DecisionBody[] = [];
       const h = pcHarness({
-        onDecision: async (body) => {
-          const parts = Object.entries(body.questions ?? {}).filter(([key]) => key.startsWith('app_name'));
-          nameQuestions.push(parts.map(([, question]) => question.criteria!));
-          const reply = await (await alsoOpens('Chrome')(body)).json() as { answers: Record<string, unknown> };
-          const [key, question] = parts.at(-1)!;
-          if (second) {
-            const id = Object.keys(question.criteria!)
-              .find((candidate) => question.criteria![candidate] === JSON.stringify(second));
-            reply.answers[key] = choice(id!, 0.99);
-          }
-          return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } });
-        },
+        onDecision: (body) => { bodies.push(body); return alsoOpens(['Chrome', 'Spotify'])(body); },
         async *piStream() { yield 'On it.'; },
       });
-      const long = `Åbn Chrome og læs det her: ${Array.from({ length: 200 }, (_, index) => `ord${index}`).join(' ')} Spotify`;
+      const long = `Åbn Chrome og læs det her: ${filler(200)} og åbn Spotify`;
+      const tooLong = `Åbn Chrome og læs det her: ${filler(1_200)} og åbn Spotify`;
 
       await h.sendChat(long);
-      expect(nameQuestions[0]!.length).toBeGreaterThan(1);
-      expect(nameQuestions[0]!.every((criteria) => Object.keys(criteria).length <= 255)).toBe(true);
-      expect(launches(h)).toBe(1);
+      expect(Object.values(bodies[0]!.questions ?? {})
+        .every(({ criteria }) => Object.keys(criteria ?? {}).length <= 255)).toBe(true);
+      expect(h.pc.commands.map(({ arguments: args }) => args)).toEqual([{ app: 'Chrome' }, { app: 'Spotify' }]);
 
-      second = 'Spotify';
-      await h.sendChat(long);
-      expect(launches(h)).toBe(1);
-      expect(h.piInputs.map((input) => input.text)).toEqual([long, long]);
+      await h.sendChat(tooLong);
+      expect(Object.keys(bodies[1]?.questions ?? {}).filter((key) => key.startsWith('app_at_'))).toEqual([]);
+      expect(launches(h)).toBe(2);
+      expect(h.piInputs.map((input) => input.text)).toEqual([long, tooLong]);
       expect(h.piInputs[1]!.fastPathNote).toBeUndefined();
+    });
+
+    function liveHost(h: ReturnType<typeof pcHarness>, piRuns: PiVoiceTurn[]): VoiceToolHost {
+      return {
+        app: h.app, request: voiceRequest(h), log: h.app.log, clock: { now: () => 0 }, language: 'da',
+        sessionSignal: new AbortController().signal, ownerId: h.owner, ownerSessionId: undefined,
+        uiNavSessionId: 'voice-nav', voiceScope: 'windows',
+        piTurns: {
+          run: async (turn: PiVoiceTurn) => {
+            piRuns.push(turn);
+            return { outcome: 'ok', reply: 'Searching.', acknowledged: true };
+          },
+          cancel: () => {},
+        },
+        windowsControlTiming: { beginAttempt: () => undefined }, iphoneVision: undefined,
+        captureWindowsScreen: () => undefined, getActiveUiNavSession: () => undefined, emitToolState: () => {},
+        refreshProactiveContext: async () => undefined, formatVoiceConversationContext: () => undefined,
+      } as unknown as VoiceToolHost;
+    }
+
+    const speak = (h: ReturnType<typeof pcHarness>, piRuns: PiVoiceTurn[], tool: string, text: string) =>
+      handOffToPi(createVoiceToolExecutor(liveHost(h, piRuns))).execute({
+        request: {
+          tool: tool as typeof VOICE_TOOL_ASK_JARVIS, callId: 'call-1', turnId: 'turn-1', text,
+          messageId: '4711', sessionId: '101', carPlay: false, typed: false,
+          windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+        },
+        signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+      });
+
+    it.each(['Open Spotify and Chrome', 'Åbn Spotify og Chrome'])(
+      'answers Chat "%s" from one Decision request, with every launch sent before any receipt and no PI',
+      async (text) => {
+        const bodies: DecisionBody[] = [];
+        const h = pcHarness({
+          onDecision: (body) => { bodies.push(body); return alsoOpens(['Spotify', 'Chrome'], { only: true })(body); },
+          async *piStream() {},
+        });
+        const release = heldReceipts(h);
+
+        const turn = h.sendChat(text);
+        await vi.waitFor(() => expect(launches(h)).toBe(2), { timeout: 10_000 });
+        release();
+
+        expect((await turn).statusCode).toBe(200);
+        expect(h.pc.commands.filter(({ command }) => command === 'open_app').map(({ arguments: args }) => args))
+          .toEqual([{ app: 'Spotify' }, { app: 'Chrome' }]);
+        expect(h.messages.at(-1)).toMatchObject({ text: 'Opened Spotify and Google Chrome.' });
+        expect(h.piInputs).toEqual([]);
+        expect(bodies).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      ['a control call', VOICE_TOOL_CONTROL_WINDOWS, { status: 'completed', message: 'Opened Spotify and Google Chrome.' }],
+      ['a direct ask_jarvis call', VOICE_TOOL_ASK_JARVIS, { outcome: 'ok', answer: 'Opened Spotify and Google Chrome.' }],
+    ] as const)('opens every app for %s in Live Voice without PI', async (_case, tool, output) => {
+      const piRuns: PiVoiceTurn[] = [];
+      const h = pcHarness({ onDecision: alsoOpens(['Spotify', 'Chrome'], { only: true }), async *piStream() {} });
+      const release = heldReceipts(h);
+
+      const spoken = speak(h, piRuns, tool, 'Åbn Spotify og Chrome');
+      await vi.waitFor(() => expect(launches(h)).toBe(2), { timeout: 10_000 });
+      release();
+
+      expect(await spoken).toMatchObject({ kind: 'output', output: { ok: true, ...output } });
+      expect(piRuns).toEqual([]);
+      expect(launches(h)).toBe(2);
+    });
+
+    it('launches an app named twice only once', async () => {
+      const h = pcHarness({
+        onDecision: alsoOpens(['Chrome', 'Google Chrome', 'Spotify'], { only: true, count: 2 }),
+        async *piStream() {},
+      });
+
+      await h.sendChat('Open Chrome, Google Chrome and Spotify');
+
+      expect(h.pc.commands.map(({ arguments: args }) => args)).toEqual([{ app: 'Chrome' }, { app: 'Spotify' }]);
+      expect(h.piInputs).toEqual([]);
+    });
+
+    it.each([
+      ['one app is missing', 'healthy', ['Photoshop', 'Chrome'],
+        ['Opened Google Chrome.', 'I could not open Photoshop']],
+      ['no receipt proves anything', 'garbled', ['Spotify', 'Chrome'],
+        ['Spotify may or may not have opened', 'Chrome may or may not have opened']],
+    ] as const)('reports each app truthfully when %s, without retrying', async (_case, mode, apps, said) => {
+      const h = pcHarness({ onDecision: alsoOpens(apps, { only: true }), async *piStream() {} });
+      h.pc.mode = mode;
+
+      await h.sendChat(`Åbn ${apps[0]} og ${apps[1]}`);
+
+      for (const part of said) expect(h.messages.at(-1)!.text).toContain(part);
+      expect(launches(h)).toBe(2);
+      expect(h.piInputs).toEqual([]);
+    });
+
+    it('leaves apps Dan puts in an order to PI, and asks PI for an app Decision could not name', async () => {
+      let together = false;
+      const h = pcHarness({
+        onDecision: (body) => (together
+          ? alsoOpens('Spotify', { only: true, count: 2 })
+          : alsoOpens(['Spotify', 'Chrome'], { only: true, together: false }))(body),
+        async *piStream() { yield 'On it.'; },
+      });
+
+      await h.sendChat('Open Spotify, then Chrome');
+      expect(h.pc.commands).toEqual([]);
+      expect(h.piInputs.map((input) => input.text)).toEqual(['Open Spotify, then Chrome']);
+      expect(h.piInputs[0]!.fastPathNote ?? '').not.toContain('Opening');
+
+      together = true;
+      await h.sendChat('Open Spotify and that other one');
+      expect(h.pc.commands.map(({ arguments: args }) => args)).toEqual([{ app: 'Spotify' }]);
+      expect(h.piInputs[1]!.fastPathNote).toContain('Opening Spotify for this message now.');
+    });
+
+    it('opens two apps beside PI for a long message whose later steps depend on them', async () => {
+      const message = [
+        'Open Chrome and Spotify now.',
+        '',
+        'When both are open, find a cheap flight from Copenhagen to Barcelona next week, preferably direct and in the morning,',
+        'then check my calendar for Wednesday and Thursday, write a short note with the price and the airline,',
+        'and only when the note is written, mute the sound on the computer.',
+      ].join('\n');
+      const results: Array<Record<string, unknown>> = [];
+      let asked = false;
+      const h = pcHarness({
+        onDecision: alsoOpens(['Chrome', 'Spotify']),
+        async *piStream(_input, { callTool }) {
+          asked = true;
+          for (const value of ['Google Chrome', 'Spotify']) {
+            results.push((await callTool('pc_open', { target: 'app', value })).body);
+          }
+          results.push((await callTool('pc_media', { action: 'mute' })).body);
+          yield 'Done in order.';
+        },
+      });
+      const release = heldReceipts(h);
+
+      const turn = h.sendChat(message);
+      await vi.waitFor(() => expect(asked).toBe(true), { timeout: 10_000 });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(h.pc.commands.map(({ arguments: args }) => args)).toEqual([{ app: 'Chrome' }, { app: 'Spotify' }]);
+      expect(results).toEqual([]);
+      release();
+      expect((await turn).statusCode).toBe(200);
+
+      expect(message.length).toBeGreaterThan(200);
+      expect(h.piInputs.map((input) => input.text)).toEqual([message]);
+      expect(h.piInputs[0]!.fastPathNote)
+        .toContain('Opening Chrome and Spotify for this message now. Not confirmed yet. Do not open them again.');
+      expect(results).toMatchObject([{ outcome: 'ok' }, { outcome: 'ok' }, { outcome: 'ok' }]);
+      expect(launches(h)).toBe(2);
+      expect(h.pc.commands.map(({ command }) => command)).toContain('focus_window');
+      expect(h.pc.commands.at(-1)).toMatchObject({ command: 'media' });
     });
 
     it.each([
