@@ -1538,7 +1538,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         onDecision: (body) => {
           const request = body as unknown as (typeof sent)[number];
           sent.push(request);
-          return request.state.text === 'Åbn Chrome' ? pcDecision('pc_app_open', 'Chrome')(body) : decisionResponse(body);
+          const app = /^Åbn (Chrome|Edge)$/u.exec(request.state.text)?.[1];
+          return app ? pcDecision('pc_app_open', app)(body) : decisionResponse(body);
         },
         async *piStream() { yield 'Working on it.'; },
       });
@@ -1558,6 +1559,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       // PI's turns may read the front window and Chrome's tabs, but nothing is launched again.
       expect(h.pc.commands.filter(({ command }) => command === 'open_app'))
         .toEqual([{ command: 'open_app', arguments: { app: 'Chrome' } }]);
+
+      expect((await h.sendChat('Åbn Edge')).body).toContain('event: delta\ndata: {"text":"Opened Microsoft Edge."}');
+      expect(h.piInputs).toHaveLength(2);
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app').at(-1))
+        .toEqual({ command: 'open_app', arguments: { app: 'Edge' } });
     });
 
     it('tells PI about the opened app when the next message was steered in while it was still opening', async () => {

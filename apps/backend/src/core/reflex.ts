@@ -2843,9 +2843,7 @@ function isSafeAppOpenTarget(target: ReflexTarget | null | undefined): boolean {
   if (target?.tool.name !== 'pc_open' || target.arguments.target !== 'app' ||
       typeof target.arguments.value !== 'string') return false;
   const appName = target.arguments.value.trim();
-  const normalized = appName.toLowerCase().replace(/[^a-z0-9]/gu, '');
-  return appName.length > 0 && appName.length <= 128 &&
-    !['edge', 'microsoftedge', 'msedge'].includes(normalized);
+  return appName.length > 0 && appName.length <= 128;
 }
 
 function reflexSkipReason(
@@ -3546,7 +3544,7 @@ export function createReflexTargets(
       continue;
     }
     if (tool.name === 'pc_open') {
-      if (!windows && appName && !isEdgeAppName(appName)) {
+      if (!windows && appName) {
         targets.push({
           choice: `target_${targets.length}`,
           tool,
@@ -3694,10 +3692,6 @@ function requestedAppName(text: string | undefined): string | undefined {
         return code < 32 || code === 127;
       })) return undefined;
   return name;
-}
-
-function isEdgeAppName(value: string): boolean {
-  return ['edge', 'microsoftedge', 'msedge'].includes(value.toLowerCase().replace(/[^a-z0-9]/gu, ''));
 }
 
 export function createBrowserUrlTargets(tool: RegisteredTool | undefined, text: string): ReflexTarget[] {
