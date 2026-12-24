@@ -158,7 +158,7 @@ struct JarvisHealthPage: View {
             )
             .frame(maxWidth: .infinity)
             JarvisFloatingBarButton(
-                title: "Log workout", systemImage: "figure.run", showsTitle: true, isDisabled: !snapshot.canLog,
+                title: "Log muscles", systemImage: "figure.strengthtraining.traditional", showsTitle: true, isDisabled: !snapshot.canLog,
                 identifier: "health.overview.logWorkout", action: actions.logWorkout
             )
             .frame(maxWidth: .infinity)
@@ -193,7 +193,7 @@ struct JarvisHealthPage: View {
         }
         if snapshot.workoutWriteFailed {
             JarvisFailureNotice(
-                title: "The workout change could not be confirmed. Refresh before trying again."
+                title: "The change could not be confirmed. Refresh before trying again."
             )
             .accessibilityIdentifier("health.workout.writeError")
         }

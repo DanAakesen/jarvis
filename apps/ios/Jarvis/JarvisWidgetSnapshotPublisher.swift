@@ -293,7 +293,7 @@ final class JarvisWidgetSnapshotPublisher {
                     let kind: JarvisWidgetWorkout.Kind
                     switch workout.workoutActivityType {
                     case .running: kind = .run
-                    case .traditionalStrengthTraining, .functionalStrengthTraining: kind = .lift
+                    case .traditionalStrengthTraining: kind = .lift
                     default: kind = .other
                     }
                     let kilometers = HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning)

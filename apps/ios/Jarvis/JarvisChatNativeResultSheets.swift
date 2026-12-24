@@ -451,7 +451,8 @@ struct JarvisChatCalendarResultSheet: View {
 
 private enum ChatNativeTrainingLoadState {
     case loading
-    case loaded(sessions: [JarvisHealthSession], targets: JarvisHealthTargets?, supportsSamples: Bool)
+    case loaded(sessions: [JarvisHealthSession], muscleLogs: [JarvisGymLogEntry], targets: JarvisHealthTargets?,
+                supportsSamples: Bool)
     case failed(String)
 }
 
@@ -554,7 +555,7 @@ struct JarvisChatTrainingResultSheet: View {
                 )
             }
             .accessibilityIdentifier("chat.native.training.error")
-        case .loaded(let allSessions, let targets, let supportsSamples):
+        case .loaded(let allSessions, let muscleLogs, let targets, let supportsSamples):
             let inRange = allSessions.filter { $0.day >= selectedStartDay && $0.day <= selectedEndDay }
             let countedInRange = inRange.filter { $0.kind.isCountedWorkout }
             let filtered = applyFilter(to: inRange)
@@ -567,7 +568,7 @@ struct JarvisChatTrainingResultSheet: View {
                     if let actionError {
                         JarvisStatusBanner(
                             systemImage: "exclamationmark.triangle",
-                            title: "Workout update failed",
+                            title: "Update failed",
                             message: actionError,
                             isBad: true
                         )
@@ -575,6 +576,10 @@ struct JarvisChatTrainingResultSheet: View {
                     filtersPanel
                     chartPanel(sessions: chartSessions, rangeDays: rangeDays, targets: targets)
                     sessionsPanel(sessions: filtered, totalCountedInRange: countedInRange.count, supportsSamples: supportsSamples)
+                    musclesPanel(logs: muscleLogs.filter { log in
+                        let day = JarvisMuscleDays.day(log.performedAt)
+                        return day >= selectedStartDay && day <= selectedEndDay
+                    })
                 }
             }
         }
@@ -789,8 +794,8 @@ struct JarvisChatTrainingResultSheet: View {
                     Task { await deleteWorkout(workout.id) }
                 }
                 Button("Cancel", role: .cancel) {}
-            } message: { workout in
-                Text("\(workout.muscleGroups.map(\.title).joined(separator: ", ")). This cannot be undone.")
+            } message: { _ in
+                Text("\(session.name), \(format.day(session.day)). This cannot be undone.")
             }
 
             if isOpen {
@@ -824,18 +829,73 @@ struct JarvisChatTrainingResultSheet: View {
                             confirmingDelete = editable
                         }
                     }
-                    JarvisWorkoutLinkControl(
-                        workoutID: editable.id,
-                        linkedWorkoutID: editable.linkedWorkoutID,
-                        client: healthClient,
-                        format: format,
-                        identifier: "chat.native.training.link.\(editable.id)"
-                    ) {
-                        await JarvisAppCache.invalidateAll(.health)
-                        expandedSessionID = nil
-                        reloadToken += 1
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func musclesPanel(logs: [JarvisGymLogEntry]) -> some View {
+        let shown: [JarvisGymLogEntry] = switch filter {
+        case .all, .gym: logs
+        case .group(let group): logs.filter { $0.muscleGroups.contains(group) }
+        case .run, .activities: []
+        }
+        if !shown.isEmpty {
+            let days = JarvisMuscleDays(shown).dayCounts()
+            let counts = JarvisMuscleGroup.allCases.compactMap { group -> (group: JarvisMuscleGroup, count: Int)? in
+                if case .group(let selected) = filter, selected != group { return nil }
+                return days[group].map { (group: group, count: $0) }
+            }
+            .sorted { $0.count > $1.count }
+            let most = counts.first?.count ?? 1
+            JarvisPanel(title: "Muscles trained", subtitle: "Days by muscle") {
+                ForEach(counts, id: \.group) { item in
+                    JarvisShareBarRow(title: item.group.title, value: "\(item.count)",
+                                      share: Double(item.count) / Double(most))
+                }
+                VStack(spacing: 0) {
+                    JarvisDivider()
+                    ForEach(shown.sorted { $0.performedAt > $1.performedAt }, id: \.manualWorkoutID) { log in
+                        muscleLogRow(log)
+                        JarvisDivider()
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private func muscleLogRow(_ log: JarvisGymLogEntry) -> some View {
+        if let id = log.manualWorkoutID {
+            let editable = JarvisEditableWorkout(id: id, muscleGroups: log.muscleGroups,
+                                                 durationMinutes: log.manualDurationMinutes, isMuscleLog: true)
+            let day = format.day(JarvisMuscleDays.day(log.performedAt))
+            let muscles = log.muscleGroups.map(\.title).joined(separator: ", ")
+            JarvisEditableRow(
+                identifier: "chat.native.training.muscleLog." + id, editTitle: "Edit", deleteTitle: "Delete",
+                isBusy: deletingWorkoutID == id,
+                onEdit: { editingWorkout = editable },
+                onDelete: { confirmingDelete = editable }
+            ) {
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Text(muscles).jarvisType(.body).foregroundStyle(design.palette.ink)
+                    Text(day).jarvisType(.caption).foregroundStyle(design.palette.inkMuted)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            .confirmationDialog(
+                "Delete this muscle log?",
+                isPresented: Binding(
+                    get: { confirmingDelete?.id == id },
+                    set: { if !$0 { confirmingDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete muscle log", role: .destructive) {
+                    Task { await deleteWorkout(id) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("\(muscles), \(day). This cannot be undone.")
             }
         }
     }
@@ -860,23 +920,26 @@ struct JarvisChatTrainingResultSheet: View {
             return
         }
         do {
-            async let workoutsTask = Self.watchRows(period.linkedWorkoutReads, client: healthClient)
-            // Logs from just before the range claim their linked workout inside it; the date filter then drops both.
-            let logsFrom = boundsStart.addingTimeInterval(-JarvisCombinedGymLogStore.linkReach)
+            async let workoutsTask = healthClient.queryAll(JarvisHealthQuery(source: .workouts, period: period, limit: 500))
+            // A day earlier, so a log whose Copenhagen day starts the range is read whatever the device time zone.
+            let logsFrom = boundsStart.addingTimeInterval(-86_400)
             async let manualTask: [JarvisGymLogEntry]? = try? await JarvisManualWorkoutSource(client: healthClient).entries(since: logsFrom)
             async let targetsTask: JarvisHealthTargets? = try? await healthClient.trainingTargets()
             async let capabilitiesTask: JarvisHealthCapabilities? = try? await healthClient.capabilities()
 
-            let workouts = try await workoutsTask
+            let workouts = try await workoutsTask.items
             let manual = await manualTask ?? []
             let targets = await targetsTask
             let capabilities = await capabilitiesTask
             guard !Task.isCancelled else { return }
 
-            let mergedRows = Self.mergeManualWorkouts(manual, into: workouts)
+            let muscleLogs = manual.filter(\.isMuscleLog)
+            let mergedRows = Self.attachMuscleDays(
+                muscleLogs, to: Self.mergeManualWorkouts(manual.filter { !$0.isMuscleLog }, into: workouts)
+            )
             let sessions = JarvisHealthSeries.sessions(mergedRows, language: language)
             let supportsSamples = capabilities?.availableSources.contains(JarvisHealthSource.heartRate.rawValue) == true
-            loadState = .loaded(sessions: sessions, targets: targets, supportsSamples: supportsSamples)
+            loadState = .loaded(sessions: sessions, muscleLogs: muscleLogs, targets: targets, supportsSamples: supportsSamples)
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled else { return }
@@ -899,15 +962,31 @@ struct JarvisChatTrainingResultSheet: View {
         }
     }
 
-    private static func watchRows(
-        _ periods: [JarvisHealthPeriod],
-        client: JarvisHealthClient
-    ) async throws -> [[String: JSONValue]] {
-        var rows: [[String: JSONValue]] = []
-        for period in periods {
-            rows += try await client.queryAll(JarvisHealthQuery(source: .workouts, period: period, limit: 500)).items
+    private static func instant(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: raw) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: raw)
+    }
+
+    /// Each traditional strength workout shows the muscles logged on its day.
+    private static func attachMuscleDays(
+        _ logs: [JarvisGymLogEntry],
+        to rows: [[String: JSONValue]]
+    ) -> [[String: JSONValue]] {
+        let muscles = JarvisMuscleDays(logs)
+        return rows.map { row in
+            guard JarvisHealthLogic.workoutKind(row: row) == .gym,
+                  let day = instant(row["start_at"]?.stringValue).map(JarvisMuscleDays.day)
+                    ?? row["workout_date"]?.stringValue
+            else { return row }
+            var row = row
+            let groups = muscles.groups(on: day)
+            row["muscle_groups"] = groups.isEmpty ? nil : .array(groups.map { .string($0.rawValue) })
+            return row
         }
-        return rows
     }
 
     private static func mergeManualWorkouts(
@@ -917,15 +996,6 @@ struct JarvisChatTrainingResultSheet: View {
         guard !manual.isEmpty else { return rows }
         var result = rows
         let formatter = ISO8601DateFormatter()
-        func instant(_ raw: String?) -> Date? {
-            guard let raw else { return nil }
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = formatter.date(from: raw) { return date }
-            formatter.formatOptions = [.withInternetDateTime]
-            return formatter.date(from: raw)
-        }
-        // Claimed by the owner's links, so an unlinked log cannot take these rows by time first.
-        let linkedIDs = Set(manual.compactMap { $0.linkedWorkoutID?.lowercased() })
         var identities: [JarvisHealthWorkoutIdentity?] = result.map { row in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
             let kind = JarvisHealthLogic.workoutKind(row: row)
@@ -936,8 +1006,7 @@ struct JarvisChatTrainingResultSheet: View {
                 start: start,
                 kind: kind,
                 source: row["manual_workout_id"] == nil ? .healthKit : .manual,
-                healthKitID: healthKitID,
-                isLinked: row["apple_workout_id"] != nil || healthKitID.map { linkedIDs.contains($0.lowercased()) } == true
+                healthKitID: healthKitID
             )
         }
         for entry in manual {
@@ -947,8 +1016,7 @@ struct JarvisChatTrainingResultSheet: View {
                 start: entry.performedAt,
                 kind: entry.workoutKind,
                 source: .manual,
-                healthKitID: entry.healthKitID,
-                isLinked: entry.linkedWorkoutID != nil
+                healthKitID: entry.healthKitID
             )
             let matchedIndex: Int?
             if let hkID = entry.healthKitID?.lowercased(),
@@ -970,9 +1038,6 @@ struct JarvisChatTrainingResultSheet: View {
                 result[index]["workout_date"] = .string(
                     JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate
                 )
-                if let linked = entry.linkedWorkoutID {
-                    result[index]["apple_workout_id"] = .string(linked)
-                }
                 result[index]["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
                 if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
                    result[index]["title"] == nil {
@@ -994,10 +1059,6 @@ struct JarvisChatTrainingResultSheet: View {
                 ]
                 if let identifier = entry.healthActivityIdentifier {
                     row["activity_identifier"] = .string(identifier)
-                }
-                if let linked = entry.linkedWorkoutID {
-                    row["healthkit_id"] = .string(linked)
-                    row["apple_workout_id"] = .string(linked)
                 }
                 if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                     row["title"] = .string(title)

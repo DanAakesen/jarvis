@@ -13,6 +13,8 @@ struct JarvisHealthDashboardData {
     let preset: JarvisHealthPeriodPreset
     var capabilities: JarvisHealthCapabilities?
     var workouts = JarvisHealthRead.loading
+    /// Records of muscles trained. They are not workouts, so they are never among `workouts`.
+    var muscleLogs: [JarvisGymLogEntry] = []
     var steps = JarvisHealthRead.loading
     var activeEnergy = JarvisHealthRead.loading
     var exerciseTime = JarvisHealthRead.loading
@@ -246,7 +248,7 @@ struct JarvisHealthArea: View {
         page
         .tint(JarvisPalette.shared.primaryColor)
         .onAppear { goals = JarvisHealthGoals.load() }
-        // Log meal and Log workout from Home open the same sheets as this page's buttons (#2523).
+        // Log meal and Log muscles from Home open the same sheets as this page's buttons (#2523).
         .task(id: quickAction) {
             switch quickAction {
             case .logMeal?:
@@ -451,10 +453,6 @@ struct JarvisHealthArea: View {
         value.deleteLift = { lift in Task { await deleteLift(lift) } }
         value.editWorkout = { editedWorkout = $0 }
         value.deleteWorkout = { id in Task { await deleteWorkout(id) } }
-        value.workoutLinkChanged = {
-            await JarvisAppCache.invalidateAll(.health)
-            refreshVersion += 1
-        }
         value.retryPending = { id in Task { await retryPending(id) } }
         value.discardPending = { id in Task { await discardPending(id) } }
         value.loadMoreLifts = {
@@ -681,7 +679,9 @@ struct JarvisHealthArea: View {
             guard let id = entry.manualWorkoutID else { return false }
             return !merged.contains(id)
         }
-        let workouts = deviceWorkouts + older
+        let all = deviceWorkouts + older
+        data.muscleLogs = all.filter(\.isMuscleLog).sorted { $0.performedAt > $1.performedAt }
+        let workouts = all.filter { !$0.isMuscleLog }
         func instant(_ raw: String?) -> Date? {
             guard let raw else { return nil }
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -689,8 +689,6 @@ struct JarvisHealthArea: View {
             formatter.formatOptions = [.withInternetDateTime]
             return formatter.date(from: raw)
         }
-        // Claimed by the owner's links, so an unlinked log cannot take these rows by time first.
-        let linkedIDs = Set(workouts.compactMap { $0.linkedWorkoutID?.lowercased() })
         var identities = data.workouts.items.map { row -> JarvisHealthWorkoutIdentity? in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
             let kind = JarvisHealthLogic.workoutKind(row: row)
@@ -701,8 +699,7 @@ struct JarvisHealthArea: View {
                 start: start,
                 kind: kind,
                 source: row["manual_workout_id"] == nil ? .healthKit : .manual,
-                healthKitID: healthKitID,
-                isLinked: row["apple_workout_id"] != nil || healthKitID.map { linkedIDs.contains($0.lowercased()) } == true
+                healthKitID: healthKitID
             )
         }
         for entry in workouts {
@@ -712,8 +709,7 @@ struct JarvisHealthArea: View {
                 start: entry.performedAt,
                 kind: entry.workoutKind,
                 source: entry.manualWorkoutID == nil ? .healthKit : .manual,
-                healthKitID: entry.healthKitID,
-                isLinked: entry.linkedWorkoutID != nil || entry.healthKitID.map { linkedIDs.contains($0.lowercased()) } == true
+                healthKitID: entry.healthKitID
             )
             let matchedIndex: Int?
             if let hkID = entry.healthKitID?.lowercased(),
@@ -766,6 +762,16 @@ struct JarvisHealthArea: View {
             data.workouts.items.append(row)
             identities.append(identity)
         }
+        let muscles = JarvisMuscleDays(data.muscleLogs)
+        for index in data.workouts.items.indices
+        where JarvisHealthLogic.workoutKind(row: data.workouts.items[index]) == .gym {
+            let row = data.workouts.items[index]
+            guard let day = instant(row["start_at"]?.stringValue).map(JarvisMuscleDays.day)
+                ?? row["workout_date"]?.stringValue else { continue }
+            let groups = muscles.groups(on: day)
+            data.workouts.items[index]["muscle_groups"] = groups.isEmpty
+                ? nil : .array(groups.map { .string($0.rawValue) })
+        }
         data.workouts.state = data.workouts.items.isEmpty ? (deviceWorkoutsFailed ? .failed : .empty) : .available
         if deviceWorkoutsFailed { data.workouts.isStale = true }
         return data
@@ -775,11 +781,8 @@ struct JarvisHealthArea: View {
     private static func attachManualDetails(_ entry: JarvisGymLogEntry, to row: inout [String: JSONValue]) {
         guard let manualID = entry.manualWorkoutID else { return }
         row["manual_workout_id"] = .string(manualID)
-        // A joined session may cross midnight; as on Home and the server, it counts on the log's day.
+        // A joined run may cross midnight; as on Home and the server, it counts on the log's day.
         row["workout_date"] = .string(JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate)
-        if let linked = entry.linkedWorkoutID {
-            row["apple_workout_id"] = .string(linked)
-        }
         row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
         if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
            row["title"] == nil {

@@ -1,7 +1,7 @@
 import JarvisCore
 import SwiftUI
 
-/// Changes the muscle groups and the minutes of a saved workout. Only what changed is sent.
+/// Changes the muscle groups of a muscle log, or the groups and minutes of a saved run. Only what changed is sent.
 struct JarvisWorkoutEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -34,6 +34,7 @@ struct JarvisWorkoutEditorSheet: View {
         guard !groups.isEmpty else { return nil }
         let change: JarvisWorkoutEdit.Minutes
         switch minutesResult {
+        case _ where workout.isMuscleLog: change = .unchanged
         case .success(let value): change = value == workout.durationMinutes ? .unchanged : .set(value)
         case .failure(.empty): change = workout.durationMinutes == nil ? .unchanged : .cleared
         case .failure: return nil
@@ -69,28 +70,30 @@ struct JarvisWorkoutEditorSheet: View {
                             .accessibilityIdentifier("health.workout.edit.groupsHint")
                     }
                 }
-                Section {
-                    LabeledContent("Minutes") {
-                        TextField("Minutes", text: $minutes)
-                            .multilineTextAlignment(.trailing)
-                            .keyboardType(.numberPad)
-                            .accessibilityLabel("Minutes")
-                            .accessibilityIdentifier("health.workout.edit.minutes")
-                    }
-                    if let minutesMessage {
-                        Text(minutesMessage)
-                            .foregroundStyle(JarvisStatusRole.failure.color)
-                            .accessibilityIdentifier("health.workout.edit.minutesHint")
+                if !workout.isMuscleLog {
+                    Section {
+                        LabeledContent("Minutes") {
+                            TextField("Minutes", text: $minutes)
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.numberPad)
+                                .accessibilityLabel("Minutes")
+                                .accessibilityIdentifier("health.workout.edit.minutes")
+                        }
+                        if let minutesMessage {
+                            Text(minutesMessage)
+                                .foregroundStyle(JarvisStatusRole.failure.color)
+                                .accessibilityIdentifier("health.workout.edit.minutesHint")
+                        }
                     }
                 }
                 if failed {
-                    Text("The change could not be confirmed. Close and refresh the workouts before trying again.")
+                    Text("The change could not be confirmed. Close and refresh before trying again.")
                         .foregroundStyle(JarvisStatusRole.failure.color)
                         .accessibilityIdentifier("health.workout.edit.error")
                 }
             }
             .disabled(saving)
-            .navigationTitle("Edit workout")
+            .navigationTitle(workout.isMuscleLog ? "Edit muscles" : "Edit workout")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 JarvisSheetToolbar(

@@ -19,7 +19,7 @@ Dan, 21 November 2026 (excerpt; P1 is tracked in [#2182](https://github.com/DanA
 1. **Jarvis project** — issues, PRs, workers and releases.
 2. **Notes** — find, read, create and edit notes.
 3. **Tasks** — find, create, complete and follow up on tasks.
-4. **Workouts** — read sessions and gym history, and log workouts and lifts.
+4. **Workouts** — read sessions and gym history, and log muscles trained and lifts.
 5. **Nutrition** when logging food — kcal logged and left today, and protein still needed.
 6. **Banking** — later; ask Dan before anything that moves money.
 
@@ -85,7 +85,7 @@ iPhone and Windows share the owner Appearance profile: display mode, orb/icon, a
 
 ### Workouts
 
-Show workouts and lifts without double-counting or treating missing values as zero. Gym sessions and runs count toward the training target; walks count toward workouts and steps. Show workout-only kcal and measured session heart rate in Training. Keep editable lift history and best weight and reps per exercise. A lift logged from Home must be visible in the app, Chat and Voice; both channels report the same entry and can correct it.
+Show workouts and lifts without double-counting or treating missing values as zero. Only Apple Health Traditional Strength Training workouts count as gym sessions, each once, with or without a note; functional strength and other activities do not. A muscle log records which muscles Dan trained, never a session: it adds no time, energy or activity, joins that day's gym workouts without any linking step, and counts each muscle once per day whether or not a workout was recorded. Gym sessions and runs count toward the training target; walks count toward workouts and steps. Show workout-only kcal and measured session heart rate in Training. Keep editable lift history and best weight and reps per exercise. A lift logged from Home must be visible in the app, Chat and Voice; both channels report the same entry and can correct it.
 
 ### Nutrition
 

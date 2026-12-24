@@ -59,7 +59,7 @@
 "today.short.other" = "Other";
 "today.short.cardio" = "Cardio";
 "today.quickActions" = "Quick actions";
-"today.logWorkout" = "Log workout";
+"today.logWorkout" = "Log muscles";
 "today.logLift" = "Log lift";
 "today.ago.today" = "today";
 "today.ago.yesterday" = "yesterday";
@@ -115,7 +115,7 @@
 "today.activity.notRecorded" = "Not recorded";
 "today.activity.includedInActive" = "Included in active burn";
 "today.activity.viewWorkout" = "View workout";
-"today.activity.noWorkoutToday" = "No workout logged today";
+"today.activity.noWorkoutToday" = "No workout today";
 "today.briefing.openHealth" = "Open Health Briefing";
 "today.notAvailable" = "Not available";
 "today.couldNotLoadNamed" = "Could not load %@";

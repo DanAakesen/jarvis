@@ -236,9 +236,8 @@ struct JarvisTodayActivityCard: View {
     // MARK: Workout
 
     @ViewBuilder private var workoutFoot: some View {
-        let latest = model.workouts.value?
-            .filter { $0.isCountedWorkout && calendar.isDate($0.performedAt, inSameDayAs: model.now) }
-            .max { $0.performedAt < $1.performedAt }
+        let today = model.workouts.value?.filter { calendar.isDate($0.performedAt, inSameDayAs: model.now) } ?? []
+        let latest = today.filter(\.isCountedWorkout).max { $0.performedAt < $1.performedAt }
         if let latest {
             VStack(alignment: .leading, spacing: 0) {
                 Text(workoutName(latest)).foregroundStyle(palette.ink).lineLimit(1)
@@ -248,13 +247,23 @@ struct JarvisTodayActivityCard: View {
             JarvisLabelledButton(title: copy(.viewWorkout), trailingSystemImage: "chevron.right",
                                  identifier: "today.activity.viewWorkout", isCompact: true, action: openTraining)
         } else if model.workouts.value != nil {
-            Text(copy(.noWorkoutToday))
+            let muscles = JarvisMuscleDays(today).groups(on: model.now)
+            VStack(alignment: .leading, spacing: 0) {
+                if !muscles.isEmpty {
+                    Text(muscles.map(\.title).joined(separator: ", ")).foregroundStyle(palette.ink).lineLimit(1)
+                }
+                Text(copy(.noWorkoutToday))
+            }
         }
     }
 
+    /// A traditional strength workout is named by the muscles logged that day.
     private func workoutName(_ entry: JarvisGymLogEntry) -> String {
-        entry.muscleGroups.isEmpty
+        let groups = entry.workoutKind == .gym
+            ? JarvisMuscleDays(model.workouts.value ?? []).groups(for: entry)
+            : entry.muscleGroups
+        return groups.isEmpty
             ? entry.title ?? entry.session.title(language: language)
-            : entry.muscleGroups.map(\.title).joined(separator: ", ")
+            : groups.map(\.title).joined(separator: ", ")
     }
 }

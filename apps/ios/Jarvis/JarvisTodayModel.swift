@@ -236,9 +236,10 @@ final class JarvisTodayModel: ObservableObject {
     /// never counted as saved before the server has accepted it.
     func logTraining(_ payload: JarvisPendingTraining.Payload) async -> JarvisTrainingLogResult {
         if isFixture {
-            if case let .workout(groups, minutes, startedAt) = payload {
+            if case let .workout(groups, _, startedAt) = payload {
                 let entry = JarvisGymLogEntry(
-                    performedAt: startedAt, session: .strength, muscleGroups: groups, durationMinutes: Double(minutes ?? 0)
+                    performedAt: startedAt, session: .strength, muscleGroups: groups,
+                    manualWorkoutID: UUID().uuidString
                 )
                 workouts.value = (workouts.value ?? []) + [entry]
             }

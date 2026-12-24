@@ -64,8 +64,6 @@ struct JarvisHealthActions {
     var deleteLift: (JarvisEditableLift) -> Void = { _ in }
     var editWorkout: (JarvisEditableWorkout) -> Void = { _ in }
     var deleteWorkout: (String) -> Void = { _ in }
-    /// A Watch workout was linked to or unlinked from a saved workout: read the period again.
-    var workoutLinkChanged: () async -> Void = {}
     var retryPending: (UUID) -> Void = { _ in }
     var discardPending: (UUID) -> Void = { _ in }
     var loadMoreLifts: () -> Void = {}
@@ -78,14 +76,14 @@ struct JarvisHealthActions {
     var mealSaved: (JarvisManualMeal) async -> Void = { _ in }
 }
 
-/// A saved workout the person can change. The id is the server's own, never derived from what is shown.
+/// A saved run log or muscle log the person can change. The id is the server's own, never derived from what is shown.
 struct JarvisEditableWorkout: Identifiable, Equatable {
     let id: String
     let muscleGroups: [JarvisMuscleGroup]
-    /// The minutes saved on the workout itself, not the device's duration of a merged workout.
+    /// The minutes saved on the log itself, not the device's duration of a merged run.
     let durationMinutes: Int?
-    /// The Apple Health workout the person linked to it.
-    var linkedWorkoutID: String? = nil
+    /// A muscle log records muscles only, so it has no minutes to edit.
+    var isMuscleLog = false
 }
 
 struct JarvisHealthSession: Identifiable {
@@ -103,12 +101,10 @@ struct JarvisHealthSession: Identifiable {
     let manualID: String?
     /// The minutes saved on the training workout; nil when it has none or the row has no saved workout.
     let manualMinutes: Int?
-    var linkedWorkoutID: String? = nil
 
     var editable: JarvisEditableWorkout? {
         guard let manualID else { return nil }
-        return JarvisEditableWorkout(id: manualID, muscleGroups: muscleGroups, durationMinutes: manualMinutes,
-                                     linkedWorkoutID: linkedWorkoutID)
+        return JarvisEditableWorkout(id: manualID, muscleGroups: muscleGroups, durationMinutes: manualMinutes)
     }
 }
 
@@ -196,8 +192,7 @@ enum JarvisHealthSeries {
                 minutes: row["duration_seconds"]?.numberValue.map { $0 / 60 },
                 averageHeartRate: row["avg_heart_rate"]?.numberValue, kcal: workoutKcal(row),
                 muscleGroups: groups, manualID: row["manual_workout_id"]?.stringValue,
-                manualMinutes: row["manual_workout_minutes"]?.numberValue.map { Int($0.rounded()) },
-                linkedWorkoutID: row["apple_workout_id"]?.stringValue
+                manualMinutes: row["manual_workout_minutes"]?.numberValue.map { Int($0.rounded()) }
             )
         }
         return list.sorted { ($0.start ?? .distantPast, $0.id) > ($1.start ?? .distantPast, $1.id) }

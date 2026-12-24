@@ -79,7 +79,7 @@
 "health.overview" = "Overview";
 "health.log" = "Log";
 "health.logLift" = "Log lift";
-"health.logWorkout" = "Log workout";
+"health.logWorkout" = "Log muscles";
 "health.newWorkout" = "New workout";
 "health.workoutType" = "Type";
 "health.workoutDuration" = "Duration (min)";

@@ -53,11 +53,15 @@ public struct JarvisManualWorkoutSource: JarvisGymLogStore {
     static func saved(from page: JarvisWorkoutPage, since: Date, coverStart: Date, limit: Int) throws -> JarvisSavedWorkouts {
         let all = try page.items.map { entry -> JarvisGymLogEntry in
             guard let date = entry.startedAtDate else { throw JarvisHealthClientError.invalidResponse }
-            return JarvisGymLogEntry(
+            let logged = JarvisGymLogEntry(
                 performedAt: date, session: .derived(muscleGroups: entry.muscleGroups, sessionType: entry.sessionType),
                 muscleGroups: entry.muscleGroups, durationMinutes: Double(entry.durationMinutes ?? 0),
-                manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes,
-                healthKitID: entry.appleWorkoutId, title: entry.title, linkedWorkoutID: entry.appleWorkoutId
+                manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes, title: entry.title
+            )
+            guard logged.isMuscleLog else { return logged }
+            return JarvisGymLogEntry(
+                performedAt: date, session: logged.session, muscleGroups: logged.muscleGroups,
+                manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes, title: entry.title
             )
         }
         // Only a server that does not say `hasMore` (older) is judged by a full page.

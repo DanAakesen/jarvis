@@ -17,6 +17,9 @@ final class JarvisHealthDerived {
     let sessions: [JarvisHealthSession]
     /// Counted workouts (gym and runs only) newest first.
     let countedSessions: [JarvisHealthSession]
+    /// Records of muscles trained, newest first, and the days they cover. Not workouts.
+    let muscleLogs: [JarvisGymLogEntry]
+    let muscleDays: JarvisMuscleDays
     let loggedDays: Set<String>
     let kcal: [String: Double]
     let protein: [String: Double]
@@ -39,6 +42,8 @@ final class JarvisHealthDerived {
         latestNight = nights.values.max { $0.date < $1.date }
         sessions = JarvisHealthSeries.sessions(snapshot.data.workouts.items, language: snapshot.language)
         countedSessions = sessions.filter { $0.kind.isCountedWorkout }
+        muscleLogs = snapshot.data.muscleLogs
+        muscleDays = JarvisMuscleDays(snapshot.data.muscleLogs)
         loggedDays = JarvisHealthSeries.loggedDays(snapshot.data.nutritionDays.items)
         kcal = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: .kcal)
         protein = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: .protein)
@@ -136,6 +141,7 @@ final class JarvisHealthDerivedCache {
         let today: String
         let language: JarvisAppLanguage
         let workouts: [[String: JSONValue]]
+        let muscleLogs: [JarvisGymLogEntry]
         let steps: [[String: JSONValue]]
         let sleep: [[String: JSONValue]]
         let nutritionDays: [[String: JSONValue]]
@@ -150,6 +156,7 @@ final class JarvisHealthDerivedCache {
             today = snapshot.today
             language = snapshot.language
             workouts = snapshot.data.workouts.items
+            muscleLogs = snapshot.data.muscleLogs
             steps = snapshot.data.steps.items
             sleep = snapshot.data.sleep.items
             nutritionDays = snapshot.data.nutritionDays.items

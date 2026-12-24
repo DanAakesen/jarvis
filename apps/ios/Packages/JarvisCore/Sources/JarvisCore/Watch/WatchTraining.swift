@@ -20,15 +20,13 @@ public struct WatchTraining: Sendable {
         public let complete: Bool
     }
 
-    /// Fails when the Jarvis logs cannot be read, so a saved session is never silently missing. Either Apple Health
+    /// Fails when the Jarvis logs cannot be read, so a saved log is never silently missing. Either Apple Health
     /// source may fail on its own (a locked iPhone cannot read HealthKit), which makes the reading incomplete.
     public func read(since: Date) async throws -> Reading {
-        // Loaded from further back, so a link across `since` is still joined before the cut.
-        let from = since.addingTimeInterval(-JarvisCombinedGymLogStore.linkReach)
-        let logged = LoadedLog(entries: try await saved.entries(since: from))
+        let logged = LoadedLog(entries: try await saved.entries(since: since))
         var complete = true
         func loaded(_ source: any JarvisGymLogStore) async -> any JarvisGymLogStore {
-            do { return LoadedLog(entries: try await source.entries(since: from)) } catch {
+            do { return LoadedLog(entries: try await source.entries(since: since)) } catch {
                 complete = false
                 return JarvisUnavailableGymLogStore()
             }
@@ -55,10 +53,14 @@ public struct WatchTraining: Sendable {
         return calendar.date(byAdding: .day, value: -6, to: today) ?? today
     }
 
-    /// Newest first, including activities that do not count as gym or run (walks, cardio only).
+    /// Newest first, including activities that do not count as gym or run (walks, cardio only). A day's muscles show
+    /// on its gym workouts; a day with muscles and no gym workout has one muscle row instead.
     public static func rows(_ entries: [JarvisGymLogEntry]) -> [[String: JSONValue]] {
         let formatter = ISO8601DateFormatter()
-        return entries.sorted { $0.performedAt > $1.performedAt }.prefix(listLimit).map { entry in
+        let days = JarvisMuscleDays(entries)
+        var workouts: [[String: JSONValue]] = []
+        var muscles: [String: [String: JSONValue]] = [:]
+        for entry in entries.sorted(by: { $0.performedAt > $1.performedAt }) {
             let start = formatter.string(from: entry.performedAt)
             var row: [String: JSONValue] = [
                 "id": .string(entry.manualWorkoutID ?? entry.healthKitID ?? start),
@@ -74,112 +76,115 @@ public struct WatchTraining: Sendable {
                 row["distance_value"] = .number(distance)
                 row["distance_unit"] = entry.distanceUnit.map(JSONValue.string)
             }
-            if !entry.muscleGroups.isEmpty {
-                row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
-            }
+            if !entry.muscleGroups.isEmpty { row["muscle_groups"] = json(entry.muscleGroups) }
             row["title"] = entry.title.map(JSONValue.string)
             row["manual_workout_id"] = entry.manualWorkoutID.map(JSONValue.string)
             row["healthkit_id"] = entry.healthKitID.map(JSONValue.string)
             row["activity_identifier"] = entry.healthActivityIdentifier.map(JSONValue.string)
-            row["apple_workout_id"] = entry.linkedWorkoutID.map(JSONValue.string)
-            // Marks a linked row whose measurements came from Apple Health, so they outlive a failed read.
-            if entry.linkedWorkoutID != nil, entry.healthActivity != nil { row["watch_data"] = .bool(true) }
-            return row
+            guard entry.isMuscleLog else {
+                workouts.append(row)
+                continue
+            }
+            let day = JarvisMuscleDays.day(entry.performedAt)
+            if muscles[day] == nil {
+                row["muscle_log"] = .bool(true)
+                row["muscle_groups"] = json(days.groups(on: day))
+                muscles[day] = row
+            }
         }
+        var dayGroups: [String: JSONValue] = [:]
+        for (day, row) in muscles { dayGroups[day] = row["muscle_groups"] }
+        return Array(associating(workouts, muscles: Array(muscles.values), dayGroups: dayGroups).prefix(listLimit))
     }
 
+    /// A row that only records muscles trained, so it is not a workout.
+    public static func isMuscleRow(_ row: [String: JSONValue]) -> Bool { row["muscle_log"] == .bool(true) }
+
     /// The last complete list with what an incomplete reading still returned, so an Apple Health workout seen before
-    /// does not drop out. The logs in `partial` are all there, so a log missing from it was deleted. A new log joins
-    /// its Apple Health workout by its link, or else the same two-hour rule as a complete reading.
+    /// does not drop out. The logs in `partial` are all there, so a log missing from it was deleted and the muscles
+    /// per day come from `partial` alone. A logged run joins its Apple Health workout by the same two-hour rule as a
+    /// complete reading.
     public static func keeping(
         _ previous: [[String: JSONValue]], adding partial: [[String: JSONValue]], since: Date
     ) -> [[String: JSONValue]] {
-        let formatter = ISO8601DateFormatter()
-        func text(_ row: [String: JSONValue], _ key: String) -> String? {
-            guard case .string(let value)? = row[key] else { return nil }
-            return value
-        }
         func log(_ row: [String: JSONValue]) -> String? { text(row, "manual_workout_id") }
         func health(_ row: [String: JSONValue]) -> String? { text(row, "healthkit_id")?.lowercased() }
-        func start(_ row: [String: JSONValue]) -> Date {
-            text(row, "start_at").flatMap { formatter.date(from: $0) } ?? .distantPast
-        }
-        /// The Apple Health workout left when its log is deleted or unlinked, if it was ever read.
+        /// The Apple Health workout left when its logged run is deleted.
         func watchOnly(_ row: [String: JSONValue]) -> [String: JSONValue]? {
-            guard health(row) != nil, row["apple_workout_id"] == nil || row["watch_data"] != nil else { return nil }
+            guard health(row) != nil else { return nil }
             var apple = row
-            for key in ["manual_workout_id", "title", "muscle_groups", "apple_workout_id", "watch_data"] {
-                apple[key] = nil
-            }
+            for key in ["manual_workout_id", "title", "muscle_groups"] { apple[key] = nil }
             apple["id"] = row["healthkit_id"]
             return apple
         }
-        func link(_ row: [String: JSONValue]) -> String? { text(row, "apple_workout_id")?.lowercased() }
 
-        var logs: [String: [String: JSONValue]] = [:]
-        for row in partial { if let id = log(row) { logs[id] = row } }
-        // A linked Apple Health workout takes no other log.
-        let linked = Set(partial.compactMap(link))
+        let fresh = partial.filter { !isMuscleRow($0) }
+        let logs = Set(fresh.compactMap(log))
         var rows: [[String: JSONValue]] = previous.compactMap { row in
-            guard start(row) >= since else { return nil }
+            guard start(row) >= since, !isMuscleRow(row) else { return nil }
             guard let id = log(row) else { return row }
-            guard let current = logs[id] else { return watchOnly(row) }
-            // The link was removed or moved since this row was read, or another log now holds this workout.
-            if link(row) != link(current), link(current) == nil || link(current) != health(row) { return watchOnly(row) }
-            if link(current) == nil, health(row).map(linked.contains) == true { return watchOnly(row) }
-            return row
+            return logs.contains(id) ? row : watchOnly(row)
         }
 
-        for fresh in partial {
-            if let id = log(fresh), let index = rows.firstIndex(where: { log($0) == id }) {
-                if fresh["watch_data"] != nil, rows[index]["watch_data"] == nil { rows[index] = fresh }
-                // A match by time that is now linked already carries the Watch's measurements.
-                if link(rows[index]) == nil, link(fresh) != nil, link(fresh) == health(rows[index]) {
-                    rows[index]["watch_data"] = .bool(true)
+        for row in fresh {
+            if let id = log(row), let index = rows.firstIndex(where: { log($0) == id }) {
+                if health(rows[index]) == nil {
+                    rows[index] = row
+                } else {
+                    rows[index]["title"] = row["title"]
+                    rows[index]["muscle_groups"] = row["muscle_groups"]
                 }
-                rows[index]["title"] = fresh["title"]
-                rows[index]["muscle_groups"] = fresh["muscle_groups"]
-                rows[index]["apple_workout_id"] = fresh["apple_workout_id"]
                 continue
             }
-            var match = health(fresh).flatMap { id in
-                rows.firstIndex { health($0) == id && (log($0) == nil || log(fresh) == nil) }
+            var match = health(row).flatMap { id in
+                rows.firstIndex { health($0) == id && (log($0) == nil || log(row) == nil) }
             }
-            let kind = JarvisHealthLogic.workoutKind(row: fresh)
-            if match == nil, log(fresh) != nil, health(fresh) == nil, kind.isCountedWorkout {
-                func gap(_ index: Int) -> TimeInterval { abs(start(rows[index]).timeIntervalSince(start(fresh))) }
+            let kind = JarvisHealthLogic.workoutKind(row: row)
+            if match == nil, log(row) != nil, health(row) == nil, kind.isCountedWorkout {
+                func gap(_ index: Int) -> TimeInterval { abs(start(rows[index]).timeIntervalSince(start(row))) }
                 match = rows.indices.filter {
-                    log(rows[$0]) == nil && health(rows[$0]).map(linked.contains) != true
-                        && JarvisHealthLogic.workoutKind(row: rows[$0]) == kind && gap($0) < 7_200
+                    log(rows[$0]) == nil && JarvisHealthLogic.workoutKind(row: rows[$0]) == kind && gap($0) < 7_200
                 }.min { gap($0) < gap($1) }
             }
             guard let index = match else {
-                rows.append(fresh)
+                rows.append(row)
                 continue
             }
-            guard log(fresh) != nil else { continue }
+            guard log(row) != nil else { continue }
             let apple = rows[index]
-            var joined = apple.merging(fresh) { _, new in new }
+            var joined = apple.merging(row) { _, new in new }
             joined["healthkit_id"] = apple["healthkit_id"]
             joined["workout_type"] = apple["workout_type"]
-            if link(fresh) != nil {
-                for key in ["activity_identifier", "duration_seconds", "active_energy_value", "active_energy_unit",
-                            "distance_value", "distance_unit"] {
-                    if let value = apple[key] { joined[key] = value }
-                }
-                joined["watch_data"] = .bool(true)
-            }
             rows[index] = joined
         }
-        return Array(rows.sorted { start($0) > start($1) }.prefix(listLimit))
+
+        var dayGroups: [String: JSONValue] = [:]
+        for row in partial where isMuscleRow(row) || JarvisHealthLogic.workoutKind(row: row) == .gym {
+            if let groups = row["muscle_groups"] { dayGroups[JarvisMuscleDays.day(start(row))] = groups }
+        }
+        let muscles = partial.filter { isMuscleRow($0) && start($0) >= since }
+        return Array(associating(rows, muscles: muscles, dayGroups: dayGroups).prefix(listLimit))
+    }
+
+    /// Puts each day's muscles on its gym rows and keeps a muscle row only for a day without one.
+    private static func associating(
+        _ workouts: [[String: JSONValue]], muscles: [[String: JSONValue]], dayGroups: [String: JSONValue]
+    ) -> [[String: JSONValue]] {
+        var gymDays = Set<String>()
+        let rows = workouts.map { row -> [String: JSONValue] in
+            guard JarvisHealthLogic.workoutKind(row: row) == .gym else { return row }
+            let day = JarvisMuscleDays.day(start(row))
+            gymDays.insert(day)
+            var row = row
+            row["muscle_groups"] = dayGroups[day]
+            return row
+        }
+        return (rows + muscles.filter { !gymDays.contains(JarvisMuscleDays.day(start($0))) })
+            .sorted { start($0) > start($1) }
     }
 
     /// Muscle groups name a strength session; otherwise Apple Health's activity, then the log's own title.
     public static func name(_ row: [String: JSONValue]) -> String {
-        func text(_ key: String) -> String? {
-            guard case .string(let value)? = row[key], !value.isEmpty else { return nil }
-            return value
-        }
         var groups: [JarvisMuscleGroup] = []
         if case .array(let items)? = row["muscle_groups"] {
             groups = items.compactMap { item in
@@ -189,11 +194,24 @@ public struct WatchTraining: Sendable {
         }
         let joined = groups.map(\.title).joined(separator: ", ")
         if groups.contains(where: { $0 != .cardio }) { return joined }
-        if text("healthkit_id") == nil || (text("apple_workout_id") != nil && row["watch_data"] == nil) {
-            if let title = text("title") { return title }
+        if text(row, "healthkit_id") == nil {
+            if let title = text(row, "title") { return title }
             if !joined.isEmpty { return joined }
         }
-        return JarvisHealthLocalization.workoutName(text("workout_type"), language: .en)
+        return JarvisHealthLocalization.workoutName(text(row, "workout_type"), language: .en)
+    }
+
+    private static func text(_ row: [String: JSONValue], _ key: String) -> String? {
+        guard case .string(let value)? = row[key], !value.isEmpty else { return nil }
+        return value
+    }
+
+    private static func start(_ row: [String: JSONValue]) -> Date {
+        text(row, "start_at").flatMap { ISO8601DateFormatter().date(from: $0) } ?? .distantPast
+    }
+
+    private static func json(_ groups: [JarvisMuscleGroup]) -> JSONValue {
+        .array(groups.map { .string($0.rawValue) })
     }
 
     private struct LoadedLog: JarvisGymLogStore {

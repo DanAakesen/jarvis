@@ -627,32 +627,6 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         guard result.entry.id.lowercased() == id.lowercased() else { throw JarvisHealthClientError.invalidResponse }
     }
 
-    /// Synced Apple Health workouts near the saved session that the person may link to it.
-    public func workoutLinkCandidates(id: String) async throws -> [JarvisWorkoutLinkCandidate] {
-        guard UUID(uuidString: id) != nil else { throw JarvisClientError.invalidRequest }
-        let response = try await client.performAuthenticatedRequest(
-            method: .get, path: ["health", "workouts", id, "link-candidates"], idempotent: true
-        )
-        guard response.statusCode == 200 else { throw JarvisClientError.httpStatus(response.statusCode) }
-        struct Envelope: Decodable { let items: [JarvisWorkoutLinkCandidate] }
-        let result: Envelope = try decode(response.body)
-        return result.items
-    }
-
-    /// Links the session to one Apple Health workout; nil unlinks it. A 409 means another session holds that workout.
-    public func setWorkoutLink(id: String, appleWorkoutId: String?) async throws {
-        guard UUID(uuidString: id) != nil, appleWorkoutId.map({ !$0.isEmpty && $0.count <= 256 }) ?? true else {
-            throw JarvisClientError.invalidRequest
-        }
-        let response = try await client.performAuthenticatedRequest(
-            method: appleWorkoutId == nil ? .delete : .put, path: ["health", "workouts", id, "link"],
-            body: try appleWorkoutId.map { try JSONEncoder().encode(["appleWorkoutId": $0]) }, idempotent: true
-        )
-        guard response.statusCode == 200 else { throw JarvisClientError.httpStatus(response.statusCode) }
-        let result: WorkoutEnvelope = try decode(response.body)
-        guard result.entry.id.lowercased() == id.lowercased() else { throw JarvisHealthClientError.invalidResponse }
-    }
-
     public func deleteWorkout(id: String) async throws {
         guard UUID(uuidString: id) != nil else { throw JarvisClientError.invalidRequest }
         let response = try await client.performAuthenticatedRequest(

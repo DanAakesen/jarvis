@@ -103,18 +103,24 @@ struct JarvisTodayFixture {
             }
         }
         daily[today] = hourly.reduce(0, +)
-        let gym = [
-            JarvisGymLogEntry(
-                performedAt: date(2, 7),
-                session: .chest,
-                muscleGroups: [.chest, .triceps, .core], durationMinutes: 48
-            ),
-            JarvisGymLogEntry(performedAt: date(1, 18), session: .back, muscleGroups: [.back, .biceps], durationMinutes: 51),
-            JarvisGymLogEntry(
-                performedAt: calendar.date(byAdding: .day, value: -3, to: date(2, 18)) ?? now,
-                session: .legs, muscleGroups: [.quads, .hamstrings, .calves], durationMinutes: 54
-            ),
+        let sessions: [(Date, [JarvisMuscleGroup], Double)] = [
+            (date(2, 7), [.chest, .triceps, .core], 48),
+            (date(1, 18), [.back, .biceps], 51),
+            (calendar.date(byAdding: .day, value: -3, to: date(2, 18)) ?? now, [.quads, .hamstrings, .calves], 54),
         ]
+        // Each is an Apple Health strength workout with the muscles logged the same day.
+        let gym = sessions.enumerated().flatMap { index, session in
+            [
+                JarvisGymLogEntry(
+                    performedAt: session.0, session: .strength, durationMinutes: session.2,
+                    healthKitID: "fixture-workout-\(index)", healthActivity: "traditional_strength_training"
+                ),
+                JarvisGymLogEntry(
+                    performedAt: session.0, session: .strength, muscleGroups: session.1,
+                    manualWorkoutID: "fixture-muscles-\(index)"
+                ),
+            ]
+        }
         return JarvisTodayFixture(
             now: now,
             entries: entries,

@@ -44,8 +44,9 @@ struct JarvisHealthTrainingState {
     var filter = Filter.all
     var expanded: String?
     var visibleSessions = latestSessions
+    var visibleMuscleLogs = latestSessions
     var visibleRecords = 10
-    /// The lift or workout waiting for the person to confirm its deletion.
+    /// The lift, run log or muscle log waiting for the person to confirm its deletion.
     var confirmingLift: JarvisEditableLift?
     var confirmingWorkout: JarvisEditableWorkout?
     /// The unsent entry waiting for the person to confirm that it is thrown away.
@@ -83,6 +84,7 @@ struct JarvisHealthTrainingTab: View {
         }
         .onChange(of: records.map(\.entry.id)) { _, _ in openSwipe?.wrappedValue = nil }
         .onChange(of: derived.sessions.map(\.id)) { _, _ in openSwipe?.wrappedValue = nil }
+        .onChange(of: derived.muscleLogs.compactMap(\.manualWorkoutID)) { _, _ in openSwipe?.wrappedValue = nil }
     }
 
     /// Entries kept on this iPhone: never counted as saved, sent once with their own key.
@@ -108,9 +110,9 @@ struct JarvisHealthTrainingTab: View {
 
     private func pendingTitle(_ entry: JarvisPendingTraining) -> String {
         switch entry.payload {
-        case let .workout(groups, minutes, startedAt):
+        case let .workout(groups, _, startedAt):
             let day = localDay(startedAt)
-            return "Workout · " + groups.map(\.title).joined(separator: ", ") + (minutes.map { " · \($0) min" } ?? "") + " · " + day
+            return "Muscles · " + groups.map(\.title).joined(separator: ", ") + " · " + day
         case let .lift(name, weight, reps, sets, performedAt):
             let day = localDay(performedAt)
             return "\(name) · \(format.number(weight, fraction: 1)) kg × \(reps) × \(sets) · \(day)"
@@ -158,7 +160,7 @@ struct JarvisHealthTrainingTab: View {
                 role: .primary, action: actions.logLift
             )
             JarvisLabelledButton(
-                title: "Log workout", systemImage: "figure.run", identifier: "health.logWorkout",
+                title: "Log muscles", systemImage: "figure.strengthtraining.traditional", identifier: "health.logWorkout",
                 isDisabled: !snapshot.canLog, isFullWidth: true,
                 hint: snapshot.canLog ? "" : JarvisHealthCopy(language: snapshot.language).text(.unavailable),
                 role: .standard, action: actions.logWorkout
@@ -208,7 +210,7 @@ struct JarvisHealthTrainingTab: View {
         return JarvisPanel(title: "Workouts", accessory: { periodCaption(span.periodTitle) }) {
             if !read.items.isEmpty || read.state == .empty || read.state == .available { workoutStats }
             if let from = snapshot.savedWorkoutsFrom {
-                JarvisHealthNote(text: "Not all older saved workouts are shown. Muscle groups, editing and the muscle-group filter cover workouts since \(format.day(from)) only.")
+                JarvisHealthNote(text: "Not all older saved entries are shown. Muscles, editing and the muscle filter cover days since \(format.day(from)) only.")
                     .accessibilityIdentifier("health.sessions.coverage")
             }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -306,7 +308,7 @@ struct JarvisHealthTrainingTab: View {
                 Button("Delete workout", role: .destructive) { actions.deleteWorkout(workout.id) }
                 Button("Cancel", role: .cancel) {}
             } message: { workout in
-                Text("\(workout.muscleGroups.map(\.title).joined(separator: ", ")). This cannot be undone.")
+                Text("\(session.name), \(format.day(session.day)). This cannot be undone.")
             }
             if isOpen { sessionDetail(session) }
         }
@@ -336,24 +338,22 @@ struct JarvisHealthTrainingTab: View {
                         action: { state.confirmingWorkout = editable }
                     )
                 }
-                JarvisWorkoutLinkControl(
-                    workoutID: editable.id, linkedWorkoutID: editable.linkedWorkoutID, client: snapshot.client,
-                    format: format, identifier: "health.session.link." + editable.id,
-                    onChanged: actions.workoutLinkChanged
-                )
             }
             JarvisHealthNote(text: "Heart-rate zones and the maximum are not available yet.")
         }
     }
 
-    /// Sessions per muscle group: the open workout's, or the period's. Saved muscle groups may not reach the whole
-    /// period, which the panel says.
+    /// Days each muscle was trained in the period, from the muscle logs, whether or not a workout was recorded that day.
+    /// Saved logs may not reach the whole period, which the panel says.
     private var musclesPanel: some View {
         let selected = windowSessions.first { $0.id == state.expanded && !$0.muscleGroups.isEmpty }
-        let sessions = selected.map { [$0] } ?? windowCountedSessions
+        let window = derived.window(span)
+        let logs = derived.muscleLogs.filter { window?.contains(JarvisMuscleDays.day($0.performedAt)) ?? true }
+        let days: [JarvisMuscleGroup: Int] = selected.map { session in
+            Dictionary(uniqueKeysWithValues: session.muscleGroups.map { ($0, 1) })
+        } ?? JarvisMuscleDays(logs).dayCounts()
         let counts = JarvisMuscleGroup.allCases.compactMap { group -> (group: JarvisMuscleGroup, count: Int)? in
-            let count = sessions.filter { $0.muscleGroups.contains(group) }.count
-            return count > 0 ? (group: group, count: count) : nil
+            days[group].map { (group: group, count: $0) }
         }
         .sorted { $0.count > $1.count }
         let most = counts.first?.count ?? 1
@@ -365,17 +365,73 @@ struct JarvisHealthTrainingTab: View {
             }
         }) {
             if counts.isEmpty {
-                JarvisHealthReadStatus(read: read, emptyText: "No muscle groups logged in this period.",
+                JarvisHealthReadStatus(read: read, emptyText: "No muscles logged in this period.",
                                        language: snapshot.language, retry: actions.retry)
             } else {
-                periodCaption(selected.map { "\($0.name) · \(format.day($0.day))" } ?? "Sessions by muscle group")
+                periodCaption(selected.map { "\($0.name) · \(format.day($0.day))" } ?? "Days by muscle")
                 ForEach(counts, id: \.group) { item in
                     JarvisShareBarRow(title: item.group.title, value: "\(item.count)",
                                       share: Double(item.count) / Double(most))
                 }
-                if selected == nil, let from = snapshot.savedWorkoutsFrom {
-                    JarvisHealthNote(text: "Covers workouts since \(format.day(from)).")
+                if selected == nil {
+                    muscleLogList(logs)
+                    if let from = snapshot.savedWorkoutsFrom {
+                        JarvisHealthNote(text: "Covers muscle logs since \(format.day(from)).")
+                    }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private func muscleLogList(_ logs: [JarvisGymLogEntry]) -> some View {
+        if !logs.isEmpty {
+            VStack(spacing: 0) {
+                JarvisDivider()
+                ForEach(logs.prefix(state.visibleMuscleLogs), id: \.manualWorkoutID) { log in
+                    muscleLogRow(log)
+                    JarvisDivider()
+                }
+            }
+            if logs.count > JarvisHealthTrainingState.latestSessions {
+                let showsAll = state.visibleMuscleLogs >= logs.count
+                JarvisLabelledButton(
+                    title: showsAll ? "Show latest \(JarvisHealthTrainingState.latestSessions)" : "All \(logs.count) logs",
+                    identifier: "health.muscleLogs.more", isFullWidth: true
+                ) {
+                    state.visibleMuscleLogs = showsAll ? JarvisHealthTrainingState.latestSessions : logs.count
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func muscleLogRow(_ log: JarvisGymLogEntry) -> some View {
+        if let id = log.manualWorkoutID {
+            let editable = JarvisEditableWorkout(id: id, muscleGroups: log.muscleGroups,
+                                                 durationMinutes: log.manualDurationMinutes, isMuscleLog: true)
+            let day = format.day(JarvisMuscleDays.day(log.performedAt))
+            let muscles = log.muscleGroups.map(\.title).joined(separator: ", ")
+            JarvisEditableRow(
+                identifier: "health.muscleLog." + id, editTitle: "Edit", deleteTitle: "Delete",
+                isBusy: snapshot.deletingWorkoutID == id,
+                onEdit: { actions.editWorkout(editable) },
+                onDelete: { state.confirmingWorkout = editable }
+            ) {
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Text(muscles).jarvisType(.body).foregroundStyle(design.palette.ink)
+                    Text(day).jarvisType(.caption).foregroundStyle(design.palette.inkMuted)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            .confirmationDialog(
+                "Delete this muscle log?", isPresented: Binding(
+                    get: { state.confirmingWorkout?.id == id },
+                    set: { if !$0 { state.confirmingWorkout = nil } }
+                ), titleVisibility: .visible
+            ) {
+                Button("Delete muscle log", role: .destructive) { actions.deleteWorkout(id) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("\(muscles), \(day). This cannot be undone.")
             }
         }
     }
