@@ -75,6 +75,8 @@ export interface PcActDecision {
   readonly targetIndex?: number;
   readonly text?: string;
   readonly keys?: KeySequence;
+  /** The run ends once this action is done, without asking for a next one. */
+  readonly final?: true;
 }
 
 export interface PcActDecisionInput {
@@ -243,6 +245,7 @@ async function readBoundedJson(response: Response): Promise<unknown> {
 }
 
 const lineBreak = /\r\n?|\n/gu;
+const quotedToken = /"(?:[^"\\]|\\.){1,4096}"|“[^”]{1,4096}”/gu;
 
 function hasControlCharactersBesidesLineBreaks(value: string): boolean {
   return hasControlCharacters(value.replace(lineBreak, ''));
@@ -251,7 +254,7 @@ function hasControlCharactersBesidesLineBreaks(value: string): boolean {
 /** `multiline` is only for a new document, where the whole text is set at once and no key is pressed. */
 function quotedValues(goal: string, multiline = false): string[] {
   const pattern = multiline
-    ? /"(?:[^"\\]|\\.){1,4096}"|“[^”]{1,4096}”/gu
+    ? quotedToken
     : /"(?:[^"\\]|\\.){1,4096}"|“[^”\r\n]{1,4096}”/gu;
   const quoted = [...goal.matchAll(pattern)]
     .flatMap(([token]) => {
@@ -271,18 +274,49 @@ function quotedValues(goal: string, multiline = false): string[] {
 /** Whether a new-document goal names text to write. */
 export const hasQuotedText = (goal: string): boolean => quotedValues(goal, true).length > 0;
 
+const notSaving = /\b(?:(?:do not|don['’]t) save|without saving|uden at gemme|gem (?:(?:det|den|filen) )?ikke)(?: (?:it|anything|the (?:file|document)|filen|det|den|noget))?/giu;
+// What a goal may say and still ask for nothing but the write. Any other word leaves the choice to the planner.
+const writeWords = new Set((
+  'write type insert the these this following exact exactly only just please text line lines two three separate ' +
+  'each its own as with and nothing else in into on a an new empty blank notepad tab document editor ' +
+  'skriv indtast indsæt tekst teksten linje linjer linjerne de disse følgende præcis præcist kun to tre hver sin ' +
+  'som med og intet andet i på ind en et det den nye ny tom tomme notesblok fane fanen dokument dokumentet ' +
+  'teksteditor teksteditoren'
+).split(' '));
+
+/** Each line of `text` stands in Dan's own message, as whole words and in the same order. */
+function saidByOwner(text: string, ownerText: string): boolean {
+  const said = ownerText.replace(lineBreak, '\n');
+  let from = 0;
+  return text.split('\n').every((line) => {
+    if (!line.trim()) return false;
+    const words = new RegExp(
+      `(?<![\\p{L}\\p{N}])${line.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![\\p{L}\\p{N}])`, 'gu');
+    words.lastIndex = from;
+    if (!words.exec(said)) return false;
+    from = words.lastIndex;
+    return true;
+  });
+}
+
 /**
- * The first write of a new document when there is nothing to decide: one quoted value of several lines is text,
- * never a label, and can only be set into the one editor. The PC refuses any other control before typing.
+ * The first write of a new document when there is nothing to decide: the goal asks only to write one quoted value,
+ * and Dan said it himself. The PC refuses anything but the new tab's empty editor before typing.
  */
-export function newDocumentWrite(goal: string, snapshot: PcActSnapshot): PcActDecision | undefined {
-  const [text, ...others] = quotedValues(goal, true);
-  if (!text?.includes('\n') || others.length || snapshot.visual) return undefined;
-  const fields = snapshot.elements.filter(({ role }) => role === 'control' || role === 'edit');
-  const named = fields.filter(({ name }) => /editor/iu.test(name));
-  const [editor, ...rest] = named.length ? named : fields;
-  return editor && !rest.length
-    ? { operation: 'type', targetIndex: editor.index, text, confidence: 1 }
+export function newDocumentWrite(
+  goal: string, ownerText: string | undefined, snapshot: PcActSnapshot,
+): PcActDecision | undefined {
+  const [token, ...otherTokens] = goal.match(quotedToken) ?? [];
+  const [text] = quotedValues(goal, true);
+  if (!token || otherTokens.length || !text || !ownerText || snapshot.visual) return undefined;
+  const rest = goal.replace(token, ' ').replace(notSaving, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (!rest.every(word => writeWords.has(word)) || !saidByOwner(text, ownerText)) return undefined;
+  // One line is typed where the cursor is, which the PC proves. Several lines are set into a named control.
+  if (!text.includes('\n')) return { operation: 'type_focused', text, confidence: 1, final: true };
+  const [editor, ...others] = snapshot.elements.filter(
+    ({ role, name }) => (role === 'control' || role === 'edit') && /editor/iu.test(name));
+  return editor && !others.length
+    ? { operation: 'type', targetIndex: editor.index, text, confidence: 1, final: true }
     : undefined;
 }
 
@@ -1006,6 +1040,7 @@ export async function runPcAct(
             'It cannot verify that anything was saved: a Save As dialog may be open, and Jarvis left it for Dan.',
         };
       }
+      if (decision.final) return pcActResult(step, textEntered, maySend, pressedSinceTyping);
       previousActions.push(operation === 'type' || operation === 'type_focused'
         ? 'entered the user-provided text'
         : operation === 'keys'

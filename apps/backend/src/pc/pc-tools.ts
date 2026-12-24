@@ -14,6 +14,7 @@ import {
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { isJevFailure } from '../core/jev.js';
 import { currentConfirmationTurn } from '../core/owner-interactions.js';
+import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import {
   afterAppLaunches, isLaunchingApp, isSameApp, repeatedAppOpen, turnAppLaunches,
 } from '../core/app-launch.js';
@@ -1193,8 +1194,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const planner: PcActPlanner = {
             decide: async (choice, commandSignal) => {
               step = { asked: choice };
-              const bound = writing && !writing.text && !guarded.sent()
-                ? newDocumentWrite(choice.goal, choice.snapshot) : undefined;
+              const bound = writing && !writing.text && !guarded.sent() && choice.step === 1
+                ? newDocumentWrite(choice.goal,
+                  (await readAttachedOwnerMessage(request, commandSignal).catch(() => undefined))?.text,
+                  choice.snapshot)
+                : undefined;
               const decision = bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
               step.decision = decision;
               // Nothing has been written, so a quoted text cannot already be there.
