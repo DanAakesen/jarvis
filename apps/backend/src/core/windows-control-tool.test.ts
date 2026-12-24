@@ -6,7 +6,7 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import { createJevPcActPlanner, type PcActPlanner } from '../pc/pc-act.js';
+import { createJevPcActPlanner, type PcActPlanner, type PcActStop } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer, pcTurn } from '../pc/pc-tools.js';
 import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { isSameApp } from './app-launch.js';
@@ -1426,10 +1426,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     }
 
     function pcHarness(
-      options: Parameters<typeof createHarness>[0] & { pcActPlanner?: PcActPlanner; pcClient?: string },
+      options: Parameters<typeof createHarness>[0] & {
+        pcActPlanner?: PcActPlanner; pcClient?: string; onPcActStop?: (stop: PcActStop) => void;
+      },
     ) {
       const tools = createPcModule({
         pcActPlanner: options.pcActPlanner ?? { decide: async () => null },
+        ...(options.onPcActStop ? { onPcActStop: options.onPcActStop } : {}),
       }).tools.map((tool) => ({ ...tool, moduleId: 'pc' }));
       const h = createHarness({ ...options, extraTools: [...tools, ...(options.extraTools ?? [])] });
       const pc = new FakePc(h.app.workspaceCommands.desktopPc, { owner: h.owner, client: options.pcClient ?? h.lease });
@@ -1658,12 +1661,12 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     });
 
     /** The real pc_act planner against a scripted Decision endpoint: one entry per step it is asked to choose. */
-    function scriptedPcAct(script: Array<Record<string, string>>): PcActPlanner {
+    function scriptedPcAct(script: Array<Record<string, string>>, confidence = 0.99): PcActPlanner {
       return createJevPcActPlanner(
         async () => ({ provider: 'jev', endpoint: 'https://jev.invalid/decide', model: 'jev-test', token: 'tok' }),
         (async () => {
           const answers = Object.fromEntries(
-            Object.entries(script.shift() ?? {}).map(([key, value]) => [key, choice(value, 0.99)]));
+            Object.entries(script.shift() ?? {}).map(([key, value]) => [key, choice(value, confidence)]));
           return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
         }) as typeof fetch,
       );
@@ -2525,19 +2528,22 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
     });
 
-    const stops: Array<[string, Record<string, string>]> = [
-      ['declines', { operation: 'blocked' }],
-      ['picks no control', { operation: 'type', target: 'none', text_value: 'value_0' }],
-      ['calls it done before writing', { operation: 'done' }],
-    ];
     const twoLines = 'Fyrtårn\nHavbrise';
     const twoLineGoal = `Type ${JSON.stringify(twoLines)} into the text editor`;
 
-    it.each(stops)('keeps the new empty document for one corrected call when Jev first %s', async (_case, stop) => {
+    it.each([
+      ['Jev declines', 'declined', { operation: 'blocked' }, 0.99],
+      ['Jev is unsure', 'low_confidence', typeIntoEditor, 0.4],
+      ['Jev picks no control', 'no_control', { operation: 'type', target: 'none', text_value: 'value_0' }, 0.99],
+      ['Jev calls it done before writing', 'done_without_input', { operation: 'done' }, 0.99],
+    ] as const)('stops for good and records why when %s', async (_case, reason, answer, confidence) => {
       const results: unknown[] = [];
+      const stops: PcActStop[] = [];
+      const script: Array<Record<string, string>> = [answer, typeIntoEditor, typeIntoEditor];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([stop, typeIntoEditor, { operation: 'done' }]),
+        pcActPlanner: scriptedPcAct(script, confidence),
+        onPcActStop: (stop) => stops.push(stop),
         async *piStream(_input, { callTool }) {
           await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
           for (let attempt = 0; attempt < 2; attempt += 1)
@@ -2548,57 +2554,69 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
       await h.sendChat(writing);
 
-      expect(results).toMatchObject([
-        { outcome: 'refused', result: { refused: expect.stringMatching(/Nothing was typed.*once more/u) } },
-        { outcome: 'ok' },
-      ]);
-      expect(h.pc.typed).toEqual([twoLines]);
-      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
-      expect(h.pc.commands.filter(({ command }) => command === 'open_app')).toHaveLength(1);
-    });
-
-    it.each(stops)('gives the new empty document up when Jev %s twice', async (_case, stop) => {
-      const results: unknown[] = [];
-      const h = pcHarness({
-        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([stop, stop, typeIntoEditor]),
-        async *piStream(_input, { callTool }) {
-          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
-          for (let attempt = 0; attempt < 3; attempt += 1)
-            results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
-          yield 'Checked.';
-        },
-      });
-
-      await h.sendChat(writing);
-
-      expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'refused' }, { outcome: 'refused' }]);
-      expect(h.pc.typed).toEqual([]);
-      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toEqual([]);
-    });
-
-    it('does not carry the correction to another window of that app', async () => {
-      const results: unknown[] = [];
-      const h = pcHarness({
-        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([{ operation: 'blocked' }, typeIntoEditor, typeIntoEditor]),
-        async *piStream(_input, { callTool }) {
-          const write = async () => results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
-          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
-          await write();
-          await callTool('pc_open', { target: 'window', value: snapshotIdFor('window', 'notepad') });
-          await write();
-          yield 'Checked.';
-        },
-      });
-      await h.app.workspaceCommands.desktopPc.request('open_app', { app: 'Notepad' }, new AbortController().signal);
-      h.pc.commands.splice(0);
-
-      await h.sendChat(writing);
-
       expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'refused' }]);
+      // PI calling again asks Jev nothing and sends nothing.
+      expect(script).toHaveLength(2);
+      expect(h.pc.commands.map(({ command }) => command)).toEqual(['open_app', 'uia_snapshot']);
+      expect(stops).toEqual([expect.objectContaining(
+        { reason, newDocument: true, quotedValues: 1, multiline: true })]);
+      expect(JSON.stringify(stops)).not.toMatch(/Fyrt|Havbrise|editor/u);
+    });
+
+    it('records a stopped turn as cancelled and writes nothing afterwards', async () => {
+      const results: unknown[] = [];
+      const stops: PcActStop[] = [];
+      const stop = new AbortController();
+      const planner = scriptedPcAct([typeIntoEditor, typeIntoEditor]);
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: { decide: async (...args) => { stop.abort(); return planner.decide(...args); } },
+        onPcActStop: (stopped) => stops.push(stopped),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          await callTool('pc_act', { goal: twoLineGoal }, { signal: stop.signal }).catch(() => undefined);
+          await vi.waitFor(() => expect(stops).toHaveLength(1));
+          results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'refused' }]);
       expect(h.pc.typed).toEqual([]);
-      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toEqual([]);
+      expect(stops).toEqual([expect.objectContaining({ reason: 'cancelled' })]);
+    });
+
+    it('records an unconfirmed write as such and never sends it again', async () => {
+      const results: unknown[] = [];
+      const stops: PcActStop[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([typeIntoEditor, typeIntoEditor]),
+        onPcActStop: (stop) => stops.push(stop),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+            h.pc.mode = 'healthy';
+            h.pc.attach();
+          }
+          yield 'Checked.';
+        },
+      });
+      // The PC goes away after the input left, before it answers.
+      const record = h.pc.commands.push.bind(h.pc.commands);
+      h.pc.commands.push = (...sent) => {
+        if (sent[0]?.command === 'uia_act') h.pc.mode = 'drops';
+        return record(...sent);
+      };
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'error' }, { outcome: 'refused' }]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
+      expect(stops[0]).toMatchObject({ reason: 'write_unconfirmed', newDocument: true });
     });
 
     it.each([

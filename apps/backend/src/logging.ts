@@ -159,7 +159,7 @@ const events = new Set([
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
-  'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
+  'pc_act.step', 'pc_act.document_stop', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
   'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
   'voice.control_timing',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
@@ -1404,6 +1404,24 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+  }
+  if (input.msg === 'pc_act.document_stop') {
+    if (['cancelled', 'write_unconfirmed', 'window_changed', 'pc_refused', 'before_decision', 'decision_unavailable',
+      'low_confidence', 'declined', 'done_without_input', 'no_control', 'decision_rejected']
+      .includes(String(input.reason))) fields.reason = input.reason;
+    if (['click', 'type', 'type_focused', 'keys', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
+      .includes(String(input.action))) fields.action = input.action;
+    if (typeof input.confidence === 'number' && input.confidence >= 0 && input.confidence <= 1) {
+      fields.confidence = Math.round(input.confidence * 100) / 100;
+    }
+    for (const [key, max] of [['controls', 200], ['quotedValues', 8]] as const) {
+      if (Number.isSafeInteger(input[key]) && Number(input[key]) >= 0 && Number(input[key]) <= max) {
+        fields[key] = input[key];
+      }
+    }
+    for (const key of ['newDocument', 'multiline']) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
   }
   if (input.msg === 'browser_do.opened_unverified' || input.msg === 'browser_do.open_receipt') {
     if (input.msg === 'browser_do.opened_unverified' &&

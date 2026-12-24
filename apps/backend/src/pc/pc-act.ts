@@ -271,6 +271,57 @@ function quotedValues(goal: string, multiline = false): string[] {
 /** Whether a new-document goal names text to write. */
 export const hasQuotedText = (goal: string): boolean => quotedValues(goal, true).length > 0;
 
+/** How far the last step of a run got. */
+export interface PcActStepReached {
+  asked?: PcActDecisionInput;
+  decision?: PcActDecision | JevFailure | null;
+  input?: true;
+}
+
+/** Why a requested text was not written. It reaches the logs, so it must never carry text or control names. */
+export interface PcActStop {
+  readonly reason: 'cancelled' | 'write_unconfirmed' | 'window_changed' | 'pc_refused' | 'before_decision' |
+    'decision_unavailable' | 'low_confidence' | 'declined' | 'done_without_input' | 'no_control' | 'decision_rejected';
+  readonly newDocument: boolean;
+  readonly quotedValues: number;
+  readonly multiline: boolean;
+  readonly action?: PcActOperation;
+  readonly confidence?: number;
+  readonly controls?: number;
+}
+
+export function describePcActStop(
+  step: PcActStepReached,
+  run: {
+    goal: string; newDocument: boolean; cancelled: boolean; unconfirmed: boolean; switched: boolean;
+  },
+): PcActStop {
+  const answer = step.decision && !isJevFailure(step.decision) ? step.decision : undefined;
+  const reason = (): PcActStop['reason'] => {
+    if (run.cancelled) return 'cancelled';
+    if (run.unconfirmed) return 'write_unconfirmed';
+    if (run.switched) return 'window_changed';
+    if (step.input) return 'pc_refused';
+    if (!step.asked) return 'before_decision';
+    if (!answer) return 'decision_unavailable';
+    if (!(answer.confidence >= jevChoiceConfidenceThreshold)) return 'low_confidence';
+    if (answer.operation === 'blocked') return 'declined';
+    if (answer.operation === 'done') return 'done_without_input';
+    if (['click', 'type', 'scroll_up', 'scroll_down'].includes(answer.operation) && answer.targetIndex === undefined)
+      return 'no_control';
+    return 'decision_rejected';
+  };
+  const values = quotedValues(run.goal, true);
+  return {
+    reason: reason(),
+    newDocument: run.newDocument,
+    quotedValues: values.length,
+    multiline: values.some((value) => value.includes('\n')),
+    ...(answer ? { action: answer.operation, confidence: answer.confidence } : {}),
+    ...(step.asked ? { controls: step.asked.snapshot.elements.length } : {}),
+  };
+}
+
 /** An input that left for the PC without a definite answer, so it may or may not have been applied. */
 export class UnconfirmedInput extends ToolFailure {
   constructor(message: string) {
