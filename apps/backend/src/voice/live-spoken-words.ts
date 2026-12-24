@@ -55,9 +55,10 @@
  * nothing tells "delete the file | stop" from "add a bus | stop", so the words are `uncorrelated` and Dan is asked to say it again.
  *
  * A finished sentence before Send never goes along for its negation. An unfinished one does only when it is clearly a negation
- * ("don't", "ikke", "lad være med at") still waiting for its verb: short, starting with it, and ending on it or on "to"/"at". It
- * then goes with a cancel, or with other words that run straight on from it. Any other negated half that the next words run on
- * from, and a waiting negation followed by other words after a pause, leave the words `uncorrelated`.
+ * ("don't", "ikke", "lad være med at") still waiting for its verb: nothing but grammar words around it, ending on it or on
+ * "to"/"at". It then goes with a cancel or other words that run straight on from it, never with a cancel after a pause. Any other
+ * negated half that the next words run on from, and a waiting negation followed by other words after a pause, leave the words
+ * `uncorrelated`.
  *
  * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
  * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
@@ -170,9 +171,11 @@ const ENDS_NEGATED = new RegExp(String.raw`${NEGATION}(?:\s+(?:med|at|to|ever|ju
 /** Words that stop on "to" or "at", so a verb is still to come. */
 const ENDS_INFINITIVE = /(?<![\p{L}\p{N}])(?:to|at)[^\p{L}\p{N}]*$/iu;
 const WORD = /[\p{L}\p{N}'’]+/gu;
-/** A negation waiting for its verb starts with its negation and is short; more than this may be an older command. */
-const LEAD_IN_MAX_WORDS_BEFORE = 2;
-const LEAD_IN_MAX_WORDS = 6;
+/** Grammar words that can stand around a negation without naming an action or its object. Any other word may be a command. */
+const GRAMMAR_WORDS = new Set(('i you we he she they do does did be can could will would shall should must may might please just ever '
+  + 'want need have try to at no ok okay wait now so and but well hey um uh jarvis '
+  + 'jeg du vi han hun de må skal kan vil bør være venligst lige med nej vent nu så og men hej øh').split(' '));
+const onlyGrammar = (text: string) => (text.match(WORD) ?? []).every(word => GRAMMAR_WORDS.has(word.toLowerCase()));
 const BEGINS_CAPITAL = /^[\s"'“‘«(-]*\p{Lu}/u;
 // PCM16 mono 24 kHz, as the sideband reflects Dan's input audio.
 const PCM_BYTES_PER_MS = 48;
@@ -182,21 +185,20 @@ const runsInto = (earlier: LiveFragment, later: LiveFragment) =>
 const carriesOn = (earlier: LiveFragment, later: LiveFragment) =>
   runsInto(earlier, later) && (CARRIES_ON.test(later.text) || LEFT_OPEN.test(earlier.text));
 /**
- * The negated sentence left unfinished before `said[index]`, if any. `leading`: its negation is at the start, so no command can
- * precede it. `waiting`: it is clearly a negation still waiting for its verb. `runsOn`: `said[index]` runs straight on from it.
+ * The negated sentence left unfinished before `said[index]`, if any. `leading`: only grammar words precede its negation, so no
+ * command does. `waiting`: it is clearly a negation still waiting for its verb. `runsOn`: `said[index]` runs straight on from it.
  */
 const negationBefore = (said: readonly LiveFragment[], index: number) => {
   let start = index - 1;
   const last = said[start];
   if (!last || ENDS_SENTENCE.test(last.text)) return undefined;
-  while (start > 0 && (runsInto(said[start - 1]!, said[start]!)
-    || (!ENDS_SENTENCE.test(said[start - 1]!.text) && ENDS_NEGATED.test(said[start - 1]!.text)))) start -= 1;
+  while (start > 0 && runsInto(said[start - 1]!, said[start]!)) start -= 1;
   const clause = said.slice(start, index).map(fragment => fragment.text).join('');
   const negations = [...clause.matchAll(NEGATIONS)];
-  if (negations.length === 0) return undefined;
-  const words = (text: string) => text.match(WORD)?.length ?? 0;
-  const leading = words(clause.slice(0, negations[0]!.index)) <= LEAD_IN_MAX_WORDS_BEFORE;
-  const waiting = leading && negations.length === 1 && words(clause) <= LEAD_IN_MAX_WORDS
+  const negation = negations[0];
+  if (!negation) return undefined;
+  const leading = onlyGrammar(clause.slice(0, negation.index));
+  const waiting = leading && negations.length === 1 && onlyGrammar(clause.slice(negation.index + negation[0].length))
     && (ENDS_NEGATED.test(clause) || ENDS_INFINITIVE.test(clause));
   return { first: said[start]!, leading, waiting, runsOn: runsInto(last, said[index]!) };
 };
@@ -262,13 +264,13 @@ export function createLiveSpokenWords(): LiveSpokenWords {
       const before = said[index - 1];
       text = first.text + text;
       if (!arrivedAfter(first) || !BARE_CANCEL.test(text)) continue;
+      // After a pause it is a cancel of its own, whatever was left unsaid before it.
+      if (before && first.start - before.end > LIVE_SENTENCE_PAUSE_MS) return first.start;
       const negated = negationBefore(said, index);
       if (negated?.waiting) return Math.min(from, negated.first.start);
       if (negated?.runsOn) return partedBySend(before!, first) ? 'unclear' : undefined;
       longest = index;
-      if (!before || ENDS_SENTENCE.test(before.text) || first.start - before.end > LIVE_SENTENCE_PAUSE_MS || BEGINS_CAPITAL.test(first.text)) {
-        alone = first;
-      }
+      if (!before || ENDS_SENTENCE.test(before.text) || BEGINS_CAPITAL.test(first.text)) alone = first;
     }
     if (alone || longest === undefined) return alone?.start;
     return partedBySend(said[longest - 1]!, said[longest]!) ? 'unclear' : undefined;
