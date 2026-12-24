@@ -12,6 +12,11 @@ import { GoogleApiError } from './api-client.js';
 
 const ACTION_TTL_MS = 10 * 60_000;
 const MAX_PENDING_ACTIONS = 50;
+const MAX_REMEMBERED_REPLIES = 500;
+const remembered = <T>(entries: Map<string, T>, key: string, value: T): void => {
+  entries.set(key, value);
+  if (entries.size > MAX_REMEMBERED_REPLIES) entries.delete(entries.keys().next().value!);
+};
 const COMPLETED_ACTION_REPLY_INSTRUCTION =
   'The action is done. Confirm it in one short sentence without reading the details aloud; they are on screen.';
 
@@ -28,6 +33,17 @@ const batchChangedNothing = (result: unknown): boolean => {
 
 export type GoogleActionScope = 'calendar' | 'mail';
 
+// The general reading takes "send it" as agreement. Sending is another action, so such words never approve a delete.
+const sendWording = /send|forward|(?<!\p{L})(?:re)?sent(?!\p{L})/iu;
+export const asksToSend = (text: string): boolean => sendWording.test(text.normalize('NFC'));
+
+/** What one of Dan's messages may authorise. Deleting a draft is its own kind, apart from other mail writes. */
+export type GoogleAuthority = GoogleActionScope | 'mail-delete';
+
+/** The Now card an action gets. Every calendar change has one; a mail action only when it asks for it. */
+const cardKind = (action: { readonly scope: GoogleActionScope; readonly card?: 'delete' }) =>
+  action.scope === 'calendar' ? 'calendar_change' as const : action.card;
+
 interface PendingAction {
   readonly browserId: string;
   readonly code: string;
@@ -38,9 +54,37 @@ interface PendingAction {
   readonly createdAt: number;
   readonly summary: string;
   readonly items?: readonly string[];
+  /** A destructive write: a card tap approves it, and a reply only when the caller's gate also accepts that reply. */
+  readonly guardedReply?: true;
+  /** The server's own words asking Dan about this write, stored at the end of a reply so a typed yes has something to answer. */
+  readonly question?: string;
+  readonly card?: 'delete';
+  /** The stored reply that carried the question. Unset means Dan was never provably asked. */
+  askedReplyId?: string;
+  /** Identifies the exact write, so a repeated proposal is not asked twice. */
+  readonly requestKey?: string;
   readonly execute: (signal: AbortSignal) => Promise<unknown>;
   readonly confirmation: Confirmation;
   notificationReady?: Promise<void>;
+}
+
+/** A guarded (delete) action settles send wording itself, before the fixed phrases or the model see it. */
+const readingFor = (action: { readonly guardedReply?: true }, decide: ApprovalDecider): ApprovalDecider =>
+  action.guardedReply
+    ? async (question, signal) => asksToSend(question.reply) ? 'neither' : decide(question, signal)
+    : decide;
+
+/** Throws a refusal when an agreeing reply is not proof enough for a guarded action. */
+export type ReplyGate = (
+  action: { readonly scope: GoogleActionScope; readonly sourceSessionId: string; readonly askedReplyId?: string },
+  reply: ConversationMessage,
+) => Promise<void>;
+
+/** What a stored question asked about: enough to judge a later reply the way its confirmation would. */
+export interface AskedQuestion {
+  readonly scope: GoogleActionScope;
+  readonly summary: string;
+  readonly actionKey: string;
 }
 
 export class PendingGoogleActions {
@@ -54,7 +98,23 @@ export class PendingGoogleActions {
     readonly result: Record<string, unknown>;
   } | undefined;
 
+  /** Stored replies that showed a delete or mail question, kept after the action itself is gone. */
+  private readonly questionReplies = new Map<string, AskedQuestion>();
+  /** What each of Dan's messages was used to authorise. */
+  private readonly authority = new Map<string, GoogleAuthority>();
+
   constructor(private readonly now: () => number = Date.now) {}
+
+  questionShownIn(replyId: string): AskedQuestion | undefined {
+    return this.questionReplies.get(replyId);
+  }
+
+  /** One message authorises one kind of thing. False when it was already used for another. */
+  claim(messageId: string, kind: GoogleAuthority): boolean {
+    if ((this.authority.get(messageId) ?? kind) !== kind) return false;
+    remembered(this.authority, messageId, kind);
+    return true;
+  }
 
   private readonly requested = new Map<string, { expiresAt: number; result: Promise<unknown> }>();
 
@@ -95,6 +155,7 @@ export class PendingGoogleActions {
     readonly status: 'awaiting_confirmation';
     readonly summary: string;
     readonly confirmationCode: string;
+    readonly expiresAt: string;
     readonly instruction: string;
     readonly items?: readonly { readonly summary: string }[];
   } {
@@ -126,6 +187,8 @@ export class PendingGoogleActions {
     });
     const action: PendingAction = {
       ...input, ...(input.items ? { items: Object.freeze([...input.items]) } : {}),
+      // A mail approval is never taken from a reply to something else.
+      ...(input.scope === 'mail' ? { guardedReply: true as const } : {}),
       code, browserId: randomBytes(32).toString('base64url'), createdAt, confirmation,
     };
     this.actions.set(code, action);
@@ -134,11 +197,12 @@ export class PendingGoogleActions {
       this.calendarReceipt = undefined;
     }
     this.onChanged();
-    if (input.scope === 'calendar') {
+    const actionKind = cardKind(action);
+    if (actionKind) {
       try {
         action.notificationReady = Promise.resolve(this.onConfirmationPending({
           id: action.browserId,
-          actionKind: 'calendar_change',
+          actionKind,
           summary: action.summary,
           expiresAt: action.confirmation.presentation.expiresAt,
           turnMessageId: action.sourceMessageId,
@@ -181,7 +245,7 @@ export class PendingGoogleActions {
   ): Promise<ApprovalVerdict | undefined> {
     const eligible = this.eligible(scope, code, message);
     if (!eligible) return undefined;
-    return eligible.action.confirmation.decision(eligible.message, decide, signal);
+    return eligible.action.confirmation.decision(eligible.message, readingFor(eligible.action, decide), signal);
   }
 
   async confirm(
@@ -190,40 +254,89 @@ export class PendingGoogleActions {
     message: ConversationMessage | undefined,
     signal: AbortSignal,
     decide: ApprovalDecider = fastApprovalDecider,
+    gate?: ReplyGate,
   ): Promise<unknown> {
     const eligible = this.eligible(scope, code, message);
     if (!eligible) throw new ToolRefusal(approvalNotPending);
     const { action } = eligible;
-    const verdict = await action.confirmation.decision(eligible.message, decide, signal);
-    // The interpreter awaited: another confirmation may have consumed, replaced or expired this action meanwhile.
+    const verdict = await action.confirmation.decision(eligible.message, readingFor(action, decide), signal);
+    if (verdict === 'approve' && action.guardedReply) {
+      if (!gate) throw new ToolRefusal(approvalNotPending);
+      await gate(action, eligible.message);
+    }
+    // The interpreter and gate awaited: another confirmation may have consumed, replaced or expired this action meanwhile.
     // Nothing below this check awaits before the action is consumed, so exactly one confirmation can proceed.
     this.removeExpired();
     if (signal.aborted || this.actions.get(code) !== action) throw new ToolRefusal(approvalNotPending);
     return this.complete(action, verdict, signal);
   }
 
-  pendingBrowserConfirmations(): readonly BrowserConfirmation[] {
-    this.removeExpired();
-    return [...this.actions.values()].filter((action) => action.scope === 'calendar').map((action) => ({
-      id: action.browserId, actionKind: 'calendar_change', summary: action.summary,
-      expiresAt: action.confirmation.presentation.expiresAt,
-    }));
-  }
-
-  /** The chat session and summary behind a pending calendar card, so a tap can be answered in that chat. */
-  browserActionContext(id: string): { readonly sessionId: string; readonly summary: string } | undefined {
+  /** The proposal still waiting for Dan in this session, if any. */
+  waiting(scope: GoogleActionScope, sessionId: string) {
     this.removeExpired();
     const action = [...this.actions.values()].find((candidate) =>
-      candidate.scope === 'calendar' && candidate.browserId === id);
-    return action ? { sessionId: action.sourceSessionId, summary: action.summary } : undefined;
+      candidate.scope === scope && candidate.sourceSessionId === sessionId);
+    return action ? {
+      sourceMessageId: action.sourceMessageId,
+      sourceSessionId: action.sourceSessionId,
+      requestKey: action.requestKey,
+      askedReplyId: action.askedReplyId,
+      summary: action.summary,
+      confirmationCode: action.code,
+      expiresAt: action.confirmation.presentation.expiresAt,
+    } : undefined;
+  }
+
+  /**
+   * The question still to be shown for a proposal staged by this chat turn or one of its follow-ups.
+   * `shown` records the stored reply; only an answerable one lets a typed reply approve.
+   */
+  unaskedQuestion(sessionId: string, turnRootMessageId: string):
+    { readonly question: string; readonly shown: (replyId: string, answerable: boolean) => void } | undefined {
+    this.removeExpired();
+    const action = [...this.actions.values()].find((candidate) => candidate.question !== undefined &&
+      candidate.askedReplyId === undefined && candidate.sourceSessionId === sessionId &&
+      BigInt(candidate.sourceMessageId) >= BigInt(turnRootMessageId));
+    if (action?.question === undefined) return undefined;
+    return {
+      question: action.question,
+      shown: (replyId, answerable) => {
+        remembered(this.questionReplies, replyId,
+          { scope: action.scope, summary: action.summary, actionKey: action.code });
+        if (answerable) action.askedReplyId = replyId;
+      },
+    };
+  }
+
+  pendingBrowserConfirmations(): readonly BrowserConfirmation[] {
+    this.removeExpired();
+    return [...this.actions.values()].flatMap((action) => {
+      const actionKind = cardKind(action);
+      return actionKind ? [{
+        id: action.browserId, actionKind, summary: action.summary,
+        expiresAt: action.confirmation.presentation.expiresAt,
+      }] : [];
+    });
+  }
+
+  private carded(id: string): PendingAction | undefined {
+    return [...this.actions.values()].find((action) => action.browserId === id && cardKind(action) !== undefined);
+  }
+
+  /** The chat session and summary behind a pending card, so a tap can be answered in that chat. */
+  browserActionContext(id: string): {
+    readonly sessionId: string; readonly summary: string; readonly scope: GoogleActionScope;
+  } | undefined {
+    this.removeExpired();
+    const action = this.carded(id);
+    return action ? { sessionId: action.sourceSessionId, summary: action.summary, scope: action.scope } : undefined;
   }
 
   async resolveBrowserConfirmation(
     id: string, decision: ConfirmationDecision, signal: AbortSignal,
   ): Promise<false | { readonly result: unknown }> {
     this.removeExpired();
-    const action = [...this.actions.values()].find((candidate) =>
-      candidate.scope === 'calendar' && candidate.browserId === id);
+    const action = this.carded(id);
     if (!action || (decision !== 'approve' && decision !== 'reject')) return false;
     return { result: await this.complete(action, decision === 'approve' ? 'approve' : 'decline', signal) };
   }

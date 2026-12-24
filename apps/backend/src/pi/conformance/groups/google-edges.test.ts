@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createGoogleModule } from '../../../google/tools.js';
+import { PendingGoogleActions } from '../../../google/pending-actions.js';
 import { createFakeGoogle } from './google-fake.testkit.js';
 import { NOW, OWNER, TIME_ZONE, googleSeed } from './google-seed.testkit.js';
 
@@ -20,7 +21,9 @@ describe('google calendar events without a title', () => {
       end: { dateTime: '2026-11-23T15:00:00+01:00', timeZone: TIME_ZONE },
     });
     const fake = createFakeGoogle({ seed, down: new Set(), now: () => NOW, timeZone: TIME_ZONE, owner: OWNER });
-    const tools = new Map(createGoogleModule(fake.client, { timeZone: TIME_ZONE, now: () => NOW }).tools.map((tool) => [tool.name, tool]));
+    const pendingActions = new PendingGoogleActions(() => NOW.getTime());
+    const tools = new Map(createGoogleModule(fake.client, { timeZone: TIME_ZONE, now: () => NOW, pendingActions })
+      .tools.map((tool) => [tool.name, tool]));
     const run = (name: string, args: unknown, request = wake) => tools.get(name)!.execute(args, request, new AbortController().signal) as Promise<Record<string, unknown>>;
 
     const agenda = await run('calendar_today_agenda', {});
@@ -28,7 +31,11 @@ describe('google calendar events without a title', () => {
 
     await expect(run('calendar_move_event', { eventId: 'evt-untitled', startDateTime: '2026-11-23T16:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00' }, owner))
       .resolves.toMatchObject({ status: 'completed' });
-    await expect(run('calendar_delete_event', { eventId: 'evt-untitled' }, owner)).resolves.toMatchObject({ status: 'completed' });
+    await expect(run('calendar_delete_event', { eventId: 'evt-untitled' }, owner)).resolves.toMatchObject({ status: 'awaiting_confirmation' });
+    expect(fake.event('evt-untitled')).toBeDefined();
+    const [card] = pendingActions.pendingBrowserConfirmations();
+    await expect(pendingActions.resolveBrowserConfirmation(card!.id, 'approve', new AbortController().signal))
+      .resolves.toMatchObject({ result: { status: 'completed' } });
     expect(fake.event('evt-untitled')).toBeUndefined();
   });
 });
