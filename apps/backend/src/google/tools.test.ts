@@ -1160,7 +1160,7 @@ ${selected.description}`,
     expect(writes(calls)).toEqual([]);
   });
 
-  it('requires two known, distinct ends in a wake and leaves an owner-edited block alone until asked', async () => {
+  it('requires two known, distinct ends in a wake and moves a travel block only while it is as Jarvis wrote it', async () => {
     const { call, calls, events } = tools({ events: [event('sample', 'Sample', '16:00', '17:00')] });
     const leg = { toEventId: 'sample', summary: 'Travel to the invented stay (estimate)', startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z' };
     const wake = '00000000-0000-4000-8000-000000000707';
@@ -1178,13 +1178,14 @@ ${selected.description}`,
     expect(receiptOutcome(declared('calendar_add_travel_buffer'), routed, added.result)).toEqual({ kind: 'changed',
       confirmation: 'I added the travel block "Drive Invented Home Town to Invented Stay Town" to your calendar, 23 Nov 13:00–15:00.' });
     const later = { ...leg, ...ends, startDateTime: '2026-11-23T11:30:00Z' };
+    const moved = await call('calendar_add_travel_buffer', later);
+    expect(receiptOutcome(declared('calendar_add_travel_buffer'), later, moved.result)).toEqual({ kind: 'changed',
+      confirmation: 'I changed the travel block "Travel to the invented stay (estimate)" on your calendar: time from 23 Nov 13:00–15:00 to 23 Nov 12:30–15:00.' });
     Object.assign(events[1]!, { summary: 'Adjusted route', start: { dateTime: '2026-11-23T12:15:00Z' }, etag: '"owner"' });
     expect(await call('calendar_add_travel_buffer', later, null, wake)).toMatchObject({ outcome: 'ok', result: { changed: false } });
-    expect(writes(calls)).toHaveLength(1);
+    expect(await call('calendar_add_travel_buffer', { ...later, startDateTime: '2026-11-23T11:00:00Z' })).toMatchObject({ outcome: 'ok', result: { changed: false } });
+    expect(writes(calls)).toHaveLength(2);
     expect(events[1]).toMatchObject({ summary: 'Adjusted route', start: { dateTime: '2026-11-23T12:15:00Z' } });
-    const patched = await call('calendar_add_travel_buffer', { ...later, summary: 'Adjusted route' });
-    expect(receiptOutcome(declared('calendar_add_travel_buffer'), { ...later, summary: 'Adjusted route' }, patched.result)).toEqual({ kind: 'changed',
-      confirmation: 'I changed the travel block "Adjusted route" on your calendar: time from 23 Nov 13:15–15:00 to 23 Nov 12:30–15:00.' });
   });
 });
 describe('recurring calendar events', () => {

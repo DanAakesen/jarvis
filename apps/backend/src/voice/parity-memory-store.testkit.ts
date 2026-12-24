@@ -96,6 +96,10 @@ export function createMemoryConversationStore(): MemoryConversationStore {
       return messages.find(message => message.role === 'dan' && message.sourceItemId === sourceItemId)?.id ?? null;
     },
     async getMessageSessionId(messageId) { return messages.find(message => message.id === messageId)?.sessionId ?? null; },
+    async saveVoiceWindow(_owner, turnId) {
+      const turn = messages.find(message => message.id === turnId && message.role === 'dan');
+      return turn !== undefined && channelOf(turn.sessionId) === 'voice';
+    },
     async readRecentUserMessages(limit = 5) {
       return messages.filter(message => message.role === 'dan' && channelOf(message.sessionId) === 'chat')
         .map(message => message.text).reverse().slice(0, limit);

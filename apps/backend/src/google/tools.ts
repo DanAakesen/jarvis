@@ -1452,7 +1452,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_add_travel_buffer',
-      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events. For a drive after an event to a place the owner names, use fromEventId and leave the event’s location as it is; take the owner’s time or duration, else an apple_maps route with origin set to the event’s location.',
+      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events. For a drive after an event to a place the owner names, use fromEventId and leave the event’s location as it is; take the owner’s time or duration, else an apple_maps route with origin set to the event’s location. It changes an existing block only while that block is as you last wrote it; change any other with calendar_update_event, and only when Dan asks.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1584,6 +1584,13 @@ export function createGoogleModule(
             if (wake && !origin && !destination) {
               throw new ToolRefusal('Use the linked calendar event for a missing leg. A key alone cannot identify the trip. Nothing was added.');
             }
+            // A later turn may move only a block that still has Jarvis's last written version, so Dan's adjustment stays.
+            const jarvisBlock = !existing || await wakeWrites.proof(id, existing.etag) === 'current';
+            if (!jarvisBlock && !sameTravelBody(existing!, body)) {
+              return { status: 'completed', changed: false, eventId: id,
+                detail: 'This travel block changed after I wrote it, or I cannot verify that I wrote it. I left it as it is. Change it with calendar_update_event only if Dan asks.',
+                start: object(existing!.start)?.dateTime, end: object(existing!.end)?.dateTime };
+            }
             const conflicts: Record<string, unknown>[] = [];
             const { copies } = await personalRange(google, calendars, { from: start, to: end });
             const endpoints = [fromEvent, toEvent].filter(isRecord);
@@ -1627,12 +1634,14 @@ export function createGoogleModule(
             // The block as it was before this write; a failed write below re-reads `existing`.
             const previous = existing;
             try {
+              let written: Record<string, unknown>;
               if (existing) {
-                await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body: writeBody });
+                written = await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body: writeBody });
               } else {
-                const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), { method: 'POST', signal: executeSignal, body: { id, ...writeBody } });
-                if (missingOnly) await wakeWrites.record(id, created, aliases);
+                written = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), { method: 'POST', signal: executeSignal, body: { id, ...writeBody } });
               }
+              // Inviting the work calendar to Dan's adjusted block must not make it Jarvis's again.
+              if (jarvisBlock) await wakeWrites.record(id, written, missingOnly ? aliases : undefined);
             } catch (error) {
               try { existing = await getCalendarEvent(google, id, executeSignal); }
               catch { throw new ToolFailure('The travel block may have been written, but its result could not be checked. Read the primary calendar before retrying.', { outcomeUnknown: true }); }
@@ -1794,7 +1803,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_update_event',
-      description: 'Update a Google Calendar event by eventId. In Chat, for a missing place first use apple_maps driving with query=location and arriveBy=start unless travel is unwanted. Report both outcomes. Default to one occurrence (scope="series" for all). Use startDate/exclusive endDate or startDateTime/endDateTime. Change recurring schedules via master recurrence lines ([] clears). Omitted fields and guests stay unchanged.',
+      description: 'Update a Google Calendar event by eventId. In Chat, Voice and Live, for a missing place first use apple_maps driving with query=location and arriveBy=start unless travel is unwanted. Report both outcomes. Default to one occurrence (scope="series" for all). Use startDate/exclusive endDate or startDateTime/endDateTime. Change recurring schedules via master recurrence lines ([] clears). Omitted fields and guests stay unchanged.',
       inputSchema: {
         type: 'object',
         properties: {
