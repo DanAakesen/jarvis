@@ -1,7 +1,7 @@
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
-import { buildApp } from '../app.js';
+import { buildApp, type BuildAppOptions } from '../app.js';
 import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import type { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
@@ -44,7 +44,7 @@ import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
-// Only a world that opens the Live trial entry needs owner-session sign-in, so Chat and Voice worlds stay exactly as they were.
+// Only a world with an iPhone call needs owner-session sign-in, so other Chat and Voice worlds stay exactly as they were.
 const liveConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', JARVIS_OWNER_SESSION_ENABLED: 'true' });
 export const parityOwner = config.auth.ownerObjectId;
 const liveIphoneToken = `${ownerSessionTokenPrefix}iphone.session`;
@@ -78,18 +78,24 @@ export interface WorldOptions {
    * speak to it. Provider and Foundry are loopback fakes; nothing is paid or reached on a network.
    */
   readonly live?: boolean;
+  /** `openVoice()` is the call Dan's iPhone makes: `?scope=iphone`, signed in with the phone's own owner session, as the workspace stream is. */
+  readonly iphoneVoice?: boolean;
   /** Wire the Chat/Voice continuity owner into the gateway and the relay, as `index.ts` does. */
   readonly continuity?: boolean;
   /** A complete Google client and its clock in place of the `google` stub, e.g. the conformance fake; `googleCalls` then stays empty. */
   readonly googleFake?: { readonly client: GoogleApiClient; readonly now: () => Date };
   /** Modules in place of the daily-core ones (vault, gym, Jarvis work, nutrition), built over this world's conversation store. */
   readonly modules?: (store: MemoryConversationStore) => readonly BackendModule[];
+  /** Stores and services those modules read through the app; the world's own options win. */
+  readonly appOptions?: BuildAppOptions;
   /** Told of every tool handler run, before any dedupe inside the handler or its store. */
   readonly onToolRun?: (tool: string) => void;
   /** The delete-approval service some tools require; the app has none by default. */
   readonly ownerInteractions?: OwnerInteractionService;
   /** A fake Apple Maps Server API; without it every lookup needs a connected iPhone. */
   readonly appleMapsServer?: AppleMapsServer;
+  /** Stamps new messages, for tools that only act on a recent owner request; fixed times by default. */
+  readonly messageClock?: () => Date;
 }
 
 export interface ChatTurn {
@@ -154,6 +160,8 @@ export interface GrantFacts {
 }
 
 export interface ParityWorld {
+  /** The Live provider fake, the only server of this world that is reached through `fetch`; unset without `live`. */
+  readonly liveOrigin: string | undefined;
   readonly app: ReturnType<typeof buildApp>;
   readonly store: MemoryConversationStore;
   readonly piStore: ReturnType<typeof createMemoryPiStore>;
@@ -282,7 +290,7 @@ export function createParityWorld(options: WorldOptions = {}): Promise<ParityWor
 }
 
 async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
-  const store = createMemoryConversationStore();
+  const store = createMemoryConversationStore(options.messageClock);
   const piStore = createMemoryPiStore(() => fixedNow);
   if (options.spendUnreadable) piStore.spendSince = async () => { throw new Error('SQL unavailable'); };
   const registry = createPiTurnRegistry();
@@ -567,19 +575,27 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
       ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' }, refresh: false }
       : { ok: false as const, reason: 'unknown_session' as const, prefix: 'unk' },
   } as unknown as OwnerSessionService;
-  const counted = (modules: readonly BackendModule[]): BackendModule[] => modules.map((module) => !options.onToolRun || !module.tools ? module : {
+  const countRuns = (modules: readonly BackendModule[]): BackendModule[] => modules.map((module) => !options.onToolRun || !module.tools ? module : {
     ...module,
     tools: module.tools.map((tool) => ({
       ...tool,
       execute: (...args: Parameters<typeof tool.execute>) => { options.onToolRun!(tool.name); return tool.execute(...args); },
     })),
   });
+  // A production module's tool replaces the stand-in of the same name.
+  const counted = (modules: readonly BackendModule[]): BackendModule[] => {
+    const provided = new Set(modules.filter(module => module.id !== 'parity')
+      .flatMap(module => (module.tools ?? []).map(tool => tool.name)));
+    return countRuns(modules.map(module => module.id !== 'parity' ? module
+      : { ...module, tools: module.tools!.filter(tool => !provided.has(tool.name)) }));
+  };
 
-  const app = buildApp(liveService ? liveConfig : config, logger, {
+  const app = buildApp(liveService || options.iphoneVoice ? liveConfig : config, logger, {
+    ...options.appOptions,
     approvalInterpreter: createApprovalInterpreter({ model: async () =>
       JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     auth: async () => ({ objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
-    ...(liveService ? { ownerSessions } : {}),
+    ...(liveService || options.iphoneVoice ? { ownerSessions } : {}),
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
     ...(options.ownerInteractions ? { ownerInteractions: options.ownerInteractions } : {}),
     proactiveConversationContext: createProactiveConversationContext(
@@ -590,7 +606,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     awaitReplyNotificationApproval: async () => {},
     ...(options.appleMapsServer ? { appleMapsServer: options.appleMapsServer } : {}),
     modules: [
-      ...counted([coreModule]), createConversationModule(),
+      ...counted([coreModule, createConversationModule()]),
       createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
@@ -664,8 +680,10 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   async function openVoice(voiceOptions?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall> {
     const before = upstreamSockets.length;
     const beforeMai = maiSockets.length;
-    const query = voiceOptions ? `?scope=${voiceOptions.scope}` : '';
-    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice${query}`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
+    const scope = voiceOptions?.scope ?? (options.iphoneVoice ? 'iphone' : undefined);
+    const query = scope ? `?scope=${scope}` : '';
+    const token = options.iphoneVoice && scope === 'iphone' ? liveIphoneToken : 'aaa.bbb.ccc';
+    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice${query}`, [VOICE_SUBPROTOCOL, `jarvis.auth.${token}`]);
     const received: Array<Record<string, unknown>> = [];
     browser.on('message', (data) => { received.push(JSON.parse(data.toString()) as Record<string, unknown>); });
     cleanups.push(async () => { browser.terminate(); });
@@ -879,7 +897,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   }
 
   Object.assign(world, {
-    app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
+    liveOrigin: liveService?.baseUrl, app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
     registrySize: () => registry.size, mcp, chat, openVoice, openLive,
     grantFacts: (): GrantFacts[] => grants.map(grant => ({
       ownerObjectId: grant.ownerObjectId, sessionId: grant.sessionId, messageId: grant.messageId,
