@@ -899,7 +899,7 @@ struct JarvisStatusBanner: View {
                 if isFloating {
                     JarvisFloatingFill(shape: shape)
                 } else {
-                    shape.fill(palette.surfaceRaised)
+                    shape.fill(JarvisSurfaceStyle(color: palette.surfaceRaised))
                 }
             }
             .overlay { shape.strokeBorder(isBad ? palette.critical.opacity(0.45) : palette.lineStrong, lineWidth: 1) }

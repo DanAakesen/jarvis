@@ -47,7 +47,14 @@ struct JarvisCalendarEditorBox: View {
             }
         }
         .padding(theme.spacing.medium)
-        .background(JarvisSurfaceStyle(color: palette.surfaceRaised, isSolid: isFloating), in: shape)
+        .background {
+            // The floating box hides the events under it, but follows the backdrop.
+            if isFloating {
+                JarvisFloatingFill(shape: shape)
+            } else {
+                shape.fill(JarvisSurfaceStyle(color: palette.surfaceRaised))
+            }
+        }
         .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1))
         .environment(\.calendar, session.calendar)
         .environment(\.timeZone, session.calendar.timeZone)

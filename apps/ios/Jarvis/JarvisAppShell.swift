@@ -787,7 +787,7 @@ struct JarvisLiftedPage: View {
         .padding(.horizontal, (1 - p) * 16)
         .frame(minWidth: 48 - p * 4, minHeight: 48 - p * 4)
         .background {
-            shape.fill(palette.surfaceRaised)
+            JarvisFloatingFill(shape: shape)
                 .overlay { shape.strokeBorder(palette.accent.opacity(0.75), lineWidth: 1) }
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.6 : 0.18), radius: 17, y: 18)
         }

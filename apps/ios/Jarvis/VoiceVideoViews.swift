@@ -63,7 +63,7 @@ private struct VoiceVideoPicture: View {
 
     var body: some View {
         ZStack {
-            design.palette.surfaceSunken
+            design.palette.surfaceSunken // design-guard: allow opaqueSurfaceFill — ground under live video
             if let feed {
                 LiveCameraPreview(feed: feed, fills: fills, onPictureSize: onPictureSize)
                     .id(ObjectIdentifier(feed))
@@ -438,7 +438,7 @@ struct VoicePhotoWindow: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
         ZStack {
-            design.palette.surfaceSunken
+            design.palette.surfaceSunken // design-guard: allow opaqueSurfaceFill — ground under a video frame
             if let image {
                 JarvisFilledPicture(image: image)
             }

@@ -531,7 +531,7 @@ struct JarvisSettingsAppearancePage: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             JarvisBackdropPictureView(picture: picture, mode: themeMode, scrim: JarvisBackdropRules.scrimOpacity(mode: themeMode))
-                .background(palette.page)
+                .background(palette.page) // design-guard: allow opaqueSurfaceFill — preview of the chosen picture itself
                 .frame(maxWidth: .infinity, minHeight: JarvisSettingsLayout.backdropSample, maxHeight: JarvisSettingsLayout.backdropSample)
                 .overlay(alignment: .topLeading) {
                     VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {

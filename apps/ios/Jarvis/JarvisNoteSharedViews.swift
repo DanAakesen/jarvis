@@ -43,7 +43,7 @@ struct JarvisNotePageHeader: View {
                     }
                     .ignoresSafeArea(edges: .top)
                 } else {
-                    palette.page.ignoresSafeArea(edges: .top)
+                    palette.page.ignoresSafeArea(edges: .top) // design-guard: allow opaqueSurfaceFill — only when no backdrop is set
                 }
             }
         }

@@ -87,18 +87,25 @@ struct JarvisGlassBackground: ViewModifier {
                                       isSolid: isFloating || !isSurface)
         let outline = self.shape
         content.jarvisSwipeAwareBackground {
-            outline.fill(fill)
-                .overlay {
-                    outline.stroke(hasAccentOutline ? palette.lineStrong : palette.line,
-                                 lineWidth: JarvisControlMetrics.hairline)
+            Group {
+                if isFloating, isSurface {
+                    // A card over scrolling content hides it, but follows the backdrop like the bar does.
+                    JarvisFloatingFill(shape: outline, color: palette.surface)
+                } else {
+                    outline.fill(fill)
                 }
+            }
+            .overlay {
+                outline.stroke(hasAccentOutline ? palette.lineStrong : palette.line,
+                             lineWidth: JarvisControlMetrics.hairline)
+            }
         }
     }
 }
 
 extension View {
     /// Glass behind a control or card. Pass a radius for a rounded rectangle, or none for a capsule. A tint colours
-    /// accent surfaces such as the user bubble; `isFloating` keeps a card that floats over content solid.
+    /// accent surfaces such as the user bubble; `isFloating` hides the content under a card that floats over it.
     func jarvisGlassSurface(cornerRadius: CGFloat? = nil, tint: Color? = nil, isFloating: Bool = false) -> some View {
         modifier(JarvisGlassBackground(cornerRadius: cornerRadius, tint: tint, isFloating: isFloating))
     }
@@ -1150,7 +1157,7 @@ private struct JarvisSelectionLens: ViewModifier {
         } else if isSelected {
             let shape = RoundedRectangle(cornerRadius: max(0, theme.radius.control - 2), style: .continuous)
             content.background {
-                shape.fill(palette.surfaceRaised)
+                shape.fill(JarvisSurfaceStyle(color: palette.surfaceRaised))
                     .overlay { shape.strokeBorder(palette.line, lineWidth: JarvisControlMetrics.hairline) }
                     .shadow(color: palette.shadowCard, radius: 1, y: 1)
                     .matchedGeometryEffect(id: "selected", in: namespace)

@@ -112,7 +112,7 @@ struct JarvisCalendarEventBlock: View {
         .padding(.vertical, JarvisCalendarMetrics.blockInset.vertical)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .frame(height: height, alignment: .topLeading)
-        .background(fill, in: shape)
+        .background { ground(shape) }
         .overlay(shape.strokeBorder(ring.color, lineWidth: ring.width))
         .clipShape(shape)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
@@ -142,16 +142,20 @@ struct JarvisCalendarEventBlock: View {
         }
     }
 
-    private var fill: JarvisSurfaceStyle {
+    @ViewBuilder private func ground(_ shape: RoundedRectangle) -> some View {
         let palette = design.palette
         switch tone {
         case .calendar(let colour):
             let tinted = colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix)
-            return JarvisSurfaceStyle(color: tinted, isSolid: isSolid)
+            if isSolid {
+                // Hides the event underneath, but follows the backdrop like its neighbours.
+                JarvisFloatingFill(shape: shape, color: tinted)
+            } else {
+                shape.fill(JarvisSurfaceStyle(color: tinted))
+            }
         case .draft:
             // Already see-through by its own opacity.
-            let wash = palette.accent.opacity(JarvisCalendarMetrics.blockMix + 0.04)
-            return JarvisSurfaceStyle(color: wash, isSolid: true)
+            shape.fill(palette.accent.opacity(JarvisCalendarMetrics.blockMix + 0.04))
         }
     }
 

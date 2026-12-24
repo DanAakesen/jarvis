@@ -829,7 +829,7 @@ private struct JarvisGatePageColour: View {
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        design.palette.page
+        design.palette.page // design-guard: allow opaqueSurfaceFill — privacy gate covers content, no personal picture
             .ignoresSafeArea()
             .accessibilityHidden(true)
     }

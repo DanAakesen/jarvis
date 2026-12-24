@@ -84,7 +84,7 @@ struct JarvisQuickActionsButton: View {
             ScrollView { menu }
         }
         .presentationCompactAdaptation(.popover)
-        .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
+        .jarvisMenuSurface()
     }
 
     private var menu: some View {

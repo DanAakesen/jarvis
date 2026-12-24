@@ -198,7 +198,7 @@ struct VoiceMessageBox: View {
         .padding(.vertical, VoiceDesign.messagePaddingY)
         .background {
             let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
-            shape.fill(design.palette.surfaceRaised)
+            JarvisFloatingFill(shape: shape)
                 .overlay(shape.fill(color.opacity(VoiceDesign.messageTint)))
                 .overlay(shape.strokeBorder(color.opacity(VoiceDesign.messageRing), lineWidth: VoiceDesign.controlRingWidth))
         }

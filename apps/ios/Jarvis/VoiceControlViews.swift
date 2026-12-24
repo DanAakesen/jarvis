@@ -350,7 +350,7 @@ private struct VoiceAddButton: View {
         ) {
             LiveVoicePlusMenu(model: model, language: language) { showsPlus = false }
                 .presentationCompactAdaptation(.popover)
-                .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
+                .jarvisMenuSurface()
         }
         .onChange(of: model.isSessionActive) { _, active in
             if !active, isLive { showsPlus = false }

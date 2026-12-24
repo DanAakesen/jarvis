@@ -667,6 +667,12 @@ extension View {
     func jarvisFloatingBackdrop<S: Shape>(_ shape: S, isEnabled: Bool = true) -> some View {
         modifier(JarvisFloatingBackdrop(shape: shape, isEnabled: isEnabled))
     }
+
+    /// The ground of an app-drawn popover menu: the floating ground, so it follows the backdrop like the bar it
+    /// opens from. Apply to the popover's root.
+    func jarvisMenuSurface() -> some View {
+        presentationBackground { JarvisFloatingFill(shape: Rectangle()) }
+    }
 }
 
 /// The page with the orb placed on it, for the screens that show the orb (Voice, Chat): the same flat page, the orb
