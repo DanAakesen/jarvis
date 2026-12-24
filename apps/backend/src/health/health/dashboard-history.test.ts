@@ -8,14 +8,15 @@ import {
 } from './workout-type.js';
 
 describe('all-time training', () => {
+  let rows = 0;
   const workout = (
     day: string,
     hour: string,
     kind: string | null,
     manual = false,
     activeKcal: number | null = null,
-    extra: { activityIdentifier?: string | null; title?: string | null } = {},
-  ) => ({ day, started: new Date(`${day}T${hour.length === 5 ? `${hour}:00` : hour}Z`), kind, manual, activeKcal, ...extra });
+    extra: { id?: string; linkedId?: string; activityIdentifier?: string | null; title?: string | null } = {},
+  ) => ({ id: `row-${++rows}`, day, started: new Date(`${day}T${hour.length === 5 ? `${hour}:00` : hour}Z`), kind, manual, activeKcal, ...extra });
 
   it('counts only gym and run workouts and deduplicates a manual + synced session within two hours', () => {
     expect(monthlyTraining([
@@ -61,6 +62,44 @@ describe('all-time training', () => {
     ])).toEqual([
       { month: '2026-11', days: 2, total: 3, activeKcal: 750, measuredWorkouts: 3 },
     ]);
+  });
+
+  it('counts a link beyond the time window or with an uncounted side once, with the Watch energy', () => {
+    expect(monthlyTraining([
+      // Linked across midnight and far apart: one session on the logged day
+      workout('2026-11-02', '05:00', 'strength', true, null, { linkedId: 'late' }),
+      workout('2026-11-03', '00:30', 'Traditional Strength Training', false, 320, { id: 'late' }),
+      // HIIT is not counted on its own, but the linked gym log is
+      workout('2026-11-04', '08:00', 'High Intensity Interval Training', false, 310, { id: 'hiit' }),
+      workout('2026-11-04', '17:00', 'strength', true, null, { linkedId: 'hiit' }),
+      // A counted Watch run linked to an uncounted manual log is still one run
+      workout('2026-11-05', '08:00', 'Outdoor Run', false, 450, { id: 'run' }),
+      workout('2026-11-05', '08:00', 'cardio', true, null, { linkedId: 'run' }),
+    ])).toEqual([
+      { month: '2026-11', days: 3, total: 3, activeKcal: 1080, measuredWorkouts: 3 },
+    ]);
+  });
+
+  it('keeps both linked records out of time matching and restores it on unlink', () => {
+    const day = (linked: boolean) => monthlyTraining([
+      workout('2026-11-09', '10:00', 'strength', true, null, linked ? { linkedId: 'evening' } : {}),
+      workout('2026-11-09', '10:05', 'Traditional Strength Training', false, 200, { id: 'morning' }),
+      workout('2026-11-09', '18:00', 'Traditional Strength Training', false, 300, { id: 'evening' }),
+    ]);
+    // Unlinked, as history is today: the log and the morning Watch workout count once
+    expect(day(false)).toMatchObject([{ total: 2, activeKcal: 500 }]);
+    // Linked to the evening workout: the morning one is no longer matched with that log
+    expect(day(true)).toMatchObject([{ total: 2, activeKcal: 500, measuredWorkouts: 2 }]);
+    // A second, unlinked log still matches the remaining Watch workout
+    expect(monthlyTraining([
+      workout('2026-11-10', '10:00', 'strength', true, null, { linkedId: 'a' }),
+      workout('2026-11-10', '10:02', 'Traditional Strength Training', false, 200, { id: 'a' }),
+      workout('2026-11-10', '10:30', 'strength', true),
+      workout('2026-11-10', '10:35', 'Traditional Strength Training', false, 100, { id: 'b' }),
+      // The linked Watch workout has not synced: its log never claims another one
+      workout('2026-11-11', '10:00', 'strength', true, null, { linkedId: 'not-synced' }),
+      workout('2026-11-11', '10:05', 'Traditional Strength Training', false, 150),
+    ])).toEqual([{ month: '2026-11', days: 2, total: 4, activeKcal: 450, measuredWorkouts: 3 }]);
   });
 });
 

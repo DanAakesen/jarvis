@@ -24,6 +24,18 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   `{ items, hasMore }` from a single `limit + 1` indexed query. The backend never
   writes Gym log Vault notes; Vault access in the Health module is read-only for
   legacy Gym log visibility and the one-time idempotent importer.
+- A logged session and its Apple Watch workout count once. The owner's links
+  pair first; records no link claims still match one-to-one when they are the
+  same gym or run kind and start within two hours. `GET /health/workouts/:id/link-candidates` lists synced workouts
+  from the session's day or the day next to it that no other session holds;
+  `PUT /health/workouts/:id/link` (`{ appleWorkoutId }`) sets or changes the link
+  and `DELETE` removes it. Links live in `daily.workout_links`, apart from
+  `daily.health_workouts`, so Health sync cannot overwrite them. Progress,
+  monthly history and proactive training progress share
+  [`health/workout-match.ts`](health/workout-match.ts): a linked pair is one
+  session on the logged gym day, with the Watch's duration and energy and the
+  session's muscle groups and lifts. The time match is never stored and removing
+  a link restores it. A deleted session's link is ignored and freed.
 - Apple Health `daily.health_workouts.workout_type` is normalised on read in
   [`health/workout-type.ts`](health/workout-type.ts) without rewriting stored
   rows. That same module owns the shared narrow workout classifier (`gym` and

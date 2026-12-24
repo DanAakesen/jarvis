@@ -89,6 +89,28 @@ describe('proactive narrow workout counting', () => {
     expect(progress.run.actual).toBe(2);
   });
 
+  it('counts linked pairs first, matches only the unlinked remainder and restores that on unlink', () => {
+    const workouts = [
+      { id: 'morning', workout_type: 'traditional_strength_training', start_at: '2026-11-17T08:00:00.000Z' },
+      { id: 'evening', workout_type: 'traditional_strength_training', start_at: '2026-11-17T17:00:00.000Z' },
+      // 00:30 Friday in Copenhagen
+      { id: 'late', workout_type: 'traditional_strength_training', start_at: '2026-11-19T23:30:00.000Z' },
+    ];
+    const gym = (linked: boolean, extra: Record<string, unknown>[] = []) => trainingProgress(now, targets, workouts, [
+      { id: 'log', sessionType: 'strength', startedAt: '2026-11-17T08:05:00.000Z', ...(linked ? { appleWorkoutId: 'evening' } : {}) },
+      // 23:40 Thursday in Copenhagen, across midnight from the Watch workout
+      { id: 'night', sessionType: 'strength', startedAt: '2026-11-19T22:40:00.000Z', ...(linked ? { appleWorkoutId: 'late' } : {}) },
+      ...extra,
+    ], [], true).gym.actual;
+
+    // Unlinked: 'log' matches the morning, 'night' matches the late workout.
+    expect(gym(false)).toBe(3);
+    expect(gym(true)).toBe(3);
+    // A second log takes the Watch workout the link left free; a link to a missing one claims none.
+    expect(gym(true, [{ id: 'second', sessionType: 'strength', startedAt: '2026-11-17T08:30:00.000Z' }])).toBe(3);
+    expect(gym(true, [{ id: 'gone', sessionType: 'strength', startedAt: '2026-11-17T08:30:00.000Z', appleWorkoutId: 'missing' }])).toBe(4);
+  });
+
   it('emits only counted gym sessions and runs for today training:workouts facts', () => {
     const today = '2026-11-20';
     const result = todayCountedWorkouts(
@@ -117,5 +139,16 @@ describe('proactive narrow workout counting', () => {
     );
     expect(walkOnly.recordedWorkouts).toEqual([]);
     expect(walkOnly.manualWorkouts).toEqual([]);
+
+    const linked = todayCountedWorkouts(
+      today,
+      [{ id: 'w-hiit', workout_type: 'high_intensity_interval_training', start_at: '2026-11-20T09:00:00.000Z' },
+        { id: 'w-gym', workout_type: 'traditional_strength_training', start_at: '2026-11-20T10:00:00.000Z' }],
+      [{ id: 'm-linked', sessionType: 'strength', startedAt: '2026-11-20T09:05:00.000Z', appleWorkoutId: 'w-hiit' }],
+    );
+    expect(linked.recordedWorkouts.map(row => row.id)).toEqual(['w-gym']);
+    expect(linked.manualWorkouts).toEqual([
+      { id: 'm-linked', type: 'strength', start: '2026-11-20T09:05:00.000Z', appleWorkoutId: 'w-hiit' },
+    ]);
   });
 });

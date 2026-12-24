@@ -11,7 +11,7 @@ import {
   type WorkoutSessionType,
 } from '@jarvis/contracts';
 import { muscleGroupsFromLegacySessionType, workoutSessionTypes } from '../gym/workouts.js';
-import { matchWorkouts } from '../health/workout-match.js';
+import { pairWorkouts } from '../health/workout-match.js';
 import { classifyManualWorkout, classifySyncedWorkout, normalizeAppleWorkoutType, type CountedWorkoutCategory } from '../health/workout-type.js';
 import {
   activeEnergyMetrics, deriveBudget, partialPhoneBatch, pickActiveEnergy, pickDailyEnergy, restingEnergyMetrics, totalMeals,
@@ -58,6 +58,7 @@ export interface ProgressEntryRow {
   readonly day: string;
   readonly duration_minutes: number | null;
   readonly muscle_groups_csv: string | null;
+  readonly apple_workout_id?: string | null;
 }
 export interface ProgressLiftRow {
   readonly exercise_name: string;
@@ -323,13 +324,13 @@ const sentence = (value: string) => {
 };
 const kcalPerUnit: Readonly<Record<string, number>> = { kcal: 1, kilocalories: 1, kj: 1 / 4.184, j: 1 / 4184 };
 
-function workoutKcal(row: ProgressWorkoutRow): number | null {
+export function workoutKcal(row: Pick<ProgressWorkoutRow, 'active_energy_unit' | 'active_energy_value'>): number | null {
   const factor = kcalPerUnit[row.active_energy_unit?.toLowerCase() ?? ''];
   const value = row.active_energy_value;
   return factor !== undefined && typeof value === 'number' && Number.isFinite(value) && value >= 0 ? round2(value * factor) : null;
 }
 
-function appleName(row: ProgressWorkoutRow): string {
+export function appleName(row: Pick<ProgressWorkoutRow, 'workout_type' | 'activity_identifier'>): string {
   for (const value of [row.workout_type, row.activity_identifier]) {
     const name = normalizeAppleWorkoutType(value);
     if (name && name !== 'other' && name !== 'unknown') return sentence(name);
@@ -366,10 +367,11 @@ export function datedLifts(rows: readonly ProgressLiftRow[]): DatedLift[] {
 
 const liftFigures = ({ exerciseName, weightKg, reps, sets }: HealthProgressLift): HealthProgressLift => ({ exerciseName, weightKg, reps, sets });
 
-/** Apple Health workouts plus Jarvis logs, each real session once. Only sessions the matcher supports are linked. */
+/** Apple Health workouts plus Jarvis logs, each real session once. The owner's links pair before the matcher does. */
 export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
   const lifts = datedLifts(rows.lifts);
   const synced = rows.workouts.map(row => ({
+    id: row.id,
     row,
     category: classifySyncedWorkout(row.workout_type, row.activity_identifier),
     startedMs: timestamp(row.start_at),
@@ -379,7 +381,7 @@ export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
     const category: CountedWorkoutCategory | null = classifyManualWorkout({ sessionType: row.session_type, muscleGroups: groups, title: row.title });
     return { row, groups, category, startedMs: timestamp(row.started_at) };
   });
-  const matches = matchWorkouts(synced, logged);
+  const matches = pairWorkouts(synced, logged, item => item.row.apple_workout_id);
   const linked = new Set(matches.values());
 
   const session = (apple: (typeof synced)[number] | undefined, jarvis: (typeof logged)[number] | undefined): HealthProgressSession => {
@@ -393,7 +395,7 @@ export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
       date: jarvis?.row.day ?? apple!.row.day,
       startedAt: startedMs === null ? null : new Date(startedMs).toISOString(),
       name: jarvis?.row.title || (apple ? appleName(apple.row) : jarvis!.groups.join(', ') || 'Workout'),
-      category: apple?.category ?? jarvis?.category ?? 'other',
+      category: jarvis?.category ?? apple?.category ?? 'other',
       source: apple && jarvis ? 'both' : apple ? 'apple_health' : 'jarvis',
       appleWorkoutId: apple?.row.id ?? null,
       jarvisWorkoutId: jarvisId,

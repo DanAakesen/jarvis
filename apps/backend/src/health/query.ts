@@ -28,7 +28,7 @@ import { presentTrainingTargets } from './training/targets.js';
 import { LiftEntriesStore } from './lifts/lifts-store.js';
 import type { LiftEntriesAccess } from './lifts/lifts-store.js';
 import { WorkoutEntriesStore } from './gym/workouts-store.js';
-import type { WorkoutEntriesAccess } from './gym/workouts-store.js';
+import type { WorkoutEntriesAccess, WorkoutRoutesAccess } from './gym/workouts-store.js';
 import { SqlDeviceSyncStore, type DeviceSyncAccess } from './sync/device-sync-store.js';
 import { runGymNoteImport, type ReadOnlyGymVault } from './gym/gym-import.js';
 import type { GymNoteImportRunner } from './routes/training-import.js';
@@ -262,7 +262,7 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
     checkOwner(request);
     return LiftEntriesStore.forRequest(pool, request, changes);
   };
-  const workouts: WorkoutEntriesAccess = request => {
+  const workouts: WorkoutRoutesAccess = request => {
     checkOwner(request);
     return WorkoutEntriesStore.forRequest(pool, request, changes);
   };
@@ -327,7 +327,7 @@ export interface HealthData {
   trainingTargets?: TrainingTargetsAccess;
   sleepTarget?: SleepTargetAccess;
   lifts?: LiftEntriesAccess;
-  workouts?: WorkoutEntriesAccess;
+  workouts?: WorkoutRoutesAccess;
   importGymNotes?: GymNoteImportRunner;
   gymTools?: { lifts: LiftEntriesAccess; workouts: WorkoutEntriesAccess; phoneNotes?: ReadOnlyGymVault };
   deviceSync?: DeviceSyncAccess;

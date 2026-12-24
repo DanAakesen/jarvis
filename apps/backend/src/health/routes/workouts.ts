@@ -6,7 +6,7 @@ import {
 import { AuthenticationDenied } from '../../auth/verify.js';
 import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
 import { parseWorkoutCreate, parseWorkoutPatch } from '../gym/workouts.js';
-import type { WorkoutEntriesAccess } from '../gym/workouts-store.js';
+import { WorkoutLinkConflict, type WorkoutRoutesAccess } from '../gym/workouts-store.js';
 import { resolveHealthOwner } from '../owner.js';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
@@ -15,7 +15,13 @@ function integerParameter(value: unknown): number | null {
   return typeof value === 'string' && /^\d{1,3}$/u.test(value) ? Number(value) : null;
 }
 
-export function workoutRoutes(access: WorkoutEntriesAccess): FastifyPluginAsync {
+function parseLink(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).join() !== 'appleWorkoutId') return null;
+  const id = (value as { appleWorkoutId: unknown }).appleWorkoutId;
+  return typeof id === 'string' && id.length >= 1 && id.length <= 256 && !/\p{Cc}/u.test(id) ? id : null;
+}
+
+export function workoutRoutes(access: WorkoutRoutesAccess): FastifyPluginAsync {
   return async app => {
     const guard = async (request: FastifyRequest, reply: FastifyReply) => {
       resolveHealthOwner(request);
@@ -34,6 +40,7 @@ export function workoutRoutes(access: WorkoutEntriesAccess): FastifyPluginAsync 
       reply.raw.once('close', disconnect);
       try { return await work(controller.signal); }
       catch (error) {
+        if (error instanceof WorkoutLinkConflict) return reply.code(409).send({ error: error.message });
         if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
         if (error instanceof ToolFailure) return reply.code(503).send({ error: error.message });
         throw error;
@@ -82,6 +89,35 @@ export function workoutRoutes(access: WorkoutEntriesAccess): FastifyPluginAsync 
       if (!parsed.ok) return reply.code(400).send({ error: parsed.reason });
       return bounded(request, reply, async signal => {
         const entry = await access(request).update(id, parsed.patch, signal);
+        return entry ? { entry } : reply.code(404).send({ error: 'Workout entry not found.' });
+      });
+    });
+
+    app.get('/health/workouts/:id/link-candidates', { onRequest: noQuery }, async (request, reply) => {
+      const id = (request.params as { id: string }).id;
+      if (!uuid.test(id)) return reply.code(400).send({ error: 'Invalid workout id' });
+      return bounded(request, reply, async signal => {
+        const items = await access(request).linkCandidates(id, signal);
+        return items ? { items } : reply.code(404).send({ error: 'Workout entry not found.' });
+      });
+    });
+
+    app.put('/health/workouts/:id/link', { bodyLimit: 2048, onRequest: noQuery }, async (request, reply) => {
+      const id = (request.params as { id: string }).id;
+      if (!uuid.test(id)) return reply.code(400).send({ error: 'Invalid workout id' });
+      const appleWorkoutId = parseLink(request.body);
+      if (!appleWorkoutId) return reply.code(400).send({ error: 'Choose one synced Watch workout.' });
+      return bounded(request, reply, async signal => {
+        const entry = await access(request).link(id, appleWorkoutId, signal);
+        return entry ? { entry } : reply.code(404).send({ error: 'Workout entry not found.' });
+      });
+    });
+
+    app.delete('/health/workouts/:id/link', { onRequest: noQuery }, async (request, reply) => {
+      const id = (request.params as { id: string }).id;
+      if (!uuid.test(id)) return reply.code(400).send({ error: 'Invalid workout id' });
+      return bounded(request, reply, async signal => {
+        const entry = await access(request).unlink(id, signal);
         return entry ? { entry } : reply.code(404).send({ error: 'Workout entry not found.' });
       });
     });
