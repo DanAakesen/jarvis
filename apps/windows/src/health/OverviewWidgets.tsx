@@ -3,7 +3,8 @@ import { Columns } from "../design/Columns";
 import { useMemo, type CSSProperties, type ReactNode } from "react";
 import { Barbell, BowlFood, Fire, Footprints, Heartbeat, Lightning, Moon, Scales } from "@phosphor-icons/react";
 import { Pickable, Spark, type ChartType } from "../design/charts";
-import { Empty } from "../design/Widget";
+import { Empty, clock } from "../design/Widget";
+import { BurnFigures } from "../design/BurnFigures";
 import { Loading } from "../design/Loading";
 import { useChartGoal, useSleepGoal } from "../ui/ChartGoals";
 import { addDays, hoursText, length, muscleDays, weekStart } from "../home/home-data.mjs";
@@ -98,6 +99,16 @@ function DayTile({ icon, label, value, unit, foot, bar }: { icon: ReactNode; lab
     {bar && <div className={"jv-kpi__bar" + (bar.tone ? " is-" + bar.tone : "")} role="img" aria-label={bar.label + (bar.tone ? ", " + standingWord(bar.tone) : "")} style={{ "--v": Math.max(0, Math.min(100, bar.share * 100)) } as unknown as CSSProperties}><i /></div>}
     {foot && <div className="jv-kpi__foot"><span>{foot}</span></div>}</div>;
 }
+/** Today's energy burned as measured so far, whatever period or day the rest of the page shows. */
+function TodayBurn() {
+  const read = useHealthProgress({ period: "day" }), { today } = useHealth();
+  const burn = read.data?.today === today ? read.data.todayBurn : null;
+  // The older of the two readings, so neither figure is claimed to be newer than it is.
+  const asOf = [burn?.restingAsOf, burn?.activeAsOf].filter((at): at is string => !!at).sort()[0];
+  return <BurnFigures label={"Today so far" + (asOf ? " · as of " + clock(asOf) : "")} resting={burn?.restingKcal ?? null} active={burn?.activeKcal ?? null}
+    note={burn ? undefined : read.error ? "Today could not be read" : read.loading ? "Reading today…" : undefined} />;
+}
+
 /** The figures of one day, each beside its average in the period. The drawn 24-hour dial needs hourly steps, a heart-rate line and timed sleep stages, which are not synced. */
 export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: string) => void }) {
   const { today, span, account } = useHealth(), year = yearOf(today), energy = useEnergy(), training = useTraining(), view = useWindow(), first = view.from, last = view.to, targets = useTrainingTargets(), sleepGoal = useSleepGoal(account);
@@ -124,18 +135,20 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
   const single = span === "day", shownBurned = single ? burned : period.total;
   const compared = single ? burned !== null && eaten !== null ? { burned, eaten, days: 1 } : null : period.compared;
   const card = "Calories burned" + (single ? "" : " · " + view.heading);
-  // With one part measured the total is unknown, and the part that is known is still named.
+  // With one part measured the total is unknown, and the part that is known is still named. Today's parts are listed under "Today so far".
   const restingPart = (served ? served.restingKcal : energy.resting[at]) ?? null;
-  const missing = !single || burned !== null ? null : restingPart === null ? "Resting not synced" : whole(restingPart) + " resting · Active not synced";
+  const todayShown = single && open;
+  const missing = !single || todayShown || burned !== null ? null : restingPart === null ? "Resting not synced" : whole(restingPart) + " resting · Active not synced";
   const barTone = single ? eatenTone : null;
-  return <Panel title="Day" w={3} flush reads={[steps, sleep, ...training.reads]}
+  return <Panel title="Day" w={3} flush fit reads={[steps, sleep, ...training.reads]}
     controls={<Stepper what="day" label={dayText(day, true)} previous={at > 0 && day > first ? () => onSelect(year[at - 1]) : undefined} next={at >= 0 && at < year.length - 1 && day < last ? () => onSelect(year[at + 1]) : undefined} />}>{() => <div className="jv-hl-day">
       <div className="jv-kpi jv-hl-day__top"><div className="jv-kpi__label"><Lightning aria-hidden="true" />{card}</div>
-        <div className="jv-kpi__value"><span className="num-lg">{shownBurned === null ? "–" : <Roll>{whole(shownBurned)}</Roll>}</span>{shownBurned !== null && <span className="jv-unit">kcal</span>}</div>
+        {todayShown ? <TodayBurn /> : <div className="jv-kpi__value"><span className="num-lg">{shownBurned === null ? "–" : <Roll>{whole(shownBurned)}</Roll>}</span>{shownBurned !== null && <span className="jv-unit">kcal</span>}</div>}
         {compared && compared.burned > 0 && <div className={"jv-kpi__bar" + (barTone ? " is-" + barTone : "")} role="img" aria-label={"Eaten " + whole(compared.eaten) + " of " + whole(compared.burned) + " kcal burned" + (barTone ? ", " + standingWord(barTone, true) + " against your " + whole(budget!) + " kcal budget" : "")} style={{ "--v": Math.min(100, compared.eaten / compared.burned * 100) } as unknown as CSSProperties}><i /></div>}
         {!single && <div className="jv-kpi__foot"><span>{period.total !== null && period.days ? period.days + " of " + periodBurned.length + " days known · avg " + whole(period.total / period.days) + " kcal a day" : "No calories burned synced " + view.inPeriod}</span></div>}
         <div className="jv-kpi__foot"><span>{compared ? whole(Math.abs(compared.burned - compared.eaten)) + " kcal " + (compared.eaten <= compared.burned ? "under" : "over") + " what you burned" + (single ? "" : " on " + compared.days + (compared.days === 1 ? " logged day" : " logged days"))
-          : single ? (missing ? missing + " · " : "") + (eaten === null ? "No meals logged this day" : whole(eaten) + " kcal eaten") : "No day with both meals and calories burned"}</span></div></div>
+          : single ? (missing ? missing + " · " : "") + (eaten === null ? "No meals logged this day" : whole(eaten) + " kcal eaten") : "No day with both meals and calories burned"}</span></div>
+        {!todayShown && <TodayBurn />}</div>
       <div className="jv-hl-day__grid">
         <DayTile icon={<Footprints aria-hidden="true" />} label="Steps" value={stepCount === null ? null : whole(stepCount)} foot={goal && stepCount !== null ? Math.round(stepCount / goal * 100) + "% of " + whole(goal) : usual(stepsAll, whole)}
           bar={goal && stepCount !== null ? { share: stepCount / goal, label: whole(stepCount) + " of " + whole(goal) + " steps", tone: standing(stepCount, goal, { pace: open ? dayPace() : 1 }) } : undefined} />

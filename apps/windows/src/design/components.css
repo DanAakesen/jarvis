@@ -296,6 +296,12 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
   grid-column: var(--x) / span var(--w); grid-row: var(--y) / span var(--rows);
 }
 .jv-layout-grid.is-custom [data-layout-panel] > .jv-panel__body { overflow: auto; }
+/* A panel that fits its content grows the rows it covers. The others keep their saved height and scroll. */
+.jv .jv-layout-grid.is-custom:has(> [data-fit]) { grid-auto-rows: minmax(var(--jv-rowh), auto); }
+.jv .jv-layout-grid.is-custom:has(> [data-fit]) > [data-layout-panel]:not([data-fit]) { contain: size; }
+/* Chromium sizes the auto row a few px short of a closed <details>, so the content size is stated. */
+.jv .jv-layout-grid.is-custom > [data-fit] { min-height: max-content; }
+.jv .jv-layout-grid.is-custom > [data-fit] > .jv-panel__body { flex: 1 0 auto; }
 .jv .jv-layout-grid.is-editing, .is-editing .jv-widgets { padding-bottom: calc(4 * (var(--jv-rowh) + var(--jv-gap))); }
 .jv-layout-grid.is-editing::before, .is-editing .jv-widgets::before {
   content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: var(--jv-r-tiny);

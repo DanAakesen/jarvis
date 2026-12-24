@@ -37,7 +37,8 @@ export function usePageLayout(page: string, tab = "main") {
   const change = useCallback((next: (tab: TabLayout) => TabLayout) => setDraft(old => old && { ...old, [tab]: next(old[tab] ?? emptyTab() as TabLayout) }), [tab]);
   const scope = useMemo<Scope>(() => ({
     page, editing: !!draft && placed, register, hidden: layout.hidden,
-    places: placed ? place(layout, panels) as Places : null,
+    // Editing shows the saved rows as they are, so saving never rewrites the places of panels that are not drawn.
+    places: placed ? place(layout, panels, !draft) as Places : null,
     set: items => change(old => ({ columns, items: { ...old.items, ...items }, hidden: old.hidden })),
     hide: title => change(old => ({ ...old, auto: false, hidden: [...old.hidden.filter(item => item !== title), title] })),
   }), [page, draft, layout, panels, placed, register, change]);

@@ -1,9 +1,9 @@
 import { useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { Barbell, CaretDown, CaretRight } from "@phosphor-icons/react";
 import type { HealthProgress, HealthProgressDay, HealthProgressMetric, HealthProgressRange } from "@jarvis/contracts";
-import { BurnFigures } from "../design/BurnFigures";
 import { Chart, Spark } from "../design/charts";
-import { clock, Empty } from "../design/Widget";
+import { usePageState } from "../design/PageMemory";
+import { Empty } from "../design/Widget";
 import { number, sessionName } from "../chat/health-data";
 import { muscleDays, trainingDay } from "../home/home-data.mjs";
 import { fixed, tone, whole } from "./health-charts";
@@ -19,12 +19,12 @@ const hoursShort = (v: number) => { const m = Math.round(v * 60); return Math.fl
 const rangeText = (range: HealthProgressRange) => range.from === range.to ? dayText(range.from) : dayText(range.from) + " – " + dayText(range.to);
 
 function Briefing() {
-  const weekly = useWeeklyAssessment();
-  return <Panel title="Health Briefing" w={12} loading="table" reads={[weekly]}>{() => {
+  const weekly = useWeeklyAssessment(), [open, setOpen] = usePageState("briefingOpen", true);
+  return <Panel title="Health Briefing" w={12} flush fit loading="table" reads={[weekly]}>{() => {
     const data = weekly.data!, report = briefingView(data);
-    return <details className="jv-hp-brief">
-      <summary><span>{report.headline}{report.gaps.length > 0 && <small>{report.gaps.length === 1 ? "1 data gap" : report.gaps.length + " data gaps"}</small>}</span><CaretDown size={14} aria-hidden="true" /></summary>
-      <p className="jv-sub">{rangeText(data.current)} compared with {rangeText(data.previous)}. Today is left out.</p>
+    return <details className="jv-hp-brief" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary><span>{report.headline}{report.gaps.length > 0 && <small>{report.gaps.length === 1 ? "1 data gap" : report.gaps.length + " data gaps"}</small>}
+        <small>{rangeText(data.current)} compared with {rangeText(data.previous)}, without today</small></span><CaretDown size={14} aria-hidden="true" /></summary>
       <div className="jv-hp-brief__grid">{report.sections.map(section => <section key={section.title} aria-label={section.title}>
         <h4>{section.title}</h4>
         {section.lines.length ? <ul>{section.lines.map(line => <li key={line}>{line}</li>)}</ul> : section.gaps.length === 0 && <p className="jv-faint">Nothing recorded</p>}
@@ -32,16 +32,6 @@ function Briefing() {
       </section>)}</div>
     </details>;
   }}</Panel>;
-}
-
-/** Today's energy burned, whatever period the rest of the page shows. */
-function BurnedToday() {
-  const read = useHealthProgress({ period: "day" }), { today } = useHealth();
-  const burn = read.data?.today === today ? read.data.todayBurn : null;
-  // The older of the two readings, so neither figure is claimed to be newer than it is.
-  const asOf = [burn?.restingAsOf, burn?.activeAsOf].filter((at): at is string => !!at).sort()[0];
-  return <Panel title="Burned so far" w={12} loading="tiles" reads={[read]} fresh={asOf && <span className="jv-sub">as of {clock(asOf)}</span>}>
-    {() => <BurnFigures resting={burn?.restingKcal ?? null} active={burn?.activeKcal ?? null} />}</Panel>;
 }
 
 type BodyField = "fatMassKg" | "muscleMassKg" | "leanBodyMassKg" | "weightKg" | "bodyFatPercent";
@@ -266,7 +256,6 @@ export function ProgressPanels({ onDay, training }: { onDay: (day: string) => vo
   const query = useMemo(() => progressQuery(span, today, day), [span, today, day]);
   return <>
     <Briefing />
-    <BurnedToday />
     {query ? <>
       <BodyProgress query={query} />
       <DailyHabits query={query} onDay={onDay} />

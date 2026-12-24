@@ -15,9 +15,10 @@ import { useHealth, useMetric, useRows, useTrainingTargets, useWorkoutLog, value
 type Reading = Read<unknown> & { refresh: () => void };
 
 /** One block of the Health page: a titled panel that owns the loading and error states of the reads it needs. */
-export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, loading, reads = [], children }: {
+export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, fit, loading, reads = [], children }: {
   /** `title` names the panel in the arrangement; `heading` is shown instead when the text changes with the period. */
   title: string; heading?: string; sub?: ReactNode; w: number; controls?: ReactNode; fresh?: ReactNode; foot?: ReactNode; flush?: boolean; reads?: Reading[]; children: () => ReactNode;
+  /** An arranged panel grows past its saved rows rather than cut what it shows. */ fit?: boolean;
   /** The outline drawn the first time the panel waits: a table when the panel is flush, a chart otherwise. */ loading?: LoadShape;
 }) {
   const waiting = reads.some(read => read.loading && read.data === undefined), failed = reads.find(read => read.error && read.data === undefined);
@@ -26,7 +27,7 @@ export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, lo
   const again = !failed && !waiting && reads.some(read => read.loading);
   const place = usePanelPlace(title, w);
   if (place.hidden) return null;
-  return <section className="jv-panel jv-hl-panel" data-layout-panel={title} data-w={w} data-size={sizeOf(place.w)} style={place.style} aria-label={panelName(title)}>
+  return <section className="jv-panel jv-hl-panel" data-layout-panel={title} data-w={w} data-size={sizeOf(place.w)} data-fit={fit || undefined} style={place.style} aria-label={panelName(title)}>
     {place.handles}
     <header className={"jv-panel__head" + (again ? refreshLine : "")}><h3>{heading ?? panelName(title)}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
       {stale && <Fresh state="stale">Not refreshed</Fresh>}{fresh}{controls}</header>
