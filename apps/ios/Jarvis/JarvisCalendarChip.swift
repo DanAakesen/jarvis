@@ -71,6 +71,8 @@ struct JarvisCalendarEventBlock: View {
     let tone: JarvisCalendarBlockTone
     var height: CGFloat?
     var titleLines = 1
+    /// Keeps the fill opaque over a personal backdrop, for a block lying over another event.
+    var isSolid = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @State private var width: CGFloat = .infinity
@@ -140,11 +142,16 @@ struct JarvisCalendarEventBlock: View {
         }
     }
 
-    private var fill: Color {
+    private var fill: JarvisSurfaceStyle {
         let palette = design.palette
         switch tone {
-        case .calendar(let colour): return colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix)
-        case .draft: return palette.accent.opacity(JarvisCalendarMetrics.blockMix + 0.04)
+        case .calendar(let colour):
+            let tinted = colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix)
+            return JarvisSurfaceStyle(color: tinted, isSolid: isSolid)
+        case .draft:
+            // Already see-through by its own opacity.
+            let wash = palette.accent.opacity(JarvisCalendarMetrics.blockMix + 0.04)
+            return JarvisSurfaceStyle(color: wash, isSolid: true)
         }
     }
 

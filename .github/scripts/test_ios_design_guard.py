@@ -43,6 +43,17 @@ class DesignGuardTests(unittest.TestCase):
                 end = body.find("\n}\n")
                 self.assertIn(ground, body[:end] if end >= 0 else body)
 
+    def test_calendar_event_fills_let_the_backdrop_through(self):
+        # A tinted event mixed with the opaque surface hides the personal backdrop.
+        for name, start in (
+            ("JarvisCalendarAgenda.swift", "private func allDayChip"),
+            ("JarvisCalendarChip.swift", "private var fill"),
+        ):
+            with self.subTest(fill=start):
+                source = (APP / name).read_text(encoding="utf-8")
+                body = source[source.index(start):]
+                self.assertIn("JarvisSurfaceStyle(", body[:body.index("\n    }\n")])
+
     def test_seeded_glass_violation_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
