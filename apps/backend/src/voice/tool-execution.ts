@@ -2,7 +2,11 @@ import type { FastifyRequest } from 'fastify';
 import type { BackendModule } from '../modules.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { VisualContext } from '../core/visual-context.js';
-import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer, type WindowsVoiceFastPathOptions } from '../core/reflex.js';
+import {
+  findIndependentAppOpen, mayOpenWindowsApp, rememberFastPathAnswer, startIndependentAppOpen, startWindowsVoiceFastPath,
+  takeFastPathAnswer, type ReflexTarget, type WindowsVoiceFastPathOptions,
+} from '../core/reflex.js';
+import { appLaunchProblem } from '../core/app-launch.js';
 import {
   pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
 } from '../pc/pc-tools.js';
@@ -178,7 +182,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
   // its own place in line and the window it left.
   const handOffTurns = new Map<string, {
     readonly callId: string; readonly order: number; readonly claimsSeen: number; readonly windowSince: number;
-    readonly window: HeldWindow | undefined;
+    readonly window: HeldWindow | undefined; readonly independentAppOpen?: ReflexTarget;
   }>();
   // What Dan last had done on his PC, or was asked to clarify, whichever tool did it: what "No, the other one" refers to.
   let lastControl: LastControl | undefined;
@@ -436,6 +440,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         windowsRun.status = 'handed_to_pi';
         handOffTurns.set(request.turnId, {
           callId: request.callId, order, claimsSeen, windowSince: claims ? order : since, window,
+          ...(fastPath.independentAppOpen ? { independentAppOpen: fastPath.independentAppOpen } : {}),
         });
         return {
           kind: 'output',
@@ -559,6 +564,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const proactivePromise = host.refreshProactiveContext();
       void proactivePromise.catch(() => {});
       const captureSignal = AbortSignal.any([signal, host.sessionSignal]);
+      // The one app Dan asked for alongside other work. A handed-off control call already asked Decision; any other asks once.
+      const appTarget: Promise<ReflexTarget | undefined> = handedOff ? Promise.resolve(handOff.independentAppOpen)
+        : dispatchOrigin && dispatchOrigin.held?.() !== false && app.reflexClassifier && !draftCommitToken &&
+            !request.mail && !run.resolveBriefing && !run.resolveVisual && app.workspaceCommands.desktopPc &&
+            mayOpenWindowsApp(ownerRequest, dispatchOrigin, request.text)
+          ? findIndependentAppOpen(ownerRequest, app.reflexClassifier, request.text, dispatchOrigin, captureSignal)
+          : Promise.resolve(undefined);
       const iphoneCapture = !run.resolveVisual && !dispatchOrigin && host.iphoneVision
         ? await host.iphoneVision.capture(request.turnId, request.text, captureSignal, { typed: request.typed })
         : undefined;
@@ -584,6 +596,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // Called together, so both name the same turns; the second may wait for those turns to be saved.
       const voiceConversationContext = host.formatVoiceConversationContext(request.turnId);
       const voiceConversationMessageIds = await host.voiceConversationMessageIds?.(request.turnId);
+      const independentTarget = await appTarget;
       if (!run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);
@@ -629,6 +642,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         rememberControl(pcRun.order, pcRun.sessionId, pcRun.clientId, answered ? now : undefined, window,
           setsWindow(previous?.window, window, pcTurn.used));
       };
+      // Started inside this turn, so the app it opens is the window the turn is on. PI is not held up by it.
+      const opening = independentTarget && windowsOrigin && !draftCommitToken
+        ? pcTurnScope.run(pcTurn, () => startIndependentAppOpen(
+            ownerRequest, independentTarget, request.messageId, windowsOrigin, request.text, signal,
+          ))
+        : undefined;
+      const fastPathNote = [earlierAnswer, opening?.note].filter(Boolean).join('\n');
       const result = await piTurns.run({
         ...(handedVisual ? { visualContext: handedVisual } : {}),
         // A control call can be made mid-sentence; what Dan has said since belongs to the request PI is given.
@@ -646,7 +666,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(request.mail ? { mail: request.mail } : {}),
         ...(screenNote ? { windowsScreen: screenNote } : {}),
         ...(uiNavigationContext ? { uiNavigationContext } : {}),
-        ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
+        ...(fastPathNote ? { fastPath: { note: fastPathNote } } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         ...(voiceConversationContext ? { voiceConversationContext } : {}),
         ...(voiceConversationMessageIds?.length ? { voiceConversationMessageIds } : {}),
@@ -656,6 +676,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         settlePcTurn(false);
         throw error;
       });
+      const launchProblem = opening && appLaunchProblem(await opening.launch.settled);
       // Dan can correct whatever PI just did or asked, even when no window stays pinned.
       settlePcTurn(result.outcome === 'ok');
       let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
@@ -678,9 +699,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ok: result.outcome === 'ok' || recovered,
         outcome: recovered ? 'ok' : result.outcome,
         ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
+        ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
         ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
-      }, result.visualShown === true && result.outcome === 'ok');
+      }, result.visualShown === true && result.outcome === 'ok' && !launchProblem);
     } finally {
       signal.removeEventListener('abort', stopPiTurn);
       if (draftCommitToken && !draftCommitSettled) {

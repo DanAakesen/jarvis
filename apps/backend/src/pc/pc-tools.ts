@@ -14,6 +14,7 @@ import {
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { isJevFailure } from '../core/jev.js';
 import { currentConfirmationTurn } from '../core/owner-interactions.js';
+import { afterAppLaunch, isLaunchingApp, repeatedAppOpen, turnAppLaunch } from '../core/app-launch.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { windowsTurn, windowsUnboundTurn } from '../core/windows-origin.js';
 import { listReadout } from '../core/list-readout.js';
@@ -519,7 +520,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
       if (!options.desktop) pc.bind(request.server.workspaceCommands.desktopPc);
       startPcUse();
-      return pcActionScope()(() => tool.execute(input, request, signal));
+      const run = () => pcActionScope()(() => tool.execute(input, request, signal));
+      // Nothing of this turn works on the PC before the app it launched has its receipt.
+      const launch = turnAppLaunch(request.server?.toolCallStore ?? undefined);
+      return launch ? untilAborted(launch.settled, signal).then(() => afterAppLaunch(launch, run)) : run();
     },
   });
   const targets = createTurnTargets();
@@ -578,8 +582,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     try {
       receipt = await runPcOpen(pc, input, signal, logger);
     } catch (error) {
-      // A refusal opened nothing, so the turn stays where it was.
-      if (held && error instanceof ToolRefusal && targets.get() === pending) {
+      // A refusal opened nothing, so the turn stays where it was. Not so for an app launched beside the turn: the turn
+      // did not see that refusal, so its input must not reach the earlier window as if it were the new app.
+      if (held && !isLaunchingApp() && error instanceof ToolRefusal && targets.get() === pending) {
         targets.set({ unconfirmed: true, held });
         recordUse(use, held);
       }
@@ -621,6 +626,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     input: unknown, signal: AbortSignal, logger: PcTimingLogger,
     accepts: (result: Record<string, unknown>) => boolean = () => true,
   ) => {
+    if (isRecord(input) && input.target === 'app' && typeof input.value === 'string') {
+      const already = repeatedAppOpen(input.value, () => heldWindow(targets.get()).windowId);
+      if (already) return already;
+    }
     const turn = pcTurn.getStore();
     if (!turn) return openTarget(input, signal, logger, accepts);
     // This turn names its own target now, so earlier requests no longer say where its input goes.

@@ -39,6 +39,7 @@ import {
   type DecisionTargetResolver,
 } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
+import { appLaunchNote, appLaunchOutcome, appOpenMaxChars, startAppLaunch, type AppLaunch } from './app-launch.js';
 import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
 import {
   assertScrollStopStillMeant,
@@ -555,6 +556,8 @@ export interface ReflexClassification {
   readonly wholeRequest?: boolean;
   /** Raw probability for `whole_request` (0..1) so uncertain standalone-ness can refuse as ambiguous instead of falling back to PI. */
   readonly wholeRequestScore?: number;
+  /** One app Dan wants open now while the rest of the message is still to be done; see `startIndependentAppOpen`. */
+  readonly independentAppOpen?: ReflexTarget;
   readonly target: ReflexTarget | null;
   /** Set when Decision identifies a Windows app or browser command that cannot execute (zero tool calls, zero PI). */
   readonly terminalCommand?: WindowsCommandNoExecReason;
@@ -1072,6 +1075,12 @@ export function createJevReflexClassifier(
               type: 'choice',
               instructions: 'Looking only at state.text, if Dan asks to open or close an app on his PC, choose the exact words that name that app, without the surrounding verb, article or other words. Choose none otherwise.',
               criteria: appNames.criteria,
+            },
+          } : {}),
+          ...(appNames && !context?.partial && targets.some(({ choice }) => choice === 'pc_app_open') ? {
+            independent_app_open: {
+              type: 'noul',
+              instructions: 'Looking only at state.text, does Dan ask for exactly one app or installed browser on this PC to be opened now, and also ask for other work that does not have to finish first? Answer 1 only if the opening is affirmative, immediate and unconditional. Answer 0 if opening it is the whole message, or if it is negated, conditional, for later, after other work, one of several apps, or depends on something still to be found out.',
             },
           } : {}),
           ...(spokenState ? {
@@ -1792,6 +1801,26 @@ export function createJevReflexClassifier(
           target = candidate;
         }
       }
+
+      let independentAppOpen: ReflexTarget | undefined;
+      const appTarget = targets.find((item) => item.choice === 'pc_app_open');
+      if (appTarget?.ownerTextArgument && Object.hasOwn(activeRequest.questions, 'independent_app_open')) {
+        const opening = answer(answers, 'independent_app_open', 'noul')?.noul;
+        const named = answer(answers, 'app_name', 'choice');
+        const app = typeof named?.choice === 'string' ? appNames?.names.get(named.choice) : undefined;
+        if (app && validProbability(named!.confidence) && named!.confidence >= jevChoiceConfidenceThreshold &&
+            validProbability(opening) && opening >= reflexCompleteCommandThreshold &&
+            addressed >= reflexAddressedThreshold && intent === 'action' &&
+            intentAnswer.confidence >= jevChoiceConfidenceThreshold) {
+          // It only opens the app: the turn goes on, so it carries no turn-ending reply or scope.
+          const { choice: appChoice, tool, description, ownerTextArgument, arguments: args } = appTarget;
+          independentAppOpen = {
+            choice: appChoice, tool, ownerTextArgument,
+            ...(description === undefined ? {} : { description }),
+            arguments: { ...args, [ownerTextArgument]: app },
+          };
+        }
+      }
       return {
         addressed: addressed >= reflexAddressedThreshold,
         intent,
@@ -1808,6 +1837,7 @@ export function createJevReflexClassifier(
           contradictedAction: selectedContradiction === 'none' ? null : selectedContradiction,
         }),
         ...(terminalCommand ? { terminalCommand } : {}),
+        ...(independentAppOpen ? { independentAppOpen } : {}),
         ...(v2Prepared && (v2Prepared.status === 'eligible' || v2Prepared.status === 'degraded') ? {
           windowsV2: {
             prepared: v2Prepared,
@@ -3753,6 +3783,8 @@ export interface ReflexTurnOptions {
   readonly onBeyondOneCommand?: () => void;
   /** Decision could not place the words and nothing was dispatched (`isUnplaced`). */
   readonly onUnplaced?: () => void;
+  /** An app the message asks for now alongside other work; the caller opens it once if PI takes the message. */
+  readonly onIndependentAppOpen?: (target: ReflexTarget) => void;
 }
 
 const beyondOneCommandReasons = new Set(['compound_command', 'compound_edit_and_save', 'partial_request', 'whole_request_uncertain']);
@@ -4148,6 +4180,9 @@ export async function runReflexTurn(
         options.onLatency?.('reflex_action', actionStartedAt);
       }
       if (options.source !== 'voice-partial' && !dispatchStarted && !runSignal.aborted && request.server.toolCallStore) {
+        if (classification?.independentAppOpen && classification.wholeRequest !== true) {
+          options.onIndependentAppOpen?.(classification.independentAppOpen);
+        }
         if (isBeyondOneCommand(classification, action)) options.onBeyondOneCommand?.();
         else if (isUnplaced(classification, action)) options.onUnplaced?.();
       }
@@ -4247,6 +4282,8 @@ export interface WindowsFastPathOutcome {
   readonly piHandOff?: true;
   /** With `piHandOff`: Decision could not place the words, so they refer to the earlier action the caller named. */
   readonly followUpHandOff?: true;
+  /** With `piHandOff`: the app to open while PI handles the whole request (`startIndependentAppOpen`). */
+  readonly independentAppOpen?: ReflexTarget;
 }
 
 function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandTerminalStatus {
@@ -4331,6 +4368,7 @@ export function startWindowsVoiceFastPath(
   let dispatchStarted = false;
   let beyondOneCommand = false;
   let unplaced = false;
+  let independentAppOpen: ReflexTarget | undefined;
   const cue = options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion };
   const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
     source,
@@ -4339,6 +4377,7 @@ export function startWindowsVoiceFastPath(
     onDispatchStart: () => { dispatchStarted = true; },
     onBeyondOneCommand: () => { beyondOneCommand = true; },
     onUnplaced: () => { unplaced = true; },
+    onIndependentAppOpen: (target) => { independentAppOpen = target; },
     ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
     ...(options.precomputedTargets !== undefined ? { precomputedTargets: options.precomputedTargets } : {}),
@@ -4361,6 +4400,7 @@ export function startWindowsVoiceFastPath(
           ...windowsFastPathOutcome(action),
           piHandOff: true as const,
           ...(followUpHandOff ? { followUpHandOff: true as const } : {}),
+          ...(independentAppOpen ? { independentAppOpen } : {}),
         };
       }
       finish(action);
@@ -4453,20 +4493,110 @@ export async function runWindowsChatControl(
   }
 }
 
-/** A longer message is not a plain request to open an app, so it never waits for the check. */
-const chatAppOpenMaxChars = 80;
-
-/** True when this Windows turn is worth one Decision check before PI: a short line from the computer that can open the app. */
+/** True when this Windows turn is worth a Decision check before PI: a short line from the computer that can open the app. */
 export function mayOpenWindowsApp(request: FastifyRequest, origin: WindowsTurnOrigin, text: string): boolean {
   const desktopPc = request.server.workspaceCommands?.desktopPc;
-  return text.length <= chatAppOpenMaxChars && !text.includes('\n') &&
+  return text.length <= appOpenMaxChars && !text.includes('\n') &&
     desktopPc?.isOriginHost(origin) === true && desktopPc.serves('open_app') && !desktopPc.controlPaused;
+}
+
+export interface IndependentAppOpen {
+  /** Trusted note for PI, which handles the whole message meanwhile. */
+  readonly note: string;
+  readonly launch: AppLaunch;
+}
+
+/**
+ * Opens the one app a longer message asks for now, without waiting for it. Undefined when nothing was started: the PC
+ * cannot take it, or this message already launched an app.
+ */
+export function startIndependentAppOpen(
+  request: FastifyRequest,
+  target: ReflexTarget,
+  messageId: string,
+  origin: WindowsTurnOrigin,
+  text: string,
+  signal: AbortSignal,
+): IndependentAppOpen | undefined {
+  const turnRequest = windowsTurnRequest(request, origin);
+  const classification: ReflexClassification = {
+    addressed: true, intent: 'action', confidence: 1, needsConfirmation: false, target,
+  };
+  const scope = request.server.toolCallStore;
+  if (!scope || !mayOpenWindowsApp(request, origin, text) ||
+      windowsTurn.run(origin, () => reflexSkipReason(classification, turnRequest, signal, 'final'))) return undefined;
+  const app = String(target.arguments.value);
+  let dispatched = false;
+  const launch = startAppLaunch(scope, messageId, app, async () => {
+    const action = await windowsTurn.run(origin, () => executeReflexAction(
+      classification, turnRequest, messageId, signal, 'final', { onDispatchStart: () => { dispatched = true; } },
+    ));
+    if (action) return appLaunchOutcome(app, action.outcome, action.result);
+    return appLaunchOutcome(app, 'error', dispatched ? { outcomeUnknown: true } : { failure: 'nothing was sent to your PC.' });
+  });
+  return launch ? { note: appLaunchNote(app), launch } : undefined;
+}
+
+/** The one Decision check Chat and Live make before PI. It dispatches nothing. */
+async function classifyWindowsAppOpen(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+  onLatency?: (phase: 'reflex_targets' | 'jev', startedAt: number) => void,
+): Promise<ReflexClassification | JevFailure | null> {
+  const startedAt = performance.now();
+  const targets = await raceWithAbort(reflexTargets(request, text), signal);
+  onLatency?.('reflex_targets', startedAt);
+  if (!targets) return null;
+  const jevStartedAt = performance.now();
+  const result = await raceWithAbort(
+    classifier.classify(text, targets, signal, { windows: { surface: origin.surface, sharedTab: false } }),
+    signal,
+  );
+  onLatency?.('jev', jevStartedAt);
+  return result ?? null;
+}
+
+/** For a spoken request that goes straight to PI: the app, if any, that can open ahead of the rest of it. */
+export function findIndependentAppOpen(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+): Promise<ReflexTarget | undefined> {
+  const turnRequest = windowsTurnRequest(request, origin);
+  return windowsTurn.run(origin, async () => {
+    const startedAt = performance.now();
+    const decisionSignal = AbortSignal.any([signal, AbortSignal.timeout(windowsReflexBudgetMs)]);
+    let classification: ReflexClassification | null = null;
+    let failureReason: string | undefined;
+    let provider: DecisionProviderId | undefined;
+    try {
+      const result = await classifyWindowsAppOpen(turnRequest, classifier, text, origin, decisionSignal);
+      if (result && isJevFailure(result)) {
+        failureReason = result.failure;
+        provider = result.provider;
+        return undefined;
+      }
+      classification = result;
+      return classification?.wholeRequest === true ? undefined : classification?.independentAppOpen;
+    } catch {
+      failureReason = 'unexpected_error';
+      return undefined;
+    } finally {
+      logReflexDecision(request, classification, 'voice-final', startedAt, decisionSignal, null, failureReason, provider);
+    }
+  });
 }
 
 /**
  * Chat's one Decision check before PI: opening one installed app on the Windows computer the message came from. It asks the
- * same questions as Voice and acts only when the whole message is that one open. Anything else, any doubt and any failure
- * before dispatch returns null, and PI gets the turn as if nothing had been asked.
+ * same questions as Voice. A message that is only that open is answered by its action. A message that also asks for other
+ * work starts the app without waiting (`onIndependentOpen`) and returns null, so PI gets the whole message. Anything else,
+ * any doubt and any failure before dispatch also returns null, and PI gets the turn as if nothing had been asked.
  */
 export async function runWindowsChatAppOpen(
   request: FastifyRequest,
@@ -4476,6 +4606,7 @@ export async function runWindowsChatAppOpen(
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
   onLatency?: (phase: 'reflex_targets' | 'jev' | 'reflex_action', startedAt: number) => void,
+  onIndependentOpen?: (opening: IndependentAppOpen) => void,
 ): Promise<ReflexActionResult | null> {
   return windowsTurn.run(origin, async () => {
     const startedAt = performance.now();
@@ -4488,22 +4619,21 @@ export async function runWindowsChatAppOpen(
     let actionStartedAt: number | undefined;
     let dispatched = false;
     try {
-      const targets = await raceWithAbort(reflexTargets(request, text), decisionSignal);
-      onLatency?.('reflex_targets', startedAt);
-      if (!targets) return null;
-      const jevStartedAt = performance.now();
-      const result = await raceWithAbort(
-        classifier.classify(text, targets, decisionSignal, { windows: { surface: origin.surface, sharedTab: false } }),
-        decisionSignal,
-      );
-      onLatency?.('jev', jevStartedAt);
+      const result = await classifyWindowsAppOpen(request, classifier, text, origin, decisionSignal, onLatency);
       decisionMs = performance.now() - startedAt;
       if (result && isJevFailure(result)) {
         failureReason = result.failure;
         provider = result.provider;
         return null;
       }
-      classification = result ?? null;
+      classification = result;
+      if (onIndependentOpen && classification?.independentAppOpen && classification.wholeRequest !== true) {
+        const opening = startIndependentAppOpen(
+          request, classification.independentAppOpen, messageId, origin, text, signal,
+        );
+        if (opening) onIndependentOpen(opening);
+        return null;
+      }
       if (classification?.target?.choice !== 'pc_app_open' || classification.terminalCommand ||
           reflexSkipReason(classification, request, decisionSignal, 'final')) return null;
       actionStartedAt = performance.now();
