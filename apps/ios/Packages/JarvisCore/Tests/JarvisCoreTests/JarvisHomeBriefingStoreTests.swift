@@ -155,6 +155,18 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(reads, 3)
         XCTAssertEqual(store.items.map(\.revision), ["r2"])
         XCTAssertTrue(store.canFollowUp(store.items[0]))
+
+        let limited = FakeBriefingReader(
+            reads: [.success(.briefing(briefing([item("a", expires: 3_000)])))],
+            writes: [.failure(JarvisClientError.rateLimited(retryAfter: .seconds(120)))]
+        )
+        let held = makeStore(limited)
+        await held.reload()
+        await held.act(.up, on: "a")
+        await held.reloadAfterRefusal()
+        reads = await limited.readCount
+        XCTAssertEqual(reads, 1, "a wait the server named is kept")
+        XCTAssertFalse(held.canFollowUp(held.items[0]))
     }
 
     func testUnavailableKeepsWhatIsStillTrueAndSaysSo() async {
