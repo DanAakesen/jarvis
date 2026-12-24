@@ -73,7 +73,8 @@ export function appLaunchOutcome(
 /** What the turn that does the rest of the message is told. */
 export const appLaunchNote = (apps: readonly string[]): string =>
   `[Opening ${listedApps(apps)} for this message now. Not confirmed yet. ` +
-  `Do not open ${apps.length > 1 ? 'them' : 'it'} again. Do the rest of Dan's request.]`;
+  `Do not open ${apps.length > 1 ? 'them' : 'it'} again. Do the rest of Dan's request. ` +
+  `Only when text must go into a new, empty document there, pc_open that app with newDocument true first.]`;
 
 /** What Dan must be told once every launch has settled; nothing when all the apps opened. */
 export async function appLaunchProblem(started: readonly AppLaunch[]): Promise<string | undefined> {

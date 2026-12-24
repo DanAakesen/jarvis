@@ -2360,10 +2360,12 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         'Man 09:00 Standup; Ons 13:00 Tandlæge'],
       ['Live Voice', 'Open Notepad and write my vault tasks in a new blank tab', 'Call the dentist; Finish the report'],
     ] as const)(
-      'opens Notepad at once in %s for "%s", reads meanwhile, and writes once when both are ready',
+      'opens Notepad at once in %s for "%s", reads meanwhile, and writes once into a new empty document',
       async (channel, message, content) => {
         const goal = `In Notepad, open a new blank tab with Ctrl+T, then type "${content}" into the text editor`;
-        const ctrlT = keySequencesFor('notepad', goal).findIndex((keys) => keys.join() === 'Ctrl+T');
+        // The planner is not offered the chord that would open a second tab beside the empty one.
+        expect(keySequencesFor('notepad', goal).flat()).toContain('Ctrl+T');
+        expect(keySequencesFor('notepad', goal, true).flat()).not.toContain('Ctrl+T');
         let finishRead = () => {};
         const read = new Promise<void>((resolve) => { finishRead = resolve; });
         let reading = false;
@@ -2374,18 +2376,22 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         };
         const notes: unknown[] = [];
         const written: unknown[] = [];
+        const opened: unknown[] = [];
         const work = async (call: (name: string, payload: Record<string, unknown>) => Promise<unknown>) => {
           await call('dan_read', {});
+          opened.push(await call('pc_open', { target: 'app', value: 'Notepad', newDocument: true }));
+          opened.push(await call('pc_open', { target: 'app', value: 'Notepad' }));
           written.push(await call('pc_act', { goal }));
         };
+        const script = scriptedPcAct([
+          { operation: 'type_focused', text_value: 'value_0' },
+          { operation: 'done' },
+        ]);
+        const decide = vi.fn<PcActPlanner['decide']>((input, signal) => script.decide(input, signal));
         const h = pcHarness({
           extraTools: [readTool],
           onDecision: alsoOpens('Notepad'),
-          pcActPlanner: scriptedPcAct([
-            { operation: 'keys', key_sequence: `keys_${ctrlT}` },
-            { operation: 'type_focused', text_value: 'value_0' },
-            { operation: 'done' },
-          ]),
+          pcActPlanner: { decide },
           async *piStream(input, { callTool }) {
             notes.push(input.fastPathNote);
             await work(async (name, payload) => (await callTool(name, payload)).body);
@@ -2439,10 +2445,67 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         await turn;
 
         expect(written).toMatchObject([{ outcome: 'ok' }]);
+        expect(opened).toMatchObject([
+          { outcome: 'ok', result: { newDocument: true } },
+          { outcome: 'ok', result: { newDocument: true, alreadyOpened: true } },
+        ]);
+        expect(h.pc.commands.filter(({ command }) => command === 'open_app').map(({ arguments: args }) => args))
+          .toStrictEqual([{ app: 'Notepad' }, { app: 'Notepad', newDocument: true }]);
         expect(h.pc.typed).toEqual([content]);
         const inputs = h.pc.commands.filter(({ command }) => command === 'uia_act').map(({ arguments: args }) => args);
-        expect(inputs).toMatchObject([{ action: 'keys', keys: ['Ctrl+T'] }, { action: 'type_focused', text: content }]);
-        expect(launches(h)).toBe(1);
+        expect(inputs).toMatchObject([{ action: 'type_focused', text: content }]);
+        expect(decide.mock.calls.map(([input]) => input.newDocument)).toEqual([true, true]);
+      },
+    );
+
+    const writing = 'Write my vault tasks in a new Notepad tab';
+
+    it.each([true, false])(
+      'keeps working with an older PC app that refuses newDocument, launched beside the turn: %s',
+      async (beside) => {
+        const results: unknown[] = [];
+        const h = pcHarness({
+          onDecision: beside ? alsoOpens('Notepad') : pcDecision('pc_app_open', 'thing', 0.2),
+          async *piStream(_input, { callTool }) {
+            results.push((await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true })).body);
+            yield 'Checked.';
+          },
+        });
+        h.pc.newDocuments = 'older';
+
+        await h.sendChat(writing);
+
+        expect(results).toMatchObject([{
+          outcome: 'ok', result: { newDocument: false, note: expect.stringContaining('Open a new blank tab') },
+        }]);
+        const plain = { app: 'Notepad' };
+        const asked = { app: 'Notepad', newDocument: true };
+        expect(h.pc.commands.map(({ arguments: args }) => args)).toStrictEqual(beside ? [plain, asked] : [asked, plain]);
+      },
+    );
+
+    it.each(['unproven', 'garbled'] as const)(
+      'types nothing and asks once when the new document is %s',
+      async (failure) => {
+        const results: Array<{ outcome?: string }> = [];
+        const h = pcHarness({
+          onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+          async *piStream(_input, { callTool }) {
+            if (failure === 'garbled') h.pc.mode = 'garbled';
+            const open = async () => (await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true })).body;
+            results.push(await open(), await open());
+            h.pc.mode = 'healthy';
+            results.push((await callTool('pc_act', { goal: 'Type "Tasks" into Notepad' })).body);
+            yield 'Checked.';
+          },
+        });
+        h.pc.newDocuments = 'unproven';
+
+        await h.sendChat(writing);
+
+        expect(results.at(-1)).toMatchObject({ outcome: 'refused' });
+        expect(h.pc.commands.filter(({ command }) => command === 'open_app')).toHaveLength(1);
+        expect(h.pc.typed).toEqual([]);
       },
     );
 

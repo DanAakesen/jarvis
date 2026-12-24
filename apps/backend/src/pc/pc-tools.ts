@@ -65,6 +65,9 @@ const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex 
 // The PC matches app names loosely, so only the name in its receipt says that this is Codex.
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
+const pcRefused = 'The PC refused that action.';
+const olderDocumentNote = 'The Jarvis app on this PC cannot make a new document itself, so none was made. Open a new blank tab or document before typing.';
+const unprovenDocumentNote = 'No new empty document could be confirmed, so nothing was typed and nothing may be typed there.';
 /** A target that is one identified window. */
 type WindowTarget = { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument; apps?: readonly string[] };
 /** Where pc_open said follow-on input of the same turn may go. */
@@ -176,7 +179,7 @@ function redactClipboardSecrets(value: string): string {
 
 export type PcCommand =
   | { name: 'open_url'; arguments: { url: string } }
-  | { name: 'open_app'; arguments: { app: string } }
+  | { name: 'open_app'; arguments: { app: string; newDocument?: true } }
   | { name: 'close_app'; arguments: { app: string } }
   | { name: 'media'; arguments: { action: typeof mediaActions[number] } }
   | { name: 'open_folder'; arguments: { relativePath: string } }
@@ -478,7 +481,7 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
   if (!isRecord(response)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
   if (response.type === 'error') {
     const error = response.error;
-    if (error === 'not_allowed') throw new ToolRefusal('The PC refused that action.');
+    if (error === 'not_allowed') throw new ToolRefusal(pcRefused);
     if (error === 'browser_off') throw new ToolRefusal('Chrome automation is off in the Jarvis app settings on the PC.');
     if (error === 'paused') throw new ToolRefusal(pcPaused);
     if (error === 'too_large' && name === 'clipboard_read') throw new ToolRefusal(
@@ -537,6 +540,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     },
   });
   const targets = createTurnTargets();
+  // Window ids of the empty documents the PC made. Each is already a new tab and takes one write.
+  const blankDocuments = new Set<string>();
+  // One new document per app and turn: a repeat gets the same one, and an unknown outcome is never retried.
+  const turnDocuments = new Map<string, { app: string; made: Promise<Record<string, unknown>> }[]>();
   const holdUse = (): PcWindowUse | undefined => {
     const use = pcTurn.getStore()?.used;
     if (use) recordUse(use, heldWindow(targets.get()));
@@ -580,6 +587,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
   const openTarget = async (
     input: unknown, signal: AbortSignal, logger: PcTimingLogger,
     accepts: (result: Record<string, unknown>) => boolean,
+    send = () => runPcOpen(pc, input, signal, logger),
   ) => {
     const use = holdUse();
     const held = use ? { ...use } : undefined;
@@ -593,7 +601,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     recordUse(use, {});
     let receipt: Record<string, unknown>;
     try {
-      receipt = await runPcOpen(pc, own ? { target: 'window', value: own.windowId } : input, signal, logger);
+      receipt = await (own ? runPcOpen(pc, { target: 'window', value: own.windowId }, signal, logger) : send());
     } catch (error) {
       // A refusal opened nothing, so the turn stays where it was. Not so for an app launched beside the turn: the turn
       // did not see that refusal, so its input must not reach the earlier window as if it were the new app.
@@ -651,18 +659,70 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     }
     return result;
   };
+  // Sends the new-document request for an app, also one this turn already launched: the PC adds the tab to it.
+  const newDocument = (
+    input: Record<string, unknown> & { value: string }, already: ReturnType<typeof repeatedAppOpen>,
+    signal: AbortSignal, logger: PcTimingLogger,
+  ) => () => {
+    const made = (async (): Promise<Record<string, unknown>> => {
+      try {
+        const receipt = await runPcOpen(pc, input, signal, logger);
+        if (!isWindowId(receipt.windowId) || receipt.inFront === false) {
+          // Without that document's id, input could reach text Dan already had, so the turn is held to nothing.
+          const unproven: Record<string, unknown> = { ...receipt, inFront: false, newDocument: false, note: unprovenDocumentNote };
+          delete unproven.windowId;
+          return unproven;
+        }
+        blankDocuments.add(receipt.windowId);
+        if (blankDocuments.size > maxTurnTargets) blankDocuments.delete(blankDocuments.values().next().value!);
+        return { ...receipt, newDocument: true };
+      } catch (error) {
+        // An older PC app refuses the argument before doing anything, so the app is opened as before.
+        if (!(error instanceof ToolRefusal && error.message === pcRefused)) throw error;
+        const plain = already && 'receipt' in already ? already.receipt : await runPcOpen(pc, already
+          ? { target: 'window', value: already.switchTo } : { target: 'app', value: input.value }, signal, logger);
+        return { ...plain, newDocument: false, note: olderDocumentNote };
+      }
+    })();
+    const turn = currentConfirmationTurn();
+    if (!turn) return made;
+    const documents = turnDocuments.get(turn) ?? [];
+    turnDocuments.set(turn, documents);
+    if (turnDocuments.size > maxTurnTargets) turnDocuments.delete(turnDocuments.keys().next().value!);
+    const entry = { app: input.value, made };
+    documents.push(entry);
+    // Nothing was made, so a later call of the turn runs as usual.
+    const forget = () => { documents.splice(documents.indexOf(entry), 1); };
+    void made.then((receipt) => { if (receipt.note === olderDocumentNote) forget(); },
+      (error: unknown) => { if (error instanceof ToolRefusal) forget(); });
+    return made;
+  };
   const open = async (
     input: unknown, signal: AbortSignal, logger: PcTimingLogger,
     accepts: (result: Record<string, unknown>) => boolean = () => true,
   ) => {
     let requested = input;
+    let send: (() => Promise<Record<string, unknown>>) | undefined;
     if (isRecord(input) && input.target === 'app' && typeof input.value === 'string') {
-      const already = repeatedAppOpen(input.value, () => heldWindow(targets.get()).windowId);
-      if (already && 'receipt' in already) return already.receipt;
-      if (already) requested = { target: 'window', value: already.switchTo };
+      const app = input.value;
+      const id = currentConfirmationTurn();
+      const document = id ? turnDocuments.get(id)?.find((entry) => isSameApp(app, entry.app)) : undefined;
+      if (document) {
+        const receipt = await untilAborted(document.made, signal);
+        const held = heldWindow(targets.get()).windowId;
+        if (!held || typeof receipt.windowId !== 'string' || held === receipt.windowId) {
+          return { ...receipt, alreadyOpened: true };
+        }
+        requested = { target: 'window', value: receipt.windowId };
+      } else {
+        const already = repeatedAppOpen(app, () => heldWindow(targets.get()).windowId);
+        if (input.newDocument === true) send = newDocument({ ...input, value: app }, already, signal, logger);
+        else if (already && 'receipt' in already) return already.receipt;
+        else if (already) requested = { target: 'window', value: already.switchTo };
+      }
     }
     const turn = pcTurn.getStore();
-    if (!turn) return openTarget(requested, signal, logger, accepts);
+    if (!turn) return openTarget(requested, signal, logger, accepts, send);
     // This turn names its own target now, so earlier requests no longer say where its input goes.
     delete turn.after;
     let proven: PcWindowUse | undefined;
@@ -671,7 +731,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       verified: new Promise((resolve) => { settle = () => resolve(proven); }),
     };
     try {
-      return await openTarget(requested, signal, logger, accepts);
+      return await openTarget(requested, signal, logger, accepts, send);
     } catch (error) {
       if (error instanceof ToolRefusal) opening.refused = true;
       throw error;
@@ -688,12 +748,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     tools: ([
       {
         name: 'pc_open',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website in the external browser (Chrome, with Dan’s sign-ins, never Edge) with target url (full https address), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. On Windows desktop Chat turns, default web navigation ("go to", "open") uses browser_do in the internal browser; use pc_open target url only when Dan asks for the external browser (Chrome), or from iPhone/web. Use browser_do for work on a website.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website in the external browser (Chrome, with Dan’s sign-ins, never Edge) with target url (full https address), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. On Windows desktop Chat turns, default web navigation ("go to", "open") uses browser_do in the internal browser; use pc_open target url only when Dan asks for the external browser (Chrome), or from iPhone/web. Use browser_do for work on a website. When Dan wants text put into a new, empty document or tab of an app, set newDocument true with target app, also if the app is already opening: the result is that empty document, so do not open another tab before typing.',
         inputSchema: {
           type: 'object',
           properties: {
             target: { type: 'string', enum: ['url', 'app', 'folder', 'file', 'window'] },
             value: { type: 'string', minLength: 1, maxLength: 2048 },
+            newDocument: { type: 'boolean' },
           },
           required: ['target', 'value'],
           allOf: [{
@@ -926,6 +987,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const openedApp = held && 'apps' in held && !held.carried ? held.apps?.[0] : undefined;
           let guarded = guardedPcActBridge(pc, request.log, held, held?.carried ? carriedWindowMoved
             : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved);
+          const inBlankDocument = held?.windowId !== undefined && !held.carried && blankDocuments.has(held.windowId);
           // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
           // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
           let observed = false;
@@ -1023,6 +1085,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               planner,
               ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
               visionDeployment: settings.roles.vision.model,
+              ...(inBlankDocument ? { newDocument: true } : {}),
               ...(options.runRequested ? { runRequested: options.runRequested } : {}),
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
@@ -1537,7 +1600,10 @@ async function runPcOpen(
       if (!input.value.trim() || input.value.length > 128 || hasControlCharacters(input.value)) {
         throw new ToolRefusal('Provide an installed app name between 1 and 128 characters.');
       }
-      command = { name: 'open_app', arguments: { app: input.value.trim() } };
+      command = {
+        name: 'open_app',
+        arguments: { app: input.value.trim(), ...(input.newDocument === true ? { newDocument: true as const } : {}) },
+      };
       return handleAppOpen(await pc.execute(command, signal, logger));
     case 'folder': {
       const relativePath = validateRepoPath(input.value);

@@ -30,16 +30,21 @@ const shortcutHints: Record<string, readonly string[]> = {
   notepad: ['Ctrl+T opens a new blank tab'],
 };
 
-export function commonShortcutsFor(application: string): readonly string[] {
-  return shortcutHints[application.toLowerCase()] ?? [];
+// In a document that was just made these would open a second one and leave the empty one behind.
+const opensAnother = (chord: string): boolean => /^ctrl\+(?:shift\+)?[nt]\b/iu.test(chord);
+
+export function commonShortcutsFor(application: string, newDocument = false): readonly string[] {
+  const hints = shortcutHints[application.toLowerCase()] ?? [];
+  return newDocument ? hints.filter((hint) => !opensAnother(hint)) : hints;
 }
 
 export function keySequencesFor(
   application: string,
   goal: string,
+  newDocument = false,
 ): KeySequence[] {
   const candidates = [...commonKeySequences];
-  for (const hint of commonShortcutsFor(application)) {
+  for (const hint of commonShortcutsFor(application, newDocument)) {
     const sequence = hint.split(' ')[0]!;
     candidates.push([sequence]);
   }
@@ -54,7 +59,7 @@ export function keySequencesFor(
   return uniqueSequences(candidates.filter(sequence => isSafeKeySequence(
     sequence,
     /\b(?:close|quit|exit|shut down)\b/iu.test(goal),
-  )));
+  ) && !(newDocument && sequence.some(opensAnother))));
 }
 
 export function isSafeKeySequence(value: unknown, closeIntent: boolean): value is KeySequence {

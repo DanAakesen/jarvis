@@ -101,6 +101,11 @@ export class FakePc {
   readonly typed: string[] = [];
   /** Ids of commands the backend told the PC to abandon. */
   readonly cancelled: string[] = [];
+  /** How the PC app takes `newDocument`: an older one refuses the argument, `unproven` cannot confirm the new tab. */
+  newDocuments: 'supported' | 'older' | 'unproven' = 'supported';
+  /** Empty documents made for Dan by id, each of which takes one write. */
+  private readonly documents = new Map<string, { application: string; written: boolean }>();
+  private observedId: unknown;
   private readonly windows: string[] = [...running];
   private foreground = 0;
   private nextTab = 104;
@@ -179,7 +184,8 @@ export class FakePc {
   /** A read that names a window is refused once that window is no longer in front. */
   private observed(args: Args): DesktopApp {
     const front = this.front;
-    if (args.windowId !== undefined && args.windowId !== snapshotIdFor('window', front.application)) throw new Refused('not_found');
+    if (args.windowId !== undefined && args.windowId !== snapshotIdFor('window', front.application) &&
+        this.documents.get(args.windowId as string)?.application !== front.application) throw new Refused('not_found');
     return front;
   }
   private bringToFront(application: string): void {
@@ -191,7 +197,7 @@ export class FakePc {
     if (command.startsWith('browser_')) return this.browser(command, args);
     switch (command) {
       case 'open_url': return this.openUrl(asString(args.url));
-      case 'open_app': return this.openApp(asString(args.app));
+      case 'open_app': return this.openApp(args);
       case 'close_app': return this.closeApp(asString(args.app));
       case 'media': return { controlled: true, action: args.action };
       case 'open_folder': {
@@ -206,15 +212,17 @@ export class FakePc {
       }
       case 'active_window': return { title: this.front.title, windowId: snapshotIdFor('window', this.front.application) };
       case 'focus_window': {
+        const document = this.documents.get(args.windowId as string);
         const match = this.windows.find((application) => args.windowId === undefined
           ? this.app(application).title === asString(args.title)
-          : snapshotIdFor('window', application) === args.windowId);
+          : snapshotIdFor('window', application) === args.windowId || document?.application === application);
         if (!match) throw new Refused('not_found');
         this.bringToFront(match);
-        return { activated: true, windowId: snapshotIdFor('window', match) };
+        return { activated: true, windowId: document ? args.windowId : snapshotIdFor('window', match) };
       }
       case 'uia_snapshot': {
         const front = this.observed(args);
+        this.observedId = args.windowId;
         return {
           snapshotId: snapshotIdFor('uia', front.application), application: front.application,
           elements: front.controls.map(([role, name], index) => ({ index, role, name })),
@@ -233,15 +241,21 @@ export class FakePc {
     }
   }
 
-  private openApp(wanted: string): Result {
-    const key = normalize(wanted);
+  private openApp(args: Args): Result {
+    const blank = args.newDocument;
+    if (blank !== undefined && (this.newDocuments === 'older' || typeof blank !== 'boolean')) throw new Refused('not_allowed');
+    const key = normalize(asString(args.app));
     const exact = installed.filter((entry) => normalize(entry.display) === key || entry.application === key);
     const candidates = exact.length > 0 ? exact : installed.filter((entry) => normalize(entry.display).includes(key));
     if (candidates.length === 0) throw new Refused('not_found');
     if (candidates.length > 1) return { opened: false, candidates: candidates.map((entry) => entry.display) };
     const app = candidates[0]!;
     this.bringToFront(app.application);
-    return { opened: true, app: app.display, windowId: snapshotIdFor('window', app.application) };
+    if (blank !== true) return { opened: true, app: app.display, windowId: snapshotIdFor('window', app.application) };
+    if (this.newDocuments === 'unproven') return { opened: true, app: app.display, foreground: false };
+    const windowId = snapshotIdFor('window', `${app.application}:document:${this.documents.size}`);
+    this.documents.set(windowId, { application: app.application, written: false });
+    return { opened: true, app: app.display, windowId };
   }
 
   private closeApp(wanted: string): Result {
@@ -257,6 +271,11 @@ export class FakePc {
     const front = this.front;
     if (args.snapshotId !== snapshotIdFor('uia', front.application)) throw new Refused('stale');
     const action = asString(args.action);
+    const document = this.documents.get(this.observedId as string);
+    if (document && action !== 'click') {
+      if (document.written) throw new Refused('stale');
+      document.written = true;
+    }
     if (action === 'keys' || action === 'type_focused') {
       if (action === 'type_focused') this.typed.push(asString(args.text));
       return { acted: true, action };
