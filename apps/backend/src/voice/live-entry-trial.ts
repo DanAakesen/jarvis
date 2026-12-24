@@ -510,7 +510,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       else {
         const heard = wordsIn(call.epoch).read(delegationId, call.tool === VOICE_TOOL_ASK_JARVIS);
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
-        if (heard.status === 'uncorrelated' || heard.status === 'taken') return { kind: heard.status };
+        if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
+        if (heard.status === 'taken') return { kind: 'taken', by: heard.by };
         words = await storeSpoken(call.epoch, delegationId, heard.text);
       }
       // Where Dan was as his words arrived, as the host verified it (`windowsOrigin` getter; a revoked tab grant is gone); none when it

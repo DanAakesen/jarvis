@@ -52,8 +52,8 @@ export type LiveSpokenWordsRead =
   | { readonly status: 'words'; readonly text: string }
   /** A transcript exists but none of it is attributable to this delegation. */
   | { readonly status: 'uncorrelated' }
-  /** All of it was already passed on with another delegation. */
-  | { readonly status: 'taken' }
+  /** All of it was already passed on with another delegation; `by` names those that got it. */
+  | { readonly status: 'taken'; readonly by: readonly string[] }
   /** This session has produced no input transcript at all. */
   | { readonly status: 'no_transcript' };
 
@@ -221,7 +221,10 @@ export function createLiveSpokenWords(): LiveSpokenWords {
       const spoken = input.filter(fragment => fragment.start >= span.from && fragment.start < until);
       const unused = spoken.filter(fragment => !passedElsewhere(fragment, delegationId));
       const text = unused.map(fragment => fragment.text).join('').trim();
-      if (text.length === 0) return { status: unused.length < spoken.length ? 'taken' : 'uncorrelated' };
+      if (text.length === 0) {
+        if (unused.length === spoken.length) return { status: 'uncorrelated' };
+        return { status: 'taken', by: [...new Set(spoken.filter(fragment => passedElsewhere(fragment, delegationId)).map(fragment => passedOn.get(fragment)!))] };
+      }
       for (const fragment of unused) passedOn.set(fragment, delegationId);
       return { status: 'words', text };
     },

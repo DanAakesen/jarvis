@@ -7176,6 +7176,40 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       .toEqual(asked.map(text => `Dan: ${text}`));
   });
 
+  // The mail's handoff and call arrive before anything of Jarvis's, so that one run is given both requests and the calendar's own
+  // call finds its words taken.
+  it.each([
+    ['is still running', { earlierStatus: 'pending', outcomeUnknown: true }],
+    ['succeeds', { earlierStatus: 'completed' }],
+    ['fails', { earlierStatus: 'failed', outcomeUnknown: true }],
+    ['is stopped', { earlierStatus: 'stopped', outcomeUnknown: true }],
+  ] as const)('says what became of the run that took an overtaken request\'s words when it %s, and runs them no more', async (how, became) => {
+    const { service, provider, device, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const output = (call: string) => service.received(sessionId)
+      .map(frame => frame.item as { type?: string; call_id?: string; output?: string } | undefined)
+      .find(item => item?.type === 'function_call_output' && item.call_id === call)?.output;
+    live.dan('Check my calendar.', 1_000);
+    live.dan(' Check my mail.', 4_000);
+    live.handoff(2, 4_850);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 1, 'the combined turn');
+    expect(provider.runs[0]!.text).toBe('Check my calendar. Check my mail.');
+    if (how === 'succeeds') provider.runs[0]!.finish('Two meetings, no new mail.');
+    if (how === 'fails') provider.runs[0]!.fail(new Error('provider unavailable'));
+    if (how === 'is stopped') await device.control('jarvis.live.stop', { target: { kind: 'work', delegationId: 'delegation-2' } });
+    if (how !== 'is still running') await until(() => output('call-2') !== undefined, 'the first answer');
+
+    live.handoff(1, 1_900);
+    live.toolCall(1);
+    await until(() => output('call-1') !== undefined, 'the overtaken call\'s answer');
+    const answer = JSON.parse(output('call-1')!) as Record<string, unknown>;
+    expect(answer).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true, ...became });
+    expect(answer.outcomeUnknown).toBe('outcomeUnknown' in became ? true : undefined);
+    await quiet(200);
+    expect(provider.runs).toHaveLength(1);
+  });
+
   // Jarvis speaks on through the pause inside his sentence, so part of its speech has none of his words over it.
   it.each(['before', 'after'])('keeps a sentence Jarvis spoke over whole when Jarvis is transcribed %s it', async when => {
     const { service, store, provider, sessionId } = await startTrialCall();
@@ -9239,7 +9273,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(text('d4')).toEqual({ status: 'words', text: 'Open it again' });
       delegate('d5', 21_500);
       expect(text('d4')).toEqual({ status: 'words', text: 'Open it again' });
-      expect(text('d5')).toEqual({ status: 'taken' });
+      expect(text('d5')).toEqual({ status: 'taken', by: ['d4'] });
     });
 
     it.each(['not yet seen', 'control_windows'])('known limit (#2755): a handoff whose tool call is %s still cuts it', name => {
@@ -9397,7 +9431,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       delegate('ask', 2_200);
       expect(words.read('ask')).toEqual({ status: 'words', text: 'Do not delete the desk photo.' });
       expect(words.read('ask')).toEqual({ status: 'words', text: 'Do not delete the desk photo.' });
-      expect(words.read('first')).toEqual({ status: 'taken' });
+      expect(words.read('first')).toEqual({ status: 'taken', by: ['ask'] });
       delegate('again', 3_500);
       expect(words.read('again')).toEqual({ status: 'uncorrelated' });
     });
@@ -9410,7 +9444,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       delegate('ask', 1_400);
       expect(words.read('ask')).toEqual({ status: 'words', text: 'What is on my desk?' });
       call('looked', 'ask_jarvis');
-      expect(words.read('looked')).toEqual({ status: 'taken' });
+      expect(words.read('looked')).toEqual({ status: 'taken', by: ['ask'] });
     });
 
     it('never gives an ask the words from before a report when none of its own have arrived', () => {
@@ -9438,7 +9472,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.readOn('d1')).toBe('Open Notepad and type hello.');
     expect(words.readOn('d1')).toBeUndefined();
     delegate('d2', 1_400);
-    expect(words.read('d2')).toEqual({ status: 'taken' });
+    expect(words.read('d2')).toEqual({ status: 'taken', by: ['d1'] });
     say('And save it', 3_000);
     delegate('d3', 3_600);
     say(' please.', 3_700);
