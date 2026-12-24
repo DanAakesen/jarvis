@@ -1,5 +1,6 @@
 import sql from 'mssql';
 import { databaseReadRequest } from '../../database/wake-retry.js';
+import { sourceActivityIdentifier } from '../health/workout-type.js';
 import {
   addDays, bodyContextDays, bodyFatMetric, leanMassMetric, muscleMassMetrics, progressMetricNames, weightMetrics,
   type ProgressEntryRow, type ProgressLiftRow, type ProgressMetricRow, type ProgressRows, type ProgressWorkoutRow,
@@ -23,18 +24,13 @@ SELECT CONVERT(char(10), meal_date, 23) AS day, energy_kcal, protein_grams, dele
   FROM daily.nutrition_meals
   WHERE owner_object_id=@owner AND deleted_at IS NULL AND (meal_date BETWEEN @from AND @to OR meal_date=@today);
 SELECT id, workout_type, activity_identifier, CONVERT(char(10), workout_date, 23) AS day, start_at, end_at,
-    duration_seconds, active_energy_value, active_energy_unit
+    duration_seconds, active_energy_value, active_energy_unit, JSON_QUERY(detail_json, '$.originalIdentity') AS original_identity
   FROM daily.health_workouts WHERE owner_object_id=@owner AND workout_date BETWEEN @wideFrom AND @wideTo;
 SELECT w.id, w.session_type, w.title, w.started_at, w.gym_day AS day, w.duration_minutes,
-    (SELECT STRING_AGG(mg.muscle_group, ',') FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id=w.id) AS muscle_groups_csv,
-    (SELECT l.apple_workout_id FROM daily.workout_links l WHERE l.workout_id=w.id AND l.owner_object_id=w.owner_object_id) AS apple_workout_id
+    (SELECT STRING_AGG(mg.muscle_group, ',') FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id=w.id) AS muscle_groups_csv
   FROM daily.workout_entries w
   WHERE w.owner_object_id=@owner AND w.deleted_at IS NULL
-    AND (w.gym_day BETWEEN CONVERT(char(10), @wideFrom, 23) AND CONVERT(char(10), @wideTo, 23)
-      -- A log just outside the window still claims its Watch workout inside it.
-      OR EXISTS (SELECT 1 FROM daily.workout_links l JOIN daily.health_workouts h
-          ON h.owner_object_id=l.owner_object_id AND h.id=l.apple_workout_id
-        WHERE l.workout_id=w.id AND l.owner_object_id=w.owner_object_id AND h.workout_date BETWEEN @wideFrom AND @wideTo));
+    AND w.gym_day BETWEEN CONVERT(char(10), @wideFrom, 23) AND CONVERT(char(10), @wideTo, 23);
 SELECT exercise_name, exercise_key, weight_kg, reps, sets, performed_at, workout_id, gym_day
   FROM daily.lift_entries
   WHERE owner_object_id=@owner AND deleted_at IS NULL
@@ -61,9 +57,10 @@ export async function readProgressRows(pool: sql.ConnectionPool, owner: string,
     const result = await request.query(command);
     signal.throwIfAborted();
     const [metrics, sleep, meals, workouts, entries, lifts] = result.recordsets as unknown as [
-      ProgressMetricRow[], ProgressRows['sleep'], ProgressRows['meals'], ProgressWorkoutRow[],
+      ProgressMetricRow[], ProgressRows['sleep'], ProgressRows['meals'], (ProgressWorkoutRow & { original_identity?: string | null })[],
       ProgressEntryRow[], ProgressLiftRow[],
     ];
-    return { metrics, sleep, meals, workouts, entries, lifts };
+    return { metrics, sleep, meals, entries, lifts, workouts: workouts.map(({ original_identity, ...row }) =>
+      ({ ...row, activity_identifier: sourceActivityIdentifier(row.activity_identifier, original_identity) })) };
   } finally { signal.removeEventListener('abort', cancel); }
 }

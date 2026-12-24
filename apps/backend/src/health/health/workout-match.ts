@@ -43,21 +43,3 @@ export function matchWorkouts<S extends MatchableWorkout, L extends MatchableWor
   }
   return matches;
 }
-
-/**
- * Pair by the owner's links first. Neither side of a link is then matched by time, so a linked log whose
- * Watch workout is absent stays alone. The time matches are recalculated on every read and never stored.
- */
-export function pairWorkouts<S extends MatchableWorkout & { readonly id: string }, L extends MatchableWorkout>(
-  synced: readonly S[], logged: readonly L[], linkedId: (item: L) => string | null | undefined,
-): Map<S, L> {
-  const byId = new Map(synced.map(item => [item.id, item]));
-  const pairs = new Map<S, L>();
-  for (const item of logged) {
-    const id = linkedId(item);
-    const pair = id ? byId.get(id) : undefined;
-    if (pair) pairs.set(pair, item);
-  }
-  const rest = matchWorkouts(synced.filter(item => !pairs.has(item)), logged.filter(item => !linkedId(item)));
-  return new Map([...pairs, ...rest]);
-}

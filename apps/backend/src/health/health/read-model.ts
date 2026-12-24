@@ -10,9 +10,10 @@ import {
   classifyManualWorkout,
   classifySyncedWorkout,
   normalizeAppleWorkoutType,
+  sourceActivityIdentifier,
   type CountedWorkoutCategory,
 } from './workout-type.js';
-import { pairWorkouts } from './workout-match.js';
+import { matchWorkouts } from './workout-match.js';
 import type { MealLogRange } from '../routes/meal-log.js';
 
 type HistoryKind = 'metrics' | 'sleep' | 'workouts';
@@ -80,13 +81,12 @@ function withoutReadColumns(row: Record<string, unknown>) {
 
 interface HistoricalWorkout {
   id: string;
-  /** The Watch workout the owner linked to a logged session. */
-  linkedId?: string | null;
   manual: boolean;
   day: string;
   started: Date | null;
   kind: string | null;
   activityIdentifier?: string | null;
+  originalIdentity?: string | null;
   title?: string | null;
   activeKcal: number | null;
 }
@@ -99,8 +99,8 @@ interface ClassifiedWorkout {
 }
 
 /**
- * Count each synced gym/run workout once. The owner's links pair first; the remaining synced workouts
- * match the nearest compatible unlinked manual log within two hours.
+ * Count each synced gym/run workout once; a manual run log matches the nearest synced run within two hours.
+ * Muscle logs are never workouts, so they add no session, day or energy.
  */
 export function monthlyTraining(rows: HistoricalWorkout[]) {
   const months = new Map<string, { days: Set<string>; total: number; kcal: number; measured: number }>();
@@ -109,7 +109,7 @@ export function monthlyTraining(rows: HistoricalWorkout[]) {
     row,
     category: row.manual
       ? classifyManualWorkout({ sessionType: row.kind, title: row.title })
-      : classifySyncedWorkout(row.kind, row.activityIdentifier),
+      : classifySyncedWorkout(row.kind, sourceActivityIdentifier(row.activityIdentifier ?? null, row.originalIdentity)),
     startedMs: row.started?.getTime() ?? null,
   }));
   function count(day: string, activeKcal: number | null) {
@@ -124,12 +124,11 @@ export function monthlyTraining(rows: HistoricalWorkout[]) {
     months.set(key, month);
   }
   const synced = classified.filter(item => !item.row.manual);
-  const logged = classified.filter(item => item.row.manual);
-  const pairs = pairWorkouts(synced, logged, item => item.row.linkedId);
+  const logged = classified.filter(item => item.row.manual && item.category !== 'gym');
+  const pairs = matchWorkouts(synced, logged);
   const used = new Set(pairs.values());
   for (const item of synced) {
-    const log = pairs.get(item);
-    if (item.category ?? log?.category) count(log?.row.day ?? item.row.day, item.row.activeKcal);
+    if (item.category) count(pairs.get(item)?.row.day ?? item.row.day, item.row.activeKcal);
   }
   for (const item of logged) {
     if (item.category && !used.has(item)) count(item.row.day, item.row.activeKcal);
@@ -196,15 +195,16 @@ export class HealthReadModel {
         return { ranges: result.recordset };
       }
       if (kind === 'training') {
-        const result = await healthSqlQuery<HistoricalWorkout>(request, `SELECT manual, CONVERT(char(10),day,126) AS day, started, kind, activityIdentifier, title, activeKcal, row_id AS id, linkedId
+        const result = await healthSqlQuery<HistoricalWorkout>(request, `SELECT manual, CONVERT(char(10),day,126) AS day, started, kind, activityIdentifier, originalIdentity, title, activeKcal, row_id AS id
           FROM (
             SELECT CAST(0 AS bit) AS manual, workout_date AS day,
                    CONVERT(datetime2, SWITCHOFFSET(TRY_CONVERT(datetimeoffset,start_at), '+00:00')) AS started,
-                   workout_type AS kind, activity_identifier AS activityIdentifier, CAST(NULL AS nvarchar(80)) AS title, id AS row_id,
+                   workout_type AS kind, activity_identifier AS activityIdentifier,
+                   JSON_QUERY(detail_json, '$.originalIdentity') AS originalIdentity, CAST(NULL AS nvarchar(80)) AS title, id AS row_id,
                    CASE LOWER(active_energy_unit)
                      WHEN 'kcal' THEN active_energy_value WHEN 'kilocalories' THEN active_energy_value
                      WHEN 'kj' THEN active_energy_value / 4.184 WHEN 'j' THEN active_energy_value / 4184.0
-                   END AS activeKcal, CAST(NULL AS nvarchar(256)) AS linkedId
+                   END AS activeKcal
               FROM daily.health_workouts WHERE owner_object_id=@owner
             UNION ALL
             SELECT CAST(1 AS bit), CONVERT(date,w.gym_day), w.started_at,
@@ -213,9 +213,8 @@ export class HealthReadModel {
                      WHEN EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id AND mg.muscle_group = 'Cardio') THEN 'cardio'
                      ELSE w.session_type
                    END,
-                   CAST(NULL AS nvarchar(256)), w.title,
-                   CONVERT(nvarchar(36),w.id), NULL,
-                   (SELECT l.apple_workout_id FROM daily.workout_links l WHERE l.workout_id=w.id AND l.owner_object_id=w.owner_object_id)
+                   CAST(NULL AS nvarchar(256)), CAST(NULL AS nvarchar(max)), w.title,
+                   CONVERT(nvarchar(36),w.id), NULL
               FROM daily.workout_entries w WHERE w.owner_object_id=@owner AND w.deleted_at IS NULL
           ) workouts WHERE day<=CONVERT(date,SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Romance Standard Time')
           ORDER BY day,row_id;`, bounded);
@@ -298,7 +297,8 @@ export class HealthReadModel {
         .input('metricAlias', sql.NVarChar(256), alias);
       // Lists omit unbounded JSON detail; exact workout detail has a separate bounded read below.
       const metadata = kind === 'metrics' ? `,${metricFieldsSql}`
-        : kind === 'sleep' ? `,${sourceColumns('source_json', '$')}` : '';
+        : kind === 'sleep' ? `,${sourceColumns('source_json', '$')}`
+          : `,JSON_QUERY(detail_json,'$.originalIdentity') AS read_original_identity`;
       const rows = (await healthSqlQuery(request, `SELECT TOP(@limit) ${Object.keys(definition.fields).filter(k => !k.endsWith('_json')).map(k => `[${k}]`).join(',')},ingestion_id,updated_at${metadata} FROM daily.[${definition.table}]
         WHERE owner_object_id=@owner AND [${dateColumn}] BETWEEN @start AND @end
           AND ${kind === 'metrics' ? `(@metric IS NULL OR [metric_name] COLLATE Latin1_General_100_BIN2=@metric COLLATE Latin1_General_100_BIN2
@@ -313,7 +313,9 @@ export class HealthReadModel {
         ? { ...withoutReadColumns(row), fields: fields(row) }
         : kind === 'sleep'
           ? { ...withoutReadColumns(row), ...sourceNames(row) }
-          : { ...row, workout_type: normalizeAppleWorkoutType(row.workout_type) });
+          : { ...withoutReadColumns(row), workout_type: normalizeAppleWorkoutType(row.workout_type),
+            activity_identifier: sourceActivityIdentifier(
+              typeof row.activity_identifier === 'string' ? row.activity_identifier : null, row.read_original_identity) });
       const last = items.at(-1);
       return { items, truncated, next: truncated && last ? { date: dateKey(last[dateColumn]), key: kind === 'sleep' ? dateKey(last[keyColumn]) : String(last[keyColumn]) } : null };
     });

@@ -1362,9 +1362,8 @@ describe('windows-app-decision-adapter', () => {
       expect(trainingDataRes.outcome.kind).toBe('show_data_applied');
       if (trainingDataRes.outcome.kind === 'show_data_applied') {
         expect(trainingDataRes.outcome.intent).toBe('data');
-        expect(trainingDataRes.outcome.answer).toContain('2 Chest manual training sessions');
+        expect(trainingDataRes.outcome.answer).toContain('Chest trained on 2 days');
         expect(trainingDataRes.outcome.answer).toContain('2026-03-22, 2026-03-26');
-        expect(trainingDataRes.outcome.answer).toContain('total 105 min');
       }
       expect(trainingDataHarness.toolCalls).toHaveLength(1);
       expect(trainingDataHarness.toolCalls[0]?.name).toBe('gym_sessions');

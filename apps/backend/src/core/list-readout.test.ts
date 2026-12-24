@@ -364,14 +364,14 @@ describe('the list readouts the real tools declare', () => {
     for (const said of [prDiffReadout(diff, {}, 'en'), prReviewsReadout(reviews, {}, 'en')]) expect(said).not.toMatch(/SECRET/u);
   });
 
-  it('tells workouts and lifts by name and day, and a lift list the phone notes could not complete as incomplete', () => {
+  it('tells training log entries and lifts by name and day, and a lift list the phone notes could not complete as incomplete', () => {
     const sessions = { items: [
       { title: null, muscleGroups: ['Chest', 'Triceps'], startedAt: '2026-12-20T23:30:00.000Z', note: 'NOTE-SECRET' },
       { title: 'Football', muscleGroups: [], startedAt: '2026-12-19T16:30:00.000Z' },
     ], hasMore: false };
     // 23:30 UTC is already the next morning in Copenhagen.
-    expect(gymSessionsReadout(sessions, {}, 'en')).toBe('I found 2 workouts. Chest + triceps, Monday 21 December. Football, Saturday 19 December.');
-    expect(gymSessionsReadout(sessions, {}, 'da')).toBe('Jeg fandt 2 træninger. Bryst + triceps, mandag den 21. december. Football, lørdag den 19. december.');
+    expect(gymSessionsReadout(sessions, {}, 'en')).toBe('I found 2 training log entries. Chest + triceps, Monday 21 December. Football, Saturday 19 December.');
+    expect(gymSessionsReadout(sessions, {}, 'da')).toBe('Jeg fandt 2 træningsregistreringer. Bryst + triceps, mandag den 21. december. Football, lørdag den 19. december.');
     expect(gymSessionsReadout(sessions, {}, 'en')).not.toMatch(/SECRET/u);
     const lift = { exerciseName: 'Bench press', weightKg: 80, reps: 5, sets: 3, performedAt: '2026-12-19T16:50:00.000Z' };
     expect(gymLiftsReadout({ items: [lift], next: null, phoneLogs: { items: [{ exerciseName: 'Squat', weightKg: 100, reps: 3, sets: 1, localDateTime: '2026-11-02T07:00' }] } }, {}, 'en'))

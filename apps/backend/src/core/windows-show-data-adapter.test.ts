@@ -1225,9 +1225,8 @@ describe('Windows show-data server-only adapter (#2563)', () => {
     expect(trainingSpy).toHaveBeenCalledTimes(1);
     expect(trainingHarness.sent).toHaveLength(1);
     expect(trainingResult.receipt).toMatchObject({ applied: true, topic: 'training', period: 'week' });
-    expect(trainingResult.answer).toContain('1 Chest manual training session');
+    expect(trainingResult.answer).toContain('Chest trained on 1 day');
     expect(trainingResult.answer).toContain('2026-04-18');
-    expect(trainingResult.answer).toContain('total 55 min');
     const trainingWire = (trainingHarness.sent[0]!.data as { command: Record<string, unknown> }).command;
     expect(trainingWire).toEqual({
       commandId: 'cmd-train-muscle',

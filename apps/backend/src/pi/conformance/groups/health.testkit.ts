@@ -127,7 +127,7 @@ export function composeHealthModule(context: Parameters<GroupFactory>[0], health
     // Session matching has its own tests; the summary only needs the sessions to count.
     progress: { readWithReadableGoals: async () => ({ training: { current: { sessions: [
       { date: shiftDay(day, -1), category: 'run' }, { date: shiftDay(day, -3), category: 'gym' },
-    ] } } }) } as never,
+    ], muscleDays: [] } } }) } as never,
     foodLookup,
     ...(healthTextModel ? { healthTextModel } : {}),
   };

@@ -4,7 +4,9 @@ import {
   appleWorkoutGroup,
   classifyManualWorkout,
   classifySyncedWorkout,
+  isUnverifiedStrength,
   normalizeAppleWorkoutType,
+  sourceActivityIdentifier,
 } from './workout-type.js';
 
 describe('all-time training', () => {
@@ -15,16 +17,16 @@ describe('all-time training', () => {
     kind: string | null,
     manual = false,
     activeKcal: number | null = null,
-    extra: { id?: string; linkedId?: string; activityIdentifier?: string | null; title?: string | null } = {},
+    extra: { id?: string; activityIdentifier?: string | null; title?: string | null } = {},
   ) => ({ id: `row-${++rows}`, day, started: new Date(`${day}T${hour.length === 5 ? `${hour}:00` : hour}Z`), kind, manual, activeKcal, ...extra });
 
-  it('counts only gym and run workouts and deduplicates a manual + synced session within two hours', () => {
+  it('counts synced Traditional Strength Training and runs, never muscle logs', () => {
     expect(monthlyTraining([
       // Walk-only day must not count as a workout or workout day
       workout('2026-10-30', '08:00', 'Outdoor Walk'),
-      // Manual-only gym split counts
+      // A muscle log alone is not a workout
       workout('2026-10-31', '09:00', 'legs_core', true),
-      // Walk + manual gym + synced strength (just inside 2h) + synced run => 1 day, 2 workouts
+      // Walk + muscle log + synced strength + synced run => 1 day, 2 workouts
       workout('2026-11-01', '08:00', 'HKWorkoutActivityType(rawValue: 52)', false, 180),
       workout('2026-11-01', '10:00:00', 'strength', true),
       workout('2026-11-01', '11:59:59', 'HKWorkoutActivityType(rawValue: 50)', false, 320),
@@ -33,12 +35,11 @@ describe('all-time training', () => {
       workout('2026-11-02', '10:00:00', 'cardio', true, null, { title: 'Morning run' }),
       workout('2026-11-02', '12:00:00', 'Treadmill Run', false, 400),
     ])).toEqual([
-      { month: '2026-10', days: 1, total: 1, activeKcal: null, measuredWorkouts: 0 },
       { month: '2026-11', days: 2, total: 4, activeKcal: 1130, measuredWorkouts: 3 },
     ]);
   });
 
-  it('matches each compatible manual entry at most once and excludes non-gym/non-run activities', () => {
+  it('matches manual runs once and excludes functional strength and non-gym/non-run activities', () => {
     expect(monthlyTraining([
       workout('2026-11-02', '09:00', 'strength', true),
       workout('2026-11-02', '09:15', 'Traditional Strength Training', false, 200),
@@ -60,46 +61,22 @@ describe('all-time training', () => {
       workout('2026-11-04', '07:00', 'cardio', true, null, { title: 'Morning run' }),
       workout('2026-11-04', '07:10', 'HKWorkoutActivityType(rawValue: 37)', false, 450),
     ])).toEqual([
-      { month: '2026-11', days: 2, total: 3, activeKcal: 750, measuredWorkouts: 3 },
+      { month: '2026-11', days: 2, total: 2, activeKcal: 650, measuredWorkouts: 2 },
     ]);
   });
 
-  it('counts a link beyond the time window or with an uncounted side once, with the Watch energy', () => {
+  it('counts zero, one or two same-day gym workouts, whatever the muscle logs beside them', () => {
     expect(monthlyTraining([
-      // Linked across midnight and far apart: one session on the logged day
-      workout('2026-11-02', '05:00', 'strength', true, null, { linkedId: 'late' }),
-      workout('2026-11-03', '00:30', 'Traditional Strength Training', false, 320, { id: 'late' }),
-      // HIIT is not counted on its own, but the linked gym log is
-      workout('2026-11-04', '08:00', 'High Intensity Interval Training', false, 310, { id: 'hiit' }),
-      workout('2026-11-04', '17:00', 'strength', true, null, { linkedId: 'hiit' }),
-      // A counted Watch run linked to an uncounted manual log is still one run
-      workout('2026-11-05', '08:00', 'Outdoor Run', false, 450, { id: 'run' }),
-      workout('2026-11-05', '08:00', 'cardio', true, null, { linkedId: 'run' }),
-    ])).toEqual([
-      { month: '2026-11', days: 3, total: 3, activeKcal: 1080, measuredWorkouts: 3 },
-    ]);
-  });
-
-  it('keeps both linked records out of time matching and restores it on unlink', () => {
-    const day = (linked: boolean) => monthlyTraining([
-      workout('2026-11-09', '10:00', 'strength', true, null, linked ? { linkedId: 'evening' } : {}),
-      workout('2026-11-09', '10:05', 'Traditional Strength Training', false, 200, { id: 'morning' }),
-      workout('2026-11-09', '18:00', 'Traditional Strength Training', false, 300, { id: 'evening' }),
-    ]);
-    // Unlinked, as history is today: the log and the morning Watch workout count once
-    expect(day(false)).toMatchObject([{ total: 2, activeKcal: 500 }]);
-    // Linked to the evening workout: the morning one is no longer matched with that log
-    expect(day(true)).toMatchObject([{ total: 2, activeKcal: 500, measuredWorkouts: 2 }]);
-    // A second, unlinked log still matches the remaining Watch workout
-    expect(monthlyTraining([
-      workout('2026-11-10', '10:00', 'strength', true, null, { linkedId: 'a' }),
-      workout('2026-11-10', '10:02', 'Traditional Strength Training', false, 200, { id: 'a' }),
-      workout('2026-11-10', '10:30', 'strength', true),
-      workout('2026-11-10', '10:35', 'Traditional Strength Training', false, 100, { id: 'b' }),
-      // The linked Watch workout has not synced: its log never claims another one
-      workout('2026-11-11', '10:00', 'strength', true, null, { linkedId: 'not-synced' }),
-      workout('2026-11-11', '10:05', 'Traditional Strength Training', false, 150),
-    ])).toEqual([{ month: '2026-11', days: 2, total: 4, activeKcal: 450, measuredWorkouts: 3 }]);
+      workout('2026-11-02', '09:00', 'strength', true),
+      workout('2026-11-03', '06:00', 'strength', true),
+      workout('2026-11-03', '19:00', 'Traditional Strength Training', false, 200),
+      workout('2026-11-04', '06:00', 'Traditional Strength Training', false, 100),
+      workout('2026-11-04', '12:00', 'strength', true),
+      workout('2026-11-04', '12:05', 'strength', true),
+      workout('2026-11-04', '19:00', 'HKWorkoutActivityType(rawValue: 50)', false, 300),
+      workout('2026-11-05', '10:00', 'strength', true),
+      workout('2026-11-05', '10:00', 'HKWorkoutActivityType(rawValue: 20)', false, 150),
+    ])).toEqual([{ month: '2026-11', days: 2, total: 3, activeKcal: 600, measuredWorkouts: 3 }]);
   });
 });
 
@@ -126,33 +103,41 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     expect(normalizeAppleWorkoutType(null)).toBeNull();
   });
 
-  it('classifies only gym strength sessions and actual runs as counted synced workouts', () => {
+  it('counts only Apple Traditional Strength Training and actual runs as counted synced workouts', () => {
     for (const gymType of [
       'Traditional Strength Training',
       'traditional_strength_training',
-      'Functional Strength Training',
+      'TraditionalStrengthTraining',
+      'traditional_strenght_training',
+      'HKWorkoutActivityTypeTraditionalStrengthTraining',
       'HKWorkoutActivityType(rawValue: 50)',
-      'HKWorkoutActivityType.init(rawValue: 20)',
+      'HKWorkoutActivityType.init(rawValue: 50)',
+      'healthkit_50',
       '50',
-      20,
-      'Strenght Training',
-      'WeightTraining',
-      'Gym',
-      'chest',
-      'back',
-      'arms',
-      'legs',
-      'chesttricepscore',
-      'backbicepscore',
-      'armsshoulders',
-      'legscore',
-      'chest_triceps_core',
-      'back_biceps_core',
-      'arms_shoulders',
-      'legs_core',
+      50,
     ]) {
       expect(classifySyncedWorkout(gymType)).toBe('gym');
+      expect(isUnverifiedStrength(gymType)).toBe(false);
     }
+    // Generic labels and guessed titles name no Apple activity, so alone they are flagged or ignored, never counted.
+    for (const generic of [
+      'gym', 'Gym', 'strength', 'Strength', 'strength_training', 'Strength Training', 'Strenght Training',
+      'WeightTraining', 'Weight Training', 'weightlifting', 'Gym Workout', 'gym_session',
+    ]) {
+      expect(classifySyncedWorkout(generic)).toBeNull();
+      expect(isUnverifiedStrength(generic)).toBe(true);
+      expect(classifySyncedWorkout('Other', generic)).toBeNull();
+      expect(isUnverifiedStrength('Other', generic)).toBe(true);
+      expect(classifySyncedWorkout(generic, 'HKWorkoutActivityTypeTraditionalStrengthTraining')).toBe('gym');
+      expect(classifySyncedWorkout(generic, '50')).toBe('gym');
+      expect(classifySyncedWorkout(generic, 'HKWorkoutActivityType(rawValue: 20)')).toBeNull();
+      expect(isUnverifiedStrength(generic, 'HKWorkoutActivityType(rawValue: 20)')).toBe(false);
+    }
+    for (const title of ['Leg day', 'Morning gym', 'Upper body strength', 'Styrketræning']) {
+      expect(classifySyncedWorkout(title)).toBeNull();
+    }
+    expect(normalizeAppleWorkoutType('Gym')).toBe('gym');
+    expect(normalizeAppleWorkoutType('WeightTraining')).toBe('weight_training');
     for (const runType of [
       'Running',
       'runs',
@@ -169,7 +154,7 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     }
     // Fallback to activityIdentifier only for missing/unknown/ambiguous types
     expect(classifySyncedWorkout('Other', 'HKWorkoutActivityType(rawValue: 50)')).toBe('gym');
-    expect(classifySyncedWorkout('Other', 'chesttricepscore')).toBe('gym');
+    expect(classifySyncedWorkout('Other', 'HKWorkoutActivityType(rawValue: 20)')).toBeNull();
     expect(classifySyncedWorkout(null, '37')).toBe('run');
     expect(classifySyncedWorkout('Other', 'runs')).toBe('run');
     expect(classifySyncedWorkout('Treadmill', 'HKWorkoutActivityType(rawValue: 37)')).toBe('run');
@@ -186,6 +171,12 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     expect(classifySyncedWorkout('Boxing', '50')).toBeNull();
 
     for (const excluded of [
+      'Functional Strength Training',
+      'HKWorkoutActivityType.init(rawValue: 20)',
+      20,
+      'chest',
+      'chest_triceps_core',
+      'legscore',
       'Walking',
       'Outdoor Walk',
       'Treadmill',
@@ -219,8 +210,7 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     }
 
     expect(appleWorkoutGroup('Traditional Strength Training')).toBe('strength');
-    expect(appleWorkoutGroup('chest')).toBe('strength');
-    expect(appleWorkoutGroup('chesttricepscore')).toBe('strength');
+    expect(appleWorkoutGroup('Functional Strength Training')).toBe('other');
     expect(appleWorkoutGroup('Outdoor Run')).toBe('cardio');
     expect(appleWorkoutGroup('runs')).toBe('cardio');
     expect(appleWorkoutGroup('High Intensity Interval Training')).toBe('other');
@@ -281,5 +271,27 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Core training' })).toBeNull();
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Football' })).toBeNull();
     expect(classifyManualWorkout({ sessionType: 'other', title: null })).toBeNull();
+    // A generic label typed into the muscle log is still a muscle log.
+    for (const sessionType of ['strength', 'gym', 'strength_training', 'weightlifting', 'Gym Workout']) {
+      expect(classifyManualWorkout({ sessionType })).toBe('gym');
+    }
+  });
+});
+
+describe('source identity kept before normalisation', () => {
+  it('recovers only an explicit Traditional Strength Training identity sent in another field', () => {
+    for (const original of [
+      { activityType: 50 },
+      { activityType: 'HKWorkoutActivityType(rawValue: 50)' },
+      JSON.stringify({ workoutType: 'Traditional Strength Training' }),
+    ]) {
+      expect(classifySyncedWorkout('Gym', sourceActivityIdentifier(null, original))).toBe('gym');
+    }
+    for (const original of [null, '', 'not json', {}, { activityType: 'Strength Training' }, { activityType: 20 }, { name: 'Gym' }]) {
+      expect(sourceActivityIdentifier(null, original)).toBeNull();
+      expect(sourceActivityIdentifier('source-id', original)).toBe('source-id');
+    }
+    // A recognised identifier is authoritative over other fields.
+    expect(sourceActivityIdentifier('20', { activityType: 50 })).toBe('20');
   });
 });

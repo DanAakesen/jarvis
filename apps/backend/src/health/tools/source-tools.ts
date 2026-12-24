@@ -125,25 +125,26 @@ function bound<T>(result: T): T {
   return result;
 }
 function rows<T extends Record<string, unknown>>(page: { items?: T[]; rows?: T[] }) { return page.items ?? page.rows ?? []; }
-// The sessions the Health pages count: synced and Jarvis-logged, matched once. Null when they cannot be read.
-async function trainingSessions(data: HealthData, today: string, signal: AbortSignal) {
+// The training the Health pages count: sessions, plus muscles by local day from the muscle log. Null when unreadable.
+async function currentTraining(data: HealthData, today: string, signal: AbortSignal) {
   if (!data.progress) return null;
   try {
     // Seven days always include this week's Monday. Goals are not used, so a failed goal read must not hide the sessions.
-    return (await data.progress.readWithReadableGoals({ period: '7d', date: today }, signal)).training.current.sessions;
+    return (await data.progress.readWithReadableGoals({ period: '7d', date: today }, signal)).training.current;
   } catch {
     signal.throwIfAborted();
     return null;
   }
 }
 // workoutCount stays the gym + runs figure the weekly goals use; allSessions is every session.
-function sessionBreakdown(sessions: Awaited<ReturnType<typeof trainingSessions>>, from: string) {
-  if (!sessions) return { allSessions: null, workoutCount: null, gymSessions: null, runs: null, otherSessions: null, sessions: null };
+function sessionBreakdown(training: Awaited<ReturnType<typeof currentTraining>>, from: string) {
+  if (!training) return { allSessions: null, workoutCount: null, gymSessions: null, runs: null, otherSessions: null, sessions: null, muscleDays: null };
   const counts = { gym: 0, run: 0, other: 0 };
-  const counted = sessions.filter(session => session.date >= from);
+  const counted = training.sessions.filter(session => session.date >= from);
   for (const session of counted) counts[session.category] += 1;
   return { allSessions: counted.length, workoutCount: counts.gym + counts.run,
-    gymSessions: counts.gym, runs: counts.run, otherSessions: counts.other, sessions: counted };
+    gymSessions: counts.gym, runs: counts.run, otherSessions: counts.other, sessions: counted,
+    muscleDays: training.muscleDays.filter(day => day.date >= from) };
 }
 
 // Says that a legacy `workouts` list has no Jarvis-only sessions; `sessions` is the matched list the counts use.
@@ -169,27 +170,28 @@ async function healthSummary(data: HealthData, request: FastifyRequest, signal: 
   const today = copenhagenToday(now);
   const weekStart = new Date(Date.parse(`${today}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
   const monday = progressRanges('week', today, today).current.from;
-  const [metrics, sleep, workouts, weeklyWorkouts, sync, sessions] = await Promise.all([
+  const [metrics, sleep, workouts, weeklyWorkouts, sync, training] = await Promise.all([
     health.history('metrics', { startDate: today, endDate: today, limit: 200 }, signal),
     health.history('sleep', { startDate: today, endDate: today, limit: 100 }, signal),
     health.history('workouts', { startDate: today, endDate: today, limit: 100 }, signal),
     health.history('workouts', { startDate: weekStart, endDate: today, limit: 100 }, signal),
     health.sync(signal),
-    trainingSessions(data, today, signal),
+    currentTraining(data, today, signal),
   ]);
   const metricRows = rows(metrics);
   const sleepRows = rows(sleep);
   const workoutRows = rows(workouts);
   const weeklyRows = rows(weeklyWorkouts);
   return {
-    status: metricRows.length || sleepRows.length || workoutRows.length || sessions?.some(session => session.date === today)
+    status: metricRows.length || sleepRows.length || workoutRows.length || training?.sessions.some(session => session.date === today) ||
+      training?.muscleDays.some(day => day.date === today)
       ? 'available' : 'empty',
     timeZone: 'Europe/Copenhagen',
     today: { date: today, metrics: metricRows.map(withoutPartialTotals), sleep: sleepRows,
       workouts: workoutRows, workoutsScope: syncedOnly },
-    thisWeek: { startDate: monday, endDate: today, ...sessionBreakdown(sessions, monday) },
+    thisWeek: { startDate: monday, endDate: today, ...sessionBreakdown(training, monday) },
     rolling7: { startDate: weekStart, endDate: today, workouts: weeklyRows, workoutsScope: syncedOnly,
-      ...sessionBreakdown(sessions, weekStart) },
+      ...sessionBreakdown(training, weekStart) },
     sync: { feeds: sync.feeds, heartbeat: sync.heartbeat, inbox: sync.inbox },
     targets: data.trainingTargets
       ? await data.trainingTargets(request).read(signal).then(presentTrainingTargets, () => {
@@ -298,7 +300,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
     },
   });
   const healthSummaryTool = readTool('health_summary',
-    'Read today’s retained Health metrics, sleep, workouts and upload freshness, plus workout sessions, their counts and the owner’s configured training targets. For “this week” use thisWeek (Monday to today); use rolling7 only for the last 7 days. Both count and list (sessions) the sessions from Apple Health and the Jarvis log, matched as on the Health page. For how many workouts, use allSessions (gym, runs and every other activity, such as cycling); only gymSessions and runs count towards the weekly goals, and workoutCount is just those two added. Answer which workouts from sessions; the workouts lists (today and rolling7) hold only synced Apple Health rows. A metric with dailyTotal unknown is a partial or invalid upload: say the day’s total is unknown, never add it up or call it zero. Null means unavailable. Unset targets remain null and are listed as missing; no defaults are inferred. Unknown or absent data stays explicit; freshness is processing evidence, not proof of source completeness. No fixed renderer, estimate, or live-device claim.',
+    'Read today’s retained Health metrics, sleep, workouts and upload freshness, plus workout sessions, their counts and the owner’s configured training targets. For “this week” use thisWeek (Monday to today); use rolling7 only for the last 7 days. Both count and list (sessions) the sessions from Apple Health and the Jarvis log, matched as on the Health page. For how many workouts, use allSessions (gym, runs and every other activity, such as cycling); only gymSessions and runs count towards the weekly goals, and workoutCount is just those two added. Gym sessions are only Apple Health Traditional Strength Training workouts. A session marked strengthTypeUnverified has only a generic label such as gym, so it is not counted; say its Apple type is unknown. Jarvis muscle logs are never workouts and need no linking; muscleDays lists the muscles trained on each local day with that day’s gym workout ids (possibly none), so count each muscle once per day, however many logs or workouts that day has. Answer which workouts from sessions; the workouts lists (today and rolling7) hold only synced Apple Health rows. A metric with dailyTotal unknown is a partial or invalid upload: say the day’s total is unknown, never add it up or call it zero. Null means unavailable. Unset targets remain null and are listed as missing; no defaults are inferred. Unknown or absent data stays explicit; freshness is processing evidence, not proof of source completeness. No fixed renderer, estimate, or live-device claim.',
     schema(), async (_input, request, signal) => healthSummary(data, request, signal, now()));
   const healthHistoryTool = readTool('health_history',
     'Read retained health metrics, sleep and workouts in at most one 93-date Europe/Copenhagen window per call. Replay coverage.continuation with the same explicit requested dates; exhausted categories are not replayed. Defaults to the latest 30 days. Future dates are refused. A metric with dailyTotal unknown is a partial or invalid upload: treat that day’s total as unknown, not zero. Workouts are synced Apple Health rows only; Jarvis-logged sessions are not in them.',

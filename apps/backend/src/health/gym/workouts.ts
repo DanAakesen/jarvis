@@ -24,8 +24,6 @@ export interface WorkoutEntry {
   readonly updatedAt: string;
   readonly revision: number;
   readonly vaultSyncedRevision: number | null;
-  /** Apple Watch workout the owner linked to this entry, if any. */
-  readonly appleWorkoutId?: string | null;
 }
 
 export interface WorkoutCreate {
@@ -265,7 +263,8 @@ export function presentWorkoutEntry(entry: WorkoutEntry) {
     deletedAt: entry.deletedAt,
     updatedAt: entry.updatedAt,
     revision: entry.revision,
-    appleWorkoutId: entry.appleWorkoutId ?? null,
+    // Manual links are retired; installed clients still decode the field.
+    appleWorkoutId: null,
     // The database is the sole training store; keep the legacy field as 'synced' for installed clients.
     vault: 'synced' as const,
   };

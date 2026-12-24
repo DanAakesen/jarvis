@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { WorkoutEntriesStore, WorkoutLinkConflict } from '../health/gym/workouts-store.js';
+import { WorkoutEntriesStore } from '../health/gym/workouts-store.js';
 import { HealthReadModel } from '../health/health/read-model.js';
 import { readProgressRows } from '../health/progress/store.js';
 import { loadDatabaseConfig } from './config.js';
@@ -32,7 +32,7 @@ afterAll(async () => {
   await administrator.close();
 });
 
-it('links one session to one Watch workout across the real queries and counts it once', async () => {
+it('counts synced gym workouts once each and ignores retained manual links without touching them', async () => {
   const migrations = await readMigrations();
   const linkMigration = migrations.findIndex(migration => migration.name.endsWith('_workout_links.sql'));
   await applyMigrations(pool, migrations.slice(0, linkMigration + 1));
@@ -52,39 +52,24 @@ it('links one session to one Watch workout across the real queries and counts it
     idempotencyKey: randomUUID(), sessionType: 'other', muscleGroups: ['Chest'], title: 'Push',
     startedAt: `${day}T${time}:00.000Z`, durationMinutes: null, note: null,
   }, signal)).entry.id;
-  const monday = await log('2026-06-01', '17:00');
-  const tuesday = await log('2026-06-02', '07:00');
+  // Same day far apart, and a day without any Watch workout: neither log adds a session.
+  const monday = await log('2026-06-01', '06:00');
+  await log('2026-06-03', '07:00');
   const training = async () => (await HealthReadModel.forOwner(pool, owner).dashboardHistory('training', signal)) as
     { months: { total: number; activeKcal: number }[] };
-  // Untouched history: monday matches by time, tuesday is ten hours from its Watch workout.
-  expect((await training()).months).toMatchObject([{ total: 3, activeKcal: 600 }]);
-
-  expect((await store.linkCandidates(monday, signal))!.map(item => item.appleWorkoutId)).toEqual(['watch-a', 'watch-b']);
-  expect((await store.link(monday, 'watch-a', signal))!.appleWorkoutId).toBe('watch-a');
-  await expect(store.link(tuesday, 'watch-a', signal)).rejects.toBeInstanceOf(WorkoutLinkConflict);
-  expect((await store.linkCandidates(tuesday, signal))!.map(item => item.appleWorkoutId)).toEqual(['watch-b']);
-  expect((await store.history({ limit: 10 }, signal)).items.map(item => item.appleWorkoutId)).toEqual([null, 'watch-a']);
-
-  expect((await training()).months).toMatchObject([{ total: 3, activeKcal: 600 }]);
-  await store.link(tuesday, 'watch-b', signal);
   expect((await training()).months).toMatchObject([{ total: 2, activeKcal: 600 }]);
-  await store.unlink(tuesday, signal);
-  expect((await training()).months).toMatchObject([{ total: 3, activeKcal: 600 }]);
 
-  const entries = async (from: string, to: string) =>
-    (await readProgressRows(pool, owner, { from, to, today: to }, signal)).entries;
-  expect((await entries('2026-06-01', '2026-06-07')).map(entry => entry.apple_workout_id).sort()).toEqual(['watch-a', null].sort());
-  // The window reaches back to 06-02 only, but monday's link still claims the Watch workout there.
-  await store.link(monday, 'watch-b', signal);
-  expect((await entries('2026-06-03', '2026-06-03')).map(entry => entry.apple_workout_id).sort()).toEqual(['watch-b', null].sort());
-  await store.link(monday, 'watch-a', signal);
+  // A link left behind by the retired manual flow changes nothing and survives.
+  await pool.request().input('workout', sql.UniqueIdentifier, monday).input('owner', sql.UniqueIdentifier, owner)
+    .query(`INSERT daily.workout_links (workout_id, owner_object_id, apple_workout_id) VALUES (@workout, @owner, N'watch-b');`);
+  expect((await training()).months).toMatchObject([{ total: 2, activeKcal: 600 }]);
+  expect((await readProgressRows(pool, owner, { from: '2026-06-01', to: '2026-06-07', today: '2026-06-07' }, signal)).entries)
+    .toHaveLength(2);
+  await store.delete(monday, signal);
 
   const down = await readDownMigration(migrations[linkMigration]!.name);
   await expect(revertMigration(pool, migrations, down)).rejects.toThrow('unlinking every workout first');
-
-  await store.delete(monday, signal);
-  expect((await store.link(tuesday, 'watch-a', signal))!.appleWorkoutId).toBe('watch-a');
-  expect((await store.unlink(tuesday, signal))!.appleWorkoutId).toBeNull();
+  await pool.request().batch('DELETE FROM daily.workout_links;');
   await revertMigration(pool, migrations, down);
   await applyMigrations(pool, migrations);
 });

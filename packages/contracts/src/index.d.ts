@@ -238,29 +238,12 @@ export interface TrainingWorkoutEntry {
   readonly updatedAt: string;
   readonly revision: number;
   readonly vault: 'synced' | 'pending';
-  /** Apple Watch workout linked to this session; absent on older backends. */
+  /** @deprecated Always null: logs match Apple workouts by training day, without links. Kept for installed clients. */
   readonly appleWorkoutId?: string | null;
 }
 export interface TrainingWorkoutsResponse {
   readonly items: readonly TrainingWorkoutEntry[];
   readonly hasMore: boolean;
-}
-export interface WorkoutLinkRequest {
-  readonly appleWorkoutId: string;
-}
-/** A synced Watch workout that can be linked to one logged session. */
-export interface WorkoutLinkCandidate {
-  readonly appleWorkoutId: string;
-  readonly name: string;
-  readonly date: string;
-  readonly startedAt: string | null;
-  readonly durationMinutes: number | null;
-  readonly activeKcal: number | null;
-  readonly averageHeartRate: number | null;
-  readonly linked: boolean;
-}
-export interface WorkoutLinkCandidatesResponse {
-  readonly items: readonly WorkoutLinkCandidate[];
 }
 export interface MaxLiftEntry {
   readonly id: string;
@@ -424,6 +407,8 @@ export interface HealthProgressSession {
   readonly activeKcal: number | null;
   readonly muscleGroups: readonly WorkoutMuscleGroup[];
   readonly lifts: readonly HealthProgressLift[];
+  /** Synced under a generic label such as "gym", so Traditional Strength Training cannot be confirmed; never a gym session. */
+  readonly strengthTypeUnverified?: true;
 }
 export interface HealthProgressTrainingCounts {
   readonly gymSessions: number;
@@ -431,10 +416,18 @@ export interface HealthProgressTrainingCounts {
   readonly otherSessions: number;
   readonly workoutKcal: number | null;
 }
+/** Muscles logged on one local training day, with that day's Traditional Strength Training workouts, if any. */
+export interface HealthProgressMuscleDay {
+  readonly date: string;
+  readonly muscleGroups: readonly WorkoutMuscleGroup[];
+  readonly appleWorkoutIds: readonly string[];
+}
 export interface HealthProgressTraining extends HealthProgressTrainingCounts {
   readonly sessions: readonly HealthProgressSession[];
+  /** `sessions` is the number of distinct local training days, with or without a workout. */
   readonly muscleGroups: readonly { readonly group: WorkoutMuscleGroup; readonly sessions: number }[];
-  /** Lifts not linked to any session shown here. */
+  readonly muscleDays: readonly HealthProgressMuscleDay[];
+  /** Lifts not on any session shown here, including every lift saved with a muscle log. */
   readonly unlinkedLifts: readonly (HealthProgressLift & { readonly date: string })[];
 }
 export interface HealthProgressStrength {

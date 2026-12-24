@@ -3,7 +3,7 @@ import type { MemoryStore } from '../../database/memory-store.js';
 import { databaseReadRequest } from '../../database/wake-retry.js';
 import { HealthReadModel } from '../../health/health/read-model.js';
 import { classifyManualWorkout, classifySyncedWorkout } from '../../health/health/workout-type.js';
-import { pairWorkouts } from '../../health/health/workout-match.js';
+import { matchWorkouts } from '../../health/health/workout-match.js';
 import { TrainingTargetsStore } from '../../health/training/targets-store.js';
 import type { StoredTrainingTargets } from '../../health/training/targets.js';
 import { NutritionStore } from '../../health/nutrition/store.js';
@@ -42,7 +42,7 @@ function fact(source: SourceId, identity: string, value: unknown, at: string, pe
     ...(personal ? { taskScope: 'personal' as const } : {}) };
 }
 
-/** Classify distinct Watch rows and logged rows, keeping the owner's link on the logged side. */
+/** Classify distinct Watch rows and manual rows. A manual row classified 'gym' is a muscle log, never a workout. */
 function classifiedWorkouts(workouts: Row[], manual: Row[]) {
   const timed = (value: unknown) => {
     const start = stamp(value);
@@ -52,53 +52,58 @@ function classifiedWorkouts(workouts: Row[], manual: Row[]) {
     id: String(row.id), row, ...timed(row.start_at), category: classifySyncedWorkout(row.workout_type, row.activity_identifier),
   }));
   const logged = manual.map(row => ({
-    row, ...timed(row.startedAt), linkedId: typeof row.appleWorkoutId === 'string' ? row.appleWorkoutId : null,
+    row, ...timed(row.startedAt), groups: Array.isArray(row.muscleGroups) ? row.muscleGroups as string[] : [],
     category: classifyManualWorkout({
       sessionType: row.sessionType,
       muscleGroups: Array.isArray(row.muscleGroups) ? row.muscleGroups : undefined,
       title: row.title,
     }),
   }));
-  return { synced, logged };
+  return { synced, activities: logged.filter(item => item.category !== 'gym'), logged };
 }
 
-/** Filter today's recorded and manual rows to counted gym sessions and runs for proactive workout facts. */
+/** Muscles per local training day; duplicate logs on a day count once. */
+function muscleSummary(logged: { start: string | null; groups: string[] }[], today: string, weekStart: string) {
+  const todayGroups = new Set<string>();
+  const week = new Map<string, Set<string>>();
+  for (const { start, groups } of logged) {
+    if (!start) continue;
+    const on = dayKey(new Date(start));
+    if (on < weekStart || on > today) continue;
+    for (const group of groups) {
+      if (on === today) todayGroups.add(group);
+      week.set(group, (week.get(group) ?? new Set()).add(on));
+    }
+  }
+  return { today: [...todayGroups], daysThisWeek: Array.from(week, ([group, days]) => ({ group, days: days.size })),
+    note: 'Muscle logs are not workouts. Each muscle counts once per training day.' };
+}
+
+/** Filter today's synced gym sessions and runs, plus manual run and activity logs, for proactive workout facts. */
 export function todayCountedWorkouts(today: string, workouts: Row[], manual: Row[]) {
   const onToday = (value: unknown) => {
     const valueAt = stamp(value);
     return valueAt !== null && dayKey(new Date(valueAt)) === today;
   };
-  const { synced, logged } = classifiedWorkouts(workouts, manual);
-  const watch = new Map(synced.map(item => [item.id, item]));
-  const claimed = new Set(logged.map(item => item.linkedId));
+  const { synced, activities } = classifiedWorkouts(workouts, manual);
   const recordedWorkouts = synced
-    .filter(({ id, row, category }) => !claimed.has(id) && onToday(row.start_at) && category !== null)
+    .filter(({ row, category }) => onToday(row.start_at) && category !== null)
     .map(({ row }) => ({
       id: row.id, type: row.workout_type ?? row.activity_identifier, start: row.start_at,
     }));
-  const manualWorkouts = logged.flatMap(({ row, linkedId, category }) => {
-    const pair = linkedId ? watch.get(linkedId) : undefined;
-    return onToday(row.startedAt) && (category ?? pair?.category)
-      ? [{ id: row.id, type: row.sessionType, start: row.startedAt, ...(pair ? { appleWorkoutId: pair.id } : {}) }]
-      : [];
-  });
+  const manualWorkouts = activities
+    .filter(({ row, category }) => onToday(row.startedAt) && category !== null)
+    .map(({ row }) => ({ id: row.id, type: row.sessionType, start: row.startedAt }));
   return { recordedWorkouts, manualWorkouts };
 }
 
-/** Count distinct HealthKit IDs; linked pairs count once, then unlinked gym/run sessions use the app's two-hour match. */
+/** Count distinct synced gym and run workouts; unsynced manual runs use the app's two-hour match. */
 export function trainingProgress(now: Date, targets: StoredTrainingTargets, workouts: Row[], manual: Row[], steps: Row[], complete: boolean) {
   const { today, weekStart } = contextWindow(now);
-  const { synced, logged } = classifiedWorkouts(workouts, manual);
-  const pairs = pairWorkouts(synced, logged, item => item.linkedId);
-  const used = new Set(pairs.values());
-  const entries = [
-    ...synced.map(item => {
-      const log = pairs.get(item);
-      // A link counts on the logged session's day; a time match keeps the Watch workout's.
-      return log?.linkedId === item.id ? { ...log, category: log.category ?? item.category } : item;
-    }),
-    ...logged.filter(item => !used.has(item)),
-  ].flatMap(({ start, category }) => start && category ? [{ start, ms: Date.parse(start), kind: category }] : []);
+  const { synced, activities, logged } = classifiedWorkouts(workouts, manual);
+  const matched = new Set(matchWorkouts(synced, activities).values());
+  const entries = [...synced, ...activities.filter(item => !matched.has(item))]
+    .flatMap(({ start, category }) => start && category ? [{ start, ms: Date.parse(start), kind: category }] : []);
   const current = entries.filter(row => dayKey(new Date(row.start)) >= weekStart && row.ms <= now.getTime());
   const latestSteps = steps.find(row => date(row.metric_date) === today && number(row.value) !== null);
   const progress = (actual: number | null, target: number | null) => ({ actual, target,
@@ -110,6 +115,7 @@ export function trainingProgress(now: Date, targets: StoredTrainingTargets, work
     gym: progress(current.some(row => row.kind === 'gym') ? current.filter(row => row.kind === 'gym').length : null, targets.targets.gymSessionsPerWeek),
     run: progress(current.some(row => row.kind === 'run') ? current.filter(row => row.kind === 'run').length : null, targets.targets.runSessionsPerWeek),
     steps: progress(number(latestSteps?.value), targets.targets.dailySteps),
+    muscles: muscleSummary(logged.filter(item => item.category === 'gym'), today, weekStart),
     note: 'Counts are recorded sessions, not proof of all activity. Missing means unknown, never zero. No streak is inferred.' };
 }
 
