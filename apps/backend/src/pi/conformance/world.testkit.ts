@@ -131,6 +131,13 @@ export async function buildConformanceWorld(options: {
     piAuth: auth,
   });
   await app.ready();
+  context.shareMapCard = (lookupId, sessionId) => app.inject({
+    method: 'PUT', url: `/now/workspace/maps/${lookupId}`, headers: { authorization: `Bearer ${ownerToken}` },
+    payload: {
+      sessionId, jpeg: '/9j/AAAAAAAAAAAAAAAA', expiresAt: Date.now() + 60_000,
+      places: [{ name: 'Example Station', address: 'Example Street 4', latitude: 12.3456, longitude: 23.4567, travelSeconds: 600 }],
+    },
+  });
 
   const client = createMcpClient({
     app, registry, auth, owner: context.owner, sessionId: context.ownerMessage.sessionId, messageId: () => context.ownerMessage.id,

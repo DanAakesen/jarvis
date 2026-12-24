@@ -1013,7 +1013,7 @@ export function createPiMcpRoutes(options: {
           return failed(false, ahead?.reused ? ahead.id : undefined);
         }
         try {
-          const travel = channelOf(grant) === 'chat' ? (grant.chatTravel ??= new ChatTravel()) : undefined;
+          const travel = ['chat', 'voice'].includes(channelOf(grant)) ? (grant.chatTravel ??= new ChatTravel()) : undefined;
           const response = await toolCancel.run(movesOwnerScreen(tool) ? abort : undefined,
             () => calendarDiscovery.run(grant.calendarDiscovery, () => pcTurn.run(grant.pcTurn ??= {}, () => chatTravel.run(travel, async () => app.inject({
             method: 'POST',
