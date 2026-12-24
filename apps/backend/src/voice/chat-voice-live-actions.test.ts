@@ -1,10 +1,13 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { healthQuerySources } from '@jarvis/contracts';
 import { loadConfig } from '../config.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import { DesktopPcChannel } from '../core/desktop-pc.js';
+import type { foundryProjectFixture } from '../core/foundry-agents.testkit.js';
+import { createOwnerInteractionService } from '../core/owner-interactions.js';
+import type { ConfirmationStore } from '../database/confirmation-store.js';
 import { createFakeDrive, driveIds, mailIds as driveMailIds } from '../google/drive-fake.testkit.js';
 import { createGoogleDriveModule } from '../google/drive-tools.js';
 import { travelLegIds } from '../google/tools.js';
@@ -17,9 +20,16 @@ import {
 import { dayKey } from '../proactive/time.js';
 import { createVisionWatchModule, VisionWatchService } from '../vision/watch.js';
 import {
-  createOwnerInteractionsFake, seededJobIds, type createBackgroundJobFake, type createContainerAppScalerFake,
-  type createCredentialStatusFake, type createSettingsFake,
+  attachmentIds, createOwnerInteractionsFake, createSettingsFake, seededJobIds, type createBackgroundJobFake, type createContainerAppScalerFake,
+  type createCredentialStatusFake,
 } from '../pi/conformance/groups/core-stubs.testkit.js';
+import { htmlDocument } from '../pi/conformance/groups/workspace-services.testkit.js';
+import type { InMemoryHtmlArtifacts } from '../pi/conformance/groups/workspace-stores.testkit.js';
+import { createPiAreaTools } from '../pi/area-tools.js';
+import { createStorageQueueTools } from '../pi/storage-queue-tools.js';
+import { createMemoryPiStore } from '../pi/store.js';
+import { createXSearchTool } from '../pi/x-search-tool.js';
+import { createProactiveMessageFeedbackTool } from '../proactive/feedback-tool.js';
 import { coreGroup } from '../pi/conformance/groups/core.testkit.js';
 import { factoryGroup } from '../pi/conformance/groups/factory.testkit.js';
 import { projectIds } from '../pi/conformance/groups/factory-seed.testkit.js';
@@ -76,6 +86,8 @@ interface Action extends Call {
   readonly channelKeys?: readonly string[];
   /** This delete only asks; `deletionTurns` replaces the single turn with the question and Dan's answers. */
   readonly deletion?: Deletion;
+  /** What Dan does outside the conversation while the tool waits for him, such as answering its card. */
+  readonly during?: (world: ParityWorld) => Promise<void>;
   /** What Dan does outside the conversation once the turn and its redelivery are done. */
   readonly after?: () => Promise<void>;
   readonly verify: (result: Result, surface: Surface, results: readonly Result[], tools: readonly McpRecord[]) => void | Promise<void>;
@@ -443,9 +455,10 @@ function projectWork(): Domain {
   globalThis.fetch = (input, init) => nativeFetch(input, init);
   const group = factoryGroup({ config, owner: parityOwner, down: new Set<string>(), ownerMessage: { id: '0', text: '', sessionId: '0' } });
   const fetchGitHub = globalThis.fetch;
-  const { taskStore, taskController } = group.appOptions as unknown as {
+  const { taskStore, taskController, projectStore } = group.appOptions as unknown as {
     readonly taskStore: ReturnType<typeof createFakeTaskStore>;
     readonly taskController: ReturnType<typeof createFakeTaskController>;
+    readonly projectStore: ReturnType<typeof createFakeProjectStore>;
   };
   const github = async (path: string) => (await fetchGitHub(`https://api.github.com/repos/DanAakesen/jarvis${path}`, {
     headers: { authorization: 'Bearer fixture' },
@@ -453,12 +466,16 @@ function projectWork(): Domain {
   const openIssues = async () => (await github('/issues?state=all&per_page=100'))
     .map(issue => ({ number: issue.number, title: issue.title, state: issue.state, comments: issue.comments }));
   const tasks = async () => (await taskStore.list({ limit: 100, offset: 0 }))
-    .map(task => ({ id: task.id, state: task.state, title: task.title, issueNumber: task.issueNumber }));
+    .map(task => ({ id: task.id, state: task.state, title: task.title, issueNumber: task.issueNumber, agent: task.agent }));
   const taskState = async (id: string) => (await taskStore.get(id, 1, 0))!.state;
+  const projects = async () => (await projectStore.list()).map(({ id, name, description }) => ({ id, name, description }));
   return {
-    options: { modules: () => group.modules, appOptions: group.appOptions },
+    options: {
+      modules: () => group.modules,
+      appOptions: { ...group.appOptions, settingsStore: createSettingsFake(), ownerInteractions: createOwnerInteractionsFake(parityOwner) },
+    },
     writes: () => [],
-    state: async () => ({ issues: await openIssues(), tasks: await tasks(), steered: [...taskController.steered] }),
+    state: async () => ({ issues: await openIssues(), tasks: await tasks(), projects: await projects(), steered: [...taskController.steered] }),
     close: () => { group.close?.(); globalThis.fetch = nativeFetch; },
     actions: [
       {
@@ -545,6 +562,78 @@ function projectWork(): Domain {
         tool: 'checks_list', said: 'did the checks pass on pull request 705?', read: true, args: { number: 705 },
         verify: result => { expect(result.checks).toHaveLength(2); },
       },
+      {
+        tool: 'repo_overview', said: 'give me an overview of the Jarvis repository', read: true, args: {},
+        verify: result => { expect(result.repository).toBe('DanAakesen/jarvis'); },
+      },
+      {
+        tool: 'repo_list', said: 'which files are in the root?', read: true, args: { path: '.' },
+        verify: result => { expect(result.entries.map((entry: Result) => entry.name)).toContain('README.md'); },
+      },
+      {
+        tool: 'repo_read', said: 'read me the readme', read: true, args: { path: 'README.md' },
+        verify: result => { expect(result.content).toContain('# Jarvis'); },
+      },
+      {
+        tool: 'repo_search', said: 'search the code for factory', read: true, args: { query: 'factory' },
+        verify: result => { expect(result.results.length).toBeGreaterThan(0); },
+      },
+      {
+        tool: 'pr_diff', said: 'what changed in pull request 705?', read: true, args: { number: 705 },
+        verify: result => { expect(result.files).toHaveLength(2); },
+      },
+      {
+        tool: 'pr_reviews', said: 'are there review comments on 705?', read: true, args: { number: 705 },
+        verify: result => { expect(result.threads.map((thread: Result) => thread.resolved)).toEqual([false, true]); },
+      },
+      {
+        tool: 'ci_log', said: 'why did run 9001 fail?', read: true, args: { runId: 9001 },
+        verify: result => { expect(result).toMatchObject({ jobs: ['backend tests'], redacted: true }); },
+      },
+      {
+        tool: 'github_capabilities', said: 'what may you do on GitHub?', read: true, args: {},
+        verify: result => { expect(result.permissions.issues).toBe('write'); },
+      },
+      {
+        tool: 'github_read', said: 'open issue 700', read: true, args: { operation: 'issue_get', number: 700 },
+        verify: result => { expect(result.title).toBe('Deploy smoke test issue'); },
+      },
+      {
+        tool: 'github_write', said: 'close issue 716 as not planned',
+        args: { operation: 'issue_update', number: 716, state: 'closed', stateReason: 'not_planned' },
+        verify: async () => { expect((await openIssues()).find(issue => issue.number === 716)?.state).toBe('closed'); },
+      },
+      {
+        tool: 'set_task_model', said: 'let Copilot take task 106', args: { taskId: '106', agent: 'copilot' },
+        verify: result => { expect(result.agent).toBe('copilot'); },
+      },
+      {
+        tool: 'retry_task', said: 'retry task 104', args: { taskId: '104' },
+        verify: async () => { expect(await taskState('104')).toBe('Ready'); },
+      },
+      {
+        tool: 'update_project', said: 'describe Garden Notes as watering notes',
+        args: { projectId: projectIds.garden, description: 'Notes about watering the garden.' },
+        verify: async () => {
+          expect((await projects()).find(project => project.id === projectIds.garden)?.description).toBe('Notes about watering the garden.');
+        },
+      },
+      {
+        tool: 'archive_project', said: 'archive the old experiments project', args: { projectId: projectIds.old },
+        verify: result => { expect(result).toMatchObject({ status: 'archived', name: 'Old Experiments' }); },
+      },
+      {
+        tool: 'create_project', said: 'create a project for a pocket planner',
+        args: { name: 'pocket-planner', description: 'A small planner that lives in my pocket.' },
+        verify: async result => {
+          expect(result.repository).toBe('DanAakesen/pocket-planner');
+          expect((await projects()).filter(project => project.name === 'pocket-planner')).toHaveLength(1);
+        },
+      },
+      {
+        tool: 'manage_repository', said: 'add the recipe box repository as a project', args: { repository: 'DanAakesen/recipe-box' },
+        verify: async () => { expect((await projects()).filter(project => project.name === 'recipe-box')).toHaveLength(1); },
+      },
     ],
   };
 }
@@ -570,6 +659,12 @@ function settingsAndStatus(): Domain {
   }
   const commands: Result[] = [];
   const settings = async () => await settingsStore.read() as Record<string, string>;
+  const { foundryAgentAdmin, modelCatalogue } = group.appOptions as unknown as {
+    readonly foundryAgentAdmin: ReturnType<typeof foundryProjectFixture>['admin'];
+    readonly modelCatalogue: { readonly deployments: readonly { readonly name: string }[] };
+  };
+  const agent = async (input: Parameters<typeof foundryAgentAdmin>[0]) => await foundryAgentAdmin(input, new AbortController().signal) as Result;
+  const deploymentNames = () => modelCatalogue.deployments.map(deployment => deployment.name);
   const received = (operation: string) => commands.filter(command => command.operation === operation);
   const read = { read: true, external: 0 } as const;
   const opens = (said: string, page: string, section?: string): Action => ({
@@ -593,6 +688,8 @@ function settingsAndStatus(): Domain {
       replicas: await containerAppScaler.getMinimumReplicas(),
       credentials: (await credentialStatusStore.list(parityOwner)).map(({ name, status }) => ({ name, status })),
       renewals: credentialStatusStore.renewals.length,
+      agent: await agent({ operation: 'read', agent: 'fixture-agent' }),
+      deployments: deploymentNames(),
     }),
     external: () => commands,
     connect: world => connectIphone(world, commands, [{ viewId: 'week-plan', title: 'Week plan', state: 'open', placement: 'auto', front: true, content: 'Monday: dentist at two.' }]),
@@ -705,6 +802,48 @@ function settingsAndStatus(): Domain {
           else expect(JSON.stringify(result)).toContain('workspace_command');
         },
       },
+      {
+        tool: 'attachment_list', said: 'which files have I shared?', ...read, args: {},
+        verify: result => { expect(JSON.stringify(result)).toContain('household-budget.txt'); expect(JSON.stringify(result)).toContain('receipt.jpg'); },
+      },
+      {
+        tool: 'attachment_read', said: 'what does my budget say about rent?', ...read, args: { id: attachmentIds.budget },
+        verify: result => { expect(result.content).toContain('Rent: 9,800 DKK'); },
+      },
+      {
+        tool: 'manage_foundry_agent', said: 'which Foundry agents do I have?', ...read, args: { operation: 'list' },
+        verify: result => { expect(result.entries.map((entry: Result) => entry.name)).toEqual(['fixture-agent']); },
+      },
+      {
+        tool: 'manage_foundry_agent', said: 'move the fixture agent to model B', external: 0,
+        args: { operation: 'create_version', agent: 'fixture-agent', expectedServingVersion: '1', expectedLatestVersion: '1', model: 'model-b' },
+        verify: async result => {
+          expect(result).toMatchObject({ version: '2', servingVersion: '1' });
+          expect((await agent({ operation: 'list_versions', agent: 'fixture-agent' })).entries).toHaveLength(2);
+        },
+      },
+      {
+        tool: 'manage_foundry_agent', said: 'serve that new version', external: 0,
+        args: { operation: 'activate', agent: 'fixture-agent', expectedServingVersion: '1', version: '2' },
+        verify: async () => { expect(await agent({ operation: 'read', agent: 'fixture-agent' })).toMatchObject({ servingVersion: '2', model: 'model-b' }); },
+      },
+      {
+        tool: 'manage_model_deployment', said: 'which models are deployed?', ...read, args: { action: 'list' },
+        verify: result => { expect(result.deployments.map((entry: Result) => entry.name)).toContain('text-embedding-3-large'); },
+      },
+      {
+        tool: 'manage_model_deployment', said: 'deploy the new Luna model', external: 0,
+        args: { action: 'create', model: 'gpt-6-luna', version: '2026-10-15', sku: 'GlobalStandard', capacity: 10 },
+        verify: result => {
+          expect(result).toMatchObject({ name: 'gpt-6-luna-2026-10-15', status: 'accepted' });
+          expect(deploymentNames().filter(name => name === 'gpt-6-luna-2026-10-15')).toHaveLength(1);
+        },
+      },
+      {
+        tool: 'manage_model_deployment', said: 'delete the unused embedding deployment', external: 0,
+        args: { action: 'delete', name: 'text-embedding-3-large' },
+        verify: () => { expect(deploymentNames()).not.toContain('text-embedding-3-large'); },
+      },
     ],
   };
 }
@@ -744,6 +883,7 @@ async function connectPhone(world: ParityWorld, commands: Result[]) {
   }, false, undefined, undefined, 'session-ios-1');
   await world.app.inject({ method: 'POST', url: '/now/workspace/state', headers, payload: {
     sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true, appleMapsNearest: true } } });
+  return phone;
 }
 
 function mapsOnIphone(): Domain {
@@ -861,7 +1001,8 @@ function mapsOnIphone(): Domain {
       },
     },
   ], seed);
-  return { ...domain, connect: world => connectPhone(world, commands), external: () => commands };
+  return { ...domain, options: { ...domain.options, iphoneVoice: true },
+    connect: async world => { await connectPhone(world, commands); }, external: () => commands };
 }
 
 function mapsOnServer(): Domain {
@@ -1069,18 +1210,23 @@ const refusedOn = (call: Call, surface: Surface) => call.refused === true || (ca
 
 const savedId = (number: number) => `5eed0000-0000-4000-8000-${String(number).padStart(12, '0')}`;
 
+/** Chat attaches a window to its reply; speech says it was opened. */
+const openedOn = (surface: Surface, spoken: RegExp) => surface === 'chat' ? /attached to this chat reply/u : spoken;
+
 /** Pins, saved windows and Folio, plus the quick lookups Dan asks for in passing: the production workspace group's tools. */
 function savedThings(): Domain {
   const group = workspaceGroup({ config, owner: parityOwner, down: new Set<string>(), ownerMessage: { id: '0', text: '', sessionId: '0' } });
   const commands: Result[] = [];
   let app!: ParityWorld['app'];
   const items = async () => (await app.inject({ method: 'GET', url: '/workspaces', headers: { authorization: 'Bearer a.b.c' } })).json() as Result;
+  const { workspaceHtmlArtifacts } = group.appOptions as unknown as { readonly workspaceHtmlArtifacts: InMemoryHtmlArtifacts };
+  const training = async () => (await workspaceHtmlArtifacts.read(savedId(5), parityOwner, AbortSignal.timeout(1_000))) as Result;
   const opened = () => commands.filter(command => command.operation === 'create' || command.operation === 'update');
   const read = { read: true } as const;
   return {
-    options: { modules: () => group.modules, appOptions: group.appOptions },
+    options: { modules: () => group.modules, appOptions: group.appOptions, iphoneVoice: true },
     writes: () => [],
-    state: items,
+    state: async () => ({ ...await items(), training: await training() }),
     external: () => commands,
     connect: async world => { app = world.app; await connectIphone(world, commands); },
     close: () => group.close?.(),
@@ -1132,9 +1278,250 @@ function savedThings(): Domain {
         tool: 'search_web', said: 'search the web for the library opening hours', ...read, args: { query: 'opening hours of Aarhus public library' },
         verify: result => { expect(result.results).toHaveLength(2); },
       },
+      {
+        tool: 'create_html_view', said: 'make me a little tomato harvest tracker',
+        args: {
+          title: 'Tomato harvest tracker', html: htmlDocument('Tomato harvest tracker', '<p>Week 1: 12 tomatoes.</p>'),
+          sources: [{ title: 'Growing tomatoes', url: 'https://example.org/tomatoes' }],
+        },
+        channelKeys: ['confirmation'],
+        verify: async (result, surface) => {
+          expect(result.confirmation).toMatch(openedOn(surface, /sandboxed workspace/u));
+          expect((await items()).items.filter((item: Result) => item.title === 'Tomato harvest tracker')).toHaveLength(1);
+        },
+      },
+      {
+        tool: 'update_html_view', said: 'change my training log to squats',
+        args: { artifactId: savedId(5), html: htmlDocument('Weekly training log', '<p>Monday: squats 5x5.</p>') },
+        channelKeys: ['confirmation'],
+        verify: async (result, surface) => {
+          expect(result).toMatchObject({ artifactId: savedId(5) });
+          expect(result.confirmation).toMatch(openedOn(surface, /existing workspace window/u));
+          expect((await training()).html).toContain('Monday: squats 5x5.');
+        },
+      },
+      {
+        tool: 'image_generation', said: 'draw me a lighthouse at sunrise', args: { prompt: 'A lighthouse on a rocky coast at sunrise' },
+        channelKeys: ['confirmation'],
+        verify: (result, surface) => {
+          expect(result.confirmation).toMatch(openedOn(surface, /opened in the workspace/u));
+          expect(result.artifactId).toEqual(expect.any(String));
+        },
+      },
     ],
   };
 }
+
+/** A Jarvis storage account in memory: a change to any queue or message is visible in `queues`, and every delete is logged. */
+function storageAccount() {
+  const queues = new Map<string, { id: string; text: string; hidden: boolean }[]>([['events', [{ id: 'queue-message-1', text: 'status', hidden: false }]]]);
+  const deletions: string[] = [];
+  let sent = 1;
+  const messages = (queue: string) => queues.get(queue)!;
+  const service = {
+    listQueues: () => ({ byPage: () => ({ [Symbol.asyncIterator]: async function* () {
+      yield { queueItems: [...queues.keys()].map(name => ({ name })), continuationToken: undefined };
+    } }) }),
+    getQueueClient: (queue: string) => ({
+      getProperties: async () => ({ approximateMessagesCount: messages(queue).length }),
+      createIfNotExists: async () => {
+        const succeeded = !queues.has(queue);
+        if (succeeded) queues.set(queue, []);
+        return { succeeded };
+      },
+      sendMessage: async (text: string) => {
+        const id = `queue-message-${++sent}`;
+        messages(queue).push({ id, text, hidden: false });
+        return { messageId: id };
+      },
+      peekMessages: async () => ({ peekedMessageItems: messages(queue).filter(message => !message.hidden)
+        .map(message => ({ messageId: message.id, messageText: message.text })) }),
+      receiveMessages: async () => {
+        const message = messages(queue).find(candidate => !candidate.hidden);
+        if (message) message.hidden = true;
+        return { receivedMessageItems: message ? [{ messageId: message.id, popReceipt: `receipt-${message.id}`, messageText: message.text }] : [] };
+      },
+      deleteMessage: async (id: string) => {
+        deletions.push(`message ${queue}/${id}`);
+        queues.set(queue, messages(queue).filter(message => message.id !== id));
+      },
+      delete: async () => { deletions.push(`queue ${queue}`); queues.delete(queue); },
+    }),
+  };
+  return { service, deletions, queues };
+}
+
+function confirmationRows(): ConfirmationStore {
+  const rows = new Map<string, 'pending' | 'approved' | 'rejected'>();
+  return {
+    async createConfirmation(id) { rows.set(id, 'pending'); },
+    async resolveConfirmation(id, _owner, _conversation, decision) {
+      if (rows.get(id) !== 'pending') return null;
+      const status = decision === 'approve' ? 'approved' : 'rejected';
+      rows.set(id, status);
+      return status;
+    },
+    async expireConfirmation(id) { return rows.delete(id); },
+    async expirePendingConfirmations() { rows.clear(); },
+    async cancelConfirmation(id) { rows.delete(id); },
+    async consumeApproval(id) { return rows.get(id) === 'approved' && rows.delete(id); },
+  };
+}
+
+/** PI's own records and tools, and the storage queues with the card Dan taps before anything in them is deleted. */
+function piRecords(): Domain {
+  const account = storageAccount();
+  const feedback = createMemoryPiStore();
+  const searches: Result[] = [];
+  const read = { read: true } as const;
+  const signal = () => AbortSignal.timeout(1_000);
+  const rating = async () => await feedback.latestProactiveMessageFeedback(parityOwner, signal()) ?? null;
+  const queued = () => [...account.queues].map(([name, messages]) => ({ name, messages: messages.map(message => ({ ...message })) }));
+  let received!: Result;
+
+  // Dan answers the card while the tool is still waiting for him; nothing may be deleted before that.
+  const taps = (decision: 'approve' | 'reject', deletedBefore: number) => async (world: ParityWorld) => {
+    await vi.waitFor(() => { expect(world.app.ownerInteractions!.pendingBrowserConfirmations()).toHaveLength(1); }, { timeout: 10_000 });
+    expect(account.deletions).toHaveLength(deletedBefore);
+    const { id } = world.app.ownerInteractions!.pendingBrowserConfirmations()[0]!;
+    const response = await world.app.inject({
+      method: 'POST', url: `/now/confirmations/${id}`,
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload: { decision },
+    });
+    expect(response.statusCode).toBe(204);
+  };
+  const reportsMessage = () => ({ queue: 'reports', messageId: received.messageId, popReceipt: received.popReceipt });
+
+  return {
+    options: {
+      iphoneVoice: true,
+      ownerInteractions: createOwnerInteractionService({ ownerObjectId: parityOwner, store: confirmationRows() }),
+      modules: store => {
+        const brain = createBrainFixture(contextOver(store));
+        void feedback.recordMessage({
+          ownerObjectId: parityOwner, runId: 'fixture-wake', sessionId: '1', messageId: '43', textHash: 'a'.repeat(64),
+          text: 'The parcel is ready to collect.',
+        }, new Date(), signal());
+        return [{
+          id: 'parity-pi-records', registerRoutes: async () => {},
+          tools: [
+            ...createPiAreaTools(brain.area, parityOwner),
+            createXSearchTool({
+              registry: createPiTurnRegistry(), now: () => new Date(),
+              settings: { read: async () => ({ paused: false, sources: { x: true } }) } as never,
+              search: async query => {
+                searches.push({ query });
+                const observedAt = '2026-11-23T09:00:00.000Z';
+                return { source: 'x', state: 'ok', reason: null, observedAt,
+                  facts: [{ ref: 'x:post:321', kind: 'news', label: 'X post 321', text: 'Example public release.', observedAt }] };
+              },
+            }),
+            createProactiveMessageFeedbackTool(feedback, parityOwner),
+            ...createStorageQueueTools(account.service as never),
+          ],
+        }];
+      },
+    },
+    writes: () => account.deletions,
+    state: async () => ({ queues: queued(), rating: await rating() }),
+    external: () => searches,
+    actions: [
+      {
+        tool: 'pi_notes_list', said: 'which things are you watching, on file?', ...read, args: { area: 'Watches', limit: 100 },
+        verify: result => { expect(result.paths).toContain(`PI/Watches/${seededWatches.lookInWake}.md`); },
+      },
+      {
+        tool: 'pi_note_read', said: 'read me the first of those records', ...read,
+        args: { path: `PI/Watches/${seededWatches.lookInWake}.md`, limit: 80 },
+        verify: result => { expect(result).toMatchObject({ truncated: true, content: expect.stringContaining('Keep an eye on') }); },
+      },
+      {
+        tool: 'search_x', said: 'what is X saying about open model releases?', ...read, external: 1,
+        args: { query: 'open model releases' },
+        verify: result => { expect(result.posts).toMatchObject([{ url: 'https://x.com/i/status/321' }]); },
+      },
+      {
+        tool: 'proactive_message_feedback', said: 'that parcel alert was useful', args: { messageId: '43', rating: 'useful' },
+        verify: async result => {
+          expect(result).toMatchObject({ saved: true, rating: 'useful' });
+          expect(await rating()).toMatchObject({ messageId: '43', rating: 'useful' });
+        },
+      },
+      {
+        tool: 'azure_storage_queue_names', said: 'which storage queues are there?', ...read, args: {},
+        verify: result => { expect(result.queues).toEqual(['events']); },
+      },
+      {
+        tool: 'azure_storage_queue_properties', said: 'how many messages are in events?', ...read, args: { queue: 'events' },
+        verify: result => { expect(result.approximateMessagesCount).toBe(1); },
+      },
+      {
+        tool: 'azure_storage_queue_create', said: 'create a reports queue', args: { queue: 'reports' },
+        verify: result => { expect(result.created).toBe(true); },
+      },
+      {
+        tool: 'azure_storage_queue_send', said: 'put a weekly report note on it', args: { queue: 'reports', message: 'weekly report ready' },
+        verify: () => { expect(account.queues.get('reports')).toHaveLength(1); },
+      },
+      {
+        tool: 'azure_storage_queue_peek', said: 'peek at the reports queue', ...read, args: { queue: 'reports' },
+        verify: result => { expect(result.messages).toMatchObject([{ messageText: 'weekly report ready' }]); },
+      },
+      {
+        tool: 'azure_storage_queue_receive', said: 'receive that message', args: { queue: 'reports' },
+        verify: result => {
+          expect(result.messages).toMatchObject([{ messageText: 'weekly report ready' }]);
+          received = result.messages[0];
+        },
+      },
+      {
+        tool: 'azure_storage_queue_delete_message', said: 'delete that message', writes: 0, refused: true,
+        args: reportsMessage, during: taps('reject', 0),
+        verify: result => {
+          expect(JSON.stringify(result)).toContain('Dan rejected the request.');
+          expect(account.queues.get('reports')).toHaveLength(1);
+        },
+      },
+      {
+        tool: 'azure_storage_queue_delete_message', said: 'no, do delete that message', writes: 1,
+        args: reportsMessage, during: taps('approve', 0),
+        verify: result => { expect(result).toEqual({ deleted: true }); expect(account.queues.get('reports')).toEqual([]); },
+      },
+      {
+        tool: 'azure_storage_queue_delete', said: 'delete the reports queue', writes: 0, refused: true,
+        args: { queue: 'reports' }, during: taps('reject', 1),
+        verify: () => { expect(account.queues.has('reports')).toBe(true); },
+      },
+      {
+        tool: 'azure_storage_queue_delete', said: 'yes, delete the whole reports queue', writes: 1,
+        args: { queue: 'reports' }, during: taps('approve', 1),
+        verify: result => { expect(result).toEqual({ deleted: true }); expect([...account.queues.keys()]).toEqual(['events']); },
+      },
+    ],
+  };
+}
+
+/** Asking again what is waiting to be deleted: the production Calendar tools over the Google stand-in. */
+const pendingDelete = () => {
+  let code: unknown;
+  return google(fake => [
+    {
+      tool: 'calendar_delete_event', said: 'delete the old subscription call', writes: 0, args: { eventId: eventIds.oldCall },
+      channelKeys: ['confirmationCode', 'instruction'],
+      verify: result => { code = result.confirmationCode; expect(result.status).toBe('awaiting_confirmation'); },
+    },
+    {
+      tool: 'calendar_get_pending_change', said: 'what was it you wanted me to confirm?', read: true, writes: 0, args: {},
+      channelKeys: ['confirmationCode', 'instruction'],
+      verify: result => {
+        expect(result).toMatchObject({
+          status: 'awaiting_confirmation', confirmationCode: code, summary: expect.stringMatching(/^Delete .+ from Google Calendar\.$/u),
+        });
+        expect(fake.event(eventIds.oldCall)).toBeDefined();
+      },
+    },
+  ]);
+};
 
 /** What Jarvis is watching for Dan, and finding what was said before: the production watch and conversation tools. */
 function watching(): Domain {
@@ -1256,6 +1643,7 @@ function pcControl(): Domain {
   ];
   return {
     options: {
+      iphoneVoice: true,
       appOptions: { browserAgent: agent },
       modules: store => {
         const service = new VisionWatchService(createFakeVisionModel(), createFakeVisionUsage().watch, store);
@@ -1406,7 +1794,7 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
       const runsBefore = runs.length;
       let tools: readonly McpRecord[] = [];
       world.foundry.enqueue(script(action, seen => { tools = [...seen]; }));
-      const redeliver = await voice.say(action.said, index + 1);
+      const [redeliver] = await Promise.all([voice.say(action.said, index + 1), action.during?.(world)]);
       // The script's record spans the conversation; this turn's calls are the last ones.
       const outcomes = tools.filter(record => record.tool === 'call_tool').slice(-calls(action).length).map(record => record.outcome);
       expect.soft(outcomes.map(outcome => outcome.body?.outcome), `${where} outcomes ${JSON.stringify(outcomes.map(outcome => outcome.body))}`)
@@ -1451,6 +1839,76 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
 
 afterAll(closeParityWorlds);
 
+describe('browser_do asked from the iPhone, by the state of that phone\'s screen stream', () => {
+  const noPhone = 'The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.';
+  type Stream = 'connected' | 'off' | 'off with the progress window skipped' | 'lost as the click runs' | 'no screen at all';
+
+  it.each(surfaces.flatMap(surface => (['connected', 'off', 'off with the progress window skipped', 'lost as the click runs', 'no screen at all'] as const)
+    .map(stream => [surface, stream] as const)))('%s, stream %s', { timeout: 120_000 }, async (surface, stream: Stream) => {
+    const domain = pcControl();
+    const runs: string[] = [];
+    let drop = () => {};
+    const world = await createParityWorld({ ...domain.options, ...(surface === 'live' ? { live: true } : {}),
+      onToolRun: tool => { runs.push(tool); if (tool === 'pc_browser_act' && stream === 'lost as the click runs') drop(); } });
+    try {
+      const commands = world.app.workspaceCommands;
+      if (stream !== 'no screen at all') {
+        ensureWorkspaceTab(commands, parityOwner);
+        const phone = await connectPhone(world, []);
+        drop = () => phone.close();
+      }
+      const voice = await speaker(surface, world);
+      if (stream === 'off' || stream === 'off with the progress window skipped') drop();
+      if (stream === 'off with the progress window skipped') {
+        const execute = commands.execute.bind(commands);
+        vi.spyOn(commands, 'execute').mockImplementation(async (owner, command, signal, options) =>
+          'view' in command && command.view.title === 'Browser task' ? undefined as never : execute(owner, command, signal, options));
+      }
+      let turn = 0;
+      const ask = async (tool: string) => {
+        const action = domain.actions.find(candidate => candidate.tool === tool)!;
+        let tools: readonly McpRecord[] = [];
+        world.foundry.enqueue(script(action, seen => { tools = [...seen]; }));
+        const redeliver = await voice.say(action.said, turn += 1);
+        const outcome = tools.filter(record => record.tool === 'call_tool').at(-1)!.outcome.body!;
+        const before = { runs: [...runs], writes: domain.writes().length };
+        await redeliver();
+        await sleep(250);
+        expect({ runs, writes: domain.writes().length }, 'redelivery repeats nothing').toEqual(before);
+        return outcome;
+      };
+      const clicks = () => domain.writes().filter(command => command === 'browser_act').length;
+
+      const outcome = await ask('browser_do');
+      // Typed Chat is not tied to a device: the progress window goes to whichever screen is connected.
+      const tied = surface !== 'chat';
+      if (stream === 'no screen at all' || (stream === 'off' && tied)) {
+        expect(outcome).toMatchObject({ outcome: 'refused',
+          result: { refused: stream === 'no screen at all' ? 'No active signed-in workspace is connected.' : noPhone } });
+        expect(runs).toEqual(['browser_do', 'pc_browser_tabs']);
+        expect(domain.writes(), 'only reads reached the PC').toHaveLength(0);
+        // The PC itself is reachable: the direct tools need no phone screen.
+        await ask('pc_browser_snapshot');
+        expect(await ask('pc_browser_act')).toMatchObject({ outcome: 'ok', result: { acted: true } });
+        expect(clicks()).toBe(1);
+      } else if (stream === 'lost as the click runs' && tied) {
+        expect(outcome).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true,
+          error: `Already ran page actions in the external browser (Chrome), but reading the page failed: ${noPhone} Check the page before repeating.` } });
+        expect(runs.at(-1), 'the task stops before it checks the result').toBe('pc_browser_snapshot');
+        expect(clicks()).toBe(1);
+      } else {
+        expect(outcome).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+        expect(clicks()).toBe(1);
+      }
+      await voice.end();
+    } finally {
+      vi.restoreAllMocks();
+      await world.close();
+      domain.close?.();
+    }
+  });
+});
+
 describe('everyday actions through Chat, Voice and Live', () => {
   it.each([
     ['calendar changes', calendar],
@@ -1466,6 +1924,8 @@ describe('everyday actions through Chat, Voice and Live', () => {
     ['drives Dan adjusted or removed', adjustedDrives],
     ['the PC from the phone', pcControl],
     ['Google Drive', driveFiles],
+    ['PI records, search and storage queues', piRecords],
+    ['a delete still waiting for its answer', pendingDelete],
   ] as const)('%s run once and end the same way', { timeout: 600_000 }, async (_name, build) => {
     const outcomes: Said[][] = [];
     for (const surface of surfaces) outcomes.push(await perform(surface, build));

@@ -44,7 +44,7 @@ import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
-// Only a world that opens the Live trial entry needs owner-session sign-in, so Chat and Voice worlds stay exactly as they were.
+// Only a world with an iPhone call needs owner-session sign-in, so other Chat and Voice worlds stay exactly as they were.
 const liveConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', JARVIS_OWNER_SESSION_ENABLED: 'true' });
 export const parityOwner = config.auth.ownerObjectId;
 const liveIphoneToken = `${ownerSessionTokenPrefix}iphone.session`;
@@ -78,6 +78,8 @@ export interface WorldOptions {
    * speak to it. Provider and Foundry are loopback fakes; nothing is paid or reached on a network.
    */
   readonly live?: boolean;
+  /** `openVoice()` is the call Dan's iPhone makes: `?scope=iphone`, signed in with the phone's own owner session, as the workspace stream is. */
+  readonly iphoneVoice?: boolean;
   /** Wire the Chat/Voice continuity owner into the gateway and the relay, as `index.ts` does. */
   readonly continuity?: boolean;
   /** A complete Google client and its clock in place of the `google` stub, e.g. the conformance fake; `googleCalls` then stays empty. */
@@ -586,12 +588,12 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
       : { ...module, tools: module.tools!.filter(tool => !provided.has(tool.name)) }));
   };
 
-  const app = buildApp(liveService ? liveConfig : config, logger, {
+  const app = buildApp(liveService || options.iphoneVoice ? liveConfig : config, logger, {
     ...options.appOptions,
     approvalInterpreter: createApprovalInterpreter({ model: async () =>
       JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     auth: async () => ({ objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
-    ...(liveService ? { ownerSessions } : {}),
+    ...(liveService || options.iphoneVoice ? { ownerSessions } : {}),
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
     ...(options.ownerInteractions ? { ownerInteractions: options.ownerInteractions } : {}),
     proactiveConversationContext: createProactiveConversationContext(
@@ -676,8 +678,10 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   async function openVoice(voiceOptions?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall> {
     const before = upstreamSockets.length;
     const beforeMai = maiSockets.length;
-    const query = voiceOptions ? `?scope=${voiceOptions.scope}` : '';
-    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice${query}`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
+    const scope = voiceOptions?.scope ?? (options.iphoneVoice ? 'iphone' : undefined);
+    const query = scope ? `?scope=${scope}` : '';
+    const token = options.iphoneVoice && scope === 'iphone' ? liveIphoneToken : 'aaa.bbb.ccc';
+    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice${query}`, [VOICE_SUBPROTOCOL, `jarvis.auth.${token}`]);
     const received: Array<Record<string, unknown>> = [];
     browser.on('message', (data) => { received.push(JSON.parse(data.toString()) as Record<string, unknown>); });
     cleanups.push(async () => { browser.terminate(); });
