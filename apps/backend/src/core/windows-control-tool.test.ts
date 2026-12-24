@@ -1529,6 +1529,37 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(sent).toHaveLength(2);
     });
 
+    it('treats a bare browser launch as an app open and leaves work inside the browser to PI', async () => {
+      const approved = 'Opening an installed browser itself, such as Chrome or Edge, counts as opening an installed app. '
+        + 'Requests to navigate or perform additional work inside the browser retain their existing handling.';
+      type SentQuestions = Record<string, { type?: string; instructions?: string; criteria?: Record<string, string> }>;
+      const sent: Array<{ state: { text: string }; questions: SentQuestions }> = [];
+      const h = pcHarness({
+        onDecision: (body) => {
+          const request = body as unknown as (typeof sent)[number];
+          sent.push(request);
+          return request.state.text === 'Åbn Chrome' ? pcDecision('pc_app_open', 'Chrome')(body) : decisionResponse(body);
+        },
+        async *piStream() { yield 'Working on it.'; },
+      });
+
+      expect((await h.sendChat('Åbn Chrome')).body).toContain('event: delta\ndata: {"text":"Opened Google Chrome."}');
+      expect(sent).toHaveLength(1);
+      expect(h.piInputs).toEqual([]);
+      const { questions } = sent[0]!;
+      expect(questions.target!.instructions).toContain(approved);
+      expect(questions.whole_request!.instructions).toContain(approved);
+      // Chat's check asks no v2 route question; only target, whole_request and the app name decide.
+      expect(Object.keys(questions).filter((key) => key.startsWith('win_app_'))).toEqual([]);
+
+      // Decision's answer is scripted: this covers what the backend does with a refusal, not the model's judgement.
+      for (const text of ['Åbn Chrome og gå til dr.dk', 'Find flybilletter i Chrome']) await h.sendChat(text);
+      expect(h.piInputs.map((input) => input.text)).toEqual(['Åbn Chrome og gå til dr.dk', 'Find flybilletter i Chrome']);
+      // PI's turns may read the front window and Chrome's tabs, but nothing is launched again.
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app'))
+        .toEqual([{ command: 'open_app', arguments: { app: 'Chrome' } }]);
+    });
+
     it('tells PI about the opened app when the next message was steered in while it was still opening', async () => {
       const h = pcHarness({
         onDecision: pcDecision('pc_app_open', 'Spotify'),

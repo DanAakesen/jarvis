@@ -65,10 +65,13 @@ export const WINDOWS_APP_DEFAULT_NONCOMMAND_MARGIN = 0.25;
 export const WINDOWS_APP_DEFAULT_NONCOMMAND_MAX_COMPETING = 0.2;
 export const WINDOWS_APP_DEFAULT_NONCOMMAND_NO_MAP_CONFIDENCE = 0.8;
 // Added to Decision's wording only while app actions on the turn's own PC are among the targets.
+// Dan's approved wording: change it only with his approval.
+const PC_APP_BROWSER_NOTE =
+  ' Opening an installed browser itself, such as Chrome or Edge, counts as opening an installed app. Requests to navigate or perform additional work inside the browser retain their existing handling.';
 export const PC_APP_WHOLE_REQUEST_NOTE =
-  ' Exception: opening or closing an app on this PC, or doing one thing inside it, counts as one standalone command here, not external work or another installed PC app.';
+  ` Exception: opening or closing an app on this PC, or doing one thing inside it, counts as one standalone command here, not external work or another installed PC app.${PC_APP_BROWSER_NOTE}`;
 export const PC_APP_TARGET_NOTE =
-  ' Opening or closing an app on this PC, or doing one thing inside it, is a listed pc_app_ action (category group_tools when categories are offered), not external work or another installed PC app. A Jarvis page, panel or window with its own listed target is never a pc_app_ action.';
+  ` Opening or closing an app on this PC, or doing one thing inside it, is a listed pc_app_ action (category group_tools when categories are offered), not external work or another installed PC app. A Jarvis page, panel or window with its own listed target is never a pc_app_ action.${PC_APP_BROWSER_NOTE}`;
 const PC_APP_ROUTE_NOTE =
   ' Opening or closing another app on this PC, or doing one thing inside it, is `noncommand` here, not a Jarvis screen control.';
 
