@@ -1,17 +1,17 @@
 import { usePageState } from "../design/PageMemory";
 import { PanelGrid, PanelSlot, type PageLayout } from "../design/PanelLayout";
 import { Roll } from "../design/Roll";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, GitMerge, Robot, Stack, Timer, Wallet, Warning } from "@phosphor-icons/react";
 import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryTask";
 import { Menu, MenuRow } from "../design/Menu";
 import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
-import { FactoryState, useFactoryRefresh, useLastAvailable } from "../chat/FactoryReadStatus";
-import { forDan, freshLabel, freshness, testAction, waitingCount, waitingFor } from "./overview";
+import { FactoryState, useFactoryRefresh, useLastAvailable, useTick } from "../chat/FactoryReadStatus";
+import { clockTime, forDan, freshLabel, freshness, testAction, waitingCount, waitingFor } from "./overview";
 import { refreshDim, refreshLine } from "../design/Loading";
 import { tone } from "../chat/FactoryDelivery";
-import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
-import { useWorkspaceRead } from "../ui/useWorkspaceRead";
+import { sampleJobs, sampleReleases, titleCase, validReleases, validTasks, type Job, type Project } from "../chat/factory-data";
+import { PageReadContext, useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { advice, agentRunning, calm, fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
 import { DeliveryPanel, useFactoryOverview } from "./DeliveryOverview";
 
@@ -22,49 +22,61 @@ const reportRows = 24, reportAge = 120000;
 const signature = (task: Job) => [task.state, task.checks, task.checkConclusion, task.pullRequest?.number, task.pullRequest?.state, task.attemptCount, task.latestSessionEndReason].join("|");
 type Known = Record<string, { at: number; signature: string; value: Delivery | null }>;
 type Floor = { key: string; tasks?: Job[]; statuses: Record<string, Delivery | null>; capped: boolean; loading: boolean; error?: string; at?: number };
+// What one project's line showed last, kept for the signed-in session so a return paints it at once. `run` lets only the newest read write it.
+type Kept = { floor?: Floor; reports: Known; run: number };
+const fresh = (): Kept => ({ reports: {}, run: 0 });
+// A report read before this window last changed a task is read again, also when the Floor was closed at the time.
+let changedAt = 0;
+if (typeof window !== "undefined") window.addEventListener("jarvis-factory-changed", () => { changedAt = Date.now(); });
 
 /** The tasks on the line of one project with the delivery report of each. */
 function useFloor(account: string | null, projectId: string) {
   const key = JSON.stringify([account, projectId]);
+  const reads = useContext(PageReadContext);
+  const kept = useMemo(() => reads.hold(account, "floor:" + projectId, fresh), [reads, account, projectId]);
+  const blank: Floor = { key, statuses: {}, capped: false, loading: true };
   const [version, setVersion] = useState(0);
-  const [floor, setFloor] = useState<Floor>({ key, statuses: {}, capped: false, loading: true });
-  const known = useRef<{ key: string; reports: Known }>({ key, reports: {} }), force = useRef(false);
+  const [floor, setFloor] = useState<Floor>(() => kept.floor ?? blank);
+  const force = useRef(false);
   useEffect(() => {
     let current = true;
-    const api = window.jarvisWindow, all = force.current;
+    const api = window.jarvisWindow, all = force.current, run = ++kept.run;
     force.current = false;
-    if (known.current.key !== key) known.current = { key, reports: {} };
-    const reports = known.current.reports;
-    setFloor(previous => previous.key === key ? { ...previous, loading: true } : { key, statuses: {}, capped: false, loading: true });
-    async function read() {
+    // A read that ends after Dan left the page still updates what he sees on return.
+    const publish = (next: Floor) => { if (run !== kept.run) return; kept.floor = next; if (current) setFloor(next); };
+    const read = <T,>(operation: string, params: Record<string, string>, preview: () => T, valid: (value: T) => boolean, forced: boolean) =>
+      reads.read<T>(api ? reads.key(account, operation, JSON.stringify(params)) : "", async () => api ? api.workspace<T>(operation, params) : preview(), valid, forced);
+    setFloor({ ...(kept.floor ?? blank), loading: true });
+    async function load() {
       if (api && !account) throw new Error("Sign in to load your workspace.");
-      const lists = await Promise.all(lineStates.map(state => api ? api.workspace<{ tasks: Job[] }>("factoryTasks", { projectId, state, offset: "0", limit: "50" })
-        : { tasks: sampleJobs().tasks.filter(task => task.projectId === projectId && task.state === state) }));
-      if (!lists.every(list => Array.isArray(list?.tasks) && list.tasks.every(task => task.id && task.title))) throw new Error("Jarvis returned an incomplete report. Refresh to try again.");
+      const lists = await Promise.all(lineStates.map(state => read<{ tasks: Job[] }>("factoryTasks", { projectId, state, offset: "0", limit: "50" },
+        () => ({ tasks: sampleJobs().tasks.filter(task => task.projectId === projectId && task.state === state) }), validTasks, version > 0)));
+      if (!lists.every(validTasks)) throw new Error("Jarvis returned an incomplete report. Refresh to try again.");
       const tasks = lists.flatMap(list => list.tasks).filter(onTheLine), capped = lists.some(list => list.tasks.length === 50);
+      const reports = kept.reports;
       const snapshot = () => Object.fromEntries(tasks.map(task => [task.id, reports[task.id]?.value ?? null]));
       const now = Date.now();
-      const wanted = tasks.slice(0, reportRows).filter(task => all || !reports[task.id] || reports[task.id].signature !== signature(task) || now - reports[task.id].at > reportAge);
-      if (current) setFloor({ key, tasks, statuses: snapshot(), capped, loading: wanted.length > 0, at: now });
+      const outdated = (task: Job) => !!reports[task.id] && (reports[task.id].signature !== signature(task) || reports[task.id].at <= changedAt);
+      const wanted = tasks.slice(0, reportRows).filter(task => all || !reports[task.id] || outdated(task) || now - reports[task.id].at > reportAge);
+      publish({ key, tasks, statuses: snapshot(), capped, loading: wanted.length > 0, at: now });
       if (!wanted.length) return;
       await Promise.all(wanted.map(async task => {
         let value: Delivery | null = null;
         try {
-          const report = api ? await api.workspace<Delivery>("factoryTaskStatus", { id: task.id }) : previewDelivery(task.id);
+          const report = await read<Delivery>("factoryTaskStatus", { id: task.id }, () => previewDelivery(task.id), validStatus, all || outdated(task));
           if (validStatus(report) && report.taskId === task.id) value = report;
         } catch { /* The row falls back to what the task record says. */ }
-        reports[task.id] = { at: now, signature: signature(task), value };
+        if (!(reports[task.id]?.at > now)) reports[task.id] = { at: now, signature: signature(task), value };
       }));
-      if (current) setFloor({ key, tasks, statuses: snapshot(), capped, loading: false, at: now });
+      publish({ key, tasks, statuses: snapshot(), capped, loading: false, at: now });
     }
-    void read().catch(e => { if (current) setFloor(previous => ({ ...previous, loading: false, error: e instanceof Error ? e.message : "Could not read the workspace." })); });
+    void load().catch(e => publish({ ...(kept.floor ?? blank), loading: false, error: e instanceof Error ? e.message : "Could not read the workspace." }));
     return () => { current = false; };
-  }, [key, version, account, projectId]);
-  const result = floor.key === key ? floor : { key, statuses: {}, capped: false, loading: true } as Floor;
+  }, [key, version, account, projectId, reads, kept]);
+  const result = floor.key === key ? floor : blank;
   return { ...result, data: result.tasks, refresh: () => setVersion(n => n + 1), reload: () => { force.current = true; setVersion(n => n + 1); } };
 }
 
-const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 // Only an issue with a decision or a test open is Dan's, and only the overview knows that: a stopped or paused task is not.
 const ballNames = { run: "Agent working", wait: "Waiting", you: "Ready or paused", test: "Awaiting test", bad: "Stopped", ok: "Merged" };
 
@@ -87,7 +99,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
   const overview = useFactoryOverview(account, project.id);
   useFactoryRefresh(floor.refresh);
   useFactoryRefresh(shipped.refresh);
-  useEffect(() => { if (tick) { floor.reload(); shipped.refresh(); overview.refresh(); } }, [tick]);
+  useTick(tick, () => { floor.reload(); shipped.refresh(); overview.refresh(); });
   useEffect(() => {
     const changed = () => { floor.reload(); overview.refresh(); };
     window.addEventListener("jarvis-factory-changed", changed);
@@ -112,7 +124,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
   const count = (test: (row: FloorRow) => boolean) => rows.filter(test).length;
   const working = rows.filter(row => row.ball === "run");
   const agents = [...new Set(working.map(row => row.task.agent))].map(agent => working.filter(row => row.task.agent === agent).length + " " + agent).join(" · ");
-  const lastLine = floor.error && floor.at ? "Last available · " + clock(floor.at) : undefined;
+  const lastLine = floor.error && floor.at ? "Last available · " + clockTime(floor.at) : undefined;
   const counts = overview.data?.counts;
   const waiting = counts && waitingCount(counts);
   const asks = overview.data?.items.filter(item => forDan(item.tone)).map(item => "#" + item.issue.number).join(" · ");
@@ -124,7 +136,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
 
   return <PanelGrid layout={layout} className="jv-floorview">
     <PanelSlot title="The line now" w={12}><section className="jv-panel" aria-label="The line now"><div className="jv-kpis">
-      <div className="jv-kpi"><div className="jv-kpi__label"><Stack aria-hidden="true" />On the line<span className="jv-grow" />{floor.at && <span className={"jv-fresh" + (floor.error ? " is-stale" : "")} title={floor.error}>{lastLine ?? (window.jarvisWindow ? "GitHub " + clock(floor.at) : "Sample data")}</span>}</div>
+      <div className="jv-kpi"><div className="jv-kpi__label"><Stack aria-hidden="true" />On the line<span className="jv-grow" />{floor.at && <span className={"jv-fresh" + (floor.error ? " is-stale" : "")} title={floor.error}>{lastLine ?? (window.jarvisWindow ? "GitHub " + clockTime(floor.at) : "Sample data")}</span>}</div>
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{rows.length - tests + more}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>{count(coding)} coding · {count(row => row.step === "queued" && row.ball !== "test")} queued</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Robot aria-hidden="true" />Agents working</div>
@@ -199,7 +211,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
         : <section className="jv-panel jv-ftask" aria-label="Selected task"><div className="jv-empty"><CaretRight aria-hidden="true" /><strong>No task selected</strong><span>Select a task on the line to steer it and follow its events.</span></div></section>}</PanelSlot>
       <PanelSlot title="Shipped" w={4}><section className="jv-panel jv-shipped" aria-label="Shipped">
         <header className={"jv-panel__head" + (shipped.loading && shipped.data ? refreshLine : "")}><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" />{shipped.error && shipped.data && <span className="jv-fresh is-stale" title={shipped.error}>Last available</span>}<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
-        {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className={"jv-scroll" + (shipped.loading ? refreshDim : "")}>
+        {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className={"jv-scroll" + (shipped.loading && !shipped.revalidating ? refreshDim : "")}>
           {merged.map(pull => {
             const release = shipped.data!.releases.find(item => item.sha === pull.headSha);
             const line = <><span className="jv-sub jv-num">#{pull.number}</span><span className="jv-mono jv-trunc jv-grow">{pull.branch}</span>

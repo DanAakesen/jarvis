@@ -10,7 +10,7 @@ import { windowBounds } from "./guided-health.mjs";
 import { between, previousBounds } from "./health-progress.mjs";
 import { sessionsOf, withoutOutliers } from "./health-math.mjs";
 import { standingWord, type Tone } from "../design/standing.mjs";
-import { useHealth, useMetric, useRows, useTrainingTargets, useWorkoutLog, valuesOf, yearOf, type Read } from "./health-read";
+import { pending, useHealth, useMetric, useRows, useTrainingTargets, useWorkoutLog, valuesOf, yearOf, type Read } from "./health-read";
 
 type Reading = Read<unknown> & { refresh: () => void };
 
@@ -24,7 +24,7 @@ export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, fi
   const waiting = reads.some(read => read.loading && read.data === undefined), failed = reads.find(read => read.error && read.data === undefined);
   const stale = !failed && reads.some(read => read.error);
   // Read again with something on screen: it stays, dimmed, under a running line.
-  const again = !failed && !waiting && reads.some(read => read.loading);
+  const again = !failed && !waiting && reads.some(pending);
   const place = usePanelPlace(title, w);
   if (place.hidden) return null;
   return <section className="jv-panel jv-hl-panel" data-layout-panel={title} data-w={w} data-size={sizeOf(place.w)} data-fit={fit || undefined} style={place.style} aria-label={panelName(title)}>

@@ -1,10 +1,11 @@
 import { Columns } from "../design/Columns";
-import { sizeOf, usePanelPlace } from "../design/PanelLayout";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Scales } from "@phosphor-icons/react";
-import { Empty, Failed, Loading } from "../design/Widget";
+import { Empty, Failed, Fresh, Loading } from "../design/Widget";
+import { refreshDim } from "../design/Loading";
 import { Chart, fixed, tone } from "../health/health-charts";
-import { useWorkspaceRead } from "../ui/useWorkspaceRead";
+import { pending, reportKey, useHealth, useStored } from "../health/health-read";
+import { Panel } from "../health/HealthParts";
 import { localDate, number, type QueryPage } from "./health-data";
 
 type Range = { metric_name: string; first_date: string; last_date: string };
@@ -19,40 +20,38 @@ function sampleReadings(range: Range): Reading[] {
     const date = new Date(range.first_date + "T12:00:00"); date.setMonth(index); return { metric_date: localDate(date), value, unit: "kg" };
   }).filter(r => r.metric_date <= range.last_date);
 }
+async function readAll(account: string | null, range: Range): Promise<Reading[]> {
+  const api = window.jarvisWindow;
+  if (!api) return sampleReadings(range);
+  if (!account) throw new Error("Sign in to load your health data.");
+  const readings: Reading[] = [], seen = new Set<string>();
+  let cursor: unknown;
+  for (;;) {
+    const page = await api.workspace<QueryPage<Reading>>("healthQuery", { source: "daily.health.metrics", metric: range.metric_name, startDate: range.first_date, endDate: range.last_date, limit: 500, ...(cursor ? { cursor } : {}) });
+    if (!Array.isArray(page?.items) || !page.coverage) throw new Error("Could not read the measurement history.");
+    readings.push(...page.items);
+    cursor = page.coverage.next;
+    if (!page.coverage.hasMore) break;
+    const key = JSON.stringify(cursor); if (!cursor || seen.has(key)) throw new Error("Could not finish paging the measurement history.");
+    seen.add(key);
+  }
+  return readings.filter(r => typeof r.value === "number" && Number.isFinite(r.value) && typeof r.metric_date === "string" && typeof r.unit === "string").sort((a, b) => a.metric_date.localeCompare(b.metric_date));
+}
 function Readings({ range }: { range: Range }) {
-  const [values, setValues] = useState<Reading[]>([]), [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const [version, setVersion] = useState(0), [unit, setUnit] = useState(""), [picked, setPicked] = useState<number | null>(null);
-  useEffect(() => {
-    let active = true; setBusy(true); setError(""); setPicked(null);
-    async function read() {
-      const api = window.jarvisWindow;
-      if (!api) return sampleReadings(range);
-      const readings: Reading[] = [], seen = new Set<string>();
-      let cursor: unknown;
-      do {
-        const page = await api.workspace<QueryPage<Reading>>("healthQuery", { source: "daily.health.metrics", metric: range.metric_name, startDate: range.first_date, endDate: range.last_date, limit: 500, ...(cursor ? { cursor } : {}) });
-        if (!active) return [];
-        if (!Array.isArray(page?.items) || !page.coverage) throw new Error("Could not read the measurement history.");
-        readings.push(...page.items);
-        cursor = page.coverage.next;
-        if (!page.coverage.hasMore) break;
-        const key = JSON.stringify(cursor); if (!cursor || seen.has(key)) throw new Error("Could not finish paging the measurement history.");
-        seen.add(key);
-      } while (active);
-      return readings;
-    }
-    void read().then(rows => { if (active) setValues(rows.filter(r => typeof r.value === "number" && Number.isFinite(r.value) && typeof r.metric_date === "string" && typeof r.unit === "string").sort((a, b) => a.metric_date.localeCompare(b.metric_date))); })
-      .catch(e => { if (active) setError(e.message); }).finally(() => { if (active) setBusy(false); });
-    return () => { active = false; };
-  }, [range, version]);
+  const { account } = useHealth();
+  const read = useStored(reportKey(account, "healthReadings", { metric: range.metric_name, from: range.first_date, to: range.last_date }), () => readAll(account, range));
+  const [unit, setUnit] = useState(""), [picked, setPicked] = useState<number | null>(null);
+  const values = read.data ?? [];
   const units = [...new Set(values.map(r => r.unit))], currentUnit = units.includes(unit) ? unit : units[0];
   const rows = values.filter(r => r.unit === currentUnit), i = picked !== null && picked < rows.length ? picked : rows.length - 1, selected = rows[i];
-  if (busy) return <Loading shape="chart" bare />;
-  if (error) return <Failed what="the measurements" error={error} retry={() => setVersion(n => n + 1)} />;
-  if (!selected) return <Empty icon={<Scales aria-hidden="true" />} title="No measurements in this range" />;
-  return <div className="jv-hl-measure">
+  if (read.loading && !read.data) return <Loading shape="chart" bare />;
+  if (read.error && !read.data) return <Failed what="the measurements" error={read.error} retry={read.refresh} />;
+  const stale = read.error && <Fresh state="stale">Not refreshed</Fresh>;
+  if (!selected) return <>{stale}<Empty icon={<Scales aria-hidden="true" />} title="No measurements in this range" /></>;
+  return <div className={"jv-hl-measure" + (pending(read) ? refreshDim : "")}>
     <div className="jv-col">
       <div className="jv-hl-stat"><span>{dateTitle(selected.metric_date)}</span><b className="num-md">{number(selected.value!)}<small className="jv-unit">{currentUnit}</small></b></div>
+      {stale}
       {units.length > 1 && <label className="jv-label">Unit<select className="jv-select" value={currentUnit} onChange={e => { setUnit(e.target.value); setPicked(null); }}>{units.map(v => <option key={v}>{v}</option>)}</select></label>}
       <Chart label={label(range.metric_name) + " from " + dateTitle(rows[0].metric_date) + " to " + dateTitle(rows.at(-1)!.metric_date)} unit={currentUnit} format={fixed(1)} min="auto" height={200}
         labels={rows.map(r => dateTitle(r.metric_date))} axis={rows.map(r => dateTitle(r.metric_date).replace(/,? \d{4}$/, ""))} picked={i} onPick={setPicked}
@@ -65,18 +64,17 @@ function Readings({ range }: { range: Range }) {
 }
 /** Every stored body measurement, by measure and year. */
 export function BodyTrends({ account }: { account: string | null }) {
-  const catalog = useWorkspaceRead(account, "healthHistory", { metric: "body" }, samples, valid);
+  const catalog = useStored(reportKey(account, "healthHistory", { metric: "body" }), async () => {
+    const api = window.jarvisWindow;
+    if (api && !account) throw new Error("Sign in to load your health data.");
+    const data = api ? await api.workspace<{ ranges: Range[] }>("healthHistory", { metric: "body" }) : samples();
+    if (!valid(data)) throw new Error("Jarvis returned an incomplete report. Refresh to try again.");
+    return data;
+  });
   const [index, setIndex] = useState("0");
   const ranges = catalog.data?.ranges ?? [], range = ranges[Number(index)] ?? ranges[0];
-  const place = usePanelPlace("Measurements", 12);
-  if (place.hidden) return null;
-  return <section className="jv-panel jv-hl-panel" data-layout-panel="Measurements" data-w={12} data-size={sizeOf(place.w)} style={place.style} aria-label="Measurements">
-    {place.handles}
-    <header className="jv-panel__head"><h3>Measurements</h3><span className="jv-sub">every stored reading{range ? " · " + ranges.length + (ranges.length === 1 ? " series" : " series") : ""}</span><span className="jv-grow" />
-      {!!ranges.length && <select className="jv-select" aria-label="Metric and year" value={String(ranges.indexOf(range))} onChange={e => setIndex(e.target.value)}>{ranges.map((r, i) => <option key={r.metric_name + r.first_date} value={i}>{label(r.metric_name)} · {r.first_date.slice(0, 4)}</option>)}</select>}</header>
-    <div className="jv-panel__body">
-      {range ? <Readings key={range.metric_name + range.first_date} range={range} /> : catalog.error ? <Failed what="the measurements" error={catalog.error} retry={catalog.refresh} />
-        : catalog.loading ? <Loading shape="chart" bare /> : <Empty icon={<Scales aria-hidden="true" />} title="No measurements recorded" />}
-    </div>
-  </section>;
+  return <Panel title="Measurements" w={12} reads={[catalog]} sub={"every stored reading" + (range ? " · " + ranges.length + " series" : "")}
+    controls={!!ranges.length && <select className="jv-select" aria-label="Metric and year" value={String(ranges.indexOf(range))} onChange={e => setIndex(e.target.value)}>{ranges.map((r, i) => <option key={r.metric_name + r.first_date} value={i}>{label(r.metric_name)} · {r.first_date.slice(0, 4)}</option>)}</select>}>
+    {() => range ? <Readings key={range.metric_name + range.first_date} range={range} /> : <Empty icon={<Scales aria-hidden="true" />} title="No measurements recorded" />}
+  </Panel>;
 }

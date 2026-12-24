@@ -39,5 +39,6 @@ export function useWorkspaceRead<T>(
     return () => {current = false;};
   }, [reads,slot,key, version, account, operation, serialized, preview, validate, enabled, maxAge]);
   const result = enabled && stored.key === key ? stored : {key,loading:enabled,data:undefined,error:undefined};
-  return {...result, refresh:() => setVersion(n => n + 1)};
+  // True while the copy from an earlier visit is read again, which is not a change Dan asked for.
+  return {...result, revalidating:result.loading&&result.data!==undefined&&version===0, refresh:() => setVersion(n => n + 1)};
 }

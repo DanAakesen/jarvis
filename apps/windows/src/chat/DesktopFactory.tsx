@@ -12,7 +12,7 @@ import type { Project, Releases } from "./factory-data";
 import { tone } from "./FactoryDelivery";
 import { agentRunning, calm } from "../factory/delivery";
 import { needsTest, toneNames } from "../factory/overview";
-import { FactoryState, useFactoryRefresh, useLastAvailable } from "./FactoryReadStatus";
+import { FactoryState, useFactoryRefresh, useLastAvailable, useTick } from "./FactoryReadStatus";
 import { FactoryCreate, FactoryDetail, stateName, stateTone } from "./FactoryTask";
 import { FloorView } from "../factory/FloorView";
 import { CleanupView } from "../factory/CleanupView";
@@ -29,8 +29,6 @@ const when = (iso?: string) => {
   return sameDay(at, new Date()) ? at.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : at.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 };
 const full = (iso?: string) => iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleString() : undefined;
-/** Runs a view's reads again when the page's Refresh button is pressed. */
-function useTick(tick: number, refresh: () => void) { useEffect(() => { if (tick) refresh(); }, [tick]); }
 
 function GitHubLink({ repo, kind, id, children }: { repo: string; kind: "issues" | "pull" | "commit"; id: number | string; children?: ReactNode }) {
   const [failed, setFailed] = useState(false);

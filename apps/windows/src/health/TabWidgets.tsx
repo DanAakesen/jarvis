@@ -12,7 +12,7 @@ import { budgetReport, listReport, localTime, metrics, monthName, monthReport, q
 import { HealthReadings } from "../chat/HealthReadings";
 import { filterWorkoutLog } from "./guided-health.mjs";
 import { activityName, rolling, streaks, weeksOf } from "./health-math.mjs";
-import { useHealth, useLifts, useMetric, useReport, useRows, valuesOf } from "./health-read";
+import { pending, useHealth, useLifts, useMetric, useReport, useRows, valuesOf } from "./health-read";
 import { useHealthProgress } from "./progress-data";
 import { Chart, DayGrid, Legend, Split, fixed, tone, whole } from "./health-charts";
 import { Panel, Stat, Stats, Stepper, average, dayText, known, lastKnown, mondays, signed, sum, takeMusclePick, useBody, useMusclePick, useTraining, useWindow, type Session } from "./HealthParts";
@@ -94,7 +94,7 @@ export function Runs() {
   const runs = training.sessions.filter(s => s.kind === "run" && s.km !== null && s.km > 0 && s.minutes !== null).slice(-20);
   const pace = runs.map(run => run.minutes! / run.km!), month = runs.filter(run => run.day >= addDays(today, -29));
   const paceText = (value: number) => Math.floor(value) + ":" + String(Math.round((value % 1) * 60) % 60).padStart(2, "0");
-  if (!training.workouts.loading && !training.workouts.error && !runs.length) return null;
+  if (!pending(training.workouts) && !training.workouts.error && !runs.length) return null;
   return <Panel title="Runs" sub={"last " + runs.length + " runs with a distance"} w={5} reads={training.reads}>{() => <>
     <Stats>
       <Stat label="Distance, 30 days" value={one(sum(month.map(run => run.km)))} unit="km" />
@@ -191,7 +191,7 @@ export function Distance() {
   const parts = [{ name: "Walking and running", unit: "km a day", values: valuesOf(distance.data?.items.filter(row => row.unit === "m"), "metric_date", view.year).map(v => v === null ? null : v / 1000), format: one, total: " km " + view.within },
     { name: "Flights climbed", unit: "a day", values: valuesOf(flights.data?.items, "metric_date", view.year), format: whole, total: " flights " + view.within }]
     .map(part => ({ ...part, cut: view.cut(part.values) })).filter(part => known(part.cut).length);
-  if (!distance.loading && !flights.loading && !parts.length) return null;
+  if (!pending(distance) && !pending(flights) && !parts.length) return null;
   return <Panel title="Distance and floors" sub={view.text} w={12} flush loading="chart" reads={[distance, flights]}>{() => <div className="jv-hl-thirds">{parts.map(part => <div key={part.name}>
     <Stat label={part.name} value={part.format(average(part.cut)!)} unit={part.unit} note={part.format(sum(part.cut)) + part.total} />
     <Chart label={part.name + " per " + view.per} unit={part.unit.replace(" a day", "")} format={part.format} height={140} labels={view.labels} axis={view.axis} layers={[{ kind: "bars", series: [{ name: part.name, colour: tone(1), values: view.fold(part.values) }] }]} />
@@ -399,7 +399,7 @@ export function Composition() {
   const lean = months.map(month => mean(body.lean, month)), fat = months.map(month => { const weight = mean(body.weight.map((v, i) => body.lean[i] === null ? null : v), month), slim = mean(body.lean, month); return weight === null || slim === null ? null : weight - slim; });
   const view = useWindow(), cutLean = known(view.cut(body.lean)), weights = view.cut(body.weight.map((v, i) => body.lean[i] === null ? null : v)), cutWeight = known(weights);
   const leanChange = cutLean.length > 1 ? cutLean.at(-1)! - cutLean[0] : null, weightChange = cutWeight.length > 1 ? cutWeight.at(-1)! - cutWeight[0] : null;
-  if (!body.reads.some(read => read.loading) && !known(lean).length) return null;
+  if (!body.reads.some(pending) && !known(lean).length) return null;
   return <Panel title="What the weight is made of" sub={"lean mass and fat mass per month" + (body.calculated ? " · calculated" : "")} w={7} reads={body.reads}>{() => <>
     {leanChange !== null && weightChange !== null && <Stats>
       <Stat label={"Weight, " + view.heading} value={signed(weightChange, one)} unit="kg" /><Stat label="Of it fat" value={signed(weightChange - leanChange, one)} unit="kg" /><Stat label="Of it lean mass" value={signed(leanChange, one)} unit="kg" /></Stats>}

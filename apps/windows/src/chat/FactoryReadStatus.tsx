@@ -23,6 +23,11 @@ export function useLastAvailable<R extends {key:string;loading:boolean;data?:unk
   failure.current=keepFailure(failure.current,read);
   return read.data===undefined?read:{...read,error:failure.current?.error};
 }
+/** Reads again when the page's Refresh button is pressed, not each time a view is opened after it was pressed once. */
+export function useTick(tick:number,refresh:()=>void) {
+  const seen=useRef(tick);
+  useEffect(()=>{if(seen.current!==tick){seen.current=tick;refresh();}},[tick]);
+}
 export function useFactoryRefresh(refresh:()=>void) {
   const latest=useRef(refresh);
   useEffect(()=>{latest.current=refresh;},[refresh]);

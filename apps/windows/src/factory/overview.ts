@@ -135,8 +135,11 @@ export function ago(iso: string, now = Date.now()) {
   if (!Number.isFinite(minutes)) return "–";
   return minutes < 1 ? "now" : minutes < 60 ? minutes + " min" : minutes < 1440 ? Math.round(minutes / 60) + " h" : Math.round(minutes / 1440) + " d";
 }
-/** The time of day, for "GitHub 14:02". */
-export const clockTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+/** The time of a read or a check, with the day when it was not today: an earlier report can still be on screen. */
+export const clockTime = (iso: string | number, now = new Date()) => {
+  const at = new Date(iso);
+  return at.toLocaleString(undefined, { ...(at.toDateString() === now.toDateString() ? {} : { month: "short", day: "numeric" } as const), hour: "2-digit", minute: "2-digit" });
+};
 /** "3 days" for 72 hours: how far back finished work is still listed. */
 export const doneWindow = (hours: number) => hours % 24 === 0 ? hours / 24 + (hours === 24 ? " day" : " days") : hours + " hours";
 /** The line for the second row of an item: what Dan would sort or ask by, in one place. */

@@ -1,11 +1,12 @@
 import { usePageState, usePageTopic } from "../design/PageMemory";
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { ArrowClockwise, Barbell, Check, Plus } from "@phosphor-icons/react";
 import { LayoutTools, PanelGrid, usePageLayout } from "../design/PanelLayout";
 import { ChartEditing } from "../design/charts";
 import type { Note } from "../library/useLibrary";
 import { mobileLog } from "../library/gym-note";
 import { clock, Fresh } from "../design/Widget";
+import { refreshLine } from "../design/Loading";
 import { useGuidedView } from "../control/useGuidedView";
 import { resolveHealthGuide, windowBounds } from "../health/guided-health.mjs";
 import { addDays } from "../home/home-data.mjs";
@@ -130,6 +131,8 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
   const [day, setDay] = usePageState("periodDay", today, !!initial);
   const scope = useMemo(() => ({ store, account, today, span, day }), [store, account, today, span, day]);
   const layout = usePageLayout("Health", tab);
+  // Coming back checks today's figures behind what is shown, so one line under the heading says so.
+  const revalidating = useSyncExternalStore(store.subscribe, store.revalidating);
   // The confirmation of a save goes away by itself.
   useEffect(() => { if (!receipt) return; const timer = window.setTimeout(() => setReceipt(""), 3000); return () => window.clearTimeout(timer); }, [receipt]);
   function saved(message: string, next?: Tab) {
@@ -142,7 +145,7 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
   return <HealthContext.Provider value={scope}>
     <HealthGuidedViews root={root} tab={tab} setTab={setTab} span={span} setSpan={setSpan} sessionFilter={sessionFilter} setSessionFilter={setSessionFilter} hiddenPanels={layout.scope.hidden} busy={layout.editing || !!capture || !!editing} />
     <div ref={root} className="jv jv-page jv-health-page" onKeyDown={layout.onKeyDown}>
-    <header className="jv-pagehead"><h1>Health</h1><Synced /><span className="jv-grow" />
+    <header className={"jv-pagehead" + (revalidating ? refreshLine : "")}><h1>Health</h1><Synced /><span className="jv-grow" />
       {span === "day" && <DayStepper today={today} day={day} setDay={setDay} />}
       <div className="jv-seg" role="group" aria-label="Period" data-control="choice">{spans.map(([days, name]) => <button type="button" key={days} aria-pressed={span === days} onClick={() => setSpan(days)}>{name}</button>)}</div>
       {!layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh health data" title="Refresh" onClick={() => { store.refresh(); refreshSleepGoal(); }}><ArrowClockwise size={15} aria-hidden="true" /></button>}

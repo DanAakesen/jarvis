@@ -1,12 +1,15 @@
 import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 import { addDays, daysBetween } from "../home/home-data.mjs";
-import { listReport, sampleLifts, sampleWorkouts, type Lift, type QueryPage, type Row, type Workout } from "../chat/health-data";
+import { listReport, localDate, sampleLifts, sampleWorkouts, type Lift, type QueryPage, type Row, type Workout } from "../chat/health-data";
 
-export type Read<T> = { data?: T; loading: boolean; error?: string };
+/** `quiet`: what is on screen is from today and is only being checked again. */
+export type Read<T> = { data?: T; loading: boolean; error?: string; quiet?: boolean };
+/** A read with nothing settled to show yet. */
+export const pending = (read: Read<unknown>) => read.loading && !read.quiet;
 export type Rows = { items: Row[]; synced: string | null; partial: boolean; from?: string; to?: string };
 export type WorkoutLogReport = { items: Workout[]; hasMore?: boolean };
 type Page = QueryPage<Row> & { freshness?: { sourceProcessedCommittedAt?: string | null } };
-type Entry = { load: () => Promise<unknown>; state: Read<unknown>; run: number; name?: string };
+type Entry = { load: () => Promise<unknown>; state: Read<unknown>; run: number; name?: string; day?: string };
 const waiting: Read<never> = { loading: true };
 
 /** Every read of the Health page, kept by key so the tabs share what is loaded and one refresh reloads it all. */
@@ -38,7 +41,8 @@ export class HealthStore {
     if(!entry)this.ensure(key,load,name);
     else if(!count&&!entry.state.loading){
       entry.load=load;
-      void this.fetch(key);
+      // Yesterday's answer is not passed off as current: it is dimmed while it is read again.
+      void this.fetch(key,entry.day===localDate(new Date()));
     }
     return ()=>{
       const remaining=(this.mounted.get(key)??1)-1;
@@ -48,16 +52,21 @@ export class HealthStore {
   }
   /** Reloads one read, or all of them. What is on screen stays until the new answer is in. */
   refresh(key?: string) { for (const name of key ? [key] : [...this.entries.keys()]) void this.fetch(name); }
-  private async fetch(key: string) {
+  /** Something on screen is being checked again without covering it. */
+  revalidating = () => [...this.entries.values()].some(entry => entry.state.loading && entry.state.quiet);
+  private async fetch(key: string, quiet = false) {
     const entry = this.entries.get(key);
     if (!entry) return;
     const run = ++entry.run;
-    entry.state = { data: entry.state.data, loading: true };
+    quiet &&= entry.state.data !== undefined;
+    // A quiet check keeps an earlier failure on show until the new answer is in.
+    entry.state = { data: entry.state.data, loading: true, ...(quiet ? { quiet, error: entry.state.error } : {}) };
     this.emit();
     try {
       const data = await entry.load();
       if (run === entry.run) {
         entry.state = { data, loading: false };
+        entry.day = localDate(new Date());
         if (entry.name && this.owner) void window.jarvisWindow?.workspace("saveLocal", { owner: this.owner, key: "health:" + entry.name, value: data }).catch(() => { /* The copy is only a head start. */ });
       }
     } catch (e) {
