@@ -48,7 +48,7 @@ function Tile({ id, colour, icon, label, value, unit, bar, foot, spark, more, li
   const pct = delta && Number.isFinite(delta.share) ? Math.round(Math.abs(delta.share) * 100) : null;
   const way = better && delta ? changeWay(delta.share, better) : null;
   const change = !live && pct !== null && <><span className="jv-grow" /><span className={"jv-delta" + (pct === 0 ? "" : delta!.share > 0 ? " is-up" : " is-down") + (way ? " is-" + way : "")} title={(pct === 0 ? "Level with " : pct + "% " + (delta!.share > 0 ? "above " : "below ")) + delta!.against + (way ? ", which is " + (way === "good" ? "better" : "worse") : "")}>{pct === 0 ? "level" : pct + "%"}</span></>;
-  const meter = !numbers && bar !== undefined && <div className={"jv-kpi__bar" + (tone && bar !== null ? " is-" + tone : "")} role="img" aria-label={bar === null ? "No target to measure against" : Math.round(bar) + "% of target" + (tone ? ", " + standingWord(tone, lower) : "")}><i style={{ "--v": bar ?? 0 } as React.CSSProperties} /></div>;
+  const meter = !numbers && bar !== undefined && <div className={"jv-kpi__bar" + (bar === null ? " is-none" : tone ? " is-" + tone : "")} role="img" aria-label={bar === null ? "No target to measure against" : Math.round(bar) + "% of target" + (tone ? ", " + standingWord(tone, lower) : "")}><i style={{ "--v": bar ?? 0 } as React.CSSProperties} /></div>;
   // With a chart the figures are the button and the chart stands below it, so the chart can be read and focused.
   const head = <>
     <div className="jv-kpi__label">{icon}{label}{live && <><span className="jv-grow" /><span className="jv-status jv-status--accent jv-status--live"><i className="jv-dot" aria-hidden="true" />Live</span></>}{change}</div>
@@ -83,8 +83,9 @@ function Trend({ type, name, data, days, unit, format, goal, label, counts, befo
         layers={[{ kind: "bars", series: [{ name, colour: tone(1), values: data }] }]} />}</div>;
 }
 
-export function ActivityWidget({ account, today, period, setPeriod, openHealth, openTargets }: {
+export function ActivityWidget({ account, today, period, setPeriod, openHealth, openTargets, onDayRows }: {
   account: string | null; today: string; period: Period; setPeriod: (period: Period) => void; openHealth: (route: HealthRoute) => void; openTargets: () => void;
+  onDayRows?: (rows: number | null) => void;
 }) {
   const widget = useContext(WidgetContext)!;
   const monday = weekStart(today);
@@ -234,7 +235,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
         budgetNote={budgetNote ?? (typeof kcal?.remainingKcal === "number" ? null : text(budget, "Not enough data today"))} protein={todayRead?.todayBudget.protein ?? budget.data?.protein}
         steps={{ value: serverDay ? serverDay.steps : todayOf(steps, "metric_date", stepOf), target: stepTarget, note: serverDay ? "No steps synced today" : text(steps, "No steps synced today") }}
         sleep={{ value: serverDay ? serverDay.sleepHours : todayOf(sleep, "sleep_date", sleepValue), target: sleepTarget, targetUnavailable: sleepTargetUnavailable, note: serverDay ? "No sleep synced for last night" : text(sleep, "No sleep synced for last night") }}
-        workouts={todaySessions} log={logMap} muscles={muscleDays(logged.data?.items ?? []).get(today)?.groups ?? []} openHealth={openHealth} openTargets={openTargets} />
+        workouts={todaySessions} log={logMap} muscles={muscleDays(logged.data?.items ?? []).get(today)?.groups ?? []} openHealth={openHealth} openTargets={openTargets} onRows={onDayRows} />
     : <div className={"jv-kpis jv-kpis--fit" + (roomy ? " jv-kpis--roomy" : "") + tight + (tiles.tileWidth < 130 ? " jv-kpis--narrow" : "")} ref={watch} style={{ "--cols": tiles.columns } as React.CSSProperties}>
       {!tileParts.some(show) && <p className="jv-note-line">Protein is shown in the Day view.</p>}
       {show("gym") && <Tile numbers={numbers} icon={<Barbell size={size} />} id="gym" colour={widget.colours.gym} label="Gym" {...gym} open={() => openHealth({ metric: "training", period: "Week" })} />}

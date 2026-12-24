@@ -99,21 +99,22 @@ export function shownItems(layout) {
   return layout.grid === "free" ? shown.sort((a, b) => a.y - b.y || a.x - b.x) : shown;
 }
 
-/** The rows the Free grid shows when one widget takes no room (the Home message with nothing to say). Only what lay below it moves up, by at most
- * its height and never into another widget; the saved places stay as they are. Other grids flow by themselves and need no rows.
- * @param {Layout} layout @param {WidgetId} id @returns {Record<string,number>} row of every other shown widget */
-export function reclaimRows(layout, id) {
+/** The rows the Free grid shows when one widget takes less room than its saved size: none (the Home message with nothing to say)
+ * or `keep` rows (the Day card fitted to its content). Only what lay below it moves up, by at most the rows freed and never into
+ * another widget; the saved places stay as they are. Other grids flow by themselves and need no rows.
+ * @param {Layout} layout @param {WidgetId} id @returns {Record<string,number>} row of every shown widget that takes room */
+export function reclaimRows(layout, id, keep = 0) {
   /** @type {Record<string,number>} */
   const rows = {};
   const gone = layout.items.find(item => item.id === id && !item.hidden);
-  if (!gone || layout.grid !== "free") return rows;
+  if (!gone || layout.grid !== "free" || keep >= gone.h) return rows;
   const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
   /** @type {Item[]} */
   const placed = [];
-  for (const item of layout.items.filter(other => !other.hidden && other.id !== id).sort((a, b) => a.y - b.y || a.x - b.x)) {
+  for (const item of layout.items.filter(other => !other.hidden && (keep || other.id !== id)).sort((a, b) => a.y - b.y || a.x - b.x)) {
     let y = item.y;
-    if (item.y >= gone.y + gone.h) while (y > Math.max(1, item.y - gone.h) && !placed.some(other => hit({ ...item, y: y - 1 }, other))) y--;
-    placed.push({ ...item, y });
+    if (item.y >= gone.y + gone.h) while (y > Math.max(1, item.y - (gone.h - keep)) && !placed.some(other => hit({ ...item, y: y - 1 }, other))) y--;
+    placed.push({ ...item, y, h: item.id === id ? keep : item.h });
     rows[item.id] = y;
   }
   return rows;

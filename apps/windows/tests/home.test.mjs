@@ -389,3 +389,50 @@ test("with no Home message, the Free grid shows the widgets below it higher with
   assert.deepEqual(reclaimRows({ ...fresh, grid: 3 }, "briefing"), {});
   assert.deepEqual(reclaimRows({ ...fresh, items: fresh.items.map(item => item.id === "briefing" ? { ...item, hidden: true } : item) }, "briefing"), {});
 });
+
+test("a widget shorter than its saved size gives back only the blank rows and never slides anything into it", () => {
+  const fresh = defaultLayout();
+  const activity = fresh.items.find(item => item.id === "activity");
+  const tall = normalize({ ...fresh, items: fresh.items.map(item => item.id === "activity" ? { ...item, h: 20 }
+    : item.y > activity.y ? { ...item, y: item.y + 20 - activity.h } : item) });
+  const before = JSON.stringify(tall);
+  const rows = reclaimRows(tall, "activity", 8);
+  const all = shownItems(tall).map(item => ({ ...item, y: rows[item.id], h: item.id === "activity" ? 8 : item.h }));
+  assert.equal(rows.activity, tall.items.find(item => item.id === "activity").y);
+  assert.ok(all.some(item => item.y < tall.items.find(other => other.id === item.id).y), "what sits below moves up");
+  for (const a of all) for (const b of all) if (a !== b) assert.ok(!(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h), `${a.id} and ${b.id} stay apart`);
+  assert.equal(JSON.stringify(tall), before, "the saved layout is not touched");
+  assert.deepEqual(reclaimRows(tall, "activity", 20), {});
+});
+
+test("the Activity Day view links a workout only when there is one, draws no bar without a target and borrows no other widget's styles", async () => {
+  const { createServer } = await import("vite"), { createElement } = await import("react"), { renderToStaticMarkup } = await import("react-dom/server");
+  const { fileURLToPath } = await import("node:url"), { tmpdir } = await import("node:os"), { join } = await import("node:path");
+  // The icon package takes about a minute to load and no icon is under test.
+  const icons = ["ArrowUpRight", "Barbell", "Footprints", "Moon", "ChartBar", "ChartLine", "ChartScatter", "Columns", "GridNine", "Stack", "Triangle"];
+  const vite = await createServer({ configFile: false, envDir: false, logLevel: "silent", root: fileURLToPath(new URL("..", import.meta.url)), cacheDir: join(tmpdir(), "jarvis-activity-day-test"),
+    server: { middlewareMode: true, watch: null, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, ssr: { noExternal: ["@phosphor-icons/react"] },
+    plugins: [{ name: "icon-stub", enforce: "pre", resolveId: id => id === "@phosphor-icons/react" ? "\0icons" : null,
+      load: id => id === "\0icons" ? "const Icon=()=>null;export{" + icons.map(name => "Icon as " + name).join(",") + "};" : null }] });
+  try {
+    const { ActivityDay } = await vite.ssrLoadModule("/src/home/ActivityDay.tsx");
+    const none = { value: null, target: null, note: "Not synced" };
+    const day = (workouts, sleep) => renderToStaticMarkup(createElement(ActivityDay, { show: () => true, kcal: undefined, restingBurned: null, activeBurned: null, budgetNote: null, protein: undefined,
+      steps: none, sleep, workouts, log: new Map(), openHealth() {}, openTargets() {} }));
+    const goal = (html, id) => html.split('data-home-goal="' + id + '"')[1].split("</button>")[0];
+
+    const empty = day([], { value: 7, target: null, note: "" });
+    assert.match(empty, /No workout today/);
+    assert.doesNotMatch(empty, /View workout/);
+    assert.match(goal(empty, "sleep"), /jv-kpi__bar is-none/, "7 hours with no target draws no bar");
+    assert.doesNotMatch(day(null, none), /View workout/);
+
+    const trained = day([{ id: "a", source: "healthkit", activeKcal: 300, type: "Running", name: "Run" }], { value: 7, target: 8, note: "" });
+    assert.match(trained, /View workout/);
+    assert.doesNotMatch(goal(trained, "sleep"), /is-none/);
+
+    // jv-day is the Calendar widget's hour grid and jv-goal a chart's dashed goal line.
+    const classes = (empty + trained).match(/class="[^"]*"/g).flatMap(value => value.slice(7, -1).split(/\s+/));
+    assert.deepEqual(classes.filter(name => /^jv-(day|goal)(__|$)/.test(name)), []);
+  } finally { await vite.close(); }
+});
