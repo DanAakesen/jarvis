@@ -104,8 +104,12 @@ export function sampleProgress(query: ProgressQuery, today: string): HealthProgr
   const date = query.date ?? today, { current, previous } = ranges(query.period, date, today), make = dayMaker(today);
   const days = daysBetween(current.from, current.to).map(make), previousDays = daysBetween(previous.from, previous.to).map(make);
   const now = make(today), training = sessions(today, current.from, current.to);
+  const muscleDays = [...new Set(training.filter(s => s.category === "gym").map(s => s.date))].map(date => {
+    const gym = training.filter(s => s.category === "gym" && s.date === date);
+    return { date, muscleGroups: [...new Set(gym.flatMap(s => s.muscleGroups))], appleWorkoutIds: gym.map(s => s.id) };
+  });
   const groups = new Map<WorkoutMuscleGroup, number>();
-  for (const session of training) for (const group of session.muscleGroups) groups.set(group, (groups.get(group) ?? 0) + 1);
+  for (const day of muscleDays) for (const group of day.muscleGroups) groups.set(group, (groups.get(group) ?? 0) + 1);
   const strength = training.some(s => s.lifts.length) ? [
     { exerciseKey: "back squat", exerciseName: "Back Squat", reps: 5, previousKg: 95, currentKg: 100, changeKg: 5 },
     { exerciseKey: "bench press", exerciseName: "Bench Press", reps: 5, previousKg: 80, currentKg: 80, changeKg: 0 },
@@ -124,7 +128,7 @@ export function sampleProgress(query: ProgressQuery, today: string): HealthProgr
     todayBurn: { restingKcal: now.restingKcal, activeKcal: now.activeKcal, totalKcal: now.burnedKcal, restingAsOf: null, activeAsOf: null },
     targets, strength,
     training: {
-      current: { ...counts(training), sessions: training, muscleGroups: [...groups].map(([group, count]) => ({ group, sessions: count })), unlinkedLifts: [] },
+      current: { ...counts(training), sessions: training, muscleGroups: [...groups].map(([group, count]) => ({ group, sessions: count })), muscleDays, unlinkedLifts: [] },
       previous: counts(sessions(today, previous.from, previous.to)),
     },
   };
