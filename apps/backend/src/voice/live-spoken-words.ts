@@ -61,8 +61,11 @@ export type LiveSpokenWordsRead =
 export interface LiveSpokenWords {
   /** Every sideband event of the grant's session, in delivery order. Never throws on an event it does not understand. */
   observe(event: Readonly<Record<string, unknown>>): void;
-  /** A typed message's answer was just written, or queued, to this session's model as append `eventId` (`live-typed-input.ts` T12). */
-  typedAnswerHandedOff(eventId: string): void;
+  /**
+   * A typed message's answer was just written, or queued, to this session's model as append `eventId` (`live-typed-input.ts` T12).
+   * Without `eventId`, the answer could not be handed over; the typed message is a turn boundary all the same.
+   */
+  typedAnswerHandedOff(eventId?: string): void;
   /**
    * Whether a delegation may come from the model reading a typed answer, so nothing it asks for may run: it was first seen after a
    * hand-off, its `offset_ms` is not before that append (as its acknowledgement placed it), and Dan has said nothing in its window,
@@ -154,7 +157,7 @@ export function createLiveSpokenWords(): LiveSpokenWords {
   const output: LiveFragment[] = [];
   // Each typed hand-off with the latest place on the timeline heard of by then and, once acknowledged, where the append starts on
   // it; and how many hand-offs each delegation was first seen after.
-  const typed: Array<{ readonly eventId: string; readonly seen: number; at?: number }> = [];
+  const typed: Array<{ readonly eventId: string | undefined; readonly seen: number; at?: number }> = [];
   const typedBefore = new Map<string, number>();
   let latest = 0;
   // A redelivered input fragment (same words at the same place) is not said twice.
@@ -246,7 +249,7 @@ export function createLiveSpokenWords(): LiveSpokenWords {
           typedBefore.set(id, typed.length);
         }
       } else if (event.type === 'session.thinking.appended') {
-        const sent = typed.find(item => item.eventId === event.client_event_id);
+        const sent = typed.find(item => item.eventId !== undefined && item.eventId === event.client_event_id);
         const at = millis(event.start_ms);
         if (sent && at !== undefined) sent.at = at;
         latest = Math.max(latest, at ?? 0);

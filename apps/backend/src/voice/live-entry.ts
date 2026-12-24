@@ -301,7 +301,7 @@ LiveTransportOptions,
   /** Called once a typed turn's answer is in History, with the turn's `clientMessageId` and the answer's message id. */
   readonly typedAnswerStored?: (clientMessageId: string, messageId: string) => void;
   /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
-  readonly typedAnswerHandedOff?: (epoch: number, eventId: string) => void;
+  readonly typedAnswerHandedOff?: (epoch: number, eventId?: string) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -1423,6 +1423,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
           onOutcome: outcome => {
             if (outcome.kind === 'handoff') {
+              // An answer that never reaches Live (too long, or not writable) still leaves a typed message newer than what was said.
+              if (outcome.state === 'not_delivered') {
+                try { typedAnswerHandedOff?.(outcome.epoch); } catch (error) { log.warn({ where: 'typed_handed_off', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+              }
               log.info(
                 { outcome: outcome.state, ...(outcome.why ? { why: outcome.why } : {}), ...(outcome.code ? { reason: outcome.code } : {}), epoch: outcome.epoch },
                 'voice.live_entry.typed_handoff',

@@ -7114,6 +7114,24 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     }
   });
 
+  it('takes nothing older than a typed answer too long to hand to Live', async () => {
+    const { service, provider, store, device, sessionId, commentary } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan('Delete the old file.', 1_000);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Tell me everything.');
+    await until(() => provider.runs.length === 1, 'the typed turn');
+    const long = 'Long answer. '.repeat(150).trim();
+    provider.runs[0]!.finish(long);
+    await until(() => store.messages.some(message => message.text === long), 'the typed answer stored');
+    live.dan('Stop.', 5_200);
+    live.handoff(1, 6_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 2, 'the new words');
+    expect(commentary()).toEqual([]);
+    expect(provider.runs[1]!.text).toBe('Stop.');
+  });
+
   it('takes nothing from before a reconnect, whose new session counts its timeline from zero', async () => {
     const call = await startTrialCall();
     const { service, provider, device, sessionId } = call;
