@@ -300,6 +300,8 @@ LiveTransportOptions,
   readonly beforeTypedSave?: () => Promise<unknown>;
   /** Called once a typed turn's answer is in History, with the turn's `clientMessageId` and the answer's message id. */
   readonly typedAnswerStored?: (clientMessageId: string, messageId: string) => void;
+  /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
+  readonly typedAnswerHandedOff?: (epoch: number, eventId: string) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -1261,7 +1263,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedAnswerHandedOff, ...transportBindings } = bindings;
         beforeTypedSave = saidFirst;
         typedAnswerStored = answerNamed;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's reply-aloud append
@@ -1385,6 +1387,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         const answered: typeof answeredTurn = {
           ...answeredTurn,
           ...(visuals ? { visual: visuals.resolve, confirmVisual: visuals.confirm } : {}),
+          speak: (content, eventId) => {
+            const epoch = answeredTurn.epoch();
+            const outcome = answeredTurn.speak(content, eventId);
+            if (epoch !== undefined && (outcome === 'sent' || outcome === 'queued')) {
+              try { typedAnswerHandedOff?.(epoch, eventId); } catch (error) { log.warn({ where: 'typed_handed_off', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+            }
+            return outcome;
+          },
           run: (request, onDispatched, hold) => {
             const callId = `${TYPED_CALL_PREFIX}${request.messageId}`;
             if (typedTurns.has(callId)) return answeredTurn.run(request, onDispatched, hold);

@@ -34,6 +34,15 @@ export type LiveSpokenWordsRead =
 export interface LiveSpokenWords {
   /** Every sideband event of the grant's session, in delivery order. Never throws on an event it does not understand. */
   observe(event: Readonly<Record<string, unknown>>): void;
+  /** A typed message's answer was just written, or queued, to this session's model as append `eventId` (`live-typed-input.ts` T12). */
+  typedAnswerHandedOff(eventId: string): void;
+  /**
+   * Whether a delegation may come from the model reading a typed answer, so nothing it asks for may run: it was first seen after a
+   * hand-off, its `offset_ms` is not before that append (as its acknowledgement placed it), and no word in its window arrived after the
+   * hand-off. Foundry does not say what caused a delegation, so this also refuses a request Dan had finished saying that Foundry
+   * delegates only once the model has the typed answer. It cannot separate older words from newer ones once Dan has spoken again.
+   */
+  onlyTypedAnswer(delegationId: string): boolean;
   read(delegationId: string): LiveSpokenWordsRead;
   /**
    * `read`'s words together with what Dan has gone on to say until Jarvis next speaks, so a sentence a delegation cut in two can be
@@ -66,6 +75,10 @@ export function readLiveFragment(event: Readonly<Record<string, unknown>>): Live
 export function createLiveSpokenWords(): LiveSpokenWords {
   const input: LiveFragment[] = [];
   const output: LiveFragment[] = [];
+  // Each typed hand-off with the number of input fragments heard by then and, once acknowledged, where the append starts on the
+  // timeline; and how many hand-offs each delegation was first seen after.
+  const typed: Array<{ readonly eventId: string; readonly heard: number; at?: number }> = [];
+  const typedBefore = new Map<string, number>();
   // A redelivered input fragment (same words at the same place) is not said twice.
   const taken = new Set<string>();
   const passedOn = new Set<LiveFragment>();
@@ -80,6 +93,14 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     return { from, at };
   };
   return {
+    typedAnswerHandedOff: eventId => { typed.push({ eventId, heard: input.length }); },
+    onlyTypedAnswer: delegationId => {
+      const span = window(delegationId);
+      if (!span) return false;
+      const handoff = typed.slice(0, typedBefore.get(delegationId)).reverse().find(sent => sent.at === undefined || span.at >= sent.at);
+      return !!handoff && !input.slice(handoff.heard)
+        .some(fragment => fragment.text.trim() && fragment.start >= span.from && fragment.start < span.at);
+    },
     observe: event => {
       if (event.type === 'session.input_transcript.delta') {
         const fragment = readLiveFragment(event);
@@ -93,7 +114,14 @@ export function createLiveSpokenWords(): LiveSpokenWords {
       } else if (event.type === 'session.delegation.created') {
         const id = record(event.delegation)?.id;
         const offset = millis(event.offset_ms);
-        if (typeof id === 'string' && offset !== undefined && !offsets.has(id)) offsets.set(id, offset);
+        if (typeof id === 'string' && offset !== undefined && !offsets.has(id)) {
+          offsets.set(id, offset);
+          typedBefore.set(id, typed.length);
+        }
+      } else if (event.type === 'session.thinking.appended') {
+        const sent = typed.find(item => item.eventId === event.client_event_id);
+        const at = millis(event.start_ms);
+        if (sent && at !== undefined) sent.at = at;
       }
     },
     window,

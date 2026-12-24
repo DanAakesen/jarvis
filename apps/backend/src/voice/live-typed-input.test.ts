@@ -1431,18 +1431,23 @@ describe('typed input host', () => {
       expect(state(r)).toMatchObject({ handoff: 'not_delivered', why });
     });
 
-    it('an answer whose composed append is over the provider byte bound is stored and not voiced, never cut', async () => {
-      const bytes = (message: string, answer: string) => Buffer.byteLength(liveTypedReplyAloud(message, answer), 'utf8');
+    it('an answer whose composed append is over the provider byte bound leaves out the quoted message, then is stored and not voiced, never cut', async () => {
+      const bytes = (message: string | undefined, answer: string) => Buffer.byteLength(liveTypedReplyAloud(message, answer), 'utf8');
       // The bound is on everything written, wrapper and quoted message included, and counts bytes, not characters.
       for (const answered of ['abcde', 'æøåæø', 'She said "go".\nNow.']) {
-        const limit = bytes('turn 1', answered);
-        const fits = rig({ bounds: { maxAppendBytes: limit } });
-        await saved(fits);
-        await answer(fits, answered);
-        expect(state(fits), answered).toMatchObject({ handoff: 'sent' });
-        expect(fits.spoken.map(entry => entry.text)).toEqual([liveTypedReplyAloud('turn 1', answered)]);
+        for (const [limit, message] of [
+          [bytes('turn 1', answered), 'turn 1'],
+          [bytes('turn 1', answered) - 1, undefined],
+          [bytes(undefined, answered), undefined],
+        ] as const) {
+          const fits = rig({ bounds: { maxAppendBytes: limit } });
+          await saved(fits);
+          await answer(fits, answered);
+          expect(state(fits), answered).toMatchObject({ handoff: 'sent' });
+          expect(fits.spoken.map(entry => entry.text)).toEqual([liveTypedReplyAloud(message, answered)]);
+        }
 
-        const over = rig({ bounds: { maxAppendBytes: limit - 1 } });
+        const over = rig({ bounds: { maxAppendBytes: bytes(undefined, answered) - 1 } });
         await saved(over);
         await answer(over, answered);
         expect(over.stored.map(reply => reply.text)).toEqual([answered]);

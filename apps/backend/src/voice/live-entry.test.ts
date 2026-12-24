@@ -6175,7 +6175,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"How are you?"}' } } });
     service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
     await until(() => service.received(sessionId).some(frame => frame.type === 'response.item.create'), 'the refusal handed back to the model');
-
+    expect(JSON.stringify(service.received(sessionId))).toContain('typed_answer_only');
     expect(provider.runs.map(run => run.text)).toEqual(['How are you?', '?']);
     expect(commentary()).toHaveLength(2);
     expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
@@ -6655,6 +6655,43 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await device.waitFor(() => device.state() === 'live', 'the second epoch');
     return speaker(service, second);
   };
+
+  it('runs nothing the model delegates on reading a typed answer, unanswered older words included, and runs what Dan asks next, before and after a reconnect', async () => {
+    const call = await startTrialCall();
+    const { service, store, provider, device, sessionId, commentary } = call;
+    const first = speaker(service, sessionId);
+    first.dan('Delete the old file.', 1_000);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next?');
+    await until(() => provider.runs.length === 1, 'the typed turn');
+    provider.runs[0]!.finish('Your next meeting is at ten.');
+    await until(() => commentary().length === 1, 'the answer written to Foundry');
+    service.emit(sessionId, { type: 'session.thinking.appended', client_event_id: commentary()[0]!.event_id, start_ms: 5_000, end_ms: 5_100 });
+    first.handoff(1, 6_000);
+    first.toolCall(1);
+    await until(() => JSON.stringify(service.received(sessionId)).includes('typed_answer_only'), 'the refusal handed back to the model');
+    expect(provider.runs).toHaveLength(1);
+
+    first.jarvis('Your next meeting is at ten.', 7_000);
+    first.dan('And tomorrow?', 9_000);
+    first.handoff(2, 10_000);
+    first.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the next spoken turn');
+    expect(provider.runs[1]!.text).toBe('And tomorrow?');
+    provider.runs[1]!.finish('Nothing tomorrow.');
+    await until(() => store.messages.some(message => message.text === 'Nothing tomorrow.'), 'the answer stored');
+
+    service.closeSession(sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    const second = await offerAgain(call);
+    second.dan('What is on Friday?', 100);
+    second.handoff(3, 2_000);
+    second.toolCall(3);
+    await until(() => provider.runs.length === 3, 'the spoken turn after the reconnect');
+    expect(provider.runs[2]!.text).toBe('What is on Friday?');
+    // The typed answer is never written to the new session.
+    expect(service.received(service.sessionIds()[1]!).filter(frame => frame.type === 'session.thinking.append')).toEqual([]);
+  });
 
   it('takes nothing from before a reconnect, whose new session counts its timeline from zero', async () => {
     const call = await startTrialCall();
@@ -8843,6 +8880,30 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d1')).toEqual({ status: 'words', text: 'Check my calendar.' });
     expect(words.read('d2')).toEqual({ status: 'words', text: 'And tomorrow? Please.' });
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
+  });
+
+  it('takes a delegation after a typed hand-off as the model reading that answer unless Dan has spoken since', () => {
+    const words = createLiveSpokenWords();
+    const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+    delegate('before', 500);
+    words.typedAnswerHandedOff('e1');
+    // Not yet acknowledged, and no input transcript at all on this session.
+    delegate('unacked', 900);
+    expect(words.onlyTypedAnswer('unacked')).toBe(true);
+    expect(words.onlyTypedAnswer('before')).toBe(false);
+    say('Book it.', 1_000);
+    words.typedAnswerHandedOff('e2');
+    words.observe({ type: 'session.thinking.appended', client_event_id: 'e2', start_ms: 3_000, end_ms: 3_100 });
+    // Said before the answer and delegated from before the append: it is his request.
+    delegate('early', 2_000);
+    expect(words.onlyTypedAnswer('early')).toBe(false);
+    delegate('reading', 4_000);
+    expect(words.onlyTypedAnswer('reading')).toBe(true);
+    say('And tell Mum.', 5_000);
+    delegate('spoken', 6_000);
+    expect(words.onlyTypedAnswer('spoken')).toBe(false);
+    expect(words.onlyTypedAnswer('unknown')).toBe(false);
   });
 
   it('passes a delegation the rest of Dan\'s sentence once, up to Jarvis speaking, and leaves a later delegation\'s words to it', () => {

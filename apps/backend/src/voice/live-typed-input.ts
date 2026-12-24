@@ -77,8 +77,9 @@ import { whenAborted } from './tool-policy.js';
  *  T12 A session-level `session.thinking.append` (`delegation_id: null`) that names the typed message and the finished answer and asks
  *     for it to be said aloud is assumed to make the live model say it. UNVERIFIED on a real call: OpenAI documents this "reply aloud"
  *     use of `thinking.append`, Microsoft Learn does not, and a `session.commentary.append` of the answer alone was silent in Dan's
- *     Live 1.2 calls. The text is JSON-quoted, so it cannot close its quotes and read as instruction, and nothing here runs it: a
- *     delegation the model made from it has no spoken words of Dan's (G1), so `ask_jarvis` is refused. If Live ignores or paraphrases
+ *     Live 1.2 calls. The text is JSON-quoted, so it cannot close its quotes and read as instruction. Nothing here runs it, but the
+ *     model may delegate on reading it, and words Dan said earlier that nothing acted on would fall to that delegation: the join
+ *     refuses it unless he has said more since (`live-spoken-words.ts`, `onlyTypedAnswer`). If Live ignores or paraphrases
  *     it, the answer is in Chat either way. A paraphrase the transcript carries is stored as ordinary model speech (a second message;
  *     only a word-for-word repeat is recognised, `live-spoken-replies.ts`). The host never claims speech. What it can know is
  *     recorded from arrival order only (no clock, no timeline): each handoff transition (`onOutcome`), and, once Foundry
@@ -164,7 +165,8 @@ import { whenAborted } from './tool-policy.js';
  *     that resolves `existing` found the reply already in History, and nothing more happens for it;
  *  5. only then ask the SAME live session to say it (`speak`, T12), and only if that session is still live or degraded
  *     (`epoch()`), is still the epoch the turn was accepted in and is still under the grant it was accepted in. Otherwise it is
- *     `not_delivered` with the reason (an append over `maxAppendBytes` is `too_long`: never cut or split), and it is never replayed.
+ *     `not_delivered` with the reason, and it is never replayed. A text is never cut or split: when both do not fit
+ *     `maxAppendBytes`, the caller's sentence is left out whole, and an answer that still does not fit is `too_long`.
  *     `handoff` is what happened to the append: queued, sent, acknowledged (accepted for injection), refused (Foundry's error), or
  *     not_delivered (confirmed not written). `speech` is `unknown` once an append may have reached Live; after an acknowledgement it
  *     may become the transcript evidence of T12, and nothing here ever reports it heard.
@@ -184,10 +186,11 @@ export const PROPOSED_LIVE_TYPED_BOUNDS = {
 
 /**
  * The one append that asks Live to say a finished answer aloud (T12). The sentence is the owner-approved instruction. Both texts are
- * JSON-quoted, so neither can close its quotes and read as part of the instruction.
+ * JSON-quoted, so neither can close its quotes and read as part of the instruction. With no `message`, the caller's sentence is left
+ * out whole, so a long typed message does not keep a short answer from being said.
  */
-export const liveTypedReplyAloud = (message: string, answer: string): string =>
-  `The caller typed ${JSON.stringify(message)}. Jarvis answered ${JSON.stringify(answer)}. Say that answer aloud now.`;
+export const liveTypedReplyAloud = (message: string | undefined, answer: string): string =>
+  `${message === undefined ? '' : `The caller typed ${JSON.stringify(message)}. `}Jarvis answered ${JSON.stringify(answer)}. Say that answer aloud now.`;
 
 export type LiveTypedBounds = { -readonly [K in keyof typeof PROPOSED_LIVE_TYPED_BOUNDS]: number };
 
@@ -622,8 +625,9 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     if (epoch === undefined) return notDelivered(turn, 'not_live');
     if (answered.grantId() !== turn.grantId) return notDelivered(turn, 'grant_changed');
     if (epoch !== turn.epoch) return notDelivered(turn, 'session_changed');
-    const content = liveTypedReplyAloud(turn.text, text);
-    if (Buffer.byteLength(content, 'utf8') > bounds.maxAppendBytes) return notDelivered(turn, 'too_long');
+    const content = [turn.text, undefined].map(message => liveTypedReplyAloud(message, text))
+      .find(candidate => Buffer.byteLength(candidate, 'utf8') <= bounds.maxAppendBytes);
+    if (content === undefined) return notDelivered(turn, 'too_long');
     const eventId = answered.newEventId();
     let outcome: LiveContextOutcome;
     try {
