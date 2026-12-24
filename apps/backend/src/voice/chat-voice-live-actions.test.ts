@@ -1,11 +1,22 @@
 import { afterAll, describe, expect, it } from 'vitest';
+import { healthQuerySources } from '@jarvis/contracts';
 import { loadConfig } from '../config.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { travelLegIds } from '../google/tools.js';
-import { createOwnerInteractionsFake } from '../pi/conformance/groups/core-stubs.testkit.js';
+import { dayKey } from '../proactive/time.js';
+import {
+  createOwnerInteractionsFake, seededJobIds, type createBackgroundJobFake, type createContainerAppScalerFake,
+  type createCredentialStatusFake, type createSettingsFake,
+} from '../pi/conformance/groups/core-stubs.testkit.js';
+import { coreGroup } from '../pi/conformance/groups/core.testkit.js';
 import { factoryGroup } from '../pi/conformance/groups/factory.testkit.js';
 import { projectIds } from '../pi/conformance/groups/factory-seed.testkit.js';
+import { workspaceGroup } from '../pi/conformance/groups/workspace.testkit.js';
+import { createBrainFixture, seededWatches } from '../pi/conformance/groups/pi-brain.testkit.js';
+import { ownerMessageSource } from '../pi/conformance/shared.testkit.js';
+import { createPiTurnRegistry } from '../pi/turns.js';
+import { createWatchTools } from '../pi/watch/tools.js';
 import type { createFakeTaskController, createFakeTaskStore } from '../pi/conformance/groups/factory-stores.testkit.js';
 import { createFakeGoogle } from '../pi/conformance/groups/google-fake.testkit.js';
 import { NOW, OWNER, TIME_ZONE, draftIds, eventIds, googleSeed, labelIds, mailIds } from '../pi/conformance/groups/google-seed.testkit.js';
@@ -34,8 +45,8 @@ type Result = Record<string, any>; // eslint-disable-line @typescript-eslint/no-
 interface Call {
   readonly tool: string;
   readonly args: Record<string, unknown> | (() => Record<string, unknown>);
-  /** A refused call still counts as one run with one ledger row. */
-  readonly refused?: true;
+  /** A refused call still counts as one run with one ledger row. A list names the surfaces that refuse it by design. */
+  readonly refused?: true | readonly Surface[];
 }
 
 interface Action extends Call {
@@ -174,18 +185,56 @@ const mail = () => google(fake => [
 /** One time for all three surfaces, so their reminders can be compared exactly. */
 const dentistReminderAt = hours(2);
 
+/** Dan's iPhone on screen: it acknowledges every window command and answers a location request. */
+async function connectIphone(world: ParityWorld, commands: Result[], windows: readonly Result[] = []): Promise<void> {
+  const phone = world.app.workspaceCommands.connect(parityOwner, (event, data) => {
+    if (event !== 'workspace-command') return true;
+    const { command } = data as unknown as { command: Result };
+    commands.push(command);
+    const location = command.operation === 'current-location'
+      ? { latitude: 12.3456, longitude: 23.4567, accuracyMeters: 8, observedAt: new Date().toISOString(), streetAddress: 'Example Street 4' }
+      : undefined;
+    queueMicrotask(() => {
+      world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, true, undefined, undefined, undefined, location);
+    });
+    return true;
+  }, false, undefined, undefined, 'session-ios-1');
+  await world.app.inject({ method: 'POST', url: '/now/workspace/state', headers: { authorization: 'Bearer a.b.c' }, payload: {
+    sessionId: phone.sessionId, contextPanelOpen: false, device: { kind: 'phone', preciseLocation: true }, windows,
+  } });
+}
+
 function notes(): Domain {
+  const commands: Result[] = [];
   let fixtures!: NotesFixtures;
   return {
     options: {
-      modules: store => (fixtures = createNotesFixtures(contextOver(store))).modules,
+      modules: store => {
+        fixtures = createNotesFixtures(contextOver(store));
+        // The three findings are created together, so their order would follow random ids.
+        const list = fixtures.proactive.items.list.bind(fixtures.proactive.items);
+        fixtures.proactive.items.list = async (...args) => (await list(...args)).map(item => ({
+          ...item,
+          createdAt: new Date(Date.UTC(2026, 10, 21, 0, 0, ['Rain', 'The ', 'Dent'].indexOf(item.title.slice(0, 4)))).toISOString(),
+        }));
+        return fixtures.modules;
+      },
       ownerInteractions: createOwnerInteractionsFake(parityOwner),
+      // Finding feedback only acts on a request Dan made in the last 15 minutes.
+      messageClock: () => new Date(),
     },
     writes: () => [],
+    external: () => commands,
+    connect: world => connectIphone(world, commands),
     state: async () => ({
       files: [...fixtures.vault.files].sort(([left], [right]) => left.localeCompare(right)),
       memory: [...fixtures.memory.records],
       reminders: fixtures.reminders.snapshot(),
+      suggestions: {
+        settings: await fixtures.proactive.settings.read(),
+        findings: (await fixtures.proactive.items.list('all', 10, new Date())).map(({ title, state, feedback }) => ({ title, state, feedback }))
+          .sort((left, right) => left.title.localeCompare(right.title)),
+      },
     }),
     actions: [
       {
@@ -240,6 +289,32 @@ function notes(): Domain {
         tool: 'inbox_items', said: 'What is in my inbox?', read: true, args: {},
         verify: result => { expect(JSON.stringify(result.items)).toContain('Compare bike lights for winter'); },
       },
+      {
+        tool: 'memory_history', said: 'How has that memory changed?', read: true, args: { memoryId: '3' },
+        verify: result => { expect(result.versions).toHaveLength(2); },
+      },
+      {
+        tool: 'show_knowledge', said: 'Show my reading list in the knowledge graph', read: true, args: { query: 'reading list' },
+        verify: result => { expect(result.type).toBe('generated-view'); expect(fixtures.recordedGraphs.at(-1)?.query).toBe('reading list'); },
+      },
+      {
+        tool: 'proactive_recent_items', said: 'What have you found for me?', read: true, args: { state: 'all', limit: 5 },
+        verify: result => { expect(result.count).toBe(3); },
+      },
+      {
+        tool: 'proactive_preferences', said: 'Pause your suggestions', args: { operation: 'update', paused: true },
+        verify: result => { expect(result).toMatchObject({ saved: true, paused: true }); },
+      },
+      {
+        tool: 'proactive_preferences', said: 'Are your suggestions paused?', read: true, args: { operation: 'read' },
+        verify: result => { expect(JSON.stringify(result)).toContain('"paused":true'); },
+      },
+      {
+        // The finding's id exists once the fixture is built, and Dan's words have to name it.
+        tool: 'proactive_item_feedback', get said() { return `rate ${fixtures.findingIds[1]} useful`; },
+        args: () => ({ itemId: fixtures.findingIds[1]!, action: 'useful' }),
+        verify: result => { expect(result).toMatchObject({ saved: true, feedback: 'useful' }); },
+      },
     ],
   };
 }
@@ -259,6 +334,7 @@ function health(): Domain {
       },
     },
     writes: () => [],
+    connect: world => connectIphone(world, []),
     state: async () => ({ meals: await meals(), sessions: await sessions() }),
     actions: [
       {
@@ -303,13 +379,26 @@ function health(): Domain {
         verify: result => { expect(JSON.stringify(result.meals)).toContain('yoghurt'); },
       },
       {
+        tool: 'health_coach_status', said: 'how am I doing on recovery?', read: true, args: { operation: 'get_coach_status' },
+        verify: result => { expect(result.health.status).toBe('available'); },
+      },
+      {
+        tool: 'health_show', said: 'show me my sleep this week', read: true,
+        args: () => ({ source: healthQuerySources.sleep, startDate: dayKey(new Date(Date.now() - 6 * 86_400_000)), endDate: dayKey(new Date()) }),
+        // Chat draws the view on its reply; a call opens a window on the iPhone instead.
+        channelKeys: ['operation'],
+        verify: (result, surface) => {
+          expect(result.view).toMatchObject({ renderer: 'table', operation: surface === 'chat' ? 'attached' : expect.stringMatching(/created|refreshed/u) });
+        },
+      },
+      {
         tool: 'health_summary', said: 'how is my week of training going?', read: true, args: { operation: 'get_health_summary' },
         verify: result => { expect(result.status).toBe('available'); },
       },
     ],
   };
   // Every health turn compares the meal log, and each meal records whether it was typed or spoken.
-  return { ...domain, actions: domain.actions.map(action => ({ ...action, channelKeys: ['capture_method'] })) };
+  return { ...domain, actions: domain.actions.map(action => ({ ...action, channelKeys: ['capture_method', ...(action.channelKeys ?? [])] })) };
 }
 
 const nativeFetch = globalThis.fetch;
@@ -338,6 +427,18 @@ function projectWork(): Domain {
     state: async () => ({ issues: await openIssues(), tasks: await tasks(), steered: [...taskController.steered] }),
     close: () => { group.close?.(); globalThis.fetch = nativeFetch; },
     actions: [
+      {
+        tool: 'list_projects', said: 'which projects do I have?', read: true, args: {},
+        verify: result => { expect(result.map((project: Result) => project.name)).toEqual(expect.arrayContaining(['Jarvis', 'Garden Notes'])); },
+      },
+      {
+        tool: 'get_release', said: 'what went into the latest release?', read: true, args: { releaseId: '11' },
+        verify: result => { expect(result.release.version).toBe('2026.11.20.1'); },
+      },
+      {
+        tool: 'list_capabilities', said: 'what do you need to create an issue?', read: true, args: { tool: 'create_issue' },
+        verify: result => { expect(result.name).toBe('create_issue'); },
+      },
       {
         tool: 'get_work_status', said: 'how is issue 701 going in Jarvis', read: true, args: { project: 'Jarvis', issueNumber: 701 },
         verify: result => { expect(result).toMatchObject({ verdict: 'in_progress', pullRequests: [{ number: 705 }] }); },
@@ -409,6 +510,166 @@ function projectWork(): Domain {
       {
         tool: 'checks_list', said: 'did the checks pass on pull request 705?', read: true, args: { number: 705 },
         verify: result => { expect(result.checks).toHaveLength(2); },
+      },
+    ],
+  };
+}
+
+/** Settings, status, usage, jobs and page navigation: the production core tools over the core group's in-memory stores. */
+function settingsAndStatus(): Domain {
+  const group = coreGroup({ config, owner: parityOwner, down: new Set<string>(), ownerMessage: { id: '0', text: '', sessionId: '0' } });
+  // The world registers core and conversation itself, and the iPhone below replaces the group's browser tab and iPhone.
+  const [core, , ...extra] = group.modules;
+  const appOptions: Record<string, unknown> = { ...group.appOptions };
+  delete appOptions.workspaceCommands;
+  delete appOptions.uiNavigation;
+  const { settingsStore, backgroundJobStore, containerAppScaler, credentialStatusStore } = group.appOptions as unknown as {
+    readonly settingsStore: ReturnType<typeof createSettingsFake>;
+    readonly backgroundJobStore: ReturnType<typeof createBackgroundJobFake>;
+    readonly containerAppScaler: ReturnType<typeof createContainerAppScalerFake>;
+    readonly credentialStatusStore: ReturnType<typeof createCredentialStatusFake>;
+  };
+  // The fixture starts its running jobs in parallel; a fixed order keeps the three worlds comparable.
+  for (const read of ['list', 'listVisible'] as const) {
+    const unordered = backgroundJobStore[read]!.bind(backgroundJobStore);
+    backgroundJobStore[read] = async (...args: []) => [...await unordered(...args)].sort((left, right) => left.title.localeCompare(right.title));
+  }
+  const commands: Result[] = [];
+  const settings = async () => await settingsStore.read() as Record<string, string>;
+  const received = (operation: string) => commands.filter(command => command.operation === operation);
+  const read = { read: true, external: 0 } as const;
+  const opens = (said: string, page: string, section?: string): Action => ({
+    tool: 'workspace_command', said, read: true, external: 1,
+    args: { commandId: `open-${page}`, operation: 'navigate', page, ...(section ? { section } : {}) },
+    verify: result => {
+      expect(result).toMatchObject({ applied: true, page });
+      expect(received('navigate').at(-1)).toMatchObject({ page, ...(section ? { section } : {}) });
+    },
+  });
+  return {
+    options: {
+      modules: () => [{ id: 'parity-core-ready', tools: [], registerRoutes: async () => {}, registerServices: core!.registerServices }, ...extra],
+      // Sleeping is refused while tasks are active; this task store has none.
+      appOptions: { ...appOptions, taskStore: { withNoActiveTasks: async (write: () => Promise<unknown>) => ({ kind: 'idle', value: await write() }) } } as Domain['options']['appOptions'],
+    },
+    writes: () => [],
+    state: async () => ({
+      settings: await settings(),
+      jobs: (await backgroundJobStore.list(parityOwner)).map(job => `${job.title}:${job.status}`),
+      replicas: await containerAppScaler.getMinimumReplicas(),
+      credentials: (await credentialStatusStore.list(parityOwner)).map(({ name, status }) => ({ name, status })),
+      renewals: credentialStatusStore.renewals.length,
+    }),
+    external: () => commands,
+    connect: world => connectIphone(world, commands, [{ viewId: 'week-plan', title: 'Week plan', state: 'open', placement: 'auto', front: true, content: 'Monday: dentist at two.' }]),
+    close: () => group.close?.(),
+    actions: [
+      {
+        tool: 'get_settings', said: 'what are my settings?', ...read, args: {},
+        verify: result => { expect(result.settings).toBeDefined(); expect(result.options).toBeDefined(); },
+      },
+      {
+        tool: 'get_settings', said: 'where was my phone last?', ...read, args: { area: 'location' },
+        verify: result => { expect(result).toMatchObject({ state: 'ok' }); expect(JSON.stringify(result.facts)).toContain('Aarhus'); },
+      },
+      {
+        tool: 'update_settings', said: 'hide the work and keep answers balanced', external: 0,
+        args: { settings: { presentation: { showWork: false }, personality: { responseStyle: 'balanced' } } },
+        verify: async () => { expect(await settings()).toMatchObject({ 'presentation.show_work': 'false', 'personality.response_style': '"balanced"' }); },
+      },
+      {
+        tool: 'set_jarvis_model', said: 'switch to the Luna model', external: 0, args: { model: 'gpt-6-luna' },
+        verify: async result => {
+          expect(result).toMatchObject({ model: 'gpt-6-luna' });
+          expect(JSON.stringify(await settings())).toContain('gpt-6-luna');
+        },
+      },
+      {
+        tool: 'set_theme', said: 'use dark mode', external: 0, args: { tokens: { appearance: 'dark' } },
+        verify: async result => { expect(result).toMatchObject({ updated: true }); expect(JSON.stringify(await settings())).toContain('dark'); },
+      },
+      {
+        tool: 'update_profile', said: 'remember that short project updates help me', external: 0,
+        args: { aboutMe: 'Short project updates are useful.' },
+        verify: async result => {
+          expect(result).toMatchObject({ updated: ['About me'] });
+          expect(JSON.stringify(await settings())).toContain('Short project updates are useful.');
+        },
+      },
+      {
+        tool: 'proactive_x_watch', said: 'keep an eye on X for train closures', external: 0,
+        args: { operation: 'add', kind: 'topic', interest: 'Local train service closures' },
+        verify: async result => {
+          expect(result).toMatchObject({ status: 'saved' });
+          expect(JSON.stringify(await settings())).toContain('Local train service closures');
+        },
+      },
+      {
+        tool: 'proactive_x_watch', said: 'what do you follow for me on X?', ...read, args: { operation: 'list' },
+        verify: result => { expect(JSON.stringify(result.watches)).toContain('Local train service closures'); },
+      },
+      {
+        tool: 'get_status_summary', said: 'what is going on right now?', ...read, args: {},
+        verify: result => { expect(result.summary).toContain('1 running task, 1 task needing attention, 1 release or deployment update'); },
+      },
+      {
+        tool: 'get_system_health', said: 'is everything working?', ...read, args: {},
+        verify: result => { expect(JSON.stringify(result)).toContain('"status":"ok"'); },
+      },
+      {
+        tool: 'get_usage', said: 'what has Jarvis cost this week?', ...read, args: { period: '7d' },
+        verify: result => { expect(result).toMatchObject({ period: '7d', total: expect.any(Object) }); },
+      },
+      {
+        tool: 'list_jobs', said: 'what jobs are running?', ...read, args: {},
+        verify: result => { expect(JSON.stringify(result)).toContain('Cheap flights to Lisbon'); },
+      },
+      {
+        tool: 'get_job', said: 'did the keynote report finish?', ...read, args: { jobId: seededJobIds.done },
+        verify: result => { expect(result.job).toMatchObject({ status: 'done', title: 'Ignite keynote overview' }); },
+      },
+      {
+        tool: 'cancel_job', said: 'stop the flight search', external: 0, args: { query: 'Cheap flights' },
+        verify: async result => {
+          expect(result).toMatchObject({ cancelled: 'Cheap flights to Lisbon' });
+          expect((await backgroundJobStore.list(parityOwner)).find(job => job.title === 'Cheap flights to Lisbon')?.status).not.toBe('running');
+        },
+      },
+      {
+        tool: 'backend_sleep', said: 'put the backend to sleep', external: 0, args: { operation: 'sleep' },
+        verify: async result => {
+          expect(result).toMatchObject({ status: 'requested', state: 'asleep' });
+          expect(await containerAppScaler.getMinimumReplicas()).toBe(0);
+        },
+      },
+      {
+        tool: 'renew_credential', said: 'renew the Codex login', external: 0, args: { name: 'codex-login' },
+        verify: () => { expect(credentialStatusStore.renewals).toHaveLength(1); },
+      },
+      {
+        tool: 'read_backend_logs', said: 'any errors in the last quarter hour?', ...read, args: {},
+        verify: result => { expect(result).toMatchObject({ status: 'ok', trust: 'untrusted_evidence' }); },
+      },
+      {
+        tool: 'get_current_location', said: 'where am I now?', read: true, external: 1, args: {},
+        verify: result => { expect(result).toMatchObject({ streetAddress: 'Example Street 4', accuracyMeters: 8 }); },
+      },
+      opens('open my settings for appearance', 'settings', 'appearance'),
+      opens('show me the usage page', 'usage'),
+      opens('go back to the home page', 'home'),
+      {
+        tool: 'read_window', said: 'read me what is in the week plan window', ...read, args: { viewId: 'week-plan' },
+        verify: result => { expect(result).toMatchObject({ viewId: 'week-plan', untrusted: true }); expect(JSON.stringify(result)).toContain('dentist at two'); },
+      },
+      {
+        tool: 'show_in_chat', said: 'show tomorrow as a forecast card', ...read, refused: ['voice', 'live'],
+        args: group.cases.show_in_chat![0]!.arguments as Record<string, unknown>,
+        // A card belongs to a typed reply; a spoken turn is told to use a window instead.
+        channelKeys: ['blockId', 'refused', 'shown', 'block', 'type', 'attached', 'status', 'message', 'confirmation'],
+        verify: (result, surface) => {
+          if (surface === 'chat') expect(result.blockId).toEqual(expect.any(String));
+          else expect(JSON.stringify(result)).toContain('workspace_command');
+        },
       },
     ],
   };
@@ -714,6 +975,7 @@ const normalize = (value: unknown): unknown => JSON.parse(JSON.stringify(value ?
   .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?\.\d+Z/gu, '<time>')
   // Capture lines and reminders also carry the wall clock, and the surfaces run in different minutes.
   .replace(/(Dan, \d{1,2} \p{L}{3,4} |"localTime":")\d{2}:\d{2}/gu, '$1<clock>')
+  .replace(/("(?:startedSecondsAgo|ageMinutes)":)\d+/gu, '$1"<elapsed>"')
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu, '<uuid>')
   .replace(/\b[0-9a-f]{40}([0-9a-f]{24})?\b/gu, '<hash>')
   .replace(/\b(?=\d*[a-f])[0-9a-f]{8}\b/gu, '<id>')
@@ -768,6 +1030,135 @@ async function speaker(surface: Surface, world: ParityWorld): Promise<Speaker> {
 const latestDan = (world: ParityWorld) => world.store.messages.filter(message => message.role === 'dan').at(-1)!;
 
 const calls = (action: Action): readonly Call[] => [action, ...(action.then ?? [])];
+const refusedOn = (call: Call, surface: Surface) => call.refused === true || (call.refused?.includes(surface) ?? false);
+
+const savedId = (number: number) => `5eed0000-0000-4000-8000-${String(number).padStart(12, '0')}`;
+
+/** Pins, saved windows and Folio, plus the quick lookups Dan asks for in passing: the production workspace group's tools. */
+function savedThings(): Domain {
+  const group = workspaceGroup({ config, owner: parityOwner, down: new Set<string>(), ownerMessage: { id: '0', text: '', sessionId: '0' } });
+  const commands: Result[] = [];
+  let app!: ParityWorld['app'];
+  const items = async () => (await app.inject({ method: 'GET', url: '/workspaces', headers: { authorization: 'Bearer a.b.c' } })).json() as Result;
+  const opened = () => commands.filter(command => command.operation === 'create' || command.operation === 'update');
+  const read = { read: true } as const;
+  return {
+    options: { modules: () => group.modules, appOptions: group.appOptions },
+    writes: () => [],
+    state: items,
+    external: () => commands,
+    connect: async world => { app = world.app; await connectIphone(world, commands); },
+    close: () => group.close?.(),
+    actions: [
+      {
+        tool: 'pins_list', said: 'what have I pinned?', ...read, args: {},
+        verify: result => { expect(result.pins.map((pin: Result) => pin.viewId)).toEqual(['usage-month', 'spending-overview', 'garden-plan-graph']); },
+      },
+      {
+        tool: 'pin_restore', said: 'bring back my usage pin', ...read, args: { viewId: 'usage-month' },
+        verify: result => {
+          expect(result).toMatchObject({ viewId: 'usage-month', restored: true });
+          expect(opened().at(-1)).toMatchObject({ viewId: 'usage-month' });
+        },
+      },
+      {
+        tool: 'workspaces_search', said: 'find my saved Ignite research', ...read, args: { q: 'Ignite' },
+        verify: result => { expect(result.items.map((item: Result) => item.id)).toEqual([`research:${savedId(2)}`]); },
+      },
+      {
+        tool: 'workspaces_open', said: 'open the Ignite research again', ...read, args: { query: 'Ignite research' },
+        verify: result => { expect(result).toMatchObject({ kind: 'research', opened: true }); },
+      },
+      {
+        tool: 'folio_search', said: 'which pictures have you made for me?', ...read, args: { kind: 'image' },
+        verify: result => { expect(result.items.map((item: Result) => item.id)).toContain(`image:${savedId(3)}`); },
+      },
+      {
+        tool: 'folio_open', said: 'show me the red bicycle picture', ...read, args: { id: `image:${savedId(3)}` },
+        verify: result => { expect(result).toMatchObject({ kind: 'image', opened: true }); },
+      },
+      {
+        tool: 'workspaces_manage', said: 'rename that scratch page to Old scratch', args: { action: 'rename', id: `html_app:${savedId(7)}`, title: 'Old scratch' },
+        verify: async () => { expect(JSON.stringify(await items())).toContain('Old scratch'); },
+      },
+      {
+        tool: 'folio_manage', said: 'pin the Folio scratch page', args: { action: 'pin', query: 'Folio scratch' },
+        verify: result => { expect(result).toMatchObject({ id: `html_app:${savedId(6)}`, pinned: true }); },
+      },
+      {
+        tool: 'read_html_view', said: 'what does my spending page say?', ...read, args: { artifactId: savedId(1) },
+        verify: result => { expect(result.html).toContain('Groceries 3,200 kr'); },
+      },
+      {
+        tool: 'weather', said: 'how is the weather in Aarhus?', ...read, args: { location: 'Aarhus', days: 2, report: false },
+        verify: result => { expect(result.forecast).toHaveLength(2); },
+      },
+      {
+        tool: 'search_web', said: 'search the web for the library opening hours', ...read, args: { query: 'opening hours of Aarhus public library' },
+        verify: result => { expect(result.results).toHaveLength(2); },
+      },
+    ],
+  };
+}
+
+/** What Jarvis is watching for Dan, and finding what was said before: the production watch and conversation tools. */
+function watching(): Domain {
+  let brain!: ReturnType<typeof createBrainFixture>;
+  let seeded = false;
+  const read = { read: true } as const;
+  const watch = (name: string) => brain.vault.files.get(`PI/Watches/${name}.md`);
+  return {
+    options: {
+      modules: store => {
+        const context = contextOver(store);
+        brain = createBrainFixture(context);
+        return [{
+          id: 'pi-watches', registerRoutes: async () => {},
+          // Dan's own turns never resolve a wake grant, so an empty registry is enough here.
+          tools: createWatchTools({ watches: brain.watches, registry: createPiTurnRegistry(), memoryStore: ownerMessageSource(context) as never }),
+        }];
+      },
+      // The earlier message is dated days back, so a search by date finds it and not this conversation.
+      messageClock: () => (seeded ? new Date() : new Date('2026-11-10T09:00:00Z')),
+    },
+    writes: () => [],
+    state: async () => [...brain.vault.files].filter(([path]) => path.startsWith('PI/Watches/'))
+      .sort(([left], [right]) => left.localeCompare(right)),
+    connect: async world => {
+      const session = await world.store.createSession({ channel: 'chat', language: 'en' });
+      await world.store.addMessage({ sessionId: session.id, role: 'dan', text: 'My dentist is on Harbour Street', model: null });
+      seeded = true;
+    },
+    actions: [
+      {
+        tool: 'conversation_search', said: 'what did I tell you about the dentist?', ...read, args: { query: 'dentist', to: '2026-11-10' },
+        verify: result => { expect(result.results.map((hit: Result) => hit.snippet)).toEqual(['My dentist is on Harbour Street']); },
+      },
+      {
+        tool: 'watch_list', said: 'what are you watching for me?', ...read, args: {},
+        verify: result => { expect(result.watches.map((item: Result) => item.title)).toEqual(expect.arrayContaining(Object.values(seededWatches))); },
+      },
+      {
+        tool: 'watch_create', said: 'keep me updated on the release build',
+        args: { title: 'Release build', text: 'Tell me when the release build is green.', nextLook: 'none' },
+        verify: () => { expect(watch('Release build')).toContain('keep me updated on the release build'); },
+      },
+      {
+        tool: 'watch_update', said: 'check the flight price every hour instead',
+        args: { name: seededWatches.updateInChat, change: 'Look every hour instead.' },
+        verify: () => { expect(watch(seededWatches.updateInChat)).toContain('Look every hour instead.'); },
+      },
+      {
+        tool: 'watch_stop', said: 'stop watching the train to Aarhus',
+        args: { name: seededWatches.stopInChat, reason: 'Dan said to stop.' },
+        verify: result => {
+          expect(result).toMatchObject({ stopped: true });
+          expect(watch(seededWatches.stopInChat)).toBeUndefined();
+        },
+      },
+    ],
+  };
+}
 
 const script = (action: Action, record: (tools: readonly McpRecord[]) => void) => ({
   steps: [
@@ -802,13 +1193,13 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
       // The script's record spans the conversation; this turn's calls are the last ones.
       const outcomes = tools.filter(record => record.tool === 'call_tool').slice(-calls(action).length).map(record => record.outcome);
       expect.soft(outcomes.map(outcome => outcome.body?.outcome), `${where} outcomes ${JSON.stringify(outcomes.map(outcome => outcome.body))}`)
-        .toEqual(calls(action).map(call => call.refused ? 'refused' : 'ok'));
+        .toEqual(calls(action).map(call => refusedOn(call, surface) ? 'refused' : 'ok'));
       const results = outcomes.map(outcome => (outcome.body?.result ?? {}) as Result);
 
       const check = async (when: string) => {
         expect(runs.slice(runsBefore), `${where} handler runs ${when}`).toEqual(calls(action).map(call => call.tool));
         expect(world.store.toolCalls.slice(ledgerBefore).map(entry => `${entry.messageId}:${entry.tool}:${entry.outcome}`), `${where} ledger ${when}`)
-          .toEqual(calls(action).map(call => `${latestDan(world).id}:${call.tool}:${call.refused ? 'refused' : 'ok'}`));
+          .toEqual(calls(action).map(call => `${latestDan(world).id}:${call.tool}:${refusedOn(call, surface) ? 'refused' : 'ok'}`));
         if (action.writes !== undefined) expect(domain.writes().slice(writesBefore), `${where} Google writes ${when}`).toHaveLength(per(action.writes));
         if (action.external !== undefined) expect(provider() - providerBefore, `${where} Maps requests ${when}`).toBe(per(action.external));
       };
@@ -825,7 +1216,7 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
       await check('after redelivery');
       expect(normalize(await domain.state()), `${where} state after redelivery`).toEqual(after);
       const keys = action.channelKeys ?? [];
-      said.push({ tool: action.said, result: without(normalize(results), keys), state: without(after, keys),
+      said.push({ tool: String(normalize(action.said)).replace(/^"|"$/gu, ''), result: without(normalize(results), keys), state: without(after, keys),
         writes: typeof action.writes === 'object' ? [] : domain.writes().slice(writesBefore) });
     }
     // A late second PI turn, handler run or write would show by now.
@@ -849,6 +1240,9 @@ describe('everyday actions through Chat, Voice and Live', () => {
     ['notes, memory, inbox and reminders', notes],
     ['food and workout logging', health],
     ['Jarvis project work', projectWork],
+    ['settings, status, usage and navigation', settingsAndStatus],
+    ['pins, saved windows and quick lookups', savedThings],
+    ['watches and earlier conversations', watching],
     ['Maps and drives with the iPhone', mapsOnIphone],
     ['Maps and drives without an iPhone', mapsOnServer],
     ['drives Dan adjusted or removed', adjustedDrives],

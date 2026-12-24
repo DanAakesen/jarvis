@@ -29,7 +29,7 @@ const baseTime = Date.parse('2026-11-21T22:00:00Z');
  * live session only, `getHistory` returning the newest page below `before` oldest first, and no uniqueness on
  * `sourceItemId`, so a duplicate write by the relay or the chat route shows up here instead of being hidden.
  */
-export function createMemoryConversationStore(): MemoryConversationStore {
+export function createMemoryConversationStore(messageClock?: () => Date): MemoryConversationStore {
   const sessions: ConversationSession[] = [];
   const messages: StoredMessage[] = [];
   const toolCalls: ToolCallRecord[] = [];
@@ -76,7 +76,8 @@ export function createMemoryConversationStore(): MemoryConversationStore {
       if (!session || (session.endedAt !== null && input.allowEndedSession !== true)) return null;
       const message: StoredMessage = {
         id: String(nextMessage), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model,
-        at: new Date(baseTime + nextMessage * 1_000), channel: session.channel, language: input.language ?? session.language,
+        at: messageClock?.() ?? new Date(baseTime + nextMessage * 1_000),
+        channel: session.channel, language: input.language ?? session.language,
         interrupted: input.interrupted ?? false, sourceItemId: input.sourceItemId ?? null,
         replyNotification: input.replyNotification !== undefined,
         ...(input.blocks ? { blocks: input.blocks } : {}),
@@ -113,6 +114,19 @@ export function createMemoryConversationStore(): MemoryConversationStore {
     async getDanMessagesAfter({ sessionId, after, limit }) {
       return messages.filter(message => message.sessionId === sessionId && message.role === 'dan' && BigInt(message.id) > BigInt(after))
         .slice(0, limit).map(message => ({ id: message.id, text: message.text }));
+    },
+    async searchMessages({ query, from, toExclusive, source, limit }) {
+      const words = query.toLowerCase().split(/\s+/u).filter(Boolean);
+      const found = messages.filter(message => words.every(word => message.text.toLowerCase().includes(word))
+        && (from === undefined || message.at >= from) && (toExclusive === undefined || message.at < toExclusive)
+        && (source === undefined || message.channel === source)).reverse();
+      return {
+        results: found.slice(0, limit).map(message => ({
+          messageId: message.id, sessionId: message.sessionId, source: message.channel as 'chat' | 'voice' | 'phone',
+          role: message.role, at: message.at.toISOString(), snippet: message.text,
+        })),
+        hasMore: found.length > limit,
+      };
     },
   };
   return store;

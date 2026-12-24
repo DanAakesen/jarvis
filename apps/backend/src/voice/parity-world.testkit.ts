@@ -91,6 +91,8 @@ export interface WorldOptions {
   readonly ownerInteractions?: OwnerInteractionService;
   /** A fake Apple Maps Server API; without it every lookup needs a connected iPhone. */
   readonly appleMapsServer?: AppleMapsServer;
+  /** Stamps new messages, for tools that only act on a recent owner request; fixed times by default. */
+  readonly messageClock?: () => Date;
 }
 
 export interface ChatTurn {
@@ -283,7 +285,7 @@ export function createParityWorld(options: WorldOptions = {}): Promise<ParityWor
 }
 
 async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
-  const store = createMemoryConversationStore();
+  const store = createMemoryConversationStore(options.messageClock);
   const piStore = createMemoryPiStore(() => fixedNow);
   if (options.spendUnreadable) piStore.spendSince = async () => { throw new Error('SQL unavailable'); };
   const registry = createPiTurnRegistry();
@@ -576,6 +578,12 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     })),
   });
 
+  // A production module's tool replaces the stand-in of the same name.
+  const withFixtureTools = (modules: readonly BackendModule[]): BackendModule[] => {
+    const provided = new Set(modules.flatMap(module => (module.tools ?? []).map(tool => tool.name)));
+    return [{ id: 'parity', tools: fixtureTools().filter(tool => !provided.has(tool.name)), registerRoutes: async () => {} }, ...modules];
+  };
+
   const app = buildApp(liveService ? liveConfig : config, logger, {
     ...options.appOptions,
     approvalInterpreter: createApprovalInterpreter({ model: async () =>
@@ -592,18 +600,17 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     awaitReplyNotificationApproval: async () => {},
     ...(options.appleMapsServer ? { appleMapsServer: options.appleMapsServer } : {}),
     modules: [
-      ...counted([coreModule]), createConversationModule(),
+      ...counted([coreModule, createConversationModule()]),
       createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
         connectTranscription: () => new WebSocket(maiUpstreamUrl),
         ...(greetingContinuity ? { greetingContinuity } : {}),
       }),
-      ...counted([
-        { id: 'parity', tools: fixtureTools(), registerRoutes: async () => {} },
+      ...counted(withFixtureTools([
         ...(options.modules ? options.modules(store) : daily.modules),
         createGoogleModule(options.googleFake?.client ?? google, { timeZone: 'Europe/Copenhagen', now: options.googleFake?.now ?? (() => fixedNow) }),
-      ]),
+      ])),
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway, registry, auth: secretAuth, monthlyCapDkk: options.monthlyCapDkk ?? 250 }) },
       ...(liveService ? [createLiveTrialModule({
         trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
