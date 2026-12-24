@@ -25,17 +25,17 @@
  * delegation or over words already passed on, so nothing PI was asked is asked again.
  *
  * With the camera or screen shared the model delegates `report_observation` on its own (`createLiveViewReports`). Such a delegation
- * asks nothing, so its `offset_ms` is no turn boundary: an unfinished sentence carries across it, and a later delegation with no
- * words of its own takes what Dan had said up to it (`LIVE_LEFT_WORDS_MS`). This is the one place a tool call's name is read here.
+ * asks nothing, so an unfinished sentence carries across its `offset_ms`. This is the one place a tool call's name is read here.
+ * A later delegation with no words of its own is NOT given what was said before the report: no event ties an ask to an utterance,
+ * and a new request whose transcript is late looks the same.
  *
  * Known limits (#2755), where the words stay cut: a delegation between the two halves that is not, or not yet known to be, only a
  * report; a half that the transcriber ended with punctuation or carried on with a capital (a name); a longer pause; a sentence Jarvis
- * talked over to its end, which is left `uncorrelated`; a word delivered after the request was read, which no second dispatch adds;
- * and, for PC control and screen tools, a word after `offset_ms` except where PI is handed the rest (`readOn`). That real Live
- * transcripts are punctuated and capitalised like this is unverified: without capitals nothing is carried, and an answered sentence
- * written without its full stop would be taken again with a lower-case follow-on. After a report, words that the model has answered
- * aloud look like words nobody was given. With no earlier delegation, a reply whose transcript arrives after a later read is still no
- * boundary for it.
+ * talked over to its end, or a report followed by no words before the ask, both left `uncorrelated`; a word delivered after the
+ * request was read, which no second dispatch adds; and, for PC control and screen tools, a word after `offset_ms` except where PI
+ * is handed the rest (`readOn`). That real Live transcripts are punctuated and capitalised like this is unverified: without capitals
+ * nothing is carried, and an answered sentence written without its full stop would be taken again with a lower-case follow-on. With
+ * no earlier delegation, a reply whose transcript arrives after a later read is still no boundary for it.
  *
  * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
  * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
@@ -91,9 +91,6 @@ export function readLiveFragment(event: Readonly<Record<string, unknown>>): Live
   return { text: event.delta, start, end };
 }
 
-/** A report's words are left for a later delegation only while the two are this close on the timeline. */
-export const LIVE_LEFT_WORDS_MS = 15_000;
-
 /** Which delegations have, by the calls seen so far, only reported the shared view. */
 export function createLiveViewReports() {
   const reportOnly = new Map<string, boolean>();
@@ -143,46 +140,26 @@ export function createLiveSpokenWords(): LiveSpokenWords {
   const passedElsewhere = (fragment: LiveFragment, delegationId: string) => (passedOn.get(fragment) ?? delegationId) !== delegationId;
   const byStart = (fragments: readonly LiveFragment[]) => [...fragments].sort((left, right) => left.start - right.start);
   const askedAfter = (at: number) => [...offsets].some(([id, offset]) => offset > at && !reports.only(id));
-  const wordsIn = (from: number, until: number) => byStart(input.filter(fragment => fragment.text.trim() && fragment.start >= from && fragment.start < until));
-  // `reader` is who the words are for: a span found through a report must not be cut by what that reader has already been given.
-  const window = (delegationId: string, reader = delegationId): ReturnType<LiveSpokenWords['window']> => {
+  const window = (delegationId: string) => {
     const at = offsets.get(delegationId);
     if (at === undefined) return undefined;
     let from = 0;
     let boundary = 0;
-    let previous: { readonly id: string; readonly offset: number } | undefined;
     for (const [id, offset] of offsets) {
       if (id === delegationId || offset >= at) continue;
       from = Math.max(from, offset);
       if (!reports.only(id)) boundary = Math.max(boundary, offset);
-      if (!previous || offset > previous.offset) previous = { id, offset };
     }
     for (const speech of output) if (speech.end <= at) from = Math.max(from, speech.end);
-    // The sentence the model's speech falls inside of is taken from where it began.
+    // The sentence the model's speech or a report falls inside of is taken from where it began.
     let floor = boundary;
-    for (const fragment of input) if (passedElsewhere(fragment, reader)) floor = Math.max(floor, fragment.start + 1);
-    const since = wordsIn(floor, at);
+    for (const fragment of input) if (passedElsewhere(fragment, delegationId)) floor = Math.max(floor, fragment.start + 1);
+    const since = byStart(input.filter(fragment => fragment.text.trim() && fragment.start >= floor && fragment.start < at));
     const next = since.find(fragment => fragment.start >= from);
     if (next) from = liveSentenceStart(since.filter(fragment => fragment.start < from), next)?.start ?? from;
 
     let until = at;
     for (const [fragment, id] of passedOn) if (id === delegationId) until = Math.max(until, fragment.start + 1);
-
-    // Nothing of its own and only a report before it: the report's words, with the rest of that sentence, are still to be passed on.
-    if (previous && reports.only(previous.id) && !wordsIn(from, at).length) {
-      const left = window(previous.id, reader);
-      if (left) {
-        const said = wordsIn(left.from, left.until);
-        const sameSentence = wordsIn(left.until, at).every(fragment => {
-          const carries = !!liveSentenceStart(said, fragment);
-          said.push(fragment);
-          return carries;
-        });
-        if (sameSentence && said.length && at - Math.max(...said.map(fragment => fragment.end)) < LIVE_LEFT_WORDS_MS) {
-          return { from: left.from, at, until };
-        }
-      }
-    }
     return { from, at, until };
   };
   /** Where the delegation's words end once those that start after `offset_ms` and finish its sentence are taken. */

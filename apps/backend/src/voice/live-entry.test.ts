@@ -50,7 +50,7 @@ import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { registerVoiceSettingsRoutes, VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import { createArmModelCatalogueReader } from '../core/model-catalog.js';
 import { createLiveSpokenReplies, LIVE_HEARD_QUIET_MS, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
-import { createLiveSpokenWords, LIVE_LEFT_WORDS_MS } from './live-spoken-words.js';
+import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
 import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
@@ -6553,8 +6553,13 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   });
 
   // A camera report is its own delegation and asks nothing, so it must not cut Dan's question (#2634, #2755).
-  it.each<[string, number, string | undefined]>([
-    ['he is still speaking, instead of only the tail', 2_550, undefined],
+  it('gives PI Dan\'s whole question once when the camera is reported while he is still speaking', async () => {
+    expect(await askWithCamera(2_550)).toEqual({ asked: [QUESTION], dan: [QUESTION], jarvisLive: [] });
+  });
+
+  // Known cuts (#2634): the ask has no words of its own, and no event says which utterance it is about. Taking the unpassed words
+  // would also hand PI an old question when a new request's transcript is late. Make these `it` once the ask can be attributed.
+  it.fails.each<[string, number, string | undefined]>([
     ['after he finishes, instead of nothing', 3_450, undefined],
     ['and a remark made after he finishes, instead of nothing', 3_450, 'I see a desk.'],
   ])('gives PI Dan\'s whole question once when the camera is reported while %s', async (_name, reportAt, remark) => {
@@ -8910,12 +8915,15 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(text('d5')).toEqual({ status: 'taken' });
     });
 
-    it('known limit (#2755): a handoff whose tool call has not been seen still cuts it', () => {
+    it.each(['not yet seen', 'control_windows'])('known limit (#2755): a handoff whose tool call is %s still cuts it', name => {
       const words = createLiveSpokenWords();
       const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
       const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
       say('Do not', 100);
-      delegate('unknown', 700);
+      delegate('other', 700);
+      if (name === 'control_windows') {
+        words.observe({ type: 'response.event', delegation_id: 'other', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name, arguments: '{}' } } });
+      }
       say(' delete it.', 800);
       delegate('ask', 1_400);
       expect(words.read('ask')).toEqual({ status: 'words', text: 'delete it.' });
@@ -8935,13 +8943,14 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       return { words, say, delegate, call, report };
     };
 
-    it('keeps a finished question whole through two reports, and passes it on once', () => {
+    it('keeps a sentence whole through two reports, and passes it on once', () => {
       const { words, say, delegate, report } = conversation();
       say('Do not delete', 100);
       report('first', 700);
-      say(' the desk photo.', 800);
+      say(' the desk', 800);
       report('second', 1_400);
-      delegate('ask', 3_000);
+      say(' photo.', 1_500);
+      delegate('ask', 2_200);
       expect(words.read('ask')).toEqual({ status: 'words', text: 'Do not delete the desk photo.' });
       expect(words.read('ask')).toEqual({ status: 'words', text: 'Do not delete the desk photo.' });
       expect(words.read('first')).toEqual({ status: 'taken' });
@@ -8951,57 +8960,24 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     it('does not give the words twice to a delegation that reports and later asks', () => {
       const { words, say, delegate, call, report } = conversation();
-      say('What is this?', 100);
+      say('What is on my', 100);
       report('looked', 700);
+      say(' desk?', 800);
       delegate('ask', 1_400);
-      expect(words.read('ask')).toEqual({ status: 'words', text: 'What is this?' });
+      expect(words.read('ask')).toEqual({ status: 'words', text: 'What is on my desk?' });
       call('looked', 'ask_jarvis');
       expect(words.read('looked')).toEqual({ status: 'taken' });
     });
 
-    it.each<[string, number, string | undefined]>([
-      ['the report is recent', 999 + LIVE_LEFT_WORDS_MS, 'What is on the desk?'],
-      ['the words are old', 1_000 + LIVE_LEFT_WORDS_MS, undefined],
-    ])('takes the words a report left only while they are fresh: %s', (_name, at, text) => {
+    it('never gives an ask the words from before a report when none of its own have arrived', () => {
       const { words, say, delegate, report } = conversation();
       say('What is on the desk?', 500);
       report('looked', 1_200);
-      delegate('ask', at);
-      expect(words.read('ask')).toEqual(text ? { status: 'words', text } : { status: 'uncorrelated' });
-    });
-
-    it('keeps the words it took through a report when Dan finishes the sentence after the delegation', () => {
-      const { words, say, delegate, report } = conversation();
-      say('Do not', 100);
-      report('looked', 700);
-      delegate('ask', 1_400);
-      say(' delete it.', 1_500);
-      expect(words.read('ask', true)).toEqual({ status: 'words', text: 'Do not delete it.' });
-      expect(words.window('ask')).toMatchObject({ from: 0, at: 1_400 });
-      expect(words.read('ask', true)).toEqual({ status: 'words', text: 'Do not delete it.' });
-    });
-
-    it.each<[string, string, string | undefined]>([
-      ['he finishes the sentence the report landed in', ' calendar today?', 'What is on my calendar today?'],
-      ['he starts a new one, which is not guessed at', ' Send the mail.', undefined],
-    ])('takes a report\'s words past a remark from Jarvis only if %s', (_name, more, text) => {
-      const { words, say, delegate, report } = conversation();
-      say('What is on my', 100);
-      report('looked', 700);
-      say(more, 800);
-      words.observe({ type: 'session.output_transcript.delta', delta: 'I see a desk.', start_ms: 1_500, end_ms: 2_000 });
-      delegate('ask', 2_500);
-      expect(words.read('ask')).toEqual(text ? { status: 'words', text } : { status: 'uncorrelated' });
-    });
-
-    it('does not reach past a delegation that asked for something else', () => {
-      const { words, say, delegate, call, report } = conversation();
-      say('Open the window.', 100);
-      report('looked', 700);
-      delegate('acted', 1_400);
-      call('acted', 'control_windows');
-      delegate('ask', 2_100);
+      delegate('ask', 6_000);
       expect(words.read('ask')).toEqual({ status: 'uncorrelated' });
+      // The new request's transcript was only late.
+      say('Send the mail.', 5_000);
+      expect(words.read('ask')).toEqual({ status: 'words', text: 'Send the mail.' });
     });
   });
 
