@@ -7224,6 +7224,54 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs[1]!.text).toBe('Add milk. Please.');
   });
 
+  // As the sideband reflects Dan's input audio (PCM16, 48 bytes a millisecond); the content is never read.
+  const reflectedAudio = (ms: number) => ({ type: 'session.input_audio.append', audio: Buffer.alloc(ms * 48, 7).toString('base64') });
+
+  // The same events in the same order; only where the first words sit on the session timeline differs from the 3 s of audio at Send.
+  it.each([
+    ['transcribes words said before Send', 1_000, ' Stop.', ['Stop.']],
+    ['transcribes words said before Send', 1_000, undefined, []],
+    ['hears the same words said after Send', 4_000, ' Stop.', ['Delete the old file. Stop.']],
+    ['hears the same words said after Send', 4_000, undefined, ['Delete the old file.']],
+  ] as const)('after an unspoken typed message, when Live late %s (at %i ms) and then %j', async (_name, at, more, asked) => {
+    const logs: string[] = [];
+    const call = await startTrialCall({ logs });
+    const { service, provider, sessionId } = call;
+    const live = speaker(service, sessionId);
+    service.emit(sessionId, reflectedAudio(3_000));
+    await quiet(200);
+    const turn = await sendTyped(call);
+    live.dan('Delete the old file.', at);
+    if (more) live.dan(more, 5_200);
+    await quiet();
+    turn.fail('upstream is gone');
+    await quiet(200);
+    live.handoff(1, 6_000);
+    live.toolCall(1);
+    if (asked.length > 0) await until(() => provider.runs.length === 2, 'the spoken turn');
+    else await until(() => JSON.stringify(service.received(sessionId)).includes('typed_answer_only'), 'the refusal handed back to the model');
+    expect(provider.runs.slice(1).map(run => run.text)).toEqual(asked);
+    expect(logs.filter(line => line.includes('"msg":"voice.live_entry.typed_boundary"') && line.includes('"outcome":"audio"'))).toHaveLength(1);
+  });
+
+  it.each(['runs', 'has ended unanswered'])('keeps a Stop that starts before where the audio stood at Send, while the typed message %s', async state => {
+    const call = await startTrialCall();
+    const { service, provider, sessionId } = call;
+    const live = speaker(service, sessionId);
+    service.emit(sessionId, reflectedAudio(3_000));
+    await quiet(200);
+    const turn = await sendTyped(call);
+    if (state !== 'runs') { turn.fail('upstream is gone'); await quiet(200); }
+    live.dan('Delete the old file.', 1_000);
+    live.dan(' Stop.', 2_500);
+    live.handoff(1, 4_000);
+    live.toolCall(1);
+    await quiet(200);
+    if (state === 'runs') turn.fail('upstream is gone');
+    await until(() => provider.runs.length === 2, 'the spoken turn');
+    expect(provider.runs[1]!.text).toBe('Stop.');
+  });
+
   it('keeps the boundary where a typed message was first sent when its frame arrives twice', async () => {
     const call = await startTrialCall();
     const { service, provider, device, sessionId } = call;
@@ -9561,6 +9609,72 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(asked('none')).toEqual({ status: 'words', text: 'Tomorrow.' });
     expect(asked('unanswered')).toEqual({ status: 'words', text: 'Tomorrow.' });
     expect(asked('replayed')).toEqual({ status: 'words', text: 'Call Mum. Tomorrow.' });
+  });
+
+  // What arrives after Send is the same in kind each time; a delegation follows at 9 s. No acknowledgement of anything is given.
+  // `asked` undefined means nothing runs and Dan is asked to say it again.
+  it.each([
+    ['late old words and then Stop, no audio reflected', undefined, [], [['Delete the file.', 1_000], [' Stop.', 2_000]], 'Stop.'],
+    ['unpunctuated old words, and stop past where the audio stood', 3_000, [], [['delete the file', 2_000], [' stop', 3_200]], undefined],
+    ['unpunctuated old words, and stop after a pause', undefined, [], [['delete the file', 1_000], [' stop', 5_200]], 'stop'],
+    ['old words transcribed before Send, and stop after it', undefined, [['delete the file', 1_000]], [[' stop', 2_000]], undefined],
+    ['a cancel that comes in pieces', undefined, [], [['Delete the file.', 1_000], [' No,', 2_000], [' cancel that.', 2_600]], 'No, cancel that.'],
+    ['a stop that belongs to its sentence', undefined, [], [['Don’t', 1_000], [' stop.', 1_300]], 'Don’t stop.'],
+    ['a sentence that ends in the word', undefined, [], [['Add a bus', 1_000], [' stop', 1_300]], 'Add a bus stop'],
+    ['all of it said after where the audio stood', 500, [], [['Delete the old file.', 1_000], [' Stop.', 5_200]], 'Delete the old file. Stop.'],
+    ['Do not | cancel that', undefined, [['Do not', 1_000]], [[' cancel that', 1_600]], 'Do not cancel that'],
+    ['Don’t | cancel it', undefined, [['Don’t', 1_000]], [[' cancel it', 1_600]], 'Don’t cancel it'],
+    ['Don’t | Stop with a capital', undefined, [['Don’t', 1_000]], [[' Stop', 1_600]], 'Don’t Stop'],
+    ['Don’t | stop after a long pause', undefined, [['Don’t', 1_000]], [[' stop', 5_000]], 'stop'],
+    ['I don’t | 60 s | Cancel that', undefined, [['I don’t', 1_000]], [[' Cancel that.', 61_500]], 'Cancel that.'],
+    ['Slet den ikke | 60 s | Stop', 1_500, [['Slet den ikke', 1_000]], [[' Stop.', 61_500]], 'Stop.'],
+    ['Call Mum, not | Add milk', undefined, [['Call Mum, not', 1_000]], [[' Add milk', 1_600]], undefined],
+    ['Delete everything, not | call Mum', undefined, [['Delete everything, not', 1_000]], [[' call Mum', 1_600]], undefined],
+    ['Text Bob, don’t | Call Mum', undefined, [['Text Bob, don’t', 1_000]], [[' Call Mum', 1_600]], undefined],
+    ['Ring mor, ikke | Tilføj mælk', undefined, [['Ring mor, ikke', 1_000]], [[' Tilføj mælk', 1_600]], undefined],
+    ['Send it without | Add milk', undefined, [['Send it without', 1_000]], [[' Add milk', 1_600]], undefined],
+    ['No, can you please not | Delete it', undefined, [['No, can you please not', 1_000]], [[' Delete it', 1_600]], 'No, can you please not Delete it'],
+    ['Do not | cancel that, past where the audio stood', 2_000, [], [['Do not', 1_000], [' cancel that', 2_100]], 'Do not cancel that'],
+    ['Add a bus | stop', undefined, [['Add a bus', 1_000]], [[' stop', 1_600]], undefined],
+    ['Ikke | stop', undefined, [['Du skal ikke', 1_000]], [[' stop', 1_600]], 'Du skal ikke stop'],
+    ['Lad være med at | annuller det', undefined, [['Lad være med at', 1_000]], [[' annuller det', 1_600]], 'Lad være med at annuller det'],
+    ['Lad være med at | annullere det', undefined, [['Lad være med at', 1_000]], [[' annullere det', 1_600]], 'Lad være med at annullere det'],
+    ['Du må aldrig | afbryd', undefined, [['Du må aldrig', 1_000]], [[' afbryd', 1_600]], 'Du må aldrig afbryd'],
+    ['old command, then Don’t | stop', undefined, [['Delete the file.', 1_000]], [[' Don’t', 3_000], [' stop', 3_600]], 'Don’t stop'],
+    ['old command, Don’t | stop', undefined, [['Delete the file.', 1_000], [' Don’t', 2_000]], [[' stop', 2_600]], 'Don’t stop'],
+    ['a negation that ended its own sentence', undefined, [['I don’t know.', 1_000]], [[' Stop.', 2_000]], 'Stop.'],
+    ['Don’t | Delete it, written as a new sentence', undefined, [['Don’t', 1_000]], [[' Delete it', 1_600]], 'Don’t Delete it'],
+    ['I don’t want you to | Delete it', undefined, [['I don’t want you to', 1_000]], [[' Delete it', 1_600]], 'I don’t want you to Delete it'],
+    ['Lad vær med at | Stop', undefined, [['Lad vær med at', 1_000]], [[' Stop', 1_600]], 'Lad vær med at Stop'],
+    ['a finished question that ends in not', undefined, [['Delete the file, why not?', 1_000]], [[' Stop.', 2_000]], 'Stop.'],
+    ['a finished Danish sentence that ends in ikke, 30 s earlier', undefined, [['Slet filen, hvorfor ikke.', 1_000]], [[' Stop.', 31_500]], 'Stop.'],
+    ['a finished negation 60 s earlier', undefined, [['Det ved jeg ikke.', 1_000]], [[' Stop.', 61_500]], 'Stop.'],
+    ['an unfinished command with a negation in it', undefined, [['delete the file I don’t mind', 1_000]], [[' Stop', 1_600]], undefined],
+    ['an unfinished command ending in why not, then other words', undefined, [['Delete the file why not', 1_000]], [[' Add milk', 1_600]], undefined],
+    ['the same with the other words in lower case', undefined, [['Delete the file why not', 1_000]], [[' add milk', 1_600]], undefined],
+    ['Don’t delete | it', undefined, [['Don’t delete', 1_000]], [[' it', 1_600]], 'Don’t delete it'],
+    ['an unfinished command ending in why not, then stop after a pause', undefined, [['Delete the file why not', 1_000]], [[' Stop', 5_000]], 'Stop'],
+    ['I don’t think you should | Delete it', undefined, [['I don’t think you should', 1_000]], [[' Delete it', 1_600]], undefined],
+    ['Don’t | Delete it after a long pause', undefined, [['Don’t', 1_000]], [[' Delete it', 5_000]], undefined],
+  ] as const)('after a typed message, takes a bare cancel without the older words: %s', (_name, audio, earlier, later, asked) => {
+    for (const unanswered of [false, true]) {
+      const words = createLiveSpokenWords();
+      const say = ([delta, start_ms]: readonly [string, number]) =>
+        words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+      if (audio !== undefined) words.observe({ type: 'session.input_audio.append', audio: Buffer.alloc(audio * 48).toString('base64') });
+      earlier.forEach(say);
+      const sent = words.typedMessageSent();
+      if (unanswered) sent.unanswered();
+      later.forEach(say);
+      words.observe({ type: 'session.delegation.created', offset_ms: 90_000, delegation: { id: 'd' } });
+      expect(words.onlyTypedAnswer('d')).toBe(false);
+      expect(words.read('d')).toEqual(asked === undefined ? { status: 'uncorrelated' } : { status: 'words', text: asked });
+      // Said again, it is heard by itself.
+      if (asked !== undefined) continue;
+      say([' Stop.', 100_000]);
+      words.observe({ type: 'session.delegation.created', offset_ms: 110_000, delegation: { id: 'again' } });
+      expect(words.read('again')).toEqual({ status: 'words', text: 'Stop.' });
+    }
   });
 
   it('takes a delegation after a typed hand-off as the model reading that answer unless Dan has spoken since', () => {

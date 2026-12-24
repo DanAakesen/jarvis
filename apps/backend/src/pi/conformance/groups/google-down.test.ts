@@ -28,7 +28,8 @@ describe('the google tools with Google down', () => {
     const down = new Set<string>();
     const group = googleGroup({ down } as unknown as ConformanceContext);
     const tools = new Map(group.modules.flatMap((module) => module.tools).map((tool) => [tool.name, tool]));
-    const names = Object.keys(group.cases ?? {});
+    // Without a pending question, confirming never reaches Google (and a wake cannot call it).
+    const names = Object.keys(group.cases ?? {}).filter((name) => !['calendar_confirm_change', 'mail_confirm_action'].includes(name));
     expect(names).toHaveLength(18);
     const run = (name: string) => {
       const args = group.cases![name]![0]!.arguments;

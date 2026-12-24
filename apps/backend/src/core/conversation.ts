@@ -51,8 +51,10 @@ import {
   tryStopActiveWindowsContinuousScroll,
   scrollMotionAtCue,
   type ActiveScrollStopOutcome,
+  type IndependentAppOpen,
   type ReflexActionResult,
 } from './reflex.js';
+import { appLaunchProblem } from './app-launch.js';
 import type { StopMotion } from './work-context.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
@@ -250,6 +252,8 @@ interface ActiveChatTurn {
   roundController: AbortController | null;
   steeringWrites: Promise<void>;
   readonly pendingFollowUps: PendingChatFollowUp[];
+  /** A request was refused as busy. A client may send it after this reply, so it cannot count as Dan's answer to it. */
+  refusedWhileAnswering?: boolean;
 }
 
 function validId(value: string): boolean {
@@ -843,6 +847,7 @@ return {
       if (recoverableTurns.size >= 20) return reply.code(429).send({ error: 'Too many recent replies. Try again shortly.' });
       const busyTurn = activeTurns.get(sessionId);
       if (busyTurn) {
+        busyTurn.refusedWhileAnswering = true;
         // Nothing is stored for the refused request, so it has no turn id. The typed body lets a client queue it as its own next
         // turn instead of steering a turn it does not own; turnId is the running turn, only when it can be attached to.
         const running = busyTurn.runtimeTest === undefined && recoverableTurns.has(busyTurn.rootMessageId) ? busyTurn.rootMessageId : undefined;
@@ -985,9 +990,12 @@ return {
         const uiDraftRevisionHeader = readHeader(uiNavigationHeaders.draftRevision);
         const uiDraftTargetRefHeader = readHeader(uiNavigationHeaders.targetRef);
         let toolStarted = false;
+        // Apps opened beside the PI turn (`startAppOpens`), which its ledger does not count.
+        let independentOpen: IndependentAppOpen | undefined;
         // From the server's own tool ledger when the engine reports it (the PI gateway always does): whether the round could have changed anything.
         let effectsPossible: boolean | undefined;
-        const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible);
+        const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible) &&
+          (!independentOpen || independentOpen.launches.every((launch) => launch.outcome?.state === 'refused'));
         // A failure that gave no words. Without the ledger the engine may have done part of it; with it, a retry can be known to be safe.
         // The message is one plain sentence in the owner's language, and it warns only when something may have changed.
         const cutOffCopy = () => failureWords(detectLanguage([text]), !nothingRan());
@@ -1010,17 +1018,18 @@ return {
             recordChatScrollStop(request, scrollStop, { sessionId, revision: userMessage.id, chainId: userMessage.id });
           }
           const stopAnswered = scrollStop?.wholeRequest === true;
-          // The other one: a short message from a computer that can open apps may be just that, and PI takes seconds to do it.
+          // The other one: a message from a computer that can open apps may ask for one, and PI takes seconds to do it.
           let contextRead: Promise<string | undefined> | undefined;
           let appOpen: ReflexActionResult | null = null;
           if (!scrollStop && piRequested && turnWindowsOrigin && app.reflexClassifier && !session.runtimeTest &&
               attachmentContext.length === 0 && !visualContext && !homeBriefing && !selection &&
-              request.body.sharedScreenContext === undefined && mayOpenWindowsApp(request, turnWindowsOrigin, text)) {
+              request.body.sharedScreenContext === undefined && mayOpenWindowsApp(request, turnWindowsOrigin)) {
             // Read beside the check, so a message that goes on to PI does not wait for both in turn.
             contextRead = app.proactiveConversationContext?.read(request.principal!.objectId);
             void contextRead?.catch(() => {});
             appOpen = await runWindowsChatAppOpen(request, app.reflexClassifier, text, userMessage.id, turnWindowsOrigin,
-              controller.signal, (phase, startedAt) => logChatLatency(request, phase, startedAt));
+              controller.signal, (phase, startedAt) => logChatLatency(request, phase, startedAt),
+              (opening) => { independentOpen = opening; });
           }
           const appReply = appOpen?.reply;
           const answered = stopAnswered || appReply !== undefined;
@@ -1036,7 +1045,8 @@ return {
           let turnMotion = motionAtAcceptance;
           let turnText = text;
           let turnFastPathNote: string | undefined = answered ? undefined
-            : [earlierAnswer, otherSessionWork, scrollStop?.note, appOpen?.note].filter(Boolean).join('\n') || undefined;
+            : [earlierAnswer, otherSessionWork, scrollStop?.note, appOpen?.note, independentOpen?.note]
+              .filter(Boolean).join('\n') || undefined;
           let turnFastPathReply: string | undefined = stopAnswered ? scrollStop.reply : appReply;
           let turnFastPathAnswer: string | undefined = stopAnswered ? scrollStop.note
             : appOpen ? fastPathAnswerNote(appOpen) : undefined;
@@ -1376,6 +1386,16 @@ return {
               if (presented.startsWith(partial)) yield streamEvent('delta', { text: presented.slice(partial.length) });
               partial = presented;
             }
+            // Dan hears it when the app opened beside this reply did not open, or may not have.
+            if (independentOpen && turnMessageId === userMessage.id) {
+              const problem = await appLaunchProblem(independentOpen.launches);
+              if (controller.signal.aborted) break;
+              if (problem) {
+                const added = partial.trim() ? `\n\n${problem}` : problem;
+                partial += added;
+                yield streamEvent('delta', { text: added });
+              }
+            }
             if (!isSteering && visualContext) {
               const metadata = { ...persistedVisualContext(visualContext),
                 ...(visualResult?.visualPath === 'caption' && visualResult.description
@@ -1446,6 +1466,13 @@ return {
             });
             const replyBlocks = finalizedReply?.blocks ?? rawReplyBlocks;
             const replyNativeResults = finalizedReply?.nativeResults;
+            // The server words the delete question itself, so the stored reply ends with exactly what a yes would approve.
+            const proposal = app.pendingGoogleActions?.unaskedQuestion(sessionId, userMessage.id);
+            if (proposal) {
+              const question = `${partial.trim() ? '\n\n' : ''}${proposal.question}`;
+              partial += question;
+              yield streamEvent('delta', { text: question });
+            }
             if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError(piRequested && nothingRan());
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
@@ -1466,6 +1493,7 @@ return {
               } : {}),
             });
             if (!assistantMessage) throw new Error('Chat session ended');
+            proposal?.shown(assistantMessage.id, !activeTurn.refusedWhileAnswering);
             if (piRequested && !receiptFailure && turnFastPathReply === undefined) {
               app.workContext?.recordReply(request.principal!.objectId, {
                 sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,

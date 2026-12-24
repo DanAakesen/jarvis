@@ -18,6 +18,7 @@ import type { JarvisTool } from '../core/tool-registry.js';
 import type { OwnerInteractionService } from '../core/owner-interactions.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
 import type { GoogleApiClient } from '../google/api-client.js';
+import { PendingGoogleActions } from '../google/pending-actions.js';
 import { createGoogleModule } from '../google/tools.js';
 import { createLogger } from '../logging.js';
 import type { BackendModule } from '../modules.js';
@@ -599,7 +600,11 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
       ...counted([
         { id: 'parity', tools: fixtureTools(), registerRoutes: async () => {} },
         ...(options.modules ? options.modules(store) : daily.modules),
-        createGoogleModule(options.googleFake?.client ?? google, { timeZone: 'Europe/Copenhagen', now: options.googleFake?.now ?? (() => fixedNow) }),
+        createGoogleModule(options.googleFake?.client ?? google, {
+          timeZone: 'Europe/Copenhagen', now: options.googleFake?.now ?? (() => fixedNow),
+          // Pending changes must share the clock that stamps Dan's messages, or no later reply could confirm them.
+          pendingActions: new PendingGoogleActions(() => (store.messages.at(-1)?.at.getTime() ?? fixedNow.getTime()) + 1),
+        }),
       ]),
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway, registry, auth: secretAuth, monthlyCapDkk: options.monthlyCapDkk ?? 250 }) },
       ...(liveService ? [createLiveTrialModule({

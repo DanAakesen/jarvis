@@ -81,6 +81,8 @@ export interface PcActDecisionInput {
   readonly step: number;
   readonly previousActions: readonly string[];
   readonly snapshot: PcActSnapshot;
+  /** The window is an empty document the PC just made for this request. */
+  readonly newDocument?: boolean;
 }
 
 export interface PcActPlanner {
@@ -142,6 +144,7 @@ export interface PcActOptions {
   readonly visionModel?: PcActVisionModel;
   readonly visionDeployment?: string;
   readonly confirmOverwrites?: boolean;
+  readonly newDocument?: boolean;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -453,7 +456,7 @@ export function createJevPcActPlanner(
     const apiKey = decision.token;
     {
       const values = quotedValues(input.goal).filter(value => !sensitiveText(value));
-      const keyboardOptions = keySequencesFor(input.snapshot.application, input.goal);
+      const keyboardOptions = keySequencesFor(input.snapshot.application, input.goal, input.newDocument);
       const closeIntent = closeIntentFor(input.goal);
       const body = JSON.stringify({
         model,
@@ -463,7 +466,10 @@ export function createJevPcActPlanner(
           previousActions: input.previousActions,
           application: input.snapshot.application,
           ...(input.snapshot.visual ? { visual: input.snapshot.visual } : {}),
-          commonShortcuts: commonShortcutsFor(input.snapshot.application),
+          commonShortcuts: commonShortcutsFor(input.snapshot.application, input.newDocument),
+          ...(input.newDocument ? {
+            openDocument: 'A new, empty document is already open. Never open another tab or window; type into its text editor.',
+          } : {}),
           elements: input.snapshot.elements,
         },
         questions: {
@@ -756,7 +762,9 @@ export async function runPcAct(
         };
       }
       const jevStartedAt = performance.now();
-      const result = await options.planner.decide({ goal, step, previousActions, snapshot }, deadline);
+      const result = await options.planner.decide({
+        goal, step, previousActions, snapshot, ...(options.newDocument ? { newDocument: true } : {}),
+      }, deadline);
       if (isJevFailure(result)) {
         logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
         throw new ToolRefusal('The decision provider could not return a valid PC decision. Please try again.');
