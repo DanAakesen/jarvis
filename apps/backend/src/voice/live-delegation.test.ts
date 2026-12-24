@@ -876,6 +876,63 @@ describe('Foundry Live adapter against the real Voice tool executor', () => {
     });
   });
 
+  describe('a call whose words went with an earlier request', () => {
+    const first = 'item_delegation_456';
+    const later = async (fx: ReturnType<typeof harness>) => {
+      fx.resolveOwnerWords.mockReturnValueOnce({ kind: 'taken', by: [first] });
+      fx.adapter.receive(created('item_b', 'responses', 'resp_b'));
+      fx.adapter.receive(toolCall('item_b', 'call_b'));
+      fx.adapter.receive(completed('item_b'));
+      await settle();
+      return outputOf(fx.outputs().find(frame => frame.item.call_id === 'call_b')!);
+    };
+    const ask = (fx: ReturnType<typeof harness>, callId: string) => {
+      fx.adapter.receive(toolCall(first, callId));
+      fx.adapter.receive(completed(first));
+    };
+
+    it('says nothing was done only when the run that took them was stopped before it started', async () => {
+      const fx = harness();
+      fx.resolveOwnerWords.mockImplementationOnce(() => new Promise<LiveOwnerWordsResult>(() => undefined) as never);
+      ask(fx, 'call_a');
+      fx.adapter.supersede({ delegationId: first });
+
+      const answer = await later(fx);
+      expect(answer).toMatchObject({ status: 'already_executed', doNotRetry: true, earlierStatus: 'stopped' });
+      expect(answer).not.toHaveProperty('outcomeUnknown');
+      expect(answer.message).toContain('before anything was started');
+      expect(fx.runs).toHaveLength(0);
+    });
+
+    it('keeps the effect unknown when the response of the run that took them ended first', async () => {
+      const fx = harness({ hold: ['call_a'] });
+      ask(fx, 'call_a');
+      await settle();
+      fx.adapter.receive(nested(first, 'response.failed'));
+
+      expect(await later(fx)).toMatchObject({ earlierStatus: 'stopped', outcomeUnknown: true });
+    });
+
+    it('does not call a successful run failed because a resumed response was refused after it', async () => {
+      const fx = harness({
+        executor: {
+          execute: run => {
+            const ran = run.request.callId === 'call_a';
+            if (ran) run.dispatched();
+            return Promise.resolve({ kind: 'output', identity: voiceToolIdentity(run.request), output: { ok: ran }, visualAnswer: false });
+          },
+        },
+      });
+      ask(fx, 'call_a');
+      await fx.adapter.idle();
+      ask(fx, 'call_again');
+      await fx.adapter.idle();
+      expect(fx.outputs()).toHaveLength(2);
+
+      expect(await later(fx)).toMatchObject({ earlierStatus: 'completed' });
+    });
+  });
+
   describe('urgent input and independent work while a slow read runs', () => {
     beforeEach(() => vi.clearAllMocks());
 
