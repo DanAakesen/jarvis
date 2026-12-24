@@ -944,6 +944,7 @@ describe('structured log export', () => {
     ['voice.live_entry.typed_stop', { outcome: 'refused', why: 'unknown_turn' }],
     ['voice.live_entry.typed_handoff', { outcome: 'refused', reason: 'invalid_request', epoch: 2 }],
     ['voice.live_entry.typed_handoff', { outcome: 'not_delivered', why: 'session_changed', epoch: 1 }],
+    ['voice.live_entry.typed_delegation', { outcome: 'refused', epoch: 1 }],
     ['voice.live_entry.typed_speech', { outcome: 'no_model_speech_seen', why: 'dan_spoke_first', epoch: 1 }],
     ['voice.live_entry.proactive_context_unavailable', { failure: 'timeout' }],
     ['voice.live_entry.offer', { scope: 'windows', outcome: 'denied', reason: 'windows_context_unavailable' }],

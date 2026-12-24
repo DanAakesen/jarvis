@@ -133,7 +133,7 @@ describe('unconfirmedOutcome', () => {
 
 describe('classifyResultStatus for Voice results', () => {
   it('never counts a refused, cut-off or merely handed-over Voice result as done', () => {
-    for (const status of ['cancelled_before_dispatch', 'refused_ambiguous', 'transcription_unavailable', 'uncorrelated_turn', 'invalid_arguments', 'too_late']) {
+    for (const status of ['cancelled_before_dispatch', 'refused_ambiguous', 'transcription_unavailable', 'uncorrelated_turn', 'typed_answer_only', 'invalid_arguments', 'too_late']) {
       expect(classifyResultStatus(status), status).toBe('not_done');
     }
     expect(classifyResultStatus('interrupted_after_dispatch')).toBe('unverified');
