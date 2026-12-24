@@ -9612,15 +9612,30 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   });
 
   // What arrives after Send is the same in kind each time; a delegation follows at 9 s. No acknowledgement of anything is given.
+  // `asked` undefined means nothing runs and Dan is asked to say it again.
   it.each([
     ['late old words and then Stop, no audio reflected', undefined, [], [['Delete the file.', 1_000], [' Stop.', 2_000]], 'Stop.'],
-    ['unpunctuated old words, and stop past where the audio stood', 3_000, [], [['delete the file', 2_000], [' stop', 3_200]], 'stop'],
+    ['unpunctuated old words, and stop past where the audio stood', 3_000, [], [['delete the file', 2_000], [' stop', 3_200]], undefined],
     ['unpunctuated old words, and stop after a pause', undefined, [], [['delete the file', 1_000], [' stop', 5_200]], 'stop'],
-    ['old words transcribed before Send, and stop after it', undefined, [['delete the file', 1_000]], [[' stop', 2_000]], 'stop'],
+    ['old words transcribed before Send, and stop after it', undefined, [['delete the file', 1_000]], [[' stop', 2_000]], undefined],
     ['a cancel that comes in pieces', undefined, [], [['Delete the file.', 1_000], [' No,', 2_000], [' cancel that.', 2_600]], 'No, cancel that.'],
     ['a stop that belongs to its sentence', undefined, [], [['Don’t', 1_000], [' stop.', 1_300]], 'Don’t stop.'],
     ['a sentence that ends in the word', undefined, [], [['Add a bus', 1_000], [' stop', 1_300]], 'Add a bus stop'],
     ['all of it said after where the audio stood', 500, [], [['Delete the old file.', 1_000], [' Stop.', 5_200]], 'Delete the old file. Stop.'],
+    ['Do not | cancel that', undefined, [['Do not', 1_000]], [[' cancel that', 1_600]], 'Do not cancel that'],
+    ['Don’t | cancel it', undefined, [['Don’t', 1_000]], [[' cancel it', 1_600]], 'Don’t cancel it'],
+    ['Don’t | Stop with a capital', undefined, [['Don’t', 1_000]], [[' Stop', 1_600]], 'Don’t Stop'],
+    ['Don’t | stop after a long pause', undefined, [['Don’t', 1_000]], [[' stop', 5_000]], 'Don’t stop'],
+    ['Do not | cancel that, past where the audio stood', 2_000, [], [['Do not', 1_000], [' cancel that', 2_100]], 'Do not cancel that'],
+    ['Add a bus | stop', undefined, [['Add a bus', 1_000]], [[' stop', 1_600]], undefined],
+    ['Ikke | stop', undefined, [['Du skal ikke', 1_000]], [[' stop', 1_600]], 'Du skal ikke stop'],
+    ['Lad være med at | annuller det', undefined, [['Lad være med at', 1_000]], [[' annuller det', 1_600]], 'Lad være med at annuller det'],
+    ['Lad være med at | annullere det', undefined, [['Lad være med at', 1_000]], [[' annullere det', 1_600]], 'Lad være med at annullere det'],
+    ['Du må aldrig | afbryd', undefined, [['Du må aldrig', 1_000]], [[' afbryd', 1_600]], 'Du må aldrig afbryd'],
+    ['old command, then Don’t | stop', undefined, [['Delete the file.', 1_000]], [[' Don’t', 3_000], [' stop', 3_600]], 'Don’t stop'],
+    ['old command, Don’t | stop', undefined, [['Delete the file.', 1_000], [' Don’t', 2_000]], [[' stop', 2_600]], 'Don’t stop'],
+    ['a negation that ended its own sentence', undefined, [['I don’t know.', 1_000]], [[' Stop.', 2_000]], 'Stop.'],
+    ['Don’t | Delete it, written as a new sentence', undefined, [['Don’t', 1_000]], [[' Delete it', 1_600]], 'Don’t Delete it'],
   ] as const)('after a typed message, takes a bare cancel without the older words: %s', (_name, audio, earlier, later, asked) => {
     for (const unanswered of [false, true]) {
       const words = createLiveSpokenWords();
@@ -9632,7 +9647,13 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       if (unanswered) sent.unanswered();
       later.forEach(say);
       words.observe({ type: 'session.delegation.created', offset_ms: 9_000, delegation: { id: 'd' } });
-      expect(words.read('d')).toEqual({ status: 'words', text: asked });
+      expect(words.onlyTypedAnswer('d')).toBe(false);
+      expect(words.read('d')).toEqual(asked === undefined ? { status: 'uncorrelated' } : { status: 'words', text: asked });
+      // Said again, it is heard by itself.
+      if (asked !== undefined) continue;
+      say([' Stop.', 10_000]);
+      words.observe({ type: 'session.delegation.created', offset_ms: 11_000, delegation: { id: 'again' } });
+      expect(words.read('again')).toEqual({ status: 'words', text: 'Stop.' });
     }
   });
 

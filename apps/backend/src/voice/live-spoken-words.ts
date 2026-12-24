@@ -50,8 +50,10 @@
  * Without reflected audio, words said before Send and transcribed after it can lie past the boundary.
  *
  * A bare "stop" or "cancel" that arrives after a typed message and stands by itself reaches a tool whatever those boundaries say,
- * and nothing said before it goes along: a cancel repeats no action. It stands by itself after a finished sentence, a pause, a
- * capital or the Send. Run on in lower case with no full stop, no pause and no such boundary, it cannot be told from one sentence.
+ * and nothing said before it goes along: a cancel repeats no action. It stands by itself after a finished sentence, a pause or a
+ * capital. After a negation ("don't", "ikke", "lad være med at") it never does: that sentence goes whole, across the Send too.
+ * The Send does not make two halves two sentences: where only the Send lies between a cancel word and unfinished words, nothing
+ * tells "delete the file | stop" from "add a bus | stop", so the words are `uncorrelated` and Dan is asked to say it again.
  *
  * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
  * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
@@ -157,6 +159,10 @@ const LONE_NEGATION = /^[\s,;:–—-]*(?:not|ikke)\s*[.!]+\s*$/u;
 /** Nothing but a cancel, in English or Danish. */
 const BARE_CANCEL = /^[\s"'“‘«(-]*(?:(?:no|okay|ok|wait|please|nej|vent)[\s,.!-]+)*(?:stop|cancel|annuller|annullér|afbryd)(?:[\s,.!]+(?:stop|it|that|this|now|please|det|den|nu))*[\s.!…"'”’»)\]-]*$/iu;
 const BARE_CANCEL_MAX_CHARS = 60;
+const NEGATION = String.raw`(?<![\p{L}\p{N}])(?:\p{L}+n['’]t|dont|not|never|cannot|without|no need|ikke|aldrig|lad (?:\p{L}+ )?være|undlad|uden)(?![\p{L}\p{N}])`;
+const NEGATED = new RegExp(NEGATION, 'iu');
+/** Words that stop on the negation, so what it forbids is still to come. */
+const ENDS_NEGATED = new RegExp(String.raw`${NEGATION}(?:\s+(?:med|at|to|ever|just|you))*[^\p{L}\p{N}]*$`, 'iu');
 const BEGINS_CAPITAL = /^[\s"'“‘«(-]*\p{Lu}/u;
 // PCM16 mono 24 kHz, as the sideband reflects Dan's input audio.
 const PCM_BYTES_PER_MS = 48;
@@ -165,6 +171,14 @@ const runsInto = (earlier: LiveFragment, later: LiveFragment) =>
   !ENDS_SENTENCE.test(earlier.text) && later.start - earlier.end <= LIVE_SENTENCE_PAUSE_MS;
 const carriesOn = (earlier: LiveFragment, later: LiveFragment) =>
   runsInto(earlier, later) && (CARRIES_ON.test(later.text) || LEFT_OPEN.test(earlier.text));
+/** Where the negated sentence starts that governs `said[index]`; nothing when no negation does. */
+const negationBefore = (said: readonly LiveFragment[], index: number): LiveFragment | undefined => {
+  if (index === 0) return undefined;
+  let start = index - 1;
+  while (start > 0 && (ENDS_NEGATED.test(said[start - 1]!.text) || runsInto(said[start - 1]!, said[start]!))) start -= 1;
+  const clause = said.slice(start, index).map(fragment => fragment.text).join('');
+  return ENDS_NEGATED.test(clause) || (NEGATED.test(clause) && runsInto(said[index - 1]!, said[index]!)) ? said[start] : undefined;
+};
 
 /**
  * The first fragment of the sentence that `said` leaves open, and that `next` carries on when given; nothing when it ended or `next`
@@ -201,8 +215,12 @@ export function createLiveSpokenWords(): LiveSpokenWords {
   const passedElsewhere = (fragment: LiveFragment, delegationId: string) => (passedOn.get(fragment) ?? delegationId) !== delegationId;
   const byStart = (fragments: readonly LiveFragment[]) => [...fragments].sort((left, right) => left.start - right.start);
   const askedAfter = (at: number) => [...offsets].some(([id, offset]) => offset > at && !reports.only(id));
-  /** The bare cancel that ends what Dan has said since `floor`, when it arrived after the last typed message and older words precede it. */
-  const cancelAfterSend = (delegationId: string, floor: number, at: number): LiveFragment | undefined => {
+  /**
+   * Where the words start when what Dan has said since `floor` ends in a cancel that arrived after the last typed message: the
+   * cancel, or `from` reaching back over the negated sentence it belongs to. 'unclear' when only the Send could part it from
+   * unfinished words.
+   */
+  const cancelAfterSend = (delegationId: string, floor: number, at: number, from: number): number | 'unclear' | undefined => {
     const send = [...sends].at(-1);
     if (!send) return undefined;
     // Once something he said after Send has been delegated, that delegation is the boundary.
@@ -212,19 +230,26 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     // Everything he said is known to be newer than Send: it stays whole.
     if (said.length > 1 && send.audio !== undefined && said[0]!.start >= send.audio) return undefined;
     const arrivedAfter = (fragment: LiveFragment) => input.indexOf(fragment) >= send.fragments;
-    let cancel: LiveFragment | undefined;
+    let longest: number | undefined;
+    let alone: LiveFragment | undefined;
     let text = '';
     for (let index = said.length - 1; index >= 0 && text.length <= BARE_CANCEL_MAX_CHARS; index -= 1) {
       const first = said[index]!;
       const before = said[index - 1];
       text = first.text + text;
       if (!arrivedAfter(first) || !BARE_CANCEL.test(text)) continue;
-      if (!before || ENDS_SENTENCE.test(before.text) || first.start - before.end > LIVE_SENTENCE_PAUSE_MS || BEGINS_CAPITAL.test(first.text)
-        || !arrivedAfter(before) || [send.seen, send.audio].some(edge => edge !== undefined && before.start < edge && first.start >= edge)) {
-        cancel = first;
+      const negated = negationBefore(said, index);
+      if (negated) return Math.min(from, negated.start);
+      longest = index;
+      if (!before || ENDS_SENTENCE.test(before.text) || first.start - before.end > LIVE_SENTENCE_PAUSE_MS || BEGINS_CAPITAL.test(first.text)) {
+        alone = first;
       }
     }
-    return cancel;
+    if (alone || longest === undefined) return alone?.start;
+    const first = said[longest]!;
+    const before = said[longest - 1]!;
+    const parted = !arrivedAfter(before) || [send.seen, send.audio].some(edge => edge !== undefined && before.start < edge && first.start >= edge);
+    return parted ? 'unclear' : undefined;
   };
   const window = (delegationId: string) => {
     const at = offsets.get(delegationId);
@@ -258,6 +283,14 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     const since = byStart(input.filter(fragment => fragment.text.trim() && fragment.start >= floor && fragment.start < at));
     const next = since.find(fragment => fragment.start >= from);
     if (next) from = liveSentenceStart(since.filter(fragment => fragment.start < from), next)?.start ?? from;
+    // A negation he had not finished when he pressed Send still governs what follows it, however the transcriber wrote that.
+    const cut = since.findIndex(fragment => fragment.start >= from);
+    if (sends.size > 0 && cut > 0 && runsInto(since[cut - 1]!, since[cut]!)) {
+      const negated = negationBefore(since, cut);
+      if (negated && ENDS_NEGATED.test(since.filter(fragment => fragment.start >= negated.start && fragment.start < from).map(fragment => fragment.text).join(''))) {
+        from = negated.start;
+      }
+    }
     // A lone "ikke." said just after a request was passed on belongs to it, and would turn the next command round. Only that is left
     // out: anything more he said stays.
     const given = byStart([...passedOn.keys()].filter(fragment => passedElsewhere(fragment, delegationId) && fragment.start < at)).at(-1);
@@ -265,11 +298,13 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     const fresh = added.findIndex((fragment, index) => index > 0 && BEGINS_SENTENCE.test(fragment.text));
     if (given && fresh > 0 && added[0]!.start - given.end <= LIVE_SENTENCE_PAUSE_MS
       && LONE_NEGATION.test(added.slice(0, fresh).map(fragment => fragment.text).join(''))) from = added[fresh]!.start;
-    from = cancelAfterSend(delegationId, floor, at)?.start ?? from;
+    const cancel = cancelAfterSend(delegationId, floor, at, from);
+    const unclear = cancel === 'unclear';
+    from = unclear ? at : cancel ?? from;
 
     let until = at;
     for (const [fragment, id] of passedOn) if (id === delegationId) until = Math.max(until, fragment.start + 1);
-    return { from, at, until };
+    return { from, at, until, unclear };
   };
   /** Where the delegation's words end once those that start after `offset_ms` and finish its sentence are taken. */
   const finishedAt = (delegationId: string, span: { readonly from: number; readonly at: number; readonly until: number }) => {
@@ -298,7 +333,7 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     typedAnswerHandedOff: eventId => { typed.push({ eventId, seen: latest }); },
     onlyTypedAnswer: delegationId => {
       const span = window(delegationId);
-      if (!span) return false;
+      if (!span || span.unclear) return false;
       return typed.slice(0, typedBefore.get(delegationId)).some(sent => sent.at === undefined || span.at >= sent.at) &&
         !input.some(fragment => fragment.text.trim() && fragment.start >= span.from && fragment.start < span.at);
     },
