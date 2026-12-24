@@ -23,7 +23,7 @@
  * paraphrase, or speech joined to something else, is handed over as ordinary speech: a second copy is visible, a dropped camera
  * description is not.
  */
-import { readLiveFragment, type LiveFragment } from './live-spoken-words.js';
+import { liveSentenceStart, readLiveFragment, type LiveFragment } from './live-spoken-words.js';
 import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
 
 export const LIVE_SPEECH_QUIET_MS = 3_000;
@@ -83,6 +83,8 @@ export function createLiveSpokenReplies(options: {
   let danStart = -1;
   // The message Dan is saying now, and when its latest fragment arrived.
   let dan: LiveFragment[] = [];
+  // Jarvis spoke inside his unended sentence: what he says next decides whether the message goes on.
+  let interrupted = false;
   let heardAt = 0;
   let cancelHeard: (() => void) | undefined;
   const heard: Array<{ readonly text: string; readonly said: readonly LiveFragment[]; claimed?: boolean; stored?: Promise<string | undefined> }> = [];
@@ -103,7 +105,10 @@ export function createLiveSpokenReplies(options: {
     const said = dan.filter(fragment => fragment.start < before);
     if (!said.length) return;
     dan = dan.filter(fragment => fragment.start >= before);
-    if (!dan.length) cancelHeard?.();
+    if (!dan.length) {
+      cancelHeard?.();
+      interrupted = false;
+    }
     const text = said.map(fragment => fragment.text).join('').trim();
     if (!text) return;
     const message: (typeof heard)[number] = { text, said };
@@ -116,6 +121,10 @@ export function createLiveSpokenReplies(options: {
     const last = dan.at(-1);
     const length = dan.reduce((total, said) => total + said.text.length, 0);
     if (last && (fragment.start - last.end >= LIVE_HEARD_QUIET_MS || length + fragment.text.length > LIVE_SPEECH_MAX_CHARACTERS)) closeDan();
+    if (interrupted && fragment.text.trim()) {
+      if (!liveSentenceStart(dan, fragment)) closeDan();
+      interrupted = false;
+    }
     if (!dan.length && !fragment.text.trim()) return;
     dan.push(fragment);
     heardAt = options.clock.now();
@@ -149,8 +158,11 @@ export function createLiveSpokenReplies(options: {
     open = undefined;
     const text = segment?.text.trim();
     if (segment && text) {
-      // What Dan had finished saying when this speech started is its own message.
-      if (dan.every(fragment => fragment.end <= segment.start)) closeDan();
+      // What Dan had finished saying when this speech started is its own message, unless he may still be in the middle of it.
+      if (dan.every(fragment => fragment.end <= segment.start)) {
+        if (liveSentenceStart(dan) && options.clock.now() - heardAt < LIVE_SPEECH_QUIET_MS) interrupted = true;
+        else closeDan();
+      }
       const voices = repeatOf(text, segment.start, segment.since);
       held.push({ start: segment.start, write: () => { options.emit({ text, ...(voices ? { voices } : {}) }); } });
     }

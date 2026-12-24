@@ -18,6 +18,20 @@
  * with no `offset_ms` for the delegation, or no fragment in that window, the words are `uncorrelated`; with no input fragment at all
  * on this session, the service gave no transcript. Fragments are kept for the life of the grant, which is the call, at most two hours.
  *
+ * The model's speech does not show that Dan's sentence ended: it says "mm-hm" inside it and talks over its start. So a sentence the
+ * transcriber began with a capital and did not end, carried on in lower case within a short pause, is taken whole
+ * (`liveSentenceStart`): "Do not", "Mm-hm.", "delete it." is one request. For `ask_jarvis`, which gets the words once, the same goes
+ * for words that start after `offset_ms` and have arrived by the read ("Slet den", handoff, "ikke"). It never reaches back past a
+ * delegation or over words already passed on, so nothing PI was asked is asked again.
+ *
+ * Known limits (#2755), where the words stay cut: a delegation between the two halves (a screen report makes one); a half that the
+ * transcriber ended with punctuation or carried on with a capital (a name); a longer pause; a sentence Jarvis talked over to its end,
+ * which is left `uncorrelated`; a word delivered after the request was read, which no second dispatch adds; and, for PC control and
+ * screen tools, a word after `offset_ms` except where PI is handed the rest (`readOn`). That real Live transcripts are punctuated
+ * and capitalised like this is unverified: without capitals nothing is carried, and an answered sentence written without its full
+ * stop would be taken again with a lower-case follow-on. With no earlier delegation, a reply whose transcript arrives after a later
+ * read is still no boundary for it.
+ *
  * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
  * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
  */
@@ -34,15 +48,22 @@ export type LiveSpokenWordsRead =
 export interface LiveSpokenWords {
   /** Every sideband event of the grant's session, in delivery order. Never throws on an event it does not understand. */
   observe(event: Readonly<Record<string, unknown>>): void;
-  read(delegationId: string): LiveSpokenWordsRead;
+  /**
+   * With `finish`, words that start after `offset_ms` and finish the sentence are taken too, for a request that is given to its
+   * receiver once.
+   */
+  read(delegationId: string, finish?: boolean): LiveSpokenWordsRead;
   /**
    * `read`'s words together with what Dan has gone on to say until Jarvis next speaks, so a sentence a delegation cut in two can be
    * passed on whole. Nothing when he has said no more, or when a later delegation has it. What is added belongs to this request: no
    * later delegation reads it again.
    */
   readOn(delegationId: string): string | undefined;
-  /** The span of the timeline `read` takes a delegation's words from, when its `offset_ms` is known. */
-  window(delegationId: string): { readonly from: number; readonly at: number } | undefined;
+  /**
+   * The span of the timeline a delegation's words are taken from, when its `offset_ms` is known: `until` is past `at` only once words
+   * that start after it were taken with it.
+   */
+  window(delegationId: string): { readonly from: number; readonly at: number; readonly until: number } | undefined;
 }
 
 export interface LiveFragment {
@@ -63,21 +84,68 @@ export function readLiveFragment(event: Readonly<Record<string, unknown>>): Live
   return { text: event.delta, start, end };
 }
 
+/** A longer pause on the timeline ends a sentence even without punctuation. */
+export const LIVE_SENTENCE_PAUSE_MS = 2_000;
+const ENDS_SENTENCE = /[.!?…]["'”’»)\]]*\s*$/u;
+const BEGINS_SENTENCE = /^[\s"'“‘«(-]*\p{Lu}/u;
+const CARRIES_ON = /^[\s"'’“‘«(-]*\p{Ll}/u;
+
+/**
+ * The first fragment of the sentence that `said` leaves open, and that `next` carries on when given; nothing when it ended or `next`
+ * starts something new. Only how the transcriber wrote Dan's own words and their place on the timeline decide.
+ */
+export function liveSentenceStart(said: readonly LiveFragment[], next?: LiveFragment): LiveFragment | undefined {
+  const words = said.filter(fragment => fragment.text.trim()).sort((left, right) => left.start - right.start);
+  const runsInto = (earlier: LiveFragment, later: LiveFragment) =>
+    !ENDS_SENTENCE.test(earlier.text) && later.start - earlier.end <= LIVE_SENTENCE_PAUSE_MS;
+  let index = words.length - 1;
+  const last = words[index];
+  if (!last || ENDS_SENTENCE.test(last.text) || (next && !(CARRIES_ON.test(next.text) && runsInto(last, next)))) return undefined;
+  while (index > 0 && runsInto(words[index - 1]!, words[index]!)) index -= 1;
+  return BEGINS_SENTENCE.test(words[index]!.text) ? words[index] : undefined;
+}
+
 export function createLiveSpokenWords(): LiveSpokenWords {
   const input: LiveFragment[] = [];
   const output: LiveFragment[] = [];
   // A redelivered input fragment (same words at the same place) is not said twice.
   const taken = new Set<string>();
-  const passedOn = new Set<LiveFragment>();
+  // Words that start at or after a delegation's `offset_ms` and were passed on with it.
+  const passedOn = new Map<LiveFragment, string>();
   // The first `offset_ms` seen for a delegation stays its offset.
   const offsets = new Map<string, number>();
+  const passedElsewhere = (fragment: LiveFragment, delegationId: string) => (passedOn.get(fragment) ?? delegationId) !== delegationId;
+  const byStart = (fragments: readonly LiveFragment[]) => [...fragments].sort((left, right) => left.start - right.start);
   const window = (delegationId: string) => {
     const at = offsets.get(delegationId);
     if (at === undefined) return undefined;
-    let from = 0;
+    let boundary = 0;
+    for (const [id, offset] of offsets) if (id !== delegationId && offset < at) boundary = Math.max(boundary, offset);
+    let from = boundary;
     for (const speech of output) if (speech.end <= at) from = Math.max(from, speech.end);
-    for (const [id, offset] of offsets) if (id !== delegationId && offset < at) from = Math.max(from, offset);
-    return { from, at };
+    // The sentence the model's speech falls inside of is taken from where it began.
+    let floor = boundary;
+    for (const fragment of input) if (passedElsewhere(fragment, delegationId)) floor = Math.max(floor, fragment.start + 1);
+    const since = byStart(input.filter(fragment => fragment.text.trim() && fragment.start >= floor && fragment.start < at));
+    const next = since.find(fragment => fragment.start >= from);
+    if (next) from = liveSentenceStart(since.filter(fragment => fragment.start < from), next)?.start ?? from;
+
+    let until = at;
+    for (const [fragment, id] of passedOn) if (id === delegationId) until = Math.max(until, fragment.start + 1);
+    return { from, at, until };
+  };
+  /** Where the delegation's words end once those that start after `offset_ms` and finish its sentence are taken. */
+  const finishedAt = (delegationId: string, span: { readonly from: number; readonly at: number; readonly until: number }) => {
+    let until = span.until;
+    if ([...offsets.values()].some(offset => offset > span.at)) return until;
+    const said = input.filter(fragment => fragment.start >= span.from && fragment.start < until && !passedElsewhere(fragment, delegationId));
+    for (const fragment of byStart(input)) {
+      if (fragment.start < until || !fragment.text.trim()) continue;
+      if (passedElsewhere(fragment, delegationId) || !liveSentenceStart(said, fragment)) break;
+      said.push(fragment);
+      until = fragment.start + 1;
+    }
+    return until;
   };
   return {
     observe: event => {
@@ -97,25 +165,28 @@ export function createLiveSpokenWords(): LiveSpokenWords {
       }
     },
     window,
-    read: delegationId => {
+    read: (delegationId, finish = false) => {
       if (input.length === 0) return { status: 'no_transcript' };
       const span = window(delegationId);
       if (!span) return { status: 'uncorrelated' };
-      const spoken = input.filter(fragment => fragment.start >= span.from && fragment.start < span.at);
-      const unused = spoken.filter(fragment => !passedOn.has(fragment));
+      const until = finish ? finishedAt(delegationId, span) : span.until;
+      const spoken = input.filter(fragment => fragment.start >= span.from && fragment.start < until);
+      const unused = spoken.filter(fragment => !passedElsewhere(fragment, delegationId));
       const text = unused.map(fragment => fragment.text).join('').trim();
-      if (text.length > 0) return { status: 'words', text };
-      return { status: unused.length < spoken.length ? 'taken' : 'uncorrelated' };
+      if (text.length === 0) return { status: unused.length < spoken.length ? 'taken' : 'uncorrelated' };
+      for (const fragment of unused) if (fragment.start >= span.at) passedOn.set(fragment, delegationId);
+      return { status: 'words', text };
     },
     readOn: delegationId => {
       const span = window(delegationId);
       if (!span || [...offsets.values()].some(offset => offset > span.at)) return undefined;
       let until = Infinity;
       for (const speech of output) if (speech.start >= span.at) until = Math.min(until, speech.start);
-      const said = input.filter(fragment => fragment.start >= span.from && fragment.start < until && !passedOn.has(fragment));
-      const more = said.filter(fragment => fragment.start >= span.at);
+      until = Math.max(until, span.until);
+      const said = input.filter(fragment => fragment.start >= span.from && fragment.start < until && !passedElsewhere(fragment, delegationId));
+      const more = said.filter(fragment => fragment.start >= span.at && !passedOn.has(fragment));
       if (!more.some(fragment => fragment.text.trim())) return undefined;
-      for (const fragment of more) passedOn.add(fragment);
+      for (const fragment of more) passedOn.set(fragment, delegationId);
       return said.map(fragment => fragment.text).join('').trim();
     },
   };
