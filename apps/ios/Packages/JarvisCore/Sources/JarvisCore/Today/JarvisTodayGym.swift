@@ -90,8 +90,18 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
         }
     }
 
+    /// The Apple Health workout linked to a saved workout; nil when the log is unlinked or this is not a saved workout.
+    public var linkedWorkoutID: String? { manualWorkoutID == nil ? nil : healthKitID }
+
     public var workoutKind: JarvisHealthLogic.WorkoutKind {
-        JarvisHealthLogic.workoutKind(
+        // A linked log's own category wins; the Watch decides only when the log names none.
+        if manualWorkoutID != nil, healthActivity != nil {
+            let logged = JarvisHealthLogic.workoutKind(
+                type: nil, session: session.rawValue, muscleGroups: muscleGroups, title: title, isManual: true
+            )
+            if logged.isCountedWorkout { return logged }
+        }
+        return JarvisHealthLogic.workoutKind(
             type: healthActivity,
             activityIdentifier: healthActivityIdentifier,
             session: session.rawValue,
@@ -153,8 +163,9 @@ public struct JarvisUnavailableGymLogStore: JarvisGymLogStore {
 }
 
 /// Reads workouts from several sources. One source failing does not hide the others; an error is thrown only when
-/// every source fails. Matching sessions within two hours count once, retaining the primary log and filling missing
-/// metrics and identities from the other source.
+/// every source fails. Only the same Apple Health ID counts once: a saved workout joins an Apple Health workout when
+/// the owner linked them, never because their times are close. A linked log keeps its muscle groups and takes the
+/// Watch's measurements.
 public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
     private let primary: any JarvisGymLogStore
     private let others: [any JarvisGymLogStore]
@@ -170,14 +181,6 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
         saved: any JarvisGymLogStore, device: any JarvisGymLogStore, synced: any JarvisGymLogStore
     ) -> Self {
         Self(primary: Self(primary: saved, others: [device]), others: [synced])
-    }
-
-    /// Time-based merging requires both entries to belong to the same counted category (`.gym` or `.run`), so generic
-    /// cardio or non-counted activities (walks, yoga, HIIT, bare treadmill) never merge with a run or gym session.
-    static func sameWorkout(_ saved: JarvisGymLogEntry, _ health: JarvisGymLogEntry) -> Bool {
-        let savedKind = saved.workoutKind
-        guard savedKind.isCountedWorkout else { return false }
-        return savedKind == health.workoutKind
     }
 
     public func entries(since: Date) async throws -> [JarvisGymLogEntry] {
@@ -197,27 +200,12 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                 succeeded = true
                 var matched = Set<Int>()
                 for candidate in extra {
-                    // One source row can enrich only one primary row. Exact HealthKit identity wins first; otherwise
-                    // pick the nearest counted workout of the same kind within two hours.
-                    let index: Int?
-                    if let candidateID = candidate.healthKitID,
-                       let exact = primaryEntries.indices.first(where: {
-                           !matched.contains($0)
-                               && primaryEntries[$0].healthKitID?.lowercased() == candidateID.lowercased()
-                       }) {
-                        index = exact
-                    } else {
-                        index = primaryEntries.indices.filter {
-                            guard !matched.contains($0) else { return false }
-                            if primaryEntries[$0].healthKitID != nil, candidate.healthKitID != nil {
-                                return false
-                            }
-                            return Self.sameWorkout(primaryEntries[$0], candidate)
-                                && abs(primaryEntries[$0].performedAt.timeIntervalSince(candidate.performedAt)) < 7200
-                        }.min {
-                            abs(primaryEntries[$0].performedAt.timeIntervalSince(candidate.performedAt))
-                                < abs(primaryEntries[$1].performedAt.timeIntervalSince(candidate.performedAt))
-                        }
+                    // One source row can enrich only one primary row.
+                    let index = candidate.healthKitID.flatMap { candidateID in
+                        primaryEntries.indices.first(where: {
+                            !matched.contains($0)
+                                && primaryEntries[$0].healthKitID?.lowercased() == candidateID.lowercased()
+                        })
                     }
                     guard let index else {
                         merged.append(candidate)
@@ -225,11 +213,14 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                     }
                     matched.insert(index)
                     let existing = merged[index]
+                    let measured = existing.manualWorkoutID != nil && candidate.manualWorkoutID == nil
+                        && candidate.durationMinutes > 0
                     merged[index] = JarvisGymLogEntry(
                         performedAt: existing.performedAt,
                         session: existing.session == .other ? candidate.session : existing.session,
                         muscleGroups: existing.muscleGroups.isEmpty ? candidate.muscleGroups : existing.muscleGroups,
-                        durationMinutes: existing.durationMinutes > 0 ? existing.durationMinutes : candidate.durationMinutes,
+                        durationMinutes: measured || existing.durationMinutes <= 0
+                            ? candidate.durationMinutes : existing.durationMinutes,
                         activeKilocalories: existing.activeKilocalories > 0
                             ? existing.activeKilocalories : candidate.activeKilocalories,
                         manualWorkoutID: existing.manualWorkoutID ?? candidate.manualWorkoutID,

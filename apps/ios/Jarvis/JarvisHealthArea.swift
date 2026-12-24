@@ -451,6 +451,10 @@ struct JarvisHealthArea: View {
         value.deleteLift = { lift in Task { await deleteLift(lift) } }
         value.editWorkout = { editedWorkout = $0 }
         value.deleteWorkout = { id in Task { await deleteWorkout(id) } }
+        value.workoutLinkChanged = {
+            await JarvisAppCache.invalidateAll(.health)
+            refreshVersion += 1
+        }
         value.retryPending = { id in Task { await retryPending(id) } }
         value.discardPending = { id in Task { await discardPending(id) } }
         value.loadMoreLifts = {
@@ -765,6 +769,7 @@ struct JarvisHealthArea: View {
     private static func attachManualDetails(_ entry: JarvisGymLogEntry, to row: inout [String: JSONValue]) {
         guard let manualID = entry.manualWorkoutID else { return }
         row["manual_workout_id"] = .string(manualID)
+        if let linked = entry.linkedWorkoutID { row["apple_workout_id"] = .string(linked) }
         row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
         if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
            row["title"] == nil {

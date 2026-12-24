@@ -824,6 +824,17 @@ struct JarvisChatTrainingResultSheet: View {
                             confirmingDelete = editable
                         }
                     }
+                    JarvisWorkoutLinkControl(
+                        workoutID: editable.id,
+                        linkedWorkoutID: editable.linkedWorkoutID,
+                        client: healthClient,
+                        format: format,
+                        identifier: "chat.native.training.link.\(editable.id)"
+                    ) {
+                        await JarvisAppCache.invalidateAll(.health)
+                        expandedSessionID = nil
+                        reloadToken += 1
+                    }
                 }
             }
         }
@@ -937,6 +948,7 @@ struct JarvisChatTrainingResultSheet: View {
             }
             if let index = matchedIndex {
                 result[index]["manual_workout_id"] = .string(manualID)
+                if let linked = entry.linkedWorkoutID { result[index]["apple_workout_id"] = .string(linked) }
                 result[index]["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
                 if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
                    result[index]["title"] == nil {
@@ -958,6 +970,10 @@ struct JarvisChatTrainingResultSheet: View {
                 ]
                 if let identifier = entry.healthActivityIdentifier {
                     row["activity_identifier"] = .string(identifier)
+                }
+                if let linked = entry.linkedWorkoutID {
+                    row["healthkit_id"] = .string(linked)
+                    row["apple_workout_id"] = .string(linked)
                 }
                 if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                     row["title"] = .string(title)

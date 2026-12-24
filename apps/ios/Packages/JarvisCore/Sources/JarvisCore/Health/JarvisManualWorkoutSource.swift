@@ -57,7 +57,7 @@ public struct JarvisManualWorkoutSource: JarvisGymLogStore {
                 performedAt: date, session: .derived(muscleGroups: entry.muscleGroups, sessionType: entry.sessionType),
                 muscleGroups: entry.muscleGroups, durationMinutes: Double(entry.durationMinutes ?? 0),
                 manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes,
-                title: entry.title
+                healthKitID: entry.appleWorkoutId, title: entry.title
             )
         }
         // Only a server that does not say `hasMore` (older) is judged by a full page.

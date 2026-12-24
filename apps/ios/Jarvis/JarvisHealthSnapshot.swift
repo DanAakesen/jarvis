@@ -64,6 +64,8 @@ struct JarvisHealthActions {
     var deleteLift: (JarvisEditableLift) -> Void = { _ in }
     var editWorkout: (JarvisEditableWorkout) -> Void = { _ in }
     var deleteWorkout: (String) -> Void = { _ in }
+    /// A Watch workout was linked to or unlinked from a saved workout: read the period again.
+    var workoutLinkChanged: () async -> Void = {}
     var retryPending: (UUID) -> Void = { _ in }
     var discardPending: (UUID) -> Void = { _ in }
     var loadMoreLifts: () -> Void = {}
@@ -82,6 +84,8 @@ struct JarvisEditableWorkout: Identifiable, Equatable {
     let muscleGroups: [JarvisMuscleGroup]
     /// The minutes saved on the workout itself, not the device's duration of a merged workout.
     let durationMinutes: Int?
+    /// The Apple Health workout the person linked to it.
+    var linkedWorkoutID: String? = nil
 }
 
 struct JarvisHealthSession: Identifiable {
@@ -99,10 +103,12 @@ struct JarvisHealthSession: Identifiable {
     let manualID: String?
     /// The minutes saved on the training workout; nil when it has none or the row has no saved workout.
     let manualMinutes: Int?
+    var linkedWorkoutID: String? = nil
 
     var editable: JarvisEditableWorkout? {
         guard let manualID else { return nil }
-        return JarvisEditableWorkout(id: manualID, muscleGroups: muscleGroups, durationMinutes: manualMinutes)
+        return JarvisEditableWorkout(id: manualID, muscleGroups: muscleGroups, durationMinutes: manualMinutes,
+                                     linkedWorkoutID: linkedWorkoutID)
     }
 }
 
@@ -190,7 +196,8 @@ enum JarvisHealthSeries {
                 minutes: row["duration_seconds"]?.numberValue.map { $0 / 60 },
                 averageHeartRate: row["avg_heart_rate"]?.numberValue, kcal: workoutKcal(row),
                 muscleGroups: groups, manualID: row["manual_workout_id"]?.stringValue,
-                manualMinutes: row["manual_workout_minutes"]?.numberValue.map { Int($0.rounded()) }
+                manualMinutes: row["manual_workout_minutes"]?.numberValue.map { Int($0.rounded()) },
+                linkedWorkoutID: row["apple_workout_id"]?.stringValue
             )
         }
         return list.sorted { ($0.start ?? .distantPast, $0.id) > ($1.start ?? .distantPast, $1.id) }

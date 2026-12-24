@@ -111,7 +111,7 @@ final class TrainingLogTests: XCTestCase {
 
         let manualGym = JarvisGymLogEntry(
             performedAt: strengthManual, session: .chest, muscleGroups: [.chest], durationMinutes: 45,
-            manualWorkoutID: "manual-1", manualDurationMinutes: 45
+            manualWorkoutID: "manual-1", manualDurationMinutes: 45, healthKitID: "hk-strength"
         )
         let syncedStrength = JarvisGymLogEntry(
             performedAt: strengthHK, session: .strength, durationMinutes: 48, activeKilocalories: 310,
@@ -139,6 +139,17 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(counts[.chest], 1)
         XCTAssertEqual(counts[.cardio], 1)
         XCTAssertNil(counts[.other])
+        XCTAssertEqual(all.first { $0.linkedWorkoutID == "hk-strength" }?.durationMinutes, 48)
+
+        let unlinkedGym = JarvisGymLogEntry(
+            performedAt: strengthHK, session: .chest, muscleGroups: [.chest], durationMinutes: 45,
+            manualWorkoutID: "manual-1", manualDurationMinutes: 45
+        )
+        let apart = try await JarvisCombinedGymLogStore(
+            primary: StaticGymLogStore(items: [unlinkedGym]),
+            others: [StaticGymLogStore(items: [syncedStrength])]
+        ).entries(since: morningWalk.addingTimeInterval(-3600))
+        XCTAssertEqual(apart.count, 2)
 
         // Non-workout activities never merge across manual and HealthKit by time, while same-healthKitID rows still match.
         let manualCardio = JarvisHealthWorkoutIdentity(id: "m-cardio", start: morningWalk, kind: .other, source: .manual)
@@ -149,8 +160,10 @@ final class TrainingLogTests: XCTestCase {
         )
         let hkStrength = JarvisHealthWorkoutIdentity(id: "hk-strength", start: strengthHK, kind: .gym, source: .healthKit)
         XCTAssertTrue(mergedManual.matches(hkStrength))
+        let unlinkedManual = JarvisHealthWorkoutIdentity(id: "manual-1", start: strengthHK, kind: .gym, source: .manual)
+        XCTAssertFalse(unlinkedManual.matches(hkStrength))
 
-        // Generic manual cardio never merges into a HealthKit run; explicit manual run ("Morning run") merges once.
+        // Generic manual cardio never merges into a HealthKit run; a linked manual run ("Morning run") merges once.
         let genericCardio = JarvisGymLogEntry(
             performedAt: eveningRun.addingTimeInterval(-600), session: .cardio, muscleGroups: [.cardio],
             durationMinutes: 25, manualWorkoutID: "manual-cardio", title: "Treadmill walk"
@@ -164,7 +177,7 @@ final class TrainingLogTests: XCTestCase {
 
         let manualRun = JarvisGymLogEntry(
             performedAt: eveningRun.addingTimeInterval(-600), session: .cardio, muscleGroups: [.cardio],
-            durationMinutes: 30, manualWorkoutID: "manual-run", title: "Morning run"
+            durationMinutes: 30, manualWorkoutID: "manual-run", healthKitID: "hk-run", title: "Morning run"
         )
         let mergedRun = try await JarvisCombinedGymLogStore(
             primary: StaticGymLogStore(items: [manualRun]),

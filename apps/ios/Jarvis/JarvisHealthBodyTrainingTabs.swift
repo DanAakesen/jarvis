@@ -336,6 +336,11 @@ struct JarvisHealthTrainingTab: View {
                         action: { state.confirmingWorkout = editable }
                     )
                 }
+                JarvisWorkoutLinkControl(
+                    workoutID: editable.id, linkedWorkoutID: editable.linkedWorkoutID, client: snapshot.client,
+                    format: format, identifier: "health.session.link." + editable.id,
+                    onChanged: actions.workoutLinkChanged
+                )
             }
             JarvisHealthNote(text: "Heart-rate zones and the maximum are not available yet.")
         }

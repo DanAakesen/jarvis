@@ -79,13 +79,16 @@ public struct WatchTraining: Sendable {
             row["manual_workout_id"] = entry.manualWorkoutID.map(JSONValue.string)
             row["healthkit_id"] = entry.healthKitID.map(JSONValue.string)
             row["activity_identifier"] = entry.healthActivityIdentifier.map(JSONValue.string)
+            row["apple_workout_id"] = entry.linkedWorkoutID.map(JSONValue.string)
+            // Marks a linked row whose measurements came from Apple Health, so they outlive a failed read.
+            if entry.linkedWorkoutID != nil, entry.healthActivity != nil { row["watch_data"] = .bool(true) }
             return row
         }
     }
 
     /// The last complete list with what an incomplete reading still returned, so an Apple Health workout seen before
-    /// does not drop out. The logs in `partial` are all there, so a log missing from it was deleted. A new log joins
-    /// its Apple Health workout by the same two-hour rule as a complete reading.
+    /// does not drop out. The logs in `partial` are all there, so a log missing from it was deleted. A log joins an
+    /// Apple Health workout only through its link, as in a complete reading.
     public static func keeping(
         _ previous: [[String: JSONValue]], adding partial: [[String: JSONValue]], since: Date
     ) -> [[String: JSONValue]] {
@@ -99,46 +102,52 @@ public struct WatchTraining: Sendable {
         func start(_ row: [String: JSONValue]) -> Date {
             text(row, "start_at").flatMap { formatter.date(from: $0) } ?? .distantPast
         }
-
-        let logs = Set(partial.compactMap(log))
-        var rows: [[String: JSONValue]] = previous.compactMap { row in
-            guard start(row) >= since else { return nil }
-            guard let id = log(row), !logs.contains(id) else { return row }
-            guard health(row) != nil else { return nil }
+        /// The Apple Health workout left when its log is deleted or unlinked, if it was ever read.
+        func watchOnly(_ row: [String: JSONValue]) -> [String: JSONValue]? {
+            guard health(row) != nil, row["apple_workout_id"] == nil || row["watch_data"] != nil else { return nil }
             var apple = row
-            apple["manual_workout_id"] = nil
-            apple["title"] = nil
-            apple["muscle_groups"] = nil
+            for key in ["manual_workout_id", "title", "muscle_groups", "apple_workout_id", "watch_data"] {
+                apple[key] = nil
+            }
             apple["id"] = row["healthkit_id"]
             return apple
         }
+        func joined(_ watch: [String: JSONValue], _ logged: [String: JSONValue]) -> [String: JSONValue] {
+            var row = watch.filter { $0.key != "title" && $0.key != "muscle_groups" }.merging(logged) { _, new in new }
+            for key in ["healthkit_id", "workout_type", "activity_identifier", "duration_seconds",
+                        "active_energy_value", "active_energy_unit", "distance_value", "distance_unit"] {
+                if let value = watch[key] { row[key] = value }
+            }
+            row["watch_data"] = .bool(true)
+            return row
+        }
+
+        var logs: [String: [String: JSONValue]] = [:]
+        for row in partial { if let id = log(row) { logs[id] = row } }
+        var rows: [[String: JSONValue]] = previous.compactMap { row in
+            guard start(row) >= since else { return nil }
+            guard let id = log(row) else { return row }
+            guard let current = logs[id] else { return watchOnly(row) }
+            // The link was removed or moved since this row was read.
+            if let linked = health(row), health(current) != linked { return watchOnly(row) }
+            return row
+        }
 
         for fresh in partial {
-            if let id = log(fresh), let index = rows.firstIndex(where: { log($0) == id }) {
-                rows[index]["title"] = fresh["title"]
-                rows[index]["muscle_groups"] = fresh["muscle_groups"]
+            guard let id = log(fresh) else {
+                if !rows.contains(where: { health($0) == health(fresh) && health(fresh) != nil }) { rows.append(fresh) }
                 continue
             }
-            var match = health(fresh).flatMap { id in
-                rows.firstIndex { health($0) == id && (log($0) == nil || log(fresh) == nil) }
-            }
-            let kind = JarvisHealthLogic.workoutKind(row: fresh)
-            if match == nil, log(fresh) != nil, health(fresh) == nil, kind.isCountedWorkout {
-                func gap(_ index: Int) -> TimeInterval { abs(start(rows[index]).timeIntervalSince(start(fresh))) }
-                match = rows.indices.filter {
-                    log(rows[$0]) == nil && JarvisHealthLogic.workoutKind(row: rows[$0]) == kind && gap($0) < 7_200
-                }.min { gap($0) < gap($1) }
-            }
-            guard let index = match else {
+            let known = rows.first { log($0) == id }
+            rows.removeAll { log($0) == id }
+            if let linked = health(fresh),
+               let index = rows.firstIndex(where: { log($0) == nil && health($0) == linked }) {
+                rows[index] = joined(rows[index], fresh)
+            } else if let known, known["watch_data"] != nil, fresh["watch_data"] == nil {
+                rows.append(joined(known, fresh))
+            } else {
                 rows.append(fresh)
-                continue
             }
-            guard log(fresh) != nil else { continue }
-            let apple = rows[index]
-            var joined = apple.merging(fresh) { _, new in new }
-            joined["healthkit_id"] = apple["healthkit_id"]
-            joined["workout_type"] = apple["workout_type"]
-            rows[index] = joined
         }
         return Array(rows.sorted { start($0) > start($1) }.prefix(listLimit))
     }
@@ -158,7 +167,7 @@ public struct WatchTraining: Sendable {
         }
         let joined = groups.map(\.title).joined(separator: ", ")
         if groups.contains(where: { $0 != .cardio }) { return joined }
-        if text("healthkit_id") == nil {
+        if text("healthkit_id") == nil || (text("apple_workout_id") != nil && row["watch_data"] == nil) {
             if let title = text("title") { return title }
             if !joined.isEmpty { return joined }
         }

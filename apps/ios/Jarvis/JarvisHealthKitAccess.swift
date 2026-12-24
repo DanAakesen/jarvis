@@ -45,8 +45,8 @@ enum JarvisHealthKitAccess {
 }
 
 /// Every workout recorded in Health (strength, runs, rides, walks and the rest), shown with the saved workouts on Home.
-/// Strength workouts carry no muscle group in Health, so they show as strength training; the combined store merges
-/// their measurements into a matching log within two hours without counting the workout twice.
+/// Strength workouts carry no muscle group in Health, so they show as strength training; the combined store joins
+/// their measurements to a saved log only when the person linked the two.
 struct JarvisHealthKitWorkoutSource: JarvisGymLogStore {
     /// False for background Watch requests, which never show a permission prompt.
     var requestsAccess = true

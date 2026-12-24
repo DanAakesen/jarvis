@@ -96,6 +96,19 @@ public struct JarvisWorkoutEdit: Encodable, Equatable, Sendable {
     }
 }
 
+/// A synced Apple Health workout the person may link to a saved session.
+public struct JarvisWorkoutLinkCandidate: Decodable, Equatable, Sendable, Identifiable {
+    public let appleWorkoutId: String
+    public let name: String
+    public let date: String
+    public let startedAt: String?
+    public let durationMinutes: Double?
+    public let activeKcal: Double?
+    public let linked: Bool
+
+    public var id: String { appleWorkoutId }
+}
+
 public struct JarvisWorkoutEntry: Decodable, Equatable, Sendable, Identifiable {
     public let id: String
     public let sessionType: JarvisWorkoutSessionType
@@ -106,6 +119,8 @@ public struct JarvisWorkoutEntry: Decodable, Equatable, Sendable, Identifiable {
     public let durationMinutes: Int?
     public let note: String?
     public let vault: JarvisVaultState
+    /// The synced Apple Health workout the person linked to this session.
+    public let appleWorkoutId: String?
 
     public init(
         id: String,
@@ -115,8 +130,10 @@ public struct JarvisWorkoutEntry: Decodable, Equatable, Sendable, Identifiable {
         startedAt: String,
         durationMinutes: Int? = nil,
         note: String? = nil,
-        vault: JarvisVaultState = .synced
+        vault: JarvisVaultState = .synced,
+        appleWorkoutId: String? = nil
     ) {
+        self.appleWorkoutId = appleWorkoutId
         self.id = id
         self.sessionType = sessionType
         self.muscleGroups = muscleGroups
@@ -128,7 +145,7 @@ public struct JarvisWorkoutEntry: Decodable, Equatable, Sendable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, sessionType, muscleGroups, title, startedAt, durationMinutes, note, vault
+        case id, sessionType, muscleGroups, title, startedAt, durationMinutes, note, vault, appleWorkoutId
     }
 
     public init(from decoder: any Decoder) throws {
@@ -142,6 +159,7 @@ public struct JarvisWorkoutEntry: Decodable, Equatable, Sendable, Identifiable {
         durationMinutes = try container.decodeIfPresent(Int.self, forKey: .durationMinutes)
         note = try container.decodeIfPresent(String.self, forKey: .note)
         vault = (try? container.decode(JarvisVaultState.self, forKey: .vault)) ?? .synced
+        appleWorkoutId = try container.decodeIfPresent(String.self, forKey: .appleWorkoutId)
     }
 
     var isValid: Bool {
