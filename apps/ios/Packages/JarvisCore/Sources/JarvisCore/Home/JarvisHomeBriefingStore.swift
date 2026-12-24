@@ -67,6 +67,23 @@ public enum JarvisHomeBriefingSelection {
     }
 }
 
+/// Home's one refresh for a message a Voice call could not use: refused at the start, or lost while the call ran.
+public struct JarvisHomeBriefingRefusal {
+    private var refresh: (@MainActor () -> Void)?
+
+    public init(_ refresh: (@MainActor () -> Void)? = nil) {
+        self.refresh = refresh
+    }
+
+    /// Asked after every change of the call. The refresh runs the first time `lost` is true, and not again.
+    @MainActor
+    public mutating func report(lost: Bool) {
+        guard lost, let refresh else { return }
+        self.refresh = nil
+        refresh()
+    }
+}
+
 /// The one iPhone holder of the Home briefing. The Home card, the Lock Screen widget and the tap from the widget all
 /// read and change this store; nothing else asks the backend for the briefing. It reads `GET /home/briefing` only
 /// when its copy is old, records a vote or a dismissal through the feedback endpoint, and never asks for a new

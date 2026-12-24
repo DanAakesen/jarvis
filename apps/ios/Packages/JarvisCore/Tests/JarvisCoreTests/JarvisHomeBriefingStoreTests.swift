@@ -169,6 +169,21 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertFalse(held.canFollowUp(held.items[0]))
     }
 
+    func testAMessageLostByACallRefreshesHomeOnce() {
+        final class Count { var value = 0 }
+        let refreshes = Count()
+        var refusal = JarvisHomeBriefingRefusal { refreshes.value += 1 }
+        refusal.report(lost: false)
+        XCTAssertEqual(refreshes.value, 0, "a call that still has its message asks for nothing")
+        refusal.report(lost: true)
+        refusal.report(lost: true)
+        XCTAssertEqual(refreshes.value, 1, "a notice that stays up does not refresh again")
+
+        refusal = JarvisHomeBriefingRefusal { refreshes.value += 1 }
+        refusal.report(lost: true)
+        XCTAssertEqual(refreshes.value, 2, "the next call's message is its own")
+    }
+
     func testUnavailableKeepsWhatIsStillTrueAndSaysSo() async {
         let reader = FakeBriefingReader(reads: [
             .success(.briefing(briefing([item("a", expires: 3_000)]))),
