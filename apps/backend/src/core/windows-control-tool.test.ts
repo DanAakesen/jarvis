@@ -2552,6 +2552,34 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.typed).toEqual(['Jazz']);
     });
 
+    it('does not drop newDocument on a window switch', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
+        async *piStream(_input, { callTool }) {
+          const call = async (name: string, payload: Record<string, unknown>) =>
+            results.push((await callTool(name, payload)).body);
+          const type = () => call('pc_act', { goal: 'Type "Tasks" into Notepad' });
+          const window = snapshotIdFor('window', 'notepad');
+          await call('pc_open', { target: 'window', value: window });
+          await call('pc_open', { target: 'window', value: window, newDocument: true });
+          await type();
+          await call('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          await type();
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([
+        { outcome: 'ok' }, { outcome: 'refused' }, { outcome: 'refused' },
+        { outcome: 'ok', result: { newDocument: true } }, { outcome: 'ok' },
+      ]);
+      expect(h.pc.typed).toEqual(['Tasks']);
+    });
+
     it.each(['unproven', 'garbled'] as const)(
       'types nothing and asks once when the new document is %s',
       async (failure) => {

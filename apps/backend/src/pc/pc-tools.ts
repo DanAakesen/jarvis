@@ -700,6 +700,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     input: unknown, signal: AbortSignal, logger: PcTimingLogger,
     accepts: (result: Record<string, unknown>) => boolean = () => true,
   ) => {
+    if (isRecord(input) && input.newDocument === true && input.target !== 'app') {
+      // Only an app can make one. Dropping the flag would leave a window with Dan's text open to typing.
+      targets.set({ unconfirmed: true });
+      throw new ToolRefusal('A new document is made by app name: use pc_open with target app and newDocument.');
+    }
     let requested = input;
     let send: (() => Promise<Record<string, unknown>>) | undefined;
     if (isRecord(input) && input.target === 'app' && typeof input.value === 'string') {
