@@ -1550,6 +1550,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const { questions } = sent[0]!;
       expect(questions.target!.instructions).toContain(approved);
       expect(questions.whole_request!.instructions).toContain(approved);
+      // No older exclusion may still send the bare launch away: each one stops at work beyond opening the browser.
+      for (const { instructions } of [questions.target!, questions.whole_request!]) {
+        expect(instructions).toContain('Chrome or Edge for more than opening the browser itself');
+        expect(instructions).not.toMatch(/external browser such as Chrome or Edge(?! for more than opening)/u);
+      }
       // Chat's check asks no v2 route question; only target, whole_request and the app name decide.
       expect(Object.keys(questions).filter((key) => key.startsWith('win_app_'))).toEqual([]);
 
