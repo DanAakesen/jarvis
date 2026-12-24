@@ -46,6 +46,9 @@ const controlActions = new Set<PcCommand['name']>([
 ]);
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
+// The process name of the installed Jarvis app, as its snapshots report it.
+const jarvisApplication = 'jarvis';
+const jarvisInFront = 'Jarvis itself is the window in front, so nothing was clicked or typed in it. Switch to the window Dan means with pc_open target window first; if it is unclear which, ask him. Name Jarvis there only if he means Jarvis.';
 const captureNotFound = 'The foreground Windows window is unavailable.';
 const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
 const overtakenRequest = 'A later request has since used the PC, so nothing was clicked or typed for this one. If you know which window Dan meant, switch to it with pc_open target window first; otherwise tell him.';
@@ -433,6 +436,8 @@ export class PcDispatcher {
   /** Whether the connected desktop app has shown that it ties input to windows. */
   namesWindows(): boolean { return this.desktop?.namesWindows === true; }
 
+  servesDesktop(command: PcCommand['name']): boolean { return this.desktop?.serves(command) === true; }
+
   async execute(command: PcCommand, signal: AbortSignal, logger: PcTimingLogger): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
     let outcome: 'ok' | 'refused' | 'error' = 'error';
@@ -562,6 +567,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     },
   });
   const targets = createTurnTargets();
+  // Windows a request has already sent input to, so its own later runs do not pull them in front again.
+  const typedWindows = new Set<string>();
   // Window ids of the empty documents the PC made, with their app. Each is already a new tab and takes one write.
   const blankDocuments = new Map<string, string>();
   // One new document per app and turn: a repeat gets the same one, and an unknown outcome is never retried.
@@ -1059,8 +1066,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const started = held?.document !== undefined &&
             !('tabId' in held.document && held.document.url === undefined);
           const openedApp = held && 'apps' in held && !held.carried ? held.apps?.[0] : undefined;
-          let guarded = guardedPcActBridge(pc, request.log, held, held?.carried ? carriedWindowMoved
-            : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved);
+          const heldMoved = held?.carried ? carriedWindowMoved
+            : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved;
+          let guarded = guardedPcActBridge(pc, request.log, held, heldMoved);
           // Also true for a follow-up carried back to that document, which may save it but never write to it.
           const ownDocument = held?.windowId !== undefined && blankDocuments.has(held.windowId);
           const inBlankDocument = ownDocument && !held!.carried;
@@ -1080,8 +1088,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               ...(target && 'apps' in target && target.windowId === windowId ? { apps: target.apps! } : {}),
             });
           };
-          const noteActed = (): void => {
+          const noteActed = (error?: unknown): void => {
             if (!switched && guarded.sent()) markActed();
+            const used = guarded.usedWindow();
+            // Unconfirmed input may have arrived too.
+            if (turnId && used && (guarded.sent() || error instanceof UnconfirmedInput)) {
+              typedWindows.add(`${turnId} ${used}`);
+              if (typedWindows.size > maxTurnTargets) typedWindows.delete(typedWindows.values().next().value!);
+            }
           };
           const recordKept = (): void => {
             const kept = heldWindow(targets.get());
@@ -1110,7 +1124,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             observe: async (commandSignal) => {
               let snapshot;
               try {
-                snapshot = await guarded.observe(commandSignal);
+                snapshot = await guarded.observe(commandSignal).catch(async (error: unknown) => {
+                  // Only for a window this request named itself, on the run's first look, and never after input.
+                  if (observed || !held?.windowId || held.carried || typedWindows.has(`${turnId} ${held.windowId}`) ||
+                      !(error instanceof ToolRefusal && error.message === heldMoved) ||
+                      !await raiseFromJarvis(pc, held.windowId, commandSignal, request.log)) throw error;
+                  return guarded.observe(commandSignal);
+                });
               } catch (error) {
                 if (observed || !held?.carried || !(error instanceof ToolRefusal) ||
                     (error.message !== carriedWindowMoved && error.message !== documentMoved)) throw error;
@@ -1122,6 +1142,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               }
               observed = true;
               application = isRecord(snapshot) && typeof snapshot.application === 'string' ? snapshot.application : '';
+              // Jarvis is never taken just because it is in front.
+              if (application === jarvisApplication && (switched || !held?.windowId)) throw new ToolRefusal(jarvisInFront);
               return snapshot;
             },
             windowTitle: (commandSignal) => guarded.windowTitle!(commandSignal),
@@ -1224,7 +1246,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             if (writing && writing.text !== 'entered' && !guarded.sent()) {
               writing.failed = true;
               holdLacking(writing.app);
-              noteActed();
+              noteActed(error);
               if (nothingSent && !signal.aborted) throw new ToolRefusal(unwrittenDocument);
               throw error;
             }
@@ -1235,7 +1257,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               keepTarget(guarded.boundTab());
               recordKept();
             }
-            noteActed();
+            noteActed(error);
             throw error;
           }
           if (writing && acted.textEntered) writing.written = true;
@@ -1416,6 +1438,28 @@ async function readWindowsObservation(
       Buffer.from(result.png, 'base64').fill(0);
       result.png = '';
     }
+  }
+}
+
+/**
+ * Dan types in Jarvis, so its own window can be in front of the one his request named. That window is raised only from
+ * there; the caller's bound read is what proves it is in front.
+ */
+async function raiseFromJarvis(pc: PcDispatcher, windowId: string, signal: AbortSignal, logger: PcTimingLogger): Promise<boolean> {
+  if (!pc.namesWindows() || !pc.servesDesktop('focus_window')) return false;
+  try {
+    const front = await pc.execute({ name: 'active_window', arguments: {} }, signal, logger);
+    // The title alone proves nothing, and no other app's window is read.
+    if (!isWindowId(front.windowId) || typeof front.title !== 'string' || !/^Jarvis(?: |$)/u.test(front.title)) return false;
+    const shown = await pc.execute({ name: 'uia_snapshot', arguments: { windowId: front.windowId } }, signal, logger);
+    if (typeof shown.application !== 'string' || shown.application.toLowerCase() !== jarvisApplication) return false;
+    await pc.execute({ name: 'focus_window', arguments: { windowId } }, signal, logger);
+    return true;
+  } catch (error) {
+    // A closed window or a lost focus race leaves the caller's own refusal standing.
+    if (signal.aborted || !(error instanceof ToolFailure || error instanceof ToolRefusal && error.message === observationNotFound))
+      throw error;
+    return false;
   }
 }
 
