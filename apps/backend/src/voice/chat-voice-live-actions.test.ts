@@ -47,7 +47,7 @@ interface Action extends Call {
   readonly external?: number | Readonly<Record<Surface, number>>;
   /** Fields that differ by design between Chat and speech: `verify` pins both values, the cross-surface comparison skips them. */
   readonly channelKeys?: readonly string[];
-  readonly verify: (result: Result, surface: Surface, results: readonly Result[]) => void | Promise<void>;
+  readonly verify: (result: Result, surface: Surface, results: readonly Result[], tools: readonly McpRecord[]) => void | Promise<void>;
 }
 
 interface Domain {
@@ -293,7 +293,8 @@ async function connectPhone(world: ParityWorld, commands: Result[]) {
       world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, true, undefined, undefined,
         found && { matches: found.length, spoken: command.speakResult === true,
           ...(command.nearest ? { nearest: true, originSource: 'precise_iphone' as const } : {}) });
-      if (found) await world.app.inject({ method: 'PUT', url: `/now/workspace/maps/${command.commandId}`, headers, payload: {
+      // 'Silent Studio' is acknowledged but its card is never shared, as with an older or interrupted iPhone.
+      if (found && command.query !== 'Silent Studio') await world.app.inject({ method: 'PUT', url: `/now/workspace/maps/${command.commandId}`, headers, payload: {
         sessionId: phone.sessionId, jpeg: '/9j/AAAAAAAAAAAA/9k=', expiresAt: Date.now() + 60_000,
         places: found.map(place => ({ ...place, latitude: 56, longitude: 10 })) } });
     });
@@ -312,6 +313,7 @@ function mapsOnIphone(): Domain {
     // A drive Jarvis added earlier that Dan then moved earlier.
     timedEvent('2026-11-30T08:00:00+01:00', '2026-11-30T08:30:00+01:00', { id: travelLegIds('haircut').there, summary: 'Drive to Salon Saks' }),
     timedEvent('2026-12-02T12:00:00+01:00', '2026-12-02T13:00:00+01:00', { id: 'lunch', summary: 'Lunch' }),
+    timedEvent('2026-12-03T10:00:00+01:00', '2026-12-03T11:00:00+01:00', { id: 'studio', summary: 'Studio visit' }),
   );
   const commands: Result[] = [];
   const lastLookup = () => commands.filter(command => command.operation === 'apple-maps').at(-1)!;
@@ -401,6 +403,21 @@ function mapsOnIphone(): Domain {
         expect(startsAt(fake.event(travelLegIds('haircut').there))).toBe(Date.parse('2026-11-30T08:00:00+01:00'));
       },
     },
+    {
+      tool: 'apple_maps', said: 'the studio visit is at Silent Studio', writes: 1, external: phoneMaps,
+      args: { query: 'Silent Studio', arriveBy: '2026-12-03T10:00:00+01:00' }, channelKeys: [...phoneKeys, 'detail'],
+      then: [{ tool: 'calendar_update_event', args: { eventId: 'studio', location: 'Silent Studio' } }],
+      // The iPhone never shares the card: the wait ends, the reply is told so, and no place, time or drive is made up.
+      verify: (result, surface, results) => {
+        expect(result).toMatchObject({ source: 'iphone', matches: 1, details: expect.stringContaining('Do not guess them') });
+        for (const key of ['place', 'places', 'route', 'routes']) expect(result).not.toHaveProperty(key);
+        card(result, surface);
+        expect(results[1]!.travel).toBeUndefined();
+        expect(fake.event('studio')).toMatchObject({ location: 'Silent Studio' });
+        expect(fake.event(travelLegIds('studio').there)).toBeUndefined();
+        silent();
+      },
+    },
   ], seed);
   return { ...domain, connect: world => connectPhone(world, commands), external: () => commands };
 }
@@ -444,6 +461,105 @@ function mapsOnServer(): Domain {
     },
   ]);
   return { ...domain, options: { ...domain.options, appleMapsServer: server }, external: () => calls };
+}
+
+/** Separate turns: Jarvis may move a drive it added, but never one Dan has since adjusted or removed. */
+function adjustedDrives(): Domain {
+  const seed = googleSeed();
+  seed.events.push(
+    timedEvent('2026-11-30T09:00:00+01:00', '2026-11-30T10:00:00+01:00', { id: 'haircut', summary: 'Haircut' }),
+    timedEvent('2026-12-02T12:00:00+01:00', '2026-12-02T13:00:00+01:00', { id: 'lunch', summary: 'Lunch' }),
+  );
+  const haircutDrive = travelLegIds('haircut').there;
+  const lunchDrive = travelLegIds('lunch').there;
+  const drive = (event: 'haircut' | 'lunch', start: string) => ({
+    toEventId: event, from: 'Home', to: event === 'haircut' ? 'Salon Saks' : 'Corner Cafe',
+    summary: event === 'haircut' ? 'Drive to Salon Saks' : 'Drive to Corner Cafe',
+    startDateTime: start, endDateTime: event === 'haircut' ? '2026-11-30T09:00:00+01:00' : '2026-12-02T12:00:00+01:00',
+  });
+  return google(fake => {
+    const startOf = (id: string) => startsAt(fake.event(id));
+    const at = (iso: string) => Date.parse(iso);
+    /** What Dan does in his calendar app, outside Jarvis. */
+    const dan = (id: string, change: Record<string, unknown>) => {
+      const event = fake.event(id)!;
+      Object.assign(event, change, { revision: (event.revision ?? 0) + 1 });
+    };
+    const added = (id: string, start: string) => (result: Result) => {
+      expect(result).toMatchObject({ status: 'completed', eventId: id });
+      expect(startOf(id)).toBe(at(start));
+    };
+    const kept = (id: string, start: string) => (result: Result) => {
+      expect(result).toMatchObject({ status: 'completed', changed: false, eventId: id, detail: expect.stringContaining('calendar_update_event') });
+      expect(startOf(id)).toBe(at(start));
+    };
+    return [
+      {
+        tool: 'calendar_add_travel_buffer', said: 'add the drive before my haircut', writes: 1,
+        args: drive('haircut', '2026-11-30T08:40:00+01:00'),
+        verify: result => {
+          added(haircutDrive, '2026-11-30T08:40:00+01:00')(result);
+          dan(haircutDrive, { start: { dateTime: '2026-11-30T08:20:00+01:00', timeZone: 'Europe/Copenhagen' } });
+        },
+      },
+      {
+        tool: 'calendar_add_travel_buffer', said: 'check the drive before my haircut', writes: 0,
+        args: drive('haircut', '2026-11-30T08:45:00+01:00'), verify: kept(haircutDrive, '2026-11-30T08:20:00+01:00'),
+      },
+      {
+        tool: 'calendar_update_event', said: 'leave for the haircut at a quarter past eight', writes: 1,
+        args: { eventId: haircutDrive, startDateTime: '2026-11-30T08:15:00+01:00', endDateTime: '2026-11-30T09:00:00+01:00' },
+        verify: (_result, _surface, _results, tools) => {
+          expect(startOf(haircutDrive)).toBe(at('2026-11-30T08:15:00+01:00'));
+          // The description PI is actually given names all three surfaces.
+          const described = tools.flatMap(record => record.tool === 'find_tools' ? (record.outcome.body as Result).result.tools as Result[] : [])
+            .filter(tool => tool.name === 'calendar_update_event').map(tool => tool.description as string);
+          expect(described.length).toBeGreaterThan(0);
+          for (const description of described) {
+            expect(description).toContain('In Chat, Voice and Live, for a missing place first use apple_maps driving');
+          }
+        },
+      },
+      {
+        tool: 'calendar_add_travel_buffer', said: 'add travel for my haircut', writes: 0,
+        args: drive('haircut', '2026-11-30T08:40:00+01:00'), verify: kept(haircutDrive, '2026-11-30T08:15:00+01:00'),
+      },
+      {
+        tool: 'calendar_add_travel_buffer', said: 'add the drive before lunch', writes: 1,
+        args: drive('lunch', '2026-12-02T11:40:00+01:00'), verify: added(lunchDrive, '2026-12-02T11:40:00+01:00'),
+      },
+      {
+        tool: 'calendar_add_travel_buffer', said: 'add the lunch drive again', writes: 0,
+        args: drive('lunch', '2026-12-02T11:40:00+01:00'),
+        verify: result => { expect(result).toMatchObject({ changed: false, eventId: lunchDrive }); },
+      },
+      {
+        // Jarvis's own untouched drive may still follow a new estimate, and says what changed.
+        tool: 'calendar_add_travel_buffer', said: 'traffic is worse before lunch, leave earlier', writes: 1,
+        args: drive('lunch', '2026-12-02T11:30:00+01:00'),
+        verify: result => {
+          added(lunchDrive, '2026-12-02T11:30:00+01:00')(result);
+          expect(result.changes).toEqual([expect.stringContaining('time from')]);
+        },
+      },
+      {
+        tool: 'calendar_add_travel_buffer', said: 'leave even earlier for lunch', writes: 1,
+        args: drive('lunch', '2026-12-02T11:20:00+01:00'),
+        verify: result => {
+          added(lunchDrive, '2026-12-02T11:20:00+01:00')(result);
+          dan(lunchDrive, { status: 'cancelled' });
+        },
+      },
+      {
+        tool: 'calendar_add_travel_buffer', said: 'add the lunch drive', writes: 0,
+        args: drive('lunch', '2026-12-02T11:40:00+01:00'),
+        verify: result => {
+          expect(result).toMatchObject({ status: 'conflict', eventId: lunchDrive, detail: expect.stringContaining('Dan removed') });
+          expect(fake.event(lunchDrive)).toMatchObject({ status: 'cancelled' });
+        },
+      },
+    ];
+  }, seed);
 }
 
 /** Ids, hashes and clock readings differ between worlds; what Dan asked for must not. */
@@ -550,7 +666,7 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
         if (action.external !== undefined) expect(provider() - providerBefore, `${where} Maps requests ${when}`).toBe(per(action.external));
       };
       await check('after the request');
-      await action.verify(results[0]!, surface, results);
+      await action.verify(results[0]!, surface, results, tools);
       const after = normalize(await domain.state());
       if (action.writes === undefined) {
         if (action.read) expect(after, `${where} read changed state`).toEqual(before);
@@ -586,6 +702,7 @@ describe('everyday actions through Chat, Voice and Live', () => {
     ['food and workout logging', health],
     ['Maps and drives with the iPhone', mapsOnIphone],
     ['Maps and drives without an iPhone', mapsOnServer],
+    ['drives Dan adjusted or removed', adjustedDrives],
   ] as const)('%s run once and end the same way', { timeout: 600_000 }, async (_name, build) => {
     const outcomes: Said[][] = [];
     for (const surface of surfaces) outcomes.push(await perform(surface, build));
