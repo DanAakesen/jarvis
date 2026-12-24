@@ -260,6 +260,20 @@ test("only Traditional Strength Training is a gym session, and a muscle log belo
     assert.throws(()=>requestNow(operation,{id:"0f0e0d0c-0b0a-4908-8706-050403020100",appleWorkoutId:"a"}));
 });
 
+test("a Cardio tag alone never makes a muscle day, while the run and the day's strength still count", () => {
+  const day="2026-03-02", alone="2026-03-03";
+  const log=(id,date,extra)=>({id,sessionType:"cardio",muscleGroups:["Cardio"],startedAt:date+"T18:00:00Z",...extra});
+  const logs=[log("run",day,{title:"Evening run"}),{id:"chest",sessionType:"other",muscleGroups:["Chest"],startedAt:day+"T08:00:00Z"},
+    log("cardio",alone),log("run-alone",alone,{title:"Løbetur",startedAt:alone+"T06:00:00Z"})];
+  const synced=[{id:"s",workout_date:day,workout_type:"traditional_strength_training",start_at:day+"T09:00:00Z",duration_seconds:2400}];
+  assert.deepEqual([...muscleDays(logs)].map(([date,{groups}])=>[date,groups]),[[day,["Chest"]]]);
+  assert.deepEqual(countSessions(synced,logs,day,alone),{gym:1,run:2});
+  assert.deepEqual(workoutTypesNow({logged:logs,synced,from:day}).map(r=>[r.name,r.count]),[["Chest",1],["Running",2],["Strength training",1]]);
+  assert.deepEqual(sessionsOf(synced,logs,true).filter(s=>s.kind==="other").map(s=>s.id),["cardio"]);
+  // It stays in the Muscle log, where it can be changed or removed.
+  assert.deepEqual(filterWorkoutLog(logs).map(w=>w.id),["run","chest","cardio","run-alone"]);
+});
+
 test("a muscle log's day is its Copenhagen date across midnight, weeks and summer time, and follows an edit", () => {
   assert.equal(trainingDay("2026-03-01T22:30:00Z"),"2026-03-01");
   assert.equal(trainingDay("2026-03-01T23:30:00Z"),"2026-03-02");

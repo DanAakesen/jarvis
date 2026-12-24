@@ -1,6 +1,6 @@
 // Pure guided-view state machine, calendar-month bounds, muscle matching, and coverage checks for Health.
 // No language parsing, no invented records, and no silent substitution of rolling 30 days for calendar last month.
-import { addDays, dayKey, daysBetween, isMuscleLog, loggedKind, trainingDay, weekStart } from "../home/home-data.mjs";
+import { addDays, dayKey, daysBetween, loggedKind, trainingDay, weekStart } from "../home/home-data.mjs";
 import { rolling } from "./health-math.mjs";
 
 /** Canonical muscle group choices (mirrors apps/windows/src/chat/health-data.ts). */
@@ -133,7 +133,8 @@ export function workoutLogCoversPeriod(log, from, to) {
  * @returns {T[]} */
 export function filterWorkoutLog(items, { from = "", to = "", muscle = "" } = {}) {
   return (items ?? []).filter(workout => {
-    if (workout.deletedAt || !(loggedKind(workout) || isMuscleLog(workout))) return false;
+    // A Cardio-only entry counts towards no muscle but stays listed, so it can be changed or removed.
+    if (workout.deletedAt || !(loggedKind(workout) || workout.muscleGroups?.length)) return false;
     const day = trainingDay(workout.startedAt);
     if (!day) return false;
     if (from && day < from) return false;

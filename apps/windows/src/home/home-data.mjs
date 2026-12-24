@@ -80,11 +80,8 @@ const copenhagen = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Copenhag
 export const trainingDay = iso => { const at = Date.parse(iso); return Number.isFinite(at) ? copenhagen.format(at) : ""; };
 
 const groupsOf = row => Array.isArray(row.muscleGroups) ? row.muscleGroups.filter(g => typeof g === "string" && g.trim()) : [];
-/** Whether a log records muscles trained. A logged run does not. */
-export function isMuscleLog(row) {
-  const kind = loggedKind(row);
-  return kind === "gym" || (kind === null && groupsOf(row).length > 0);
-}
+/** Whether a log records muscles trained: only gym work, as on the server. A logged run or a Cardio tag alone does not. */
+export const isMuscleLog = row => loggedKind(row) === "gym";
 
 /** The muscle logs of each local training date, with each muscle once however many logs or sets name it.
  * @template {{startedAt:string,deletedAt?:string|null,muscleGroups?:string[],sessionType?:string,title?:string}} T

@@ -81,10 +81,10 @@ export function SessionsTable({ selected, onSelect, edit, filter: controlledFilt
         {(lifts => [<td key="lift">{each(lifts, lift => <button type="button" className="jv-link" title={"Change " + lift.exerciseName} onClick={e => { e.stopPropagation(); edit(lift); }}>{lift.exerciseName}</button>)}</td>, <td key="kg" className="is-num">{each(lifts, lift => fixed(lift.weightKg % 1 ? 1 : 0)(lift.weightKg))}</td>,
           <td key="reps" className="is-num">{each(lifts, lift => lift.reps)}</td>, <td key="sets" className="is-num">{each(lifts, lift => lift.sets)}</td>,
           <td key="pr">{each(lifts, lift => lift.isBest ? <span className="jv-hl-pr">PR</span> : " ")}</td>])(record(session))}
-        {/* A gym session changes the muscle logs of its day, a run its own log; a watch run on its own has nothing to change here. */}
+        {/* A gym session changes the muscle logs of its day, a run or other logged activity its own log; a watch session on its own has nothing to change here. */}
         <td>{session.kind === "gym"
           ? (trained.get(session.day)?.logs ?? []).map(log => <div key={log.id} className="jv-hl-line">{pencil(log, "Change the muscles of " + localTime(log.startedAt))}</div>)
-          : (workout => workout && pencil(workout, "Change the run of " + dayText(session.day, true)))(training.log.data?.items.find(workout => workout.id === session.logId))}</td>
+          : (workout => workout && pencil(workout, "Change the " + (session.kind === "run" ? "run" : "activity") + " of " + dayText(session.day, true)))(training.log.data?.items.find(workout => workout.id === session.logId))}</td>
       </tr>)}</tbody></table></Columns></div>}</Panel>;
 }
 const each = (lifts: Lift[], cell: (lift: Lift) => ReactNode) => lifts.map(lift => <div key={lift.id} className="jv-hl-line">{cell(lift)}</div>);

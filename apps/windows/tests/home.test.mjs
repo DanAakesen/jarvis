@@ -432,6 +432,10 @@ test("the Activity Day view links a workout only when there is one, draws no bar
     assert.match(logged, /Chest, Triceps/);
     assert.doesNotMatch(logged, /View workout/, "muscles logged without a workout are not a session");
 
+    const { muscleDays } = await import("../src/home/home-data.mjs");
+    const cardio = [{ id: "c", sessionType: "cardio", muscleGroups: ["Cardio"], startedAt: "2026-03-02T12:00:00Z" }];
+    assert.doesNotMatch(day([], none, muscleDays(cardio).get("2026-03-02")?.groups ?? []), /Muscles/, "a Cardio tag alone trains no muscle");
+
     const trained = day([{ id: "a", source: "healthkit", activeKcal: 300, type: "Running", name: "Run" }], { value: 7, target: 8, note: "" });
     assert.match(trained, /View workout/);
     assert.doesNotMatch(goal(trained, "sleep"), /is-none/);
