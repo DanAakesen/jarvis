@@ -8,7 +8,8 @@ import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { createJevPcActPlanner, type PcActPlanner } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer } from '../pc/pc-tools.js';
-import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
+import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
+import { isSameApp } from './app-launch.js';
 import { createPiVoiceTurns, type PiVoiceTurn, type PiVoiceTurnLog } from '../voice/pi-voice.js';
 import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS } from '../voice/tool-contract.js';
 import { createVoiceToolExecutor, type VoiceToolHost } from '../voice/tool-execution.js';
@@ -2177,6 +2178,35 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
       expect(h.pc.commands.map(({ arguments: args }) => args)).toEqual([{ app: 'Chrome' }, { app: 'Spotify' }]);
       expect(h.piInputs).toEqual([]);
+    });
+
+    it('launches Notepad and Notepad++ as two apps, and gives a later open that app\'s own receipt', async () => {
+      const results: Array<Record<string, unknown>> = [];
+      const h = pcHarness({
+        onDecision: alsoOpens(['Notepad', 'Notepad++']),
+        async *piStream(_input, { callTool }) {
+          for (const value of ['Notepad plus plus', 'notepad.exe']) {
+            results.push((await callTool('pc_open', { target: 'app', value })).body);
+          }
+          yield 'Both are open.';
+        },
+      });
+
+      await h.sendChat('Open Notepad and Notepad++ and find a flight');
+
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app').map(({ arguments: args }) => args))
+        .toEqual([{ app: 'Notepad' }, { app: 'Notepad++' }]);
+      expect(results).toMatchObject([
+        { outcome: 'ok', result: { windowId: snapshotIdFor('window', 'notepad++') } },
+        { outcome: 'ok', result: { windowId: snapshotIdFor('window', 'notepad') } },
+      ]);
+    });
+
+    it.each([
+      ['C#', 'C++', false], ['Visual C', 'Visual C#', false], ['C#', 'C sharp', true],
+      ['C++.exe', 'C plus plus app', true],
+    ])('tells whether "%s" and "%s" are one app by their symbols: %s', (first, second, same) => {
+      expect(isSameApp(first, second)).toBe(same);
     });
 
     it.each([

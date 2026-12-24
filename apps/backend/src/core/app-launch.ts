@@ -98,7 +98,9 @@ const makers = new Set(['google', 'microsoft', 'mozilla', 'apple', 'adobe']);
 const kinds = new Set(['app', 'appen', 'browser', 'browseren']);
 
 function appKey(name: string): string {
-  const words = name.toLowerCase().replace(/\.exe$/u, '').match(/[\p{L}\p{N}]+/gu) ?? [];
+  // "+" and "#" are part of a name ("Notepad++", "C#"); as the PC host does, read them as the words Dan says for them.
+  const words = name.toLowerCase().replace(/\.exe$/u, '').replaceAll('+', 'plus').replaceAll('#', 'sharp')
+    .match(/[\p{L}\p{N}]+/gu) ?? [];
   const named = words.filter((word, index) =>
     !(index === 0 && makers.has(word)) && !(index === words.length - 1 && kinds.has(word)));
   return (named.length ? named : words).join('');

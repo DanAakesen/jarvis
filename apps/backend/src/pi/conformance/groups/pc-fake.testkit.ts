@@ -45,6 +45,8 @@ const installed: readonly DesktopApp[] = [
     controls: [['button', 'Play'], ['button', 'Next'], ['edit', 'Search'], ['listitem', 'Liked Songs']] },
   { application: 'notepad', display: 'Notepad', title: 'Untitled - Notepad',
     controls: [['edit', 'Text editor'], ['menuitem', 'File'], ['menuitem', 'Edit']] },
+  { application: 'notepad++', display: 'Notepad++', title: 'new 1 - Notepad++',
+    controls: [['edit', 'Editor'], ['menuitem', 'File']] },
   { application: 'codex', display: 'Codex', title: 'Codex',
     controls: [['edit', 'Prompt'], ['button', 'Send'], ['button', 'New chat']] },
   { application: 'explorer', display: 'File Explorer', title: 'Repo - File Explorer',
@@ -84,7 +86,8 @@ export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab' | 'window', key: s
 }
 
 const conformanceOwner = 'conformance-pc-owner';
-const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/gu, '');
+const normalize = (value: string) =>
+  value.toLowerCase().replaceAll('+', 'plus').replaceAll('#', 'sharp').replace(/[^a-z0-9]/gu, '');
 const asString = (value: unknown): string => {
   if (typeof value !== 'string') throw new Refused('not_allowed');
   return value;
