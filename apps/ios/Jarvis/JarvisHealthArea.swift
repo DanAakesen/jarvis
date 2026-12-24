@@ -769,7 +769,11 @@ struct JarvisHealthArea: View {
     private static func attachManualDetails(_ entry: JarvisGymLogEntry, to row: inout [String: JSONValue]) {
         guard let manualID = entry.manualWorkoutID else { return }
         row["manual_workout_id"] = .string(manualID)
-        if let linked = entry.linkedWorkoutID { row["apple_workout_id"] = .string(linked) }
+        if let linked = entry.linkedWorkoutID {
+            row["apple_workout_id"] = .string(linked)
+            // A link may cross midnight; as on Home and the server, the session counts on the log's day.
+            row["workout_date"] = .string(JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate)
+        }
         row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
         if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
            row["title"] == nil {

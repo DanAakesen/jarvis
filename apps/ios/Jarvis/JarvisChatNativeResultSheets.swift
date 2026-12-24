@@ -948,7 +948,12 @@ struct JarvisChatTrainingResultSheet: View {
             }
             if let index = matchedIndex {
                 result[index]["manual_workout_id"] = .string(manualID)
-                if let linked = entry.linkedWorkoutID { result[index]["apple_workout_id"] = .string(linked) }
+                if let linked = entry.linkedWorkoutID {
+                    result[index]["apple_workout_id"] = .string(linked)
+                    result[index]["workout_date"] = .string(
+                        JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate
+                    )
+                }
                 result[index]["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
                 if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
                    result[index]["title"] == nil {
