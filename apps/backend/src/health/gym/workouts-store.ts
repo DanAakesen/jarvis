@@ -334,7 +334,7 @@ export class WorkoutEntriesStore {
 
   /**
    * Explicitly link a logged session to one synced Apple Watch workout, replacing its current link. Sharing a day only
-   * bounds what can be chosen; nothing is ever linked from time alone.
+   * bounds what can be chosen; a link is never saved from time alone.
    */
   async link(id: string, appleWorkoutId: string, signal: AbortSignal) {
     signal.throwIfAborted();

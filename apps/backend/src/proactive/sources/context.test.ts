@@ -59,23 +59,24 @@ describe('proactive narrow workout counting', () => {
   };
   const now = new Date('2026-11-20T18:00:00.000Z');
 
-  it('counts only gym and run workouts in weekly training progress and counts a linked pair once', () => {
+  it('counts only gym and run workouts in weekly training progress and deduplicates manual + synced within two hours', () => {
     const workouts = [
       // Non-counted activities must not increment gym or run progress
       { id: 'w-walk', workout_type: 'Outdoor Walk', start_at: '2026-11-16T08:00:00.000Z' },
       { id: 'w-cycle', workout_type: 'Cycling', start_at: '2026-11-17T08:00:00.000Z' },
       { id: 'w-hiit', workout_type: 'High Intensity Interval Training', start_at: '2026-11-18T08:00:00.000Z' },
       { id: 'w-core', workout_type: 'Core Training', start_at: '2026-11-18T09:00:00.000Z' },
-      // Counted synced gym, linked to the manual gym log => counts once
+      // Counted synced gym (just inside 2h of manual gym => counts once)
       { id: 'w-gym-1', workout_type: 'HKWorkoutActivityType(rawValue: 50)', start_at: '2026-11-19T17:59:59.000Z' },
       // Counted synced treadmill run; bare equipment without run evidence is excluded
       { id: 'w-treadmill-bare', workout_type: 'Treadmill', start_at: '2026-11-19T07:00:00.000Z' },
       { id: 'w-run-1', workout_type: 'Treadmill Run', start_at: '2026-11-20T07:00:00.000Z' },
     ];
     const manual = [
-      { id: 'm-gym-1', sessionType: 'strength', muscleGroups: ['Chest', 'Triceps'], startedAt: '2026-11-19T16:00:00.000Z', appleWorkoutId: 'w-gym-1' },
-      // Same morning as w-run-1 but not linked: a separate session
-      { id: 'm-run-2h', sessionType: 'cardio', muscleGroups: ['Cardio'], title: 'Morning run', startedAt: '2026-11-20T07:05:00.000Z' },
+      // Deduplicates against w-gym-1 (7199s < 7200s)
+      { id: 'm-gym-1', sessionType: 'strength', muscleGroups: ['Chest', 'Triceps'], startedAt: '2026-11-19T16:00:00.000Z' },
+      // Exactly 2h after w-run-1 (7200s) must not deduplicate
+      { id: 'm-run-2h', sessionType: 'cardio', muscleGroups: ['Cardio'], title: 'Morning run', startedAt: '2026-11-20T09:00:00.000Z' },
       // Distinct manual gym session counts
       { id: 'm-gym-2', sessionType: 'other', muscleGroups: ['Back'], startedAt: '2026-11-20T11:00:00.000Z' },
       // Generic manual cardio, treadmill walk, and walking to gym are excluded
@@ -86,6 +87,28 @@ describe('proactive narrow workout counting', () => {
     const progress = trainingProgress(now, targets, workouts, manual, [], true);
     expect(progress.gym.actual).toBe(2);
     expect(progress.run.actual).toBe(2);
+  });
+
+  it('counts linked pairs first, matches only the unlinked remainder and restores that on unlink', () => {
+    const workouts = [
+      { id: 'morning', workout_type: 'traditional_strength_training', start_at: '2026-11-17T08:00:00.000Z' },
+      { id: 'evening', workout_type: 'traditional_strength_training', start_at: '2026-11-17T17:00:00.000Z' },
+      // 00:30 Friday in Copenhagen
+      { id: 'late', workout_type: 'traditional_strength_training', start_at: '2026-11-19T23:30:00.000Z' },
+    ];
+    const gym = (linked: boolean, extra: Record<string, unknown>[] = []) => trainingProgress(now, targets, workouts, [
+      { id: 'log', sessionType: 'strength', startedAt: '2026-11-17T08:05:00.000Z', ...(linked ? { appleWorkoutId: 'evening' } : {}) },
+      // 23:40 Thursday in Copenhagen, across midnight from the Watch workout
+      { id: 'night', sessionType: 'strength', startedAt: '2026-11-19T22:40:00.000Z', ...(linked ? { appleWorkoutId: 'late' } : {}) },
+      ...extra,
+    ], [], true).gym.actual;
+
+    // Unlinked: 'log' matches the morning, 'night' matches the late workout.
+    expect(gym(false)).toBe(3);
+    expect(gym(true)).toBe(3);
+    // A second log takes the Watch workout the link left free; a link to a missing one claims none.
+    expect(gym(true, [{ id: 'second', sessionType: 'strength', startedAt: '2026-11-17T08:30:00.000Z' }])).toBe(3);
+    expect(gym(true, [{ id: 'gone', sessionType: 'strength', startedAt: '2026-11-17T08:30:00.000Z', appleWorkoutId: 'missing' }])).toBe(4);
   });
 
   it('emits only counted gym sessions and runs for today training:workouts facts', () => {

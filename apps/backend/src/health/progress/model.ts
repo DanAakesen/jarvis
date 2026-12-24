@@ -11,6 +11,7 @@ import {
   type WorkoutSessionType,
 } from '@jarvis/contracts';
 import { muscleGroupsFromLegacySessionType, workoutSessionTypes } from '../gym/workouts.js';
+import { pairWorkouts } from '../health/workout-match.js';
 import { classifyManualWorkout, classifySyncedWorkout, normalizeAppleWorkoutType, type CountedWorkoutCategory } from '../health/workout-type.js';
 import {
   activeEnergyMetrics, deriveBudget, partialPhoneBatch, pickActiveEnergy, pickDailyEnergy, restingEnergyMetrics, totalMeals,
@@ -366,10 +367,11 @@ export function datedLifts(rows: readonly ProgressLiftRow[]): DatedLift[] {
 
 const liftFigures = ({ exerciseName, weightKg, reps, sets }: HealthProgressLift): HealthProgressLift => ({ exerciseName, weightKg, reps, sets });
 
-/** Apple Health workouts plus Jarvis logs. Only a link the owner made joins two records into one session. */
+/** Apple Health workouts plus Jarvis logs, each real session once. The owner's links pair before the matcher does. */
 export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
   const lifts = datedLifts(rows.lifts);
   const synced = rows.workouts.map(row => ({
+    id: row.id,
     row,
     category: classifySyncedWorkout(row.workout_type, row.activity_identifier),
     startedMs: timestamp(row.start_at),
@@ -379,12 +381,7 @@ export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
     const category: CountedWorkoutCategory | null = classifyManualWorkout({ sessionType: row.session_type, muscleGroups: groups, title: row.title });
     return { row, groups, category, startedMs: timestamp(row.started_at) };
   });
-  const watch = new Map(synced.map(item => [item.row.id, item]));
-  const matches = new Map<(typeof synced)[number], (typeof logged)[number]>();
-  for (const item of logged) {
-    const apple = item.row.apple_workout_id ? watch.get(item.row.apple_workout_id) : undefined;
-    if (apple) matches.set(apple, item);
-  }
+  const matches = pairWorkouts(synced, logged, item => item.row.apple_workout_id);
   const linked = new Set(matches.values());
 
   const session = (apple: (typeof synced)[number] | undefined, jarvis: (typeof logged)[number] | undefined): HealthProgressSession => {

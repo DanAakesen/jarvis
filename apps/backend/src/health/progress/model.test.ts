@@ -172,7 +172,7 @@ describe('training', () => {
       workout('apple-previous', '2026-05-05', '10:00', 'traditional_strength_training', 250),
     ],
     entries: [
-      entry('JARVIS-LINKED', '2026-05-11', '10:40', 'Chest,Triceps', { apple_workout_id: 'apple-strength' }),
+      entry('JARVIS-LINKED', '2026-05-11', '10:40', 'Chest,Triceps'),
       entry('jarvis-alone', '2026-05-12', '18:00', 'Back'),
     ],
     lifts: [
@@ -185,7 +185,7 @@ describe('training', () => {
   };
   const progress = build(rows);
 
-  it('counts a linked pair once and keeps unlinked records apart', () => {
+  it('counts a session seen by both sources once and leaves unsupported matches apart', () => {
     const { current, previous } = progress.training;
     expect(current.sessions.map(session => [session.source, session.category, session.appleWorkoutId, session.jarvisWorkoutId])).toEqual([
       ['both', 'gym', 'apple-strength', 'jarvis-linked'],
@@ -198,20 +198,43 @@ describe('training', () => {
     expect(progress.days.every(day => day.activeKcal === null)).toBe(true);
   });
 
-  it('never merges by time, and applies a link whatever the Watch activity is', () => {
+  it('gives links priority, matches only the unlinked remainder and restores that on unlink', () => {
     const workouts = [
-      workout('watch-strength', '2026-05-11', '10:00', 'traditional_strength_training', 300),
-      workout('watch-hiit', '2026-05-12', '10:00', 'high_intensity_interval_training', 250),
+      workout('morning', '2026-05-11', '10:00', 'traditional_strength_training', 300),
+      workout('evening', '2026-05-11', '18:00', 'traditional_strength_training', 250),
+      workout('hiit', '2026-05-12', '10:00', 'high_intensity_interval_training', 200),
     ];
-    const training = build({ workouts, entries: [
-      entry('same-time', '2026-05-11', '10:00', 'Chest'),
-      entry('hiit-log', '2026-05-12', '10:05', 'Back', { apple_workout_id: 'watch-hiit' }),
-      entry('not-synced', '2026-05-13', '10:00', 'Back', { apple_workout_id: 'watch-missing' }),
-    ] }).training.current;
-    expect(training.sessions.map(session => [session.source, session.category, session.activeKcal])).toEqual([
-      ['apple_health', 'gym', 300], ['jarvis', 'gym', null], ['both', 'gym', 250], ['jarvis', 'gym', null],
-    ]);
-    expect(training).toMatchObject({ gymSessions: 4, otherSessions: 0, workoutKcal: 550 });
+    const run = (linked: boolean, extra: readonly ProgressEntryRow[] = []) => {
+      const training = build({ workouts, entries: [
+        entry('log', '2026-05-11', '10:05', 'Chest', linked ? { apple_workout_id: 'evening' } : {}),
+        entry('hiit-log', '2026-05-12', '10:05', 'Back', linked ? { apple_workout_id: 'hiit' } : {}),
+        ...extra,
+      ] }).training.current;
+      return { ...training, sessions: training.sessions.map(session => [session.source, session.appleWorkoutId, session.jarvisWorkoutId]) };
+    };
+
+    expect(run(false)).toMatchObject({ gymSessions: 3, otherSessions: 1, workoutKcal: 750, sessions: [
+      ['both', 'morning', 'log'], ['apple_health', 'evening', null], ['apple_health', 'hiit', null], ['jarvis', null, 'hiit-log'],
+    ] });
+    expect(run(true)).toMatchObject({ gymSessions: 3, otherSessions: 0, workoutKcal: 750, sessions: [
+      ['apple_health', 'morning', null], ['both', 'evening', 'log'], ['both', 'hiit', 'hiit-log'],
+    ] });
+    // A second log still matches what the link left; a link to a missing Watch workout claims nothing.
+    expect(run(true, [
+      entry('second', '2026-05-11', '10:30', 'Quads'),
+      entry('not-synced', '2026-05-13', '10:00', 'Back', { apple_workout_id: 'missing' }),
+    ])).toMatchObject({ gymSessions: 4, workoutKcal: 750, sessions: [
+      ['both', 'morning', 'second'], ['both', 'evening', 'log'], ['both', 'hiit', 'hiit-log'], ['jarvis', null, 'not-synced'],
+    ] });
+  });
+
+  it('counts a session across midnight once, on the logged day, linked or not', () => {
+    const workouts = [workout('late', '2026-05-12', '00:05', 'traditional_strength_training', 300)];
+    for (const extra of [{}, { apple_workout_id: 'late' }]) {
+      const training = build({ workouts, entries: [entry('log', '2026-05-11', '23:50', 'Chest', extra)] }).training.current;
+      expect(training.sessions.map(session => [session.source, session.date])).toEqual([['both', '2026-05-11']]);
+      expect(training).toMatchObject({ gymSessions: 1, workoutKcal: 300 });
+    }
   });
 
   it('shows only logged muscle groups and lifts', () => {

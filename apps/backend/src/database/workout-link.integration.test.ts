@@ -48,12 +48,16 @@ it('links one session to one Watch workout across the real queries and counts it
   await watch('watch-b', '2026-06-02');
 
   const store = WorkoutEntriesStore.forOwner(pool, owner, { publish: () => {} });
-  const log = async (day: string) => (await store.create({
+  const log = async (day: string, time: string) => (await store.create({
     idempotencyKey: randomUUID(), sessionType: 'other', muscleGroups: ['Chest'], title: 'Push',
-    startedAt: `${day}T17:00:00.000Z`, durationMinutes: null, note: null,
+    startedAt: `${day}T${time}:00.000Z`, durationMinutes: null, note: null,
   }, signal)).entry.id;
-  const monday = await log('2026-06-01');
-  const tuesday = await log('2026-06-02');
+  const monday = await log('2026-06-01', '17:00');
+  const tuesday = await log('2026-06-02', '07:00');
+  const training = async () => (await HealthReadModel.forOwner(pool, owner).dashboardHistory('training', signal)) as
+    { months: { total: number; activeKcal: number }[] };
+  // Untouched history: monday matches by time, tuesday is ten hours from its Watch workout.
+  expect((await training()).months).toMatchObject([{ total: 3, activeKcal: 600 }]);
 
   expect((await store.linkCandidates(monday, signal))!.map(item => item.appleWorkoutId)).toEqual(['watch-a', 'watch-b']);
   expect((await store.link(monday, 'watch-a', signal))!.appleWorkoutId).toBe('watch-a');
@@ -61,11 +65,19 @@ it('links one session to one Watch workout across the real queries and counts it
   expect((await store.linkCandidates(tuesday, signal))!.map(item => item.appleWorkoutId)).toEqual(['watch-b']);
   expect((await store.history({ limit: 10 }, signal)).items.map(item => item.appleWorkoutId)).toEqual([null, 'watch-a']);
 
-  const training = async () => (await HealthReadModel.forOwner(pool, owner).dashboardHistory('training', signal)) as
-    { months: { total: number; activeKcal: number }[] };
   expect((await training()).months).toMatchObject([{ total: 3, activeKcal: 600 }]);
-  const rows = await readProgressRows(pool, owner, { from: '2026-06-01', to: '2026-06-07', today: '2026-06-07' }, signal);
-  expect(rows.entries.map(entry => entry.apple_workout_id).sort()).toEqual(['watch-a', null].sort());
+  await store.link(tuesday, 'watch-b', signal);
+  expect((await training()).months).toMatchObject([{ total: 2, activeKcal: 600 }]);
+  await store.unlink(tuesday, signal);
+  expect((await training()).months).toMatchObject([{ total: 3, activeKcal: 600 }]);
+
+  const entries = async (from: string, to: string) =>
+    (await readProgressRows(pool, owner, { from, to, today: to }, signal)).entries;
+  expect((await entries('2026-06-01', '2026-06-07')).map(entry => entry.apple_workout_id).sort()).toEqual(['watch-a', null].sort());
+  // The window reaches back to 06-02 only, but monday's link still claims the Watch workout there.
+  await store.link(monday, 'watch-b', signal);
+  expect((await entries('2026-06-03', '2026-06-03')).map(entry => entry.apple_workout_id).sort()).toEqual(['watch-b', null].sort());
+  await store.link(monday, 'watch-a', signal);
 
   const down = await readDownMigration(migrations[linkMigration]!.name);
   await expect(revertMigration(pool, migrations, down)).rejects.toThrow('unlinking every workout first');
