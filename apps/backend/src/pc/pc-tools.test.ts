@@ -8,6 +8,7 @@ import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { windowsTurn } from '../core/windows-origin.js';
 import { FakePc } from '../pi/conformance/groups/pc-fake.testkit.js';
+import { pcToolRoutes } from './action-registry.js';
 import { createPcModule, PcDispatcher, pcTurn, pcUsedWindow, type LegacyPcHost, type PcTurn, type PcWindowUse } from './pc-tools.js';
 
 const logger = { info: () => undefined };
@@ -44,6 +45,21 @@ function nameAWindow(app: ReturnType<typeof desktopApp>) {
   app.answer({ type: 'result', result: { title: 'Jarvis', windowId: randomUUID() } });
   app.frames.length = 0;
 }
+
+describe('who sends each PC action', () => {
+  it('has a declared route for every PC tool, so a new one cannot reach Chat\'s agent by default', () => {
+    const tools = [
+      ...createPcModule({ desktop: new DesktopPcChannel(), pcActPlanner: { decide: async () => null } }).tools,
+      ...createBrowserAgentModule(createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) })).tools,
+    ];
+    expect(tools.map(({ name }) => name).sort()).toEqual(Object.keys(pcToolRoutes).sort());
+    for (const [name, route] of Object.entries(pcToolRoutes)) {
+      if (route.chat === 'whole' || route.live === 'yes') {
+        expect(tools.find((tool) => tool.name === name)).toMatchObject({ reflexSafe: true });
+      }
+    }
+  });
+});
 
 describe('where a PC command goes', () => {
   it('goes to the desktop app for what it serves, to the older tray app for the rest, and is refused the same way when neither is there', async () => {

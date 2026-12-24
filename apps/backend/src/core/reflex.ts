@@ -39,7 +39,10 @@ import {
   type DecisionTargetResolver,
 } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
-import { appLaunchNote, appLaunchOutcome, isSameApp, listedApps, startAppLaunch, type AppLaunch } from './app-launch.js';
+import {
+  appLaunchNote, appLaunchOutcome, heldAppLaunch, isSameApp, listedApps, startAppLaunch, type AppLaunch, type AppLaunchOutcome,
+} from './app-launch.js';
+import { chatDirectPcTools } from '../pc/action-registry.js';
 import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
 import {
   assertScrollStopStillMeant,
@@ -323,7 +326,7 @@ function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: numbe
     },
     app_opens_together: {
       type: 'noul',
-      instructions: 'Looking only at state.text, may all the apps and browsers Dan asks to have opened now be started at the same moment? Answer 1 when he states no order or dependency among them: naming them together, such as joined by "and" or commas, states neither. Answer 0 if he states an order among them, such as first, then, after that or before, or if one of them depends on another or on other work.',
+      instructions: 'Looking only at state.text, may all the apps and browsers Dan asks to have opened now be started at the same moment? Answer 1 when nothing he says or needs makes one wait for another. Naming them together, such as joined by "and" or commas, does not by itself state an order. Answer 0 if he states an order among them, such as first, then, after that or before, or if one of them can only be opened or used after another has opened or after other work, whether he says so or it follows from what he asks.',
     },
     only_app_opens: {
       type: 'noul',
@@ -337,6 +340,12 @@ function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: numbe
   };
   let bytes = Buffer.byteLength(JSON.stringify(questions), 'utf8');
   const positions: AppOpenQuestions['positions'][number][] = [];
+  const stepQuestions: Record<string, unknown> = {
+    app_order_needs_success: {
+      type: 'noul',
+      instructions: 'Looking only at state.text, does an app Dan asks to have opened later make sense only if an earlier one has actually opened? Answer 0 when he only states the order to open them in, or no order. Answer 1 when the later one needs the earlier one, or he asks for it only if the earlier one opens.',
+    },
+  };
   for (let start = 0; start < words.length; start += 1) {
     const spans = appNameSpansAt(text, words, start).slice(0, maxChoices - 1);
     if (spans.length === 0) continue;
@@ -351,8 +360,22 @@ function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: numbe
     if (bytes > maxBytes) return null;
     questions[key] = question;
     positions.push({ key, start, names });
+    stepQuestions[`app_step_at_${start + 1}`] = {
+      type: 'choice',
+      instructions: `Looking only at state.text, suppose the name of an app or installed browser Dan asks to have opened on this PC begins at word ${start + 1} (${JSON.stringify(words[start]![0])}). When may it be opened? Judge by the order he states and by what the apps need from each other, not by the order of the words.`,
+      criteria: {
+        step_1: 'At once: no other opening has to come before it. He states no order for it, or it comes first in his order.',
+        step_2: 'Second: it comes after one other opening.',
+        step_3: 'Third: it comes after two openings, one after the other.',
+        step_4: 'Fourth: it comes after three openings, one after the other.',
+        blocked: 'Not from the apps alone: it waits on other work, an answer, a condition or a later time, or comes later than fourth.',
+      },
+    };
   }
-  return positions.length > 0 ? { questions, positions } : null;
+  if (positions.length === 0) return null;
+  // Only when they fit beside every app name question; without them, only apps Dan names together start at once.
+  if (bytes + Buffer.byteLength(JSON.stringify(stepQuestions), 'utf8') <= maxBytes) Object.assign(questions, stepQuestions);
+  return { questions, positions };
 }
 
 function buildDecisionTargetLayout(
@@ -591,6 +614,8 @@ export interface ReflexTarget {
   readonly turnScope?: string;
   /** Filled from Dan's own words once Decision picks this target: an app name he said (`value`, `app`) or his whole message (`goal`). */
   readonly ownerTextArgument?: 'value' | 'app' | 'goal';
+  /** An app open that waits for the receipts of these apps of the same message before it is sent. */
+  readonly launchAfter?: { readonly step: number; readonly apps: readonly string[]; readonly needsSuccess: boolean };
 }
 
 export interface WindowsV2ReflexContext {
@@ -615,7 +640,7 @@ export interface WindowsV2ClassificationPayload {
 }
 
 export interface ClassificationAppOpens {
-  /** One open per app, in the order Dan named them. */
+  /** One open per app that may start now or after another of these, earliest first. */
   readonly targets: readonly ReflexTarget[];
   /** Opening several apps is all Dan asked for, so their receipts answer the message without PI. */
   readonly complete: boolean;
@@ -633,6 +658,9 @@ export interface AppOpenGate {
   /** Apps named with enough confidence, and names it chose with too little. */
   readonly appsNamed: number;
   readonly appsUnsure: number;
+  /** Named apps Jarvis does not start itself, and the steps the started ones run in. */
+  readonly appsHeld?: number;
+  readonly appSteps?: number;
 }
 
 function gateBand(score: unknown): string {
@@ -1916,6 +1944,7 @@ export function createJevReflexClassifier(
             ? given.choice : undefined;
         };
         const names: string[] = [];
+        const stepChoices = new Map<string, string | undefined>();
         let covered = 0;
         let unsure = 0;
         for (const { key, start, names: offered } of appOpenQuestions.positions) {
@@ -1927,7 +1956,10 @@ export function createJevReflexClassifier(
             continue;
           }
           covered = start + app.split(/\s+/u).length;
-          if (!names.some((name) => isSameApp(name, app))) names.push(app);
+          if (!names.some((name) => isSameApp(name, app))) {
+            names.push(app);
+            stepChoices.set(app, confidentChoice(`app_step_at_${start + 1}`));
+          }
         }
         const countAnswer = answer(answers, 'app_open_count', 'choice');
         const rawCount = /^count_(\d+)$/u.exec(String(countAnswer?.choice))?.[1];
@@ -1947,18 +1979,54 @@ export function createJevReflexClassifier(
           const counted = confidentChoice('app_open_count');
           const count = counted === undefined ? undefined : Number(counted.slice('count_'.length));
           severalApps = names.length > 1 || (count ?? 0) > 1;
-          // An order between the apps is left to the main agent, which opens them one after another.
-          const launchable = !severalApps || confidently('app_opens_together') ? names : [];
+          const namesComplete = unsure === 0 && count === names.length;
+          const together = confidently('app_opens_together');
+          const stepOf = (app: string): number | undefined => {
+            const given = stepChoices.get(app);
+            if (given) return given === 'blocked' ? undefined : Number(given.slice('step_'.length));
+            // Unsure of the step: one app is simply opened; several only when Dan clearly gives them no order.
+            return !severalApps || together && namesComplete ? 1 : undefined;
+          };
+          const stepped = names.flatMap((app) => {
+            const step = stepOf(app);
+            return step === undefined ? [] : [{ app, step }];
+          }).sort((left, right) => left.step - right.step);
+          // "Not at once" while every step says at once: the judgments disagree, so none is taken.
+          const togetherScore = answer(answers, 'app_opens_together', 'noul')?.noul;
+          const contradicted = stepped.length > 1 && stepped.every(({ step }) => step === 1) &&
+            validProbability(togetherScore) && togetherScore <= 1 - reflexCompleteCommandThreshold;
+          const launchable: typeof stepped = [];
+          for (const item of contradicted ? [] : stepped) {
+            // A later step starts only when every app is known and the step before it is started here too.
+            if (item.step === 1 || namesComplete && launchable.some(({ step }) => step === item.step - 1)) {
+              launchable.push(item);
+            }
+          }
+          const needsSuccessScore = answer(answers, 'app_order_needs_success', 'noul')?.noul;
+          const needsSuccess = !(validProbability(needsSuccessScore) &&
+            needsSuccessScore <= 1 - reflexCompleteCommandThreshold);
+          appGate = {
+            ...appGate,
+            appsHeld: names.length - launchable.length,
+            appSteps: new Set(launchable.map(({ step }) => step)).size,
+          };
           const complete = severalApps && launchable.length > 1 && count === launchable.length &&
             confidently('only_app_opens');
           // They only open apps: none carries a turn-ending reply or scope.
           const { choice: appChoice, tool, description, ownerTextArgument, arguments: args } = appTarget;
           if (launchable.length > 0) {
             appOpens = {
-              targets: launchable.map((app) => ({
+              targets: launchable.map(({ app, step }) => ({
                 choice: appChoice, tool, ownerTextArgument,
                 ...(description === undefined ? {} : { description }),
                 arguments: { ...args, [ownerTextArgument]: app },
+                ...(step === 1 ? {} : {
+                  launchAfter: {
+                    step,
+                    apps: launchable.filter((earlier) => earlier.step === step - 1).map((earlier) => earlier.app),
+                    needsSuccess,
+                  },
+                }),
               })),
               complete,
             };
@@ -3677,6 +3745,7 @@ export function pcAppTerminal(tool: string, outcome: ToolCallOutcome, result: un
     }
     return { status: 'completed', reply: `Opened ${typeof value?.app === 'string' ? value.app : 'the app'}.` };
   }
+  if (tool === 'pc_media') return { status: 'completed', reply: 'Sent the media key to your PC.' };
   if (tool === 'pc_close') {
     // The PC only posts the close request; the app may still be showing a save prompt.
     const count = value?.windows === 1 ? '1 window' : `${String(value?.windows)} windows`;
@@ -4339,7 +4408,7 @@ export async function runReflexTurn(
       }
       if (options.source !== 'voice-partial' && !dispatchStarted && !runSignal.aborted && request.server.toolCallStore) {
         if (classification?.appOpens && classification.wholeRequest !== true && options.onIndependentAppOpen) {
-          if (!action) failureReason = 'app_opens';
+          if (!action) failureReason = 'app_opens_selected';
           options.onIndependentAppOpen(classification.appOpens.targets);
         }
         if (isBeyondOneCommand(classification, action)) options.onBeyondOneCommand?.();
@@ -4665,8 +4734,8 @@ export interface IndependentAppOpen {
 }
 
 /**
- * Starts every app before any receipt, each reserved once for its message. Call inside the Windows turn's origin.
- * Undefined when none was started.
+ * Starts every app that waits for no other before any receipt, and the rest once theirs are in, each reserved once for
+ * its message. Call inside the Windows turn's origin. Undefined when none was started.
  */
 function launchApps(
   turnRequest: FastifyRequest,
@@ -4677,27 +4746,46 @@ function launchApps(
 ): IndependentAppOpen | undefined {
   const scope = turnRequest.server.toolCallStore;
   if (!scope) return undefined;
-  const launches = new Set<AppLaunch>();
+  const launches = new Map<string, AppLaunch>();
+  const startedAt = performance.now();
   for (const target of targets) {
     const classification: ReflexClassification = {
       addressed: true, intent: 'action', confidence: 1, needsConfirmation: false, target,
     };
     if (reflexSkipReason(classification, turnRequest, signal, 'final')) continue;
     const app = String(target.arguments.value);
-    launches.add(startAppLaunch(scope, messageId, app, async () => {
+    const { launchAfter } = target;
+    const step = launchAfter?.step ?? 1;
+    const logStep = (state: 'dispatched' | AppLaunchOutcome['state']): void => turnRequest.log.info(
+      { step, state, ms: Math.round(Math.min(600_000, performance.now() - startedAt)) }, 'app.open_step',
+    );
+    launches.set(app, startAppLaunch(scope, messageId, app, async () => {
+      if (launchAfter) {
+        const held = await heldAppLaunch(
+          app, launchAfter.apps.map((earlier) => launches.get(earlier)), launchAfter.needsSuccess, signal,
+        );
+        if (held) {
+          logStep(held.state);
+          return held;
+        }
+      }
       let dispatched = false;
       const action = await executeReflexAction(classification, turnRequest, messageId, signal, 'final', {
         onDispatchStart: () => {
           dispatched = true;
+          logStep('dispatched');
           onDispatchStart?.();
         },
       });
-      if (action) return appLaunchOutcome(app, action.outcome, action.result);
-      return appLaunchOutcome(app, 'error', dispatched ? { outcomeUnknown: true } : { failure: 'nothing was sent to your PC.' });
+      const outcome = action ? appLaunchOutcome(app, action.outcome, action.result)
+        : appLaunchOutcome(app, 'error', dispatched ? { outcomeUnknown: true } : { failure: 'nothing was sent to your PC.' });
+      logStep(outcome.state);
+      return outcome;
     }));
   }
   if (launches.size === 0) return undefined;
-  return { note: appLaunchNote([...launches].map((launch) => launch.app)), launches: [...launches] };
+  const started = [...new Set(launches.values())];
+  return { note: appLaunchNote(started.map((launch) => launch.app)), launches: started };
 }
 
 /** Opens the apps a message asks for now without waiting for them, while PI handles the whole message. */
@@ -4729,6 +4817,7 @@ export async function appOpensAction(launches: readonly AppLaunch[]): Promise<Re
   const problems = settled.flatMap(({ problem }) => problem ? [problem] : []);
   const reply = [...opened.length ? [`Opened ${listedApps(opened)}.`] : [], ...problems].join(' ');
   const unknown = settled.some(({ state }) => state === 'unknown');
+  // Only when nothing was sent at all does PI get the message; a held later app keeps Jarvis's own answer.
   const refused = settled.every(({ state }) => state === 'refused');
   return {
     tool: 'pc_open',
@@ -4792,7 +4881,7 @@ export function findAppOpens(
       const opens = classification?.appOpens;
       // One app that is all the message asks for stays with PI, as before.
       if (!opens || !(opens.complete || classification?.wholeRequest !== true)) return undefined;
-      failureReason = 'app_opens';
+      failureReason = 'app_opens_selected';
       return opens;
     } catch {
       failureReason = 'unexpected_error';
@@ -4804,11 +4893,11 @@ export function findAppOpens(
 }
 
 /**
- * Chat's one Decision check before PI: opening installed apps on the Windows computer the message came from. It asks the
- * same questions as Voice. A message that is only those opens is answered by their receipts. A message that also asks for
- * other work starts the apps without waiting (`onIndependentOpen`) and returns null, so PI gets the whole message.
- * Anything else, any doubt and any failure before dispatch also returns null, and PI gets the turn as if nothing had been
- * asked.
+ * Chat's one Decision check before PI: opening installed apps on the Windows computer the message came from, and the
+ * other direct PC tools of `pc/action-registry.ts` when they are all the message asks. It asks the same questions as
+ * Voice. A message that is only those is answered by their receipts. A message that also asks for other work starts the
+ * apps without waiting (`onIndependentOpen`) and returns null, so PI gets the whole message. Anything else, any doubt
+ * and any failure before dispatch also returns null, and PI gets the turn as if nothing had been asked.
  */
 export async function runWindowsChatAppOpen(
   request: FastifyRequest,
@@ -4849,15 +4938,22 @@ export async function runWindowsChatAppOpen(
       } else if (onIndependentOpen && opens && classification?.wholeRequest !== true) {
         const opening = startAppOpens(request, opens.targets, messageId, origin, signal);
         if (opening) {
-          failureReason = 'app_opens';
+          failureReason = 'app_opens_selected';
           onIndependentOpen(opening);
         }
         return null;
       } else {
-        if (classification?.target?.choice !== 'pc_app_open' || classification.terminalCommand ||
+        const target = classification?.target;
+        const direct = target !== null && target !== undefined && (target.choice === 'pc_app_open' ||
+          classification?.wholeRequest === true && chatDirectPcTools.has(target.tool.name));
+        if (!direct || classification?.terminalCommand ||
             reflexSkipReason(classification, request, decisionSignal, 'final')) return null;
         actionStartedAt = performance.now();
         action = await executeReflexAction(classification, request, messageId, signal, 'final', { onDispatchStart });
+        // A media key has no reply of its own, so it is given one here: PI must not press a toggle a second time.
+        if (action && !action.reply && target.tool.name === 'pc_media') {
+          action = { ...action, reply: pcAppTerminal('pc_media', action.outcome, action.result).reply };
+        }
       }
     } catch {
       failureReason = 'unexpected_error';

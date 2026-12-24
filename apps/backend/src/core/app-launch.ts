@@ -4,13 +4,14 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { currentConfirmationTurn } from './owner-interactions.js';
-import { ToolFailure } from './tool-registry.js';
+import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const maxTurns = 64;
 
+/** `blocked`: never sent, because an app it had to follow did not open or the turn was stopped first. */
 export type AppLaunchOutcome =
   | { readonly state: 'opened'; readonly receipt: Readonly<Record<string, unknown>> }
-  | { readonly state: 'refused' | 'unknown'; readonly message: string };
+  | { readonly state: 'refused' | 'unknown' | 'blocked'; readonly message: string };
 
 export interface AppLaunch {
   /** Dan's words for the app. */
@@ -70,6 +71,33 @@ export function appLaunchOutcome(
   return { state: 'unknown', message: unknownAppLaunch(app) };
 }
 
+/**
+ * Waits for the receipts of the launches an app has to follow. Returns why it must not be sent, or undefined when it may.
+ * `needsSuccess` false means only the order matters, so an earlier failure does not hold it back.
+ */
+export async function heldAppLaunch(
+  app: string, earlier: readonly (AppLaunch | undefined)[], needsSuccess: boolean, signal: AbortSignal,
+): Promise<AppLaunchOutcome | undefined> {
+  const settled = Promise.all(earlier.map((launch) => launch?.settled));
+  let stop!: () => void;
+  const stopped = new Promise<void>((resolve) => { stop = resolve; });
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    if (!signal.aborted) await Promise.race([settled, stopped]);
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
+  if (signal.aborted) return { state: 'blocked', message: `I did not open ${app}: it was stopped before its turn.` };
+  const outcomes = await settled;
+  const failed = outcomes.findIndex((outcome) => outcome?.state !== 'opened');
+  if (!needsSuccess || failed < 0) return undefined;
+  const before = earlier[failed]?.app ?? 'an earlier app';
+  return {
+    state: 'blocked',
+    message: `I did not open ${app} because ${before} ${outcomes[failed]?.state === 'unknown' ? 'may not have opened' : 'did not open'}.`,
+  };
+}
+
 /** What the turn that does the rest of the message is told. */
 export const appLaunchNote = (apps: readonly string[]): string =>
   `[Opening ${listedApps(apps)} for this message now. Not confirmed yet. ` +
@@ -126,6 +154,7 @@ export function repeatedAppOpen(
     launch.outcome?.state === 'opened' && typeof launch.outcome.receipt.app === 'string' &&
       isSameApp(app, launch.outcome.receipt.app))?.outcome;
   if (!outcome || outcome.state === 'refused') return undefined;
+  if (outcome.state === 'blocked') throw new ToolRefusal(outcome.message);
   if (outcome.state !== 'opened') throw new ToolFailure(outcome.message, { outcomeUnknown: true });
   const held = heldWindowId();
   const windowId = outcome.receipt.windowId;

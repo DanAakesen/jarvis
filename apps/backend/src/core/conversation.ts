@@ -995,7 +995,8 @@ return {
         // From the server's own tool ledger when the engine reports it (the PI gateway always does): whether the round could have changed anything.
         let effectsPossible: boolean | undefined;
         const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible) &&
-          (!independentOpen || independentOpen.launches.every((launch) => launch.outcome?.state === 'refused'));
+          (!independentOpen || independentOpen.launches.every((launch) =>
+            launch.outcome?.state === 'refused' || launch.outcome?.state === 'blocked'));
         // A failure that gave no words. Without the ledger the engine may have done part of it; with it, a retry can be known to be safe.
         // The message is one plain sentence in the owner's language, and it warns only when something may have changed.
         const cutOffCopy = () => failureWords(detectLanguage([text]), !nothingRan());
