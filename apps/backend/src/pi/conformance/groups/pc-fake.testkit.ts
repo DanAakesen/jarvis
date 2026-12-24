@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { changesNoText } from '../../../core/keyboard-actions.js';
 import type { DesktopPcChannel } from '../../../core/desktop-pc.js';
 
 /**
@@ -279,7 +280,8 @@ export class FakePc {
     const document = this.documents.get(this.observedId as string);
     // As the PC app does: line breaks are only taken as one value set into a new document.
     if (/[\r\n]/u.test(String(args.text ?? '')) && !(document && action === 'type')) throw new Refused('not_allowed');
-    if (document && action !== 'click') {
+    // Saving and moving around change no text, so they are not the document's one write.
+    if (document && action !== 'click' && !(action === 'keys' && changesNoText(args.keys as string[]))) {
       if (document.written) throw new Refused('stale');
       document.written = true;
     }

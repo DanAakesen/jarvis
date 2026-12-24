@@ -20,7 +20,7 @@ import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { createDecisionResolver, microsoftDecisionDeployment } from './decision-provider.js';
 import { coreModule } from './index.js';
-import { keySequencesFor } from './keyboard-actions.js';
+import { changesNoText, keySequencesFor } from './keyboard-actions.js';
 import { createJevReflexClassifier, pcAppTerminal, startWindowsVoiceFastPath, type ReflexClassifier } from './reflex.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
 import type { RegisteredTool } from './tool-registry.js';
@@ -2945,6 +2945,159 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         expect(h.pc.typed).toEqual(outcome === 'entered' ? ['Standup'] : []);
       },
     );
+
+    // The key_sequence choices are positions in the backend's list of offered shortcuts.
+    const press = { save: 'keys_4', enter: 'keys_8', backspace: 'keys_11' };
+    const keys = (key: keyof typeof press) => ({ operation: 'keys', key_sequence: press[key] });
+    const clickInDialog = { operation: 'click', target: 'element_0' };
+    const sentToApp = (h: ReturnType<typeof pcHarness>) => h.pc.commands
+      .filter(({ command }) => command === 'uia_act').map(({ arguments: args }) => args.action);
+    /** As Notepad does for an unsaved document: the save keys put another window in front. */
+    const saveOpensDialog = (h: ReturnType<typeof pcHarness>) => {
+      const record = h.pc.commands.push.bind(h.pc.commands);
+      h.pc.commands.push = (...sent) => {
+        if (sent[0]?.arguments.action === 'keys') {
+          queueMicrotask(() => (Reflect.get(h.pc, 'bringToFront') as (app: string) => void).call(h.pc, 'spotify'));
+        }
+        return record(...sent);
+      };
+    };
+    const saveNotClaimed = expect.stringMatching(/cannot verify that anything was saved: a Save As dialog may be open/u);
+
+    it('saves in the same run as the write and leaves the Save As dialog to Dan', async () => {
+      const results: unknown[] = [];
+      const script: Array<Record<string, string>> = [typeIntoEditor, keys('save'), clickInDialog];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct(script),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          results.push((await callTool('pc_act', { goal: `${calendarGoal} and save it` })).body);
+          yield 'Checked.';
+        },
+      });
+      saveOpensDialog(h);
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{
+        outcome: 'ok', result: { status: 'unverified', textEntered: true, result: saveNotClaimed },
+      }]);
+      expect(sentToApp(h)).toEqual(['type', 'keys']);
+      expect(h.pc.typed).toEqual(['Standup']);
+      expect(script).toEqual([clickInDialog]);
+    });
+
+    it('saves on the next call, and still writes nothing more', async () => {
+      const results: unknown[] = [];
+      const script: Array<Record<string, string>> = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct(script),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          const run = async (goal: string, ...steps: Array<Record<string, string>>) => {
+            script.splice(0, script.length, ...steps);
+            results.push((await callTool('pc_act', { goal })).body);
+          };
+          await run(calendarGoal, typeIntoEditor, { operation: 'done' });
+          await run('Save the Notepad document', keys('save'));
+          await run('Press Enter in Notepad', keys('enter'));
+          await run('Press Backspace in Notepad', keys('backspace'));
+          await run(calendarGoal, typeIntoEditor);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      const written = { outcome: 'refused', result: { refused: expect.stringMatching(/first text is already/u) } };
+      expect(results).toMatchObject([
+        { outcome: 'ok' }, { outcome: 'ok', result: { result: saveNotClaimed, textEntered: false } },
+        written, written, written,
+      ]);
+      expect(sentToApp(h)).toEqual(['type', 'keys']);
+      expect(h.pc.typed).toEqual(['Standup']);
+    });
+
+    it('saves a spoken new document when asked, and only in that window', async () => {
+      const script: Array<Record<string, string>> = [];
+      const replies: Array<Record<string, unknown>> = [];
+      let turn = 1;
+      let openByName = false;
+      const h = pcHarness({ pcActPlanner: scriptedPcAct(script) });
+      await showRestoredNotepad(h);
+      const executor = createVoiceToolExecutor({
+        ...liveHost(h, []),
+        piTurns: createPiVoiceTurns({
+          agent: {
+            async *stream(input) {
+              const call = async (name: string, payload: Record<string, unknown>) => {
+                replies.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
+                  method: 'POST', url: `/tools/${name}`, payload,
+                  headers: {
+                    authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                    'x-jarvis-pi': 'turn', 'x-jarvis-message-id': String(4710 + turn),
+                  },
+                }))).json());
+              };
+              const run = async (goal: string, ...steps: Array<Record<string, string>>) => {
+                script.splice(0, script.length, ...steps);
+                await call('pc_act', { goal });
+              };
+              if (turn === 1) {
+                await call('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+                await run(calendarGoal, typeIntoEditor, { operation: 'done' });
+              } else if (turn === 3) {
+                await run('Press Enter in Notepad', keys('enter'));
+                await run(calendarGoal, typeIntoEditor);
+              } else {
+                if (openByName) await call('pc_open', { target: 'window', value: 'Untitled - Notepad' });
+                await run('Save the Notepad document', keys('save'), clickInDialog);
+              }
+              yield 'Checked.';
+            },
+          },
+          signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+        }),
+      });
+      const say = async (text: string) => {
+        const id = String(4710 + turn);
+        h.messages.push({ id, sessionId: '101', role: 'dan', text, model: null, at: new Date() });
+        replies.splice(0);
+        await executor.execute({
+          request: {
+            tool: VOICE_TOOL_ASK_JARVIS, callId: `call-${turn}`, turnId: `turn-${turn}`, text, messageId: id,
+            sessionId: '101', carPlay: false, typed: false,
+            windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+          },
+          signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+        });
+        turn += 1;
+        return [...replies];
+      };
+
+      await say('Write my calendar in a new blank tab in Notepad');
+      expect(await say('Save it')).toMatchObject([
+        { outcome: 'ok', result: { status: 'unverified', result: saveNotClaimed } },
+      ]);
+      expect(await say('Add the dentist')).toMatchObject([{ outcome: 'refused' }, { outcome: 'refused' }]);
+      // Dan has another window in front, then PI reaches for a Notepad window by name.
+      await h.app.workspaceCommands.desktopPc.request('open_app', { app: 'Spotify' }, new AbortController().signal);
+      expect(await say('Save it')).toMatchObject([{ outcome: 'refused' }]);
+      openByName = true;
+      expect(await say('Save it')).toMatchObject([{ outcome: 'ok' }, { outcome: 'refused' }]);
+
+      expect(sentToApp(h)).toEqual(['type', 'keys']);
+      expect(h.pc.typed).toEqual(['Standup']);
+    });
+
+    it.each([
+      [true, [['Ctrl+S'], ['Ctrl+Shift+S'], ['Ctrl+A', 'Ctrl+C'], ['Escape'], ['Shift+ArrowDown']]],
+      [false, [['Enter'], ['Ctrl+V'], ['Ctrl+X'], ['Ctrl+Z'], ['Backspace'], ['Delete'], ['Alt+S'], ['s'], ['Ctrl+A', 'Delete']]],
+    ])('counts keys as changing no text as the PC app does: %s', (expected, sequences) => {
+      expect(sequences.map(changesNoText)).toEqual(sequences.map(() => expected));
+    });
 
     it('leaves an app Decision cannot name to PI, which can still open it on the same computer', async () => {
       let receipt: Record<string, unknown> | undefined;

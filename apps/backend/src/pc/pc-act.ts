@@ -17,6 +17,7 @@ import {
   commonShortcutsFor,
   isIrreversibleKeySequence,
   isSafeKeySequence,
+  isSaveKeySequence,
   keySequenceChoiceOptions,
   keySequenceFromChoice,
   keySequencesFor,
@@ -145,6 +146,8 @@ export interface PcActOptions {
   readonly visionDeployment?: string;
   readonly confirmOverwrites?: boolean;
   readonly newDocument?: boolean;
+  /** The target is a document Jarvis made, so saving it opens Save As, which is Dan's to answer. */
+  readonly stopAfterSave?: boolean;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -924,6 +927,16 @@ export async function runPcAct(
         maySend ||= textEntered;
       }
       logStep(options.onStep, step, operation, 'completed');
+      if (options.stopAfterSave && operation === 'keys' && isSaveKeySequence(decision.keys!)) {
+        return {
+          status: 'unverified',
+          steps: step,
+          textEntered,
+          submission: 'unverified',
+          result: (textEntered ? 'Jarvis typed the text and pressed save. ' : 'Jarvis pressed save. ') +
+            'It cannot verify that anything was saved: a Save As dialog may be open, and Jarvis left it for Dan.',
+        };
+      }
       previousActions.push(operation === 'type' || operation === 'type_focused'
         ? 'entered the user-provided text'
         : operation === 'keys'

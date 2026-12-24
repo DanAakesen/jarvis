@@ -22,6 +22,7 @@ import { windowsTurn, windowsUnboundTurn } from '../core/windows-origin.js';
 import { listReadout } from '../core/list-readout.js';
 import type { BackendModule } from '../modules.js';
 import {
+  changesNoText,
   isIrreversibleKeySequence,
   isSafeKeySequence,
   type KeySequence,
@@ -1060,7 +1061,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const openedApp = held && 'apps' in held && !held.carried ? held.apps?.[0] : undefined;
           let guarded = guardedPcActBridge(pc, request.log, held, held?.carried ? carriedWindowMoved
             : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved);
-          const inBlankDocument = held?.windowId !== undefined && !held.carried && blankDocuments.has(held.windowId);
+          // Also true for a follow-up carried back to that document, which may save it but never write to it.
+          const ownDocument = held?.windowId !== undefined && blankDocuments.has(held.windowId);
+          const inBlankDocument = ownDocument && !held!.carried;
           const writing = inBlankDocument
             ? documents.find((entry) => isSameApp(blankDocuments.get(held!.windowId!)!, entry.app)) : undefined;
           // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
@@ -1183,7 +1186,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                   !['scroll_up', 'scroll_down', 'wait'].includes(decision.operation) &&
                   !(decision.operation === 'done' && guarded.sent())) {
                 if (switched) throw switched;
-                const types = ['type', 'type_focused', 'keys'].includes(decision.operation);
+                const types = ['type', 'type_focused', 'keys'].includes(decision.operation) &&
+                  !(ownDocument && decision.operation === 'keys' && decision.keys && changesNoText(decision.keys));
                 // The PC would refuse it, and that must not read as if the first write never happened.
                 if (types && writing?.text) throw new ToolRefusal(writtenDocument[writing.text]);
                 const own = inBlankDocument
@@ -1210,6 +1214,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
               visionDeployment: settings.roles.vision.model,
               ...(inBlankDocument ? { newDocument: true } : {}),
+              ...(ownDocument ? { stopAfterSave: true } : {}),
               ...(options.runRequested ? { runRequested: options.runRequested } : {}),
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
