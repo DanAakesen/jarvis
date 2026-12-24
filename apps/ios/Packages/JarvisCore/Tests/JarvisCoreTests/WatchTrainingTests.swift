@@ -128,6 +128,17 @@ final class WatchTrainingTests: XCTestCase {
         XCTAssertEqual(JarvisHealthLogic.workoutKind(row: rows[0]), .other)
     }
 
+    func testWatchReadsReachADayBeyondThePeriodWithinTheQueryLimit() throws {
+        // A Monday log linked to a Sunday watch run counts on Monday, so that Sunday row must be read.
+        func reads(_ start: String, _ end: String) throws -> [[String]] {
+            try XCTUnwrap(JarvisHealthPeriod(startDate: start, endDate: end))
+                .linkedWorkoutReads.map { [$0.startDate, $0.endDate] }
+        }
+        XCTAssertEqual(try reads("2026-03-09", "2026-03-15"), [["2026-03-08", "2026-03-16"]])
+        XCTAssertEqual(try reads("2025-03-09", "2026-03-10"),
+                       [["2025-03-08", "2026-03-09"], ["2026-03-10", "2026-03-11"]])
+    }
+
     func testLastWeeksSessionStaysInTheListButNotInThisWeeksCounts() async throws {
         let entries = try await read(saved: [log("m1", hoursAgo: 100)])
         XCTAssertEqual(counts(entries), [0, 0])

@@ -41,6 +41,22 @@ public struct JarvisHealthPeriod: Equatable, Sendable {
         return days + 1
     }
 
+    /// Watch reads for the sessions of this period, a day wider on each side: a linked or time-matched watch workout
+    /// counts on its log's day. Split so no read spans more than the query's 366 days.
+    public var linkedWorkoutReads: [JarvisHealthPeriod] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        func day(_ value: String, adding days: Int) -> String? {
+            Self.parseDate(value)
+                .flatMap { calendar.date(byAdding: .day, value: days, to: $0) }
+                .map { Self.dateString($0, calendar: calendar) }
+        }
+        guard let start = day(startDate, adding: -1), let end = day(endDate, adding: 1),
+              let last = day(start, adding: 366), let next = day(last, adding: 1) else { return [self] }
+        let ranges = end <= last ? [(start, end)] : [(start, last), (next, end)]
+        return ranges.compactMap { JarvisHealthPeriod(startDate: $0.0, endDate: $0.1) }
+    }
+
     public static func make(
         _ preset: JarvisHealthPeriodPreset,
         now: Date = Date(),

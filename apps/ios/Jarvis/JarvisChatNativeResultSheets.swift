@@ -860,8 +860,7 @@ struct JarvisChatTrainingResultSheet: View {
             return
         }
         do {
-            let query = try JarvisHealthQuery(source: .workouts, period: period, limit: 500)
-            async let workoutsTask = healthClient.queryAll(query)
+            async let workoutsTask = Self.watchRows(period.linkedWorkoutReads, client: healthClient)
             // Logs from just before the range claim their linked workout inside it; the date filter then drops both.
             let logsFrom = boundsStart.addingTimeInterval(-JarvisCombinedGymLogStore.linkReach)
             async let manualTask: [JarvisGymLogEntry]? = try? await JarvisManualWorkoutSource(client: healthClient).entries(since: logsFrom)
@@ -874,7 +873,7 @@ struct JarvisChatTrainingResultSheet: View {
             let capabilities = await capabilitiesTask
             guard !Task.isCancelled else { return }
 
-            let mergedRows = Self.mergeManualWorkouts(manual, into: workouts.items)
+            let mergedRows = Self.mergeManualWorkouts(manual, into: workouts)
             let sessions = JarvisHealthSeries.sessions(mergedRows, language: language)
             let supportsSamples = capabilities?.availableSources.contains(JarvisHealthSource.heartRate.rawValue) == true
             loadState = .loaded(sessions: sessions, targets: targets, supportsSamples: supportsSamples)
@@ -898,6 +897,17 @@ struct JarvisChatTrainingResultSheet: View {
         } catch {
             actionError = error.localizedDescription
         }
+    }
+
+    private static func watchRows(
+        _ periods: [JarvisHealthPeriod],
+        client: JarvisHealthClient
+    ) async throws -> [[String: JSONValue]] {
+        var rows: [[String: JSONValue]] = []
+        for period in periods {
+            rows += try await client.queryAll(JarvisHealthQuery(source: .workouts, period: period, limit: 500)).items
+        }
+        return rows
     }
 
     private static func mergeManualWorkouts(
