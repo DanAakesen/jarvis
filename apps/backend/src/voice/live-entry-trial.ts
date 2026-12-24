@@ -447,13 +447,14 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     const view = context.acceptRequest();
     // When History already takes these words in a message of Dan's, that message is the request: never a second copy.
     const span = wordsIn(epoch).window(delegationId);
-    const claimed = span && replies.claim(epoch, span.from, span.at);
+    const claimed = span && replies.claim(epoch, span.from, span.until);
     const pending = (async (): Promise<SpokenRequest> => {
       const held = await claimed?.stored;
       if (claimed && held !== undefined) {
         context.signal.throwIfAborted();
         context.anchorRequest(held, view);
-        savedWords.set(held, claimed.text);
+        // Saved apart before the sentence was whole, the message holds only a part of the request: quote the request.
+        savedWords.set(held, claimed.text.includes(text) ? claimed.text : text);
         return { text, messageId: held };
       }
       await writes;
@@ -507,7 +508,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       let words: SpokenRequest;
       if (stored) words = await stored;
       else {
-        const heard = wordsIn(call.epoch).read(delegationId);
+        const heard = wordsIn(call.epoch).read(delegationId, call.tool === VOICE_TOOL_ASK_JARVIS);
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated' || heard.status === 'taken') return { kind: heard.status };
         words = await storeSpoken(call.epoch, delegationId, heard.text);

@@ -15,12 +15,13 @@
  * Messages are handed over in the order they started, so speech that began over Dan's follows his. Words of his that arrive after the
  * call ended, before Foundry's `session.closed`, are still taken: a sentence he was saying at the end waits for them.
  *
- * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at the handoff and
- * gives back the message that holds those fragments, even when it was saved before the tool call came and holds more than them, so
+ * A request Dan delegated is the words G1 attributes to it (`live-spoken-words.ts`). `claim` ends his message at the end of those
+ * words and gives back the message that holds them, even when it was saved before the tool call came and holds more than them, so
  * the request is in History once. It goes by place on the timeline, never by text: the same words said twice stay two messages. A
- * message is one request's only. A word he adds after a handoff is its own message, whether or not the request was saved yet. Where
- * the request's words begin cuts his open message only between two sentences (the transcriber ended one and began the next): G1 may
- * start them where Jarvis's speech ended, and speech over him must not split his sentence in History.
+ * message is one request's only. A word he adds after a handoff is its own message, whether or not the request was saved yet, unless
+ * his unended sentence carries on into it: then neither that handoff nor speech of Jarvis's cuts it. An earlier handoff that asked
+ * something always does. Where the request's words begin cuts his open message only between two sentences (the transcriber ended
+ * one and began the next): G1 may start them where Jarvis's speech ended, and speech over him must not split his sentence in History.
  *
  * Nothing links speech to a PI answer, so a message counts as that answer said aloud only when all of it repeats the answer word for
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
@@ -28,7 +29,9 @@
  * paraphrase, or speech joined to something else, is handed over as ordinary speech: a second copy is visible, a dropped camera
  * description is not.
  */
-import { readLiveFragment, type LiveFragment } from './live-spoken-words.js';
+import {
+  BEGINS_SENTENCE, ENDS_SENTENCE, createLiveViewReports, liveSentenceStart, readLiveFragment, type LiveFragment,
+} from './live-spoken-words.js';
 import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
 
 export const LIVE_SPEECH_QUIET_MS = 3_000;
@@ -43,10 +46,6 @@ const REPEAT_WORDS = 3;
 const DAN_FRAGMENTS_KEPT = 32;
 const JARVIS_FRAGMENTS_KEPT = 256;
 const HEARD_KEPT = 8;
-
-// The transcriber's own marks of where one sentence of Dan's ends and another begins.
-const ENDS_SENTENCE = /[.!?…]["'”’»)\]]*\s*$/u;
-const BEGINS_SENTENCE = /^[\s"'“‘«(-]*\p{Lu}/u;
 
 // Lower case words between single spaces, with a space at each end so a match starts and ends on a whole word.
 const wordsOf = (text: string) => ` ${text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
@@ -69,7 +68,7 @@ export interface LiveSpokenReplies {
   flush(): void;
   /**
    * A delegated request is Dan's words that start in [from, at): his message ends at `at`, still holding what he said before them
-   * since the handoff before.
+   * since the handoff before. Nothing inside them parts them.
    * Returns the latest unclaimed message of his holding any of them, with `stored` resolving undefined when it could not be stored,
    * or nothing when there is none.
    */
@@ -96,11 +95,14 @@ export function createLiveSpokenReplies(options: {
   let danStart = -1;
   // The message Dan is saying now, and when its latest fragment arrived.
   let dan: LiveFragment[] = [];
+  // Jarvis spoke inside his unended sentence: what he says next decides whether the message goes on.
+  let interrupted = false;
   let heardAt = 0;
   let cancelHeard: (() => void) | undefined;
   const heard: Array<{ readonly text: string; readonly said: readonly LiveFragment[]; claimed?: boolean; stored?: Promise<string | undefined> }> = [];
-  // Where on the timeline Dan's latest handoffs to the backend were made, in order.
-  const handoffs: number[] = [];
+  // Where on the timeline Dan's latest handoffs to the backend were made and by which delegation, in order.
+  const handoffs: Array<{ readonly at: number; readonly by: string }> = [];
+  const reports = createLiveViewReports();
   // Messages that have ended, waiting until nothing that started before them is still being said.
   const held: Array<{ readonly start: number; readonly write: () => void }> = [];
   let ended = false;
@@ -116,7 +118,10 @@ export function createLiveSpokenReplies(options: {
     const said = dan.filter(fragment => fragment.start < before);
     if (!said.length) return;
     dan = dan.filter(fragment => fragment.start >= before);
-    if (!dan.length) cancelHeard?.();
+    if (!dan.length) {
+      cancelHeard?.();
+      interrupted = false;
+    }
     const text = said.map(fragment => fragment.text).join('').trim();
     if (!text) return;
     const message: (typeof heard)[number] = { text, said };
@@ -140,18 +145,41 @@ export function createLiveSpokenReplies(options: {
     return stretches.filter(({ start, end }) => dan.every(word => word.end <= start || word.start >= end)).map(stretch => stretch.start);
   };
 
+  // His sentence carries across `at`, so nothing there parts it. A handoff that asked something and was followed by another
+  // always parts his words; a report of the shared view asks nothing.
+  const carriesPast = (at: number): boolean => {
+    const index = handoffs.findIndex(handoff => handoff.at === at);
+    if (index >= 0 && index < handoffs.length - 1 && !reports.only(handoffs[index]!.by)) return false;
+    const [next] = dan.filter(fragment => fragment.text.trim() && fragment.start >= at).sort((left, right) => left.start - right.start);
+    return !!next && !!liveSentenceStart(dan.filter(fragment => fragment.start < at), next);
+  };
+
+  const cutUnlessCarried = (at: number): void => {
+    if (!carriesPast(at)) cutDan(at);
+  };
+
   // Each handoff ends the words before it, also words transcribed only after it or after a later one, and so does speech of Jarvis's
   // alone. Cutting at the latest one too keeps a request's words apart from the next when they are saved before that next handoff
   // is known.
+  const cutEarlier = (parts: (at: number) => boolean): void => {
+    for (const at of [...handoffs.map(handoff => handoff.at), ...spokeAlone()].sort((left, right) => left - right)) {
+      if (parts(at)) cutUnlessCarried(at);
+    }
+  };
+
   const closeDan = (before = Infinity): void => {
-    for (const at of [...handoffs, ...spokeAlone()].sort((left, right) => left - right)) if (at < before) cutDan(at);
-    cutDan(before);
+    cutEarlier(at => at < before);
+    cutUnlessCarried(before);
   };
 
   const hear = (fragment: LiveFragment): void => {
     const last = dan.at(-1);
     const length = dan.reduce((total, said) => total + said.text.length, 0);
     if (last && (fragment.start - last.end >= LIVE_HEARD_QUIET_MS || length + fragment.text.length > LIVE_SPEECH_MAX_CHARACTERS)) closeDan();
+    if (interrupted && fragment.text.trim()) {
+      if (!liveSentenceStart(dan, fragment)) closeDan();
+      interrupted = false;
+    }
     if (!dan.length && !fragment.text.trim()) return;
     dan.push(fragment);
     heardAt = options.clock.now();
@@ -184,7 +212,13 @@ export function createLiveSpokenReplies(options: {
     if (!text) return;
     const start = parts[0]!.start;
     const alone = spokeAlone().filter(at => at <= parts.at(-1)!.start).at(-1);
-    if (alone !== undefined) closeDan(alone);
+    if (alone !== undefined) {
+      // He may still be in the middle of his sentence: what he says next decides.
+      if (liveSentenceStart(dan) && dan.every(fragment => fragment.start < alone) && options.clock.now() - heardAt < LIVE_SPEECH_QUIET_MS) {
+        cutEarlier(at => at < alone);
+        interrupted = dan.length > 0;
+      } else closeDan(alone);
+    }
     const voices = repeatOf(text, start, since);
     held.push({ start, write: () => { options.emit({ text, ...(voices ? { voices } : {}) }); } });
   };
@@ -217,14 +251,15 @@ export function createLiveSpokenReplies(options: {
 
   return {
     observe: event => {
+      reports.observe(event);
       if (event.type === 'session.delegation.created') {
         const at = event.offset_ms;
-        if (typeof at === 'number' && !handoffs.includes(at)) {
-          handoffs.push(at);
-          handoffs.sort((left, right) => left - right);
+        if (typeof at === 'number' && !handoffs.some(handoff => handoff.at === at)) {
+          handoffs.push({ at, by: String((event.delegation as { id?: unknown } | undefined)?.id ?? '') });
+          handoffs.sort((left, right) => left.at - right.at);
           if (handoffs.length > HEARD_KEPT) handoffs.shift();
           // Each handoff keeps its own words, so two late tool calls never need the same message.
-          closeDan(handoffs.at(-2) ?? -1);
+          closeDan(handoffs.at(-2)?.at ?? -1);
           release();
         }
         // Speech Dan has since talked over goes before his request; speech that began after his words stays open.
@@ -288,7 +323,9 @@ export function createLiveSpokenReplies(options: {
       const words = dan.filter(fragment => fragment.text.trim()).sort((left, right) => left.start - right.start);
       const next = words.findIndex(fragment => fragment.start >= from);
       if (next > 0 && ENDS_SENTENCE.test(words[next - 1]!.text) && BEGINS_SENTENCE.test(words[next]!.text)) closeDan(from);
-      closeDan(at);
+      else cutEarlier(point => point <= from);
+      // The request's own words stay one message: `at` is its last boundary, and nothing inside them parts them.
+      cutDan(at);
       const request = [...heard].reverse().find(message => !message.claimed && message.said.some(word => word.start >= from && word.start < at));
       if (request) request.claimed = true;
       release(request?.said[0]!.start ?? at);
