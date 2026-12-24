@@ -437,6 +437,8 @@ function mapsOnServer(): Domain {
 /** Ids, hashes and clock readings differ between worlds; what Dan asked for must not. */
 const normalize = (value: unknown): unknown => JSON.parse(JSON.stringify(value ?? null, (_key, entry: unknown) => entry instanceof Map ? [...entry] : typeof entry === 'bigint' ? String(entry) : entry)
   .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?\.\d+Z/gu, '<time>')
+  // Capture lines and reminders also carry the wall clock, and the surfaces run in different minutes.
+  .replace(/(Dan, \d{1,2} \p{L}{3,4} |"localTime":")\d{2}:\d{2}/gu, '$1<clock>')
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu, '<uuid>')
   .replace(/\b[0-9a-f]{40}([0-9a-f]{24})?\b/gu, '<hash>')
   .replace(/\b(?=\d*[a-f])[0-9a-f]{8}\b/gu, '<id>')
