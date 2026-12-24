@@ -79,7 +79,7 @@ import { whenAborted } from './tool-policy.js';
  *     use of `thinking.append`, Microsoft Learn does not, and a `session.commentary.append` of the answer alone was silent in Dan's
  *     Live 1.2 calls. The text is JSON-quoted, so it cannot close its quotes and read as instruction. Nothing here runs it, but the
  *     model may delegate on reading it, and words Dan said earlier that nothing acted on would fall to that delegation: the join
- *     refuses it unless he has said more since (`live-spoken-words.ts`, `onlyTypedAnswer`). If Live ignores or paraphrases
+ *     takes nothing said before the append and refuses a delegation with no words since (`live-spoken-words.ts`). If Live ignores or paraphrases
  *     it, the answer is in Chat either way. A paraphrase the transcript carries is stored as ordinary model speech (a second message;
  *     only a word-for-word repeat is recognised, `live-spoken-replies.ts`). The host never claims speech. What it can know is
  *     recorded from arrival order only (no clock, no timeline): each handoff transition (`onOutcome`), and, once Foundry

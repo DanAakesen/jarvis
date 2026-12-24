@@ -7088,6 +7088,32 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(service.received(service.sessionIds()[1]!).filter(frame => frame.type === 'session.thinking.append')).toEqual([]);
   });
 
+  it.each([
+    ['Okay.', 'on time'], ['Stop.', 'on time'], ['Okay.', 'late'], ['Stop.', 'late'], [undefined, 'late'],
+  ] as const)('gives a delegation after a typed hand-off only %j, never the older unanswered words whose transcript came %s', async (said, transcript) => {
+    const { service, provider, device, sessionId, commentary } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const old = () => live.dan('Delete the old file.', 1_000);
+    if (transcript === 'on time') old();
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next?');
+    await until(() => provider.runs.length === 1, 'the typed turn');
+    provider.runs[0]!.finish('Your next meeting is at ten.');
+    await until(() => commentary().length === 1, 'the answer written to Foundry');
+    service.emit(sessionId, { type: 'session.thinking.appended', client_event_id: commentary()[0]!.event_id, start_ms: 5_000, end_ms: 5_000 });
+    if (transcript === 'late') old();
+    if (said) live.dan(said, 5_200);
+    live.handoff(1, 6_000);
+    live.toolCall(1);
+    if (said) {
+      await until(() => provider.runs.length === 2, 'the new words');
+      expect(provider.runs[1]!.text).toBe(said);
+    } else {
+      await until(() => JSON.stringify(service.received(sessionId)).includes('typed_answer_only'), 'the refusal handed back to the model');
+      expect(provider.runs).toHaveLength(1);
+    }
+  });
+
   it('takes nothing from before a reconnect, whose new session counts its timeline from zero', async () => {
     const call = await startTrialCall();
     const { service, provider, device, sessionId } = call;
@@ -9411,6 +9437,23 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     delegate('spoken', 6_000);
     expect(words.onlyTypedAnswer('spoken')).toBe(false);
     expect(words.onlyTypedAnswer('unknown')).toBe(false);
+  });
+
+  it.each([
+    ['keeps whole a sentence he was still saying as the answer landed', ['Do not', 4_200], ['delete it.', 5_200], 5_000, 'Do not delete it.'],
+    ['drops finished words said just before the answer landed', ['Delete it.', 4_200], ['Stop.', 5_200], 5_000, 'Stop.'],
+    ['drops older words when the hand-off is never acknowledged', ['Delete it.', 1_000], ['Stop.', 5_200], undefined, 'Stop.'],
+  ] as const)('%s', (_name, before, after, placed, asked) => {
+    const words = createLiveSpokenWords();
+    const say = ([delta, start_ms]: readonly [string, number]) =>
+      words.observe({ type: 'session.input_transcript.delta', delta: ` ${delta}`, start_ms, end_ms: start_ms + 500 });
+    say(before);
+    words.typedAnswerHandedOff('e1');
+    if (placed !== undefined) words.observe({ type: 'session.thinking.appended', client_event_id: 'e1', start_ms: placed, end_ms: placed });
+    say(after);
+    words.observe({ type: 'session.delegation.created', offset_ms: 6_000, delegation: { id: 'd1' } });
+    expect(words.onlyTypedAnswer('d1')).toBe(false);
+    expect(words.read('d1')).toEqual({ status: 'words', text: asked });
   });
 
   describe('when Jarvis starts to speak inside Dan\'s sentence', () => {
