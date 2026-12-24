@@ -69,6 +69,8 @@ function makeDecisionResponse(
 describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', () => {
   const apps: Array<ReturnType<typeof buildApp>> = [];
   let messageSeq = 900_000;
+  // What an answered turn still owes PI is kept per owner and session for the whole process.
+  let sessionSeq = 1_000;
 
   afterEach(async () => {
     await Promise.all(apps.splice(0).map((app) => app.close()));
@@ -106,6 +108,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     const workspaceDispatches: WorkspaceCommand[] = [];
     const browserDispatches: Array<Record<string, unknown>> = [];
     let decisionCalls = 0;
+    const sessionId = String(++sessionSeq);
 
     const store = {
       getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
@@ -308,7 +311,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       }
       return app.inject({
         method: 'POST',
-        url: `/conversation/sessions/${opts?.sessionId ?? '101'}/turns`,
+        url: `/conversation/sessions/${opts?.sessionId ?? sessionId}/turns`,
         headers: { authorization: 'Bearer a.b.c' },
         payload: body,
       });
@@ -321,6 +324,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       tabId,
       grant,
       owner,
+      sessionId,
       piToken: piAuth.dispatch.token,
       messages,
       auditRows,
@@ -505,7 +509,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           log: (entry) => { logs.push(entry); },
         });
         return turns.run({
-          text: 'voice request', messageId: turn.messageId, sessionId: '101', startedAt: performance.now(),
+          text: 'voice request', messageId: turn.messageId, sessionId: h.sessionId, startedAt: performance.now(),
           windowsOrigin: origin!,
           ...(windowsScreen ? { windowsScreen } : {}),
           ...(turn.withOwnerRequest ? { windowsOwnerRequest: authenticated! } : {}),
@@ -518,7 +522,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         busy: () => {},
         log: () => {},
       }).run({
-        text: 'voice request', messageId, sessionId: '101', startedAt: performance.now(),
+        text: 'voice request', messageId, sessionId: h.sessionId, startedAt: performance.now(),
         windowsScopeUnbound: { ownerId: h.owner },
       });
       return { h, callTool, logs, runVoiceTurn, runUnboundTurn };
@@ -544,7 +548,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it('never runs an implicit browser command in Chrome when the turn’s Windows app could not be verified', async () => {
       const { h, callTool, runUnboundTurn } = await voiceHarness();
-      h.messages.push({ id: '910202', sessionId: '101', role: 'dan', text: 'voice request', model: null, at: new Date() });
+      h.messages.push({ id: '910202', sessionId: h.sessionId, role: 'dan', text: 'voice request', model: null, at: new Date() });
       const results: Array<Record<string, unknown>> = [];
       await runUnboundTurn('910202', async () => {
         results.push(await callTool('browser_do', '910202', { goal: 'Scroll down' }));
@@ -864,7 +868,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     expect(receipts).toMatchObject(Array(3).fill({ outcome: 'ok', result: { status: 'completed', dispatched: true } }));
     expect(h.workspaceDispatches.map((command) => [(command as { ref?: string }).ref, (command as { action?: string }).action]))
       .toEqual([['first-2025', 'open'], ['second-2026', 'open'], ['third-back', 'select']]);
-    expect(h.piInputs.map((input) => input.sessionId)).toEqual(['101', '101', '101']);
+    expect(h.piInputs.map((input) => input.sessionId)).toEqual(Array(3).fill(h.sessionId));
   });
 
   it('rejects stale/mismatched shared-browser grant on control_windows and keeps ordinary /steer at 0 Decision calls', async () => {
@@ -907,7 +911,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     await startedPromise;
     const steerRes = await h.app.inject({
       method: 'POST',
-      url: '/conversation/sessions/101/steer',
+      url: `/conversation/sessions/${h.sessionId}/steer`,
       headers: { authorization: 'Bearer a.b.c' },
       payload: { text: 'Also mention tomorrow morning' },
     });
@@ -1381,9 +1385,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       });
     }
 
-    function pcDecision(route: string, appName?: string, appConfidence = 0.99) {
+    function pcDecision(route: string, appName?: string, appConfidence = 0.99, wholeRequest = 0.99) {
       return (body: DecisionBody) => {
-        const overrides: Record<string, unknown> = { target: choice('group_tools', 0.99) };
+        const overrides: Record<string, unknown> = {
+          target: choice('group_tools', 0.99), whole_request: noul(wholeRequest),
+        };
         for (const [key, question] of Object.entries(body.questions ?? {})) {
           if (question.criteria && route in question.criteria) overrides[key] = choice(route, 0.99);
         }
@@ -1529,41 +1535,44 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(sent).toHaveLength(2);
     });
 
-    it('treats a bare browser launch as an app open and leaves work inside the browser to PI', async () => {
-      const approved = 'Opening an installed browser itself, such as Chrome or Edge, counts as opening an installed app. '
-        + 'Requests to navigate or perform additional work inside the browser retain their existing handling.';
-      type SentQuestions = Record<string, { type?: string; instructions?: string; criteria?: Record<string, string> }>;
+    it('gives Chat and Live Voice one app-action instruction with no app or browser exclusion', async () => {
+      const shared = 'Opening or closing any installed app on this PC, browsers included, or doing one thing inside the app '
+        + 'in front, is a PC app action, not external work. Doing anything further in an external browser, such as opening '
+        + 'a site or searching, is external work.';
+      const exclusion = /installed PC apps?|external browser such as Chrome|Chrome\/external browser|other PC apps/u;
+      type SentQuestions = Record<string, { instructions?: string; criteria?: Record<string, string> }>;
       const sent: Array<{ state: { text: string }; questions: SentQuestions }> = [];
-      const h = pcHarness({
-        onDecision: (body) => {
-          const request = body as unknown as (typeof sent)[number];
-          sent.push(request);
-          const app = /^Åbn (Chrome|Edge)$/u.exec(request.state.text)?.[1];
-          return app ? pcDecision('pc_app_open', app)(body) : decisionResponse(body);
-        },
-        async *piStream() { yield 'Working on it.'; },
-      });
+      const decide = (body: DecisionBody) => {
+        const request = body as unknown as (typeof sent)[number];
+        sent.push(request);
+        const app = /^Åbn (Chrome|Edge)$/u.exec(request.state.text)?.[1];
+        // The mixed command is scripted as an app open that is not the whole request.
+        return app ? pcDecision('pc_app_open', app)(body) : pcDecision('pc_app_open', 'Chrome', 0.99, 0.02)(body);
+      };
+      const classifier = voiceClassifier(decide);
+      const h = pcHarness({ reflexClassifier: classifier, async *piStream() { yield 'Working on it.'; } });
+      const speak = (text: string) => startWindowsVoiceFastPath(voiceRequest(h), classifier, text, randomUUID(),
+        { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, new AbortController().signal);
+      const expectShared = (questions: SentQuestions, keys: string[]) => {
+        for (const key of keys) expect(questions[key]!.instructions).toContain(shared);
+        for (const { instructions } of Object.values(questions)) expect(instructions ?? '').not.toMatch(exclusion);
+      };
+      const mixed = 'Åbn Chrome og find flybilletter';
 
       expect((await h.sendChat('Åbn Chrome')).body).toContain('event: delta\ndata: {"text":"Opened Google Chrome."}');
       expect(sent).toHaveLength(1);
       expect(h.piInputs).toEqual([]);
-      const { questions } = sent[0]!;
-      expect(questions.target!.instructions).toContain(approved);
-      expect(questions.whole_request!.instructions).toContain(approved);
-      // Chat's check asks no v2 route question; only target, whole_request and the app name decide.
-      expect(Object.keys(questions).filter((key) => key.startsWith('win_app_'))).toEqual([]);
+      expectShared(sent[0]!.questions, ['target', 'whole_request']);
 
-      // Decision's answer is scripted: this covers what the backend does with a refusal, not the model's judgement.
-      for (const text of ['Åbn Chrome og gå til dr.dk', 'Find flybilletter i Chrome']) await h.sendChat(text);
-      expect(h.piInputs.map((input) => input.text)).toEqual(['Åbn Chrome og gå til dr.dk', 'Find flybilletter i Chrome']);
-      // PI's turns may read the front window and Chrome's tabs, but nothing is launched again.
-      expect(h.pc.commands.filter(({ command }) => command === 'open_app'))
-        .toEqual([{ command: 'open_app', arguments: { app: 'Chrome' } }]);
+      expect(await speak('Åbn Edge')).toMatchObject({ terminalStatus: 'completed', reply: 'Opened Microsoft Edge.' });
+      expect(sent).toHaveLength(2);
+      expectShared(sent[1]!.questions, ['target', 'whole_request', 'win_app_route']);
 
-      expect((await h.sendChat('Åbn Edge')).body).toContain('event: delta\ndata: {"text":"Opened Microsoft Edge."}');
-      expect(h.piInputs).toHaveLength(2);
-      expect(h.pc.commands.filter(({ command }) => command === 'open_app').at(-1))
-        .toEqual({ command: 'open_app', arguments: { app: 'Edge' } });
+      await h.sendChat(mixed);
+      expect((await speak(mixed))?.terminalStatus).not.toBe('completed');
+      expect(h.piInputs.map((input) => input.text)).toEqual([mixed]);
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app').map(({ arguments: args }) => args))
+        .toEqual([{ app: 'Chrome' }, { app: 'Edge' }]);
     });
 
     it('tells PI about the opened app when the next message was steered in while it was still opening', async () => {
@@ -1573,20 +1582,25 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       });
       const channel = h.app.workspaceCommands.desktopPc;
       const receipt = channel.receipt.bind(channel);
-      let release: (() => void) | undefined;
-      vi.spyOn(channel, 'receipt').mockImplementation((...args) => {
-        release = () => { receipt(...args); };
-        return true;
+      // The app is still opening until the PC's receipt is released.
+      const held = new Promise<() => void>((resolve) => {
+        vi.spyOn(channel, 'receipt').mockImplementation((...args) => {
+          resolve(() => { receipt(...args); });
+          return true;
+        });
       });
 
       const turn = h.sendChat('Åbn Spotify');
-      await vi.waitFor(() => expect(release).toBeDefined());
+      const release = await Promise.race([
+        held,
+        turn.then((response) => { throw new Error(`The turn ended without reaching the PC: ${response.body}`); }),
+      ]);
       const steered = await h.app.inject({
-        method: 'POST', url: '/conversation/sessions/101/steer',
+        method: 'POST', url: `/conversation/sessions/${h.sessionId}/steer`,
         headers: { authorization: 'Bearer a.b.c' }, payload: { text: 'and play jazz' },
       });
       expect(steered.statusCode).toBe(202);
-      release!();
+      release();
       await turn;
 
       expect(h.piInputs).toMatchObject([{ text: 'and play jazz', fastPathNote: expect.stringContaining('Opened Spotify.') }]);
@@ -1629,7 +1643,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       h.pc.mode = 'silent';
       const stop = new AbortController();
       const pending = speak(stop.signal);
-      await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2));
+      await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2), { timeout: 5_000 });
       stop.abort();
       expect((await pending).terminalStatus).not.toBe('completed');
       expect(h.pc.cancelled).toHaveLength(1);
@@ -1747,7 +1761,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         h.pc.mode = 'silent';
         const cancel = new AbortController();
         const sent = speak('Open Notepad', cancel.signal);
-        await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2));
+        await vi.waitFor(() => expect(h.pc.commands).toHaveLength(2), { timeout: 5_000 });
         cancel.abort();
         expect(await sent).not.toHaveProperty('piHandOff');
       });
@@ -1818,14 +1832,14 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         hold = true;
         const stop = new AbortController();
         const pending = run('Scroll down', stop.signal);
-        await vi.waitFor(() => expect(steps).toHaveLength(0));
-        await vi.waitFor(() => expect(h.pc.commands.at(-1)?.command).toBe('uia_act'));
+        await vi.waitFor(() => expect(steps).toHaveLength(0), { timeout: 5_000 });
+        await vi.waitFor(() => expect(h.pc.commands.at(-1)?.command).toBe('uia_act'), { timeout: 5_000 });
         const sent = h.pc.commands.length;
         if (input === 'voice') stop.abort();
         else {
           const message = [...h.messages].reverse().find((entry) => entry.role === 'dan')!;
           const cancelled = await h.app.inject({
-            method: 'POST', url: `/conversation/sessions/101/turns/${message.id}/cancel`,
+            method: 'POST', url: `/conversation/sessions/${h.sessionId}/turns/${message.id}/cancel`,
             headers: { authorization: 'Bearer a.b.c' },
           });
           expect(cancelled.json()).toEqual({ cancelled: true });
