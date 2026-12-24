@@ -27,6 +27,7 @@ import {
   type LiveStopLinkFactory,
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import type { LiveTypedSend } from './live-spoken-words.js';
 import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import {
   answeredFromTransport,
@@ -300,8 +301,10 @@ LiveTransportOptions,
   readonly beforeTypedSave?: () => Promise<unknown>;
   /** Called once a typed turn's answer is in History, with the turn's `clientMessageId` and the answer's message id. */
   readonly typedAnswerStored?: (clientMessageId: string, messageId: string) => void;
+  /** Called as a typed message of that epoch is accepted; the returned handle is told how its turn ended. */
+  readonly typedMessageSent?: (epoch: number) => LiveTypedSend | undefined;
   /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
-  readonly typedAnswerHandedOff?: (epoch: number, eventId?: string) => void;
+  readonly typedAnswerHandedOff?: (epoch: number, eventId: string) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -1263,7 +1266,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedAnswerHandedOff, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, ...transportBindings } = bindings;
         beforeTypedSave = saidFirst;
         typedAnswerStored = answerNamed;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's reply-aloud append
@@ -1417,16 +1420,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             send(frame);
           },
           close: (code, reason) => { finish('typed', { code, reason }); },
+          onSent: epoch => typedMessageSent?.(epoch),
           bindContext: options.bindContext ?? refuseWindowsContext,
           ...(typedMode === 'answered' ? { answered: typedWorkspace.answered(answered) } : {}),
           // What happened to a stored answer's reply-aloud append, and what the provider's transcript showed after it: fixed words and the
           // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
           onOutcome: outcome => {
             if (outcome.kind === 'handoff') {
-              // An answer that never reaches Live (too long, or not writable) still leaves a typed message newer than what was said.
-              if (outcome.state === 'not_delivered') {
-                try { typedAnswerHandedOff?.(outcome.epoch); } catch (error) { log.warn({ where: 'typed_handed_off', failure: safeFailure(error) }, 'voice.live_entry.error'); }
-              }
               log.info(
                 { outcome: outcome.state, ...(outcome.why ? { why: outcome.why } : {}), ...(outcome.code ? { reason: outcome.code } : {}), epoch: outcome.epoch },
                 'voice.live_entry.typed_handoff',

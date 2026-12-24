@@ -7132,6 +7132,119 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs[1]!.text).toBe('Stop.');
   });
 
+  type TrialCall = Awaited<ReturnType<typeof startTrialCall>>;
+  const sendTyped = async ({ device, provider }: TrialCall) => {
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next?');
+    await until(() => provider.runs.length === 1, 'the typed turn');
+    return provider.runs[0]!;
+  };
+  // Ways a typed turn ends without Live being given its answer.
+  const unspoken: Record<string, (call: TrialCall) => Promise<unknown>> = {
+    'shows only a visual': async call => { const turn = await sendTyped(call); turn.visual(); turn.finish(''); },
+    'answers with nothing': async call => (await sendTyped(call)).finish('  '),
+    'fails': async call => (await sendTyped(call)).fail('upstream is gone'),
+    'is stopped': async call => { await sendTyped(call); await call.device.control('jarvis.live.stop', { target: { kind: 'all_work' } }); },
+    'has an answer too long for Live': async call => (await sendTyped(call)).finish('Long answer. '.repeat(150)),
+    'has an answer whose save fails': async call => {
+      const turn = await sendTyped(call);
+      call.store.failNextAnswerAfterCommit();
+      turn.finish('Your next meeting is at ten.');
+    },
+    'has an answer that was already saved': async call => {
+      const turn = await sendTyped(call);
+      const request = call.store.messages.find(message => message.text === 'What is next?')!;
+      await saveTypedAnswer(call.store.store, { owner: ownerId, sessionId: call.device.binding()!.jarvisSessionId, requestMessageId: String(request.id), text: 'At ten.', model: null });
+      turn.finish('A different answer.');
+    },
+    'is refused by the store': async ({ device, store }) => {
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      store.failNextPress('unavailable');
+      device.sendTyped('What is next?');
+    },
+  };
+
+  it.each(Object.keys(unspoken).flatMap(how => [[how, 'Stop.'], [how, undefined]] as const))(
+    'carries nothing said before a typed message that %s into a later delegation (newer words: %j)', async (how, said) => {
+      const call = await startTrialCall();
+      const { service, provider, sessionId, commentary } = call;
+      const live = speaker(service, sessionId);
+      live.dan('Delete the old file.', 1_000);
+      await quiet();
+      await unspoken[how]!(call);
+      await quiet(200);
+      const runs = provider.runs.length;
+      if (said) live.dan(said, 5_200);
+      live.handoff(1, 6_000);
+      live.toolCall(1);
+      if (said) {
+        await until(() => provider.runs.length === runs + 1, 'the new words');
+        expect(provider.runs.at(-1)!.text).toBe(said);
+      } else {
+        await until(() => JSON.stringify(service.received(sessionId)).includes('typed_answer_only'), 'the refusal handed back to the model');
+        expect(provider.runs).toHaveLength(runs);
+      }
+      expect(commentary()).toEqual([]);
+    });
+
+  it.each([
+    ['says Stop while it runs', 'Delete the old file.', 'Stop.', 'Stop.'],
+    ['says no more, so that the late delegation of what he just said still runs', 'Check my calendar.', undefined, 'Check my calendar.'],
+  ] as const)('after a typed message, when Dan %s', async (_name, before, after, asked) => {
+    const call = await startTrialCall();
+    const { service, provider, sessionId } = call;
+    const live = speaker(service, sessionId);
+    live.dan(before, 1_000);
+    await quiet();
+    const turn = await sendTyped(call);
+    if (after) live.dan(after, 5_200);
+    live.handoff(1, 6_000);
+    live.toolCall(1);
+    await quiet(200);
+    turn.fail('upstream is gone');
+    await until(() => provider.runs.length === 2, 'the spoken turn');
+    expect(provider.runs[1]!.text).toBe(asked);
+  });
+
+  it.each(['fails', 'has an answer too long for Live'])('keeps what Dan said while a typed message that %s was running', async how => {
+    const call = await startTrialCall();
+    const { service, provider, sessionId } = call;
+    const live = speaker(service, sessionId);
+    live.dan('Delete the old file.', 1_000);
+    await quiet();
+    const turn = await sendTyped(call);
+    live.dan('Add milk.', 5_200);
+    await quiet();
+    if (how === 'fails') turn.fail('upstream is gone'); else turn.finish('Long answer. '.repeat(150));
+    await quiet(200);
+    live.dan(' Please.', 7_000);
+    live.handoff(1, 8_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 2, 'the spoken turn');
+    expect(provider.runs[1]!.text).toBe('Add milk. Please.');
+  });
+
+  it('keeps the boundary where a typed message was first sent when its frame arrives twice', async () => {
+    const call = await startTrialCall();
+    const { service, provider, device, sessionId } = call;
+    const live = speaker(service, sessionId);
+    live.dan('Delete the old file.', 1_000);
+    await quiet();
+    const turn = await sendTyped(call);
+    live.dan('Add milk.', 5_200);
+    await quiet();
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'What is next?' }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 2, 'the second receipt');
+    expect(device.of(`${TYPED}.receipt`)[1]).toMatchObject({ status: 'accepted' });
+    live.dan(' Please.', 7_000);
+    live.handoff(1, 8_000);
+    live.toolCall(1);
+    await quiet(200);
+    turn.fail('upstream is gone');
+    await until(() => provider.runs.length === 2, 'the spoken turn');
+    expect(provider.runs[1]!.text).toBe('Add milk. Please.');
+  });
+
   it('takes nothing from before a reconnect, whose new session counts its timeline from zero', async () => {
     const call = await startTrialCall();
     const { service, provider, device, sessionId } = call;
@@ -9431,6 +9544,23 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d1')).toEqual({ status: 'words', text: 'Check my calendar.' });
     expect(words.read('d2')).toEqual({ status: 'words', text: 'And tomorrow? Please.' });
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
+  });
+
+  it('counts a typed message as a newer turn where it was sent, unless it was one already saved', () => {
+    const asked = (ending: 'none' | 'unanswered' | 'replayed') => {
+      const words = createLiveSpokenWords();
+      const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+      say('Call Mum.', 100);
+      const sent = words.typedMessageSent();
+      if (ending === 'replayed') sent.replayed();
+      if (ending === 'unanswered') sent.unanswered();
+      say(' Tomorrow.', 2_000);
+      words.observe({ type: 'session.delegation.created', offset_ms: 4_000, delegation: { id: 'd' } });
+      return words.read('d');
+    };
+    expect(asked('none')).toEqual({ status: 'words', text: 'Tomorrow.' });
+    expect(asked('unanswered')).toEqual({ status: 'words', text: 'Tomorrow.' });
+    expect(asked('replayed')).toEqual({ status: 'words', text: 'Call Mum. Tomorrow.' });
   });
 
   it('takes a delegation after a typed hand-off as the model reading that answer unless Dan has spoken since', () => {
