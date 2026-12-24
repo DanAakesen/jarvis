@@ -6512,6 +6512,91 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     };
   };
 
+  // With the camera on, the model delegates report_observation on its own.
+  const reportOnCamera = (service: Awaited<ReturnType<typeof startFakeFoundry>>, sessionId: string, n: number) => {
+    const result = (event: Record<string, unknown>) => service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event });
+    result({ type: 'response.output_item.done', item: { type: 'function_call', call_id: `report-${n}`, name: LIVE_TOOL_REPORT_OBSERVATION, arguments: '{"source":"camera","observation":"A desk."}' } });
+    result({ type: 'response.completed' });
+  };
+
+  /** One spoken question with the camera on, until PI has it or the model is told there are no words to pass on. */
+  const askWithCamera = async (reportAt?: number, remark?: string) => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    const sent = () => JSON.stringify(service.received(sessionId));
+    const report = async () => {
+      live.handoff(1, reportAt!);
+      reportOnCamera(service, sessionId, 1);
+      await until(() => sent().includes('noted'), 'the camera report taken from the shared camera');
+    };
+    live.dan('What is on my ', 2_000);
+    if (reportAt !== undefined && reportAt < 2_600) await report();
+    live.dan('calendar today?', 2_600);
+    if (reportAt !== undefined && reportAt >= 2_600) await report();
+    if (remark) live.jarvis(remark, 3_500);
+    live.handoff(2, 4_400);
+    live.toolCall(2);
+    await until(() => provider.runs.length > 0 || sent().includes('uncorrelated_turn'), 'PI asked, or the words refused');
+    provider.runs[0]?.finish('Nothing today.');
+    if (provider.runs.length) await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await quiet(200);
+    const lines = (role: string, model: string | null) => store.messages.filter(message => message.role === role && (message.model ?? null) === model).map(message => message.text);
+    return { asked: provider.runs.map(run => run.text), dan: lines('dan', null), jarvisLive: lines('jarvis', 'gpt-live-1.2') };
+  };
+
+  const QUESTION = 'What is on my calendar today?';
+
+  it('with the camera on and no report, gives PI Dan\'s whole question once and saves it once', async () => {
+    expect(await askWithCamera()).toEqual({ asked: [QUESTION], dan: [QUESTION], jarvisLive: [] });
+  });
+
+  // Known cuts (#2634), for the shared attribution fix (#2755): `window` in live-spoken-words.ts ends Dan's turn at any delegation
+  // and at Jarvis's speech, and live-spoken-replies.ts cuts his History message at the delegation. Make these `it` once fixed.
+  it.fails.each<[string, number, string | undefined]>([
+    ['he is still speaking, instead of only the tail', 2_550, undefined],
+    ['after he finishes, instead of nothing', 3_450, undefined],
+    ['and a remark made after he finishes, instead of nothing', 3_450, 'I see a desk.'],
+  ])('gives PI Dan\'s whole question once when the camera is reported while %s', async (_name, reportAt, remark) => {
+    expect(await askWithCamera(reportAt, remark)).toEqual({ asked: [QUESTION], dan: [QUESTION], jarvisLive: remark ? [remark] : [] });
+  });
+
+  // A rejected fix ignored the report's boundary. The events below look like a cut sentence, so any fix has to keep these two.
+  it('gives PI each request once when a delegation reports the view and asks only after a later ask', async () => {
+    const { service, provider, sessionId } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    live.dan('Send the mail.', 100);
+    live.handoff(1, 1_000);
+    reportOnCamera(service, sessionId, 1);
+    live.dan('Why?', 1_200);
+    live.handoff(2, 2_100);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 1, 'the later ask');
+    live.toolCall(1);
+    provider.runs[0]!.finish('Because.');
+    await until(() => provider.runs.length === 2, 'the earlier ask');
+    provider.runs[1]!.finish('Sent.');
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual(['Why?', 'Send the mail.']);
+  });
+
+  it('does not put a question Jarvis answered in front of the next command when the reply\'s transcript is late', async () => {
+    const { service, provider, sessionId } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    live.dan('What am I holding?', 100);
+    live.handoff(1, 1_000);
+    reportOnCamera(service, sessionId, 1);
+    live.dan('Send the mail.', 2_500);
+    live.handoff(2, 3_400);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 1, 'the command');
+    live.jarvis('You are holding a mug.', 1_200);
+    provider.runs[0]!.finish('Sent.');
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual(['Send the mail.']);
+  });
+
   it.each<{ name: string; saved: string; asked: string; lines: string[]; talk: (live: ReturnType<typeof speaker>) => void }>([
     {
       name: 'words he adds while Jarvis answers', saved: 'Check my calendar please', asked: 'Check my calendar please',
