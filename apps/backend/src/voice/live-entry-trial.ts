@@ -210,7 +210,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     log: turn => { app.log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn'); },
   });
   // The same two notes the Realtime relay gives its PI turns, from the same owner (`voice-context.ts`). Only verified material goes in.
-  const history = createVoiceHistory();
+  // Stored order: two asks can reach PI in another order than Dan spoke them.
+  const history = createVoiceHistory({ storedOrder: true });
   const proactiveContext = createProactiveContextRead({
     reader: () => app.proactiveConversationContext,
     ownerId: context.ownerObjectId,
@@ -446,13 +447,14 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     const view = context.acceptRequest();
     // When History already takes these words in a message of Dan's, that message is the request: never a second copy.
     const span = wordsIn(epoch).window(delegationId);
-    const claimed = span && replies.claim(epoch, span.from, span.at);
+    const claimed = span && replies.claim(epoch, span.from, span.until);
     const pending = (async (): Promise<SpokenRequest> => {
       const held = await claimed?.stored;
       if (claimed && held !== undefined) {
         context.signal.throwIfAborted();
         context.anchorRequest(held, view);
-        savedWords.set(held, claimed.text);
+        // Saved apart before the sentence was whole, the message holds only a part of the request: quote the request.
+        savedWords.set(held, claimed.text.includes(text) ? claimed.text : text);
         return { text, messageId: held };
       }
       await writes;
@@ -511,9 +513,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       let words: SpokenRequest;
       if (stored) words = await stored;
       else {
-        const heard = wordsIn(call.epoch).read(delegationId);
+        const heard = wordsIn(call.epoch).read(delegationId, call.tool === VOICE_TOOL_ASK_JARVIS);
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
-        if (heard.status === 'uncorrelated' || heard.status === 'taken') return { kind: heard.status };
+        if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
+        if (heard.status === 'taken') return { kind: 'taken', by: heard.by };
         words = await storeSpoken(call.epoch, delegationId, heard.text);
       }
       // Where Dan was as his words arrived, as the host verified it (`windowsOrigin` getter; a revoked tab grant is gone); none when it

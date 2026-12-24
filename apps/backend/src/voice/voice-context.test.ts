@@ -18,6 +18,22 @@ describe('the earlier turns of one call', () => {
     expect(history.format('d2')).toBe('Dan: First question, as finally transcribed\nJarvis: First answer\nJarvis: Second answer');
   });
 
+  it.each([
+    ['the later one is stored first', ['calendar', 'mail']],
+    ['the earlier one is stored first', ['mail', 'calendar']],
+  ])('quotes Dan in the order his words were stored, whichever was quoted first, when %s', (_name, recorded) => {
+    for (const reported of [['calendar', 'mail'], ['mail', 'calendar']]) {
+      const history = createVoiceHistory({ storedOrder: true });
+      history.record('dan', 'greeting', 'Hello');
+      for (const id of recorded) history.record('dan', id, id);
+      history.record('jarvis', 'a1', 'About the mail', 'mail');
+      history.record('jarvis', 'a2', 'About the calendar', 'calendar');
+      history.stored('dan', 'greeting', '9');
+      for (const id of reported) history.stored('dan', id, id === 'calendar' ? '10' : '20');
+      expect(history.format()).toBe('Dan: Hello\nDan: calendar\nDan: mail\nJarvis: About the mail\nJarvis: About the calendar');
+    }
+  });
+
   it('is bounded in entries and in characters, and keeps the newest', () => {
     const history = createVoiceHistory();
     for (let n = 1; n <= 12; n += 1) history.record('dan', `d${n}`, `question ${n}`);
