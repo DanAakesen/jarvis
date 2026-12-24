@@ -1489,7 +1489,7 @@ async function resolveTraining(
     throw new WindowsShowDataError('upstream_unavailable', 'Training sessions service returned an invalid payload.', { topic: 'training' });
   }
   const limited = raw.limited === true || raw.hasMore === true;
-  const activeEntries: { day: string; muscleGroups: string[]; durationMinutes: number | null; counted: boolean }[] = [];
+  const activeEntries: { day: string; muscleGroups: string[]; durationMinutes: number | null; category: 'gym' | 'run' | null }[] = [];
   for (const item of raw.items) {
     if (!isPlainRecord(item)) {
       throw new WindowsShowDataError('upstream_unavailable', 'Training sessions service returned a malformed session entry.', { topic: 'training' });
@@ -1509,12 +1509,12 @@ async function resolveTraining(
     const durationMinutes = typeof item.durationMinutes === 'number' && Number.isFinite(item.durationMinutes)
       ? item.durationMinutes
       : null;
-    const counted = classifyManualWorkout({
+    const category = classifyManualWorkout({
       sessionType: item.sessionType,
       muscleGroups: Array.isArray(item.muscleGroups) ? item.muscleGroups : undefined,
       title: item.title,
-    }) !== null;
-    activeEntries.push({ day, muscleGroups, durationMinutes, counted });
+    });
+    activeEntries.push({ day, muscleGroups, durationMinutes, category });
   }
 
   const oldestDay = activeEntries.reduce<string | null>(
@@ -1538,7 +1538,7 @@ async function resolveTraining(
   }
   const matching = activeEntries
     .filter((entry) =>
-      entry.counted &&
+      entry.category !== null &&
       entry.day >= startDate &&
       entry.day <= endDate &&
       (!parsed.muscle || entry.muscleGroups.includes(parsed.muscle)))
@@ -1548,7 +1548,7 @@ async function resolveTraining(
   if (matching.length === 0 && mayBeTruncated) {
     throw new WindowsShowDataError(
       'upstream_unavailable',
-      'Training history limit was reached inside the requested period; cannot prove no manual workouts occurred.',
+      'Training history limit was reached inside the requested period; cannot prove no training was logged.',
       { topic: 'training' },
     );
   }
@@ -1557,30 +1557,33 @@ async function resolveTraining(
   const periodLabel = period === 'last_month'
     ? `${label} (${previousCalendarMonth(todayKey).monthKey})`
     : `${label} (${startDate} to ${endDate})`;
-  const subject = parsed.muscle ? `${parsed.muscle} manual training` : 'manual training';
-  const scopeCaveat = ' Apple Health watch workouts are not included.';
+  const scopeCaveat = ' Muscle logs are not workouts; Apple Health workouts are not included.';
 
   if (matching.length === 0) {
     return {
       command,
-      answer: `No ${subject} sessions recorded for ${periodLabel}.${scopeCaveat}`,
+      answer: `No ${parsed.muscle ? `${parsed.muscle} muscle training` : 'muscle training or manual runs'} logged for ${periodLabel}.${scopeCaveat}`,
     };
   }
-  const totalMinutes = matching.reduce((sum, entry) => sum + (entry.durationMinutes ?? 0), 0);
-  const measuredDurations = matching.filter((entry) => entry.durationMinutes !== null).length;
-  const dateSummary = matching.length <= 5
-    ? ` (${matching.map((entry) => entry.day).join(', ')})`
-    : ` (latest ${matching.at(-1)!.day})`;
-  const durationSummary = measuredDurations === matching.length && totalMinutes > 0
-    ? `, total ${totalMinutes} min`
-    : measuredDurations > 0 && totalMinutes > 0
-      ? `, ${totalMinutes} min across ${measuredDurations} timed session${measuredDurations === 1 ? '' : 's'}`
-      : '';
-  const countPrefix = mayBeTruncated ? `At least ${matching.length}` : `${matching.length}`;
-  const truncationNote = mayBeTruncated ? ' (older sessions in this period may be omitted by history limit)' : '';
+  // A muscle counts once per training day, however many logs or sets that day holds.
+  const muscleDays = [...new Set(matching.filter((entry) => parsed.muscle || entry.category === 'gym').map((entry) => entry.day))];
+  const runs = parsed.muscle ? [] : matching.filter((entry) => entry.category === 'run');
+  const atLeast = mayBeTruncated ? 'At least ' : '';
+  const parts: string[] = [];
+  if (muscleDays.length) {
+    const dates = muscleDays.length <= 5 ? muscleDays.join(', ') : `latest ${muscleDays.at(-1)!}`;
+    parts.push(`${parsed.muscle ?? 'Muscle training'} ${parsed.muscle ? 'trained' : 'logged'} on ${atLeast ? 'at least ' : ''}${muscleDays.length} day${muscleDays.length === 1 ? '' : 's'} in ${periodLabel} (${dates})`);
+  }
+  if (runs.length) {
+    const minutes = runs.reduce((sum, entry) => sum + (entry.durationMinutes ?? 0), 0);
+    const timed = runs.filter((entry) => entry.durationMinutes !== null).length;
+    const duration = minutes <= 0 ? '' : timed === runs.length ? `, total ${minutes} min` : `, ${minutes} min across ${timed} timed`;
+    parts.push(`${atLeast}${runs.length} manual run${runs.length === 1 ? '' : 's'}${muscleDays.length ? '' : ` in ${periodLabel}`}${duration}`);
+  }
+  const truncationNote = mayBeTruncated ? ' (older entries in this period may be omitted by history limit)' : '';
   return {
     command,
-    answer: `${countPrefix} ${subject} session${matching.length === 1 ? '' : 's'} in ${periodLabel}${dateSummary}${durationSummary}${truncationNote}.${scopeCaveat}`,
+    answer: `${parts.join('; ')}${truncationNote}.${scopeCaveat}`,
   };
 }
 

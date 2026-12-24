@@ -24,29 +24,33 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   `{ items, hasMore }` from a single `limit + 1` indexed query. The backend never
   writes Gym log Vault notes; Vault access in the Health module is read-only for
   legacy Gym log visibility and the one-time idempotent importer.
-- A logged session and its Apple Watch workout count once. The owner's links
-  pair first; records no link claims still match one-to-one when they are the
-  same gym or run kind and start within two hours. `GET /health/workouts/:id/link-candidates` lists synced workouts
-  from the session's day or the day next to it that no other session holds;
-  `PUT /health/workouts/:id/link` (`{ appleWorkoutId }`) sets or changes the link
-  and `DELETE` removes it. Links live in `daily.workout_links`, apart from
-  `daily.health_workouts`, so Health sync cannot overwrite them. Progress,
-  monthly history and proactive training progress share
-  [`health/workout-match.ts`](health/workout-match.ts): a linked pair is one
-  session on the logged gym day, with the Watch's duration and energy and the
-  session's muscle groups and lifts. The time match is never stored and removing
-  a link restores it. A deleted session's link is ignored and freed.
+- A gym session is a synced Apple Health Traditional Strength Training workout,
+  one each. A manual entry with a muscle group other than only `Cardio`, or a
+  gym-like type or title, is a muscle log and never a workout. Progress joins
+  muscle logs to gym workouts by Copenhagen training day on every read, so
+  nothing is linked or stored: `muscleDays` lists each day's muscles and gym
+  workout ids (possibly none), a gym session carries its day's muscles, and
+  `muscleGroups[].sessions` counts distinct days. Lifts saved with a muscle log
+  are in `unlinkedLifts`.
+- Manual run and other activity logs still match one synced workout of the same
+  kind starting within two hours
+  ([`health/workout-match.ts`](health/workout-match.ts)).
+- Manual links are retired. `GET /health/workouts/:id/link-candidates` returns
+  an empty list, `PUT` and `DELETE /health/workouts/:id/link` return `410`, and
+  `appleWorkoutId` on an entry is always null. The `daily.workout_links` table
+  and its rows are kept and nothing reads them.
 - Apple Health `daily.health_workouts.workout_type` is normalised on read in
   [`health/workout-type.ts`](health/workout-type.ts) without rewriting stored
   rows. That same module owns the shared narrow workout classifier (`gym` and
-  `run` only) used by monthly training history, `health_summary`
+  `run` only) used by progress, monthly training history, `health_summary`
   counts, and proactive weekly progress / `training:workouts` facts; raw
   activity queries (`daily.health.workouts`) keep all retained activities.
 - Chat `health_summary` returns `thisWeek` (Monday to today) and `rolling7`
-  (last 7 days) counts from the progress reader's matched synced and
-  Jarvis-logged sessions: `allSessions` is every session (`gymSessions`, `runs`,
-  `otherSessions`), and `workoutCount` stays gym plus runs, the goal figures.
-  Both blocks list those same sessions in `sessions`. All counts and `sessions`
+  (last 7 days) counts from the progress reader's sessions (synced workouts plus
+  unmatched run and activity logs): `allSessions` is every session
+  (`gymSessions`, `runs`, `otherSessions`), and `workoutCount` stays gym plus
+  runs, the goal figures. Both blocks list those same sessions in `sessions` and
+  the logged muscles in `muscleDays`. All counts, `sessions` and `muscleDays`
   are null when that read fails. The older `today.workouts` and
   `rolling7.workouts` stay synced Apple Health only, labelled by `workoutsScope`.
   Calorie balance uses the food budget's daily energy rule over every metric page

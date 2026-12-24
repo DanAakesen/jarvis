@@ -207,10 +207,10 @@ describe('Chat totals match the Health pages', () => {
       workout('w-walk', '2026-11-17', 'walking', '52'),
       workout('w-run', '2026-11-22', 'running', '37'),
     ],
-    // The first log is linked to the Monday watch workout, so it must count once.
+    // Muscle logs never add a session: the Monday log names that workout's muscles, Wednesday's has no workout.
     entries: ['2026-11-16T06:30:00Z', '2026-11-18T17:00:00Z'].map(started_at => ({ id: `logged-${started_at.slice(8, 10)}`,
       session_type: 'chest_triceps_core', title: null, started_at, day: started_at.slice(0, 10), duration_minutes: 60,
-      muscle_groups_csv: 'chest', apple_workout_id: started_at.startsWith('2026-11-16') ? 'w-gym' : null })),
+      muscle_groups_csv: 'Chest' })),
   };
   const summary = (today: string, progress: unknown, abort = signal(), stored = training) => {
     const health = {
@@ -235,27 +235,31 @@ describe('Chat totals match the Health pages', () => {
 
   it('counts every session this week and over seven days, keeping gym and runs apart from other activities', async () => {
     const sunday = await summary('2026-11-22', reader('2026-11-22'));
-    expect(sunday.thisWeek).toEqual({ startDate: '2026-11-16', endDate: '2026-11-22', ...counts(4, 2, 1, 1), sessions: expect.any(Array) });
-    expect(progressAt('2026-11-22', training, 'week').training.current).toMatchObject({ gymSessions: 2, runs: 1, otherSessions: 1 });
-    expect(sunday.rolling7).toMatchObject(counts(4, 2, 1, 1));
+    const muscleDays = [
+      { date: '2026-11-16', muscleGroups: ['Chest'], appleWorkoutIds: ['w-gym'] },
+      { date: '2026-11-18', muscleGroups: ['Chest'], appleWorkoutIds: [] },
+    ];
+    expect(sunday.thisWeek).toEqual({ startDate: '2026-11-16', endDate: '2026-11-22', ...counts(3, 1, 1, 1),
+      sessions: expect.any(Array), muscleDays });
+    expect(progressAt('2026-11-22', training, 'week').training.current).toMatchObject({ gymSessions: 1, runs: 1, otherSessions: 1 });
+    expect(sunday.rolling7).toMatchObject(counts(3, 1, 1, 1));
     expect(sunday.rolling7.workouts).toHaveLength(3);
     expect(sunday.rolling7.workoutsScope).toBe('synced_apple_health_only');
-    // The same matched sessions as the Health page: the watch gym session once, and the Jarvis-only one present.
+    // The same sessions as the Health page: only Apple Health rows, with the logged muscles on the gym workout.
     for (const block of [sunday.thisWeek, sunday.rolling7]) {
       expect(block.sessions).toEqual(progressAt('2026-11-22', training, '7d').training.current.sessions);
       expect((block.sessions as { date: string; category: string; source: string }[])
         .map(session => [session.date, session.category, session.source]).sort()).toEqual([
-        ['2026-11-16', 'gym', 'both'], ['2026-11-17', 'other', 'apple_health'],
-        ['2026-11-18', 'gym', 'jarvis'], ['2026-11-22', 'run', 'apple_health'],
+        ['2026-11-16', 'gym', 'apple_health'], ['2026-11-17', 'other', 'apple_health'], ['2026-11-22', 'run', 'apple_health'],
       ]);
     }
 
     const monday = await summary('2026-11-23', reader('2026-11-23'));
-    expect(monday.thisWeek).toEqual({ startDate: '2026-11-23', endDate: '2026-11-23', ...counts(0, 0, 0, 0), sessions: [] });
-    expect(monday.rolling7).toMatchObject({ startDate: '2026-11-17', ...counts(3, 1, 1, 1) });
-    expect(monday.rolling7.sessions).toHaveLength(3);
+    expect(monday.thisWeek).toEqual({ startDate: '2026-11-23', endDate: '2026-11-23', ...counts(0, 0, 0, 0), sessions: [], muscleDays: [] });
+    expect(monday.rolling7).toMatchObject({ startDate: '2026-11-17', ...counts(2, 0, 1, 1), muscleDays: [muscleDays[1]] });
+    expect(monday.rolling7.sessions).toHaveLength(2);
 
-    // A day with only a Jarvis log is not empty.
+    // A day with only a muscle log is not empty.
     const logged = await summary('2026-11-18', reader('2026-11-18'));
     expect(logged.status).toBe('available');
   });

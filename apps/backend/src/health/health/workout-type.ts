@@ -111,21 +111,8 @@ const canonicalWorkoutTypes: Readonly<Record<string, string>> = {
   other: 'other',
 };
 
-const countedGymAppleTypes = new Set([
-  'traditional_strength_training',
-  'functional_strength_training',
-]);
-
-const countedLegacyGymTypes = new Set([
-  'chest',
-  'back',
-  'arms',
-  'legs',
-  'chesttricepscore',
-  'backbicepscore',
-  'armsshoulders',
-  'legscore',
-]);
+/** Only Apple's Traditional Strength Training (HealthKit 50 and its aliases) is a gym session. */
+const countedGymAppleType = 'traditional_strength_training';
 
 const countedLegacyRunTypes = new Set([
   'runs',
@@ -207,7 +194,7 @@ export function normalizeAppleWorkoutType(value: unknown): string | null {
 
 function classifyNormalizedAppleType(normalized: string | null): CountedWorkoutCategory | null {
   if (!normalized) return null;
-  if (countedGymAppleTypes.has(normalized)) return 'gym';
+  if (normalized === countedGymAppleType) return 'gym';
   if (normalized === 'running') return 'run';
   return null;
 }
@@ -216,10 +203,7 @@ function classifyAppleWorkoutValue(value: unknown): CountedWorkoutCategory | nul
   const direct = classifyNormalizedAppleType(normalizeAppleWorkoutType(value));
   if (direct) return direct;
   const compact = compactWorkoutType(value);
-  if (!compact) return null;
-  if (countedLegacyGymTypes.has(compact)) return 'gym';
-  if (countedLegacyRunTypes.has(compact)) return 'run';
-  return null;
+  return compact && countedLegacyRunTypes.has(compact) ? 'run' : null;
 }
 
 /** Classify a synced Apple Health workout as a counted gym session, counted run, or excluded (null). */
@@ -250,7 +234,10 @@ function classifyManualTitle(title: unknown): CountedWorkoutCategory | null {
   return null;
 }
 
-/** Classify a manual training log entry as a counted gym session, counted run, or excluded (null). */
+/**
+ * Classify a manual training log entry as a muscle log ('gym'), a counted run, or excluded (null). A muscle log is
+ * never a workout: gym sessions come only from synced Traditional Strength Training.
+ */
 export function classifyManualWorkout(
   input: ManualWorkoutClassificationInput,
 ): CountedWorkoutCategory | null {

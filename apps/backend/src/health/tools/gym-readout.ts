@@ -23,10 +23,10 @@ function loggedDay(item: Record<string, unknown>, field: string, language: Reado
   return local ? spokenDay(local, language) : spokenInstantDay(item[field], language);
 }
 
-/** A workout is told by its title, or by its muscle groups when it has none; its note is never read out. */
+/** A logged entry is told by its title, or by its muscle groups when it has none; its note is never read out. */
 export const gymSessionsReadout = listReadout({
   items: 'items',
-  noun: { en: { one: 'workout', many: 'workouts' }, da: { one: 'træning', many: 'træninger' } },
+  noun: { en: { one: 'training log entry', many: 'training log entries' }, da: { one: 'træningsregistrering', many: 'træningsregistreringer' } },
   describe: (item, language) => {
     const groups = Array.isArray(item.muscleGroups) ? item.muscleGroups : [];
     const named = typeof item.title === 'string' && item.title.trim() ? item.title
