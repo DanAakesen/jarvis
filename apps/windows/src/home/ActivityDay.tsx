@@ -24,11 +24,12 @@ function Goal({ id, icon, label, value, share, tone: stands, foot, open }: {
 }
 
 /** Today on Home: the calories left to eat after the deficit goal, the daily goals and today's workouts. A figure that was not measured is a dash. */
-export function ActivityDay({ show, kcal, restingBurned, activeBurned, burnedUnread, budgetNote, protein, steps, sleep, workouts, log, openHealth, openTargets }: {
+export function ActivityDay({ show, kcal, restingBurned, activeBurned, burnedUnread, budgetNote, protein, steps, sleep, workouts, log, muscles, openHealth, openTargets }: {
   show: (part: string) => boolean;
   kcal: Budget["kcal"] | undefined; restingBurned: number | null; activeBurned: number | null; burnedUnread?: ReactNode; budgetNote: ReactNode;
   protein: Budget["protein"] | undefined; steps: DayGoal; sleep: DayGoal;
   /** null while the workouts have not been read. */ workouts: ReturnType<typeof sessionsOf> | null; log: Map<string, Workout>;
+  /** The muscles logged as trained today, with or without a workout. */ muscles: string[];
   openHealth: (route: HealthRoute) => void; openTargets: () => void;
 }) {
   const nutrition = () => openHealth({ metric: "nutrition", period: "Day" });
@@ -82,6 +83,7 @@ export function ActivityDay({ show, kcal, restingBurned, activeBurned, burnedUnr
       {workouts === null ? <span className="jv-muted">Workouts not loaded</span>
         : !workouts.length ? <span className="jv-muted">No workout today</span>
           : workouts.map(session => <span key={session.id}><strong>{sessionName(session, log)}</strong> <span className="jv-muted">{session.activeKcal === null ? "no active calories synced" : whole(session.activeKcal) + " kcal included in active"}</span></span>)}
+      {show("gym") && muscles.length > 0 && <span><strong>Muscles</strong> <span className="jv-muted">{muscles.join(", ")}</span></span>}
       <span className="jv-grow" />
       <button type="button" className="jv-link" onClick={() => openHealth({ metric: "training", period: "Day" })}>View workout <ArrowUpRight size={12} aria-hidden="true" /></button>
     </div>}

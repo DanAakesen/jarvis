@@ -1,6 +1,6 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState } from "react";
 import { parseFreshDetail } from "../calendar/recurring-edit.mjs";
-import { sessionsOf } from "../home/home-data.mjs";
+import { muscleDays, sessionsOf, watchRanges } from "../home/home-data.mjs";
 import { workoutLogCoversPeriod } from "../health/guided-health.mjs";
 import { workoutName, type Workout, type Row } from "./health-data";
 import type { CalendarEntry } from "./calendar-data";
@@ -35,7 +35,7 @@ function Controls({link,nav}:{link:Binding;nav:Navigation}){
   const [busy,setBusy]=useState(false),[error,setError]=useState("");
   const [verified,verify]=useState(false),[used,setUsed]=useState(false);
   const [bill,setBill]=useState<Bill>(),[group,setGroup]=useState("service");
-  const [rows,setRows]=useState<{id:string;day:string;name:string;muscleGroups:string[]}[]>(),[muscle,filter]=useState("");
+  const [rows,setRows]=useState<{id:string;day:string;workout:boolean;name:string;muscleGroups:string[]}[]>(),[muscle,filter]=useState("");
   const current=useRef<Navigation|null>(nav),pending=useRef(false);
   useLayoutEffect(()=>{current.current=nav;return ()=>{current.current=null;};},[nav]);
   const api=window.jarvisWindow!;
@@ -64,6 +64,7 @@ function Controls({link,nav}:{link:Binding;nav:Navigation}){
   const visible=(rows??[]).filter(row=>!muscle||row.muscleGroups.includes(muscle));
   const days=new Map<string,number>();
   for(const w of visible){
+    if(!w.workout)continue;
     const date=w.day;
     days.set(date,(days.get(date)??0)+1);
   }
@@ -82,23 +83,27 @@ function Controls({link,nav}:{link:Binding;nav:Navigation}){
     {link.kind==="training"&&(!rows?<button onClick={()=>load(async()=>{
       const log=await api.workspace<{items:Workout[];hasMore:boolean}>("resultWorkouts",{});
       if(!workoutLogCoversPeriod(log,link.startDate,link.endDate))throw Error();
-      const watch=await api.workspace<{items:Row[];coverage:{hasMore:boolean}}>("healthQuery",{
-        source:"daily.health.workouts",startDate:link.startDate,endDate:link.endDate,limit:500
-      });
-      if(!Array.isArray(watch?.items)||watch.coverage?.hasMore!==false)throw Error();
+      const watch=await Promise.all(watchRanges(link.startDate,link.endDate).map(range=>
+        api.workspace<{items:Row[];coverage:{hasMore:boolean}}>("healthQuery",{source:"daily.health.workouts",...range,limit:500})));
+      if(watch.some(page=>!Array.isArray(page?.items)||page.coverage?.hasMore!==false))throw Error();
       const byId=new Map(log.items.map(w=>[w.id,w]));
-      setRows(sessionsOf(watch.items,log.items).filter(s=>s.day>=link.startDate&&s.day<=link.endDate).map(s=>{
+      const inRange=(day:string)=>day>=link.startDate&&day<=link.endDate;
+      const muscles=muscleDays(log.items);
+      const sessions=sessionsOf(watch.flatMap(page=>page.items),log.items).filter(s=>inRange(s.day)).map(s=>{
         const entry=s.logId?byId.get(s.logId):undefined;
-        return {id:s.id,day:s.day,name:s.kind==="run"?"Run":entry?workoutName(entry):"Gym",muscleGroups:entry?.muscleGroups??[]};
-      }));
+        return {id:s.id,day:s.day,workout:true,name:s.kind==="run"?entry?workoutName(entry):"Run":"Gym",muscleGroups:s.kind==="gym"?muscles.get(s.day)?.groups??[]:entry?.muscleGroups??[]};
+      });
+      const gymDays=new Set(sessions.filter(s=>s.name==="Gym").map(s=>s.day));
+      const alone=[...muscles].filter(([day])=>inRange(day)&&!gymDays.has(day)).map(([day,entry])=>({id:"muscles-"+day,day,workout:false,name:"Muscles, no workout",muscleGroups:entry.groups}));
+      setRows([...sessions,...alone].sort((a,b)=>a.day.localeCompare(b.day)));
     })}>Workouts · {link.startDate} – {link.endDate}</button>:<>
       <select aria-label="Muscle group" value={muscle} onChange={e=>filter(e.target.value)}><option value="">All muscle groups</option>{groups.map(g=><option key={g}>{g}</option>)}</select>
-      <span>{visible.length} workouts · Manual + Apple Health · {link.startDate} – {link.endDate}</span><button onClick={nav.training}>Open Training · 30 days</button>
+      <span>{visible.filter(row=>row.workout).length} workouts · {new Set(visible.filter(row=>row.name!=="Run"&&row.muscleGroups.length).map(row=>row.day)).size} muscle days · Apple Health + muscle logs · {link.startDate} – {link.endDate}</span><button onClick={nav.training}>Open Training · 30 days</button>
     </>)}
     </fieldset>
     {bill&&<ResultChart data={{kind:"bar",series:[{name:"Azure · "+group,points:bill.groups.map(g=>({x:g.name,y:g.cost}))}]}} unit={bill.currency}/>}
     {days.size>0&&<ResultChart data={{kind:"bar",series:[{name:"Sessions on recorded days",points:[...days].sort(([a],[b])=>a.localeCompare(b)).map(([x,y])=>({x,y}))}]}}/>}
-    {rows&&<ol>{visible.map(w=><li key={w.id}>{new Date(w.day+"T12:00:00").toLocaleDateString()} · {w.name}</li>)}</ol>}
+    {rows&&<ol>{visible.map(w=><li key={w.id}>{new Date(w.day+"T12:00:00").toLocaleDateString()} · {[w.name,w.muscleGroups.join(", ")].filter(Boolean).join(" · ")}</li>)}</ol>}
     {busy&&<span role="status">Checking…</span>}{error&&<span role="alert">{error}</span>}
   </div>;
 }

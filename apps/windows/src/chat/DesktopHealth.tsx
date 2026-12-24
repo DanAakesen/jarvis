@@ -138,7 +138,7 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
     store.refresh();
   }
   const log = (kind: Capture, primary?: boolean) => <button type="button" key={kind} className={"jv-btn" + (primary ? " jv-btn--primary" : "")} aria-pressed={capture === kind}
-    onClick={() => { setReceipt(""); setEditing(null); setCapture(capture === kind ? null : kind); }}>{primary ? <Barbell size={15} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}Log {kind}</button>;
+    onClick={() => { setReceipt(""); setEditing(null); setCapture(capture === kind ? null : kind); }}>{primary ? <Barbell size={15} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}{kind === "workout" ? "Log muscles" : "Log " + kind}</button>;
   return <HealthContext.Provider value={scope}>
     <HealthGuidedViews root={root} tab={tab} setTab={setTab} span={span} setSpan={setSpan} sessionFilter={sessionFilter} setSessionFilter={setSessionFilter} hiddenPanels={layout.scope.hidden} busy={layout.editing || !!capture || !!editing} />
     <div ref={root} className="jv jv-page jv-health-page" onKeyDown={layout.onKeyDown}>

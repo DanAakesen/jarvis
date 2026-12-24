@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { change, defaultLayout, move, normalize, reclaimRows, resize, shift, shownItems, span, step, titleOf, widgets } from "../src/home/home-layout.mjs";
-import { addDays, bookedMinutes, countSessions, daysBetween, length, mean, onDay, perDay, periodStart, placeInDay, progress, sessionKind, usageBySource, weekStart } from "../src/home/home-data.mjs";
+import { addDays, bookedMinutes, countSessions, daysBetween, length, mean, onDay, perDay, periodStart, placeInDay, progress, sessionKind, usageBySource, watchRanges, weekStart } from "../src/home/home-data.mjs";
 import { nearestTheme } from "../src/design/theme.mjs";
 import { windowBounds } from "../src/health/guided-health.mjs";
 import { previousBounds } from "../src/health/health-progress.mjs";
@@ -110,14 +110,16 @@ test("Home's Week and Month are the calendar dates Health shows", () => {
   assert.deepEqual(previousBounds("2027-01-02", "week", "2026-12-28"), { from: "2026-12-21", to: "2026-12-26", name: "Last week" });
 });
 
-test("training sessions follow the server's run and gym rule", () => {
+test("training sessions count Traditional Strength Training and runs, never a muscle log", () => {
   assert.equal(sessionKind("Outdoor Running"), "run");
   assert.equal(sessionKind("Traditional Strength Training"), "gym");
+  assert.equal(sessionKind("Functional Strength Training"), null);
   assert.equal(sessionKind("Yoga"), null);
   const synced = [
     { id: "a", workout_type: "Running", workout_date: "2026-03-09", start_at: "2026-03-09T07:00:00" },
     { id: "a", workout_type: "Running", workout_date: "2026-03-09", start_at: "2026-03-09T07:00:00" },
     { id: "b", workout_type: "Strength", workout_date: "2026-03-01", start_at: "2026-03-01T07:00:00" },
+    { id: "c", workout_type: "traditional_strength_training", workout_date: "2026-03-10", start_at: "2026-03-10T07:00:00" },
   ];
   const logged = [
     { sessionType: "run", startedAt: "2026-03-09T08:30:00" },
@@ -125,6 +127,16 @@ test("training sessions follow the server's run and gym rule", () => {
     { sessionType: "chest", startedAt: "2026-03-10T18:00:00", deletedAt: "2026-03-10T19:00:00" },
   ];
   assert.deepEqual(countSessions(synced, logged, "2026-03-09", "2026-03-10"), { gym: 1, run: 1 });
+});
+
+test("a logged run and a watch run less than two hours apart count once, on the log's day across a week", () => {
+  const run = { id: "w", workout_type: "running", workout_date: "2026-03-09", start_at: "2026-03-09T00:30:00" };
+  const sunday = [{ id: "l", sessionType: "run", startedAt: "2026-03-08T23:00:00" }];
+  const read = (from, to) => watchRanges(from, to).flatMap(range => [run].filter(row => row.workout_date >= range.startDate && row.workout_date <= range.endDate));
+  assert.deepEqual(countSessions(read("2026-03-02", "2026-03-08"), sunday, "2026-03-02", "2026-03-08"), { gym: 0, run: 1 });
+  assert.deepEqual(countSessions(read("2026-03-09", "2026-03-10"), sunday, "2026-03-09", "2026-03-10"), { gym: 0, run: 0 });
+  // The longest result period stays within the query's 366-day limit.
+  assert.deepEqual(watchRanges("2025-03-09", "2026-03-10"), [{ startDate: "2025-03-08", endDate: "2026-03-09" }, { startDate: "2026-03-10", endDate: "2026-03-11" }]);
 });
 
 test("a day without a reading stays empty", () => {

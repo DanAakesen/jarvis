@@ -6,7 +6,7 @@ import { Pickable, Spark, type ChartType } from "../design/charts";
 import { Empty } from "../design/Widget";
 import { Loading } from "../design/Loading";
 import { useChartGoal, useSleepGoal } from "../ui/ChartGoals";
-import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
+import { addDays, hoursText, length, muscleDays, weekStart } from "../home/home-data.mjs";
 import { muscleGroups, type Lift, type Row } from "../chat/health-data";
 import { catchUp, dayBudgets, dayEnergy, dayTotals, liftsByExercise, periodBurn, sleepShare, streaks, weeksOf, workoutTypes, zoneMinutes } from "./health-math.mjs";
 import { progressQuery } from "./health-progress.mjs";
@@ -47,6 +47,7 @@ export function TrainingYear({ selected, onSelect }: { selected: string; onSelec
   const { today } = useHealth(), training = useTraining(), active = useMetric("active_energy_burned");
   // The days the period control selects; a year is the 53 weeks that are loaded.
   const view = useWindow(), year = view.weekly ? view.year : view.days, { sessions, gymTarget, runTarget } = training;
+  const trained = useMemo(() => muscleDays(training.log.data?.items ?? []), [training.log.data]);
   const fromDay = year[0], toDay = year.at(-1)!;
   const model = useMemo(() => {
     const byDay = new Map<string, Session[]>();
@@ -63,13 +64,13 @@ export function TrainingYear({ selected, onSelect }: { selected: string; onSelec
   const inYear = sessions.filter(s => s.day >= fromDay && s.day <= toDay), count = (kind: string) => inYear.filter(s => s.kind === kind).length, weeksLoaded = year.length / 7;
   const minutes = sum(inYear.map(s => s.minutes));
   const describe = (i: number) => {
-    const list = model.byDay.get(year[i]), spent = list ? sum(list.map(s => s.minutes)) : 0;
-    return dayText(year[i], true) + (list ? " · " + (list.length > 1 ? list.length + " sessions" : "1 session") + (spent ? " · " + whole(spent) + " min" : "") : " · no training") + (model.kcal[i] === null ? "" : " · " + whole(model.kcal[i]!) + " kcal active");
+    const list = model.byDay.get(year[i]), spent = list ? sum(list.map(s => s.minutes)) : 0, muscles = trained.get(year[i])?.groups;
+    return dayText(year[i], true) + (list ? " · " + (list.length > 1 ? list.length + " sessions" : "1 session") + (spent ? " · " + whole(spent) + " min" : "") : " · no workout") + (muscles?.length ? " · " + muscles.join(", ") : "") + (model.kcal[i] === null ? "" : " · " + whole(model.kcal[i]!) + " kcal active");
   };
   // Drawn as a chart instead of the grid: minutes per day, or per week for a year.
   const per = view.weekly ? 7 : 1, buckets = Array.from({ length: Math.ceil(year.length / per) }, (_, b) => year.slice(b * per, b * per + per));
   return <Panel title="Training year" heading="Training" w={12} reads={[...training.reads, active]}>{() => !inYear.length
-    ? <Empty icon={<Barbell aria-hidden="true" />} title={"No training " + view.inPeriod}>Workouts synced from Apple Health and sessions you log appear here.</Empty>
+    ? <Empty icon={<Barbell aria-hidden="true" />} title={"No training " + view.inPeriod}>Workouts synced from Apple Health and runs you log appear here.</Empty>
     : <Pickable label="Training days" types={trainingTypes} natural="heat">{type => <>
       {type === "heat" || !type ? <DayGrid pick={false} days={year} values={model.values} today={today} selected={selected} onSelect={onSelect} describe={describe} label={"Training days " + view.inPeriod}
         weeks={model.weeks.map((week, c) => c === 0 || week.met === null ? null : week.met)} />
@@ -106,6 +107,8 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
   const served = useHealthProgress({ period: "day", date: day === today ? undefined : day }).data?.days.find(d => d.date === day);
   const night = sleep.data?.items.find(row => String(row.sleep_date).slice(0, 10) === day), asleep = served ? served.sleepHours : night ? sleepHours(night) : null;
   const sessions = training.sessions.filter(s => s.day === day), spent = sum(sessions.map(s => s.minutes));
+  const muscles = useMemo(() => muscleDays(training.log.data?.items ?? []), [training.log.data]).get(day)?.groups.join(", ");
+  const trainingFoot = [sessions.length ? sessions.length + (sessions.length === 1 ? " session" : " sessions") : muscles ? "No workout" : "Rest day", muscles].filter(Boolean).join(" · ");
   const hours = (v: unknown) => typeof v === "number" ? v : null;
   const stepsAll = valuesOf(steps.data?.items, "metric_date", view.days), pulseAll = valuesOf(resting.data?.items, "metric_date", view.days), sleepAll = valuesOf(sleep.data?.items, "sleep_date", view.days, row => sleepHours(row));
   const here = view.days.indexOf(day), stepCount = served ? served.steps : here < 0 ? null : stepsAll[here], pulse = here < 0 ? null : pulseAll[here];
@@ -138,7 +141,7 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
           bar={goal && stepCount !== null ? { share: stepCount / goal, label: whole(stepCount) + " of " + whole(goal) + " steps", tone: standing(stepCount, goal, { pace: open ? dayPace() : 1 }) } : undefined} />
         <DayTile icon={<Moon aria-hidden="true" />} label="Sleep" value={typeof asleep === "number" ? hoursText(asleep) : null} foot={usual(sleepAll, hoursText)}
           bar={typeof asleep === "number" && sleepGoal !== null ? { share: sleepShare(asleep, sleepGoal), label: hoursText(asleep) + " of " + hoursText(sleepGoal) + " asleep", tone: standing(asleep, sleepGoal, { near: .85 }) } : undefined} />
-        <DayTile icon={<Barbell aria-hidden="true" />} label="Workout" value={sessions.length ? spent ? length(spent) : sessions.length + " logged" : null} foot={sessions.length ? sessions.length + (sessions.length === 1 ? " session" : " sessions") : "Rest day"} />
+        <DayTile icon={<Barbell aria-hidden="true" />} label="Workout" value={sessions.length ? spent ? length(spent) : sessions.length + " logged" : null} foot={trainingFoot} />
         <DayTile icon={<Fire aria-hidden="true" />} label="Active calories" value={active === null ? null : whole(active)} unit="kcal" foot={usual(view.cut(energy.active), v => whole(v) + " kcal")} />
         <DayTile icon={<BowlFood aria-hidden="true" />} label="Eaten" value={eaten === null ? null : whole(eaten)} unit="kcal" foot={eaten === null ? "Not logged" : usual(view.cut(energy.eaten), v => whole(v) + " kcal")} />
         <DayTile icon={<Heartbeat aria-hidden="true" />} label="Resting pulse" value={pulse === null ? null : whole(pulse)} unit="bpm" foot={usual(pulseAll, v => whole(v) + " bpm")} />
@@ -298,11 +301,11 @@ export function SleepStages({ w = 6, title = "Sleep" }: { w?: number; title?: st
     </>}</Panel>;
 }
 
-/** What was trained in the period. Every muscle group has a tile, stronger the more workouts trained it, so a group that
+/** What was trained in the period. Every muscle group has a tile, stronger the more days trained it, so a group that
  *  was left out shows as plainly as one that was trained; below, the sessions split by kind of activity. */
-export function WorkoutTypes({ w = 4, go }: { w?: number; /** Opens the tab that has the Workout log, when this one has none. */ go?: () => void }) {
+export function WorkoutTypes({ w = 4, go }: { w?: number; /** Opens the tab that has the Muscle log, when this one has none. */ go?: () => void }) {
   const view = useWindow(), training = useTraining(), { today } = useHealth(), [picked, pick] = useMusclePick();
-  // A tap shows that group alone in the Workout log; the same tile again shows every workout.
+  // A tap shows that group alone in the Muscle log; the same tile again shows every entry.
   const choose = (name: string) => { if (go) { pick(name); go(); } else pick(picked === name ? "" : name); };
   const rows = useMemo(() => workoutTypes({ logged: training.log.data?.items ?? [], synced: training.workouts.data?.items ?? [], from: view.from, to: view.to }) as { group: "split" | "activity"; name: string; count: number; last: string }[],
     [training.log.data, training.workouts.data, view.from, view.to]);
@@ -313,16 +316,16 @@ export function WorkoutTypes({ w = 4, go }: { w?: number; /** Opens the tab that
   const partial = !!(training.log.data?.hasMore || training.workouts.data?.partial);
   return <Panel title="Workout types" w={w} flush reads={[training.workouts, training.log]}
     fresh={partial ? <span className="jv-fresh is-partial">Partial history</span> : undefined}
-    foot={<span>A workout counts once for each muscle group you tapped. Gym sessions and runs logged within two hours of a matching watch record count once. See Other in Sessions for other activities.</span>}>{() => !rows.length
-    ? <Empty icon={<Barbell aria-hidden="true" />} title={"No sessions " + view.inPeriod} />
+    foot={<span>Each muscle counts once a day, with or without a workout. Sessions are Apple Health workouts and logged runs. See Other in Sessions for other activities.</span>}>{() => !rows.length
+    ? <Empty icon={<Barbell aria-hidden="true" />} title={"No training " + view.inPeriod} />
     : <Pickable label="Workout types">{() => <div className="jv-hl-types">
         <div className="jv-kpi__label"><Barbell aria-hidden="true" />Muscle groups<span className="jv-grow" />
           <span className="jv-faint">{muscleGroups.filter(name => trained.has(name)).length} of {muscleGroups.length} trained</span></div>
-        <div className="jv-hl-muscles" role="group" aria-label="Muscle groups. Choose one to see its workouts in the Workout log.">{muscleGroups.map(name => { const row = trained.get(name);
+        <div className="jv-hl-muscles" role="group" aria-label="Muscle groups. Choose one to see its entries in the Muscle log.">{muscleGroups.map(name => { const row = trained.get(name);
           return <button type="button" key={name} disabled={!row} aria-pressed={picked === name} onClick={() => choose(name)} className={"jv-hl-muscle" + (row ? "" : " is-off")} style={{ "--v": row ? row.count / top : 0 } as unknown as CSSProperties}
-            title={row ? name + ": " + row.count + (row.count === 1 ? " workout" : " workouts") + ", last " + dayText(row.last, true) + ". Show them in the Workout log." : name + ": not trained " + view.inPeriod}>
+            title={row ? name + ": " + row.count + (row.count === 1 ? " day" : " days") + ", last " + dayText(row.last, true) + ". Show them in the Muscle log." : name + ": not trained " + view.inPeriod}>
             <span>{name}</span><b className="num-md">{row?.count ?? "–"}</b><small>{row ? ago(row.last) : "not trained"}</small></button>; })}</div>
-        {loose > 0 && <p className="jv-faint">{loose} {loose === 1 ? "workout has" : "workouts have"} no muscle groups yet. <button type="button" className="jv-link" onClick={() => choose("No muscle group")}>Show {loose === 1 ? "it" : "them"} in the Workout log</button> to tap them.</p>}
+        {loose > 0 && <p className="jv-faint">{loose} {loose === 1 ? "day has" : "days have"} a log with no muscle groups yet. <button type="button" className="jv-link" onClick={() => choose("No muscle group")}>Show {loose === 1 ? "it" : "them"} in the Muscle log</button> to tap them.</p>}
         {activity.length > 0 && <><div className="jv-kpi__label"><Heartbeat aria-hidden="true" />Activity<span className="jv-grow" /><span className="jv-faint">{sessions} {sessions === 1 ? "session" : "sessions"}</span></div>
           <Split label="Sessions by kind of activity" parts={activity.map((row, i) => ({ name: row.name, colour: tone(i % 6 + 1), value: row.count, text: String(row.count) }))} /></>}
       </div>}</Pickable>}</Panel>;

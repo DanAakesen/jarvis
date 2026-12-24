@@ -19,7 +19,7 @@ window.calls=[];
 window.jarvisWindow={workspace:async op=>{
   calls.push(op);
   if(op==="resultTasks")return {items:[{id:taskId,version:window.stale?"old":taskVersion,done:false}]};
-  if(op==="healthQuery")return {items:["walking","strength","running"].map((workout_type,id)=>({id,workout_type,workout_date:"2026-03-01",start_at:"2026-03-01T10:00:00Z"})),coverage:{hasMore:false}};
+  if(op==="healthQuery")return {items:["walking","traditional_strength_training","running"].map((workout_type,id)=>({id,workout_type,workout_date:"2026-03-01",start_at:"2026-03-01T10:00:00Z"})),coverage:{hasMore:false}};
   if(op==="resultWorkouts")return {items:[{id:"w1",startedAt:"2026-03-01T10:00:00Z",muscleGroups:["Chest"]}],hasMore:false};
   throw Error("Unexpected request");
 }};

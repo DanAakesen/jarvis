@@ -116,16 +116,17 @@ test("minutes fall in five equal zones from half the maximum heart rate", () => 
   assert.deepEqual(zoneMinutes([120], 0), [0, 0, 0, 0, 0]);
 });
 
-test("a logged session next to a synced one of the same kind counts once, and weeks are judged against both targets", () => {
+test("workouts and logged runs are sessions, muscle logs are not, and weeks are judged against both targets", () => {
   const synced = [{ id: "a", workout_type: "Traditional Strength Training", workout_date: "2026-03-02", start_at: "2026-03-02T17:00:00Z", duration_seconds: 3600, distance_value: null },
     { id: "b", workout_type: "Running", workout_date: "2026-03-04", start_at: "2026-03-04T06:00:00Z", duration_seconds: 1800, distance_value: 5000, distance_unit: "m" }];
-  const logged = [{ id: "c", sessionType: "legs_core", startedAt: "2026-03-02T17:40:00Z" }, { id: "d", sessionType: "arms_shoulders", startedAt: "2026-03-05T17:00:00Z", durationMinutes: 45 }];
+  const logged = [{ id: "c", sessionType: "legs_core", startedAt: "2026-03-02T17:40:00Z" }, { id: "d", sessionType: "arms_shoulders", startedAt: "2026-03-05T17:00:00Z", durationMinutes: 45 },
+    { id: "e", sessionType: "run", startedAt: "2026-03-06T17:00:00Z", durationMinutes: 45 }];
   const sessions = sessionsOf(synced, logged);
-  assert.deepEqual(sessions.map(s => s.id), ["a", "b", "d"]);
+  assert.deepEqual(sessions.map(s => s.id), ["a", "b", "e"]);
   assert.equal(sessions[1].km, 5);
-  const [week, next] = weeksOf(sessions, ["2026-03-02", "2026-03-09"], 2, 1);
-  assert.deepEqual([week.gym, week.run, week.met, week.minutes], [2, 1, true, 135]);
-  assert.deepEqual([next.short, next.met], [3, false]);
+  const [week, next] = weeksOf(sessions, ["2026-03-02", "2026-03-09"], 1, 1);
+  assert.deepEqual([week.gym, week.run, week.met, week.minutes], [1, 2, true, 135]);
+  assert.deepEqual([next.short, next.met], [2, false]);
   assert.equal(weeksOf(sessions, ["2026-03-02"], null, null)[0].met, null);
 });
 
@@ -145,13 +146,13 @@ test("logged workouts count per muscle group and once per kind of activity", () 
   const types = workoutTypesNow({ from: "2026-12-01",
     logged: [{ startedAt: "2026-12-08T17:35:00", sessionType: "chest_triceps_core", muscleGroups: ["Chest", "Triceps"] }, { startedAt: "2026-12-10T18:00:00", sessionType: "legs_core", muscleGroups: ["Quads", "Cardio"] },
       { startedAt: "2026-12-09T18:00:00", sessionType: "other", muscleGroups: [], title: "Climbing" }, { startedAt: "2026-11-20T18:00:00", sessionType: "cardio", muscleGroups: ["Cardio"] },
-      { startedAt: "2026-12-07T18:00:00", sessionType: "cardio", muscleGroups: ["Cardio"], deletedAt: "2026-12-07T19:00:00Z" }],
+      { startedAt: "2026-12-07T18:00:00", sessionType: "cardio", muscleGroups: ["Cardio"], deletedAt: "2026-12-07T19:00:00Z" }, { startedAt: "2026-12-08T20:00:00", sessionType: "other", muscleGroups: ["Chest"] }],
     synced: [{ workout_date: "2026-12-08", start_at: "2026-12-08T17:30:00", workout_type: "Traditional Strength Training" }, { workout_date: "2026-12-06", workout_type: "traditional_strength_training" },
       { workout_date: "2026-12-05", workout_type: "Outdoor Walk" }, { workout_date: "2026-12-04", workout_type: "walking" }] });
-  // A workout counts once for each of its groups; one from before groups existed is named as such. Earlier and removed workouts are left out.
+  // A muscle counts once a day however many logs name it. Earlier and removed logs are left out.
   assert.deepEqual(types.filter(row => row.group === "split").map(row => [row.name, row.count]), [["Cardio", 1], ["Chest", 1], ["Quads", 1], ["Triceps", 1]]);
-  // A mixed gym log counts once, and walks and climbing stay outside workout totals.
-  assert.deepEqual(types.filter(row => row.group === "activity").map(row => [row.name, row.count]), [["Strength training", 3]]);
+  // Only the two synced workouts are sessions; muscle logs, walks and climbing are not.
+  assert.deepEqual(types.filter(row => row.group === "activity").map(row => [row.name, row.count]), [["Strength training", 2]]);
   // The server returns muscle groups in its own order; the save is still confirmed.
   assert(confirmedTraining({ id: "w", muscleGroups: ["Chest", "Triceps"], deletedAt: null }, { muscleGroups: ["Triceps", "Chest"] }, "w"));
   assert(!confirmedTraining({ id: "w", muscleGroups: ["Chest"], deletedAt: null }, { muscleGroups: ["Triceps", "Chest"] }, "w"));
@@ -159,11 +160,12 @@ test("logged workouts count per muscle group and once per kind of activity", () 
   assert.equal(requestNow("exercises", { limit: "200" }).path, "/health/exercises?limit=200");
     assert.equal(activityNameNow("Indoor Run"), "Running");});
 
-import { countSessions, sessionsPerDay, sessionKind, loggedKind } from "../src/home/home-data.mjs";
+import { countSessions, sessionsPerDay, sessionKind, loggedKind, muscleDays, trainingDay } from "../src/home/home-data.mjs";
 import { filterWorkoutLog } from "../src/health/guided-health.mjs";
 
 test("Home, Health and result charts count only gym and runs, retaining raw activities", () => {
-  for (const id of [20, 50, "HKWorkoutActivityTypeFunctionalStrengthTraining", "Traditional Strenght Training", "gym"]) assert.equal(sessionKind(id), "gym");
+  for (const id of [50, "traditional_strength_training", "Traditional Strenght Training"]) assert.equal(sessionKind(id), "gym");
+  for (const id of [20, "functional_strength_training", "HKWorkoutActivityTypeFunctionalStrengthTraining"]) assert.equal(sessionKind(id), null);
   for (const id of [37, "runs", "rawValue: 37", "track run", "Treadmill Running", "trail_run", "indoor run"]) assert.equal(sessionKind(id), "run");
   for (const id of [11, 59, 63, "core_training", "cross_training", "HIIT", "cardio", "walking", "cycling", "swimming", "treadmill walk", "treadmill", "running drills"]) assert.equal(sessionKind(id), null);
   const day = "2026-03-02", next = "2026-03-03";
@@ -174,7 +176,7 @@ test("Home, Health and result charts count only gym and runs, retaining raw acti
   assert.equal(sessionsOf(synced.slice(2), []).length, 0);
   assert.deepEqual(countSessions(synced,logged,day,next), {gym:1,run:1});
   assert.deepEqual(sessionsPerDay(synced,logged,[day,next],next,"gym"), [1,0]);
-  assert.deepEqual(filterWorkoutLog(logged).map(w=>w.id), ["Chest"]);
+  assert.deepEqual(filterWorkoutLog(logged).map(w=>w.id), ["Chest","Cardio"]);
   const sessions = sessionsOf(synced,logged);
   assert.equal(sessions.length,2);
   assert.equal(sessions.at(-1).day,day);
@@ -188,8 +190,7 @@ test("ambiguous HealthKit types, explicit manual titles and gym splits", () => {
     assert.equal(sessionKind(type, "HKWorkoutActivityType.init(rawValue: 37)"), "run");
   for (const type of ["Treadmill walk", 52, "cycling", "cardio", "core_training", "swimming"])
     assert.equal(sessionKind(type, "running"), null);
-  for (const type of ["chest","legs_core","gym session","weight lifting","weight training","gym workout"])
-    assert.equal(sessionKind(type), "gym");
+  for (const type of ["chest","legs_core"]) assert.equal(sessionKind(type), null);
   for (const title of ["Morning run", "TreadmillRunning", "Løb i skoven", "Lang løbetur"])
     assert.equal(loggedKind({sessionType:"cardio",muscleGroups:["Cardio"],title}),"run");
   for (const title of ["Walking to the gym", "Treadmill", "Gåtur til gym", "HIIT", "Cardio", "walk/run"])
@@ -198,6 +199,29 @@ test("ambiguous HealthKit types, explicit manual titles and gym splits", () => {
   assert.equal(loggedKind({sessionType:"other",muscleGroups:["Core"]}),"gym");
   assert.equal(loggedKind({sessionType:"cardio",title:"Gym"}),null);
   assert.equal(loggedKind({sessionType:"legs_core"}),"gym");
+});
+
+test("generic strength wording is never proof of a gym session", () => {
+  const generic=["gym","Strength","strength_training","weight training","weight lifting","gym workout","Gym Session","HKWorkoutActivityTypeStrengthTraining"];
+  for (const type of generic) {
+    assert.equal(sessionKind(type),null,type);
+    assert.equal(sessionKind(type,"running"),null,type);
+    assert.equal(sessionKind("other",type),null,type);
+    assert.equal(sessionKind(type,50),"gym",type);
+    assert.equal(loggedKind({sessionType:type}),"gym",type);
+  }
+  for (const type of [50,"50","Traditional Strength Training","traditionalStrengthTraining","HKWorkoutActivityTypeTraditionalStrengthTraining","healthkit_50","HKWorkoutActivityType.init(rawValue: 50)"])
+    assert.equal(sessionKind(type),"gym",String(type));
+  const day="2026-03-02";
+  const logs=[{id:"m",sessionType:"gym",muscleGroups:["Back"],startedAt:day+"T06:00:00Z"}];
+  const row=(id,workout_type,extra={})=>({id,workout_type,workout_date:day,start_at:day+"T12:00:00Z",duration_seconds:1800,...extra});
+  const early=[row("g","Strength Training")];
+  assert.deepEqual(countSessions(early,logs,day,day),{gym:0,run:0});
+  assert.deepEqual(sessionsOf(early,logs,true).map(s=>[s.name,s.kind,s.unconfirmed]),[["Strength Training","other",true]]);
+  const late=[...early,row("t","Traditional Strength Training")];
+  assert.deepEqual(countSessions(late,logs,day,day),{gym:1,run:0});
+  assert.deepEqual(workoutTypesNow({logged:logs,synced:late,from:day}).map(r=>[r.name,r.count]),[["Back",1],["Strength training",1]]);
+  assert.equal(sessionsOf([row("i","Gym",{activity_identifier:"healthkit_20"})],[],true)[0].unconfirmed,undefined);
 });
 
 test("each watch workout pairs with the nearest unused manual log strictly under two hours", () => {
@@ -211,4 +235,40 @@ test("each watch workout pairs with the nearest unused manual log strictly under
   assert.deepEqual(sessionsOf([watch("a","10:00:00"),watch("b","10:02:00")],logs).map(s=>s.logId),["near","far"]);
   assert.equal(sessionsOf([watch("a","10:00:00")],[log("b","12:00:00")]).length,2);
   assert.equal(sessionsOf([watch("a","10:00:00")],[log("b","11:59:59")]).length,1);
+});
+
+test("only Traditional Strength Training is a gym session, and a muscle log belongs to its day without ever being one", () => {
+  const day="2026-03-02";
+  const gym=(id,time,extra={})=>({id,workout_date:day,workout_type:"traditional_strength_training",start_at:day+"T"+time+"Z",duration_seconds:2400,...extra});
+  const log=(id,time,muscleGroups,extra={})=>({id,sessionType:"other",muscleGroups,startedAt:day+"T"+time+"Z",durationMinutes:60,...extra});
+  const logs=[log("a","06:00:00",["Chest","Triceps"]),log("b","20:00:00",["Chest"])];
+  // No workout yet: the muscles show and nothing counts as a session, time or calories.
+  assert.deepEqual(sessionsOf([],logs,true),[]);
+  assert.deepEqual(muscleDays(logs).get(day).groups,["Chest","Triceps"]);
+  // Workouts synced later and hours away count once each; the muscles stay counted once that day.
+  for (const [synced,count] of [[[gym("w","12:00:00")],1],[[gym("w","12:00:00"),gym("x","17:00:00"),gym("w","12:00:00")],2]]) {
+    const sessions=sessionsOf(synced,logs);
+    assert.deepEqual([sessions.length,sessions.map(s=>s.logId)],[count,Array(count).fill(undefined)]);
+    assert.equal(weeksOf(sessions,[day],null,null)[0].minutes,40*count);
+    assert.deepEqual(workoutTypesNow({logged:logs,synced,from:day}).map(r=>[r.name,r.count]),[["Chest",1],["Triceps",1],["Strength training",count]]);
+  }
+  for (const workout_type of ["functional_strength_training","walking"])
+    assert.deepEqual(countSessions([gym("f","12:00:00",{workout_type})],logs,day,day),{gym:0,run:0});
+  // A link saved earlier changes nothing, and the app can no longer make one.
+  assert.deepEqual(sessionsOf([gym("w","12:00:00")],[log("a","06:00:00",["Chest"],{appleWorkoutId:"w"})]).map(s=>[s.id,s.logId]),[["w",undefined]]);
+  for (const operation of ["workoutLinkCandidates","linkWorkout","unlinkWorkout"])
+    assert.throws(()=>requestNow(operation,{id:"0f0e0d0c-0b0a-4908-8706-050403020100",appleWorkoutId:"a"}));
+});
+
+test("a muscle log's day is its Copenhagen date across midnight, weeks and summer time, and follows an edit", () => {
+  assert.equal(trainingDay("2026-03-01T22:30:00Z"),"2026-03-01");
+  assert.equal(trainingDay("2026-03-01T23:30:00Z"),"2026-03-02");
+  assert.equal(trainingDay("2026-07-01T22:30:00Z"),"2026-07-02");
+  assert.equal(trainingDay("2026-03-02T00:30:00+01:00"),"2026-03-02");
+  assert.equal(trainingDay("nonsense"),"");
+  const entry={id:"a",sessionType:"other",muscleGroups:["Back"],startedAt:"2026-03-01T23:30:00Z"};
+  assert.deepEqual(workoutTypesNow({logged:[entry],synced:[],from:"2026-02-23",to:"2026-03-01"}),[]);
+  assert.deepEqual(workoutTypesNow({logged:[entry],synced:[],from:"2026-03-02"}).map(r=>r.name),["Back"]);
+  assert.deepEqual([...muscleDays([{...entry,startedAt:"2026-03-04T10:00:00Z"}]).keys()],["2026-03-04"]);
+  assert.equal(muscleDays([{...entry,deletedAt:"2026-03-05T00:00:00Z"}]).size,0);
 });

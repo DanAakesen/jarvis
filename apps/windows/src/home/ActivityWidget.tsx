@@ -14,7 +14,7 @@ import { dayEnergy, dayTotals, sleepPercent } from "../health/health-math.mjs";
 import { calendarLastMonth } from "../health/guided-health.mjs";
 import { previousBounds } from "../health/health-progress.mjs";
 import { changeWay, standing, standingWord, weekStanding, type Tone } from "../design/standing.mjs";
-import { addDays, countSessions, daysBetween, hoursText, latest, mean, perDay, periodStart, progress, sessionsOf, sessionsPerDay, tileGrid, weekStart } from "./home-data.mjs";
+import { addDays, countSessions, daysBetween, hoursText, latest, mean, muscleDays, perDay, periodStart, progress, sessionsOf, sessionsPerDay, tileGrid, watchRanges, weekStart } from "./home-data.mjs";
 import { useHomeRead } from "./useHomeRead";
 
 type Page = QueryPage<Row> & { freshness?: { sourceProcessedCommittedAt?: string | null } };
@@ -106,10 +106,11 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
     useCallback((): Page => ({ status: "available", coverage: { hasMore: false }, items: days.filter((_, i) => i % 5 !== 3).map((day, i) => ({ meal_date: day, energy_kcal: 1900 + (i * 173) % 520 })) }), [first, today]), listReport);
   const sleep = useHomeRead<Page>(account, "healthQuery", { source: "daily.health.sleep", ...range },
     useCallback(sample(days, "sleep_date", i => 6.7 + (i % 4) * .3), [first, today]), listReport);
-  const workouts = useHomeRead<Page>(account, "healthQuery", { source: "daily.health.workouts", startDate: monday, endDate: today, limit: 100 },
+  const workouts = useHomeRead<Page>(account, "healthQuery", { source: "daily.health.workouts", ...watchRanges(monday, today)[0], limit: 100 },
     useCallback((): Page => ({ status: "available", coverage: { hasMore: false }, items: [{ id: "sample", workout_type: "Traditional Strength Training", workout_date: monday, start_at: monday + "T17:30:00" },
       ...(monday === today ? [] : [{ id: "sample-today", workout_type: "Traditional Strength Training", workout_date: today, start_at: today + "T07:30:00", active_energy_value: 187, active_energy_unit: "kcal" }])] }), [monday, today]), listReport);
-  const logged = useHomeRead<Log>(account, "workoutLog", { days: 7 }, sampleLog, logReport);
+  // Last week's logs too: a run logged late on Sunday pairs with its watch run after midnight and counts on the log's day.
+  const logged = useHomeRead<Log>(account, "workoutLog", { days: 14 }, sampleLog, logReport);
   const training = useHomeRead<Targets>(account, "trainingTargets", {}, sampleTargets, targetsReport);
   const budget = useHomeRead<Budget & { kcal: { state?: string; reasons?: string[] } }>(account, "nutritionBudget", {}, sampleBudget, budgetReport);
   const health = useHomeRead<HealthProgress>(account, "healthProgress", { period: "day" }, useCallback(() => sampleProgress({ period: "day" }, today), [today]), progressReport);
@@ -233,7 +234,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
         budgetNote={budgetNote ?? (typeof kcal?.remainingKcal === "number" ? null : text(budget, "Not enough data today"))} protein={todayRead?.todayBudget.protein ?? budget.data?.protein}
         steps={{ value: serverDay ? serverDay.steps : todayOf(steps, "metric_date", stepOf), target: stepTarget, note: serverDay ? "No steps synced today" : text(steps, "No steps synced today") }}
         sleep={{ value: serverDay ? serverDay.sleepHours : todayOf(sleep, "sleep_date", sleepValue), target: sleepTarget, targetUnavailable: sleepTargetUnavailable, note: serverDay ? "No sleep synced for last night" : text(sleep, "No sleep synced for last night") }}
-        workouts={todaySessions} log={logMap} openHealth={openHealth} openTargets={openTargets} />
+        workouts={todaySessions} log={logMap} muscles={muscleDays(logged.data?.items ?? []).get(today)?.groups ?? []} openHealth={openHealth} openTargets={openTargets} />
     : <div className={"jv-kpis jv-kpis--fit" + (roomy ? " jv-kpis--roomy" : "") + tight + (tiles.tileWidth < 130 ? " jv-kpis--narrow" : "")} ref={watch} style={{ "--cols": tiles.columns } as React.CSSProperties}>
       {!tileParts.some(show) && <p className="jv-note-line">Protein is shown in the Day view.</p>}
       {show("gym") && <Tile numbers={numbers} icon={<Barbell size={size} />} id="gym" colour={widget.colours.gym} label="Gym" {...gym} open={() => openHealth({ metric: "training", period: "Week" })} />}

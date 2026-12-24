@@ -1,12 +1,12 @@
 import { usePageState } from "../design/PageMemory";
 import { Columns } from "../design/Columns";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Barbell, BowlFood, CaretRight, Footprints, Moon, NotePencil, PencilSimple, Scales, X } from "@phosphor-icons/react";
 import type { Note } from "../library/useLibrary";
 import { mobileLog } from "../library/gym-note";
 import { Empty } from "../design/Widget";
 import { ChartGoals, useChartGoal, useSleepGoal } from "../ui/ChartGoals";
-import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
+import { addDays, hoursText, length, loggedKind, muscleDays, trainingDay, weekStart } from "../home/home-data.mjs";
 import { dayPace, shareStanding, standing, standingWord } from "../design/standing.mjs";
 import { budgetReport, listReport, localTime, metrics, monthName, monthReport, quantity, sampleBudget, sampleHistory, sampleMeals, sessions as sessionNames, workoutName, type Budget, type HealthHistory, type Lift, type Meal, type MealPage, type Metric, type Row, type Workout } from "../chat/health-data";
 import { HealthReadings } from "../chat/HealthReadings";
@@ -59,19 +59,21 @@ export function WeeksTarget() {
         <td className="is-num">{whole(week.minutes)}</td></tr>)}</tbody></table></Columns></div>}</Panel>;
 }
 
-export function SessionsTable({ selected, onSelect, edit, filter: controlledFilter, onFilter }: { selected?: string; onSelect: (id: string) => void; /** Opens a lift, or a workout logged by hand, to change it. */ edit: (entry: Workout | Lift) => void; filter?: "all" | "gym" | "run" | "other"; onFilter?: (next: "all" | "gym" | "run" | "other") => void }) {
+export function SessionsTable({ selected, onSelect, edit, filter: controlledFilter, onFilter }: { selected?: string; onSelect: (id: string) => void; /** Opens a lift, the muscle log of a gym session's day, or a run logged by hand, to change it. */ edit: (entry: Workout | Lift) => void; filter?: "all" | "gym" | "run" | "other"; onFilter?: (next: "all" | "gym" | "run" | "other") => void }) {
   const training = useTraining(), lifts = useLifts(), view = useWindow(), [storedFilter, setStoredFilter] = usePageState<"all" | "gym" | "run" | "other">("workouts", "all");
   const filter = controlledFilter ?? storedFilter, setFilter = onFilter ?? setStoredFilter;
   const rows = (filter === "other" ? training.activities : training.sessions).filter(s => s.day >= view.from && s.day <= view.to && (filter === "all" || s.kind === filter)).reverse();
-  const record = (session: Session) => (lifts.data?.items ?? []).filter(lift => dayOf(lift.performedAt) === session.day);
+  const trained = useMemo(() => muscleDays(training.log.data?.items ?? []), [training.log.data]);
+  const record = (session: Session) => (lifts.data?.items ?? []).filter(lift => trainingDay(lift.performedAt) === session.day);
   const show = (value: number | null, digits = 0) => value === null ? <span className="jv-faint">–</span> : fixed(digits)(value);
-  return <Panel title={filter === "other" ? "Other activities" : "Sessions"} sub={rows.length + " " + view.inPeriod + (filter === "other" ? " · newest first" : " · Manual + Apple Health")} w={7} flush reads={training.reads}
+  const pencil = (workout: Workout, label: string) => <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={label} onClick={e => { e.stopPropagation(); edit(workout); }}><PencilSimple size={14} aria-hidden="true" /></button>;
+  return <Panel title={filter === "other" ? "Other activities" : "Sessions"} sub={rows.length + " " + view.inPeriod + (filter === "other" ? " · newest first" : " · Apple Health + logged runs")} w={7} flush reads={training.reads}
     controls={<div className="jv-seg" role="group" aria-label="Kind of session" data-control="choice">{(["all", "gym", "run", "other"] as const).map(kind => <button type="button" key={kind} aria-pressed={filter === kind} onClick={() => setFilter(kind)}>{kind === "all" ? "Workouts" : kindName[kind]}</button>)}</div>}>{() => !rows.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title={"No " + (filter === "all" ? "" : kindName[filter].toLowerCase() + " ") + "sessions " + view.inPeriod} />
     : <div className="jv-scroll jv-hl-tall"><Columns id="tabwidgets.2"><table className="jv-table"><thead><tr><th>Date</th><th>Kind</th><th>Start</th><th className="is-num">Duration</th><th className="is-num">Avg bpm</th><th className="is-num">Max bpm</th><th className="is-num">Active kcal</th><th className="is-num">km</th><th>Lift</th><th className="is-num">kg</th><th className="is-num">Reps</th><th className="is-num">Sets</th><th>PR</th><th><span className="jv-sr">Change</span></th></tr></thead>
       <tbody>{rows.map(session => <tr key={session.id} aria-selected={session.id === selected} className={session.synced ? "jv-hl-pick" : undefined} onClick={session.synced ? () => onSelect(session.id) : undefined}>
         <td>{session.synced ? <button type="button" className="jv-link" aria-label={"Show the heart rate of the session on " + dayText(session.day, true)} onClick={e => { e.stopPropagation(); onSelect(session.id); }}>{dayText(session.day, true)}</button> : dayText(session.day, true)}</td>
-        <td>{session.kind === "other" ? activityName(session.name) : kindName[session.kind]}{!session.synced && <span className="jv-faint"> · logged</span>}</td>
+        <td>{session.kind === "other" ? activityName(session.name) : kindName[session.kind]}{session.kind === "gym" && !!trained.get(session.day)?.groups.length && <span className="jv-faint"> · {trained.get(session.day)!.groups.join(", ")}</span>}{!session.synced && <span className="jv-faint"> · logged</span>}{session.unconfirmed && <span className="jv-faint"> · type unconfirmed</span>}</td>
         <td>{new Date(session.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</td>
         <td className="is-num">{session.minutes === null ? <span className="jv-faint">–</span> : whole(session.minutes) + " min"}</td>
         <td className="is-num">{show(session.avg)}</td><td className="is-num">{show(session.max)}</td><td className="is-num">{show(session.activeKcal)}</td><td className="is-num">{show(session.km, 2)}</td>
@@ -79,12 +81,13 @@ export function SessionsTable({ selected, onSelect, edit, filter: controlledFilt
         {(lifts => [<td key="lift">{each(lifts, lift => <button type="button" className="jv-link" title={"Change " + lift.exerciseName} onClick={e => { e.stopPropagation(); edit(lift); }}>{lift.exerciseName}</button>)}</td>, <td key="kg" className="is-num">{each(lifts, lift => fixed(lift.weightKg % 1 ? 1 : 0)(lift.weightKg))}</td>,
           <td key="reps" className="is-num">{each(lifts, lift => lift.reps)}</td>, <td key="sets" className="is-num">{each(lifts, lift => lift.sets)}</td>,
           <td key="pr">{each(lifts, lift => lift.isBest ? <span className="jv-hl-pr">PR</span> : " ")}</td>])(record(session))}
-        {/* A session logged by hand opens for change; one the watch recorded has nothing to change here. */}
-        <td>{(workout => workout && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Change the workout of " + dayText(session.day, true)} onClick={e => { e.stopPropagation(); edit(workout); }}><PencilSimple size={14} aria-hidden="true" /></button>)(session.synced ? undefined : training.log.data?.items.find(workout => workout.id === session.id))}</td>
+        {/* A gym session changes the muscle logs of its day, a run its own log; a watch run on its own has nothing to change here. */}
+        <td>{session.kind === "gym"
+          ? (trained.get(session.day)?.logs ?? []).map(log => <div key={log.id} className="jv-hl-line">{pencil(log, "Change the muscles of " + localTime(log.startedAt))}</div>)
+          : (workout => workout && pencil(workout, "Change the run of " + dayText(session.day, true)))(training.log.data?.items.find(workout => workout.id === session.logId))}</td>
       </tr>)}</tbody></table></Columns></div>}</Panel>;
 }
 const each = (lifts: Lift[], cell: (lift: Lift) => ReactNode) => lifts.map(lift => <div key={lift.id} className="jv-hl-line">{cell(lift)}</div>);
-const dayOf = (iso: string) => { const d = new Date(iso); return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-"); };
 
 export function Runs() {
   const { today } = useHealth(), training = useTraining();
@@ -122,13 +125,14 @@ export function WorkoutLog({ edit, w }: { edit: (workout: Workout) => void; w: n
   const items = filterWorkoutLog(log.data?.items ?? [], { from: view.from, to: view.to, muscle });
   // A group tapped in Workout types brings this list into view.
   useEffect(() => { if (muscle && takeMusclePick()) document.querySelector("[data-layout-panel=\"Workout log\"]")?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [muscle]);
-  return <Panel title="Workout log" sub={items.length + (items.length === 1 ? " workout" : " workouts") + " · " + view.text} w={w} flush reads={[log]}
+  // The panel keeps its layout key; its heading names what it lists.
+  return <Panel title="Workout log" heading="Muscle log" sub={items.length + (items.length === 1 ? " entry" : " entries") + " · " + view.text} w={w} flush reads={[log]}
     fresh={log.data?.hasMore ? <span className="jv-fresh is-partial">Newest {log.data.items.length} loaded</span> : undefined}
-    controls={muscle ? <button type="button" className="jv-chip jv-hl-filter" title="Show every workout" onClick={() => setMuscle("")}>{muscle}<X size={11} weight="bold" aria-hidden="true" /><span className="jv-sr">, remove the filter</span></button> : undefined}>{() => !items.length
-    ? <Empty icon={<NotePencil aria-hidden="true" />} title={muscle ? "No logged workout for " + muscle.toLowerCase() + " " + view.inPeriod : "No workouts logged " + view.inPeriod} />
-    : <div className="jv-scroll jv-hl-tall">{items.map(workout => <button type="button" className="jv-hl-rowbtn" key={workout.id} aria-label={"Change the workout of " + localTime(workout.startedAt)} onClick={() => edit(workout)}>
+    controls={muscle ? <button type="button" className="jv-chip jv-hl-filter" title="Show every entry" onClick={() => setMuscle("")}>{muscle}<X size={11} weight="bold" aria-hidden="true" /><span className="jv-sr">, remove the filter</span></button> : undefined}>{() => !items.length
+    ? <Empty icon={<NotePencil aria-hidden="true" />} title={muscle ? "Nothing logged for " + muscle.toLowerCase() + " " + view.inPeriod : "No muscles logged " + view.inPeriod} />
+    : <div className="jv-scroll jv-hl-tall">{items.map(workout => <button type="button" className="jv-hl-rowbtn" key={workout.id} aria-label={"Change the muscles of " + localTime(workout.startedAt)} onClick={() => edit(workout)}>
         <span><b>{workoutName(workout)}</b><small>{localTime(workout.startedAt)}{workout.vault === "pending" ? " · vault copy pending" : ""}</small></span>
-        <em>{workout.durationMinutes == null ? "" : workout.durationMinutes + " min"}</em><PencilSimple size={14} aria-hidden="true" /></button>)}</div>}</Panel>;
+        <em>{loggedKind(workout) === "run" && workout.durationMinutes != null ? workout.durationMinutes + " min" : ""}</em><PencilSimple size={14} aria-hidden="true" /></button>)}</div>}</Panel>;
 }
 
 export function GymNotes({ notes, open }: { notes: Note[]; open: (path: string, directory: string) => void }) {
