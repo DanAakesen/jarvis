@@ -323,7 +323,7 @@ function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: numbe
     },
     app_opens_together: {
       type: 'noul',
-      instructions: 'Looking only at state.text, may all the apps and browsers Dan asks to have opened now be started at the same moment? Answer 0 if he states an order among them, such as first, then, after that or before, or if one of them depends on another or on other work.',
+      instructions: 'Looking only at state.text, may all the apps and browsers Dan asks to have opened now be started at the same moment? Answer 1 when he states no order or dependency among them: naming them together, such as joined by "and" or commas, states neither. Answer 0 if he states an order among them, such as first, then, after that or before, or if one of them depends on another or on other work.',
     },
     only_app_opens: {
       type: 'noul',
@@ -621,6 +621,26 @@ export interface ClassificationAppOpens {
   readonly complete: boolean;
 }
 
+/** Score bands and counts only, never words from the message. `≥0.9` is what every app-open gate requires. */
+export interface AppOpenGate {
+  readonly appIntent: string;
+  readonly appIndependent: string;
+  readonly appTogether: string;
+  readonly appOnly: string;
+  readonly appCount: string;
+  /** How many apps Decision counted, when it gave a count. */
+  readonly appsCounted?: number;
+  /** Apps named with enough confidence, and names it chose with too little. */
+  readonly appsNamed: number;
+  readonly appsUnsure: number;
+}
+
+function gateBand(score: unknown): string {
+  return !validProbability(score) ? 'missing'
+    : score >= reflexCompleteCommandThreshold ? '≥0.9'
+      : score >= 0.8 ? '0.8–0.9' : score >= 0.5 ? '0.5–0.8' : '<0.5';
+}
+
 export interface ReflexClassification {
   readonly addressed: boolean;
   readonly intent: 'action' | 'question' | 'other';
@@ -634,6 +654,8 @@ export interface ReflexClassification {
   readonly wholeRequestScore?: number;
   /** Apps Dan asks to have opened now, each safe to start at once; see `startAppOpens`. */
   readonly appOpens?: ClassificationAppOpens;
+  /** What each app-open judgment said, so the log can name the one that held a launch back. */
+  readonly appGate?: AppOpenGate;
   readonly target: ReflexTarget | null;
   /** Set when Decision identifies a Windows app or browser command that cannot execute (zero tool calls, zero PI). */
   readonly terminalCommand?: WindowsCommandNoExecReason;
@@ -1876,6 +1898,7 @@ export function createJevReflexClassifier(
       }
 
       let appOpens: ClassificationAppOpens | undefined;
+      let appGate: AppOpenGate | undefined;
       // Several apps in one message: no single control target can stand for it.
       let severalApps = false;
       let appsOnly = false;
@@ -1892,18 +1915,35 @@ export function createJevReflexClassifier(
               given.confidence >= jevChoiceConfidenceThreshold
             ? given.choice : undefined;
         };
+        const names: string[] = [];
+        let covered = 0;
+        let unsure = 0;
+        for (const { key, start, names: offered } of appOpenQuestions.positions) {
+          if (start < covered) continue;
+          const app = offered.get(confidentChoice(key) ?? '');
+          if (!app) {
+            const given = answer(answers, key, 'choice')?.choice;
+            if (typeof given === 'string' && offered.has(given)) unsure += 1;
+            continue;
+          }
+          covered = start + app.split(/\s+/u).length;
+          if (!names.some((name) => isSameApp(name, app))) names.push(app);
+        }
+        const countAnswer = answer(answers, 'app_open_count', 'choice');
+        const rawCount = /^count_(\d+)$/u.exec(String(countAnswer?.choice))?.[1];
+        appGate = {
+          appIntent: gateBand(intentAnswer.confidence),
+          appIndependent: gateBand(answer(answers, 'independent_app_open', 'noul')?.noul),
+          appTogether: gateBand(answer(answers, 'app_opens_together', 'noul')?.noul),
+          appOnly: gateBand(answer(answers, 'only_app_opens', 'noul')?.noul),
+          appCount: gateBand(countAnswer?.confidence),
+          ...(rawCount === undefined ? {} : { appsCounted: Number(rawCount) }),
+          appsNamed: names.length,
+          appsUnsure: unsure,
+        };
         if (confidently('independent_app_open') && addressed >= reflexAddressedThreshold && intent === 'action' &&
             intentAnswer.confidence >= jevChoiceConfidenceThreshold &&
             (completeCommandScore === undefined || completeCommandScore >= reflexCompleteCommandThreshold)) {
-          const names: string[] = [];
-          let covered = 0;
-          for (const { key, start, names: offered } of appOpenQuestions.positions) {
-            if (start < covered) continue;
-            const app = offered.get(confidentChoice(key) ?? '');
-            if (!app) continue;
-            covered = start + app.split(/\s+/u).length;
-            if (!names.some((name) => isSameApp(name, app))) names.push(app);
-          }
           const counted = confidentChoice('app_open_count');
           const count = counted === undefined ? undefined : Number(counted.slice('count_'.length));
           severalApps = names.length > 1 || (count ?? 0) > 1;
@@ -1949,6 +1989,7 @@ export function createJevReflexClassifier(
         }),
         ...(terminalCommand ? { terminalCommand } : {}),
         ...(appOpens ? { appOpens } : {}),
+        ...(appGate ? { appGate } : {}),
         ...(v2Prepared && (v2Prepared.status === 'eligible' || v2Prepared.status === 'degraded') ? {
           windowsV2: {
             prepared: v2Prepared,
@@ -3061,6 +3102,7 @@ export function logReflexDecision(
     // The action wrote a finished reply. Whether the turn then ends with it, or steering or a stop hands it to PI or
     // ends it, is logged where the turn ends (chat.fast_path_turn, voice.fast_path_turn).
     ...(action?.reply ? { replyReady: true } : {}),
+    ...classification?.appGate,
   }, 'reflex.decision');
 }
 
@@ -4296,8 +4338,9 @@ export async function runReflexTurn(
         options.onLatency?.('reflex_action', actionStartedAt);
       }
       if (options.source !== 'voice-partial' && !dispatchStarted && !runSignal.aborted && request.server.toolCallStore) {
-        if (classification?.appOpens && classification.wholeRequest !== true) {
-          options.onIndependentAppOpen?.(classification.appOpens.targets);
+        if (classification?.appOpens && classification.wholeRequest !== true && options.onIndependentAppOpen) {
+          if (!action) failureReason = 'app_opens';
+          options.onIndependentAppOpen(classification.appOpens.targets);
         }
         if (isBeyondOneCommand(classification, action)) options.onBeyondOneCommand?.();
         else if (isUnplaced(classification, action)) options.onUnplaced?.();
@@ -4748,7 +4791,9 @@ export function findAppOpens(
       classification = result;
       const opens = classification?.appOpens;
       // One app that is all the message asks for stays with PI, as before.
-      return opens && (opens.complete || classification?.wholeRequest !== true) ? opens : undefined;
+      if (!opens || !(opens.complete || classification?.wholeRequest !== true)) return undefined;
+      failureReason = 'app_opens';
+      return opens;
     } catch {
       failureReason = 'unexpected_error';
       return undefined;
@@ -4803,7 +4848,10 @@ export async function runWindowsChatAppOpen(
         action = await appOpensAction(launched.launches);
       } else if (onIndependentOpen && opens && classification?.wholeRequest !== true) {
         const opening = startAppOpens(request, opens.targets, messageId, origin, signal);
-        if (opening) onIndependentOpen(opening);
+        if (opening) {
+          failureReason = 'app_opens';
+          onIndependentOpen(opening);
+        }
         return null;
       } else {
         if (classification?.target?.choice !== 'pc_app_open' || classification.terminalCommand ||

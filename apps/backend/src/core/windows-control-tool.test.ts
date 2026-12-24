@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
 import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceCommand, WorkspaceSnapshot } from '@jarvis/contracts';
@@ -104,6 +105,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     readonly onBrowserFrame?: (frame: Record<string, unknown>) => unknown;
     readonly onBrowserDecide?: () => Promise<Record<string, unknown>>;
     readonly reflexClassifier?: ReflexClassifier;
+    /** Receives the sanitised log records, one JSON line each. */
+    readonly onLog?: (line: string) => void;
   }) {
     const owner = baseConfig.auth.ownerObjectId;
     const piAuth = createPiAuth(baseConfig.auth.tenantId, 'C'.repeat(43));
@@ -194,7 +197,12 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       },
     };
 
-    const app = buildApp(baseConfig, createLogger({ ...baseConfig, logLevel: 'silent' } as unknown as typeof baseConfig), {
+    const logger = options.onLog
+      ? createLogger({ logLevel: 'info' }, undefined, new Writable({
+        write(chunk: Buffer, _encoding, done) { options.onLog!(chunk.toString()); done(); },
+      }))
+      : createLogger({ ...baseConfig, logLevel: 'silent' } as unknown as typeof baseConfig);
+    const app = buildApp(baseConfig, logger, {
       modules: [
         coreModule,
         createConversationModule(),
@@ -2243,6 +2251,49 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       await h.sendChat('Open Spotify and that other one');
       expect(h.pc.commands.map(({ arguments: args }) => args)).toEqual([{ app: 'Spotify' }]);
       expect(h.piInputs[1]!.fastPathNote).toContain('Opening Spotify for this message now.');
+    });
+
+    /** The same answers, with the route split between the two apps and one judgment less sure. */
+    function lessSure(doubt: { together?: number; chromeName?: number } = {}) {
+      return async (body: DecisionBody) => {
+        const { answers } = await (await alsoOpens(['Spotify', 'Chrome'], { only: true })(body)).json() as {
+          answers: Record<string, { choice?: string; confidence?: number; noul?: number }>;
+        };
+        for (const [key, { criteria }] of Object.entries(body.questions ?? {})) {
+          if (criteria && 'pc_app_open' in criteria) answers[key] = choice('pc_app_open', 0.7);
+          const chosen = criteria?.[answers[key]?.choice ?? ''];
+          if (key.startsWith('app_at_') && chosen === '"Chrome"' && doubt.chromeName !== undefined) {
+            answers[key]!.confidence = doubt.chromeName;
+          }
+        }
+        if (doubt.together !== undefined) answers.app_opens_together = noul(doubt.together);
+        return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+    }
+
+    it.each([
+      ['only the route is split between them', {}, ['Spotify', 'Chrome'],
+        { reason: 'executed', appTogether: '≥0.9', appsNamed: 2, appsUnsure: 0 }],
+      ['their order is unsure', { together: 0.7 }, [],
+        { reason: 'low_confidence', appTogether: '0.5–0.8', appsNamed: 2, appsUnsure: 0 }],
+      ['one name is unsure', { chromeName: 0.6 }, ['Spotify'],
+        { reason: 'app_opens', appTogether: '≥0.9', appsNamed: 1, appsUnsure: 1 }],
+    ] as const)('launches what is sure and logs which gate decided when %s', async (_case, doubt, opened, logged) => {
+      const lines: string[] = [];
+      const h = pcHarness({
+        onDecision: lessSure(doubt), onLog: (line) => { lines.push(line); },
+        async *piStream() { yield 'On it.'; },
+      });
+
+      await h.sendChat('Åbn Spotify og Chrome');
+
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app').map(({ arguments: args }) => args))
+        .toEqual(opened.map((app) => ({ app })));
+      expect(h.piInputs).toHaveLength(opened.length === 2 ? 0 : 1);
+      const decisions = lines.filter((line) => line.includes('"reflex.decision"'));
+      expect(decisions).toHaveLength(1);
+      expect(JSON.parse(decisions[0]!)).toMatchObject({ ...logged, appsCounted: 2, appIndependent: '≥0.9' });
+      expect(decisions[0]).not.toMatch(/Spotify|Chrome/u);
     });
 
     it('opens two apps beside PI for a long message whose later steps depend on them', async () => {

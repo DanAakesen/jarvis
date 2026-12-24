@@ -1845,6 +1845,16 @@ describe('structured log export', () => {
     expect(JSON.parse(records[1]!)).not.toHaveProperty('reason');
     logger.info({ reason: 'billing' }, 'reflex.decision');
     expect(JSON.parse(records[2]!)).toHaveProperty('reason', 'billing');
+    const gates = {
+      reason: 'app_opens', appIntent: '≥0.9', appIndependent: '0.8–0.9', appTogether: '0.5–0.8', appOnly: '<0.5',
+      appCount: 'missing', appsCounted: 2, appsNamed: 1, appsUnsure: 0,
+    };
+    logger.info(gates, 'reflex.decision');
+    expect(JSON.parse(records[3]!)).toMatchObject(gates);
+    logger.info({ appTogether: 'band-secret', appCount: 0.93, appsNamed: 'name-secret', appsUnsure: 256 }, 'reflex.decision');
+    for (const field of ['appTogether', 'appCount', 'appsNamed', 'appsUnsure']) {
+      expect(JSON.parse(records[4]!)).not.toHaveProperty(field);
+    }
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });

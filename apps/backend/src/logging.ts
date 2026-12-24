@@ -277,9 +277,10 @@ const reflexReasons = new Set([
   'low_confidence', 'confirmation_required', 'no_target', 'unsafe_target', 'unauthorized',
   'audit_unavailable', 'invalid_arguments', 'execution_failed', 'refused', 'error',
   'already_executed', 'shared_context_required', 'billing', 'auth', 'rate_limited', 'timeout',
-  'invalid_answer', 'network_error', 'partial_request',
+  'invalid_answer', 'network_error', 'partial_request', 'app_opens',
   ...windowsCommandTerminalStatuses,
 ]);
+const appGateBands = new Set(['missing', '<0.5', '0.5–0.8', '0.8–0.9', '≥0.9']);
 const visualPathReasons = new Set([
   'image_attached', 'image_request_accepted', 'image_context_limit',
   'image_accepted', 'image_rejected', 'image_timeout', 'image_unavailable',
@@ -1285,6 +1286,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     for (const key of ['decisionMs', 'actionMs']) {
       const value = input[key];
       if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
+    }
+    for (const key of ['appIntent', 'appIndependent', 'appTogether', 'appOnly', 'appCount']) {
+      if (appGateBands.has(String(input[key]))) fields[key] = input[key];
+    }
+    for (const key of ['appsCounted', 'appsNamed', 'appsUnsure']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 255) fields[key] = value;
     }
     if (typeof input.tool === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(input.tool)) fields.tool = input.tool;
     if (typeof input.reason === 'string' &&
