@@ -95,7 +95,8 @@ import { handOffToPi, serializeAskJarvis } from './tool-policy.js';
  *  W12 Dan's typed text has no documented path to the live model. The only documented text-in events are the three `session.*.append`
  *     events (instructions: trusted application text, never Dan's; commentary: spoken aloud; thinking: quiet context, no reply,
  *     500 tokens, `delegation_id` null for the whole session). `appendContext` sends the quiet one, and its `*.appended` ack
- *     means "accepted for injection", never "the model used it". The host decides whether to call it at all (live-typed-input.ts).
+ *     means "accepted for injection", never "the model used it". The host decides whether to call it at all. A typed Send uses it
+ *     to carry the finished answer with an instruction to say it aloud (live-typed-input.ts T12), unverified on a real call.
  *  W13 `appendSpoken` sends `session.commentary.append` with `delegation_id` null: the documented "content the model should say aloud".
  *     UNVERIFIED: whether a session-level commentary with no delegation open is voiced at once, after the model's current turn, or
  *     not at all, and in what words. Nothing reports that it was heard: WebRTC audio is a media track with no output-audio-done
@@ -673,7 +674,7 @@ export interface LiveTransport {
   revokeShare(source: LiveShareSource, reason?: string): void;
   /** The host's receipt route says what a device did about a call this transport stopped (W9). */
   reportEffect(report: LiveEffectReport): LiveEffectOutcome;
-  /** Quiet context for the live session (W12): never spoken, never a reply, never work. The answer arrives as a `context` lifecycle event. */
+  /** Quiet context for the live session (W12): the channel itself asks for no reply and starts no work. The answer arrives as a `context` lifecycle event. */
   appendContext(content: string, eventId: string): LiveContextOutcome;
   /** Content the live model should say aloud, session-level (W13). Acknowledged is not spoken, and nothing says it was heard. */
   appendSpoken(content: string, eventId: string): LiveContextOutcome;

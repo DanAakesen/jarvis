@@ -27,7 +27,8 @@ import { whenAborted } from './tool-policy.js';
  *    (trusted application text), `session.commentary.append` (spoken aloud, possibly paraphrased) and `session.thinking.append`
  *    (quiet context, no reply, 500 tokens, `delegation_id` null for the whole session). Their `*.appended` acks mean "accepted for
  *    injection", never "consumed" or "spoken". `response.item.create` and `response.create` are for Responses delegation only.
- *    So a typed turn that Live reads AND answers aloud in the same session has no native path: this module never claims one.
+ *    So a typed turn has no native path, and this module never claims one. To have the answer said aloud it sends one
+ *    `session.thinking.append` with `delegation_id` null carrying an owner-approved instruction (`liveTypedReplyAloud`, T12).
  *  - Nothing says an answer was heard: WebRTC audio is a media track, and there is no output-audio-done event. Four words are kept
  *    apart everywhere: SAVED (the receipt: Dan's message is persisted, nothing more), STORED (the Jarvis answer is persisted in the
  *    conversation, so Chat has it whatever Live does), INJECTED (Foundry acknowledged an append: accepted for injection, never
@@ -54,9 +55,10 @@ import { whenAborted } from './tool-policy.js';
  *     turn (it has no Realtime response to wait for), or the clients would be told twice, or wrongly.
  *  T6 History has no `clientMessageId`, so after a reconnect the host cannot say whether an id was saved. Its dedupe memory ends with
  *     the connection (as the relay's does); the client reconciles from History and never resends blindly.
- *  T7 There is no context-only path: a typed turn is never handed to Live as quiet context beside a reply of its own. Live starts a
- *     session without the earlier one's context (W7) and nothing is replayed into a new epoch: a turn is bound to the epoch and the
- *     grant it was accepted in, and an answer for a session that is gone is stored, reported `not_delivered` and never replayed.
+ *  T7 One append per stored answer, carrying Dan's message and that answer as quoted data, and nothing else: no typed user turn, no
+ *     response request and no second append. Live starts a session without the earlier one's context (W7) and nothing is replayed into
+ *     a new epoch: a turn is bound to the epoch and the grant it was accepted in, and an answer for a session that is gone is stored,
+ *     reported `not_delivered` and never replayed.
  *     A reconnect of the same grant never drops a saved message: it is asked in the new call, without the old call's Windows origin,
  *     or, saved while no call is live, it is not asked and the client is told there is no reply (T5).
  *  T8 `microphoneSuspended` (boolean) is accepted on both scopes, as 28fea0668 does, and passed to `busy` as a hint. A client may
@@ -72,12 +74,15 @@ import { whenAborted } from './tool-policy.js';
  *  T11 A typed turn answered through the existing Jarvis turn is `ask_jarvis` with `typed: true` on the transport's one ask lane (W14),
  *     text only: the frame's Windows origin and Mail selection are bound by the host's `bindContext` and are never forwarded. The
  *     turn's Windows origin is the one the host verified for the call (`createLiveTypedWorkspace`).
- *  T12 A session-level `session.commentary.append` with no delegation open (`delegation_id: null`) is assumed to be voiced by the live
- *     model. UNVERIFIED (W13), and Dan's first real Live 1.2 call suggests it is NOT: three typed answers were stored and handed to Live
- *     as exactly that frame and none was audible. Learn documents a `commentary.append` spoken only for a real client delegation, calls
- *     a null one "general session context", and documents no event that makes the model speak, take a typed turn or cut playback.
- *     So the host never claims it: the append stays, because Live keeps it as context, and the answer is in Chat either way. What the
- *     host can know is recorded from arrival order only (no clock, no timeline): each handoff transition (`onOutcome`), and, once Foundry
+ *  T12 A session-level `session.thinking.append` (`delegation_id: null`) that names the typed message and the finished answer and asks
+ *     for it to be said aloud is assumed to make the live model say it. UNVERIFIED on a real call: OpenAI documents this "reply aloud"
+ *     use of `thinking.append`, Microsoft Learn does not, and a `session.commentary.append` of the answer alone was silent in Dan's
+ *     Live 1.2 calls. The text is JSON-quoted, so it cannot close its quotes and read as instruction. Nothing here runs it, but the
+ *     model may delegate on reading it, and words Dan said earlier that nothing acted on would fall to that delegation: the join
+ *     refuses it unless he has said more since (`live-spoken-words.ts`, `onlyTypedAnswer`). If Live ignores or paraphrases
+ *     it, the answer is in Chat either way. A paraphrase the transcript carries is stored as ordinary model speech (a second message;
+ *     only a word-for-word repeat is recognised, `live-spoken-replies.ts`). The host never claims speech. What it can know is
+ *     recorded from arrival order only (no clock, no timeline): each handoff transition (`onOutcome`), and, once Foundry
  *     acknowledged the append, whether model speech reached the sideband before Dan's next words or the end of the epoch
  *     (`LiveTypedSpeechEvidence`). That is evidence about the call, never "heard" and never that the speech was this answer.
  *  T13 The store (`answered.store`) writes the Jarvis answer to the conversation once per turn, under an `answerKey` derived from the saved
@@ -142,7 +147,7 @@ import { whenAborted } from './tool-policy.js';
  *     be used reaches the turn as unavailable; the answer, receipt and speech are otherwise unchanged. A frame without `visual` carries
  *     no picture claim at all.
  * Every bound is a PROPOSAL (`PROPOSED_LIVE_TYPED_BOUNDS`): proposed and not confirmed by the owner, yet it IS what a typed Send uses
- * (`maxSpokenChars` and `maxTurns` below) unless a host passes `answered.bounds`; `index.ts` passes none.
+ * (`maxAppendBytes` and `maxTurns` below) unless a host passes `answered.bounds`; `index.ts` passes none.
  *
  * Two modes. Without `answered` this module is `unsupported` (its own default; the trial host passes `answered` unless told
  * otherwise): no `ready` frame, so a client has no Send, and a frame that
@@ -158,22 +163,34 @@ import { whenAborted } from './tool-policy.js';
  *  4. STORE the answer text (`store`) before anything is voiced, inside the ask lane so a queued follow-up sees it (T15). A store
  *     that is rejected voices nothing (Dan would hear an answer Chat does not have) and tells the client once, `ambiguous` (T5); one
  *     that resolves `existing` found the reply already in History, and nothing more happens for it;
- *  5. only then hand it to the SAME live session as spoken commentary (`speak`), and only if that session is still live or degraded
+ *  5. only then ask the SAME live session to say it (`speak`, T12), and only if that session is still live or degraded
  *     (`epoch()`), is still the epoch the turn was accepted in and is still under the grant it was accepted in. Otherwise it is
- *     `not_delivered` with the reason, and it is never replayed. `handoff` is what happened to the append: queued, sent,
- *     acknowledged (accepted for injection), refused (Foundry's error), or not_delivered (confirmed not written). `speech` is
- *     `unknown` once an append may have reached Live; after an acknowledgement it may become the transcript evidence of T12, and
- *     nothing here ever reports it heard.
- * No second Realtime conversation, no automatic retry and no context-only path. Dan's spoken follow-up reaches delegated work through
+ *     `not_delivered` with the reason, and it is never replayed. A text is never cut or split: when both do not fit
+ *     `maxAppendBytes`, the caller's sentence is left out whole, and an answer that still does not fit is `too_long`.
+ *     `handoff` is what happened to the append: queued, sent, acknowledged (accepted for injection), refused (Foundry's error), or
+ *     not_delivered (confirmed not written). `speech` is `unknown` once an append may have reached Live; after an acknowledgement it
+ *     may become the transcript evidence of T12, and nothing here ever reports it heard.
+ * No second Realtime conversation and no automatic retry. Dan's spoken follow-up reaches delegated work through
  * the saved conversation, not through this hand-off, so that holds even when Live ignores what was injected.
  */
 
 export const PROPOSED_LIVE_TYPED_BOUNDS = {
-  /** About 500 tokens at roughly 3 characters per token: Learn's cap for one append, in a language that needs more per word. */
-  maxSpokenChars: 1500,
+  /**
+   * UTF-8 bytes of the whole append (instruction, message and answer): about 500 tokens, Learn's cap for one append, at roughly
+   * 3 bytes per token. Bytes, not characters, so text outside Latin script is not allowed three times the tokens.
+   */
+  maxAppendBytes: 1500,
   /** The relay's `MAX_TRANSCRIPTS_PER_SESSION`. */
   maxTurns: 1000,
 } as const;
+
+/**
+ * The one append that asks Live to say a finished answer aloud (T12). The sentence is the owner-approved instruction. Both texts are
+ * JSON-quoted, so neither can close its quotes and read as part of the instruction. With no `message`, the caller's sentence is left
+ * out whole, so a long typed message does not keep a short answer from being said.
+ */
+export const liveTypedReplyAloud = (message: string | undefined, answer: string): string =>
+  `${message === undefined ? '' : `The caller typed ${JSON.stringify(message)}. `}Jarvis answered ${JSON.stringify(answer)}. Say that answer aloud now.`;
 
 export type LiveTypedBounds = { -readonly [K in keyof typeof PROPOSED_LIVE_TYPED_BOUNDS]: number };
 
@@ -245,7 +262,7 @@ export interface LiveTypedSavedTurn {
 export type LiveTypedReplyState = 'none' | 'asked' | 'running' | 'stored' | 'store_failed' | 'no_reply' | 'silent' | 'abandoned' | 'failed';
 
 /**
- * What happened to the spoken append of a STORED answer. `queued`: the sideband is down and the frame waits for it. `sent`: written to
+ * What happened to the reply-aloud append of a STORED answer. `queued`: the sideband is down and the frame waits for it. `sent`: written to
  * the sideband (or flushed after a recovery); Foundry has not answered, so whether it arrived is unknown. `acknowledged`: Foundry
  * accepted it for injection. `refused`: Foundry's error. `not_delivered`: confirmed not written, see `why`. None of them is "spoken".
  */
@@ -253,7 +270,7 @@ export type LiveTypedHandoffState = 'none' | 'queued' | 'sent' | 'acknowledged' 
 export type LiveTypedNotDelivered = 'not_live' | 'session_changed' | 'grant_changed' | 'too_long' | 'unavailable' | 'session_ended';
 
 /**
- * What the provider's own transcript showed after Foundry accepted a spoken append, in arrival order and with no clock (T12).
+ * What the provider's own transcript showed after Foundry accepted a reply-aloud append, in arrival order and with no clock (T12).
  * `model_speech_seen`: a model transcript fragment arrived before Dan's next words; it does not say the model said THIS answer, and
  * nothing says Dan heard it. `no_model_speech_seen`: Dan spoke first, or the epoch ended, with no model speech after the
  * acknowledgement, in a call whose model speech does reach the sideband. `unobservable`: the same end, but this call never showed any
@@ -263,7 +280,7 @@ export type LiveTypedSpeechEvidence = 'model_speech_seen' | 'no_model_speech_see
 export type LiveTypedSpeechEnd = 'dan_spoke_first' | 'session_ended';
 
 /**
- * What the host may record, with no text: one transition of a stored answer's spoken append (`handoff`), and, once, the evidence of
+ * What the host may record, with no text: one transition of a stored answer's reply-aloud append (`handoff`), and, once, the evidence of
  * the provider's transcript for it (`speech`). Observational only: nothing is retried or changed because of it.
  */
 export type LiveTypedOutcome =
@@ -440,14 +457,14 @@ export interface LiveTypedInputOptions {
      * already in History: recorded as stored, with nothing voiced and no frame.
      */
     readonly store: (reply: LiveTypedStoredReply) => Promise<LiveTypedStoreResult>;
-    /** `broker.appendSpoken`. Never "heard" (W13). */
+    /** `broker.appendContext` with `liveTypedReplyAloud`: it asks Live to say the answer (T12). Never "heard". */
     readonly speak: (content: string, eventId: string) => LiveContextOutcome;
     /** Reads the picture a message named (T21). Never rejects. Only with it does `ready` carry `acceptsVisualFrame` and `visual` pass. */
     readonly visual?: (turn: LiveTypedVisualTurn) => Promise<VisualContext>;
     /** The last look at what `visual` resolved, at the handoff to the Jarvis turn. */
     readonly confirmVisual?: (context: VisualContext, withheld?: boolean) => VisualContext;
   };
-  /** Each transition of a stored answer's spoken append and the provider-transcript evidence for it (T12). Never awaited; a throw goes to `onError`. */
+  /** Each transition of a stored answer's reply-aloud append and the provider-transcript evidence for it (T12). Never awaited; a throw goes to `onError`. */
   readonly onOutcome?: (outcome: LiveTypedOutcome) => void;
   readonly onError?: (error: unknown) => void;
 }
@@ -455,7 +472,7 @@ export interface LiveTypedInputOptions {
 export interface LiveTypedInput {
   /** One `jarvis.voice.input_text` frame from the authenticated Voice socket. Always answered with a receipt or a close, except a duplicate of a turn still being saved. */
   receive(frame: Readonly<Record<string, unknown>>): void;
-  /** The broker's lifecycle: a ready epoch says `ready` again; Foundry's answers to a spoken append, a recovery and an end are recorded. */
+  /** The broker's lifecycle: a ready epoch says `ready` again; Foundry's answers to a reply-aloud append, a recovery and an end are recorded. */
   lifecycle(event: LiveLifecycleEvent): void;
   /**
    * Every sideband event of the live session, in arrival order, read only for its transcript fragments: model speech and Dan's words.
@@ -608,11 +625,13 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     if (epoch === undefined) return notDelivered(turn, 'not_live');
     if (answered.grantId() !== turn.grantId) return notDelivered(turn, 'grant_changed');
     if (epoch !== turn.epoch) return notDelivered(turn, 'session_changed');
-    if (text.length > bounds.maxSpokenChars) return notDelivered(turn, 'too_long');
+    const content = [turn.text, undefined].map(message => liveTypedReplyAloud(message, text))
+      .find(candidate => Buffer.byteLength(candidate, 'utf8') <= bounds.maxAppendBytes);
+    if (content === undefined) return notDelivered(turn, 'too_long');
     const eventId = answered.newEventId();
     let outcome: LiveContextOutcome;
     try {
-      outcome = answered.speak(text, eventId);
+      outcome = answered.speak(content, eventId);
     } catch (error) {
       options.onError?.(error);
       return notDelivered(turn, 'unavailable');
@@ -908,7 +927,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
       }
       if (event.kind === 'context') {
         const turn = byEvent.get(event.eventId);
-        if (!turn || event.channel !== 'spoken' || turn.epoch !== event.epoch || turn.eventId !== event.eventId) return;
+        if (!turn || event.channel !== 'quiet' || turn.epoch !== event.epoch || turn.eventId !== event.eventId) return;
         if (event.status === 'acknowledged') handoff(turn, 'acknowledged');
         else handoff(turn, 'refused', event.code !== undefined ? { code: event.code } : {});
         return;
@@ -1074,7 +1093,7 @@ export function answeredFromTransport(options: {
       return ask(request, onDispatched, hold);
     },
     store: options.store,
-    speak: (content, eventId) => options.transport()?.appendSpoken(content, eventId) ?? 'unavailable',
+    speak: (content, eventId) => options.transport()?.appendContext(content, eventId) ?? 'unavailable',
   };
 }
 

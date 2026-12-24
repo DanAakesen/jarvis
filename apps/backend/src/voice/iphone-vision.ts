@@ -44,10 +44,14 @@ export interface VoiceFrameCaptioner {
   }): void;
   /** Opens a share generation that Live uploads bind to. Without it typed Send takes no picture. */
   openShare?(input: Parameters<FrameStore['openShare']>[0]): FrameShare;
+  /** A frame kept from a lost call, and Dan's Stop or End of it: see `FrameStore`. */
+  lostShare?: FrameStore['lostShare'];
+  forgetLost?: FrameStore['forgetLost'];
 }
 
 export function createVoiceFrameCaptioner(dependencies: {
-  readonly frameStore: Pick<FrameStore, 'bind' | 'consume' | 'discard'> & Partial<Pick<FrameStore, 'metadata' | 'openShare'>>;
+  readonly frameStore: Pick<FrameStore, 'bind' | 'consume' | 'discard'> &
+    Partial<Pick<FrameStore, 'metadata' | 'openShare' | 'lostShare' | 'forgetLost'>>;
   readonly screenVision: Pick<ScreenVisionService, 'caption'>;
   readonly readVisionSettings: () => Promise<{
     readonly model: string;
@@ -56,8 +60,12 @@ export function createVoiceFrameCaptioner(dependencies: {
   }>;
 }): VoiceFrameCaptioner {
   const openShare = dependencies.frameStore.openShare?.bind(dependencies.frameStore);
+  const lostShare = dependencies.frameStore.lostShare?.bind(dependencies.frameStore);
+  const forgetLost = dependencies.frameStore.forgetLost?.bind(dependencies.frameStore);
   return {
     ...(openShare ? { openShare } : {}),
+    ...(lostShare ? { lostShare } : {}),
+    ...(forgetLost ? { forgetLost } : {}),
     async captionFrame(input) {
       const identity = {
         ownerObjectId: input.ownerObjectId,
