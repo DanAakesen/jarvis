@@ -269,10 +269,13 @@ export const googleGroup: GroupFactory = (context) => {
       ],
       mail_delete_draft: [
         named('the meeting notes draft', { draftId: draftIds.notes }, 'delete my meeting notes draft', (result) => {
-          completed(result);
-          expect(fake.drafts().map((draft) => draft.draftId)).not.toContain(draftIds.notes);
+          expect(object(result).status, 'deleting waits for Dan').toBe('awaiting_confirmation');
+          expect(fake.drafts().map((draft) => draft.draftId)).toContain(draftIds.notes);
         }),
         named('a draft that does not exist', { draftId: draftIds.missing }, 'delete that draft', undefined, 'error'),
+      ],
+      mail_confirm_action: [
+        named('nothing is waiting', {}, 'yes, delete it', undefined, 'refused'),
       ],
       mail_archive: [
         named('a club newsletter', { messageId: mailIds.archiveMe }, 'archive the club newsletter', (result) => {

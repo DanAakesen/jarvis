@@ -33,6 +33,13 @@ const batchChangedNothing = (result: unknown): boolean => {
 
 export type GoogleActionScope = 'calendar' | 'mail';
 
+/** What one of Dan's messages may authorise. Deleting a draft is its own kind, apart from other mail writes. */
+export type GoogleAuthority = GoogleActionScope | 'mail-delete';
+
+/** The Now card an action gets. Every calendar change has one; a mail action only when it asks for it. */
+const cardKind = (action: { readonly scope: GoogleActionScope; readonly card?: 'delete' }) =>
+  action.scope === 'calendar' ? 'calendar_change' as const : action.card;
+
 interface PendingAction {
   readonly browserId: string;
   readonly code: string;
@@ -47,6 +54,7 @@ interface PendingAction {
   readonly guardedReply?: true;
   /** The server's own words asking Dan about this write, stored at the end of a reply so a typed yes has something to answer. */
   readonly question?: string;
+  readonly card?: 'delete';
   /** The stored reply that carried the question. Unset means Dan was never provably asked. */
   askedReplyId?: string;
   /** Identifies the exact write, so a repeated proposal is not asked twice. */
@@ -76,7 +84,7 @@ export class PendingGoogleActions {
   /** Stored replies that showed a delete or mail question, kept after the action itself is gone. */
   private readonly questionReplies = new Map<string, true>();
   /** What each of Dan's messages was used to authorise. */
-  private readonly authority = new Map<string, GoogleActionScope>();
+  private readonly authority = new Map<string, GoogleAuthority>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -84,10 +92,10 @@ export class PendingGoogleActions {
     return this.questionReplies.has(replyId);
   }
 
-  /** One message authorises one kind of thing. False when it was already used for the other. */
-  claim(messageId: string, scope: GoogleActionScope): boolean {
-    if ((this.authority.get(messageId) ?? scope) !== scope) return false;
-    remembered(this.authority, messageId, scope);
+  /** One message authorises one kind of thing. False when it was already used for another. */
+  claim(messageId: string, kind: GoogleAuthority): boolean {
+    if ((this.authority.get(messageId) ?? kind) !== kind) return false;
+    remembered(this.authority, messageId, kind);
     return true;
   }
 
@@ -172,11 +180,12 @@ export class PendingGoogleActions {
       this.calendarReceipt = undefined;
     }
     this.onChanged();
-    if (input.scope === 'calendar') {
+    const actionKind = cardKind(action);
+    if (actionKind) {
       try {
         action.notificationReady = Promise.resolve(this.onConfirmationPending({
           id: action.browserId,
-          actionKind: 'calendar_change',
+          actionKind,
           summary: action.summary,
           expiresAt: action.confirmation.presentation.expiresAt,
           turnMessageId: action.sourceMessageId,
@@ -283,26 +292,33 @@ export class PendingGoogleActions {
 
   pendingBrowserConfirmations(): readonly BrowserConfirmation[] {
     this.removeExpired();
-    return [...this.actions.values()].filter((action) => action.scope === 'calendar').map((action) => ({
-      id: action.browserId, actionKind: 'calendar_change', summary: action.summary,
-      expiresAt: action.confirmation.presentation.expiresAt,
-    }));
+    return [...this.actions.values()].flatMap((action) => {
+      const actionKind = cardKind(action);
+      return actionKind ? [{
+        id: action.browserId, actionKind, summary: action.summary,
+        expiresAt: action.confirmation.presentation.expiresAt,
+      }] : [];
+    });
   }
 
-  /** The chat session and summary behind a pending calendar card, so a tap can be answered in that chat. */
-  browserActionContext(id: string): { readonly sessionId: string; readonly summary: string } | undefined {
+  private carded(id: string): PendingAction | undefined {
+    return [...this.actions.values()].find((action) => action.browserId === id && cardKind(action) !== undefined);
+  }
+
+  /** The chat session and summary behind a pending card, so a tap can be answered in that chat. */
+  browserActionContext(id: string): {
+    readonly sessionId: string; readonly summary: string; readonly scope: GoogleActionScope;
+  } | undefined {
     this.removeExpired();
-    const action = [...this.actions.values()].find((candidate) =>
-      candidate.scope === 'calendar' && candidate.browserId === id);
-    return action ? { sessionId: action.sourceSessionId, summary: action.summary } : undefined;
+    const action = this.carded(id);
+    return action ? { sessionId: action.sourceSessionId, summary: action.summary, scope: action.scope } : undefined;
   }
 
   async resolveBrowserConfirmation(
     id: string, decision: ConfirmationDecision, signal: AbortSignal,
   ): Promise<false | { readonly result: unknown }> {
     this.removeExpired();
-    const action = [...this.actions.values()].find((candidate) =>
-      candidate.scope === 'calendar' && candidate.browserId === id);
+    const action = this.carded(id);
     if (!action || (decision !== 'approve' && decision !== 'reject')) return false;
     return { result: await this.complete(action, decision === 'approve' ? 'approve' : 'decline', signal) };
   }

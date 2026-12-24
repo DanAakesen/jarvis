@@ -22,18 +22,18 @@ and when this file no longer matches the registry.
 | What | Count |
 | --- | ---: |
 | Registered tools | 177 |
-| Visible to chat and voice | 164 |
+| Visible to chat and voice | 165 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 5 |
-| Legacy confirmation endpoints (HTTP only, not advertised) | 4 |
+| Legacy confirmation endpoints (HTTP only, not advertised) | 3 |
 | Static contract ok | 177 |
-| Discoverable, top 3 | 173 |
+| Discoverable, top 3 | 174 |
 | Discoverable, listed (callable by name) | 0 |
 | Callable: ok | 168 |
-| Callable: refusal | 3 |
+| Callable: refusal | 4 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
-| Callable: not advertised (legacy) | 4 |
+| Callable: not advertised (legacy) | 3 |
 | Callable: skipped | 2 |
 
 ## The 15 largest schemas
@@ -150,8 +150,8 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `list_releases` | factory | chat and voice | unclassified | ok | "List the recorded releases for an active Software Factory project" (derived, #1) | ok (2 calls) | 41 |  |
 | `list_tasks` | factory | chat and voice | unclassified | ok | "which tasks are running" (en, #2) | ok (3 calls) | 145 |  |
 | `mail_archive` | google | chat and voice | action | ok | "archive that email" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 37 |  |
-| `mail_confirm_action` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
-| `mail_delete_draft` | google | chat and voice | action | ok | "permanently delete one Gmail draft" (derived, #1) | ok (2 calls, 1 typed refusals or failures proven) | 36 |  |
+| `mail_confirm_action` | google | chat and voice | action | ok | "Complete or discard the pending Gmail draft delete after Dan answers …" (derived, #2) | refusal | 31 | "No change was made. The pending change is missing, has expired, or Dan has not replied af…" |
+| `mail_delete_draft` | google | chat and voice | action | ok | "Ask Dan to confirm permanently deleting one Gmail draft" (derived, #1) | ok (2 calls, 1 typed refusals or failures proven) | 36 |  |
 | `mail_draft_reply` | google | chat and voice | action | ok | "reply to the email from Anna" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 55 |  |
 | `mail_label` | google | chat and voice | action | ok | "mark that email as read" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 84 |  |
 | `mail_list_drafts` | google | chat and voice | unclassified | ok | "show my email drafts" (en, #1) | ok (2 calls) | 30 |  |

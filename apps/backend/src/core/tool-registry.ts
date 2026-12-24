@@ -7,10 +7,10 @@ import type { ToolReceipt } from './tool-receipt.js';
 // Kept as HTTP compatibility endpoints for older clients, but no longer
 // advertised to the assistant as part of normal owner-request execution.
 const legacyConfirmationTools = new Set([
-  'get_pending_issue', 'confirm_create_issue', 'confirm_project_archive', 'mail_confirm_action',
+  'get_pending_issue', 'confirm_create_issue', 'confirm_project_archive',
 ]);
-// Dan answers a pending calendar delete in Chat or Voice; a background wake never does.
-const replyConfirmationTools = new Set(['calendar_get_pending_change', 'calendar_confirm_change']);
+// Dan answers a pending calendar or draft delete in Chat or Voice; a background wake never does.
+const replyConfirmationTools = new Set(['calendar_get_pending_change', 'calendar_confirm_change', 'mail_confirm_action']);
 const situationActivationTools = new Set(['situation_read', 'situation_lookup', 'situation_commit', 'situation_patch']);
 export function isSituationActivationTool(name: string): boolean {
   return situationActivationTools.has(name);

@@ -67,7 +67,7 @@ import {
 } from './calendar-mirror.js';
 import { alignRecurrenceKind, calendarIdPattern, eventsPath } from './calendar-series.js';
 import { PendingGoogleActions, type GoogleActionScope, type ReplyGate } from './pending-actions.js';
-import { classifyApprovalReply } from '../core/approval.js';
+import { approvalNotPending, classifyApprovalReply } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { detectLanguage } from '../proactive/language.js';
 import { safeErrorFields } from '../logging.js';
@@ -1064,17 +1064,15 @@ const oneReplyOneThing = 'Nothing was sent, changed or deleted. Dan’s message 
 // A guarded change needs a typed reply to the server's own question; an earlier or unrelated "yes" is not one.
 function replyGate(request: FastifyRequest, pending: PendingGoogleActions): ReplyGate {
   return async ({ scope, sourceSessionId, askedReplyId }, reply) => {
+    const [target, tool] = scope === 'calendar'
+      ? ['a calendar event', 'calendar_delete_event'] : ['an email draft', 'mail_delete_draft'];
     if (spokenRequest(request)) {
-      throw new ToolRefusal(scope === 'calendar'
-        ? 'Nothing was deleted. A spoken yes cannot delete a calendar event. Tell Dan to tap Approve on Now or in the notification.'
-        : 'Nothing was changed. A spoken yes cannot approve this mail action.');
+      throw new ToolRefusal(`Nothing was deleted. A spoken yes cannot delete ${target}. Tell Dan to tap Approve on Now or in the notification.`);
     }
     if (!await answersQuestion(request, sourceSessionId, askedReplyId, reply.id)) {
-      throw new ToolRefusal(scope === 'calendar'
-        ? 'Nothing was deleted. Dan’s message does not directly answer the delete question. If he still wants it, call calendar_delete_event again so the question is shown again, or he can tap Approve.'
-        : 'Nothing was changed. Dan’s message does not directly answer a question about this mail action.');
+      throw new ToolRefusal(`Nothing was deleted. Dan’s message does not directly answer the delete question. If he still wants it, call ${tool} again so the question is shown again, or he can tap Approve.`);
     }
-    if (!pending.claim(reply.id, scope)) throw new ToolRefusal(oneReplyOneThing);
+    if (!pending.claim(reply.id, scope === 'mail' ? 'mail-delete' : scope)) throw new ToolRefusal(oneReplyOneThing);
   };
 }
 
@@ -1089,13 +1087,17 @@ async function claimForMail(request: FastifyRequest, pending: PendingGoogleActio
   if (!pending.claim(message.id, 'mail')) throw new ToolRefusal(oneReplyOneThing);
 }
 
+// mail_delete_draft is not here: it only proposes, and confirming it has its own authority.
 const mailWriteTools: ReadonlySet<string> = new Set([
-  'mail_send', 'mail_delete_draft', 'mail_update_draft', 'mail_archive', 'mail_label', 'mail_draft_reply',
+  'mail_send', 'mail_update_draft', 'mail_archive', 'mail_label', 'mail_draft_reply',
 ]);
+
+const oneDeleteAtATime = 'Another delete is waiting for Dan’s answer. Ask about that one first, one delete at a time. Nothing was deleted.';
 
 function deleteQuestion(
   request: FastifyRequest,
   pending: { readonly summary: string; readonly confirmationCode: string; readonly expiresAt: string },
+  confirmTool: 'calendar_confirm_change' | 'mail_confirm_action',
 ) {
   return {
     status: 'awaiting_confirmation' as const,
@@ -1104,7 +1106,7 @@ function deleteQuestion(
     expiresAt: pending.expiresAt,
     instruction: spokenRequest(request)
       ? 'Nothing has been deleted. Tell Dan in one short sentence what would be deleted and that he approves it by tapping Approve on Now or in the notification. A spoken yes does not delete. Never say it is deleted.'
-      : 'Nothing has been deleted. Jarvis adds the exact delete question to the end of your reply, so do not ask it or any other question yourself, and never show the code. He can also tap Approve on Now. Only when his next reply agrees, call calendar_confirm_change with confirmationCode. Never say it is deleted before that succeeds.',
+      : `Nothing has been deleted. Jarvis adds the exact delete question to the end of your reply, so do not ask it or any other question yourself, and never show the code. He can also tap Approve on Now. Only when his next reply agrees, call ${confirmTool} with confirmationCode. Never say it is deleted before that succeeds.`,
   };
 }
 
@@ -1133,10 +1135,23 @@ function deleteSummary(
 function deleteQuestionText(
   event: Record<string, unknown>, timeZone: string, mirrored: boolean, language: 'da' | 'en',
 ): string {
-  const summary = deleteSummary(event, timeZone, mirrored, language).replace(/\s+/g, ' ');
+  return confirmDeleteText(deleteSummary(event, timeZone, mirrored, language), language);
+}
+
+function confirmDeleteText(summary: string, language: 'da' | 'en'): string {
+  const line = summary.replace(/\s+/g, ' ');
   return language === 'da'
-    ? `Bekræft sletningen: ${summary} Svar ja for at slette, eller nej for at beholde.`
-    : `Confirm this delete: ${summary} Reply yes to delete it, or no to keep it.`;
+    ? `Bekræft sletningen: ${line} Svar ja for at slette, eller nej for at beholde.`
+    : `Confirm this delete: ${line} Reply yes to delete it, or no to keep it.`;
+}
+
+function draftDeleteSummary(headers: Record<string, string>, language: 'da' | 'en' = 'en'): string {
+  const da = language === 'da';
+  const subject = (headers.subject || (da ? '(intet emne)' : '(no subject)')).slice(0, 200);
+  const to = headers.to?.slice(0, 200);
+  return da
+    ? `Slet Gmail-kladden "${subject}"${to ? ` til ${to}` : ''} permanent.`
+    : `Permanently delete the Gmail draft "${subject}"${to ? ` to ${to}` : ''}.`;
 }
 
 function confirmationResult(
@@ -2404,15 +2419,16 @@ export function createGoogleModule(
           const requestKey = JSON.stringify([target.id, etag, sendToWork]);
           signal.throwIfAborted();
           const waiting = pendingActions.waiting('calendar', source.sessionId);
+          if (pendingActions.waiting('mail', source.sessionId)?.sourceMessageId === source.id) {
+            throw new ToolRefusal(oneDeleteAtATime);
+          }
           if (waiting?.sourceMessageId === source.id) {
-            if (waiting.requestKey !== requestKey) {
-              throw new ToolRefusal('Another delete is waiting for Dan’s answer. Ask about that one first, one delete at a time. Nothing was deleted.');
-            }
-            return deleteQuestion(request, waiting);
+            if (waiting.requestKey !== requestKey) throw new ToolRefusal(oneDeleteAtATime);
+            return deleteQuestion(request, waiting, 'calendar_confirm_change');
           }
           if (waiting?.requestKey === requestKey && (spokenRequest(request) ||
               await answersQuestion(request, source.sessionId, waiting.askedReplyId, source.id))) {
-            return deleteQuestion(request, waiting);
+            return deleteQuestion(request, waiting, 'calendar_confirm_change');
           }
           return deleteQuestion(request, pendingActions.stage({
             scope: 'calendar',
@@ -2444,7 +2460,7 @@ export function createGoogleModule(
                 ...(sendToWork ? { workCalendarMirrored: true } : {}),
               };
             },
-          }));
+          }), 'calendar_confirm_change');
         } catch (error) { googleFailure(error, 'calendar event'); }
       },
     },
@@ -2724,7 +2740,7 @@ export function createGoogleModule(
     },
     {
       name: 'mail_delete_draft',
-      description: 'permanently delete one Gmail draft. Execute the owner request without another approval.',
+      description: 'Ask Dan to confirm permanently deleting one Gmail draft. Nothing is deleted until he taps Approve, or agrees in a typed reply and you call mail_confirm_action. A spoken yes cannot delete.',
       inputSchema: {
         type: 'object',
         properties: { draftId: { type: 'string', minLength: 1, maxLength: 512 } },
@@ -2734,7 +2750,8 @@ export function createGoogleModule(
       sensitive: true,
       receipt: {
         intent: () => 'delete an email draft',
-        changed: (result) => result.status === 'completed' ? `I deleted ${about('email draft', result.subject)}.` : undefined,
+        // This call only asks; mail_confirm_action reports the deletion.
+        changed: () => undefined,
       },
       execute: async (raw, request, signal) => {
         refuseInWake(request, 'A background check never deletes drafts in Dan’s Google mail. Nothing was deleted.');
@@ -2744,21 +2761,69 @@ export function createGoogleModule(
         try {
           const draft = await google.request('gmail', `${path}?format=metadata`, { signal });
           const message = object(draft.message);
-          if (draft.id !== draftId || !message) throw new ToolFailure('Gmail did not return the draft message.');
-          const subject = (gmailHeaders(message).subject ?? '(no subject)').slice(0, 200);
-          return pendingActions.executeRequested({
-          signal, requestKey: JSON.stringify(raw),
+          if (draft.id !== draftId || !message || typeof message.id !== 'string' || !message.id) {
+            throw new ToolFailure('Gmail did not return the draft message.');
+          }
+          // Gmail gives a draft a new message id on every change, so this is the version Dan is asked about.
+          const version = message.id;
+          const headers = gmailHeaders(message);
+          const requestKey = JSON.stringify([draftId, version]);
+          signal.throwIfAborted();
+          if (pendingActions.waiting('calendar', source.sessionId)?.sourceMessageId === source.id) {
+            throw new ToolRefusal(oneDeleteAtATime);
+          }
+          const waiting = pendingActions.waiting('mail', source.sessionId);
+          if (waiting?.sourceMessageId === source.id) {
+            if (waiting.requestKey !== requestKey) throw new ToolRefusal(oneDeleteAtATime);
+            return deleteQuestion(request, waiting, 'mail_confirm_action');
+          }
+          if (waiting?.requestKey === requestKey && (spokenRequest(request) ||
+              await answersQuestion(request, source.sessionId, waiting.askedReplyId, source.id))) {
+            return deleteQuestion(request, waiting, 'mail_confirm_action');
+          }
+          const language = detectLanguage([source.text]);
+          return deleteQuestion(request, pendingActions.stage({
             scope: 'mail',
+            card: 'delete',
             sourceMessageId: source.id,
             sourceSessionId: source.sessionId,
-            summary: `Delete Gmail draft "${subject}" (${draftId}).`,
+            summary: draftDeleteSummary(headers),
+            question: confirmDeleteText(draftDeleteSummary(headers, language), language),
+            requestKey,
             execute: async (confirmSignal) => {
               try {
+                const current = await google.request('gmail', `${path}?format=minimal`, { signal: confirmSignal });
+                if (object(current.message)?.id !== version) {
+                  return { status: 'failed', deleted: false, detail: 'The draft changed after Dan was asked, so nothing was deleted. Ask again.' };
+                }
+              } catch (error) {
+                return {
+                  status: 'failed',
+                  deleted: false,
+                  detail: error instanceof GoogleApiError && error.kind === 'not-found'
+                    ? 'The draft no longer exists, so there was nothing to delete.'
+                    : 'Gmail could not be checked, so nothing was deleted.',
+                };
+              }
+              try {
                 await google.request('gmail', path, { method: 'DELETE', signal: confirmSignal });
-                return { status: 'completed', detail: 'The Gmail draft was deleted.', subject };
-              } catch (error) { googleFailure(error, 'Gmail draft'); }
+              } catch (error) {
+                if (!(error instanceof GoogleApiError) || error.kind === 'uncertain') googleFailure(error, 'Gmail draft');
+                return {
+                  status: 'failed',
+                  deleted: false,
+                  detail: error.kind === 'not-found' ? 'The draft no longer exists, so there was nothing to delete.'
+                    : `${googleFailureReason(error, 'Gmail draft')} Nothing was deleted.`,
+                };
+              }
+              return {
+                status: 'completed',
+                deleted: true,
+                detail: 'The Gmail draft was deleted.',
+                subject: (headers.subject || '(no subject)').slice(0, 200),
+              };
             },
-          });
+          }), 'mail_confirm_action');
         } catch (error) { googleFailure(error, 'Gmail draft'); }
       },
     },
@@ -3035,12 +3100,24 @@ export function createGoogleModule(
     },
     {
       name: 'mail_confirm_action',
-      description: 'Complete or discard a pending Gmail draft, delete, archive, label, or send action using its returned code. The server reads Dan’s own later message to decide whether it approves or declines; nothing you pass can approve it. If it is unclear the server refuses; then ask him one short natural question.',
-      inputSchema: confirmationSchema,
+      description: 'Complete or discard the pending Gmail draft delete after Dan answers the delete question. Pass its confirmationCode, or omit it to use the delete waiting in this chat. The server reads Dan’s own later message (within ten minutes) to decide whether it approves or declines; nothing you pass can approve it. If it is unclear the server refuses; then ask him one short natural question.',
+      inputSchema: { type: 'object', properties: confirmationSchema.properties, additionalProperties: false },
       sensitive: true,
-      execute: (input, request, signal) => confirmationResult(
-        pendingActions, 'mail', request, input, signal,
-      ),
+      receipt: {
+        intent: () => 'confirm a draft delete',
+        changed: (result) => result.status === 'completed' && result.deleted === true
+          ? `I deleted ${about('email draft', result.subject)}.` : undefined,
+      },
+      execute: async (input, request, signal) => {
+        // The code leaves turn history with the private tool result; the server still knows what is waiting.
+        let code = object(input)?.confirmationCode;
+        if (code === undefined) {
+          const { sessionId } = await currentDanMessage(request);
+          code = pendingActions.waiting('mail', sessionId!)?.confirmationCode;
+          if (code === undefined) throw new ToolRefusal(approvalNotPending);
+        }
+        return confirmationResult(pendingActions, 'mail', request, { confirmationCode: code }, signal);
+      },
     },
   ];
 
