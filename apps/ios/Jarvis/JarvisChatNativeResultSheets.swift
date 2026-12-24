@@ -862,7 +862,9 @@ struct JarvisChatTrainingResultSheet: View {
         do {
             let query = try JarvisHealthQuery(source: .workouts, period: period, limit: 500)
             async let workoutsTask = healthClient.queryAll(query)
-            async let manualTask: [JarvisGymLogEntry]? = try? await JarvisManualWorkoutSource(client: healthClient).entries(since: boundsStart)
+            // Logs from just before the range claim their linked workout inside it; the date filter then drops both.
+            let logsFrom = boundsStart.addingTimeInterval(-JarvisCombinedGymLogStore.linkReach)
+            async let manualTask: [JarvisGymLogEntry]? = try? await JarvisManualWorkoutSource(client: healthClient).entries(since: logsFrom)
             async let targetsTask: JarvisHealthTargets? = try? await healthClient.trainingTargets()
             async let capabilitiesTask: JarvisHealthCapabilities? = try? await healthClient.capabilities()
 
@@ -954,11 +956,12 @@ struct JarvisChatTrainingResultSheet: View {
             }
             if let index = matchedIndex {
                 result[index]["manual_workout_id"] = .string(manualID)
+                // As on the server, a joined session counts on the log's day, also across midnight.
+                result[index]["workout_date"] = .string(
+                    JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate
+                )
                 if let linked = entry.linkedWorkoutID {
                     result[index]["apple_workout_id"] = .string(linked)
-                    result[index]["workout_date"] = .string(
-                        JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate
-                    )
                 }
                 result[index]["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
                 if let title = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,

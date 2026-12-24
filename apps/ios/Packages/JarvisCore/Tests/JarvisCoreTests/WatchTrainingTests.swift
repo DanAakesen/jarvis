@@ -90,6 +90,29 @@ final class WatchTrainingTests: XCTestCase {
         XCTAssertEqual(unlinked.first?.durationMinutes, 45)
     }
 
+    func testALinkAcrossTheStartOfTheWeekCountsInTheLogsWeek() async throws {
+        /// Cuts at `since` as the real sources do.
+        struct Cut: JarvisGymLogStore {
+            let items: [JarvisGymLogEntry]
+            func entries(since: Date) async throws -> [JarvisGymLogEntry] { items.filter { $0.performedAt >= since } }
+        }
+        // The week starts 72 hours ago; the log and its Watch workout sit on opposite sides.
+        func week(logHoursAgo: Double, watchHoursAgo: Double) async throws -> [JarvisGymLogEntry] {
+            let watch = Cut(items: [apple("hk-gym", "traditional_strength_training", hoursAgo: watchHoursAgo)])
+            return try await WatchTraining(
+                saved: Cut(items: [log("m1", hoursAgo: logHoursAgo, link: "hk-gym")]), device: watch, synced: watch
+            ).read(since: ago(72)).entries
+        }
+
+        let loggedLastWeek = try await week(logHoursAgo: 73, watchHoursAgo: 71)
+        XCTAssertTrue(loggedLastWeek.isEmpty)
+
+        let loggedThisWeek = try await week(logHoursAgo: 71, watchHoursAgo: 73)
+        XCTAssertEqual(counts(loggedThisWeek), [1, 0])
+        XCTAssertEqual(loggedThisWeek.map(\.performedAt), [ago(71)])
+        XCTAssertEqual(loggedThisWeek.map(\.durationMinutes), [50])
+    }
+
     func testCardioAloneIsListedButNeverCountedOrJoinedToARun() async throws {
         var draft = WatchSessionLogDraft()
         draft.toggle(.cardio)

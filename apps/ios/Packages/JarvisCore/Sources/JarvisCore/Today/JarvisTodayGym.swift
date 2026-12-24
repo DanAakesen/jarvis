@@ -171,12 +171,22 @@ public struct JarvisUnavailableGymLogStore: JarvisGymLogStore {
 /// count once, retaining the primary log and filling missing metrics and identities from the other source. Nothing
 /// matched here is stored.
 public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
+    /// A link may join a log and an Apple Health workout on adjacent days, so training sources are read this much
+    /// further back than asked and the joined session is then kept or dropped by the log's time.
+    public static let linkReach: TimeInterval = 48 * 3_600
+
     private let primary: any JarvisGymLogStore
     private let others: [any JarvisGymLogStore]
+    private let reach: TimeInterval
 
     public init(primary: any JarvisGymLogStore, others: [any JarvisGymLogStore]) {
+        self.init(primary: primary, others: others, reach: 0)
+    }
+
+    private init(primary: any JarvisGymLogStore, others: [any JarvisGymLogStore], reach: TimeInterval) {
         self.primary = primary
         self.others = others
+        self.reach = reach
     }
 
     /// How the iPhone and the Watch read training, so one session counts once on both: the Jarvis logs, then this
@@ -184,7 +194,7 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
     public static func training(
         saved: any JarvisGymLogStore, device: any JarvisGymLogStore, synced: any JarvisGymLogStore
     ) -> Self {
-        Self(primary: Self(primary: saved, others: [device]), others: [synced])
+        Self(primary: Self(primary: saved, others: [device]), others: [synced], reach: linkReach)
     }
 
     /// Time-based merging requires both entries to belong to the same counted category (`.gym` or `.run`), so generic
@@ -196,11 +206,12 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
     }
 
     public func entries(since: Date) async throws -> [JarvisGymLogEntry] {
+        let from = since.addingTimeInterval(-reach)
         var firstError: Error?
         var primaryEntries: [JarvisGymLogEntry] = []
         var succeeded = false
         do {
-            primaryEntries = try await primary.entries(since: since)
+            primaryEntries = try await primary.entries(since: from)
             succeeded = true
         } catch {
             firstError = error
@@ -208,7 +219,7 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
         var merged = primaryEntries
         for store in others {
             do {
-                let extra = try await store.entries(since: since)
+                let extra = try await store.entries(since: from)
                 succeeded = true
                 var matched = Set<Int>()
                 for candidate in extra {
@@ -266,6 +277,7 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
             }
         }
         if !succeeded, let firstError { throw firstError }
-        return merged.sorted { $0.performedAt > $1.performedAt }
+        let kept = reach > 0 ? merged.filter { $0.performedAt >= since } : merged
+        return kept.sorted { $0.performedAt > $1.performedAt }
     }
 }

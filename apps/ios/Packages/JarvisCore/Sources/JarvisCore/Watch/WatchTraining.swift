@@ -23,10 +23,12 @@ public struct WatchTraining: Sendable {
     /// Fails when the Jarvis logs cannot be read, so a saved session is never silently missing. Either Apple Health
     /// source may fail on its own (a locked iPhone cannot read HealthKit), which makes the reading incomplete.
     public func read(since: Date) async throws -> Reading {
-        let logged = LoadedLog(entries: try await saved.entries(since: since))
+        // Loaded from further back, so a link across `since` is still joined before the cut.
+        let from = since.addingTimeInterval(-JarvisCombinedGymLogStore.linkReach)
+        let logged = LoadedLog(entries: try await saved.entries(since: from))
         var complete = true
         func loaded(_ source: any JarvisGymLogStore) async -> any JarvisGymLogStore {
-            do { return LoadedLog(entries: try await source.entries(since: since)) } catch {
+            do { return LoadedLog(entries: try await source.entries(since: from)) } catch {
                 complete = false
                 return JarvisUnavailableGymLogStore()
             }
