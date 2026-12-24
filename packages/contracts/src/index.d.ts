@@ -238,10 +238,29 @@ export interface TrainingWorkoutEntry {
   readonly updatedAt: string;
   readonly revision: number;
   readonly vault: 'synced' | 'pending';
+  /** Apple Watch workout linked to this session; absent on older backends. */
+  readonly appleWorkoutId?: string | null;
 }
 export interface TrainingWorkoutsResponse {
   readonly items: readonly TrainingWorkoutEntry[];
   readonly hasMore: boolean;
+}
+export interface WorkoutLinkRequest {
+  readonly appleWorkoutId: string;
+}
+/** A synced Watch workout that can be linked to one logged session. */
+export interface WorkoutLinkCandidate {
+  readonly appleWorkoutId: string;
+  readonly name: string;
+  readonly date: string;
+  readonly startedAt: string | null;
+  readonly durationMinutes: number | null;
+  readonly activeKcal: number | null;
+  readonly averageHeartRate: number | null;
+  readonly linked: boolean;
+}
+export interface WorkoutLinkCandidatesResponse {
+  readonly items: readonly WorkoutLinkCandidate[];
 }
 export interface MaxLiftEntry {
   readonly id: string;

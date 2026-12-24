@@ -1,10 +1,11 @@
 import sql from 'mssql';
 import type { FastifyRequest } from 'fastify';
-import { healthQuerySources, workoutHistoryDays, workoutHistoryMaxLimit } from '@jarvis/contracts';
-import { ToolFailure } from '../../core/tool-registry.js';
+import { healthQuerySources, workoutHistoryDays, workoutHistoryMaxLimit, type WorkoutLinkCandidate } from '@jarvis/contracts';
+import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
 import { databaseReadRequest } from '../../database/wake-retry.js';
 import { dayKey } from '../../proactive/time.js';
 import { resolveHealthBrowserOwner, resolveHealthConversationOwner } from '../owner.js';
+import { addDays, appleName, workoutKcal } from '../progress/model.js';
 import type { HealthChanges } from '../revisions.js';
 import {
   canonicalizeMuscleGroups, isSessionType, isWorkoutMuscleGroup, legacySessionTypesForMuscleGroup,
@@ -25,7 +26,25 @@ interface StoredRow {
   revision: number | string;
   vault_synced_revision: number | string | null;
   muscle_groups_csv?: string | null;
+  apple_workout_id?: string | null;
 }
+
+interface WatchRow {
+  id: string;
+  day: string;
+  workout_type: string | null;
+  activity_identifier: string | null;
+  start_at: string | null;
+  duration_seconds: number | null;
+  active_energy_value: number | null;
+  active_energy_unit: string | null;
+  avg_heart_rate: number | null;
+}
+
+/** The Watch workout already belongs to another logged session. */
+export class WorkoutLinkConflict extends ToolRefusal {}
+
+const maxLinkCandidates = 20;
 
 const uuidPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
 const maxWorkoutHistoryDays = Math.max(...workoutHistoryDays);
@@ -33,8 +52,26 @@ const rowFields = 'w.id, w.session_type, w.title, w.started_at, w.gym_day, w.dur
 const muscleGroupsSubquery = `(SELECT STRING_AGG(mg.muscle_group, ',') FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id) AS muscle_groups_csv`;
 const bareRowFields = 'id, session_type, title, started_at, gym_day, duration_minutes, note, deleted_at, updated_at, revision, vault_synced_revision';
 const insertedFields = bareRowFields.split(', ').map(field => `INSERTED.${field}`).join(', ');
-const selectIdempotent = `SELECT ${rowFields}, ${muscleGroupsSubquery} FROM daily.workout_entries w WITH (UPDLOCK, HOLDLOCK)
+const linkSubquery = `(SELECT l.apple_workout_id FROM daily.workout_links l WHERE l.workout_id = w.id AND l.owner_object_id = w.owner_object_id) AS apple_workout_id`;
+const selectIdempotent = `SELECT ${rowFields}, ${muscleGroupsSubquery}, ${linkSubquery} FROM daily.workout_entries w WITH (UPDLOCK, HOLDLOCK)
   WHERE w.owner_object_id = @owner AND w.idempotency_key = @idempotencyKey;`;
+const selectEntry = `SELECT ${rowFields}, ${muscleGroupsSubquery}, ${linkSubquery} FROM daily.workout_entries w
+  WHERE w.owner_object_id = @owner AND w.id = @id AND w.deleted_at IS NULL;`;
+const lockEntry = selectEntry.replace('FROM daily.workout_entries w', 'FROM daily.workout_entries w WITH (UPDLOCK, HOLDLOCK)');
+const selectWatchWorkout = `SELECT id, CONVERT(char(10), workout_date, 23) AS day FROM daily.health_workouts
+  WHERE owner_object_id = @owner AND id = @appleWorkoutId;`;
+const selectWatchLink = `SELECT l.workout_id, e.deleted_at FROM daily.workout_links l WITH (UPDLOCK, HOLDLOCK)
+  JOIN daily.workout_entries e ON e.id = l.workout_id
+  WHERE l.owner_object_id = @owner AND l.apple_workout_id = @appleWorkoutId;`;
+const selectCandidates = `SELECT h.id, CONVERT(char(10), h.workout_date, 23) AS day, h.workout_type, h.activity_identifier, h.start_at,
+    h.duration_seconds, h.active_energy_value, h.active_energy_unit, h.avg_heart_rate
+  FROM daily.health_workouts h
+  WHERE h.owner_object_id = @owner AND h.workout_date BETWEEN @from AND @to
+    AND NOT EXISTS (SELECT 1 FROM daily.workout_links l JOIN daily.workout_entries e ON e.id = l.workout_id
+      WHERE l.owner_object_id = h.owner_object_id AND l.apple_workout_id = h.id AND e.deleted_at IS NULL AND e.id <> @id);`;
+const deleteLink = `DELETE FROM daily.workout_links WHERE owner_object_id = @owner AND workout_id = @id;`;
+const selectLinkedWorkout = `SELECT apple_workout_id FROM daily.workout_links WHERE owner_object_id = @owner AND workout_id = @id;`;
+const insertLink = `INSERT INTO daily.workout_links (workout_id, owner_object_id, apple_workout_id) VALUES (@id, @owner, @appleWorkoutId);`;
 const insertEntry = `INSERT INTO daily.workout_entries
   (owner_object_id, session_type, title, started_at, gym_day, duration_minutes, note, idempotency_key)
   OUTPUT ${insertedFields}
@@ -79,7 +116,7 @@ function decode(row: StoredRow, explicitGroups?: readonly WorkoutMuscleGroup[]):
   return {
     id: row.id.toLowerCase(), sessionType: row.session_type, muscleGroups, title: row.title, startedAt, gymDay: row.gym_day,
     durationMinutes: row.duration_minutes, note: row.note, deletedAt: stamp(row.deleted_at), updatedAt, revision,
-    vaultSyncedRevision: synced,
+    vaultSyncedRevision: synced, appleWorkoutId: row.apple_workout_id ?? null,
   };
 }
 
@@ -154,7 +191,7 @@ export class WorkoutEntriesStore {
       legacyTypes.forEach((type, index) => request.input(`legacy${index}`, sql.VarChar(24), type));
       groupFilter = ` AND (EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id AND mg.muscle_group = @muscleGroup)${legacyClause})`;
     }
-    const command = `SELECT TOP (@take) ${rowFields}, ${muscleGroupsSubquery} FROM daily.workout_entries w
+    const command = `SELECT TOP (@take) ${rowFields}, ${muscleGroupsSubquery}, ${linkSubquery} FROM daily.workout_entries w
       WHERE w.owner_object_id = @owner AND w.deleted_at IS NULL${sinceFilter}${groupFilter}
       ORDER BY w.started_at DESC, w.id DESC;`;
     try {
@@ -243,6 +280,9 @@ export class WorkoutEntriesStore {
       if (row) {
         if (!isSessionType(row.previous_session_type)) throw new Error('Stored workout entry is invalid');
         const nextGroups = patchedMuscleGroups(checked.patch, row.previous_session_type);
+        row.apple_workout_id = (await run<{ apple_workout_id: string }>(
+          bindOwner(transaction.request(), this.owner).input('id', sql.UniqueIdentifier, row.id), selectLinkedWorkout, signal,
+        )).recordset[0]?.apple_workout_id ?? null;
         if (nextGroups !== undefined) {
           await run(transaction.request().input('workoutId', sql.UniqueIdentifier, row.id), deleteMuscleGroups, signal);
           await writeMuscleGroups(transaction, row.id, nextGroups, signal);
@@ -292,6 +332,123 @@ export class WorkoutEntriesStore {
     return presentWorkoutEntry(entry);
   }
 
+  /**
+   * Explicitly link a logged session to one synced Apple Watch workout, replacing its current link. Sharing a day only
+   * bounds what can be chosen; a link is never saved from time alone.
+   */
+  async link(id: string, appleWorkoutId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!uuidPattern.test(id) || !appleWorkoutId || appleWorkoutId.length > 256) throw new TypeError('Invalid workout link');
+    const transaction = new sql.Transaction(this.pool);
+    const request = () => bindOwner(transaction.request(), this.owner).input('id', sql.UniqueIdentifier, id)
+      .input('appleWorkoutId', sql.NVarChar(256), appleWorkoutId);
+    let entry: WorkoutEntry | null;
+    let changed = false;
+    try {
+      await transaction.begin();
+      const row = (await run(request(), lockEntry, signal)).recordset[0];
+      // Reread under the lock: the locking statement's own link column can predate a relink it waited for.
+      if (row) {
+        row.apple_workout_id = (await run<{ apple_workout_id: string }>(request(), selectLinkedWorkout, signal))
+          .recordset[0]?.apple_workout_id ?? null;
+      }
+      if (row && row.apple_workout_id !== appleWorkoutId) {
+        const watch = (await run<{ id: string; day: string }>(request(), selectWatchWorkout, signal)).recordset[0];
+        if (!watch) throw new ToolRefusal('That Watch workout is not synced yet. Sync Apple Health, then link it.');
+        if (watch.day < addDays(row.gym_day, -1) || watch.day > addDays(row.gym_day, 1)) {
+          throw new ToolRefusal('Only a Watch workout from the same day or the day next to it can be linked.');
+        }
+        const taken = (await run<{ workout_id: string; deleted_at: Date | null }>(request(), selectWatchLink, signal)).recordset[0];
+        if (taken && taken.workout_id.toLowerCase() !== id.toLowerCase()) {
+          if (taken.deleted_at === null) {
+            throw new WorkoutLinkConflict('That Watch workout is linked to another session. Unlink it there first.');
+          }
+          await run(bindOwner(transaction.request(), this.owner).input('id', sql.UniqueIdentifier, taken.workout_id), deleteLink, signal);
+        }
+        await run(request(), deleteLink, signal);
+        await run(bindOwner(transaction.request(), this.owner).input('id', sql.UniqueIdentifier, id)
+          .input('appleWorkoutId', sql.NVarChar(256), watch.id), insertLink, signal);
+        row.apple_workout_id = watch.id;
+        changed = true;
+      }
+      entry = row ? decode(row) : null;
+      signal.throwIfAborted();
+      await transaction.commit();
+    } catch (error) {
+      try { await transaction.rollback(); } catch { /* Preserve the sanitized failure. */ }
+      if (signal.aborted) throw signal.reason;
+      if (error instanceof ToolRefusal) throw error;
+      throw new ToolFailure('Workout could not be linked.');
+    }
+    if (changed) this.publishLink();
+    return entry ? presentWorkoutEntry(entry) : null;
+  }
+
+  async unlink(id: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!uuidPattern.test(id)) throw new TypeError('Invalid workout id');
+    const transaction = new sql.Transaction(this.pool);
+    const request = () => bindOwner(transaction.request(), this.owner).input('id', sql.UniqueIdentifier, id);
+    let entry: WorkoutEntry | null;
+    let changed = false;
+    try {
+      await transaction.begin();
+      const row = (await run(request(), lockEntry, signal)).recordset[0];
+      if (row) {
+        changed = (await run(request(), selectLinkedWorkout, signal)).recordset.length > 0;
+        if (changed) await run(request(), deleteLink, signal);
+        row.apple_workout_id = null;
+      }
+      entry = row ? decode(row) : null;
+      signal.throwIfAborted();
+      await transaction.commit();
+    } catch {
+      try { await transaction.rollback(); } catch { /* Preserve the sanitized failure. */ }
+      if (signal.aborted) throw signal.reason;
+      throw new ToolFailure('Workout could not be unlinked.');
+    }
+    if (changed) this.publishLink();
+    return entry ? presentWorkoutEntry(entry) : null;
+  }
+
+  /** Synced Watch workouts on the session's day or the days next to it that no other session holds, closest first. */
+  async linkCandidates(id: string, signal: AbortSignal): Promise<WorkoutLinkCandidate[] | null> {
+    signal.throwIfAborted();
+    if (!uuidPattern.test(id)) throw new TypeError('Invalid workout id');
+    const request = () => bindOwner(databaseReadRequest(this.pool), this.owner).input('id', sql.UniqueIdentifier, id);
+    try {
+      const row = (await run(request(), selectEntry, signal)).recordset[0];
+      if (!row) return null;
+      const entry = decode(row);
+      const rows = (await run<WatchRow>(request()
+        .input('from', sql.Char(10), addDays(entry.gymDay, -1))
+        .input('to', sql.Char(10), addDays(entry.gymDay, 1)), selectCandidates, signal)).recordset;
+      const distance = (startAt: string | null) => {
+        const value = Math.abs(Date.parse(startAt ?? '') - Date.parse(entry.startedAt));
+        return Number.isFinite(value) ? value : Number.MAX_SAFE_INTEGER;
+      };
+      return rows.sort((a, b) => distance(a.start_at) - distance(b.start_at) || a.id.localeCompare(b.id))
+        .slice(0, maxLinkCandidates)
+        .map(watch => ({
+          appleWorkoutId: watch.id,
+          name: appleName(watch),
+          date: watch.day,
+          startedAt: stamp(watch.start_at),
+          durationMinutes: typeof watch.duration_seconds === 'number' ? Math.round(watch.duration_seconds / 60) : null,
+          activeKcal: workoutKcal(watch),
+          averageHeartRate: typeof watch.avg_heart_rate === 'number' ? Math.round(watch.avg_heart_rate) : null,
+          linked: watch.id === entry.appleWorkoutId,
+        }));
+    } catch {
+      if (signal.aborted) throw signal.reason;
+      throw new ToolFailure('Watch workouts are unavailable.');
+    }
+  }
+
+  private publishLink() {
+    this.changes.publish({ owner: this.owner, sources: [healthQuerySources.lifts, healthQuerySources.workouts] });
+  }
+
   /** Read-only existence check used by the one-time Gym log note importer dry run. */
   async existingIdempotencyKeys(keys: readonly string[], signal: AbortSignal): Promise<Set<string>> {
     signal.throwIfAborted();
@@ -317,3 +474,6 @@ export class WorkoutEntriesStore {
 
 export type WorkoutEntriesAccess = (request: FastifyRequest) => Pick<WorkoutEntriesStore, 'history' | 'create' | 'update' | 'delete'> &
   Partial<Pick<WorkoutEntriesStore, 'existingIdempotencyKeys'>>;
+
+export type WorkoutRoutesAccess = (request: FastifyRequest) =>
+  ReturnType<WorkoutEntriesAccess> & Pick<WorkoutEntriesStore, 'link' | 'unlink' | 'linkCandidates'>;
