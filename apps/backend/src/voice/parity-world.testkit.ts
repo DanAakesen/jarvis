@@ -6,6 +6,7 @@ import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import type { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
+import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { createConversationModule } from '../core/conversation.js';
@@ -86,6 +87,8 @@ export interface WorldOptions {
   readonly onToolRun?: (tool: string) => void;
   /** The delete-approval service some tools require; the app has none by default. */
   readonly ownerInteractions?: OwnerInteractionService;
+  /** A fake Apple Maps Server API; without it every lookup needs a connected iPhone. */
+  readonly appleMapsServer?: AppleMapsServer;
 }
 
 export interface ChatTurn {
@@ -584,8 +587,9 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     ),
     notifyReply: (reply) => { replyPushes.push({ sessionId: reply.sessionId, messageId: reply.messageId }); },
     awaitReplyNotificationApproval: async () => {},
+    ...(options.appleMapsServer ? { appleMapsServer: options.appleMapsServer } : {}),
     modules: [
-      coreModule, createConversationModule(),
+      ...counted([coreModule]), createConversationModule(),
       createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),

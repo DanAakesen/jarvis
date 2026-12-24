@@ -1,5 +1,8 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
+import { deviceOnlyRefusal } from '../core/apple-maps.js';
+import type { AppleMapsServer } from '../core/apple-maps-server.js';
+import { travelLegIds } from '../google/tools.js';
 import { createOwnerInteractionsFake } from '../pi/conformance/groups/core-stubs.testkit.js';
 import { createFakeGoogle } from '../pi/conformance/groups/google-fake.testkit.js';
 import { NOW, OWNER, TIME_ZONE, draftIds, eventIds, googleSeed, labelIds, mailIds } from '../pi/conformance/groups/google-seed.testkit.js';
@@ -25,17 +28,26 @@ type Surface = 'chat' | 'voice' | 'live';
 const surfaces: readonly Surface[] = ['chat', 'voice', 'live'];
 type Result = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-interface Action {
+interface Call {
   readonly tool: string;
-  readonly said: string;
   readonly args: Record<string, unknown> | (() => Record<string, unknown>);
+  /** A refused call still counts as one run with one ledger row. */
+  readonly refused?: true;
+}
+
+interface Action extends Call {
+  readonly said: string;
+  /** More calls PI makes in the same turn, after the first. */
+  readonly then?: readonly Call[];
   /** A read leaves state alone; anything else must change it (Google actions are checked by their writes instead). */
   readonly read?: true;
-  /** Google requests that change something. */
-  readonly writes?: number;
+  /** Google requests that change something; per surface where the behaviour differs by design. */
+  readonly writes?: number | Readonly<Record<Surface, number>>;
+  /** Maps provider requests (iPhone lookups and window commands, or server lookups). */
+  readonly external?: number | Readonly<Record<Surface, number>>;
   /** Fields that differ by design between Chat and speech: `verify` pins both values, the cross-surface comparison skips them. */
   readonly channelKeys?: readonly string[];
-  readonly verify: (result: Result, surface: Surface) => void | Promise<void>;
+  readonly verify: (result: Result, surface: Surface, results: readonly Result[]) => void | Promise<void>;
 }
 
 interface Domain {
@@ -43,6 +55,9 @@ interface Domain {
   readonly writes: () => readonly string[];
   /** What the domain's stores hold, to compare before and after each action and between surfaces. */
   readonly state: () => Promise<unknown>;
+  /** Attaches fakes that need the running app, such as the iPhone. */
+  readonly connect?: (world: ParityWorld) => Promise<void>;
+  readonly external?: () => readonly unknown[];
   readonly actions: readonly Action[];
 }
 
@@ -59,8 +74,8 @@ function contextOver(store: MemoryConversationStore): ConformanceContext {
   };
 }
 
-function google(actions: (fake: ReturnType<typeof createFakeGoogle>) => readonly Action[]): Domain {
-  const fake = createFakeGoogle({ seed: googleSeed(), down: new Set<string>(), now: () => NOW, timeZone: TIME_ZONE, owner: OWNER });
+function google(actions: (fake: ReturnType<typeof createFakeGoogle>) => readonly Action[], seed = googleSeed()): Domain {
+  const fake = createFakeGoogle({ seed, down: new Set<string>(), now: () => NOW, timeZone: TIME_ZONE, owner: OWNER });
   return {
     options: { googleFake: { client: fake.client, now: () => NOW } },
     writes: () => fake.requests().filter(request => !request.startsWith('GET ') && !request.endsWith('/token')),
@@ -251,6 +266,174 @@ function health(): Domain {
   return { ...domain, actions: domain.actions.map(action => ({ ...action, channelKeys: ['capture_method'] })) };
 }
 
+const phoneMaps: Readonly<Record<Surface, number>> = { chat: 1, voice: 2, live: 2 };
+const phoneKeys = ['cardDisplay', 'presentation', 'place', 'places', 'route', 'routes', 'spoken'];
+const timedEvent = (start: string, end: string, extra: Record<string, unknown>) =>
+  ({ status: 'confirmed', start: { dateTime: start }, end: { dateTime: end }, ...extra });
+
+/** The iPhone as Jarvis sees it: it acknowledges each command and uploads a lookup's card before the tool reads it. */
+async function connectPhone(world: ParityWorld, commands: Result[]) {
+  const headers = { authorization: 'Bearer a.b.c' };
+  const places = (command: Result) => {
+    if (command.ordinal) return [{ name: 'Bike Shed South', address: 'Example Lane 2', travelSeconds: 600 }];
+    if (command.query === 'Bike shop') return [
+      { name: 'Bike Shed North', address: 'Example Road 9', travelSeconds: 300 },
+      { name: 'Bike Shed South', address: 'Example Lane 2', travelSeconds: 600 }];
+    return [{ name: String(command.query), address: 'Example Way 3', ...(command.searchOnly ? {} : { travelSeconds: 900 }) }];
+  };
+  // It streams under the owner session the Live call signs in with, as on Dan's iPhone.
+  const phone = world.app.workspaceCommands.connect(parityOwner, (event, data) => {
+    if (event !== 'workspace-command') return true;
+    const { command } = data as unknown as { command: Result };
+    commands.push(command);
+    const found = command.operation === 'apple-maps' ? places(command) : undefined;
+    queueMicrotask(async () => {
+      world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, true, undefined, undefined,
+        found && { matches: found.length, spoken: command.speakResult === true });
+      if (found) await world.app.inject({ method: 'PUT', url: `/now/workspace/maps/${command.commandId}`, headers, payload: {
+        sessionId: phone.sessionId, jpeg: '/9j/AAAAAAAAAAAA/9k=', expiresAt: Date.now() + 60_000,
+        places: found.map(place => ({ ...place, latitude: 56, longitude: 10 })) } });
+    });
+    return true;
+  }, false, undefined, undefined, 'session-ios-1');
+  await world.app.inject({ method: 'POST', url: '/now/workspace/state', headers, payload: {
+    sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } } });
+}
+
+function mapsOnIphone(): Domain {
+  const seed = googleSeed();
+  seed.events.push(
+    timedEvent('2026-12-01T18:00:00+01:00', '2026-12-01T19:00:00+01:00', { id: 'padel', summary: 'Padel' }),
+    timedEvent('2026-12-01T17:30:00+01:00', '2026-12-01T18:00:00+01:00', { id: 'ownerdrive', summary: 'Home to Nørre Hall' }),
+    timedEvent('2026-11-30T09:00:00+01:00', '2026-11-30T10:00:00+01:00', { id: 'haircut', summary: 'Haircut' }),
+    // A drive Jarvis added earlier that Dan then moved earlier.
+    timedEvent('2026-11-30T08:00:00+01:00', '2026-11-30T08:30:00+01:00', { id: travelLegIds('haircut').there, summary: 'Drive to Salon Saks' }),
+  );
+  const commands: Result[] = [];
+  const lastLookup = () => commands.filter(command => command.operation === 'apple-maps').at(-1)!;
+  const spoken = (surface: Surface) => expect(lastLookup().speakResult).toBe(surface === 'chat' ? undefined : true);
+  const card = (result: Result, surface: Surface) => expect(result.cardDisplay).toBe(surface === 'chat' ? 'attached' : 'displayed');
+  let lookupId = '';
+  const domain = google(fake => [
+    {
+      tool: 'apple_maps', said: 'where is Café Norden?', read: true, writes: 0, external: phoneMaps,
+      args: { query: 'Café Norden', searchOnly: true }, channelKeys: phoneKeys,
+      verify: (result, surface) => {
+        expect(result).toMatchObject({ source: 'iphone', matches: 1 });
+        card(result, surface);
+        spoken(surface);
+      },
+    },
+    {
+      tool: 'apple_maps', said: 'how long is the drive to the dentist tomorrow at two?', read: true, writes: 0, external: phoneMaps,
+      args: { query: 'Tandlæge Hansen', arriveBy: '2026-11-24T14:00:00+01:00', bufferMinutes: 5 }, channelKeys: phoneKeys,
+      // Only Chat hands PI the route: Voice and Live PI get the match count, and the phone speaks the time itself.
+      verify: (result, surface) => {
+        expect(result).toMatchObject({ source: 'iphone', matches: 1 });
+        card(result, surface);
+        expect(result.route).toEqual(surface === 'chat'
+          ? { ordinal: 1, mode: 'driving', durationSeconds: 900, arriveBy: '2026-11-24T14:00:00+01:00', leaveBy: '2026-11-24T12:40:00.000Z' }
+          : undefined);
+      },
+    },
+    {
+      tool: 'apple_maps', said: 'find a bike shop near Aarhus H', read: true, writes: 0, external: phoneMaps,
+      args: { query: 'Bike shop', origin: 'Aarhus H', mode: 'walking' }, channelKeys: [...phoneKeys, 'lookupId'],
+      verify: (result, surface) => {
+        expect(result).toMatchObject({ source: 'iphone', matches: 2, lookupId: expect.any(String) });
+        lookupId = result.lookupId as string;
+        expect(result.places?.map((place: Result) => place.name)).toEqual(surface === 'chat' ? ['Bike Shed North', 'Bike Shed South'] : undefined);
+      },
+    },
+    {
+      tool: 'apple_maps', said: 'take the second one', read: true, writes: 0, external: phoneMaps,
+      args: () => ({ lookupId, ordinal: 2 }), channelKeys: phoneKeys,
+      verify: (result, surface) => {
+        expect(result).toMatchObject({ source: 'iphone', matches: 1 });
+        expect(lastLookup()).toMatchObject({ lookupId, ordinal: 2 });
+        card(result, surface);
+      },
+    },
+    {
+      tool: 'apple_maps', said: 'add a drive from the dentist to the sports hall', writes: 1, external: phoneMaps,
+      args: { query: 'Sports hall', origin: 'Tandlæge Hansen, Aarhus', mode: 'driving' }, channelKeys: phoneKeys,
+      then: [{ tool: 'calendar_add_travel_buffer', args: { fromEventId: eventIds.dentist, from: 'Tandlæge Hansen', to: 'Sports hall',
+        summary: 'Drive to Sports hall', startDateTime: '2026-11-24T14:45:00+01:00', endDateTime: '2026-11-24T15:00:00+01:00' } }],
+      verify: () => { expect(fake.findEvents('Drive to Sports hall')).toHaveLength(1); },
+    },
+    {
+      tool: 'calendar_add_travel_buffer', said: 'add the drive before padel', writes: 0, external: 0,
+      args: { toEventId: 'padel', from: 'Home', to: 'Nørre Hall', summary: 'Drive to padel',
+        startDateTime: '2026-12-01T17:40:00+01:00', endDateTime: '2026-12-01T18:00:00+01:00' },
+      verify: result => { expect(result).toMatchObject({ changed: false, eventId: 'ownerdrive', detail: 'Travel already exists.' }); },
+    },
+    {
+      tool: 'apple_maps', said: 'the Friday call is at the Fitness Centre', writes: { chat: 2, voice: 1, live: 1 }, external: phoneMaps,
+      args: { query: 'Fitness Centre', arriveBy: '2026-11-27T15:00:00+01:00' }, channelKeys: [...phoneKeys, 'detail', 'travel'],
+      then: [{ tool: 'calendar_update_event', args: { eventId: eventIds.oldCall, location: 'Fitness Centre' } }],
+      // Documented (docs/architecture.md): only Chat adds the missing drive when the place is filled.
+      verify: (_result, surface, results) => {
+        expect(fake.event(eventIds.oldCall)).toMatchObject({ location: 'Fitness Centre' });
+        expect(results[1]!.travel?.status).toBe(surface === 'chat' ? 'completed' : undefined);
+        expect(startsAt(fake.event(travelLegIds(eventIds.oldCall).there))).toBe(surface === 'chat' ? Date.parse('2026-11-27T13:45:00Z') : NaN);
+      },
+    },
+    {
+      tool: 'calendar_update_event', said: 'the haircut is at Salon Saks, add the drive', writes: { chat: 1, voice: 2, live: 2 }, external: 0,
+      args: { eventId: 'haircut', location: 'Salon Saks' }, channelKeys: ['detail', 'changed', 'changes', 'start', 'end'],
+      then: [{ tool: 'calendar_add_travel_buffer', args: { toEventId: 'haircut', from: 'Home', to: 'Salon Saks', summary: 'Drive to Salon Saks',
+        startDateTime: '2026-11-30T08:40:00+01:00', endDateTime: '2026-11-30T09:00:00+01:00' } }],
+      // Current behaviour, not the goal: Chat keeps the time Dan gave the existing drive, Voice and Live overwrite it.
+      verify: (_result, surface) => {
+        expect(startsAt(fake.event(travelLegIds('haircut').there)))
+          .toBe(Date.parse(surface === 'chat' ? '2026-11-30T08:00:00+01:00' : '2026-11-30T08:40:00+01:00'));
+      },
+    },
+  ], seed);
+  return { ...domain, connect: world => connectPhone(world, commands), external: () => commands };
+}
+
+function mapsOnServer(): Domain {
+  const calls: string[] = [];
+  const place = { name: 'Musikhuset', address: 'Example Square 1', latitude: 56, longitude: 10, mapsUrl: 'https://maps.apple.com/place?id=1' };
+  const server: AppleMapsServer = {
+    search: async query => { calls.push(`search ${query}`); return [place]; },
+    route: async request => {
+      calls.push(`route ${request.destination}`);
+      return { mapsUrl: 'https://maps.apple.com/directions?destination=x', route: {
+        from: { name: request.origin }, to: { name: request.destination }, mode: request.mode ?? 'driving', distanceMeters: 8_000,
+        durationSeconds: 900, ...(request.arriveBy ? { arriveBy: request.arriveBy, leaveBy: new Date(Date.parse(request.arriveBy) - 900_000).toISOString() } : {}),
+      } };
+    },
+  };
+  const domain = google(fake => [
+    {
+      tool: 'apple_maps', said: 'where is Musikhuset?', read: true, writes: 0, external: 1, args: { query: 'Musikhuset', searchOnly: true },
+      verify: result => { expect(result).toMatchObject({ source: 'server', matches: 1, places: [{ name: 'Musikhuset' }] }); },
+    },
+    {
+      tool: 'apple_maps', said: 'how long is the drive from home to Musikhuset?', read: true, writes: 0, external: 1,
+      args: { query: 'Musikhuset', origin: 'Home', arriveBy: '2026-11-24T19:00:00+01:00' },
+      verify: result => { expect(result).toMatchObject({ source: 'server', route: { durationSeconds: 900, leaveBy: '2026-11-24T17:45:00.000Z' } }); },
+    },
+    {
+      tool: 'apple_maps', said: 'find the nearest pharmacy', read: true, writes: 0, external: 0, refused: true,
+      args: { query: 'pharmacy', nearby: 'category' },
+      verify: result => { expect(result.refused).toBe(deviceOnlyRefusal); },
+    },
+    {
+      tool: 'apple_maps', said: 'the Friday call is at the Fitness Centre', writes: { chat: 2, voice: 1, live: 1 }, external: 1,
+      args: { query: 'Fitness Centre', origin: 'Home', arriveBy: '2026-11-27T15:00:00+01:00' }, channelKeys: ['detail', 'travel'],
+      then: [{ tool: 'calendar_update_event', args: { eventId: eventIds.oldCall, location: 'Fitness Centre' } }],
+      verify: (_result, surface, results) => {
+        expect(results[1]!.travel?.status).toBe(surface === 'chat' ? 'completed' : undefined);
+        expect(fake.event(travelLegIds(eventIds.oldCall).there)?.summary).toBe(surface === 'chat' ? 'Drive to Fitness Centre (estimate)' : undefined);
+      },
+    },
+  ]);
+  return { ...domain, options: { ...domain.options, appleMapsServer: server }, external: () => calls };
+}
+
 /** Ids, hashes and clock readings differ between worlds; what Dan asked for must not. */
 const normalize = (value: unknown): unknown => JSON.parse(JSON.stringify(value ?? null, (_key, entry: unknown) => entry instanceof Map ? [...entry] : typeof entry === 'bigint' ? String(entry) : entry)
   .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?\.\d+Z/gu, '<time>')
@@ -307,10 +490,14 @@ async function speaker(surface: Surface, world: ParityWorld): Promise<Speaker> {
 
 const latestDan = (world: ParityWorld) => world.store.messages.filter(message => message.role === 'dan').at(-1)!;
 
+const calls = (action: Action): readonly Call[] => [action, ...(action.then ?? [])];
+
 const script = (action: Action, record: (tools: readonly McpRecord[]) => void) => ({
   steps: [
-    { mcp: { tool: 'find_tools' as const, args: { query: action.tool.replaceAll('_', ' ') } } },
-    { mcp: { tool: 'call_tool' as const, args: () => ({ name: action.tool, arguments: typeof action.args === 'function' ? action.args() : action.args }) } },
+    ...calls(action).flatMap(call => [
+      { mcp: { tool: 'find_tools' as const, args: { query: call.tool.replaceAll('_', ' ') } } },
+      { mcp: { tool: 'call_tool' as const, args: () => ({ name: call.tool, arguments: typeof call.args === 'function' ? call.args() : call.args }) } },
+    ]),
     { say: (tools: readonly McpRecord[]) => { record(tools); return String(tools.at(-1)!.outcome.body?.confirmation ?? 'Done.'); } },
   ],
 });
@@ -320,29 +507,36 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
   const runs: string[] = [];
   const world = await createParityWorld({ ...domain.options, onToolRun: tool => { runs.push(tool); }, ...(surface === 'live' ? { live: true } : {}) });
   try {
+    await domain.connect?.(world);
     const voice = await speaker(surface, world);
     const said: Said[] = [];
+    const per = (value: number | Readonly<Record<Surface, number>>) => typeof value === 'number' ? value : value[surface];
+    const provider = () => domain.external?.().length ?? 0;
     for (const [index, action] of domain.actions.entries()) {
-      const where = `${surface} turn ${index + 1} (${action.tool})`;
+      const where = `${surface} turn ${index + 1} (${action.said})`;
       const before = normalize(await domain.state());
       const writesBefore = domain.writes().length;
+      const providerBefore = provider();
       const ledgerBefore = world.store.toolCalls.length;
       const runsBefore = runs.length;
       let tools: readonly McpRecord[] = [];
       world.foundry.enqueue(script(action, seen => { tools = [...seen]; }));
       const redeliver = await voice.say(action.said, index + 1);
-      const outcome = tools.at(-1)?.outcome;
-      expect.soft(outcome?.isError, `${where} tool error ${JSON.stringify(outcome?.body)}`).toBe(false);
-      const result = (outcome?.body?.result ?? {}) as Result;
+      // The script's record spans the conversation; this turn's calls are the last ones.
+      const outcomes = tools.filter(record => record.tool === 'call_tool').slice(-calls(action).length).map(record => record.outcome);
+      expect.soft(outcomes.map(outcome => outcome.body?.outcome), `${where} outcomes ${JSON.stringify(outcomes.map(outcome => outcome.body))}`)
+        .toEqual(calls(action).map(call => call.refused ? 'refused' : 'ok'));
+      const results = outcomes.map(outcome => (outcome.body?.result ?? {}) as Result);
 
       const check = async (when: string) => {
-        expect(runs.slice(runsBefore), `${where} handler runs ${when}`).toEqual([action.tool]);
+        expect(runs.slice(runsBefore), `${where} handler runs ${when}`).toEqual(calls(action).map(call => call.tool));
         expect(world.store.toolCalls.slice(ledgerBefore).map(entry => `${entry.messageId}:${entry.tool}:${entry.outcome}`), `${where} ledger ${when}`)
-          .toEqual([`${latestDan(world).id}:${action.tool}:ok`]);
-        if (action.writes !== undefined) expect(domain.writes().slice(writesBefore), `${where} Google writes ${when}`).toHaveLength(action.writes);
+          .toEqual(calls(action).map(call => `${latestDan(world).id}:${call.tool}:${call.refused ? 'refused' : 'ok'}`));
+        if (action.writes !== undefined) expect(domain.writes().slice(writesBefore), `${where} Google writes ${when}`).toHaveLength(per(action.writes));
+        if (action.external !== undefined) expect(provider() - providerBefore, `${where} Maps requests ${when}`).toBe(per(action.external));
       };
       await check('after the request');
-      await action.verify(result, surface);
+      await action.verify(results[0]!, surface, results);
       const after = normalize(await domain.state());
       if (action.writes === undefined) {
         if (action.read) expect(after, `${where} read changed state`).toEqual(before);
@@ -354,12 +548,13 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
       await check('after redelivery');
       expect(normalize(await domain.state()), `${where} state after redelivery`).toEqual(after);
       const keys = action.channelKeys ?? [];
-      said.push({ tool: action.tool, result: without(normalize(result), keys), state: without(after, keys), writes: domain.writes().slice(writesBefore) });
+      said.push({ tool: action.said, result: without(normalize(results), keys), state: without(after, keys),
+        writes: typeof action.writes === 'object' ? [] : domain.writes().slice(writesBefore) });
     }
     // A late second PI turn, handler run or write would show by now.
     await sleep(1_000);
     expect(world.foundry.requests.filter(request => request.kind === 'turn'), `${surface} PI turns`).toHaveLength(domain.actions.length);
-    expect(runs, `${surface} handler runs in total`).toEqual(domain.actions.map(action => action.tool));
+    expect(runs, `${surface} handler runs in total`).toEqual(domain.actions.flatMap(action => calls(action).map(call => call.tool)));
     await voice.end();
     return said;
   } finally {
@@ -375,6 +570,8 @@ describe('everyday actions through Chat, Voice and Live', () => {
     ['mail actions', mail],
     ['notes, memory, inbox and reminders', notes],
     ['food and workout logging', health],
+    ['Maps and drives with the iPhone', mapsOnIphone],
+    ['Maps and drives without an iPhone', mapsOnServer],
   ] as const)('%s run once and end the same way', { timeout: 600_000 }, async (_name, build) => {
     const outcomes: Said[][] = [];
     for (const surface of surfaces) outcomes.push(await perform(surface, build));
