@@ -247,7 +247,9 @@ export class FakePc {
   private openApp(args: Args): Result {
     const blank = args.newDocument;
     if (blank !== undefined && (this.newDocuments === 'older' || typeof blank !== 'boolean')) throw new Refused('not_allowed');
-    const key = normalize(asString(args.app));
+    // Danish Windows calls Notepad "Notesblok".
+    const spoken = normalize(asString(args.app));
+    const key = spoken === 'notesblok' ? 'notepad' : spoken;
     const exact = installed.filter((entry) => normalize(entry.display) === key || entry.application === key);
     const candidates = exact.length > 0 ? exact : installed.filter((entry) => normalize(entry.display).includes(key));
     if (candidates.length === 0) throw new Refused('not_found');

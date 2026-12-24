@@ -71,6 +71,13 @@ const unprovenDocumentNote = 'No new empty document could be confirmed, so nothi
 const noNewDocument = 'No new empty document was made, so nothing was typed. Tell Dan, and do not type it into another window of that app.';
 const onlyNewDocument = 'This request writes only into the new empty document it made, so nothing was clicked or typed here. Tell Dan.';
 const unwrittenDocument = 'Jarvis could not write into the new empty document, so nothing was typed and it will not try again for this request. Tell Dan, and do not type it into another window of that app.';
+// What to say of more text for a new document that has, or may have, its one write.
+const writtenDocument = {
+  entered: 'The first text is already in the new document and no extra text was added. Jarvis cannot add to it. Tell Dan, and do not type it into another window or document.',
+  unconfirmed: 'Jarvis could not confirm whether the text reached the new document, and added nothing more. Tell Dan to check it, and do not type it into another window or document.',
+} as const;
+/** The new document a request typed into, by the app's process name. Spoken follow-ups carry it. */
+export type PcWritten = { app: string; text: keyof typeof writtenDocument };
 /** A target that is one identified window. */
 type WindowTarget = { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument; apps?: readonly string[] };
 /** Where pc_open said follow-on input of the same turn may go. */
@@ -109,9 +116,10 @@ const forgottenOpen = 'Jarvis no longer knows which window this request opened, 
 // `acted`: the PC confirmed input or an open in the turn, which is what renews a window carried to a follow-up.
 // `overtaken`: asked at the moment of use, true once a later request has had the PC.
 // `opening`: this turn's latest open. `after`: the opens of earlier requests still at work, latest first, which input
-// goes after unless this turn opens something itself. `onCall`: told of each PC call.
+// goes after unless this turn opens something itself. `onCall`: told of each PC call. `wrote`: no more text is typed
+// into that app's other windows, where typing replaces what is there.
 export type PcTurn = {
-  target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean;
+  target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean; wrote?: PcWritten;
   opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void;
 };
 // `verified`: what the open proved it landed on, if anything. `refused`: nothing opened. `newDocumentOf`: the app it
@@ -559,6 +567,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
   // Such a turn writes into that app only there. `inherited`: an earlier request's failure, not this one's.
   type TurnDocument = {
     app: string; made?: Promise<Record<string, unknown>>; failed?: true; written?: true; inherited?: true;
+    text?: PcWritten['text'];
+  };
+  const noDocument = (app: string, documents: readonly TurnDocument[]): string => {
+    const wrote = pcTurn.getStore()?.wrote;
+    const unconfirmed = (wrote?.text === 'unconfirmed' && isSameApp(app, wrote.app)) ||
+      documents.some((entry) => entry.text === 'unconfirmed' && isSameApp(app, entry.app));
+    return unconfirmed ? writtenDocument.unconfirmed : noNewDocument;
   };
   const turnDocuments = new Map<string, TurnDocument[]>();
   const documentsOf = (turn: string): TurnDocument[] => {
@@ -732,6 +747,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     delete asked.failed;
     delete asked.inherited;
     delete asked.written;
+    delete asked.text;
     void made.then((receipt) => { if (receipt.newDocument === false) asked.failed = true; }, (error: unknown) => {
       asked.failed = true;
       // A refusal opened nothing, such as an ambiguous name, so a later call of the turn may ask again.
@@ -1028,8 +1044,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log);
           }
           const lacked = lackedApp(target);
+          const turnId = currentConfirmationTurn();
+          const documents = turnId ? turnDocuments.get(turnId) ?? [] : [];
           if (target && ('unconfirmed' in target || (unnamed && pc.namesWindows())))
-            throw new ToolRefusal(lacked ? noNewDocument : unconfirmedOpen);
+            throw new ToolRefusal(lacked ? noDocument(lacked, documents) : unconfirmedOpen);
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
@@ -1043,8 +1061,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           let guarded = guardedPcActBridge(pc, request.log, held, held?.carried ? carriedWindowMoved
             : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved);
           const inBlankDocument = held?.windowId !== undefined && !held.carried && blankDocuments.has(held.windowId);
-          const turnId = currentConfirmationTurn();
-          const documents = turnId ? turnDocuments.get(turnId) ?? [] : [];
           const writing = inBlankDocument
             ? documents.find((entry) => isSameApp(blankDocuments.get(held!.windowId!)!, entry.app)) : undefined;
           // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
@@ -1079,8 +1095,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           if (unmade && !inBlankDocument && !(held && 'apps' in held && held.apps && !held.apps.some((app) =>
               documents.some((entry) => entry.failed && isSameApp(app, entry.app))))) {
             holdLacking(unmade.app);
-            throw new ToolRefusal(noNewDocument);
+            throw new ToolRefusal(noDocument(unmade.app, documents));
           }
+          let application = '';
+          const noteText = (text: PcWritten['text']): void => {
+            if (writing) writing.text = text;
+            const turn = pcTurn.getStore();
+            if (turn) turn.wrote = { app: application, text };
+          };
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
               let snapshot;
@@ -1096,11 +1118,23 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                 snapshot = await guarded.observe(commandSignal);
               }
               observed = true;
+              application = isRecord(snapshot) && typeof snapshot.application === 'string' ? snapshot.application : '';
               return snapshot;
             },
             windowTitle: (commandSignal) => guarded.windowTitle!(commandSignal),
             browserContext: (commandSignal) => guarded.browserContext!(commandSignal),
-            act: (action, commandSignal) => guarded.act(action, commandSignal),
+            act: async (action, commandSignal) => {
+              if (!inBlankDocument || (action.action !== 'type' && action.action !== 'type_focused'))
+                return guarded.act(action, commandSignal);
+              try {
+                const result = await guarded.act(action, commandSignal);
+                if (isRecord(result) && result.acted === true) noteText('entered');
+                return result;
+              } catch (error) {
+                if (error instanceof UnconfirmedInput) noteText('unconfirmed');
+                throw error;
+              }
+            },
             capture: async (commandSignal) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
               const result = await guarded.captureWindow(commandSignal);
@@ -1149,15 +1183,20 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                   !['scroll_up', 'scroll_down', 'wait'].includes(decision.operation) &&
                   !(decision.operation === 'done' && guarded.sent())) {
                 if (switched) throw switched;
+                const types = ['type', 'type_focused', 'keys'].includes(decision.operation);
+                // The PC would refuse it, and that must not read as if the first write never happened.
+                if (types && writing?.text) throw new ToolRefusal(writtenDocument[writing.text]);
                 const own = inBlankDocument
                   ? [] : documents.filter((entry) => isSameApp(choice.snapshot.application, entry.app));
                 const unmadeHere = own.find((entry) => entry.failed);
                 if (unmadeHere) {
                   stoppedIn = unmadeHere.app;
-                  throw new ToolRefusal(noNewDocument);
+                  throw new ToolRefusal(noDocument(unmadeHere.app, documents));
                 }
-                if (own.some((entry) => entry.written) && ['type', 'type_focused', 'keys'].includes(decision.operation))
-                  throw new ToolRefusal(onlyNewDocument);
+                const wrote = inBlankDocument ? undefined : pcTurn.getStore()?.wrote;
+                if (types && wrote && isSameApp(choice.snapshot.application, wrote.app))
+                  throw new ToolRefusal(writtenDocument[wrote.text]);
+                if (types && own.some((entry) => entry.written)) throw new ToolRefusal(onlyNewDocument);
               }
               return decision;
             },
@@ -1177,7 +1216,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           } catch (error) {
             const nothingSent = !guarded.sent() &&
               (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown));
-            if (writing && !guarded.sent()) {
+            if (writing && writing.text !== 'entered' && !guarded.sent()) {
               writing.failed = true;
               holdLacking(writing.app);
               noteActed();

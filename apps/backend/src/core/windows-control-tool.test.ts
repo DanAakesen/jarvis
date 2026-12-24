@@ -2204,8 +2204,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it.each([
       ['C#', 'C++', false], ['Visual C', 'Visual C#', false], ['C#', 'C sharp', true],
-      ['C++.exe', 'C plus plus app', true],
-    ])('tells whether "%s" and "%s" are one app by their symbols: %s', (first, second, same) => {
+      ['C++.exe', 'C plus plus app', true], ['Notesblok', 'Notepad', true],
+    ])('tells whether "%s" and "%s" are one app by their symbols or Danish name: %s', (first, second, same) => {
       expect(isSameApp(first, second)).toBe(same);
     });
 
@@ -2501,18 +2501,28 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const results: unknown[] = [];
       const h = pcHarness({
         onDecision: pcDecision('pc_app_open', 'thing', 0.2),
-        pcActPlanner: scriptedPcAct([typeIntoEditor, { operation: 'done' }, typeIntoEditor]),
+        pcActPlanner: scriptedPcAct([typeIntoEditor, { operation: 'done' }, typeIntoEditor, typeIntoEditor]),
         async *piStream(_input, { callTool }) {
           await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
-          for (let attempt = 0; attempt < 2; attempt += 1) results.push((await callTool('pc_act', { goal })).body);
+          for (let attempt = 0; attempt < 3; attempt += 1) results.push((await callTool('pc_act', { goal })).body);
           yield 'Checked.';
         },
       });
 
       await h.sendChat(writing);
 
-      expect(results).toMatchObject([{ outcome: 'ok' }, { outcome: 'refused' }]);
+      // Both later calls say the same: the refusal does not turn the written document into a failed one.
+      const alreadyThere = {
+        refused: expect.stringMatching(/first text is already in the new document and no extra text was added/u),
+      };
+      expect(results).toMatchObject([
+        { outcome: 'ok' },
+        { outcome: 'refused', result: alreadyThere },
+        { outcome: 'refused', result: alreadyThere },
+      ]);
+      expect(JSON.stringify(results.slice(1))).not.toMatch(/nothing was typed|try again|pc_open/iu);
       expect(h.pc.typed).toEqual([written]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
     });
 
     it.each([
@@ -2841,6 +2851,98 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         ]);
         expect(typedBeforeProof).toEqual([]);
         expect(h.pc.typed).toEqual(['Standup']);
+      },
+    );
+
+    it.each([
+      ['Notepad', 'entered'],
+      ['Notesblok', 'entered'],
+      ['Notepad', 'unconfirmed'],
+    ] as const)(
+      'adds nothing by any window to a spoken new %s document whose write was %s',
+      async (app, outcome) => {
+        const script: Array<Record<string, string>> = [];
+        const replies: Array<Record<string, unknown>> = [];
+        let turn = 1;
+        const h = pcHarness({ pcActPlanner: scriptedPcAct(script) });
+        await showRestoredNotepad(h);
+        if (outcome === 'unconfirmed') {
+          // The PC goes away after the input left, before it answers.
+          const record = h.pc.commands.push.bind(h.pc.commands);
+          let loseReply = true;
+          h.pc.commands.push = (...sent) => {
+            if (loseReply && sent[0]?.command === 'uia_act') {
+              h.pc.mode = 'drops';
+              loseReply = false;
+            }
+            return record(...sent);
+          };
+        }
+        const executor = createVoiceToolExecutor({
+          ...liveHost(h, []),
+          piTurns: createPiVoiceTurns({
+            agent: {
+              async *stream(input) {
+                const call = async (name: string, payload: Record<string, unknown>) => {
+                  replies.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
+                    method: 'POST', url: `/tools/${name}`, payload,
+                    headers: {
+                      authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                      'x-jarvis-pi': 'turn', 'x-jarvis-message-id': String(4710 + turn),
+                    },
+                  }))).json());
+                };
+                const write = async () => {
+                  script.splice(0, script.length, typeIntoEditor, { operation: 'done' });
+                  await call('pc_act', { goal: calendarGoal });
+                };
+                if (turn === 1) {
+                  await call('pc_open', { target: 'app', value: app, newDocument: true });
+                  await write();
+                  if (outcome === 'unconfirmed') {
+                    h.pc.mode = 'healthy';
+                    h.pc.attach();
+                  }
+                }
+                await write();
+                await call('pc_open', { target: 'window', value: 'Untitled - Notepad' });
+                await write();
+                yield 'Checked.';
+              },
+            },
+            signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+          }),
+        });
+        const say = async (text: string) => {
+          const id = String(4710 + turn);
+          h.messages.push({ id, sessionId: '101', role: 'dan', text, model: null, at: new Date() });
+          await executor.execute({
+            request: {
+              tool: VOICE_TOOL_ASK_JARVIS, callId: `call-${turn}`, turnId: `turn-${turn}`, text, messageId: id,
+              sessionId: '101', carPlay: false, typed: false,
+              windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+            },
+            signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+          });
+        };
+
+        await say(`Write my calendar in a new blank tab in ${app}`);
+        // Each later follow-up starts from whatever window the one before it left.
+        for (turn = 2; turn <= 3; turn += 1) await say(`Add the dentist to ${app}`);
+
+        const said = outcome === 'entered'
+          ? /first text is already in the new document and no extra text was added/u
+          : /could not confirm whether the text reached the new document, and added nothing more/u;
+        const refused = replies.filter((reply) => reply.outcome === 'refused');
+        // Turn one's second write, then every write after a switch by window name, in all three turns.
+        expect(refused).toHaveLength(6);
+        for (const reply of refused) expect(reply.confirmation).toMatch(said);
+        expect(JSON.stringify(refused)).not.toMatch(/nothing was typed|try again|pc_open/iu);
+        // The lost write itself stays unknown: neither done nor refused.
+        expect(replies[1]).toMatchObject(outcome === 'entered'
+          ? { outcome: 'ok' } : { outcome: 'error', result: { outcomeUnknown: true } });
+        expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
+        expect(h.pc.typed).toEqual(outcome === 'entered' ? ['Standup'] : []);
       },
     );
 

@@ -10,6 +10,7 @@ import {
 import { appLaunchProblem } from '../core/app-launch.js';
 import {
   pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
+  type PcWritten,
 } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { IphoneVoiceVision } from './iphone-vision.js';
@@ -109,6 +110,8 @@ type HeldWindow = {
   readonly at: number;
   /** A clarification already restarted the time, so the next one does not. */
   readonly asked?: true;
+  /** The new document an earlier request typed into, so a follow-up does not replace another one's text. */
+  readonly wrote?: PcWritten;
 };
 /** `referredAt`: when Dan last had something done or was asked to clarify, which makes his next words a follow-up. */
 type LastControl = {
@@ -169,9 +172,15 @@ function heldAfter(
 const setsWindow = (before: HeldWindow | undefined, after: HeldWindow | undefined, use: PcWindowUse | undefined): boolean =>
   after !== before || (use !== undefined && !heldUse(use));
 
+// An unchanged window stays the same object, which `setsWindow` relies on.
+const withWritten = (window: HeldWindow | undefined, wrote: PcWritten | undefined): HeldWindow | undefined =>
+  window && wrote && window.wrote !== wrote ? { ...window, wrote } : window;
+
 /** What a follow-up's PC input is held to, whether PI or the direct control performs it. */
-const heldTo = (previous: LastControl | undefined): PcTurn | undefined =>
-  previous?.window ? { target: { ...previous.window.use, carried: true } } : undefined;
+const heldTo = (previous: LastControl | undefined): PcTurn | undefined => previous?.window
+  ? { target: { ...previous.window.use, carried: true },
+      ...(previous.window.wrote ? { wrote: previous.window.wrote } : {}) }
+  : undefined;
 
 export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor {
   const { app, request: ownerRequest, log, clock, language, ownerId, piTurns } = host;
@@ -236,7 +245,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     const running = runningPi?.sessionId === sessionId && runningPi.clientId === clientId ? runningPi.pcTurn : undefined;
     // A PI turn still at work: its latest window is where Dan's correction belongs.
     if (running?.used) {
-      return controlOf(sessionId, clientId, now, heldAfter(last?.window, running.used, running.acted === true, now));
+      return controlOf(sessionId, clientId, now,
+        withWritten(heldAfter(last?.window, running.used, running.acted === true, now), running.wrote));
     }
     const fresh = (at: number | undefined): boolean => at !== undefined && now - at <= followUpWindowMs;
     return controlOf(sessionId, clientId, fresh(last?.referredAt) ? last!.referredAt : undefined,
@@ -419,7 +429,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       if (uncertainEffect) touch(order);
       const now = clock.now();
       const use = held?.used ?? (heldUse(used) ? used : undefined);
-      const window = heldAfter(previous?.window, use, held?.acted === true, now);
+      const window = withWritten(heldAfter(previous?.window, use, held?.acted === true, now), pcTurn.wrote);
       const claims = setsWindow(previous?.window, window, use);
       // A command that finished or may have typed on a window also speaks for it, although it stayed the same.
       const confirms = claims || (use !== undefined && heldUse(use) !== undefined);
@@ -639,7 +649,8 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         if (runningPi === pcRun) runningPi = undefined;
         if (windowsOrigin?.held?.() === false) return forgetControl();
         const now = clock.now();
-        const window = heldAfter(previous?.window, pcTurn.used, pcTurn.acted === true, now);
+        const window = withWritten(
+          heldAfter(previous?.window, pcTurn.used, pcTurn.acted === true, now), pcTurn.wrote);
         // A failed turn is nothing to follow up on, but input still belongs where it was held or has already gone.
         rememberControl(pcRun.order, pcRun.sessionId, pcRun.clientId, answered ? now : undefined, window,
           setsWindow(previous?.window, window, pcTurn.used));
