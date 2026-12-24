@@ -1,18 +1,19 @@
 import { usePageState } from "../design/PageMemory";
 import { Columns } from "../design/Columns";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Barbell, BowlFood, CaretRight, Footprints, Moon, NotePencil, PencilSimple, Scales, X } from "@phosphor-icons/react";
 import type { Note } from "../library/useLibrary";
 import { mobileLog } from "../library/gym-note";
 import { Empty } from "../design/Widget";
-import { ChartGoals, useChartGoal } from "../ui/ChartGoals";
-import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
+import { ChartGoals, useChartGoal, useSleepGoal } from "../ui/ChartGoals";
+import { addDays, hoursText, length, loggedKind, muscleDays, trainingDay, weekStart } from "../home/home-data.mjs";
 import { dayPace, shareStanding, standing, standingWord } from "../design/standing.mjs";
 import { budgetReport, listReport, localTime, metrics, monthName, monthReport, quantity, sampleBudget, sampleHistory, sampleMeals, sessions as sessionNames, workoutName, type Budget, type HealthHistory, type Lift, type Meal, type MealPage, type Metric, type Row, type Workout } from "../chat/health-data";
 import { HealthReadings } from "../chat/HealthReadings";
 import { filterWorkoutLog } from "./guided-health.mjs";
 import { activityName, rolling, streaks, weeksOf } from "./health-math.mjs";
-import { useHealth, useLifts, useMetric, useReport, useRows, valuesOf } from "./health-read";
+import { pending, useHealth, useLifts, useMetric, useReport, useRows, valuesOf } from "./health-read";
+import { useHealthProgress } from "./progress-data";
 import { Chart, DayGrid, Legend, Split, fixed, tone, whole } from "./health-charts";
 import { Panel, Stat, Stats, Stepper, average, dayText, known, lastKnown, mondays, signed, sum, takeMusclePick, useBody, useMusclePick, useTraining, useWindow, type Session } from "./HealthParts";
 import { sizeOf, usePanelPlace } from "../design/PanelLayout";
@@ -58,19 +59,21 @@ export function WeeksTarget() {
         <td className="is-num">{whole(week.minutes)}</td></tr>)}</tbody></table></Columns></div>}</Panel>;
 }
 
-export function SessionsTable({ selected, onSelect, edit, filter: controlledFilter, onFilter }: { selected?: string; onSelect: (id: string) => void; /** Opens a lift, or a workout logged by hand, to change it. */ edit: (entry: Workout | Lift) => void; filter?: "all" | "gym" | "run" | "other"; onFilter?: (next: "all" | "gym" | "run" | "other") => void }) {
+export function SessionsTable({ selected, onSelect, edit, filter: controlledFilter, onFilter }: { selected?: string; onSelect: (id: string) => void; /** Opens a lift, the muscle log of a gym session's day, or a run logged by hand, to change it. */ edit: (entry: Workout | Lift) => void; filter?: "all" | "gym" | "run" | "other"; onFilter?: (next: "all" | "gym" | "run" | "other") => void }) {
   const training = useTraining(), lifts = useLifts(), view = useWindow(), [storedFilter, setStoredFilter] = usePageState<"all" | "gym" | "run" | "other">("workouts", "all");
   const filter = controlledFilter ?? storedFilter, setFilter = onFilter ?? setStoredFilter;
   const rows = (filter === "other" ? training.activities : training.sessions).filter(s => s.day >= view.from && s.day <= view.to && (filter === "all" || s.kind === filter)).reverse();
-  const record = (session: Session) => (lifts.data?.items ?? []).filter(lift => dayOf(lift.performedAt) === session.day);
+  const trained = useMemo(() => muscleDays(training.log.data?.items ?? []), [training.log.data]);
+  const record = (session: Session) => (lifts.data?.items ?? []).filter(lift => trainingDay(lift.performedAt) === session.day);
   const show = (value: number | null, digits = 0) => value === null ? <span className="jv-faint">–</span> : fixed(digits)(value);
-  return <Panel title={filter === "other" ? "Other activities" : "Sessions"} sub={rows.length + " " + view.inPeriod + (filter === "other" ? " · newest first" : " · Manual + Apple Health")} w={7} flush reads={training.reads}
+  const pencil = (workout: Workout, label: string) => <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={label} onClick={e => { e.stopPropagation(); edit(workout); }}><PencilSimple size={14} aria-hidden="true" /></button>;
+  return <Panel title={filter === "other" ? "Other activities" : "Sessions"} sub={rows.length + " " + view.inPeriod + (filter === "other" ? " · newest first" : " · Apple Health + logged runs")} w={7} flush reads={training.reads}
     controls={<div className="jv-seg" role="group" aria-label="Kind of session" data-control="choice">{(["all", "gym", "run", "other"] as const).map(kind => <button type="button" key={kind} aria-pressed={filter === kind} onClick={() => setFilter(kind)}>{kind === "all" ? "Workouts" : kindName[kind]}</button>)}</div>}>{() => !rows.length
     ? <Empty icon={<Barbell aria-hidden="true" />} title={"No " + (filter === "all" ? "" : kindName[filter].toLowerCase() + " ") + "sessions " + view.inPeriod} />
     : <div className="jv-scroll jv-hl-tall"><Columns id="tabwidgets.2"><table className="jv-table"><thead><tr><th>Date</th><th>Kind</th><th>Start</th><th className="is-num">Duration</th><th className="is-num">Avg bpm</th><th className="is-num">Max bpm</th><th className="is-num">Active kcal</th><th className="is-num">km</th><th>Lift</th><th className="is-num">kg</th><th className="is-num">Reps</th><th className="is-num">Sets</th><th>PR</th><th><span className="jv-sr">Change</span></th></tr></thead>
       <tbody>{rows.map(session => <tr key={session.id} aria-selected={session.id === selected} className={session.synced ? "jv-hl-pick" : undefined} onClick={session.synced ? () => onSelect(session.id) : undefined}>
         <td>{session.synced ? <button type="button" className="jv-link" aria-label={"Show the heart rate of the session on " + dayText(session.day, true)} onClick={e => { e.stopPropagation(); onSelect(session.id); }}>{dayText(session.day, true)}</button> : dayText(session.day, true)}</td>
-        <td>{session.kind === "other" ? activityName(session.name) : kindName[session.kind]}{!session.synced && <span className="jv-faint"> · logged</span>}</td>
+        <td>{session.kind === "other" ? activityName(session.name) : kindName[session.kind]}{session.kind === "gym" && !!trained.get(session.day)?.groups.length && <span className="jv-faint"> · {trained.get(session.day)!.groups.join(", ")}</span>}{!session.synced && <span className="jv-faint"> · logged</span>}{session.unconfirmed && <span className="jv-faint"> · type unconfirmed</span>}</td>
         <td>{new Date(session.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</td>
         <td className="is-num">{session.minutes === null ? <span className="jv-faint">–</span> : whole(session.minutes) + " min"}</td>
         <td className="is-num">{show(session.avg)}</td><td className="is-num">{show(session.max)}</td><td className="is-num">{show(session.activeKcal)}</td><td className="is-num">{show(session.km, 2)}</td>
@@ -78,19 +81,20 @@ export function SessionsTable({ selected, onSelect, edit, filter: controlledFilt
         {(lifts => [<td key="lift">{each(lifts, lift => <button type="button" className="jv-link" title={"Change " + lift.exerciseName} onClick={e => { e.stopPropagation(); edit(lift); }}>{lift.exerciseName}</button>)}</td>, <td key="kg" className="is-num">{each(lifts, lift => fixed(lift.weightKg % 1 ? 1 : 0)(lift.weightKg))}</td>,
           <td key="reps" className="is-num">{each(lifts, lift => lift.reps)}</td>, <td key="sets" className="is-num">{each(lifts, lift => lift.sets)}</td>,
           <td key="pr">{each(lifts, lift => lift.isBest ? <span className="jv-hl-pr">PR</span> : " ")}</td>])(record(session))}
-        {/* A session logged by hand opens for change; one the watch recorded has nothing to change here. */}
-        <td>{(workout => workout && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Change the workout of " + dayText(session.day, true)} onClick={e => { e.stopPropagation(); edit(workout); }}><PencilSimple size={14} aria-hidden="true" /></button>)(session.synced ? undefined : training.log.data?.items.find(workout => workout.id === session.id))}</td>
+        {/* A gym session changes the muscle logs of its day, a run or other logged activity its own log; a watch session on its own has nothing to change here. */}
+        <td>{session.kind === "gym"
+          ? (trained.get(session.day)?.logs ?? []).map(log => <div key={log.id} className="jv-hl-line">{pencil(log, "Change the muscles of " + localTime(log.startedAt))}</div>)
+          : (workout => workout && pencil(workout, "Change the " + (session.kind === "run" ? "run" : "activity") + " of " + dayText(session.day, true)))(training.log.data?.items.find(workout => workout.id === session.logId))}</td>
       </tr>)}</tbody></table></Columns></div>}</Panel>;
 }
 const each = (lifts: Lift[], cell: (lift: Lift) => ReactNode) => lifts.map(lift => <div key={lift.id} className="jv-hl-line">{cell(lift)}</div>);
-const dayOf = (iso: string) => { const d = new Date(iso); return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-"); };
 
 export function Runs() {
   const { today } = useHealth(), training = useTraining();
   const runs = training.sessions.filter(s => s.kind === "run" && s.km !== null && s.km > 0 && s.minutes !== null).slice(-20);
   const pace = runs.map(run => run.minutes! / run.km!), month = runs.filter(run => run.day >= addDays(today, -29));
   const paceText = (value: number) => Math.floor(value) + ":" + String(Math.round((value % 1) * 60) % 60).padStart(2, "0");
-  if (!training.workouts.loading && !training.workouts.error && !runs.length) return null;
+  if (!pending(training.workouts) && !training.workouts.error && !runs.length) return null;
   return <Panel title="Runs" sub={"last " + runs.length + " runs with a distance"} w={5} reads={training.reads}>{() => <>
     <Stats>
       <Stat label="Distance, 30 days" value={one(sum(month.map(run => run.km)))} unit="km" />
@@ -121,13 +125,14 @@ export function WorkoutLog({ edit, w }: { edit: (workout: Workout) => void; w: n
   const items = filterWorkoutLog(log.data?.items ?? [], { from: view.from, to: view.to, muscle });
   // A group tapped in Workout types brings this list into view.
   useEffect(() => { if (muscle && takeMusclePick()) document.querySelector("[data-layout-panel=\"Workout log\"]")?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [muscle]);
-  return <Panel title="Workout log" sub={items.length + (items.length === 1 ? " workout" : " workouts") + " · " + view.text} w={w} flush reads={[log]}
+  // The panel keeps its layout key; its heading names what it lists.
+  return <Panel title="Workout log" heading="Muscle log" sub={items.length + (items.length === 1 ? " entry" : " entries") + " · " + view.text} w={w} flush reads={[log]}
     fresh={log.data?.hasMore ? <span className="jv-fresh is-partial">Newest {log.data.items.length} loaded</span> : undefined}
-    controls={muscle ? <button type="button" className="jv-chip jv-hl-filter" title="Show every workout" onClick={() => setMuscle("")}>{muscle}<X size={11} weight="bold" aria-hidden="true" /><span className="jv-sr">, remove the filter</span></button> : undefined}>{() => !items.length
-    ? <Empty icon={<NotePencil aria-hidden="true" />} title={muscle ? "No logged workout for " + muscle.toLowerCase() + " " + view.inPeriod : "No workouts logged " + view.inPeriod} />
-    : <div className="jv-scroll jv-hl-tall">{items.map(workout => <button type="button" className="jv-hl-rowbtn" key={workout.id} aria-label={"Change the workout of " + localTime(workout.startedAt)} onClick={() => edit(workout)}>
+    controls={muscle ? <button type="button" className="jv-chip jv-hl-filter" title="Show every entry" onClick={() => setMuscle("")}>{muscle}<X size={11} weight="bold" aria-hidden="true" /><span className="jv-sr">, remove the filter</span></button> : undefined}>{() => !items.length
+    ? <Empty icon={<NotePencil aria-hidden="true" />} title={muscle ? "Nothing logged for " + muscle.toLowerCase() + " " + view.inPeriod : "No muscles logged " + view.inPeriod} />
+    : <div className="jv-scroll jv-hl-tall">{items.map(workout => <button type="button" className="jv-hl-rowbtn" key={workout.id} aria-label={"Change the muscles of " + localTime(workout.startedAt)} onClick={() => edit(workout)}>
         <span><b>{workoutName(workout)}</b><small>{localTime(workout.startedAt)}{workout.vault === "pending" ? " · vault copy pending" : ""}</small></span>
-        <em>{workout.durationMinutes == null ? "" : workout.durationMinutes + " min"}</em><PencilSimple size={14} aria-hidden="true" /></button>)}</div>}</Panel>;
+        <em>{loggedKind(workout) === "run" && workout.durationMinutes != null ? workout.durationMinutes + " min" : ""}</em><PencilSimple size={14} aria-hidden="true" /></button>)}</div>}</Panel>;
 }
 
 export function GymNotes({ notes, open }: { notes: Note[]; open: (path: string, directory: string) => void }) {
@@ -183,10 +188,10 @@ export function EarlierWeeksPanel() {
 
 export function Distance() {
   const view = useWindow(), distance = useMetric("walking_running_distance"), flights = useMetric("flights_climbed");
-  const parts = [{ name: "Walking and running", unit: "km a day", values: valuesOf(distance.data?.items.filter(row => row.unit === "m"), "metric_date", view.year).map(v => v === null ? null : v / 1000), format: one, total: " km in " + view.text },
-    { name: "Flights climbed", unit: "a day", values: valuesOf(flights.data?.items, "metric_date", view.year), format: whole, total: " flights in " + view.text }]
+  const parts = [{ name: "Walking and running", unit: "km a day", values: valuesOf(distance.data?.items.filter(row => row.unit === "m"), "metric_date", view.year).map(v => v === null ? null : v / 1000), format: one, total: " km " + view.within },
+    { name: "Flights climbed", unit: "a day", values: valuesOf(flights.data?.items, "metric_date", view.year), format: whole, total: " flights " + view.within }]
     .map(part => ({ ...part, cut: view.cut(part.values) })).filter(part => known(part.cut).length);
-  if (!distance.loading && !flights.loading && !parts.length) return null;
+  if (!pending(distance) && !pending(flights) && !parts.length) return null;
   return <Panel title="Distance and floors" sub={view.text} w={12} flush loading="chart" reads={[distance, flights]}>{() => <div className="jv-hl-thirds">{parts.map(part => <div key={part.name}>
     <Stat label={part.name} value={part.format(average(part.cut)!)} unit={part.unit} note={part.format(sum(part.cut)) + part.total} />
     <Chart label={part.name + " per " + view.per} unit={part.unit.replace(" a day", "")} format={part.format} height={140} labels={view.labels} axis={view.axis} layers={[{ kind: "bars", series: [{ name: part.name, colour: tone(1), values: view.fold(part.values) }] }]} />
@@ -214,7 +219,7 @@ export function History({ metric, w = 12 }: { metric: Metric; w?: number }) {
 // Sleep
 
 export function Night() {
-  const sleep = useRows("daily.health.sleep"), goal = useChartGoal("Sleep");
+  const sleep = useRows("daily.health.sleep"), goal = useSleepGoal(useHealth().account);
   const nights = (sleep.data?.items ?? []).filter(row => typeof sleepHours(row) === "number").sort((a, b) => String(a.sleep_date).localeCompare(String(b.sleep_date)));
   const [picked, setPicked] = usePageState<string | null>("night", null), found = nights.findIndex(row => row.sleep_date === picked), at = found < 0 ? nights.length - 1 : found, night = nights[at];
   const hours = (v: unknown) => typeof v === "number" ? v : null, time = (v: unknown) => typeof v === "string" && !Number.isNaN(Date.parse(v)) ? new Date(v).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : null;
@@ -224,7 +229,7 @@ export function Night() {
     ? <Empty icon={<Moon aria-hidden="true" />} title="No sleep synced in the last year" />
     : <>
       <Stats>
-        <Stat label="Asleep" tone={standing(asleep, goal, { near: .85 })} value={hoursText(asleep)} note={asleep >= goal ? "on target" : length((goal - asleep) * 60) + " short of " + hoursText(goal)} />
+        <Stat label="Asleep" tone={standing(asleep, goal, { near: .85 })} value={hoursText(asleep)} note={goal === null ? undefined : asleep >= goal ? "on target" : length((goal - asleep) * 60) + " short of " + hoursText(goal)} />
         {time(night.sleep_start) && time(night.sleep_end) && <Stat label="In bed" value={time(night.sleep_start) + " – " + time(night.sleep_end)} note={hours(night.in_bed_hours) === null ? undefined : hoursText(hours(night.in_bed_hours)!)} />}
         {hours(night.awake_hours) !== null && <Stat label="Awake" value={length(hours(night.awake_hours)! * 60)} />}
       </Stats>
@@ -252,33 +257,34 @@ export function BedtimeWake() {
 }
 
 export function ByWeekday() {
-  const sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useChartGoal("Sleep");
+  const sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useSleepGoal(useHealth().account);
   const values = view.cut(valuesOf(sleep.data?.items, "sleep_date", view.year, sleepHours)), names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
   const means = names.map((_, weekday) => average(values.filter((_, i) => (new Date(view.days[i] + "T12:00:00").getDay() + 6) % 7 === weekday)));
   return <Panel title="By weekday" sub={"average · " + view.text} w={4} reads={[sleep]}>{() => !known(means).length
     ? <Empty icon={<Moon aria-hidden="true" />} title={"No sleep synced " + view.inPeriod} />
-    : <Chart label="Average sleep per weekday" unit="h" format={one} step={2} labels={names} axis={names.map(name => name.slice(0, 3))} layers={[{ kind: "bars", series: [{ name: "Asleep", colour: tone(2), values: means }] }]} goals={[{ value: goal, label: "Target " + one(goal) + " h" }]} />}</Panel>;
+    : <Chart label="Average sleep per weekday" unit="h" format={one} step={2} labels={names} axis={names.map(name => name.slice(0, 3))} layers={[{ kind: "bars", series: [{ name: "Asleep", colour: tone(2), values: means }] }]} goals={goal === null ? [] : [{ value: goal, label: "Target " + one(goal) + " h" }]} />}</Panel>;
 }
 
 export function SleepTrend() {
-  const { today } = useHealth(), sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useChartGoal("Sleep");
+  const { today, account } = useHealth(), sleep = useRows("daily.health.sleep"), view = useWindow(), goal = useSleepGoal(account);
   const year = valuesOf(sleep.data?.items, "sleep_date", view.year, sleepHours), values = view.cut(year), list = known(values);
-  const week = view.year.map((day, i) => day >= weekStart(today) ? year[i] : null).filter((v): v is number => v !== null), owed = goal * week.length - sum(week);
+  const week = view.year.map((day, i) => day >= weekStart(today) ? year[i] : null).filter((v): v is number => v !== null), owed = goal === null ? 0 : goal * week.length - sum(week);
   return <Panel title="Trend" sub={"7-night average · " + view.text} w={5} reads={[sleep]}>{() => !list.length
     ? <Empty icon={<Moon aria-hidden="true" />} title={"No sleep synced " + view.inPeriod} />
     : <>
       <Stats>
         <Stat label="Average" tone={standing(average(values), goal, { near: .85 })} value={hoursText(average(values)!)} />
-        <Stat label="Nights on target" tone={shareStanding(list.filter(v => v >= goal).length, list.length)} value={list.filter(v => v >= goal).length} unit={"of " + list.length} />
-        <Stat label={owed >= 0 ? "Sleep owed this week" : "Sleep ahead this week"} tone={week.length ? standing(sum(week), goal * week.length, { near: .85 }) : null} value={week.length ? length(Math.abs(owed) * 60) : null} note={week.length ? week.length + (week.length === 1 ? " night" : " nights") + " so far" : "no night yet"} />
+        {goal !== null && <><Stat label="Nights on target" tone={shareStanding(list.filter(v => v >= goal).length, list.length)} value={list.filter(v => v >= goal).length} unit={"of " + list.length} />
+          <Stat label={owed >= 0 ? "Sleep owed this week" : "Sleep ahead this week"} tone={week.length ? standing(sum(week), goal * week.length, { near: .85 }) : null} value={week.length ? length(Math.abs(owed) * 60) : null} note={week.length ? week.length + (week.length === 1 ? " night" : " nights") + " so far" : "no night yet"} /></>}
       </Stats>
       <Chart label="Seven-night average of sleep" unit="h" format={one} min="auto" labels={view.days.map(day => dayText(day, true))} axis={view.days.map(day => dayText(day))}
-        layers={[{ kind: "line", name: "7-night average", colour: tone(2), values: view.cut(rolling(year, 7)) }]} compare={view.before(rolling(year, 7))} legend goals={[{ value: goal, label: "Target " + one(goal) + " h" }]} />
+        layers={[{ kind: "line", name: "7-night average", colour: tone(2), values: view.cut(rolling(year, 7)) }]} compare={view.before(rolling(year, 7))} legend goals={goal === null ? [] : [{ value: goal, label: "Target " + one(goal) + " h" }]} />
     </>}</Panel>;
 }
 
 export function Goals({ metric }: { metric: "sleep" | "nutrition" }) {
-  return <Panel title="Chart goals" sub="drawn on these charts" w={3}>{() => <details className="jv-hl-goals" open><summary>Change the goals</summary><ChartGoals metric={metric} /></details>}</Panel>;
+  const { account } = useHealth();
+  return <Panel title="Chart goals" sub="drawn on these charts" w={3}>{() => <details className="jv-hl-goals" open><summary>Change the goals</summary><ChartGoals metric={metric} account={account} /></details>}</Panel>;
 }
 
 // Nutrition
@@ -309,11 +315,12 @@ export function LoggedDays() {
 }
 
 export function OnLoggedDays() {
-  const energy = useEnergy(), view = useWindow(), body = useBody(), energyGoal = useChartGoal("Energy"), carbGoal = useChartGoal("Carbohydrates"), fatGoal = useChartGoal("Fat");
+  const energy = useEnergy(), view = useWindow(), body = useBody(), carbGoal = useChartGoal("Carbohydrates"), fatGoal = useChartGoal("Fat");
   const mean = (values: (number | null)[]) => average(view.cut(values)), eaten = mean(energy.eaten), protein = mean(energy.nutrient("protein_grams")), carbs = mean(energy.nutrient("carbohydrates_grams")), fat = mean(energy.nutrient("fat_grams"));
-  const budget = energy.deficitTarget, judged = view.cut(energy.year.map((_, i) => energy.eaten[i] === null || energy.burned[i] === null || budget === null ? null : energy.eaten[i]! <= energy.burned[i]! - budget));
-  // Energy, carbohydrates and fat are limits to stay under; protein is a floor to reach.
-  const rows = [{ name: "Energy", value: eaten, target: energyGoal as number | null, unit: "kcal", lower: true }, { name: "Protein", value: protein, target: energy.proteinTarget, unit: "g", lower: false }, { name: "Carbs", value: carbs, target: carbGoal, unit: "g", lower: true }, { name: "Fat", value: fat, target: fatGoal, unit: "g", lower: true }].filter(row => row.value !== null)
+  const deficitTarget = energy.deficitTarget, judged = view.cut(energy.year.map((_, i) => energy.eaten[i] === null || energy.budget[i] === null ? null : energy.eaten[i]! <= energy.budget[i]!));
+  const budgetMean = mean(energy.budget.map((v, i) => energy.eaten[i] === null ? null : v));
+  // Calories, carbohydrates and fat are limits to stay under; protein is a floor to reach.
+  const rows = [{ name: "Calories", value: eaten, target: budgetMean, unit: "kcal", lower: true }, { name: "Protein", value: protein, target: energy.proteinTarget, unit: "g", lower: false }, { name: "Carbs", value: carbs, target: carbGoal, unit: "g", lower: true }, { name: "Fat", value: fat, target: fatGoal, unit: "g", lower: true }].filter(row => row.value !== null)
     .map(row => ({ ...row, tone: standing(row.value, row.target, { lower: row.lower, near: row.lower ? .9 : .8 }) }));
   const within = judged.filter(v => v === true).length, judgedDays = judged.filter(v => v !== null).length;
   return <Panel title="On the days you logged" sub={"averages · " + view.heading} w={5} loading="tiles" reads={[...energy.reads, ...body.reads]}>{() => eaten === null
@@ -326,18 +333,22 @@ export function OnLoggedDays() {
         .map(part => ({ ...part, text: Math.round(part.value / (protein * 4 + carbs * 4 + fat * 9) * 100) + "%" }))} />}
       <Stats>
         {protein !== null && body.latest !== null && <Stat label="Protein per kg" value={two(protein / body.latest)} unit="g" />}
-        <Stat label="Average deficit" tone={standing(mean(energy.deficit), budget)} value={mean(energy.deficit) === null ? null : signed(mean(energy.deficit)!, whole)} unit="kcal" />
+        <Stat label="Average deficit" tone={standing(mean(energy.deficit), deficitTarget)} value={mean(energy.deficit) === null ? null : signed(mean(energy.deficit)!, whole)} unit="kcal" />
         {known(judged as (number | null)[]).length > 0 && <Stat label="Days within budget" tone={shareStanding(within, judgedDays)} value={within} unit={"of " + judgedDays} />}
       </Stats>
     </>}</Panel>;
 }
 
 export function BudgetToday() {
-  const report = useReport<Budget>("nutritionBudget", {}, sampleBudget, budgetReport), data = report.data;
+  const report = useReport<Budget>("nutritionBudget", {}, sampleBudget, budgetReport);
+  const { today } = useHealth(), progress = useHealthProgress({ period: "day" });
+  // Today's figures are the progress budget, the same as on Home.
+  const served = progress.data?.today === today ? progress.data.todayBudget : null;
+  const data = report.data && { ...report.data, kcal: served?.kcal ?? report.data.kcal, protein: served?.protein ?? report.data.protein };
   const kcal = (value: number | null) => value === null || value === undefined ? "–" : whole(value) + " kcal";
   return <Panel title="Energy budget" sub={data ? dayText(data.localDate, true) : undefined} w={3} loading="tiles" reads={[report]}>{() => data && <>
     <Stat lower tone={standing(data.kcal.eatenKcal, data.kcal.allowanceKcal, { lower: true, near: .9 })} label={data.kcal.remainingKcal !== null && data.kcal.remainingKcal < 0 ? "Over the allowance" : "Remaining"} value={data.kcal.remainingKcal === null ? null : whole(Math.abs(data.kcal.remainingKcal))} unit="kcal" />
-    <dl className="jv-hl-pairs">{([["Resting", "restingKcal"], ["Active", "activeKcal"], ["Deficit target", "deficitKcal"], ["Allowance", "allowanceKcal"], ["Logged", "eatenKcal"]] as const).map(([label, key]) => <div key={key}><dt>{label}</dt><dd>{kcal(data.kcal[key])}</dd></div>)}
+    <dl className="jv-hl-pairs">{([["Resting target", "restingKcal"], ["Active", "activeKcal"], ["Deficit target", "deficitKcal"], ["Allowance", "allowanceKcal"], ["Logged", "eatenKcal"]] as const).map(([label, key]) => <div key={key}><dt>{label}</dt><dd>{kcal(data.kcal[key])}</dd></div>)}
       {data.protein && <div><dt>Protein remaining</dt><dd>{data.protein.remainingGrams === null ? "–" : (data.protein.state === "partial" ? "up to " : "") + whole(data.protein.remainingGrams) + " g"}</dd></div>}</dl>
     {data.protein && data.protein.unknownProteinMeals > 0 && <p className="jv-sub jv-hl-wrap">Some logged meals have no protein measurement.</p>}
   </>}</Panel>;
@@ -359,7 +370,7 @@ export function Meals() {
   const meals = [...(report.data?.items ?? []), ...extra], grams = (value?: number | null) => value == null ? <span className="jv-faint">–</span> : whole(value) + " g";
   return <Panel title="Meals" sub="newest first" w={6} flush reads={[report]}>{() => !meals.length
     ? <Empty icon={<BowlFood aria-hidden="true" />} title="No meals logged" />
-    : <div className="jv-scroll jv-hl-tall"><Columns id="tabwidgets.5"><table className="jv-table"><thead><tr><th>Meal</th><th>When</th><th className="is-num">Energy</th><th className="is-num">Protein</th><th className="is-num">Carbs</th><th className="is-num">Fat</th></tr></thead>
+    : <div className="jv-scroll jv-hl-tall"><Columns id="tabwidgets.5"><table className="jv-table"><thead><tr><th>Meal</th><th>When</th><th className="is-num">Calories</th><th className="is-num">Protein</th><th className="is-num">Carbs</th><th className="is-num">Fat</th></tr></thead>
       <tbody>{meals.map(meal => <tr key={meal.id}><td className="is-main">{meal.name}</td><td className="is-dim">{localTime(meal.occurredAt)}</td><td className="is-num">{meal.kcal == null ? <span className="jv-faint">–</span> : whole(meal.kcal) + " kcal"}</td><td className="is-num">{grams(meal.protein)}</td><td className="is-num">{grams(meal.carbs)}</td><td className="is-num">{grams(meal.fat)}</td></tr>)}</tbody></table></Columns>
       {error && <p className="jv-sub jv-hl-pad" role="alert">{error}</p>}
       {cursor && <p className="jv-hl-pad"><button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => void more()}>Earlier meals</button></p>}</div>}</Panel>;
@@ -388,7 +399,7 @@ export function Composition() {
   const lean = months.map(month => mean(body.lean, month)), fat = months.map(month => { const weight = mean(body.weight.map((v, i) => body.lean[i] === null ? null : v), month), slim = mean(body.lean, month); return weight === null || slim === null ? null : weight - slim; });
   const view = useWindow(), cutLean = known(view.cut(body.lean)), weights = view.cut(body.weight.map((v, i) => body.lean[i] === null ? null : v)), cutWeight = known(weights);
   const leanChange = cutLean.length > 1 ? cutLean.at(-1)! - cutLean[0] : null, weightChange = cutWeight.length > 1 ? cutWeight.at(-1)! - cutWeight[0] : null;
-  if (!body.reads.some(read => read.loading) && !known(lean).length) return null;
+  if (!body.reads.some(pending) && !known(lean).length) return null;
   return <Panel title="What the weight is made of" sub={"lean mass and fat mass per month" + (body.calculated ? " · calculated" : "")} w={7} reads={body.reads}>{() => <>
     {leanChange !== null && weightChange !== null && <Stats>
       <Stat label={"Weight, " + view.heading} value={signed(weightChange, one)} unit="kg" /><Stat label="Of it fat" value={signed(weightChange - leanChange, one)} unit="kg" /><Stat label="Of it lean mass" value={signed(leanChange, one)} unit="kg" /></Stats>}

@@ -64,36 +64,38 @@ function Fade({ id, colour }: { id: string; colour: string }) {
   </linearGradient>;
 }
 
-/** A small trend beside a figure, with no axis. Gaps in the data stay gaps. */
-export function Spark({ data, mark = "line", width = 44, height = 18, label }: { data: (number | null)[]; mark?: Mark; width?: number; height?: number; label: string }) {
+/** A small trend beside a figure, with no axis. Gaps in the data stay gaps. A line can carry the period before it, dashed. */
+export function Spark({ data, mark = "line", width = 44, height = 18, label, compare, colour = tone(1), stretch, connect }: { data: (number | null)[]; mark?: Mark; width?: number; height?: number; label: string; compare?: (number | null)[]; colour?: string; /** Fill the width it is given. */ stretch?: boolean; /** Join readings across days without one, for a measure that is only read now and then. */ connect?: boolean }) {
   const id = useId();
   const known = data.filter((v): v is number => v !== null);
   if (known.length < 2) return null;
-  const low = mark === "bars" || mark === "dots" ? Math.min(0, ...known) : Math.min(...known), high = Math.max(...known, low + 1e-9);
+  const earlier = mark === "line" ? (compare ?? []).filter((v): v is number => v !== null) : [];
+  const low = mark === "bars" || mark === "dots" ? Math.min(0, ...known) : Math.min(...known, ...earlier), high = Math.max(...known, ...earlier, low + 1e-9);
   const slot = width / data.length;
-  const x = (i: number) => mark === "bars" || mark === "dots" ? (i + .5) * slot : 1 + i * (width - 2) / (data.length - 1);
+  const x = (i: number, count = data.length) => mark === "bars" || mark === "dots" ? (i + .5) * slot : 1 + i * (width - 2) / Math.max(1, count - 1);
   const y = (v: number) => height - 1.5 - (v - low) / (high - low) * (height - 3);
+  const box = stretch ? { width: "100%", height, viewBox: "0 0 " + width + " " + height, preserveAspectRatio: "none" } : { width, height };
+  const route = (values: (number | null)[]) => { let open = false; return values.map((v, i) => { if (v === null) { open &&= !!connect; return ""; } const d = (open ? "L" : "M") + x(i, values.length).toFixed(1) + " " + y(v).toFixed(1); open = true; return d; }).join(""); };
   if (mark === "bars") {
     const bar = Math.max(1, Math.min(26, slot - Math.max(1, slot * .22)));
     return <svg className="jv-svg" width={width} height={height} role="img" aria-label={label}>
-      {data.map((v, i) => v === null ? null : <rect key={i} className="jv-mark" x={x(i) - bar / 2} width={bar} y={Math.min(y(v), height - 1.5)} height={Math.max(1.5, height - y(v))} rx={Math.min(2, bar / 2)} fill={tone(1)} />)}
+      {data.map((v, i) => v === null ? null : <rect key={i} className="jv-mark" x={x(i) - bar / 2} width={bar} y={Math.min(y(v), height - 1.5)} height={Math.max(1.5, height - y(v))} rx={Math.min(2, bar / 2)} fill={colour} />)}
     </svg>;
   }
   if (mark === "dots") {
     const r = Math.max(1.25, Math.min(3, slot / 3.2));
     return <svg className="jv-svg" width={width} height={height} role="img" aria-label={label}>
-      {data.map((v, i) => v === null ? null : <g key={i} className="jv-stroke"><line x1={x(i)} x2={x(i)} y1={height} y2={y(v)} stroke={tone(1)} strokeWidth={1} opacity={.4} /><circle cx={x(i)} cy={Math.max(r, y(v))} r={r} fill={tone(1)} /></g>)}
+      {data.map((v, i) => v === null ? null : <g key={i} className="jv-stroke"><line x1={x(i)} x2={x(i)} y1={height} y2={y(v)} stroke={colour} strokeWidth={1} opacity={.4} /><circle cx={x(i)} cy={Math.max(r, y(v))} r={r} fill={colour} /></g>)}
     </svg>;
   }
-  const runs: string[] = [];
-  let open = false;
-  data.forEach((v, i) => { if (v === null) { open = false; return; } runs.push((open ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)); open = true; });
+  const line = route(data);
   const last = data.map((v, i) => [v, i] as const).filter(([v]) => v !== null).at(-1)!;
-  return <svg className="jv-svg" width={width} height={height} role="img" aria-label={label}>
-    {mark === "area" && <><defs><Fade id={id} colour={tone(1)} /></defs>
-      <path className="jv-stroke" d={runs.join("") + "L" + x(last[1]).toFixed(1) + " " + height + "L" + x(data.findIndex(v => v !== null)).toFixed(1) + " " + height + "Z"} fill={"url(#" + id + ")"} /></>}
-    <path className="jv-stroke" d={runs.join("")} fill="none" stroke={tone(1)} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
-    <circle cx={x(last[1])} cy={y(last[0]!)} r={2} fill={tone(1)} />
+  return <svg className="jv-svg" {...box} role="img" aria-label={label}>
+    {mark === "area" && <><defs><Fade id={id} colour={colour} /></defs>
+      <path className="jv-stroke" d={line + "L" + x(last[1]).toFixed(1) + " " + height + "L" + x(data.findIndex(v => v !== null)).toFixed(1) + " " + height + "Z"} fill={"url(#" + id + ")"} /></>}
+    {earlier.length > 1 && <path d={route(compare!)} fill="none" stroke="var(--ink-faint)" strokeWidth={1} strokeDasharray="3 3" vectorEffect="non-scaling-stroke" />}
+    <path className="jv-stroke" d={line} fill="none" stroke={colour} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+    {!stretch && <circle cx={x(last[1])} cy={y(last[0]!)} r={2} fill={colour} />}
   </svg>;
 }
 
@@ -329,6 +331,15 @@ export function Chart({ compare, legend, labels, axis, layers: given, unit, form
 export function Legend({ items }: { items: { name: string; colour?: string; kind?: "line" | "need" | "goal" | "ring"; value?: string }[] }) {
   return <div className="jv-legend">{items.map(item => <span key={item.name}>
     <i className={"jv-key" + (item.kind === "goal" ? " is-goal" : item.kind === "line" ? " is-dash" : item.kind === "need" ? " jv-hl-keyneed" : item.kind === "ring" ? " jv-hl-keyring" : "")} style={{ "--c": item.colour } as CSSProperties} />{item.name}{item.value && <b>{item.value}</b>}</span>)}</div>;
+}
+
+/** A ring of how much of a limit is used, with its figure in the middle. Without a share only the track is drawn. */
+export function Dial({ share, over, label, children }: { share: number | null; over?: boolean; label: string; children: ReactNode }) {
+  return <div className={"jv-dial" + (over ? " is-critical" : "")} role="img" aria-label={label}>
+    <svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="54" pathLength="100" />
+      {share !== null && share > 0 && <circle className="jv-dial__arc" cx="60" cy="60" r="54" pathLength="100" strokeDasharray={Math.min(100, share * 100) + " 100"} />}</svg>
+    <div aria-hidden="true">{children}</div>
+  </div>;
 }
 
 export type Series = { name: string; colour: number; values: number[] };

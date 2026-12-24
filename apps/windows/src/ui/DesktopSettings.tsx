@@ -311,7 +311,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
   function category(){
     if(!visible)return <div className="jv-empty" role="status"><MagnifyingGlass/><strong>No matching settings</strong>Try another word.</div>;
     if(visible==="Location")return <LocationStatus settings={report.settings}/>;
-    if(visible==="Chart goals")return <Pane footer={<span className="jv-sub">Saved on this PC when you leave a field or press Enter. Escape puts the old value back.</span>}><ChartGoals/></Pane>;
+    if(visible==="Chart goals")return <Pane footer={<span className="jv-sub">Saved when you leave a field or press Enter. Escape puts the old value back.</span>}><ChartGoals key={account} account={account}/></Pane>;
     if(visible==="Windows")return <WindowsSettings/>;
     if(visible==="Model deployments")return <ModelDeployments key={account} account={account}
       report={report}

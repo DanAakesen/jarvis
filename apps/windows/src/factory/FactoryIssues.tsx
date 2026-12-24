@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { useFactoryRefresh } from "../chat/FactoryReadStatus";
+import { useFactoryRefresh, useTick } from "../chat/FactoryReadStatus";
 import { columns, sampleBoard, titleCase, validTasks, type Board, type BoardCard, type Job } from "../chat/factory-data";
 import { checkNames, needsTest, testLabel, toneNames, type ShownItem } from "./overview";
 
@@ -11,7 +11,7 @@ export function useFactoryBoard(account: string | null, project: string, tick: n
     board.columns.every(c => Array.isArray(c.cards) && c.cards.every(card => card.issue?.title && Array.isArray(card.issue.blockedBy) && validLabels(card.issue.labels))), [project]);
   const read = useWorkspaceRead(account, "factoryBoard", { project }, sampleBoard, valid, enabled);
   useFactoryRefresh(read.refresh);
-  useEffect(() => { if (tick) read.refresh(); }, [tick]);
+  useTick(tick, read.refresh);
   return read;
 }
 

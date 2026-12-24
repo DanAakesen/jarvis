@@ -13,18 +13,23 @@ export const sessions: Record<string,string> = {
 export type Month = {month:string; days:number; total:number; activeKcal?:number|null; measuredWorkouts?:number};
 export type HealthHistory = {months:Month[]};
 export type Meal = {id:string; name:string; occurredAt:string; kcal:number|null; protein?:number|null; carbs?:number|null; fat?:number|null};
-/** `muscleGroups` are the groups trained in the workout; a workout logged before they existed has none and only its `sessionType`. */
+/** A log of muscles trained, or an older logged session. `muscleGroups` are the muscles; an entry from before they existed has none and only its `sessionType`. */
 export type Workout = {id:string; startedAt:string; sessionType:string; muscleGroups?:string[]; title?:string; durationMinutes?:number; note?:string; vault?:string};
 /** A max lift. `isBest` is the server's mark on the best entry of an exercise. */
 export type Lift = {id:string; performedAt:string; exerciseName:string; weightKg:number; reps:number; sets:number; vault?:string; isBest?:boolean};
 /** The muscle groups of a workout, in the server's order. Cardio is one of them. */
 export const muscleGroups = ["Chest","Back","Shoulders","Biceps","Triceps","Forearms","Core","Glutes","Quads","Hamstrings","Calves","Cardio"];
-/** What a logged workout is called: its muscle groups, or the name of an older entry. */
+/** What a log is called: its muscle groups, or the name of an older entry. */
 export const workoutName = (w:Workout) => w.muscleGroups?.length ? w.muscleGroups.join(", ") : w.title || sessions[w.sessionType] || w.sessionType;
+/** A session's name: a logged run's own name, else what kind of workout Apple Health says it was. */
+export const sessionName = (session:{kind:string;name:string;logId?:unknown}, log:Map<string,Workout>) => {
+  const entry = log.get(String(session.logId ?? ""));
+  return entry ? workoutName(entry) : session.kind === "run" ? "Run" : session.kind === "gym" ? "Gym" : session.name.replace(/^HKWorkoutActivityType/, "");
+};
 export type Exercise = {exerciseName:string; exerciseKey:string; weightKg:number; reps:number; sets:number; performedAt:string};
 export type MealPage = {items:Meal[];next?:{occurredAt:string;id:string}|null};
 export type QueryPage<T> = {items:T[];coverage:{hasMore:boolean;next?:unknown};status:string};
-export type Budget={localDate:string;protein?:{state:"ready"|"partial"|"unknown";targetGrams:number|null;remainingGrams:number|null;unknownProteinMeals:number};kcal:{restingKcal:number|null;activeKcal:number|null;deficitKcal:number|null;eatenKcal:number|null;allowanceKcal:number|null;remainingKcal:number|null}};
+export type Budget={localDate:string;protein?:{state:"ready"|"partial"|"unknown";targetGrams:number|null;eatenKnownGrams?:number|null;remainingGrams:number|null;unknownProteinMeals:number};kcal:{restingKcal:number|null;activeKcal:number|null;deficitKcal:number|null;eatenKcal:number|null;allowanceKcal:number|null;remainingKcal:number|null}};
 export const number=(v:number)=>v.toLocaleString(undefined,{maximumFractionDigits:1});
 export function localDate(d:Date) {
   return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
@@ -61,7 +66,9 @@ export function sampleHistory(metric:Metric):HealthHistory {
 }
 export function sampleBudget():Budget {
   const eaten=fixtureMeals.filter(m=>localDate(new Date(m.occurredAt))===localDate(today)).reduce((sum,m)=>sum+(m.kcal??0),0);
-  return {localDate:localDate(today),kcal:{restingKcal:1900,activeKcal:410,deficitKcal:200,eatenKcal:eaten,allowanceKcal:2110,remainingKcal:2110-eaten}};
+  return {localDate:localDate(today),
+    protein:{state:"ready",targetGrams:180,eatenKnownGrams:138,remainingGrams:42,unknownProteinMeals:0},
+    kcal:{restingKcal:1900,activeKcal:410,deficitKcal:200,eatenKcal:eaten,allowanceKcal:2110,remainingKcal:2110-eaten}};
 }
 export function sampleCapture(kind:Capture,body:Record<string,string|number|string[]>) {
   const id=String(body.idempotencyKey);
@@ -72,7 +79,7 @@ export function sampleCapture(kind:Capture,body:Record<string,string|number|stri
   if(kind==="workout"){
     if(!fixtureWorkouts.some(w=>w.id===id))fixtureWorkouts.unshift({id,sessionType:"other",muscleGroups:body.muscleGroups as unknown as string[],startedAt:String(body.startedAt),title:body.title as string|undefined,durationMinutes:body.durationMinutes as number|undefined,note:body.note as string|undefined,vault:"synced"});
   } else if(!fixtureLifts.some(l=>l.id===id))fixtureLifts.unshift({id,exerciseName:String(body.exerciseName),performedAt:String(body.performedAt),weightKg:Number(body.weightKg),reps:Number(body.reps),sets:Number(body.sets)});
-  return {entry:{...(kind==="workout"?fixtureWorkouts:fixtureLifts).find(e=>e.id===id),workoutId:body.workoutId,id,vault:"synced"}};
+  return {entry:{...(kind==="workout"?fixtureWorkouts:fixtureLifts).find(e=>e.id===id),id,vault:"synced"}};
 }
 
 export function sampleChange(entry:Lift|Workout,patch:Record<string,unknown>|null){

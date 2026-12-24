@@ -48,6 +48,50 @@ test("the session holds at most 48 report keys",async()=>{
   assert.equal(reads.peek("calendar:0",valid),undefined);
   assert.equal(reads.peek("calendar:48",valid),48);
 });
+test("Factory and the sleep goal stay readable on return and after a failed read, per account",async()=>{
+  let now=0;
+  const reads=new PageReads("owner",()=>now);
+  for(const operation of ["factoryProjects","factoryBoard","factoryTask","factoryTaskStatus","factoryCleanup","sleepTarget"]){
+    const key=reads.key("owner",operation,"{}");
+    await reads.read(key,async()=>1,valid);
+    now+=3600000;
+    await assert.rejects(reads.read(key,async()=>{throw Error("offline")},valid));
+    assert.equal(reads.peek(key,valid),1,operation);
+    await reads.read(key,async()=>null,valid);
+    assert.equal(reads.peek(key,valid),1,operation);
+    await reads.read(key,async()=>2,valid);
+    assert.equal(reads.peek(key,valid),2,operation);
+    assert.equal(reads.peek(reads.key("other",operation,"{}"),valid),undefined);
+  }
+});
+test("hooks refreshing together share one forced read and a later refresh asks again",async()=>{
+  const reads=new PageReads("owner");
+  const key=reads.key("owner","factoryBoard","{}");
+  const slow=Promise.withResolvers();
+  const first=reads.read(key,()=>slow.promise,valid,true);
+  assert.equal(reads.read(key,()=>assert.fail("duplicate"),valid,true),first);
+  await Promise.resolve();
+  assert.equal(reads.read(key,()=>assert.fail("duplicate"),valid),first);
+  assert.equal(await reads.read(key,async()=>2,valid,true),2);
+  slow.resolve(1);
+  await first;
+  assert.equal(reads.peek(key,valid),2);
+});
+test("a held view snapshot belongs to its account only",()=>{
+  const reads=new PageReads("owner");
+  const kept=reads.hold("owner","floor:a",()=>({}));
+  assert.equal(reads.hold("owner","floor:a",()=>assert.fail("made twice")),kept);
+  for(const account of ["other",null])assert.notEqual(reads.hold(account,"floor:a",()=>({})),kept);
+});
+test("per-task Factory reads do not push other pages' copies out",async()=>{
+  const reads=new PageReads("owner");
+  const calendar=reads.key("owner","calendar","week");
+  await reads.read(calendar,async()=>1,valid);
+  for(let i=0;i<60;i++)await reads.read(reads.key("owner","factoryTaskStatus",String(i)),async()=>i,valid);
+  assert.equal(reads.peek(calendar,valid),1);
+  assert.equal(reads.peek("factoryTaskStatus:0",valid),undefined);
+  assert.equal(reads.peek("factoryTaskStatus:59",valid),59);
+});
 test("after a call ends, Usage is read again and a response from before the end never serves, while the Azure bill stays cached",async()=>{
   let ended=0;
   const reads=new PageReads("owner",()=>0,()=>ended);

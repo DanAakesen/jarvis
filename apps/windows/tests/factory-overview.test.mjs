@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeStep, ago, classifyOverview, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
+import { activeStep, ago, classifyOverview, clockTime, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingCount, waitingFor } from "../src/factory/overview.ts";
 import { calm } from "../src/factory/delivery.ts";
 
 const item = (overview, number) => overview.items.find(entry => entry.issue.number === number);
@@ -234,4 +234,11 @@ test("Ages and the done window are written in short words", () => {
   const now = Date.parse("2026-01-10T12:00:00Z");
   assert.deepEqual(["2026-01-10T11:59:40Z", "2026-01-10T11:48:00Z", "2026-01-10T09:00:00Z", "2026-01-07T12:00:00Z", "nonsense"].map(iso => ago(iso, now)), ["now", "12 min", "3 h", "3 d", "–"]);
   assert.deepEqual([24, 72, 36].map(doneWindow), ["1 day", "3 days", "36 hours"]);
+});
+
+test("A time kept from an earlier day says which day", () => {
+  const now = new Date(2026, 0, 10, 12), today = new Date(2026, 0, 10, 9, 5), yesterday = new Date(2026, 0, 9, 9, 5);
+  const time = { hour: "2-digit", minute: "2-digit" };
+  assert.equal(clockTime(today.toISOString(), now), today.toLocaleTimeString(undefined, time));
+  assert.equal(clockTime(yesterday.getTime(), now), yesterday.toLocaleString(undefined, { month: "short", day: "numeric", ...time }));
 });

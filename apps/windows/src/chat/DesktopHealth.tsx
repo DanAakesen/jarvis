@@ -1,28 +1,39 @@
 import { usePageState, usePageTopic } from "../design/PageMemory";
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { ArrowClockwise, Barbell, Check, Plus } from "@phosphor-icons/react";
 import { LayoutTools, PanelGrid, usePageLayout } from "../design/PanelLayout";
 import { ChartEditing } from "../design/charts";
 import type { Note } from "../library/useLibrary";
 import { mobileLog } from "../library/gym-note";
 import { clock, Fresh } from "../design/Widget";
+import { refreshLine } from "../design/Loading";
 import { useGuidedView } from "../control/useGuidedView";
-import { resolveHealthGuide } from "../health/guided-health.mjs";
+import { resolveHealthGuide, windowBounds } from "../health/guided-health.mjs";
+import { addDays } from "../home/home-data.mjs";
 import { HealthContext, healthStore, reportKey, rowsKey, useHealth, useMetric, WORKOUT_LOG_PARAMS, type Rows, type Span, type WorkoutLogReport } from "../health/health-read";
-import { useMusclePick, useTraining, useWindow } from "../health/HealthParts";
+import { Stepper, dayText, useMusclePick, useTraining, useWindow } from "../health/HealthParts";
+import { ProgressPanels } from "../health/ProgressPanels";
 import { Recovery } from "../health/RecoveryPanel";
-import { BodyOverview, DayFigures, Energy, NutritionOverview, SessionPanel, SleepStages, Strength, TrainingYear, WeekCatchUp, WorkoutTypes, bodyParts } from "../health/OverviewWidgets";
+import { DayFigures, Energy, NutritionOverview, SessionPanel, SleepStages, Strength, TrainingYear, WeekCatchUp, WorkoutTypes, bodyParts } from "../health/OverviewWidgets";
 import { BedtimeWake, BodyChart, BudgetToday, ByWeekday, Composition, Distance, EarlierWeeksPanel, EveryDay, Goals, GymNotes, History, LoggedDays, LoggedYear, Meals, Night, OnLoggedDays, Records, Runs, SessionsTable, SleepTrend, TrainingTime, WeeksTarget, WorkoutLog } from "../health/TabWidgets";
 import { BodyTrends } from "./BodyTrends";
+import { refreshSleepGoal } from "../ui/ChartGoals";
 import { HealthCapture } from "./HealthCapture";
 import { localDate, muscleGroups, type Capture, type HealthRoute, type Lift, type Workout } from "./health-data";
 import "../design/health.css";
 
 const tabs = [["overview", "Overview"], ["training", "Training"], ["steps", "Steps"], ["sleep", "Sleep"], ["nutrition", "Nutrition"], ["body", "Body"]] as const;
 type Tab = typeof tabs[number][0];
-const spans: [Span, string][] = [[7, "7 days"], [30, "30 days"], ["last_month", "Last month"], [90, "90 days"], [365, "Year"]];
-// A link from Home names a measure and a period; the period control here counts days back from today.
-const spanOf = { Day: 7, Week: 7, Month: 30, All: 365 } as const;
+const spans: [Span, string][] = [["day", "Day"], ["week", "Week"], ["month", "Month"], [7, "7 days"], [30, "30 days"], ["last_month", "Last month"], [90, "90 days"], [365, "Year"]];
+// A link from Home names a measure and a period, which covers the same calendar dates on both pages.
+const spanOf = { Day: "day", Week: "week", Month: "month", All: 365 } as const;
+
+/** Steps through single days while Day is the period. */
+function DayStepper({ today, day, setDay }: { today: string; day: string; setDay: (next: string) => void }) {
+  const { from } = windowBounds(today, "day", day);
+  return <><Stepper what="day" label={dayText(from, true)} previous={from > addDays(today, -364) ? () => setDay(addDays(from, -1)) : undefined} next={from < today ? () => setDay(addDays(from, 1)) : undefined} />
+    {from !== today && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setDay(today)}>Today</button>}</>;
+}
 
 /** When Apple Health data last reached Jarvis. Always words beside the dot. */
 function Synced() {
@@ -44,8 +55,8 @@ function useSessionTopic(tab: "overview" | "training", sessions: ReturnType<type
   usePageTopic([topic(tab, span), day, session].filter(Boolean).join(" · "));
 }
 
-/** Overview: the selected day drives the Day figures and the Session. */
-function Overview({ today, training }: { today: string; training: () => void }) {
+/** Overview: the briefing and progress first; the selected day drives the Day figures and the Session. */
+function Overview({ today, training, onDay }: { today: string; training: () => void; onDay: (day: string) => void }) {
   const { sessions } = useTraining(), [day, setDay] = usePageState("day", today), [session, setSession] = usePageState<string | undefined>("overviewSession", undefined);
   useSessionTopic("overview", sessions, session, day);
   const view = useWindow(), from = view.from, to = view.to;
@@ -64,12 +75,12 @@ function Overview({ today, training }: { today: string; training: () => void }) 
     setSession(sessions.filter(s => s.synced && s.day === next).at(-1)?.id ?? session);
   }
   return <>
+    <ProgressPanels onDay={onDay} training={training} />
     <TrainingYear selected={day} onSelect={pick} />
     <DayFigures day={day} onSelect={next => next !== day && pick(next)} /><SessionPanel from={from} to={to} id={session} onSelect={id => { setSession(id); setDay(sessions.find(s => s.id === id)?.day ?? day); }} />
-    <Strength /><Energy />
-    <WorkoutTypes go={training} />
-    <WeekCatchUp kind="steps" /><WeekCatchUp kind="deficit" /><SleepStages />
-    <Recovery /><BodyOverview /><NutritionOverview />
+    <Energy />
+    <WeekCatchUp kind="steps" /><WeekCatchUp kind="deficit" />
+    <SleepStages w={5} /><Recovery /><NutritionOverview />
   </>;
 }
 function Training({ notes, open, edit, sessionFilter, onSessionFilter }: { notes: Note[]; open: (path: string, directory: string) => void; edit: (entry: Workout | Lift) => void; sessionFilter: "all" | "gym" | "run" | "other"; onSessionFilter: (next: "all" | "gym" | "run" | "other") => void }) {
@@ -111,14 +122,17 @@ function HealthGuidedViews({ root, tab, setTab, span, setSpan, sessionFilter, se
 }
 
 export function DesktopHealth({ account, notes, open, initial }: { initial?: HealthRoute; account: string | null; notes: Note[]; open: (path: string, directory: string) => void }) {
-  const [tab, setTab] = usePageState<Tab>("tab", initial?.metric ?? "overview", !!initial), [span, setSpan] = usePageState<Span>("span", initial ? spanOf[initial.period] : 30, !!initial);
+  const [tab, setTab] = usePageState<Tab>("tab", initial?.metric ?? "overview", !!initial), [span, setSpan] = usePageState<Span>("span", initial ? spanOf[initial.period] : "month", !!initial);
   const [sessionFilter, setSessionFilter] = usePageState<"all" | "gym" | "run" | "other">("workouts", "all");
   usePageTopic(tab === "overview" || tab === "training" ? null : topic(tab, span));
   const [capture, setCapture] = useState<Capture | null>(null), [editing, setEditing] = useState<Workout | Lift | null>(null), [receipt, setReceipt] = useState("");
   const root = useRef<HTMLDivElement>(null);
   const store = useMemo(() => healthStore(account), [account]), today = useMemo(() => localDate(new Date()), []);
-  const scope = useMemo(() => ({ store, account, today, span }), [store, account, today, span]);
+  const [day, setDay] = usePageState("periodDay", today, !!initial);
+  const scope = useMemo(() => ({ store, account, today, span, day }), [store, account, today, span, day]);
   const layout = usePageLayout("Health", tab);
+  // Coming back checks today's figures behind what is shown, so one line under the heading says so.
+  const revalidating = useSyncExternalStore(store.subscribe, store.revalidating);
   // The confirmation of a save goes away by itself.
   useEffect(() => { if (!receipt) return; const timer = window.setTimeout(() => setReceipt(""), 3000); return () => window.clearTimeout(timer); }, [receipt]);
   function saved(message: string, next?: Tab) {
@@ -127,13 +141,14 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
     store.refresh();
   }
   const log = (kind: Capture, primary?: boolean) => <button type="button" key={kind} className={"jv-btn" + (primary ? " jv-btn--primary" : "")} aria-pressed={capture === kind}
-    onClick={() => { setReceipt(""); setEditing(null); setCapture(capture === kind ? null : kind); }}>{primary ? <Barbell size={15} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}Log {kind}</button>;
+    onClick={() => { setReceipt(""); setEditing(null); setCapture(capture === kind ? null : kind); }}>{primary ? <Barbell size={15} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}{kind === "workout" ? "Log muscles" : "Log " + kind}</button>;
   return <HealthContext.Provider value={scope}>
     <HealthGuidedViews root={root} tab={tab} setTab={setTab} span={span} setSpan={setSpan} sessionFilter={sessionFilter} setSessionFilter={setSessionFilter} hiddenPanels={layout.scope.hidden} busy={layout.editing || !!capture || !!editing} />
     <div ref={root} className="jv jv-page jv-health-page" onKeyDown={layout.onKeyDown}>
-    <header className="jv-pagehead"><h1>Health</h1><Synced /><span className="jv-grow" />
+    <header className={"jv-pagehead" + (revalidating ? refreshLine : "")}><h1>Health</h1><Synced /><span className="jv-grow" />
+      {span === "day" && <DayStepper today={today} day={day} setDay={setDay} />}
       <div className="jv-seg" role="group" aria-label="Period" data-control="choice">{spans.map(([days, name]) => <button type="button" key={days} aria-pressed={span === days} onClick={() => setSpan(days)}>{name}</button>)}</div>
-      {!layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh health data" title="Refresh" onClick={() => store.refresh()}><ArrowClockwise size={15} aria-hidden="true" /></button>}
+      {!layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh health data" title="Refresh" onClick={() => { store.refresh(); refreshSleepGoal(); }}><ArrowClockwise size={15} aria-hidden="true" /></button>}
       <LayoutTools layout={layout} beforeEdit={() => { setCapture(null); setEditing(null); }} />
       {!layout.editing && <div className="jv-row" role="group" aria-label="Log health entry">{log("meal")}{log("lift")}{log("workout", true)}</div>}
     </header>
@@ -143,7 +158,7 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
       {editing && <HealthCapture account={account} key={editing.id} kind={"sessionType" in editing ? "workout" : "lift"} existing={editing} onClose={() => setEditing(null)} onSaved={message => saved(message)} />}
       {receipt && <div role="status" className="health-receipt jv-toast"><Check size={16} aria-hidden="true" />{receipt}</div>}
       <ChartEditing.Provider value={layout.editing}><PanelGrid layout={layout} className="jv-hl-grid" label={tabs.find(([id]) => id === tab)![1]}>
-        {tab === "overview" && <Overview today={today} training={() => setTab("training")} />}
+        {tab === "overview" && <Overview today={today} training={() => setTab("training")} onDay={next => { setDay(next); setSpan("day"); }} />}
         {tab === "training" && <Training notes={notes} open={open} edit={entry => { setReceipt(""); setCapture(null); setEditing(entry); }} sessionFilter={sessionFilter} onSessionFilter={setSessionFilter} />}
         {tab === "steps" && <><WeekCatchUp kind="steps" w={4} large /><EveryDay /><EarlierWeeksPanel /><History metric="steps" w={8} /><Distance /></>}
         {tab === "sleep" && <><Night /><SleepStages w={7} title="Every night" /><BedtimeWake /><SleepTrend /><Goals metric="sleep" /><ByWeekday /><History metric="sleep" w={8} /></>}

@@ -21,8 +21,8 @@ const maxRows = 24;
 export const widgets = {
   // The message from Jarvis: full width and shallow, first on Home. It has no header, charts or parts of its own.
   briefing: { title: "Home", w: 12, h: 2, charts: [], views: [] },
-  activity: { title: "Activity", w: 12, h: 2, charts: ["auto", "bars", "line", "area", "dots", "heat", "numbers"], views: ["Day", "Week", "Month"], autoHeight: true,
-    pieces: { gym: "Gym", run: "Runs", steps: "Steps", sleep: "Sleep", active: "Active", budget: "Budget", deficit: "Deficit", resting: "Resting HR" } },
+  activity: { title: "Activity", w: 12, h: 4, charts: ["auto", "bars", "line", "area", "dots", "heat", "numbers"], views: ["Day", "Week", "Month"], autoHeight: true,
+    pieces: { gym: "Gym", run: "Runs", steps: "Steps", sleep: "Sleep", protein: "Protein", active: "Active", budget: "Budget", deficit: "Deficit", resting: "Resting HR" } },
   calendar: { title: "Calendar", w: 5, h: 4, charts: [], views: ["agenda", "week", "month"] },
   tasks: { title: "Tasks", w: 4, h: 4, charts: [], views: ["All", "Work", "Personal"], pieces: { priority: "Priority", list: "List", due: "Due" }, bare: true },
   notes: { title: "Notes", w: 3, h: 4, charts: [], views: [], pieces: { changed: "Changed", text: "Text", folder: "Folder" }, bare: true },
@@ -31,7 +31,7 @@ export const widgets = {
   mail: { title: "Mail", w: 4, h: 5, charts: [], views: ["Needs reply", "All", "Unread", "Waiting"], pieces: { sender: "Sender", subject: "Subject", preview: "Preview", time: "Time" } },
 };
 export const chartNames = { auto: "Best for each", stacked: "Stacked bars", grouped: "Grouped bars", bars: "Bars", line: "Line", area: "Area", dots: "Dots", heat: "Heatmap", numbers: "Numbers only", table: "Table" };
-const defaultView = { activity: "Week", calendar: "agenda", tasks: "All", mail: "Needs reply" };
+const defaultView = { activity: "Day", calendar: "agenda", tasks: "All", mail: "Needs reply" };
 const ids = /** @type {WidgetId[]} */ (Object.keys(widgets));
 
 /** @param {WidgetId} id @returns {Item} */
@@ -99,21 +99,22 @@ export function shownItems(layout) {
   return layout.grid === "free" ? shown.sort((a, b) => a.y - b.y || a.x - b.x) : shown;
 }
 
-/** The rows the Free grid shows when one widget takes no room (the Home message with nothing to say). Only what lay below it moves up, by at most
- * its height and never into another widget; the saved places stay as they are. Other grids flow by themselves and need no rows.
- * @param {Layout} layout @param {WidgetId} id @returns {Record<string,number>} row of every other shown widget */
-export function reclaimRows(layout, id) {
+/** The rows the Free grid shows when one widget takes less room than its saved size: none (the Home message with nothing to say)
+ * or `keep` rows (the Day card fitted to its content). Only what lay below it moves up, by at most the rows freed and never into
+ * another widget; the saved places stay as they are. Other grids flow by themselves and need no rows.
+ * @param {Layout} layout @param {WidgetId} id @returns {Record<string,number>} row of every shown widget that takes room */
+export function reclaimRows(layout, id, keep = 0) {
   /** @type {Record<string,number>} */
   const rows = {};
   const gone = layout.items.find(item => item.id === id && !item.hidden);
-  if (!gone || layout.grid !== "free") return rows;
+  if (!gone || layout.grid !== "free" || keep >= gone.h) return rows;
   const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
   /** @type {Item[]} */
   const placed = [];
-  for (const item of layout.items.filter(other => !other.hidden && other.id !== id).sort((a, b) => a.y - b.y || a.x - b.x)) {
+  for (const item of layout.items.filter(other => !other.hidden && (keep || other.id !== id)).sort((a, b) => a.y - b.y || a.x - b.x)) {
     let y = item.y;
-    if (item.y >= gone.y + gone.h) while (y > Math.max(1, item.y - gone.h) && !placed.some(other => hit({ ...item, y: y - 1 }, other))) y--;
-    placed.push({ ...item, y });
+    if (item.y >= gone.y + gone.h) while (y > Math.max(1, item.y - (gone.h - keep)) && !placed.some(other => hit({ ...item, y: y - 1 }, other))) y--;
+    placed.push({ ...item, y, h: item.id === id ? keep : item.h });
     rows[item.id] = y;
   }
   return rows;
@@ -183,6 +184,14 @@ export function step(layout, id, direction) {
  * @param {Layout} layout @returns {Layout} */
 export function adoptAuto(layout) {
   return { ...layout, items: layout.items.map(item => item.id === "activity" && item.chart === "bars" ? { ...item, chart: "auto" } : item) };
+}
+
+/** @param {Layout} layout @returns {Layout} */
+export function adoptDay(layout) {
+  const item = layout.items.find(item => item.id === "activity");
+  if (!item || item.view !== "Week") return layout;
+  // Untouched widgets also take the taller default the Day card is drawn for; a resized one keeps its height.
+  return change(layout, "activity", { view: "Day", ...(item.h === 4 ? { h: 2 * widgets.activity.h } : {}) });
 }
 
 /** @param {Item} item */

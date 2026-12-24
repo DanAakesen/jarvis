@@ -21,7 +21,7 @@ export const categories: Record<string, Category> = {
   "Project defaults": { icon: GitBranch, stored: "synced", text: "What a new Factory project starts with. Each project can change these for itself." },
   "Training targets": { icon: Barbell, stored: "synced", text: "Health measures your weeks against these. Leave a field empty to have no target." },
   "Nutrition targets": { icon: BowlFood, stored: "synced", text: "Used on the days you log nutrition. Nothing is estimated for you: an empty field means no target." },
-  "Chart goals": { icon: ChartBar, stored: "local", text: "Goal lines on Health charts on this PC. The Energy chart for today uses your energy budget and Protein uses your protein target when they are available." },
+  "Chart goals": { icon: ChartBar, text: "Goal lines on Health charts. The sleep goal is saved to Jarvis; carbohydrates and fat stay on this PC. Calories and protein follow your Nutrition targets." },
   Windows: { icon: Desktop, stored: "local", text: "How Jarvis behaves on this PC. Nothing here is shared with your other devices." },
   Appearance: { icon: Sun, stored: "synced", text: "Theme, colours, glass and motion have their own page." },
   Location: { icon: MapPin, stored: "synced", text: "Your iPhone rounds saved coordinates to two decimal places. They show the general area." },

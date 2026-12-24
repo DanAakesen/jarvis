@@ -1,6 +1,6 @@
 // Figures the Health page derives from synced and logged records. Nothing here invents a value:
 // a day without a reading stays null and is never counted as zero.
-import { dayKey, loggedKind, sessionsOf } from "../home/home-data.mjs";
+import { dayKey, muscleDays, sessionsOf } from "../home/home-data.mjs";
 
 /** Estimated one-repetition maximum from one set (Epley). @param {number} weight @param {number} reps */
 export const oneRepMax = (weight, reps) => weight * (1 + reps / 30);
@@ -76,6 +76,96 @@ export function zoneMinutes(rates, max) {
 
 export { sessionsOf };
 
+/** A day's calorie budget from the Nutrition targets: resting target + active − deficit. Unknown when any of them is.
+ * @param {number|null} resting @param {number|null} active @param {number|null} deficit */
+export function calorieBudget(resting, active, deficit) {
+  return resting === null || active === null || deficit === null ? null : resting + active - deficit;
+}
+
+/** Each day's calorie budget: the server's progress budget where it has read the day, unknown included, otherwise
+ *  worked out from the Nutrition targets.
+ * @param {string[]} year @param {(number|null)[]} active @param {readonly {date:string,budgetKcal:number|null}[]} served
+ * @param {number|null} resting @param {number|null} deficit */
+export function dayBudgets(year, active, served, resting, deficit) {
+  const byDay = new Map(served.map(day => [day.date, day.budgetKcal]));
+  return year.map((date, i) => byDay.has(date) ? byDay.get(date) ?? null : calorieBudget(resting, active[i] ?? null, deficit));
+}
+
+/** The day totals the server would count: an iPhone row that is not a merged Apple Health day total may hold only part of
+ *  the day, and another unit is not energy in kcal.
+ * @param {readonly any[]|undefined} rows */
+export const dayTotals = rows => (rows ?? []).filter(row => row.unit === "kcal"
+  && (row.fields?.mergedDailyTotal === true || !String(row.ingestion_id ?? "").startsWith("ios-")));
+
+/** Resting, active and burned calories for each day of `year`. A day the server has read is the server's, unknown
+ *  included; other days are the measured day totals. Burned needs both parts.
+ * @param {string[]} year @param {(number|null)[]} resting @param {(number|null)[]} active
+ * @param {readonly {date:string,restingKcal:number|null,activeKcal:number|null}[]} served */
+export function dayEnergy(year, resting, active, served) {
+  const byDay = new Map(served.map(day => [day.date, day]));
+  const parts = year.map((date, i) => byDay.get(date) ?? { restingKcal: resting[i] ?? null, activeKcal: active[i] ?? null });
+  return {
+    resting: parts.map(day => day.restingKcal), active: parts.map(day => day.activeKcal),
+    burned: parts.map(day => day.restingKcal === null || day.activeKcal === null ? null : day.restingKcal + day.activeKcal),
+  };
+}
+
+/** Calories burned over a period, and against the food on the same days only. `served` is the server's total for the
+ *  period; without it (90 days, a year) the days with both resting and active energy are summed.
+ * @param {string[]} dates @param {(number|null)[]} burned @param {(number|null)[]} eaten one value per date
+ * @param {{days:number,dates:readonly string[],totalKcal:number|null}|null} served */
+export function periodBurn(dates, burned, eaten, served) {
+  const at = new Map(dates.map((date, i) => [date, i]));
+  const known = served ? served.dates : dates.filter((_, i) => burned[i] != null);
+  const total = served ? served.totalKcal : known.length ? known.reduce((all, date) => all + burned[at.get(date)], 0) : null;
+  const both = known.filter(date => burned[at.get(date)] != null && eaten[at.get(date)] != null);
+  return {
+    total, days: known.length,
+    compared: both.length ? { burned: both.reduce((all, date) => all + burned[at.get(date)], 0), eaten: both.reduce((all, date) => all + eaten[at.get(date)], 0), days: both.length } : null,
+  };
+}
+
+/** A sleep goal in hours typed or stored as text. Zero is a goal; empty or unusable text is none. @param {string|null|undefined} text */
+export function parseSleepGoal(text) {
+  const typed = (text ?? "").trim().replace(",", "."), hours = Number(typed);
+  return typed && hours >= 0 && hours <= 24 ? hours : null;
+}
+
+/** The goal Jarvis holds right now. `fresh` keeps the offline copy from standing in for it.
+ * @param {{workspace:(operation:string,input:Record<string,unknown>)=>Promise<any>}} api @returns {Promise<number|null>} */
+export const readSleepGoal = async api => (await api.workspace("sleepTarget", { fresh: true })).targets.sleepHours;
+
+/** Sends the shared sleep goal. A write that was not confirmed is read back and never repeated here. No `message` means
+ *  `hours` is stored; `hours` is absent when what Jarvis holds could not be read.
+ * @param {{workspace:(operation:string,input:Record<string,unknown>)=>Promise<any>}} api @param {number} value
+ * @returns {Promise<{hours?:number|null,message?:string}>} */
+export async function saveSleepGoal(api, value) {
+  try { return { hours: (await api.workspace("saveSleepTarget", { sleepHours: value })).targets.sleepHours }; }
+  catch (error) {
+    const reason = error instanceof Error ? error.message : "Try again.";
+    if (/HTTP 404/.test(reason)) return { message: "Not saved. Jarvis's sleep goal is unavailable." };
+    let hours;
+    try { hours = await readSleepGoal(api); }
+    catch { return { message: "Jarvis could not confirm the save. Press Enter to check it and retry." }; }
+    if (hours === value) return { hours };
+    // A refusal carries its own reason.
+    return { hours, message: /HTTP 5\d\d|could not confirm/.test(reason)
+      ? "Not saved. Jarvis " + (hours === null ? "has no sleep goal" : "still has " + hours + " h") + ". Press Enter to retry."
+      : "Not saved to Jarvis. " + reason };
+  }
+}
+
+/** The share of the goal slept. A goal of zero is already reached, so nothing is divided by zero.
+ *  @param {number} asleep @param {number} goal */
+export const sleepShare = (asleep, goal) => goal > 0 ? asleep / goal : 1;
+
+/** The same share as a 0 to 100 fill for Home; null without a reading or a goal. @param {number|null} asleep @param {number|null} goal */
+export const sleepPercent = (asleep, goal) => asleep === null || goal === null ? null : Math.min(100, 100 * sleepShare(asleep, goal));
+
+/** Whether saving `value` would replace a shared goal the owner did not see when they started typing.
+ *  @param {number|null} seen @param {number|null} current @param {number} value */
+export const sleepGoalConflict = (seen, current, value) => current !== null && current !== seen && current !== value;
+
 /** Sessions per week against the two weekly targets. `met` is null when no target is set.
  * @param {{kind:string,day:string,minutes:number|null}[]} sessions @param {string[]} mondays
  * @param {number|null} gymTarget @param {number|null} runTarget */
@@ -109,24 +199,23 @@ export function liftsByExercise(lifts, today) {
 
 const activityNames = { walk: "walking", run: "running", cycle: "cycling", ride: "cycling", "strength training": "strength training" };
 /** One name for an Apple Health activity however it was written: old imports say "Outdoor Walk" or "Traditional Strength
- *  Training", new syncs "walking" or "traditional_strength_training". Indoor and outdoor are the same activity. */
+ *  Training", new syncs "walking" or "traditional_strength_training". Indoor and outdoor are the same activity;
+ *  functional strength keeps its own name, because it is not a gym session. */
 export function activityName(raw) {
-  const plain = String(raw ?? "").replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").trim().toLowerCase().replace(/^(indoor|outdoor|traditional|functional)\s+/, "");
+  const plain = String(raw ?? "").replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").trim().toLowerCase().replace(/^(indoor|outdoor|traditional)\s+/, "");
   const name = activityNames[plain] ?? plain;
   return name ? name[0].toUpperCase() + name.slice(1) : "";
 }
-/** Muscle tags describe logged sessions. Activity counts use the same matched sessions as Home. */
+/** Muscles count the training days that name them, with or without a workout. Activity counts use the same sessions as Home. */
 export function workoutTypes({ logged, synced, from, to = "" }) {
   const groups = { split: new Map(), activity: new Map() };
   const add = (group, name, day) => { const rows = groups[group], row = rows.get(name) ?? { group, name, count: 0, last: "" }; row.count++; if (day > row.last) row.last = day; rows.set(name, row); };
+  const within = day => day >= from && (!to || day <= to);
   for (const { day, kind } of sessionsOf(synced, logged)) {
-    if (day >= from && (!to || day <= to)) add("activity", kind === "gym" ? "Strength training" : "Running", day);
+    if (within(day)) add("activity", kind === "gym" ? "Strength training" : "Running", day);
   }
-  for (const row of logged) {
-    const at = new Date(row.startedAt), day = Number.isNaN(at.getTime()) ? "" : dayKey(at);
-    if (!loggedKind(row) || row.deletedAt || !day || day < from || (to && day > to)) continue;
-    const parts = Array.isArray(row.muscleGroups) ? row.muscleGroups : [];
-    for (const part of parts.length ? parts : ["No muscle group"]) add("split", part, day);
+  for (const [day, { groups: muscles }] of muscleDays(logged)) {
+    if (within(day)) for (const muscle of muscles.length ? muscles : ["No muscle group"]) add("split", muscle, day);
   }
   const sorted = rows => [...rows.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   return [...sorted(groups.split), ...sorted(groups.activity)];

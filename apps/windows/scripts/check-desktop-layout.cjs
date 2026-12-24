@@ -110,7 +110,7 @@ void app.whenReady().then(async()=>{
  console.log("Home widgets, calendar views, layout editing and type-anywhere passed.");
  // The same layout commands work across dashboards without leaking a draft to another page.
  for(const [page,panel] of [["Proactive","Inbox"],["Factory","Shipped"],["Health","Day"],["Usage","Categories"]]){
-   await click(page);await click("Edit "+page);
+   await click(page);if(page==="Health")await click("Overview");await click("Edit "+page);
    const name="Remove "+panel+" from "+page;
    await click(name);
    await click("Add panel");

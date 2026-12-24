@@ -28,6 +28,7 @@ export function useFactoryOverview(account: string | null, project: string, enab
   const labels = useMemo(() => new Map(board.data?.columns.flatMap(column => column.cards.map(({ issue }) => [issue.number, issue.labels] as const))), [board.data]);
   return {
     key: report.key, data, labels, error: report.error, loading: report.loading || board.loading,
+    revalidating: (report.loading || board.loading) && (!report.loading || report.revalidating) && (!board.loading || board.revalidating),
     // A report that has sorted its tests is complete without the labels, so their loss leaves nothing unsorted.
     labelsError: !board.data && board.error && !(report.data && testsSorted(report.data)) ? labelsLost : undefined,
     refresh: () => { report.refresh(); board.refresh(); },
@@ -111,7 +112,7 @@ export function DeliveryPanel({ read, onOpen }: { read: OverviewRead; onOpen: (t
       <div className="jv-dlv__counts" role="group" aria-label="Show">
         {counts.map(({ tone, name, count }) => <button type="button" key={tone} className="jv-chip" aria-pressed={filter === tone} onClick={() => setFilter(filter === tone ? null : tone)}>{dot(tone, tone === "needs_dan" && !count)}{name}<b>{count}</b></button>)}
       </div>
-      <div className={"jv-dlv__rows jv-scroll" + (read.loading ? refreshDim : "")}>
+      <div className={"jv-dlv__rows jv-scroll" + (read.loading && !read.revalidating ? refreshDim : "")}>
         {shown.map(item => <Row key={item.issue.number} item={item} open={opened === item.issue.number} toggle={() => setOpened(opened === item.issue.number ? null : item.issue.number)} onOpen={onOpen} link={link} />)}
         {!shown.length && <div className="jv-empty"><Kanban aria-hidden="true" /><strong>{!filter ? "Nothing open" : (forDan(filter) ? "Nothing " : "Nothing is ") + toneNames[filter].toLowerCase()}</strong>
           <span>{filter ? "Choose the count again to show everything." : "No issue is open and nothing finished in the last " + doneWindow(overview.doneWindowHours) + "."}</span></div>}

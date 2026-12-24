@@ -3,7 +3,7 @@ import {join} from "node:path";
 import {mkdir,readFile,writeFile,rename,rm} from "node:fs/promises";
 
 const hash=value=>createHash("sha256").update(value).digest("hex");
-export const cachedReads=new Set(["notes","note","noteTree","tasks","folderOrder","preferences","calendar","history","draft","homeBrief","graph","workoutLog","trainingTargets","nutritionTargets"]);
+export const cachedReads=new Set(["notes","note","noteTree","tasks","folderOrder","preferences","calendar","history","draft","homeBrief","graph","workoutLog","trainingTargets","nutritionTargets","healthProgress","healthWeekly","sleepTarget"]);
 export function offlineStore(userData,crypto,session) {
   const dir=join(userData,"offline");
   const saved=new Map();

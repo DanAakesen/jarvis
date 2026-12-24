@@ -24,7 +24,7 @@ import { ActivityWidget } from "./ActivityWidget";
 import { useLayoutCommands } from "./useLayoutCommands";
 import { CalendarWidget } from "./CalendarWidget";
 import { buildHomeControls, chartPickerFromTarget, documentHomeEnv, homeChartSummary, type HomeControlState, type OpenChartPicker } from "./home-control.mjs";
-import { adoptAuto, change, chartNames, defaultLayout, hideWidget, move, normalize, reclaimRows, resize, restoreWidget, shift, shownItems, span, titleOf, widgets } from "./home-layout.mjs";
+import { adoptAuto, adoptDay, change, chartNames, defaultLayout, hideWidget, move, normalize, reclaimRows, resize, restoreWidget, shift, shownItems, span, titleOf, widgets } from "./home-layout.mjs";
 import { NotesWidget, TasksWidget } from "./ListWidgets";
 import { MailWidget } from "./MailWidget";
 import { openMailWith } from "../mail/assist";
@@ -47,19 +47,21 @@ const storage = "jarvis.windows.home.v1";
 const chartIcon = (id: string): ReactNode => id === "auto" ? <MagicWand size={16} aria-hidden="true" /> : id === "numbers" ? <Hash size={16} aria-hidden="true" /> : id === "table" ? <Table size={16} aria-hidden="true" /> : chartTypes[id as ChartType].icon;
 function stored(): Layout {
   try {
-    const layout = normalize(JSON.parse(localStorage.getItem(storage) ?? "null"));
-    // Once: a layout from before "Best for each" existed takes it.
-    if (localStorage.getItem(storage + ".auto")) return layout;
-    localStorage.setItem(storage + ".auto", "1");
-    const next = adoptAuto(layout);
-    localStorage.setItem(storage, JSON.stringify(next));
-    return next;
+    let layout = normalize(JSON.parse(localStorage.getItem(storage) ?? "null"));
+    // Each once: a layout from before "Best for each" or the Day card takes it.
+    for (const [key, adopt] of [[".auto", adoptAuto], [".day", adoptDay]] as const) {
+      if (localStorage.getItem(storage + key)) continue;
+      localStorage.setItem(storage + key, "1");
+      layout = adopt(layout);
+      localStorage.setItem(storage, JSON.stringify(layout));
+    }
+    return layout;
   } catch { return defaultLayout(); }
 }
 
 export function HomeView({ beside, account, appearance, library, chat, reduced, records, navigate, openHealth, openFactory }: Props) {
   const [saved, setSaved] = useState(stored), [draft, setDraft] = useState<Layout | null>(null);
-  const [adding, setAdding] = useState(false), [leaving, setLeaving] = useState(false);
+  const [adding, setAdding] = useState(false), [leaving, setLeaving] = useState(false), [dayRows, setDayRows] = useState<number | null>(null);
   const [tick, setTick] = useState(0), [read, setRead] = useState(() => new Date());
   const [saveError, setSaveError] = useState("");
   const input = useRef<HTMLTextAreaElement>(null), add = useRef<HTMLButtonElement>(null);
@@ -229,7 +231,7 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
     switch (item.id) {
       case "briefing": return <BriefingWidget account={account} controls={controls(item)} reduced={reduced} voice={chat.state.voice}
         onChat={() => navigate("chat")} onVoice={talkAbout} />;
-      case "activity": return <ActivityWidget account={account} today={today} period={item.view as Period} setPeriod={set} openHealth={openHealth} openTargets={() => navigate("settings")} />;
+      case "activity": return <ActivityWidget account={account} today={today} period={item.view as Period} setPeriod={set} openHealth={openHealth} openTargets={() => navigate("settings")} onDayRows={setDayRows} />;
       case "calendar": return <CalendarWidget account={account} today={today} view={item.view as "agenda"} setView={set} tasks={library.tasks.items} openCalendar={() => navigate("calendar")} />;
       case "tasks": return <TasksWidget library={library} today={today} scope={item.view as Scope} setScope={set} inspect={records.inspectTask} create={title => records.createRecord("tasks", undefined, item.view as Scope, title)} />;
       case "notes": return <NotesWidget account={account} library={library} today={today} inspect={records.inspectNote} create={() => records.createRecord("notes")} openNotes={() => navigate("notes")} />;
@@ -244,7 +246,13 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
   const { present: briefingPresent, store: briefingStore } = useBriefingPresent(account, briefingOn);
   // The Home message takes room only while it has one to show, and always in Edit Home so it stays configurable. Nothing here changes the layout that is saved.
   const quiet = briefingOn && !editing && !briefingPresent;
-  const reclaimed = useMemo(() => quiet ? reclaimRows(layout, "briefing") : null, [quiet, layout]);
+  const fit = editing ? null : dayRows;
+  const reclaimed = useMemo(() => {
+    const first = quiet ? reclaimRows(layout, "briefing") : {};
+    if (fit === null) return first;
+    const moved = { ...layout, items: layout.items.map(item => quiet && item.id === "briefing" ? { ...item, hidden: true } : { ...item, y: first[item.id] ?? item.y }) };
+    return { ...first, ...reclaimRows(moved, "activity", fit) };
+  }, [quiet, fit, layout]);
   const shown = shownItems(layout).filter(item => !(quiet && item.id === "briefing")), hidden = layout.items.filter(item => item.hidden);
   const date = useMemo(() => new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long" }).format(new Date(today + "T12:00:00")), [today]);
   const offline = library.remote && !library.connected;
@@ -289,8 +297,8 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
       <div className="jv-home">
         {shown.length ? <div ref={grid} className={"jv-widgets jv-layout-grid" + (layout.grid === "free" ? " jv-widgets--free" : "")}>
           {shown.map(item => <section key={item.id} data-widget={item.id} aria-label={titleOf(item)}
-            className={(item.id === "briefing" ? "jv-widget jv-briefing" : "jv-panel jv-widget") + (widgets[item.id].autoHeight ? " jv-widget--auto" : "")}
-            style={{ "--w": span(layout, item), "--rows": item.h, "--x": item.x, "--y": reclaimed?.[item.id] ?? item.y } as React.CSSProperties}>
+            className={(item.id === "briefing" ? "jv-widget jv-briefing" : "jv-panel jv-widget") + (widgets[item.id].autoHeight ? " jv-widget--auto" : "") + (item.id === "activity" && fit !== null ? " jv-widget--fit" : "")}
+            style={{ "--w": span(layout, item), "--rows": item.h, "--x": item.x, "--y": reclaimed[item.id] ?? item.y, ...(item.id === "activity" && fit !== null ? { "--fit": fit } : {}) } as React.CSSProperties}>
             <WidgetContext.Provider value={controls(item)}>{body(item)}</WidgetContext.Provider>
           </section>)}
         </div> : quiet ? null : <Empty icon={<SquaresFour size={24} aria-hidden="true" />} title="Home has no widgets"

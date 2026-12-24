@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { change, defaultLayout, move, normalize, reclaimRows, resize, shift, shownItems, span, step, titleOf, widgets } from "../src/home/home-layout.mjs";
-import { addDays, bookedMinutes, countSessions, daysBetween, length, mean, onDay, perDay, periodStart, placeInDay, progress, sessionKind, usageBySource, weekStart } from "../src/home/home-data.mjs";
+import { addDays, bookedMinutes, countSessions, daysBetween, length, mean, onDay, perDay, periodStart, placeInDay, progress, sessionKind, usageBySource, watchRanges, weekStart } from "../src/home/home-data.mjs";
 import { nearestTheme } from "../src/design/theme.mjs";
+import { windowBounds } from "../src/health/guided-health.mjs";
+import { previousBounds } from "../src/health/health-progress.mjs";
 import { notesViewKey, pinnedNotes, readNotesView, writeNotesView } from "../src/home/home-notes.mjs";
 
 test("the Home Notes list remembers its view per owner and lists every pin in the Notes page's order", () => {
@@ -68,19 +70,19 @@ test("in the Free grid a widget goes where it is put, the others make room, and 
   // A layout saved before places existed keeps the picture the flowing grid drew.
   const start = defaultLayout();
   assert.deepEqual(["activity", "calendar", "tasks", "notes", "factory", "usage"].map(id => at(start, id)),
-    [[1, 5, 24, 4], [1, 9, 10, 8], [11, 9, 8, 8], [19, 9, 6, 8], [1, 17, 14, 10], [15, 17, 10, 10]]);
+    [[1, 5, 24, 8], [1, 13, 10, 8], [11, 13, 8, 8], [19, 13, 6, 8], [1, 21, 14, 10], [15, 21, 10, 10]]);
   // One new cell is half the old step in either direction, including when another widget has to move.
-  assert.deepEqual(at(shift(start, "calendar", 1, 1), "calendar"), [2, 10, 10, 8]);
+  assert.deepEqual(at(shift(start, "calendar", 1, 1), "calendar"), [2, 14, 10, 8]);
   assert.deepEqual(at(change(start, "usage", { w: 7, x: 16, y: 28 }), "usage"), [16, 28, 7, 10]);
   const top = change(start, "tasks", { x: 1, y: 5 });
-  assert.deepEqual([at(top, "tasks"), at(top, "activity"), at(top, "calendar")], [[1, 5, 8, 8], [1, 13, 24, 4], [1, 17, 10, 8]]);
+  assert.deepEqual([at(top, "tasks"), at(top, "activity"), at(top, "calendar")], [[1, 5, 8, 8], [1, 13, 24, 8], [1, 21, 10, 8]]);
   assert.deepEqual(shownItems(top).map(item => item.id).slice(0, 3), ["briefing", "tasks", "activity"]);
-  assert.deepEqual(at(resize(start, "tasks", "sw", { w: 7, h: 8 }), "tasks"), [12, 9, 7, 8]);
-  assert.deepEqual(at(resize(start, "tasks", "nw", { w: 99, h: 8 }), "tasks").slice(0, 3), [1, 9, 18]);
-  assert.deepEqual(at(resize(start, "notes", "se", { w: 19, h: 4 }), "notes"), [19, 9, 6, 4]);
-  assert.deepEqual(at(resize(start, "calendar", "ne", { w: 9, h: 7 }), "calendar"), [1, 10, 9, 7]);
+  assert.deepEqual(at(resize(start, "tasks", "sw", { w: 7, h: 8 }), "tasks"), [12, 13, 7, 8]);
+  assert.deepEqual(at(resize(start, "tasks", "nw", { w: 99, h: 8 }), "tasks").slice(0, 3), [1, 13, 18]);
+  assert.deepEqual(at(resize(start, "notes", "se", { w: 19, h: 4 }), "notes"), [19, 13, 6, 4]);
+  assert.deepEqual(at(resize(start, "calendar", "ne", { w: 9, h: 7 }), "calendar"), [1, 14, 9, 7]);
   const down = shift(start, "calendar", 0, 1);
-  assert.deepEqual([at(down, "calendar")[1], at(down, "factory")[1]], [10, 18]);
+  assert.deepEqual([at(down, "calendar")[1], at(down, "factory")[1]], [14, 22]);
   assert.deepEqual(at(normalize({ ...top, grid: 3 }), "tasks"), [1, 5, 8, 8]);
 });
 
@@ -89,19 +91,35 @@ test("days and periods are local calendar days", () => {
   assert.equal(weekStart("2026-03-01"), "2026-02-23");
   assert.equal(weekStart("2026-02-23"), "2026-02-23");
   assert.deepEqual(daysBetween("2026-02-27", "2026-03-01"), ["2026-02-27", "2026-02-28", "2026-03-01"]);
-  assert.equal(periodStart("Day", "2026-03-10"), "2026-03-10");
-  assert.equal(periodStart("Week", "2026-03-10"), "2026-03-04");
-  assert.equal(periodStart("Month", "2026-03-10"), "2026-02-09");
 });
 
-test("training sessions follow the server's run and gym rule", () => {
+test("Home's Week and Month are the calendar dates Health shows", () => {
+  assert.equal(periodStart("Day", "2026-03-10"), "2026-03-10");
+  // Tuesday, Monday, Sunday, the first of a month, the 31st and a week that starts in the year before.
+  for (const [today, week, month] of [["2026-03-10", "2026-03-09", "2026-03-01"], ["2026-03-09", "2026-03-09", "2026-03-01"], ["2026-03-08", "2026-03-02", "2026-03-01"],
+    ["2026-03-01", "2026-02-23", "2026-03-01"], ["2026-03-31", "2026-03-30", "2026-03-01"], ["2027-01-02", "2026-12-28", "2027-01-01"]]) {
+    for (const [period, span, from] of [["Week", "week", week], ["Month", "month", month]]) {
+      assert.equal(periodStart(period, today), from, period + " of " + today);
+      const bounds = windowBounds(today, span);
+      assert.deepEqual([bounds.from, bounds.to], [from, today]);
+      // Both pages compare with the same dates: last week's weekdays or last month's dates, never the previous N days.
+      assert.ok(previousBounds(today, span, from).to < from);
+    }
+  }
+  assert.deepEqual(previousBounds("2026-03-31", "month", "2026-03-01"), { from: "2026-02-01", to: "2026-02-28", name: "Last month" });
+  assert.deepEqual(previousBounds("2027-01-02", "week", "2026-12-28"), { from: "2026-12-21", to: "2026-12-26", name: "Last week" });
+});
+
+test("training sessions count Traditional Strength Training and runs, never a muscle log", () => {
   assert.equal(sessionKind("Outdoor Running"), "run");
   assert.equal(sessionKind("Traditional Strength Training"), "gym");
+  assert.equal(sessionKind("Functional Strength Training"), null);
   assert.equal(sessionKind("Yoga"), null);
   const synced = [
     { id: "a", workout_type: "Running", workout_date: "2026-03-09", start_at: "2026-03-09T07:00:00" },
     { id: "a", workout_type: "Running", workout_date: "2026-03-09", start_at: "2026-03-09T07:00:00" },
     { id: "b", workout_type: "Strength", workout_date: "2026-03-01", start_at: "2026-03-01T07:00:00" },
+    { id: "c", workout_type: "traditional_strength_training", workout_date: "2026-03-10", start_at: "2026-03-10T07:00:00" },
   ];
   const logged = [
     { sessionType: "run", startedAt: "2026-03-09T08:30:00" },
@@ -109,6 +127,16 @@ test("training sessions follow the server's run and gym rule", () => {
     { sessionType: "chest", startedAt: "2026-03-10T18:00:00", deletedAt: "2026-03-10T19:00:00" },
   ];
   assert.deepEqual(countSessions(synced, logged, "2026-03-09", "2026-03-10"), { gym: 1, run: 1 });
+});
+
+test("a logged run and a watch run less than two hours apart count once, on the log's day across a week", () => {
+  const run = { id: "w", workout_type: "running", workout_date: "2026-03-09", start_at: "2026-03-09T00:30:00" };
+  const sunday = [{ id: "l", sessionType: "run", startedAt: "2026-03-08T23:00:00" }];
+  const read = (from, to) => watchRanges(from, to).flatMap(range => [run].filter(row => row.workout_date >= range.startDate && row.workout_date <= range.endDate));
+  assert.deepEqual(countSessions(read("2026-03-02", "2026-03-08"), sunday, "2026-03-02", "2026-03-08"), { gym: 0, run: 1 });
+  assert.deepEqual(countSessions(read("2026-03-09", "2026-03-10"), sunday, "2026-03-09", "2026-03-10"), { gym: 0, run: 0 });
+  // The longest result period stays within the query's 366-day limit.
+  assert.deepEqual(watchRanges("2025-03-09", "2026-03-10"), [{ startDate: "2025-03-08", endDate: "2026-03-09" }, { startDate: "2026-03-10", endDate: "2026-03-11" }]);
 });
 
 test("a day without a reading stays empty", () => {
@@ -360,4 +388,60 @@ test("with no Home message, the Free grid shows the widgets below it higher with
 
   assert.deepEqual(reclaimRows({ ...fresh, grid: 3 }, "briefing"), {});
   assert.deepEqual(reclaimRows({ ...fresh, items: fresh.items.map(item => item.id === "briefing" ? { ...item, hidden: true } : item) }, "briefing"), {});
+});
+
+test("a widget shorter than its saved size gives back only the blank rows and never slides anything into it", () => {
+  const fresh = defaultLayout();
+  const activity = fresh.items.find(item => item.id === "activity");
+  const tall = normalize({ ...fresh, items: fresh.items.map(item => item.id === "activity" ? { ...item, h: 20 }
+    : item.y > activity.y ? { ...item, y: item.y + 20 - activity.h } : item) });
+  const before = JSON.stringify(tall);
+  const rows = reclaimRows(tall, "activity", 8);
+  const all = shownItems(tall).map(item => ({ ...item, y: rows[item.id], h: item.id === "activity" ? 8 : item.h }));
+  assert.equal(rows.activity, tall.items.find(item => item.id === "activity").y);
+  assert.ok(all.some(item => item.y < tall.items.find(other => other.id === item.id).y), "what sits below moves up");
+  for (const a of all) for (const b of all) if (a !== b) assert.ok(!(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h), `${a.id} and ${b.id} stay apart`);
+  assert.equal(JSON.stringify(tall), before, "the saved layout is not touched");
+  assert.deepEqual(reclaimRows(tall, "activity", 20), {});
+});
+
+test("the Activity Day view links a workout only when there is one, draws no bar without a target and borrows no other widget's styles", async () => {
+  const { createServer } = await import("vite"), { createElement } = await import("react"), { renderToStaticMarkup } = await import("react-dom/server");
+  const { fileURLToPath } = await import("node:url"), { tmpdir } = await import("node:os"), { join } = await import("node:path");
+  // The icon package takes about a minute to load and no icon is under test.
+  const icons = ["ArrowUpRight", "Barbell", "Footprints", "Moon", "ChartBar", "ChartLine", "ChartScatter", "Columns", "GridNine", "Stack", "Triangle"];
+  const vite = await createServer({ configFile: false, envDir: false, logLevel: "silent", root: fileURLToPath(new URL("..", import.meta.url)), cacheDir: join(tmpdir(), "jarvis-activity-day-test"),
+    server: { middlewareMode: true, watch: null, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] }, ssr: { noExternal: ["@phosphor-icons/react"] },
+    plugins: [{ name: "icon-stub", enforce: "pre", resolveId: id => id === "@phosphor-icons/react" ? "\0icons" : null,
+      load: id => id === "\0icons" ? "const Icon=()=>null;export{" + icons.map(name => "Icon as " + name).join(",") + "};" : null }] });
+  try {
+    const { ActivityDay } = await vite.ssrLoadModule("/src/home/ActivityDay.tsx");
+    const none = { value: null, target: null, note: "Not synced" };
+    const day = (workouts, sleep, muscles = []) => renderToStaticMarkup(createElement(ActivityDay, { show: () => true, kcal: undefined, restingBurned: null, activeBurned: null, budgetNote: null, protein: undefined,
+      steps: none, sleep, workouts, muscles, log: new Map(), openHealth() {}, openTargets() {} }));
+    const goal = (html, id) => html.split('data-home-goal="' + id + '"')[1].split("</button>")[0];
+
+    const empty = day([], { value: 7, target: null, note: "" });
+    assert.match(empty, /No workout today/);
+    assert.doesNotMatch(empty, /View workout/);
+    assert.match(goal(empty, "sleep"), /jv-kpi__bar is-none/, "7 hours with no target draws no bar");
+    assert.doesNotMatch(day(null, none), /View workout/);
+
+    const logged = day([], none, ["Chest", "Triceps"]);
+    assert.match(logged, /No workout today/);
+    assert.match(logged, /Chest, Triceps/);
+    assert.doesNotMatch(logged, /View workout/, "muscles logged without a workout are not a session");
+
+    const { muscleDays } = await import("../src/home/home-data.mjs");
+    const cardio = [{ id: "c", sessionType: "cardio", muscleGroups: ["Cardio"], startedAt: "2026-03-02T12:00:00Z" }];
+    assert.doesNotMatch(day([], none, muscleDays(cardio).get("2026-03-02")?.groups ?? []), /Muscles/, "a Cardio tag alone trains no muscle");
+
+    const trained = day([{ id: "a", source: "healthkit", activeKcal: 300, type: "Running", name: "Run" }], { value: 7, target: 8, note: "" });
+    assert.match(trained, /View workout/);
+    assert.doesNotMatch(goal(trained, "sleep"), /is-none/);
+
+    // jv-day is the Calendar widget's hour grid and jv-goal a chart's dashed goal line.
+    const classes = (empty + trained).match(/class="[^"]*"/g).flatMap(value => value.slice(7, -1).split(/\s+/));
+    assert.deepEqual(classes.filter(name => /^jv-(day|goal)(__|$)/.test(name)), []);
+  } finally { await vite.close(); }
 });

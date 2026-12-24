@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowClockwise, ArrowSquareOut, Check, GitMerge, Warning } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { calm, fallbackStages, previewDelivery, validStatus, type Delivery } from "../factory/delivery";
+import { clockTime } from "../factory/overview";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "./FactoryReadStatus";
 import { Loading } from "../design/Loading";
 import { GitHubActions } from "../factory/GitHubActions";
@@ -11,7 +12,6 @@ const validDetail = (v: unknown) => v !== null && typeof v === "object";
 const safePullUrl = (url: string | undefined, number: number) => typeof url === "string" && new RegExp(`^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/${number}$`).test(url) ? url : undefined;
 const message = (e: unknown) => e instanceof Error ? e.message : "The request could not be verified.";
 const facts: Record<string, string> = { complete: "Done", current: "Now", blocked: "Blocked", pending: "–", unknown: "Unknown" };
-const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 /** The status mark of one check run or stage. */
 export const tone = (state: string | null | undefined) => /^(pass|succe|complete|released|verified|merged)/.test(state ?? "") ? "positive" : /^(fail|blocked|cancel|timed|startup|closed)/.test(state ?? "") ? "critical" : "idle";
 
@@ -25,6 +25,8 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
   useFactoryRefresh(read.refresh);
   useEffect(() => { if (read.data || read.error) onStatus?.(read.data ?? null); }, [read.data, read.error]);
   const status = read.data, stages = status?.flowStages?.length ? status.flowStages : fallbackStages(status?.flowStep ?? "queued");
+  // A kept copy that has not been read again on this visit, or could not be, is shown but not acted on.
+  const unread = read.revalidating || !!read.error;
   const current = stages.find(s => s.id === status?.flowStep) ?? stages.find(s => s.state === "current") ?? stages[0];
   const active = stages.find(s => s.id === selected) ?? current;
   const pull = status?.pullRequest;
@@ -45,7 +47,7 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
       <span className="jv-grow" />
       {status?.baseBranch && <span className="jv-sub">Target: {status.baseBranch}</span>}
       {status?.rulesVerified !== undefined && <span className="jv-sub">Repository rules {status.rulesVerified ? "verified" : "not verified"}</span>}
-      {status && <span className={"jv-fresh" + (read.error ? " is-stale" : "")}>{window.jarvisWindow ? (read.error ? "Last available · " : "GitHub ") + clock(status.checkedAt) : "Local preview sample"}</span>}
+      {status && <span className={"jv-fresh" + (read.error ? " is-stale" : "")}>{window.jarvisWindow ? (read.error ? "Last available · " : "GitHub ") + clockTime(status.checkedAt) : "Local preview sample"}</span>}
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Refresh status" title="Refresh status" onClick={read.refresh}><ArrowClockwise size={14} aria-hidden="true" /></button>
     </header>
     <FactoryState read={read} what="the delivery status" />
@@ -65,12 +67,12 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
         {(pull && inspect || window.jarvisWindow && pull?.headSha && (status.canMerge || status.canRerun && failedRun)) && <div className="jv-row jv-wrap">
           {pull && inspect && (["diff", "reviews", ...(failedRun ? ["log"] : [])] as ("diff" | "reviews" | "log")[]).map(item => <button type="button" key={item} className="jv-btn jv-btn--sm" aria-pressed={evidence === item} onClick={() => setEvidence(evidence === item ? null : item)}>{item === "diff" ? "View diff" : item === "reviews" ? "View reviews" : "Failed check log"}</button>)}
           {pull && inspect && link && window.jarvisWindow && <button type="button" className="jv-btn jv-btn--sm" onClick={() => void window.jarvisWindow!.openWebLink(link).catch(e => setError(message(e)))}><ArrowSquareOut size={14} aria-hidden="true" />Open PR</button>}
-          {window.jarvisWindow && pull?.headSha && status.canMerge && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy} onClick={() => { setError(""); setConfirm({ kind: "merge", headSha: pull.headSha! }); }}><GitMerge size={14} aria-hidden="true" />Merge pull request</button>}
-          {window.jarvisWindow && pull?.headSha && status.canRerun && failedRun && <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => { setError(""); setConfirm({ kind: "rerun", headSha: pull.headSha!, runId: failedRun }); }}><ArrowClockwise size={14} aria-hidden="true" />Rerun failed checks</button>}
+          {window.jarvisWindow && pull?.headSha && status.canMerge && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy || unread} onClick={() => { setError(""); setConfirm({ kind: "merge", headSha: pull.headSha! }); }}><GitMerge size={14} aria-hidden="true" />Merge pull request</button>}
+          {window.jarvisWindow && pull?.headSha && status.canRerun && failedRun && <button type="button" className="jv-btn jv-btn--sm" disabled={busy || unread} onClick={() => { setError(""); setConfirm({ kind: "rerun", headSha: pull.headSha!, runId: failedRun }); }}><ArrowClockwise size={14} aria-hidden="true" />Rerun failed checks</button>}
         </div>}
         {confirm && <div className="jv-confirm" role="group" aria-label={`Confirm ${confirm.kind}`}>
           <p>{confirm.headSha !== pull?.headSha ? "The pull request head changed. Refresh status before confirming." : <>Confirm {confirm.kind} for pull request #{pull?.number} at head <code className="jv-mono">{confirm.headSha.slice(0, 12)}</code>.</>}</p>
-          {confirm.headSha === pull?.headSha && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy} onClick={() => void act(confirm.kind)}>Confirm {confirm.kind}</button>}
+          {confirm.headSha === pull?.headSha && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy || unread} onClick={() => void act(confirm.kind)}>Confirm {confirm.kind}</button>}
           <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button></div>}
         {error && <p className="jv-fac-note is-bad" role="alert">{error}</p>}
         {pull && inspect && evidence && <FactoryEvidence key={`${id}-${pull.number}-${evidence}-${failedRun ?? ""}`} account={account} id={id} view={evidence} runId={evidence === "log" ? failedRun ?? undefined : undefined} />}

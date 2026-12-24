@@ -179,6 +179,17 @@ export function workspaceRequest(operation, input={}) {
     case "factoryRetry": return {method:"POST",path:"/factory/tasks/"+factoryId(input.id)+"/retry"};
     case "healthCapabilities": return {method:"GET",path:"/health/capabilities",headers:{Accept:"application/json;version=6"}};
     case "nutritionBudget": return {method:"GET",path:"/health/nutrition-budget"};
+    case "healthProgress": {
+      if (!["day","week","month","7d","30d"].includes(input.period) || input.date!==undefined && !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) throw new Error("Unknown progress period.");
+      return {method:"GET",path:query("/health/progress",input,["period","date"])};
+    }
+    case "healthWeekly": return {method:"GET",path:"/health/progress/weekly"};
+    case "sleepTarget": return {method:"GET",path:"/health/sleep-target"};
+    case "saveSleepTarget": {
+      const hours=input.sleepHours;
+      if(Object.keys(input).length!==1 || typeof hours!=="number" || !(hours>=0 && hours<=24))throw new Error("Invalid sleep goal.");
+      return {method:"PATCH",path:"/health/sleep-target",body:{sleepHours:hours}};
+    }
     case "healthHistory": {
       if (!["training","steps","sleep","nutrition","body"].includes(input.metric)) throw new Error("Unknown health history.");
       return {method:"GET",path:"/health/dashboard-history/"+input.metric};
