@@ -49,7 +49,7 @@ and when this file no longer matches the registry.
 | 7 | `health_food` | 690 | 690 | 1037 |
 | 8 | `navigate_jarvis_ui` | 600 | 600 | 764 |
 | 9 | `github_write` | 590 | 590 | 946 |
-| 10 | `apple_maps` | 536 | 536 | 951 |
+| 10 | `apple_maps` | 536 | 536 | 960 |
 | 11 | `health_show` | 498 | 498 | 1106 |
 | 12 | `health_saved_food` | 489 | 489 | 686 |
 | 13 | `health_nutrition_history` | 447 | 447 | 686 |

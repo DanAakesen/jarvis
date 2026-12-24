@@ -289,9 +289,14 @@ describe('Apple Maps through the shared PI door', () => {
         const { command } = data;
         commands.push(command);
         const mapReceipt = command.operation === 'apple-maps'
-          ? { ...searchReceipt, matches: 'ordinal' in command ? 1 : searchReceipt.matches, spoken: channel === 'voice' } : undefined;
-        queueMicrotask(() => {
-          void post('/now/workspace/commands/' + command.commandId + '/ack', { sessionId: phone.sessionId, applied: true, mapReceipt });
+          ? { ...searchReceipt, matches: 'ordinal' in command ? 1 : searchReceipt.matches, spoken: false } : undefined;
+        queueMicrotask(async () => {
+          await post('/now/workspace/commands/' + command.commandId + '/ack', { sessionId: phone.sessionId, applied: true, mapReceipt });
+          if (!mapReceipt?.matches) return;
+          await app.inject({ method: 'PUT', url: '/now/workspace/maps/' + command.commandId, headers: { authorization: 'Bearer a.b.c' },
+            payload: { sessionId: phone.sessionId, jpeg: '/9j/AAAAAAAAAAAA/9k=', expiresAt: Date.now() + 60_000,
+              places: Array.from({ length: mapReceipt.matches }, (_, index) => (
+                { name: `North Loom ${index + 1}`, address: '', latitude: 55, longitude: 9, travelSeconds: 600 })) } });
         });
       }
       return true;
@@ -312,9 +317,12 @@ describe('Apple Maps through the shared PI door', () => {
       sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true, appleMapsNearby: true },
     })).statusCode).toBe(204);
     const result = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: query });
-    expect(result).toMatchObject({ outcome: 'ok', result: { source: 'iphone', matches: 2, nearbyRadiusMeters: 10_000, spoken: channel === 'voice' } });
-    expect(commands[0]).toMatchObject({ ...query, commandId: expect.any(String), operation: 'apple-maps', target: 'phone',
-      ...(channel === 'voice' ? { speakResult: true } : {}) });
+    // The phone reads nothing out. PI gets the names and times beside the card, so the one reply can say them.
+    expect(result).toMatchObject({ outcome: 'ok', result: { source: 'iphone', matches: 2, nearbyRadiusMeters: 10_000, spoken: false,
+      places: [{ ordinal: 1, name: 'North Loom 1' }, { ordinal: 2, name: 'North Loom 2' }],
+      routes: [{ ordinal: 1, mode: 'walking', durationSeconds: 600 }, { ordinal: 2, mode: 'walking', durationSeconds: 600 }] } });
+    expect(commands[0]).toMatchObject({ ...query, commandId: expect.any(String), operation: 'apple-maps', target: 'phone' });
+    expect(commands[0]).not.toHaveProperty('speakResult');
     expect(result.result.lookupId).toBe(commands[0]!.commandId);
     const expectedData = { lookupId: commands[0]!.commandId, request: query };
     const blocks = app.chatBlocks.take('7');
@@ -333,7 +341,8 @@ describe('Apple Maps through the shared PI door', () => {
     }
     const selected = await tool('call_tool', { turn: grant.turn, name: 'apple_maps',
       arguments: { lookupId: result.result.lookupId, ordinal: 2 } });
-    expect(selected).toMatchObject({ outcome: 'ok', result: { matches: 1, spoken: channel === 'voice' } });
+    expect(selected).toMatchObject({ outcome: 'ok', result: { matches: 1, spoken: false,
+      place: { name: 'North Loom 1' }, route: { mode: 'walking', durationSeconds: 600 } } });
     const selectedCommand = commands.find(command => command.ordinal === 2)!;
     const selectedCard = channel === 'voice' ? commands.at(-1)?.view :
       (app.chatBlocks.take('7')[0]?.data as { view?: unknown })?.view;
