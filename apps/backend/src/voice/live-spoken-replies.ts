@@ -23,7 +23,7 @@
  * paraphrase, or speech joined to something else, is handed over as ordinary speech: a second copy is visible, a dropped camera
  * description is not.
  */
-import { liveSentenceStart, readLiveFragment, type LiveFragment } from './live-spoken-words.js';
+import { createLiveViewReports, liveSentenceStart, readLiveFragment, type LiveFragment } from './live-spoken-words.js';
 import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
 
 export const LIVE_SPEECH_QUIET_MS = 3_000;
@@ -88,8 +88,10 @@ export function createLiveSpokenReplies(options: {
   let heardAt = 0;
   let cancelHeard: (() => void) | undefined;
   const heard: Array<{ readonly text: string; readonly said: readonly LiveFragment[]; claimed?: boolean; stored?: Promise<string | undefined> }> = [];
-  // Where on the timeline Dan's latest handoff to the backend was made.
+  // Where on the timeline Dan's latest handoff to the backend was made, and by which delegation.
   let handedOff = -1;
+  let handedOffBy = '';
+  const reports = createLiveViewReports();
   // Messages that have ended, waiting until nothing that started before them is still being said.
   const held: Array<{ readonly start: number; readonly write: () => void }> = [];
   let ended = false;
@@ -115,6 +117,13 @@ export function createLiveSpokenReplies(options: {
     heard.push(message);
     if (heard.length > HEARD_KEPT) heard.shift();
     held.push({ start: said[0]!.start, write: () => { message.stored = options.heard(text); } });
+  };
+
+  // A report of the shared view asks nothing: a sentence it landed in stays one message.
+  const carriesPastReport = (): boolean => {
+    if (!reports.only(handedOffBy)) return false;
+    const [next] = dan.filter(fragment => fragment.text.trim() && fragment.start >= handedOff).sort((left, right) => left.start - right.start);
+    return !!next && !!liveSentenceStart(dan.filter(fragment => fragment.start < handedOff), next);
   };
 
   const hear = (fragment: LiveFragment): void => {
@@ -177,13 +186,15 @@ export function createLiveSpokenReplies(options: {
 
   return {
     observe: event => {
+      reports.observe(event);
       if (event.type === 'session.delegation.created') {
         const at = event.offset_ms;
         if (typeof at === 'number' && at > handedOff) {
           // Each handoff keeps its own words, so two late tool calls never need the same message.
-          closeDan(handedOff);
+          if (!carriesPastReport()) closeDan(handedOff);
           release();
           handedOff = at;
+          handedOffBy = String((event.delegation as { id?: unknown } | undefined)?.id ?? '');
         }
         // Speech Dan has since talked over goes before his request; speech that began after his words stays open.
         if (open && open.start < danStart) close();
