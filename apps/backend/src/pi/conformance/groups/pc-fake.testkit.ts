@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { changesNoText } from '../../../core/keyboard-actions.js';
 import type { DesktopPcChannel } from '../../../core/desktop-pc.js';
 
 /**
@@ -247,7 +248,9 @@ export class FakePc {
   private openApp(args: Args): Result {
     const blank = args.newDocument;
     if (blank !== undefined && (this.newDocuments === 'older' || typeof blank !== 'boolean')) throw new Refused('not_allowed');
-    const key = normalize(asString(args.app));
+    // Danish Windows calls Notepad "Notesblok".
+    const spoken = normalize(asString(args.app));
+    const key = spoken === 'notesblok' ? 'notepad' : spoken;
     const exact = installed.filter((entry) => normalize(entry.display) === key || entry.application === key);
     const candidates = exact.length > 0 ? exact : installed.filter((entry) => normalize(entry.display).includes(key));
     if (candidates.length === 0) throw new Refused('not_found');
@@ -275,7 +278,10 @@ export class FakePc {
     if (args.snapshotId !== snapshotIdFor('uia', front.application)) throw new Refused('stale');
     const action = asString(args.action);
     const document = this.documents.get(this.observedId as string);
-    if (document && action !== 'click') {
+    // As the PC app does: line breaks are only taken as one value set into a new document.
+    if (/[\r\n]/u.test(String(args.text ?? '')) && !(document && action === 'type')) throw new Refused('not_allowed');
+    // Saving and moving around change no text, so they are not the document's one write.
+    if (document && action !== 'click' && !(action === 'keys' && changesNoText(args.keys as string[]))) {
       if (document.written) throw new Refused('stale');
       document.written = true;
     }

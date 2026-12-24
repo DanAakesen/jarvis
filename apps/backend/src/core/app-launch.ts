@@ -96,6 +96,8 @@ export const isLaunchingApp = (): boolean => launching.getStore() !== undefined;
 // A maker's name in front or a trailing "app"/"browser" does not change which app is meant.
 const makers = new Set(['google', 'microsoft', 'mozilla', 'apple', 'adobe']);
 const kinds = new Set(['app', 'appen', 'browser', 'browseren']);
+// What Danish Windows calls an app, where its process has another name.
+const localNames = new Map([['notesblok', 'notepad']]);
 
 function appKey(name: string): string {
   // "+" and "#" are part of a name ("Notepad++", "C#"); as the PC host does, read them as the words Dan says for them.
@@ -103,7 +105,8 @@ function appKey(name: string): string {
     .match(/[\p{L}\p{N}]+/gu) ?? [];
   const named = words.filter((word, index) =>
     !(index === 0 && makers.has(word)) && !(index === words.length - 1 && kinds.has(word)));
-  return (named.length ? named : words).join('');
+  const key = (named.length ? named : words).join('');
+  return localNames.get(key) ?? key;
 }
 
 export function isSameApp(first: string, second: string): boolean {

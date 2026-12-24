@@ -17,6 +17,7 @@ import {
   commonShortcutsFor,
   isIrreversibleKeySequence,
   isSafeKeySequence,
+  isSaveKeySequence,
   keySequenceChoiceOptions,
   keySequenceFromChoice,
   keySequencesFor,
@@ -145,6 +146,8 @@ export interface PcActOptions {
   readonly visionDeployment?: string;
   readonly confirmOverwrites?: boolean;
   readonly newDocument?: boolean;
+  /** The target is a document Jarvis made, so saving it opens Save As, which is Dan's to answer. */
+  readonly stopAfterSave?: boolean;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -239,18 +242,30 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   }
 }
 
-function quotedValues(goal: string): string[] {
-  const quoted = [...goal.matchAll(/"(?:[^"\\]|\\.){1,4096}"|“[^”\r\n]{1,4096}”/gu)]
+const lineBreak = /\r\n?|\n/gu;
+
+function hasControlCharactersBesidesLineBreaks(value: string): boolean {
+  return hasControlCharacters(value.replace(lineBreak, ''));
+}
+
+/** `multiline` is only for a new document, where the whole text is set at once and no key is pressed. */
+function quotedValues(goal: string, multiline = false): string[] {
+  const pattern = multiline
+    ? /"(?:[^"\\]|\\.){1,4096}"|“[^”]{1,4096}”/gu
+    : /"(?:[^"\\]|\\.){1,4096}"|“[^”\r\n]{1,4096}”/gu;
+  const quoted = [...goal.matchAll(pattern)]
     .flatMap(([token]) => {
       try {
-        return token.startsWith('"')
-          ? [JSON.parse(token) as string]
-          : [token.slice(1, -1).trim()];
+        const value = token.startsWith('"')
+          ? JSON.parse(multiline ? token.replace(lineBreak, '\\n') : token) as string
+          : token.slice(1, -1).trim();
+        return [multiline ? value.replace(lineBreak, '\n') : value];
       } catch {
         return [];
       }
     });
-  return [...new Set(quoted.filter(value => value.length > 0 && !hasControlCharacters(value)))].slice(0, 8);
+  const rejected = multiline ? hasControlCharactersBesidesLineBreaks : hasControlCharacters;
+  return [...new Set(quoted.filter(value => value.length > 0 && !rejected(value)))].slice(0, 8);
 }
 
 /** An input that left for the PC without a definite answer, so it may or may not have been applied. */
@@ -290,10 +305,12 @@ function hasLuhnCardNumber(value: string): boolean {
 }
 
 function sensitiveLabel(value: string): boolean {
-  return sensitiveRequestPattern.test(value) ||
-    sensitiveIdentifierPattern.test(value) ||
-    sensitiveNumericPattern.test(value) ||
-    hasLuhnCardNumber(value);
+  // A number split over lines is still that number.
+  const text = value.replace(lineBreak, ' ');
+  return sensitiveRequestPattern.test(text) ||
+    sensitiveIdentifierPattern.test(text) ||
+    sensitiveNumericPattern.test(text) ||
+    hasLuhnCardNumber(text);
 }
 
 function sensitiveGoal(value: string): boolean {
@@ -455,7 +472,9 @@ export function createJevPcActPlanner(
     const model = decision.model;
     const apiKey = decision.token;
     {
-      const values = quotedValues(input.goal).filter(value => !sensitiveText(value));
+      const values = quotedValues(input.goal, input.newDocument).filter(value => !sensitiveText(value));
+      // Typed keys would turn each line break into Enter, so several lines are only offered to `type`.
+      const severalLines = values.some(value => value.includes('\n'));
       const keyboardOptions = keySequencesFor(input.snapshot.application, input.goal, input.newDocument);
       const closeIntent = closeIntentFor(input.goal);
       const body = JSON.stringify({
@@ -468,7 +487,8 @@ export function createJevPcActPlanner(
           ...(input.snapshot.visual ? { visual: input.snapshot.visual } : {}),
           commonShortcuts: commonShortcutsFor(input.snapshot.application, input.newDocument),
           ...(input.newDocument ? {
-            openDocument: 'A new, empty document is already open. Never open another tab or window; type into its text editor.',
+            openDocument: 'A new, empty document is already open. Never open another tab or window; type into its text editor.' +
+              (severalLines ? ' Enter the text of several lines once, with type, into the text editor control.' : ''),
           } : {}),
           elements: input.snapshot.elements,
         },
@@ -480,7 +500,9 @@ export function createJevPcActPlanner(
               click: 'Activate one matching visible, non-sensitive control.',
               ...(!input.snapshot.visual ? {
                 type: 'Enter one exact quoted, non-sensitive value into one matching text field.',
-                type_focused: 'Type one exact quoted, non-sensitive value into the currently focused control.',
+                ...(severalLines ? {} : {
+                  type_focused: 'Type one exact quoted, non-sensitive value into the currently focused control.',
+                }),
               } : {}),
               ...(!input.snapshot.visual
                 ? { keys: 'Send one bounded sequence of keyboard chords to the foreground app.' }
@@ -560,7 +582,8 @@ export function createJevPcActPlanner(
       const operations: readonly PcActOperation[] = input.snapshot.visual
         ? ['click', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
         : ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked'];
-      if (!operation || !operations.includes(operation.choice as PcActOperation)) {
+      if (!operation || !operations.includes(operation.choice as PcActOperation) ||
+          (severalLines && operation.choice === 'type_focused')) {
         return { failure: 'invalid_answer' };
       }
       const selected = operation.choice as PcActOperation;
@@ -653,10 +676,12 @@ export function createJevPcActPlanner(
 }
 
 /** The refusals that need no PC, in the order `runPcAct` applies them. `codex_prompt` applies them before it opens Codex. */
-export function checkPcActGoal(input: unknown, request: FastifyRequest): asserts input is { goal: string } {
+export function checkPcActGoal(
+  input: unknown, request: FastifyRequest, multiline = false,
+): asserts input is { goal: string } {
   if (!isRecord(input) || Object.keys(input).length !== 1 ||
       typeof input.goal !== 'string' || !input.goal.trim() || input.goal.length > maxGoalLength ||
-      hasControlCharacters(input.goal)) {
+      (multiline ? hasControlCharactersBesidesLineBreaks : hasControlCharacters)(input.goal)) {
     throw new ToolRefusal(`Provide a PC goal between 1 and ${maxGoalLength} characters.`);
   }
   if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for PC actions.');
@@ -701,7 +726,7 @@ export async function runPcAct(
   bridge: PcActBridge,
   options: PcActOptions,
 ): Promise<PcActResult> {
-  checkPcActGoal(input, request);
+  checkPcActGoal(input, request, options.newDocument);
   const runRequested: NonNullable<PcActOptions['runRequested']> = options.runRequested ??
     (async (_summary, action, actionSignal) => { actionSignal.throwIfAborted(); return action(); });
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(maxRunMs)]);
@@ -797,8 +822,8 @@ export async function runPcAct(
           throw new ToolRefusal('Jev did not choose a safe, listed keyboard sequence.');
         }
       } else if (operation === 'type_focused') {
-        if (!decision.text || sensitiveText(decision.text) ||
-            !quotedValues(goal).includes(decision.text)) {
+        if (!decision.text || sensitiveText(decision.text) || decision.text.includes('\n') ||
+            !quotedValues(goal, options.newDocument).includes(decision.text)) {
           throw new ToolRefusal('Jarvis can type only an explicit, non-sensitive value quoted in the request.');
         }
       } else {
@@ -812,7 +837,7 @@ export async function runPcAct(
         if (operation === 'type' && (!decision.text || sensitiveText(decision.text))) {
           throw new ToolRefusal('Provide one explicit, non-sensitive value in quotation marks before asking Jarvis to type.');
         }
-        if (operation === 'type' && !quotedValues(goal).includes(decision.text!)) {
+        if (operation === 'type' && !quotedValues(goal, options.newDocument).includes(decision.text!)) {
           throw new ToolRefusal('Jarvis can type only a non-sensitive value quoted in the request.');
         }
       }
@@ -902,6 +927,16 @@ export async function runPcAct(
         maySend ||= textEntered;
       }
       logStep(options.onStep, step, operation, 'completed');
+      if (options.stopAfterSave && operation === 'keys' && isSaveKeySequence(decision.keys!)) {
+        return {
+          status: 'unverified',
+          steps: step,
+          textEntered,
+          submission: 'unverified',
+          result: (textEntered ? 'Jarvis typed the text and pressed save. ' : 'Jarvis pressed save. ') +
+            'It cannot verify that anything was saved: a Save As dialog may be open, and Jarvis left it for Dan.',
+        };
+      }
       previousActions.push(operation === 'type' || operation === 'type_focused'
         ? 'entered the user-provided text'
         : operation === 'keys'

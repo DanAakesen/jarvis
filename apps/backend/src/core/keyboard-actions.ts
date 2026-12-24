@@ -76,6 +76,28 @@ export function isSafeKeySequence(value: unknown, closeIntent: boolean): value i
   });
 }
 
+const keepsTextKeys = new Set([
+  'escape', 'esc', 'home', 'end', 'pageup', 'pagedown', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright',
+]);
+
+/** The PC app's ChangesNoText: moving around, selecting all, copying and saving. Any other chord may write. */
+export function changesNoText(keys: KeySequence): boolean {
+  return keys.every((chord) => {
+    const parsed = parseChord(chord);
+    if (!parsed || !parsed.modifiers.every((modifier) => modifier === 'Ctrl' || modifier === 'Shift')) return false;
+    const key = parsed.key.toLowerCase();
+    return keepsTextKeys.has(key) || (parsed.modifiers.includes('Ctrl') && ['a', 'c', 's'].includes(key));
+  });
+}
+
+export function isSaveKeySequence(keys: KeySequence): boolean {
+  return keys.some((chord) => {
+    const parsed = parseChord(chord);
+    return parsed !== undefined && parsed.key.toLowerCase() === 's' && parsed.modifiers.includes('Ctrl') &&
+      !parsed.modifiers.includes('Alt') && !parsed.modifiers.includes('Win');
+  });
+}
+
 /** Narrower key allow-list matching the Windows internal browser client (shared tabs only). */
 export function isSafeInternalBrowserKeySequence(value: unknown): value is KeySequence {
   if (!Array.isArray(value) || value.length < 1 || value.length > 4) return false;
