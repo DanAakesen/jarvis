@@ -347,6 +347,11 @@ export class WorkoutEntriesStore {
     try {
       await transaction.begin();
       const row = (await run(request(), lockEntry, signal)).recordset[0];
+      // Reread under the lock: the locking statement's own link column can predate a relink it waited for.
+      if (row) {
+        row.apple_workout_id = (await run<{ apple_workout_id: string }>(request(), selectLinkedWorkout, signal))
+          .recordset[0]?.apple_workout_id ?? null;
+      }
       if (row && row.apple_workout_id !== appleWorkoutId) {
         const watch = (await run<{ id: string; day: string }>(request(), selectWatchWorkout, signal)).recordset[0];
         if (!watch) throw new ToolRefusal('That Watch workout is not synced yet. Sync Apple Health, then link it.');
@@ -382,18 +387,23 @@ export class WorkoutEntriesStore {
   async unlink(id: string, signal: AbortSignal) {
     signal.throwIfAborted();
     if (!uuidPattern.test(id)) throw new TypeError('Invalid workout id');
-    const request = () => bindOwner(databaseReadRequest(this.pool), this.owner).input('id', sql.UniqueIdentifier, id);
+    const transaction = new sql.Transaction(this.pool);
+    const request = () => bindOwner(transaction.request(), this.owner).input('id', sql.UniqueIdentifier, id);
     let entry: WorkoutEntry | null;
     let changed = false;
     try {
-      const row = (await run(request(), selectEntry, signal)).recordset[0];
-      if (row?.apple_workout_id) {
-        await run(request(), deleteLink, signal);
+      await transaction.begin();
+      const row = (await run(request(), lockEntry, signal)).recordset[0];
+      if (row) {
+        changed = (await run(request(), selectLinkedWorkout, signal)).recordset.length > 0;
+        if (changed) await run(request(), deleteLink, signal);
         row.apple_workout_id = null;
-        changed = true;
       }
       entry = row ? decode(row) : null;
+      signal.throwIfAborted();
+      await transaction.commit();
     } catch {
+      try { await transaction.rollback(); } catch { /* Preserve the sanitized failure. */ }
       if (signal.aborted) throw signal.reason;
       throw new ToolFailure('Workout could not be unlinked.');
     }
