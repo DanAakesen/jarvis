@@ -160,6 +160,8 @@ export interface GrantFacts {
 }
 
 export interface ParityWorld {
+  /** The Live provider fake, the only server of this world that is reached through `fetch`; unset without `live`. */
+  readonly liveOrigin: string | undefined;
   readonly app: ReturnType<typeof buildApp>;
   readonly store: MemoryConversationStore;
   readonly piStore: ReturnType<typeof createMemoryPiStore>;
@@ -895,7 +897,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   }
 
   Object.assign(world, {
-    app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
+    liveOrigin: liveService?.baseUrl, app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
     registrySize: () => registry.size, mcp, chat, openVoice, openLive,
     grantFacts: (): GrantFacts[] => grants.map(grant => ({
       ownerObjectId: grant.ownerObjectId, sessionId: grant.sessionId, messageId: grant.messageId,

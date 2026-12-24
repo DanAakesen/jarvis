@@ -1,4 +1,6 @@
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { healthQuerySources } from '@jarvis/contracts';
 import { loadConfig } from '../config.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
@@ -449,10 +451,27 @@ function health(): Domain {
 
 const nativeFetch = globalThis.fetch;
 
+/** Destinations the project-work guard refused. Checked after each test, so a tool that swallows the error still fails it. */
+const refusedFetches: string[] = [];
+
+/** `fetch` for this test's own loopback fakes only, and never through a redirect. */
+function fakesOnly(real: typeof fetch, origins: ReadonlySet<string>): typeof fetch {
+  return async (input, init) => {
+    const { origin } = new URL(input instanceof Request ? input.url : input);
+    if (!origins.has(origin)) {
+      refusedFetches.push(origin);
+      throw new Error(`Unexpected destination ${origin}: only the fake GitHub and this test's loopback fakes may be fetched.`);
+    }
+    return real(input, { ...init, redirect: 'error' });
+  };
+}
+
 /** Dan's own project work: the production Factory tools over in-memory stores and the fake GitHub. */
-function projectWork(): Domain {
-  // The GitHub stand-in passes other hosts to the fetch it replaces; the world's loopback fakes need the real one.
-  globalThis.fetch = (input, init) => nativeFetch(input, init);
+function projectWork(real: typeof fetch = nativeFetch): Domain {
+  const previousFetch = globalThis.fetch;
+  const fakes = new Set<string>();
+  // The GitHub stand-in passes every other host to the fetch it replaces.
+  globalThis.fetch = fakesOnly(real, fakes);
   const group = factoryGroup({ config, owner: parityOwner, down: new Set<string>(), ownerMessage: { id: '0', text: '', sessionId: '0' } });
   const fetchGitHub = globalThis.fetch;
   const { taskStore, taskController, projectStore } = group.appOptions as unknown as {
@@ -476,7 +495,8 @@ function projectWork(): Domain {
     },
     writes: () => [],
     state: async () => ({ issues: await openIssues(), tasks: await tasks(), projects: await projects(), steered: [...taskController.steered] }),
-    close: () => { group.close?.(); globalThis.fetch = nativeFetch; },
+    connect: async world => { if (world.liveOrigin) fakes.add(world.liveOrigin); },
+    close: () => { group.close?.(); globalThis.fetch = previousFetch; },
     actions: [
       {
         tool: 'list_projects', said: 'which projects do I have?', read: true, args: {},
@@ -1838,6 +1858,39 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
 }
 
 afterAll(closeParityWorlds);
+
+afterEach(() => {
+  // Also covers a world that failed to start, which never reaches the domain's `close`.
+  globalThis.fetch = nativeFetch;
+  expect(refusedFetches.splice(0), 'refused fetch destinations').toEqual([]);
+});
+
+describe('the fetch guard around the fake GitHub', () => {
+  it('stops an unexpected destination before the real fetch, rejects a redirect off a fake and is removed afterwards', async () => {
+    const real = vi.fn(nativeFetch);
+    const domain = projectWork(real);
+    const redirecting = createServer((_request, response) => response.writeHead(302, { location: 'http://192.0.2.1/' }).end());
+    try {
+      await new Promise<void>(resolve => redirecting.listen(0, '127.0.0.1', resolve));
+      const fake = `http://127.0.0.1:${(redirecting.address() as AddressInfo).port}`;
+
+      for (const unexpected of ['https://example.org/', 'http://192.0.2.1/', fake]) {
+        await expect(fetch(unexpected)).rejects.toThrow('Unexpected destination');
+      }
+      expect((await fetch('https://api.github.com/repos/DanAakesen/jarvis', { headers: { authorization: 'Bearer fixture' } })).ok).toBe(true);
+      expect(real).not.toHaveBeenCalled();
+      expect(refusedFetches.splice(0)).toEqual(['https://example.org', 'http://192.0.2.1', fake]);
+
+      await domain.connect!({ liveOrigin: fake } as ParityWorld);
+      await expect(fetch(fake, { redirect: 'follow' })).rejects.toThrow('fetch failed');
+      expect(real).toHaveBeenCalledOnce();
+    } finally {
+      redirecting.close();
+      domain.close!();
+    }
+    expect(globalThis.fetch).toBe(nativeFetch);
+  });
+});
 
 describe('browser_do asked from the iPhone, by the state of that phone\'s screen stream', () => {
   const noPhone = 'The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.';
