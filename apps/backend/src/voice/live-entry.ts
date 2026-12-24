@@ -27,6 +27,7 @@ import {
   type LiveStopLinkFactory,
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import type { LiveTypedSend } from './live-spoken-words.js';
 import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import {
   answeredFromTransport,
@@ -300,6 +301,8 @@ LiveTransportOptions,
   readonly beforeTypedSave?: () => Promise<unknown>;
   /** Called once a typed turn's answer is in History, with the turn's `clientMessageId` and the answer's message id. */
   readonly typedAnswerStored?: (clientMessageId: string, messageId: string) => void;
+  /** Called as a typed message of that epoch is accepted; the returned handle is told how its turn ended. */
+  readonly typedMessageSent?: (epoch: number) => LiveTypedSend | undefined;
   /** Called once a typed answer is written, or queued, to that epoch's model as append `eventId`, before any later provider event. */
   readonly typedAnswerHandedOff?: (epoch: number, eventId: string) => void;
 };
@@ -1263,7 +1266,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedAnswerHandedOff, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, ...transportBindings } = bindings;
         beforeTypedSave = saidFirst;
         typedAnswerStored = answerNamed;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's reply-aloud append
@@ -1417,6 +1420,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             send(frame);
           },
           close: (code, reason) => { finish('typed', { code, reason }); },
+          onSent: epoch => typedMessageSent?.(epoch),
           bindContext: options.bindContext ?? refuseWindowsContext,
           ...(typedMode === 'answered' ? { answered: typedWorkspace.answered(answered) } : {}),
           // What happened to a stored answer's reply-aloud append, and what the provider's transcript showed after it: fixed words and the

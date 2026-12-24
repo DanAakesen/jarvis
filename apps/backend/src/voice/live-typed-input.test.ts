@@ -1538,6 +1538,32 @@ describe('typed input host', () => {
       expect(r.asks.map(ask => ask.request.messageId)).toEqual(['m-2']);
     });
 
+    it('tells whoever reads the call how each typed turn ended: unanswered without a hand-off, and replayed for one already saved', async () => {
+      const told: string[] = [];
+      const onSent = (epoch: number) => {
+        told.push(`sent ${epoch}`);
+        return { replayed: () => { told.push('replayed'); }, unanswered: () => { told.push('unanswered'); } };
+      };
+      const ending = async (answer: LiveTypedAnswer) => {
+        told.length = 0;
+        const r = rig({ options: { onSent } });
+        await saved(r);
+        r.asks[0]!.resolve(answer);
+        await settle();
+        return [...told];
+      };
+      expect(await ending({ status: 'timeout' })).toEqual(['sent 1', 'unanswered']);
+      expect(await ending({ status: 'text', text: 'At ten.' })).toEqual(['sent 1']);
+
+      told.length = 0;
+      const again = rig({ options: { onSent } });
+      again.host.lifecycle(ready(1));
+      again.host.receive(input(ID(1), 'turn 1'));
+      again.saves[0]!.resolve('m-1', true);
+      await settle();
+      expect(told).toEqual(['sent 1', 'replayed']);
+    });
+
     it('a real timeout says "no reply" once, after the receipt and in the call it belongs to, and never when there is an answer', async () => {
       const r = rig();
       await saved(r);
