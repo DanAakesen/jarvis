@@ -15,7 +15,8 @@ final class WatchTrainingTests: XCTestCase {
     private func log(_ id: String, hoursAgo: Double, _ groups: [JarvisMuscleGroup] = [.chest, .triceps],
                      link: String? = nil) -> JarvisGymLogEntry {
         .init(performedAt: ago(hoursAgo), session: groups == [.cardio] ? .cardio : .chest, muscleGroups: groups,
-              durationMinutes: 45, manualWorkoutID: id, manualDurationMinutes: 45, healthKitID: link)
+              durationMinutes: 45, manualWorkoutID: id, manualDurationMinutes: 45, healthKitID: link,
+              linkedWorkoutID: link)
     }
 
     private func apple(_ id: String, _ activity: String, hoursAgo: Double, distance: Double? = nil) -> JarvisGymLogEntry {
@@ -46,7 +47,7 @@ final class WatchTrainingTests: XCTestCase {
 
         let strength = apple("hk-gym", "traditional_strength_training", hoursAgo: 2)
         let run = apple("hk-run", "running", hoursAgo: 20, distance: 5.2)
-        let all = try await read(saved: [log("m1", hoursAgo: 1, link: "hk-gym")], device: [strength, run], synced: [strength, run])
+        let all = try await read(saved: [log("m1", hoursAgo: 1)], device: [strength, run], synced: [strength, run])
         XCTAssertEqual(counts(all), [1, 1])
 
         let rows = WatchTraining.rows(all)
@@ -58,15 +59,35 @@ final class WatchTrainingTests: XCTestCase {
         XCTAssertEqual(rows[1]["distance_unit"], .string("km"))
     }
 
-    func testOnlyALinkedLogJoinsItsWorkoutAndKeepsItsOwnTime() async throws {
+    func testALateLogMergesOnlyInsideTheTwoHourRuleAndKeepsItsOwnTime() async throws {
         let strength = apple("hk-gym", "traditional_strength_training", hoursAgo: 4)
-        let unlinked = try await read(saved: [log("m1", hoursAgo: 4)], device: [strength])
-        XCTAssertEqual(counts(unlinked), [2, 0])
+        let inside = try await read(saved: [log("m1", hoursAgo: 2.5)], device: [strength])
+        XCTAssertEqual(counts(inside), [1, 0])
 
-        let linked = try await read(saved: [log("m1", hoursAgo: 2.5, link: "HK-GYM")], device: [strength])
-        XCTAssertEqual(counts(linked), [1, 0])
-        XCTAssertEqual(linked.map(\.performedAt), [ago(2.5)])
-        XCTAssertEqual(linked.first?.durationMinutes, 50)
+        let outside = try await read(saved: [log("m2", hoursAgo: 1)], device: [strength])
+        XCTAssertEqual(counts(outside), [2, 0])
+        XCTAssertEqual(outside.map(\.performedAt).sorted(), [ago(4), ago(1)])
+    }
+
+    func testALinkComesBeforeTheTimeRuleAndUnlinkingRestoresIt() async throws {
+        let first = apple("hk-1", "traditional_strength_training", hoursAgo: 4)
+        let second = apple("hk-2", "traditional_strength_training", hoursAgo: 3)
+        // Linked to the farther workout: the nearer one is left for the log without a link.
+        let priority = try await read(saved: [log("m1", hoursAgo: 3, link: "HK-1"), log("m2", hoursAgo: 4)],
+                                      device: [first, second], synced: [first, second])
+        XCTAssertEqual(counts(priority), [2, 0])
+        XCTAssertEqual(priority.first { $0.manualWorkoutID == "m1" }?.durationMinutes, 50)
+        XCTAssertEqual(priority.first { $0.manualWorkoutID == "m2" }?.healthKitID, "hk-2")
+        XCTAssertNil(priority.first { $0.manualWorkoutID == "m2" }?.linkedWorkoutID)
+
+        // A linked pair takes no other match, so a second log of the same session still counts.
+        let partly = try await read(saved: [log("m1", hoursAgo: 4, link: "hk-1"), log("m2", hoursAgo: 4)],
+                                    device: [first])
+        XCTAssertEqual(counts(partly), [2, 0])
+
+        let unlinked = try await read(saved: [log("m1", hoursAgo: 3.5)], device: [first])
+        XCTAssertEqual(counts(unlinked), [1, 0])
+        XCTAssertEqual(unlinked.first?.durationMinutes, 45)
     }
 
     func testCardioAloneIsListedButNeverCountedOrJoinedToARun() async throws {
@@ -141,7 +162,7 @@ final class WatchTrainingTests: XCTestCase {
         let before = try await reading(saved: [], device: Store(items: [run]),
                                        synced: Store(items: [run, uploadedOnly]))
 
-        let failed = try await reading(saved: [log("m1", hoursAgo: 1, link: "hk-gym")], device: Store(items: [run, strength]),
+        let failed = try await reading(saved: [log("m1", hoursAgo: 1)], device: Store(items: [run, strength]),
                                        synced: JarvisUnavailableGymLogStore())
         XCTAssertFalse(failed.complete)
         let shown = WatchTraining.keeping(WatchTraining.rows(before.entries),
@@ -155,7 +176,7 @@ final class WatchTrainingTests: XCTestCase {
         let held = waiting.retaining(good)
         XCTAssertEqual([held.gym, held.runs], [0, 2])
 
-        let complete = try await reading(saved: [log("m1", hoursAgo: 1, link: "hk-gym")], device: Store(items: [run, strength]),
+        let complete = try await reading(saved: [log("m1", hoursAgo: 1)], device: Store(items: [run, strength]),
                                          synced: Store(items: [run, uploadedOnly, strength]))
         XCTAssertTrue(complete.complete)
         XCTAssertEqual(counts(complete.entries), [1, 2])
@@ -167,27 +188,56 @@ final class WatchTrainingTests: XCTestCase {
         XCTAssertNil(recovered.trainingIncomplete)
     }
 
-    func testALogLinkedWhileLockedJoinsTheKeptAppleHealthWorkoutAndUnlinkingSplitsIt() async throws {
+    func testALogMadeWhileLockedJoinsTheKeptAppleHealthWorkoutByTheSameRule() async throws {
         let strength = apple("hk-gym", "traditional_strength_training", hoursAgo: 4)
         let kept = WatchTraining.rows([strength])
-        let partial = WatchTraining.rows([log("m1", hoursAgo: 2.5, link: "hk-gym")])
+        let partial = WatchTraining.rows([log("m1", hoursAgo: 2.5)])
 
         let joined = WatchTraining.keeping(kept, adding: partial, since: ago(168))
-        let complete = try await read(saved: [log("m1", hoursAgo: 2.5, link: "hk-gym")], device: [strength])
+        let complete = try await read(saved: [log("m1", hoursAgo: 2.5)], device: [strength])
         XCTAssertEqual(joined, WatchTraining.rows(complete))
         XCTAssertEqual(WatchTraining.keeping(joined, adding: partial, since: ago(168)), joined)
 
-        let split = WatchTraining.keeping(joined, adding: WatchTraining.rows([log("m1", hoursAgo: 2.5)]), since: ago(168))
-        XCTAssertEqual(split.count, 2)
-        XCTAssertTrue(split.contains { $0["id"] == .string("hk-gym") && $0["manual_workout_id"] == nil })
-        XCTAssertTrue(split.contains { $0["id"] == .string("m1") && $0["apple_workout_id"] == nil })
+        let apart = WatchTraining.keeping(kept, adding: WatchTraining.rows([log("m2", hoursAgo: 1)]), since: ago(168))
+        XCTAssertEqual(apart.map { $0["id"] }, [.string("m2"), .string("hk-gym")])
+    }
 
-        let apart = WatchTraining.keeping(kept, adding: WatchTraining.rows([log("m2", hoursAgo: 4)]), since: ago(168))
-        XCTAssertEqual(apart.count, 2)
+    func testLinkingAndUnlinkingWhileLockedFollowsTheLinkThenTheTimeRule() async throws {
+        // Five hours apart, so only a link joins them.
+        let strength = apple("hk-gym", "traditional_strength_training", hoursAgo: 6)
+        let kept = WatchTraining.rows([strength])
+        let partial = WatchTraining.rows([log("m1", hoursAgo: 1, link: "hk-gym")])
+
+        let joined = WatchTraining.keeping(kept, adding: partial, since: ago(168))
+        let complete = try await read(saved: [log("m1", hoursAgo: 1, link: "hk-gym")], device: [strength])
+        XCTAssertEqual(joined, WatchTraining.rows(complete))
+        XCTAssertEqual(WatchTraining.keeping(joined, adding: partial, since: ago(168)), joined)
+
+        // Unlinked within two hours of the kept row, the time rule joins them again as on a complete read.
+        let unlinked = WatchTraining.keeping(joined, adding: WatchTraining.rows([log("m1", hoursAgo: 1)]),
+                                             since: ago(168))
+        XCTAssertEqual(unlinked.count, 1)
+        XCTAssertNil(unlinked.first?["apple_workout_id"])
+
+        // A match by time that is then linked keeps the Watch workout when unlinked or deleted.
+        let near = apple("hk-gym", "traditional_strength_training", hoursAgo: 2)
+        let matched = try await WatchTraining.rows(read(saved: [log("m1", hoursAgo: 1)], device: [near]))
+        let linked = WatchTraining.keeping(matched, adding: WatchTraining.rows([log("m1", hoursAgo: 1, link: "hk-gym")]),
+                                           since: ago(168))
+        XCTAssertEqual(linked.first?["apple_workout_id"], .string("hk-gym"))
+        XCTAssertEqual(WatchTraining.keeping(linked, adding: [], since: ago(168)).map { $0["id"] }, [.string("hk-gym")])
+
+        // The link takes the workout from the log that held it by time.
+        let moved = WatchTraining.keeping(
+            matched, adding: WatchTraining.rows([log("m1", hoursAgo: 1), log("m2", hoursAgo: 1, link: "hk-gym")]),
+            since: ago(168))
+        XCTAssertEqual(moved.count, 2)
+        XCTAssertEqual(moved.first { $0["manual_workout_id"] == .string("m2") }?["healthkit_id"], .string("hk-gym"))
+        XCTAssertNil(moved.first { $0["manual_workout_id"] == .string("m1") }?["healthkit_id"])
     }
 
     func testALogDeletedWhileLockedLeavesItsAppleHealthWorkoutAndOldRowsDropOut() async throws {
-        let complete = try await read(saved: [log("m1", hoursAgo: 20, link: "hk-gym"), log("m2", hoursAgo: 30)],
+        let complete = try await read(saved: [log("m1", hoursAgo: 20), log("m2", hoursAgo: 30)],
                                       device: [apple("hk-gym", "traditional_strength_training", hoursAgo: 20.5)])
         let kept = WatchTraining.rows(complete)
 

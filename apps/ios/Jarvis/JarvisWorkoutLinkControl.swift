@@ -31,6 +31,9 @@ struct JarvisWorkoutLinkControl: View {
                 }
                 Button("Cancel", role: .cancel) {}
             }
+            if linkedWorkoutID != nil {
+                JarvisHealthNote(text: "Unlinked, same-kind sessions within two hours still count once.")
+            }
             if emptyNote { JarvisHealthNote(text: "No Watch workout within a day of this session.") }
             if let failure { JarvisFailureNotice(title: failure) }
         }

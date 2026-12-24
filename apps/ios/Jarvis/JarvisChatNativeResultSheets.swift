@@ -912,15 +912,20 @@ struct JarvisChatTrainingResultSheet: View {
             formatter.formatOptions = [.withInternetDateTime]
             return formatter.date(from: raw)
         }
+        // Claimed by the owner's links, so an unlinked log cannot take these rows by time first.
+        let linkedIDs = Set(manual.compactMap { $0.linkedWorkoutID?.lowercased() })
         var identities: [JarvisHealthWorkoutIdentity?] = result.map { row in
             guard let start = instant(row["start_at"]?.stringValue) else { return nil }
             let kind = JarvisHealthLogic.workoutKind(row: row)
+            let healthKitID = row["healthkit_id"]?.stringValue
+                ?? (row["manual_workout_id"] == nil ? row["id"]?.stringValue : nil)
             return JarvisHealthWorkoutIdentity(
                 id: row["id"]?.stringValue,
                 start: start,
                 kind: kind,
                 source: row["manual_workout_id"] == nil ? .healthKit : .manual,
-                healthKitID: row["healthkit_id"]?.stringValue ?? (row["manual_workout_id"] == nil ? row["id"]?.stringValue : nil)
+                healthKitID: healthKitID,
+                isLinked: row["apple_workout_id"] != nil || healthKitID.map { linkedIDs.contains($0.lowercased()) } == true
             )
         }
         for entry in manual {
@@ -930,7 +935,8 @@ struct JarvisChatTrainingResultSheet: View {
                 start: entry.performedAt,
                 kind: entry.workoutKind,
                 source: .manual,
-                healthKitID: entry.healthKitID
+                healthKitID: entry.healthKitID,
+                isLinked: entry.linkedWorkoutID != nil
             )
             let matchedIndex: Int?
             if let hkID = entry.healthKitID?.lowercased(),

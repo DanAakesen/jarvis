@@ -111,7 +111,7 @@ final class TrainingLogTests: XCTestCase {
 
         let manualGym = JarvisGymLogEntry(
             performedAt: strengthManual, session: .chest, muscleGroups: [.chest], durationMinutes: 45,
-            manualWorkoutID: "manual-1", manualDurationMinutes: 45, healthKitID: "hk-strength"
+            manualWorkoutID: "manual-1", manualDurationMinutes: 45
         )
         let syncedStrength = JarvisGymLogEntry(
             performedAt: strengthHK, session: .strength, durationMinutes: 48, activeKilocalories: 310,
@@ -139,17 +139,6 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(counts[.chest], 1)
         XCTAssertEqual(counts[.cardio], 1)
         XCTAssertNil(counts[.other])
-        XCTAssertEqual(all.first { $0.linkedWorkoutID == "hk-strength" }?.durationMinutes, 48)
-
-        let unlinkedGym = JarvisGymLogEntry(
-            performedAt: strengthHK, session: .chest, muscleGroups: [.chest], durationMinutes: 45,
-            manualWorkoutID: "manual-1", manualDurationMinutes: 45
-        )
-        let apart = try await JarvisCombinedGymLogStore(
-            primary: StaticGymLogStore(items: [unlinkedGym]),
-            others: [StaticGymLogStore(items: [syncedStrength])]
-        ).entries(since: morningWalk.addingTimeInterval(-3600))
-        XCTAssertEqual(apart.count, 2)
 
         // Non-workout activities never merge across manual and HealthKit by time, while same-healthKitID rows still match.
         let manualCardio = JarvisHealthWorkoutIdentity(id: "m-cardio", start: morningWalk, kind: .other, source: .manual)
@@ -160,10 +149,15 @@ final class TrainingLogTests: XCTestCase {
         )
         let hkStrength = JarvisHealthWorkoutIdentity(id: "hk-strength", start: strengthHK, kind: .gym, source: .healthKit)
         XCTAssertTrue(mergedManual.matches(hkStrength))
-        let unlinkedManual = JarvisHealthWorkoutIdentity(id: "manual-1", start: strengthHK, kind: .gym, source: .manual)
-        XCTAssertFalse(unlinkedManual.matches(hkStrength))
+        // A linked side takes no match by time; without the link the two-hour rule applies.
+        let linkedManual = JarvisHealthWorkoutIdentity(
+            id: "manual-1", start: strengthManual, kind: .gym, source: .manual, isLinked: true
+        )
+        XCTAssertFalse(linkedManual.matches(hkStrength))
+        let unlinkedManual = JarvisHealthWorkoutIdentity(id: "manual-1", start: strengthManual, kind: .gym, source: .manual)
+        XCTAssertTrue(unlinkedManual.matches(hkStrength))
 
-        // Generic manual cardio never merges into a HealthKit run; a linked manual run ("Morning run") merges once.
+        // Generic manual cardio never merges into a HealthKit run; explicit manual run ("Morning run") merges once.
         let genericCardio = JarvisGymLogEntry(
             performedAt: eveningRun.addingTimeInterval(-600), session: .cardio, muscleGroups: [.cardio],
             durationMinutes: 25, manualWorkoutID: "manual-cardio", title: "Treadmill walk"
@@ -177,7 +171,7 @@ final class TrainingLogTests: XCTestCase {
 
         let manualRun = JarvisGymLogEntry(
             performedAt: eveningRun.addingTimeInterval(-600), session: .cardio, muscleGroups: [.cardio],
-            durationMinutes: 30, manualWorkoutID: "manual-run", healthKitID: "hk-run", title: "Morning run"
+            durationMinutes: 30, manualWorkoutID: "manual-run", title: "Morning run"
         )
         let mergedRun = try await JarvisCombinedGymLogStore(
             primary: StaticGymLogStore(items: [manualRun]),
@@ -187,6 +181,36 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(mergedRun.first?.workoutKind, .run)
         XCTAssertEqual(mergedRun.first?.healthKitID, "hk-run")
         XCTAssertEqual(mergedRun.first?.title, "Morning run")
+    }
+
+    func testALinkedSessionAcrossMidnightCountsOnceWithItsEnergyAndUnlinkingLeavesTwo() async throws {
+        let formatter = ISO8601DateFormatter()
+        let watched = try XCTUnwrap(formatter.date(from: "2026-10-28T22:30:00Z"))
+        let logged = try XCTUnwrap(formatter.date(from: "2026-10-29T01:00:00Z"))
+        let watch = JarvisGymLogEntry(
+            performedAt: watched, session: .strength, durationMinutes: 48, activeKilocalories: 310,
+            healthKitID: "hk-strength", healthActivity: "traditional_strength_training"
+        )
+        func entries(link: String?) async throws -> [JarvisGymLogEntry] {
+            let log = JarvisGymLogEntry(
+                performedAt: logged, session: .chest, muscleGroups: [.chest], durationMinutes: 45,
+                manualWorkoutID: "manual-1", manualDurationMinutes: 45, healthKitID: link, linkedWorkoutID: link
+            )
+            return try await JarvisCombinedGymLogStore.training(
+                saved: StaticGymLogStore(items: [log]), device: StaticGymLogStore(items: [watch]),
+                synced: StaticGymLogStore(items: [watch])
+            ).entries(since: watched.addingTimeInterval(-3600))
+        }
+
+        let linked = try await entries(link: "hk-strength")
+        XCTAssertEqual(linked.map(\.performedAt), [logged])
+        XCTAssertEqual(linked.map(\.activeKilocalories), [310])
+        XCTAssertEqual(linked.first?.durationMinutes, 48)
+
+        // Two and a half hours apart, so nothing but the link joins them.
+        let unlinked = try await entries(link: nil)
+        XCTAssertEqual(unlinked.count, 2)
+        XCTAssertEqual(unlinked.map(\.activeKilocalories).reduce(0, +), 310)
     }
 
     func testEmptiedMinutesSendNullAndAnUntouchedFieldSendsNothing() throws {

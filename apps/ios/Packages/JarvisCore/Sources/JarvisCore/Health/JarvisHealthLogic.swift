@@ -363,7 +363,7 @@ public enum JarvisHealthLogic {
 }
 
 /// Identifies the same HealthKit workout on the phone and in retained sync data.
-/// A saved log carries a HealthKit id only when the owner linked it.
+/// The owner's link comes first; a manual gym log without one follows Home's two-hour gym-session match.
 public struct JarvisHealthWorkoutIdentity: Sendable {
     public enum Source: Sendable { case healthKit, manual }
     public let source: Source
@@ -371,14 +371,18 @@ public struct JarvisHealthWorkoutIdentity: Sendable {
     public let healthKitID: String?
     public let start: Date
     public let kind: JarvisHealthLogic.WorkoutKind
+    /// One side of the owner's link, which matches by HealthKit id only.
+    public let isLinked: Bool
 
     public init(
         id: String?,
         start: Date,
         kind: JarvisHealthLogic.WorkoutKind,
         source: Source = .healthKit,
-        healthKitID: String? = nil
+        healthKitID: String? = nil,
+        isLinked: Bool = false
     ) {
+        self.isLinked = isLinked
         self.source = source
         self.id = id
         self.healthKitID = healthKitID ?? (source == .healthKit ? id : nil)
@@ -390,11 +394,12 @@ public struct JarvisHealthWorkoutIdentity: Sendable {
         if let healthKitID, let otherHealthKitID = other.healthKitID {
             return healthKitID.lowercased() == otherHealthKitID.lowercased()
         }
-        // A saved log joins an Apple Health workout only through the owner's link (its HealthKit id), never by time.
-        if source != other.source { return false }
-        if let id, let otherID = other.id { return id.lowercased() == otherID.lowercased() }
+        if isLinked || other.isLinked { return false }
+        if source == other.source, let id, let otherID = other.id { return id.lowercased() == otherID.lowercased() }
+        // Non-workout activities (walks, generic cardio, ...) never merge across manual and HealthKit by time.
+        if source != other.source, !kind.isCountedWorkout { return false }
         guard kind == other.kind else { return false }
-        let window: TimeInterval = kind == .gym ? 7200 : 90
+        let window: TimeInterval = (source != other.source && kind.isCountedWorkout) || kind == .gym ? 7200 : 90
         return abs(start.timeIntervalSince(other.start)) < window
     }
 }
