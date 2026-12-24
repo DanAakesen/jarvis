@@ -13,7 +13,9 @@
  *
  * The rule here, which is ours and unverified against a real call (G1): Dan's request for a delegation is the input fragments that
  * START at or after the latest earlier turn boundary and BEFORE the delegation's `offset_ms`. A turn boundary is the end of the
- * model's own speech that finished before the delegation, or an earlier delegation's `offset_ms`. A fragment that straddles a
+ * model's own speech that finished before the delegation, an earlier delegation's `offset_ms`, or where a typed message's answer
+ * was appended (for a delegation first seen after that hand-off). Where a typed message was sent is one too once Dan says
+ * something after it, or once its turn ends with no answer handed over. A fragment that straddles a
  * boundary, one that starts after the delegation, and one that arrives with an unreadable timeline is not used. Nothing is guessed:
  * with no `offset_ms` for the delegation, or no fragment in that window, the words are `uncorrelated`; with no input fragment at all
  * on this session, the service gave no transcript. Fragments are kept for the life of the grant, which is the call, at most two hours.
@@ -40,7 +42,8 @@
  * unverified: without a capital or a number at its start nothing is carried, an answered sentence written without its full stop
  * would be taken again with a follow-on in lower case, a number or "I", and any other words that arrive too late for their request
  * stay in front of the next one. With no earlier delegation, a reply whose transcript arrives after a later read is still no
- * boundary for it.
+ * boundary for it. Where a typed message was sent is only as late as what had been heard of by then, so words said before it and
+ * transcribed after it can lie past that point; only a handed-over answer's acknowledgement places them.
  *
  * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
  * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
@@ -57,16 +60,28 @@ export type LiveSpokenWordsRead =
   /** This session has produced no input transcript at all. */
   | { readonly status: 'no_transcript' };
 
+export interface LiveTypedSend {
+  /** The press was one already saved, sent again: it starts no newer turn. */
+  replayed(): void;
+  /** The typed message's turn ended without its answer being handed to this session's model. */
+  unanswered(): void;
+}
+
 export interface LiveSpokenWords {
   /** Every sideband event of the grant's session, in delivery order. Never throws on an event it does not understand. */
   observe(event: Readonly<Record<string, unknown>>): void;
+  /**
+   * Dan sent a typed message, which starts a newer turn at the latest point heard of: nothing said before it goes along with what he
+   * says after. Once its turn ends unanswered, a later delegation gets nothing said before it either.
+   */
+  typedMessageSent(): LiveTypedSend;
   /** A typed message's answer was just written, or queued, to this session's model as append `eventId` (`live-typed-input.ts` T12). */
   typedAnswerHandedOff(eventId: string): void;
   /**
    * Whether a delegation may come from the model reading a typed answer, so nothing it asks for may run: it was first seen after a
-   * hand-off, its `offset_ms` is not before that append (as its acknowledgement placed it), and no word in its window arrived after the
-   * hand-off. Foundry does not say what caused a delegation, so this also refuses a request Dan had finished saying that Foundry
-   * delegates only once the model has the typed answer. It cannot separate older words from newer ones once Dan has spoken again.
+   * hand-off, its `offset_ms` is not before that append (as its acknowledgement placed it), and Dan has said nothing in its window,
+   * which starts no earlier than the append. Foundry does not say what caused a delegation, so this also refuses a request Dan had
+   * finished saying before the answer landed that Foundry delegates only once the model has it.
    */
   onlyTypedAnswer(delegationId: string): boolean;
   /**
@@ -151,10 +166,13 @@ export function liveSentenceStart(said: readonly LiveFragment[], next?: LiveFrag
 export function createLiveSpokenWords(): LiveSpokenWords {
   const input: LiveFragment[] = [];
   const output: LiveFragment[] = [];
-  // Each typed hand-off with the number of input fragments heard by then and, once acknowledged, where the append starts on the
-  // timeline; and how many hand-offs each delegation was first seen after.
-  const typed: Array<{ readonly eventId: string; readonly heard: number; at?: number }> = [];
+  // Each typed turn's boundary (a hand-off, or an unanswered message) with the latest place on the timeline heard of by then and,
+  // once known, where it starts on it; and how many of them each delegation was first seen after.
+  const typed: Array<{ readonly eventId: string | undefined; readonly seen: number; at?: number }> = [];
   const typedBefore = new Map<string, number>();
+  // Each typed message still counted as a new turn, with the latest place on the timeline heard of when it was sent.
+  const sends = new Set<{ readonly seen: number }>();
+  let latest = 0;
   // A redelivered input fragment (same words at the same place) is not said twice.
   const taken = new Set<string>();
   // Words passed on, and the delegation that got them.
@@ -176,6 +194,16 @@ export function createLiveSpokenWords(): LiveSpokenWords {
       if (!reports.only(id)) boundary = Math.max(boundary, offset);
     }
     for (const speech of output) if (speech.end <= at) from = Math.max(from, speech.end);
+    // What Dan says after sending a typed message is a new request, with nothing said before it.
+    for (const { seen } of sends) {
+      if (input.some(fragment => fragment.text.trim() && fragment.start >= seen && fragment.start < at)) from = Math.max(from, seen);
+    }
+    // A typed message is a newer turn: what was said before its answer was handed over is not asked again, however late the
+    // transcript comes. Unacknowledged, the hand-off is placed at the latest point heard of when it was made.
+    for (const sent of typed.slice(0, typedBefore.get(delegationId))) {
+      const placed = sent.at ?? sent.seen;
+      if (placed <= at) from = Math.max(from, placed);
+    }
     // The sentence the model's speech or a report falls inside of is taken from where it began.
     let floor = boundary;
     for (const fragment of input) if (passedElsewhere(fragment, delegationId)) floor = Math.max(floor, fragment.start + 1);
@@ -208,13 +236,20 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     return until;
   };
   return {
-    typedAnswerHandedOff: eventId => { typed.push({ eventId, heard: input.length }); },
+    typedMessageSent: () => {
+      const send = { seen: latest };
+      sends.add(send);
+      return {
+        replayed: () => { sends.delete(send); },
+        unanswered: () => { typed.push({ eventId: undefined, seen: send.seen, at: send.seen }); },
+      };
+    },
+    typedAnswerHandedOff: eventId => { typed.push({ eventId, seen: latest }); },
     onlyTypedAnswer: delegationId => {
       const span = window(delegationId);
       if (!span) return false;
-      const handoff = typed.slice(0, typedBefore.get(delegationId)).reverse().find(sent => sent.at === undefined || span.at >= sent.at);
-      return !!handoff && !input.slice(handoff.heard)
-        .some(fragment => fragment.text.trim() && fragment.start >= span.from && fragment.start < span.at);
+      return typed.slice(0, typedBefore.get(delegationId)).some(sent => sent.at === undefined || span.at >= sent.at) &&
+        !input.some(fragment => fragment.text.trim() && fragment.start >= span.from && fragment.start < span.at);
     },
     observe: event => {
       reports.observe(event);
@@ -224,20 +259,25 @@ export function createLiveSpokenWords(): LiveSpokenWords {
         if (!fragment || !key || taken.has(key)) return;
         taken.add(key);
         input.push(fragment);
+        latest = Math.max(latest, fragment.end);
       } else if (event.type === 'session.output_transcript.delta') {
         const fragment = readLiveFragment(event);
-        if (fragment) output.push(fragment);
+        if (!fragment) return;
+        output.push(fragment);
+        latest = Math.max(latest, fragment.end);
       } else if (event.type === 'session.delegation.created') {
         const id = record(event.delegation)?.id;
         const offset = millis(event.offset_ms);
+        latest = Math.max(latest, offset ?? 0);
         if (typeof id === 'string' && offset !== undefined && !offsets.has(id)) {
           offsets.set(id, offset);
           typedBefore.set(id, typed.length);
         }
       } else if (event.type === 'session.thinking.appended') {
-        const sent = typed.find(item => item.eventId === event.client_event_id);
+        const sent = typed.find(item => item.eventId !== undefined && item.eventId === event.client_event_id);
         const at = millis(event.start_ms);
         if (sent && at !== undefined) sent.at = at;
+        latest = Math.max(latest, at ?? 0);
       }
     },
     window,

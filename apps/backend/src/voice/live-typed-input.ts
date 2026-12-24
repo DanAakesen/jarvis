@@ -7,6 +7,7 @@ import type { VisualContext } from '../core/visual-context.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { StopMotion } from '../core/work-context.js';
 import type { LiveTypedVisualTurn } from './live-typed-visual.js';
+import type { LiveTypedSend } from './live-spoken-words.js';
 import { lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
 import { whenAborted } from './tool-policy.js';
@@ -79,7 +80,7 @@ import { whenAborted } from './tool-policy.js';
  *     use of `thinking.append`, Microsoft Learn does not, and a `session.commentary.append` of the answer alone was silent in Dan's
  *     Live 1.2 calls. The text is JSON-quoted, so it cannot close its quotes and read as instruction. Nothing here runs it, but the
  *     model may delegate on reading it, and words Dan said earlier that nothing acted on would fall to that delegation: the join
- *     refuses it unless he has said more since (`live-spoken-words.ts`, `onlyTypedAnswer`). If Live ignores or paraphrases
+ *     takes nothing said before the append and refuses a delegation with no words since (`live-spoken-words.ts`). If Live ignores or paraphrases
  *     it, the answer is in Chat either way. A paraphrase the transcript carries is stored as ordinary model speech (a second message;
  *     only a word-for-word repeat is recognised, `live-spoken-replies.ts`). The host never claims speech. What it can know is
  *     recorded from arrival order only (no clock, no timeline): each handoff transition (`onOutcome`), and, once Foundry
@@ -434,6 +435,8 @@ export interface LiveTypedInputOptions {
    * when that consumer took it, and `{ refused: 'unavailable' }` when it was at most saved.
    */
   readonly acceptsJoins?: boolean;
+  /** A new typed message was taken for the call of this epoch. The returned handle is told what became of it. */
+  readonly onSent?: (epoch: number) => LiveTypedSend | undefined;
   /**
    * Called once for a press this input was the first writer of that no Jarvis turn was dispatched for, or ever will be (T19). The host
    * may record that on the stored press; it is evidence, not a retry or a dispatch, and is never awaited. A throw or a rejection goes
@@ -545,6 +548,7 @@ interface Turn {
   noReplyFrame: 'none' | 'sent' | 'withheld';
   noReplyReason?: 'timeout' | 'ambiguous';
   eventId?: string;
+  sent?: LiveTypedSend | undefined;
 }
 
 export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedInput {
@@ -604,6 +608,11 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
   };
 
   const notDelivered = (turn: Turn, why: LiveTypedNotDelivered) => handoff(turn, 'not_delivered', { why });
+
+  // Called where a turn ends: one that was handed to Live has said so in `handoff`.
+  const settle = (turn: Turn) => {
+    if (turn.handoff === 'none' || turn.handoff === 'not_delivered') turn.sent?.unanswered();
+  };
 
   // The epochs whose sideband has shown model speech at all: without it, no model speech after an append proves nothing (T12).
   const modelSpoke = new Set<number>();
@@ -695,6 +704,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         options.onError?.(error);
       },
     ).catch((error: unknown) => options.onError?.(error));
+    settle(turn);
   };
 
   // The existing Jarvis turn for one saved message, started once: `persisted` runs once per accepted id, and a duplicate Send meets the
@@ -733,6 +743,8 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
         if (result.status === 'abandoned' && turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
         // A `run` that did not call the hold still gets its answer stored, here and after the lane.
         if (result.status === 'text' && result.text.trim()) return turn.storing ? undefined : store(turn, result.text);
+        // A write already started settles the turn when it ends.
+        if (!turn.storing) settle(turn);
         if (result.status === 'timeout') {
           turn.reply = 'no_reply';
           return unavailable(turn, 'timeout');
@@ -742,6 +754,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
       (error: unknown) => {
         if (turn.reply === 'asked') reportUndispatched(turn, turn.messageId as string);
         turn.reply = 'failed';
+        if (!turn.storing) settle(turn);
         options.onError?.(error);
       },
     );
@@ -772,6 +785,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
   // forgotten, so the same id without a join is an ordinary press. Nothing is asked, stored, spoken or named undispatched.
   const refused = (turn: Turn, reason: 'conflict' | 'unavailable') => {
     turns.delete(turn.clientMessageId);
+    settle(turn);
     send({ type: 'jarvis.voice.input_text.receipt', clientMessageId: turn.rawId, status: 'rejected', reason }, turn.epoch, turn.grantId);
   };
 
@@ -781,6 +795,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     // A save the host already held, or an owner message this input has already run a turn for, is acknowledged and never run again.
     const existing = owned || ran.has(messageId);
     turn.save = existing ? 'existing' : 'new';
+    if (existing) turn.sent?.replayed();
     if (!socketOpen) {
       turn.receipt = 'withheld';
       unreceipted += 1;
@@ -802,6 +817,12 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
 
   const accept = (turn: Turn, context: LiveTypedContext) => {
     turns.set(turn.clientMessageId, turn);
+    try {
+      // Before the save: a delegation can be read while it is still pending.
+      turn.sent = options.onSent?.(turn.epoch);
+    } catch (error) {
+      options.onError?.(error);
+    }
     let pending: Promise<LiveTypedSave>;
     try {
       pending = options.persist({
@@ -819,6 +840,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
       result => ('refused' in result ? refused(turn, result.refused) : persisted(turn, result.messageId, result.existing === true)),
       (error: unknown) => {
         turn.state = 'failed';
+        settle(turn);
         options.onError?.(error);
         closeSession(1011, 'Voice turn could not be saved');
       },
