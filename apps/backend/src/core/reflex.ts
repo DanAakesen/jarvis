@@ -2843,9 +2843,7 @@ function isSafeAppOpenTarget(target: ReflexTarget | null | undefined): boolean {
   if (target?.tool.name !== 'pc_open' || target.arguments.target !== 'app' ||
       typeof target.arguments.value !== 'string') return false;
   const appName = target.arguments.value.trim();
-  const normalized = appName.toLowerCase().replace(/[^a-z0-9]/gu, '');
-  return appName.length > 0 && appName.length <= 128 &&
-    !['edge', 'microsoftedge', 'msedge'].includes(normalized);
+  return appName.length > 0 && appName.length <= 128;
 }
 
 function reflexSkipReason(
@@ -3546,7 +3544,7 @@ export function createReflexTargets(
       continue;
     }
     if (tool.name === 'pc_open') {
-      if (!windows && appName && !isEdgeAppName(appName)) {
+      if (!windows && appName) {
         targets.push({
           choice: `target_${targets.length}`,
           tool,
@@ -3694,10 +3692,6 @@ function requestedAppName(text: string | undefined): string | undefined {
         return code < 32 || code === 127;
       })) return undefined;
   return name;
-}
-
-function isEdgeAppName(value: string): boolean {
-  return ['edge', 'microsoftedge', 'msedge'].includes(value.toLowerCase().replace(/[^a-z0-9]/gu, ''));
 }
 
 export function createBrowserUrlTargets(tool: RegisteredTool | undefined, text: string): ReflexTarget[] {
@@ -4454,6 +4448,78 @@ export async function runWindowsChatControl(
     finish(null);
     throw error;
   }
+}
+
+/** A longer message is not a plain request to open an app, so it never waits for the check. */
+const chatAppOpenMaxChars = 80;
+
+/** True when this Windows turn is worth one Decision check before PI: a short line from the computer that can open the app. */
+export function mayOpenWindowsApp(request: FastifyRequest, origin: WindowsTurnOrigin, text: string): boolean {
+  const desktopPc = request.server.workspaceCommands?.desktopPc;
+  return text.length <= chatAppOpenMaxChars && !text.includes('\n') &&
+    desktopPc?.isOriginHost(origin) === true && desktopPc.serves('open_app') && !desktopPc.controlPaused;
+}
+
+/**
+ * Chat's one Decision check before PI: opening one installed app on the Windows computer the message came from. It asks the
+ * same questions as Voice and acts only when the whole message is that one open. Anything else, any doubt and any failure
+ * before dispatch returns null, and PI gets the turn as if nothing had been asked.
+ */
+export async function runWindowsChatAppOpen(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  messageId: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+  onLatency?: (phase: 'reflex_targets' | 'jev' | 'reflex_action', startedAt: number) => void,
+): Promise<ReflexActionResult | null> {
+  return windowsTurn.run(origin, async () => {
+    const startedAt = performance.now();
+    const decisionSignal = AbortSignal.any([signal, AbortSignal.timeout(windowsReflexBudgetMs)]);
+    let classification: ReflexClassification | null = null;
+    let action: ReflexActionResult | null = null;
+    let failureReason: string | undefined;
+    let provider: DecisionProviderId | undefined;
+    let decisionMs: number | undefined;
+    let actionStartedAt: number | undefined;
+    let dispatched = false;
+    try {
+      const targets = await raceWithAbort(reflexTargets(request, text), decisionSignal);
+      onLatency?.('reflex_targets', startedAt);
+      if (!targets) return null;
+      const jevStartedAt = performance.now();
+      const result = await raceWithAbort(
+        classifier.classify(text, targets, decisionSignal, { windows: { surface: origin.surface, sharedTab: false } }),
+        decisionSignal,
+      );
+      onLatency?.('jev', jevStartedAt);
+      decisionMs = performance.now() - startedAt;
+      if (result && isJevFailure(result)) {
+        failureReason = result.failure;
+        provider = result.provider;
+        return null;
+      }
+      classification = result ?? null;
+      if (classification?.target?.choice !== 'pc_app_open' || classification.terminalCommand ||
+          reflexSkipReason(classification, request, decisionSignal, 'final')) return null;
+      actionStartedAt = performance.now();
+      action = await executeReflexAction(classification, request, messageId, signal, 'final', {
+        onDispatchStart: () => { dispatched = true; },
+      });
+    } catch {
+      failureReason = 'unexpected_error';
+      if (dispatched) action = makeUnknownEffectWindowsReflexAction('unexpected_error_after_dispatch');
+    } finally {
+      if (actionStartedAt !== undefined) onLatency?.('reflex_action', actionStartedAt);
+      logReflexDecision(request, classification, 'chat', startedAt, decisionSignal, action, failureReason, provider, {
+        decisionMs: decisionMs ?? performance.now() - startedAt,
+        ...(actionStartedAt === undefined ? {} : { actionMs: performance.now() - actionStartedAt }),
+      });
+    }
+    // A refusal launched nothing, so PI handles the message instead.
+    return action?.outcome === 'refused' ? null : action;
+  });
 }
 
 /** On Windows the turn waits for the fast path, which then also covers the Decision provider's own 1.2 s timeout. */

@@ -1454,10 +1454,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it('opens, acts and closes on the synthetic PC, reporting only what the PC confirmed', async () => {
       const receipts: Array<Record<string, unknown>> = [];
+      // Each message Chat does not answer itself is asked about twice: once before PI, and again by control_windows.
       const decisions = [
         pcDecision('pc_app_open', 'Notepad'),
-        pcDecision('pc_app_act'),
-        pcDecision('pc_app_close', 'Notepad'),
+        pcDecision('pc_app_act'), pcDecision('pc_app_act'),
+        pcDecision('pc_app_close', 'Notepad'), pcDecision('pc_app_close', 'Notepad'),
       ];
       const decide = vi.fn<PcActPlanner['decide']>()
         .mockResolvedValueOnce({ operation: 'click', confidence: 0.99, targetIndex: 1 })
@@ -1482,10 +1483,137 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.commands[4]!.arguments).toMatchObject({ action: 'click', elementIndex: 1 });
       expect(h.pc.commands[7]!.arguments).toEqual({ app: 'Notepad' });
       expect(receipts).toMatchObject([
-        { result: { status: 'completed', message: 'Opened Notepad.' } },
         { result: { status: 'completed', message: 'Pressed it in the app on your PC.' } },
         { result: { status: 'unverified', message: 'Asked the app to close (1 window); I could not confirm that it closed.' } },
       ]);
+      expect(h.messages.filter(({ role }) => role === 'jarvis')[0]).toMatchObject({ text: 'Opened Notepad.', model: null });
+    });
+
+    it.each([
+      ['jev', 'https://api.typesafe.ai/v1/systemone', 'jev-latest', 'jev-key'],
+      ['microsoft', 'https://foundry.invalid/providers/microsoft/v1/systemone', 'decision-1.1', 'entra-token'],
+    ] as const)('opens one app for a plain Chat message with one %s request and no PI, then tells PI', async (
+      provider, url, model, token,
+    ) => {
+      const sent: Array<[string, string, string | null]> = [];
+      const decisions = createDecisionResolver({
+        getProvider: async () => provider,
+        getJevApiKey: async () => 'jev-key',
+        microsoft: {
+          hosts: ['https://foundry.invalid'], deployment: microsoftDecisionDeployment, getToken: async () => 'entra-token',
+        },
+        fetcher: (async (input: unknown, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body)) as DecisionBody & { model: string; state: { text?: string } };
+          sent.push([String(input), body.model, new Headers(init?.headers).get('authorization')]);
+          return body.state.text === 'Åbn Spotify' ? pcDecision('pc_app_open', 'Spotify')(body) : decisionResponse(body);
+        }) as typeof fetch,
+      });
+      const h = pcHarness({
+        reflexClassifier: createJevReflexClassifier(
+          decisions.resolve, decisions.fetch, undefined, decisions.singleAttemptFetch),
+        async *piStream() { yield 'Sunny.'; },
+      });
+
+      const opened = await h.sendChat('Åbn Spotify');
+      expect(opened.body).toContain('event: delta\ndata: {"text":"Opened Spotify."}');
+      expect(sent).toEqual([[url, model, `Bearer ${token}`]]);
+      expect(h.piInputs).toEqual([]);
+      expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Spotify' } }]);
+      expect(h.auditRows).toMatchObject([{ tool: 'pc_open', outcome: 'ok' }]);
+      expect(h.messages.map(({ role, text, model }) => [role, text, model])).toEqual(
+        [['dan', 'Åbn Spotify', null], ['jarvis', 'Opened Spotify.', null]]);
+
+      await h.sendChat('Nice weather?');
+      expect(h.piInputs.map((input) => input.fastPathNote)).toEqual([expect.stringContaining('Opened Spotify.')]);
+      expect(h.pc.commands).toHaveLength(1);
+      expect(sent).toHaveLength(2);
+    });
+
+    it('treats a bare browser launch as an app open and leaves work inside the browser to PI', async () => {
+      const approved = 'Opening an installed browser itself, such as Chrome or Edge, counts as opening an installed app. '
+        + 'Requests to navigate or perform additional work inside the browser retain their existing handling.';
+      type SentQuestions = Record<string, { type?: string; instructions?: string; criteria?: Record<string, string> }>;
+      const sent: Array<{ state: { text: string }; questions: SentQuestions }> = [];
+      const h = pcHarness({
+        onDecision: (body) => {
+          const request = body as unknown as (typeof sent)[number];
+          sent.push(request);
+          const app = /^Åbn (Chrome|Edge)$/u.exec(request.state.text)?.[1];
+          return app ? pcDecision('pc_app_open', app)(body) : decisionResponse(body);
+        },
+        async *piStream() { yield 'Working on it.'; },
+      });
+
+      expect((await h.sendChat('Åbn Chrome')).body).toContain('event: delta\ndata: {"text":"Opened Google Chrome."}');
+      expect(sent).toHaveLength(1);
+      expect(h.piInputs).toEqual([]);
+      const { questions } = sent[0]!;
+      expect(questions.target!.instructions).toContain(approved);
+      expect(questions.whole_request!.instructions).toContain(approved);
+      // Chat's check asks no v2 route question; only target, whole_request and the app name decide.
+      expect(Object.keys(questions).filter((key) => key.startsWith('win_app_'))).toEqual([]);
+
+      // Decision's answer is scripted: this covers what the backend does with a refusal, not the model's judgement.
+      for (const text of ['Åbn Chrome og gå til dr.dk', 'Find flybilletter i Chrome']) await h.sendChat(text);
+      expect(h.piInputs.map((input) => input.text)).toEqual(['Åbn Chrome og gå til dr.dk', 'Find flybilletter i Chrome']);
+      // PI's turns may read the front window and Chrome's tabs, but nothing is launched again.
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app'))
+        .toEqual([{ command: 'open_app', arguments: { app: 'Chrome' } }]);
+
+      expect((await h.sendChat('Åbn Edge')).body).toContain('event: delta\ndata: {"text":"Opened Microsoft Edge."}');
+      expect(h.piInputs).toHaveLength(2);
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app').at(-1))
+        .toEqual({ command: 'open_app', arguments: { app: 'Edge' } });
+    });
+
+    it('tells PI about the opened app when the next message was steered in while it was still opening', async () => {
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'Spotify'),
+        async *piStream() { yield 'Playing.'; },
+      });
+      const channel = h.app.workspaceCommands.desktopPc;
+      const receipt = channel.receipt.bind(channel);
+      let release: (() => void) | undefined;
+      vi.spyOn(channel, 'receipt').mockImplementation((...args) => {
+        release = () => { receipt(...args); };
+        return true;
+      });
+
+      const turn = h.sendChat('Åbn Spotify');
+      await vi.waitFor(() => expect(release).toBeDefined());
+      const steered = await h.app.inject({
+        method: 'POST', url: '/conversation/sessions/101/steer',
+        headers: { authorization: 'Bearer a.b.c' }, payload: { text: 'and play jazz' },
+      });
+      expect(steered.statusCode).toBe(202);
+      release!();
+      await turn;
+
+      expect(h.piInputs).toMatchObject([{ text: 'and play jazz', fastPathNote: expect.stringContaining('Opened Spotify.') }]);
+      expect(h.pc.commands).toHaveLength(1);
+    });
+
+    it.each([
+      ['asks for more than the open', 'Åbn Spotify og spil jazz', { whole_request: noul(0.02) }, 0],
+      ['names an app the PC does not have', 'Åbn Photoshop', {}, 1],
+      ['cannot be checked', 'Åbn Spotify', 'outage', 0],
+    ] as const)('gives PI a Chat message that %s', async (_case, text, overrides, sent) => {
+      const h = pcHarness({
+        onDecision: async (body) => {
+          if (overrides === 'outage') return new Response('', { status: 500 });
+          const reply = await pcDecision('pc_app_open', text.includes('Photoshop') ? 'Photoshop' : 'Spotify')(body)
+            .json() as { answers: Record<string, unknown> };
+          return new Response(JSON.stringify({ answers: { ...reply.answers, ...overrides } }),
+            { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+        async *piStream() { yield 'On it.'; },
+      });
+
+      await h.sendChat(text);
+
+      expect(h.piInputs.map((input) => [input.text, input.fastPathNote])).toEqual([[text, undefined]]);
+      expect(h.pc.commands).toHaveLength(sent);
+      expect(h.messages.at(-1)).toMatchObject({ text: 'On it.', model: 'pi' });
     });
 
     it('opens an app from a Live voice turn and cancels the pending PC command on Stop', async () => {
@@ -1525,7 +1653,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     ] as const)('sends Chat PC and browser decisions to the selected %s provider, wired as the server wires it',
       async (provider, url, model, token) => {
         const sent: Array<[string, string, string | null]> = [];
-        const routes = [pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act')];
+        const routes = [pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act'), pcDecision('pc_app_act')];
         const steps: Array<Record<string, string>> = [{ operation: 'click', target: 'element_0' }, { operation: 'done' }];
         const decisions = createDecisionResolver({
           getProvider: async () => provider,
@@ -1657,14 +1785,17 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           { operation: 'scroll_down', target: 'element_0' }, { operation: 'done' },
           { operation: 'scroll_down', target: 'element_0' },
         ];
-        const routes = [
-          pcDecision('pc_app_open', 'Notepad'), pcDecision('pc_app_act'), pcDecision('pc_app_act'),
-          pcDecision('pc_app_act'), pcDecision('pc_app_act'), pcDecision('pc_app_open', 'Visual Studio Code'),
-        ];
-        const classifier = voiceClassifier((body) => routes.shift()!(body));
+        // Answered by what was said: Chat asks once before PI and control_windows asks again.
+        const route = (body: DecisionBody) => {
+          const said = (body as { state?: { text?: string } }).state?.text;
+          return (said === 'Open Notepad' ? pcDecision('pc_app_open', 'Notepad')
+            : said === 'Go back to Visual Studio Code' ? pcDecision('pc_app_open', 'Visual Studio Code')
+              : pcDecision('pc_app_act'))(body);
+        };
+        const classifier = voiceClassifier(route);
         const h = pcHarness({
           pcActPlanner: scriptedPcAct(steps),
-          ...(input === 'voice' ? { reflexClassifier: classifier } : { onDecision: (body) => routes.shift()!(body) }),
+          ...(input === 'voice' ? { reflexClassifier: classifier } : { onDecision: route }),
           async *piStream(turn, { callTool, turnSignal }) {
             if (input === 'chat') await callTool('control_windows', { request: turn.text }, { signal: turnSignal });
             yield 'Checked.';
