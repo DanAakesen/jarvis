@@ -908,6 +908,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error');
       }
       cancelReoffer?.();
+      // A lost socket is the one end that leaves the conversation for its owner to return to, and only once the client has learned its id
+      // (a `ready` went out, or it named the id itself). End, hangup, content, a replacement, a revocation, a shutdown and a failure never
+      // do.
+      const retain = reason === 'socket' && own !== undefined && (readySent || returned);
+      // Before `abort`, which would discard the frames a return to this conversation may still need.
+      visuals?.close(retain || (reason === 'replaced' && handedOver));
       abort.abort();
       if (slot.active === entry) slot.active = undefined;
       held.length = 0;
@@ -923,15 +929,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       settle(transport);
       typed?.closeSocket();
       const [code, text] = close ? [close.code, close.reason] as const : CLOSE[reason];
-      // A lost socket is the one end that leaves the conversation for its owner to return to, and only once the client has learned its id
-      // (a `ready` went out, or it named the id itself). End, hangup, content, a replacement, a revocation, a shutdown and a failure never
-      // do. It is recorded before anything awaits, so a return that arrives at once finds it; the call's own grant, transport, stop link
-      // and runs are closed above and are never carried over.
-      let retain = false;
-      if (reason === 'socket' && own !== undefined && (readySent || returned)) {
-        retain = true;
-        slot.retained = { ...own, store, log };
-      }
+      // Recorded before anything awaits, so a return that arrives at once finds it; the call's own grant, transport, stop link and runs
+      // are closed above and are never carried over.
+      if (retain) slot.retained = { ...own!, store, log };
       if (reason !== 'socket') {
         try {
           if (NOTIFIED.has(reason)) {

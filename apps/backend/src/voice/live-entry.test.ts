@@ -2195,7 +2195,7 @@ describe('Live entry: a typed Send carries one picture of what Dan shares, uploa
       payload: { sessionId: device.binding()!.jarvisSessionId, frame: image, turnId, liveShareId, ...extra },
     });
     // The upload response has more fields than `visual` takes; only these two are copied.
-    const send = (n: number, { frameId, capturedAt }: Record<string, unknown>) => device.sendRaw(JSON.stringify({
+    const send = (n: number, { frameId, capturedAt }: Record<string, unknown>, on = device) => on.sendRaw(JSON.stringify({
       type: TYPED, clientMessageId: typedId(n), text: 'What is this?', visual: { source: 'camera', turnId: typedId(n), frameId, capturedAt },
     }));
     const receipts = () => device.of(`${TYPED}.receipt`);
@@ -2251,6 +2251,37 @@ describe('Live entry: a typed Send carries one picture of what Dan shares, uploa
     const press = w.harness.store.messages.find(message => message.submission !== undefined)!.submission!;
     expect((await w.harness.store.store.readSubmission(press.owner, press.id))?.undispatched).toBe(true);
     expect(w.harness.store.messages.map(message => message.role)).toEqual(['dan']);
+  });
+
+  it.each([
+    ['describes the send-time picture', false, 'A red mug.'],
+    ['says it is unavailable when Dan stops the camera first', true, 'Shared frame unavailable for this request.'],
+  ])('a Send lost with the line, retried verbatim on the returning call, %s', async (_label, stopFirst, description) => {
+    const w = await sharing();
+    const { frameId, capturedAt } = (await w.upload(w.shareId, typedId(905))).json() as { frameId: string; capturedAt: string };
+    const conversation = w.device.binding()!.jarvisSessionId;
+    w.device.close();
+    await until(() => w.harness.logged('voice.live_entry.ended') === 1, 'the call to end');
+
+    const second = w.harness.device();
+    await second.waitFor(() => second.state() === 'entry', 'the entry frame');
+    second.offer(offerSdp(2, ['audio', 'video', 'application']), { resume: conversation, share: 'camera' });
+    await second.waitFor(() => second.state() === 'live', 'jarvis.live.ready');
+    await second.waitFor(() => second.typed.view().ready, 'typed ready');
+    await second.waitFor(() => second.of('jarvis.live.share.bound').length === 1, 'the new share generation');
+    if (stopFirst) {
+      const id = second.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await second.waitFor(() => second.results.has(id), 'the share to stop');
+    }
+    w.send(905, { frameId, capturedAt }, second);
+    await until(() => w.provider.runs.length === 1, 'the Jarvis turn');
+
+    expect(w.provider.runs[0]!.visualContext).toMatchObject({ source: 'camera', turnId: typedId(905), description });
+    expect(w.captioned).toHaveLength(stopFirst ? 0 : 1);
+    expect(w.harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    await second.waitFor(() => second.of(`${TYPED}.receipt`).length === 1, 'the receipt');
+    expect(second.of(`${TYPED}.receipt`)[0]).toMatchObject({ clientMessageId: typedId(905), status: 'accepted' });
+    w.provider.runs[0]!.finish('Done.');
   });
 
   it('refuses a frame of a stopped or unknown share, and a picture uploaded before Stop is said as unavailable, never captioned', async () => {
