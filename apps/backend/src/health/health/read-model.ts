@@ -10,9 +10,7 @@ import {
   classifyManualWorkout,
   classifySyncedWorkout,
   normalizeAppleWorkoutType,
-  type CountedWorkoutCategory,
 } from './workout-type.js';
-import { matchWorkouts } from './workout-match.js';
 import type { MealLogRange } from '../routes/meal-log.js';
 
 type HistoryKind = 'metrics' | 'sleep' | 'workouts';
@@ -79,31 +77,20 @@ function withoutReadColumns(row: Record<string, unknown>) {
 }
 
 interface HistoricalWorkout {
+  id: string;
+  /** The Watch workout the owner linked to a logged session. */
+  linkedId?: string | null;
   manual: boolean;
   day: string;
-  started: Date | null;
   kind: string | null;
   activityIdentifier?: string | null;
   title?: string | null;
   activeKcal: number | null;
 }
 
-interface ClassifiedWorkout {
-  row: HistoricalWorkout;
-  category: CountedWorkoutCategory;
-  startedMs: number | null;
-}
-
-/** Count each synced gym/run workout once, matching the nearest compatible unused manual log within two hours. */
+/** Count each synced gym/run workout and manual log once. Only a link the owner made joins the two. */
 export function monthlyTraining(rows: HistoricalWorkout[]) {
   const months = new Map<string, { days: Set<string>; total: number; kcal: number; measured: number }>();
-  const classified: ClassifiedWorkout[] = [];
-  for (const row of rows) {
-    const category = row.manual
-      ? classifyManualWorkout({ sessionType: row.kind, title: row.title })
-      : classifySyncedWorkout(row.kind, row.activityIdentifier);
-    if (category) classified.push({ row, category, startedMs: row.started?.getTime() ?? null });
-  }
   function count(day: string, activeKcal: number | null) {
     const key = day.slice(0, 7);
     const month = months.get(key) ?? { days: new Set<string>(), total: 0, kcal: 0, measured: 0 };
@@ -115,12 +102,19 @@ export function monthlyTraining(rows: HistoricalWorkout[]) {
     }
     months.set(key, month);
   }
-  const synced = classified.filter(item => !item.row.manual);
-  const matches = matchWorkouts(synced, classified.filter(item => item.row.manual));
-  const used = new Set(matches.values());
-  for (const item of synced) count(matches.get(item)?.row.day ?? item.row.day, item.row.activeKcal);
-  for (const item of classified) {
-    if (item.row.manual && !used.has(item)) count(item.row.day, item.row.activeKcal);
+  const synced = rows.filter(row => !row.manual);
+  const watch = new Map(synced.map(row => [row.id, row]));
+  const linked = new Set<HistoricalWorkout>();
+  for (const row of rows) {
+    if (!row.manual) continue;
+    const pair = row.linkedId ? watch.get(row.linkedId) : undefined;
+    if (pair) linked.add(pair);
+    const category = classifyManualWorkout({ sessionType: row.kind, title: row.title })
+      ?? (pair ? classifySyncedWorkout(pair.kind, pair.activityIdentifier) : null);
+    if (category) count(row.day, pair?.activeKcal ?? row.activeKcal);
+  }
+  for (const row of synced) {
+    if (!linked.has(row) && classifySyncedWorkout(row.kind, row.activityIdentifier)) count(row.day, row.activeKcal);
   }
   return Array.from(months, ([month, data]) => ({
     month, days: data.days.size, total: data.total, activeKcal: data.measured ? data.kcal : null, measuredWorkouts: data.measured,
@@ -184,25 +178,25 @@ export class HealthReadModel {
         return { ranges: result.recordset };
       }
       if (kind === 'training') {
-        const result = await healthSqlQuery<HistoricalWorkout>(request, `SELECT manual, CONVERT(char(10),day,126) AS day, started, kind, activityIdentifier, title, activeKcal
+        const result = await healthSqlQuery<HistoricalWorkout>(request, `SELECT manual, CONVERT(char(10),day,126) AS day, kind, activityIdentifier, title, activeKcal, row_id AS id, linkedId
           FROM (
             SELECT CAST(0 AS bit) AS manual, workout_date AS day,
-                   CONVERT(datetime2, SWITCHOFFSET(TRY_CONVERT(datetimeoffset,start_at), '+00:00')) AS started,
                    workout_type AS kind, activity_identifier AS activityIdentifier, CAST(NULL AS nvarchar(80)) AS title, id AS row_id,
                    CASE LOWER(active_energy_unit)
                      WHEN 'kcal' THEN active_energy_value WHEN 'kilocalories' THEN active_energy_value
                      WHEN 'kj' THEN active_energy_value / 4.184 WHEN 'j' THEN active_energy_value / 4184.0
-                   END AS activeKcal
+                   END AS activeKcal, CAST(NULL AS nvarchar(256)) AS linkedId
               FROM daily.health_workouts WHERE owner_object_id=@owner
             UNION ALL
-            SELECT CAST(1 AS bit), CONVERT(date,w.gym_day), w.started_at,
+            SELECT CAST(1 AS bit), CONVERT(date,w.gym_day),
                    CASE
                      WHEN EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id AND mg.muscle_group <> 'Cardio') THEN 'strength'
                      WHEN EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id AND mg.muscle_group = 'Cardio') THEN 'cardio'
                      ELSE w.session_type
                    END,
                    CAST(NULL AS nvarchar(256)), w.title,
-                   CONVERT(nvarchar(36),w.id), NULL
+                   CONVERT(nvarchar(36),w.id), NULL,
+                   (SELECT l.apple_workout_id FROM daily.workout_links l WHERE l.workout_id=w.id AND l.owner_object_id=w.owner_object_id)
               FROM daily.workout_entries w WHERE w.owner_object_id=@owner AND w.deleted_at IS NULL
           ) workouts WHERE day<=CONVERT(date,SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Romance Standard Time')
           ORDER BY day,row_id;`, bounded);

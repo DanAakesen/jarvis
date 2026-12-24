@@ -26,7 +26,8 @@ SELECT id, workout_type, activity_identifier, CONVERT(char(10), workout_date, 23
     duration_seconds, active_energy_value, active_energy_unit
   FROM daily.health_workouts WHERE owner_object_id=@owner AND workout_date BETWEEN @wideFrom AND @wideTo;
 SELECT w.id, w.session_type, w.title, w.started_at, w.gym_day AS day, w.duration_minutes,
-    (SELECT STRING_AGG(mg.muscle_group, ',') FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id=w.id) AS muscle_groups_csv
+    (SELECT STRING_AGG(mg.muscle_group, ',') FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id=w.id) AS muscle_groups_csv,
+    (SELECT l.apple_workout_id FROM daily.workout_links l WHERE l.workout_id=w.id AND l.owner_object_id=w.owner_object_id) AS apple_workout_id
   FROM daily.workout_entries w
   WHERE w.owner_object_id=@owner AND w.deleted_at IS NULL
     AND w.gym_day BETWEEN CONVERT(char(10), @wideFrom, 23) AND CONVERT(char(10), @wideTo, 23);

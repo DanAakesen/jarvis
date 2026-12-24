@@ -207,10 +207,10 @@ describe('Chat totals match the Health pages', () => {
       workout('w-walk', '2026-11-17', 'walking', '52'),
       workout('w-run', '2026-11-22', 'running', '37'),
     ],
-    // The first log is the Monday watch workout again, so it must count once.
+    // The first log is linked to the Monday watch workout, so it must count once.
     entries: ['2026-11-16T06:30:00Z', '2026-11-18T17:00:00Z'].map(started_at => ({ id: `logged-${started_at.slice(8, 10)}`,
       session_type: 'chest_triceps_core', title: null, started_at, day: started_at.slice(0, 10), duration_minutes: 60,
-      muscle_groups_csv: 'chest' })),
+      muscle_groups_csv: 'chest', apple_workout_id: started_at.startsWith('2026-11-16') ? 'w-gym' : null })),
   };
   const summary = (today: string, progress: unknown, abort = signal(), stored = training) => {
     const health = {

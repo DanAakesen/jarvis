@@ -85,7 +85,7 @@ iPhone and Windows share the owner Appearance profile: display mode, orb/icon, a
 
 ### Workouts
 
-Show workouts and lifts without double-counting or treating missing values as zero. Gym sessions and runs count toward the training target; walks count toward workouts and steps. Show workout-only kcal and measured session heart rate in Training. Keep editable lift history and best weight and reps per exercise. A lift logged from Home must be visible in the app, Chat and Voice; both channels report the same entry and can correct it.
+Show workouts and lifts without double-counting or treating missing values as zero. A logged gym session and its Apple Watch workout count once when Dan links them: the Watch gives duration and energy, the session keeps its sets and muscle groups, and the link can be changed or removed. Jarvis never links the two on its own, and nearby times alone never merge them. Gym sessions and runs count toward the training target; walks count toward workouts and steps. Show workout-only kcal and measured session heart rate in Training. Keep editable lift history and best weight and reps per exercise. A lift logged from Home must be visible in the app, Chat and Voice; both channels report the same entry and can correct it.
 
 ### Nutrition
 

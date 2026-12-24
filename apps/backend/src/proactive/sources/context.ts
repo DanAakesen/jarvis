@@ -41,7 +41,24 @@ function fact(source: SourceId, identity: string, value: unknown, at: string, pe
     ...(personal ? { taskScope: 'personal' as const } : {}) };
 }
 
-const workoutMatchWindowMs = 2 * 3_600_000;
+/** Join Watch and logged rows only by the owner's explicit link, so a linked pair is one session. */
+function joinWorkouts(workouts: Row[], manual: Row[]) {
+  const watch = new Map(workouts.map(row => [String(row.id), row]));
+  const linked = new Set<string>();
+  const logged = manual.map(row => {
+    const pair = typeof row.appleWorkoutId === 'string' ? watch.get(row.appleWorkoutId) : undefined;
+    if (pair) linked.add(String(pair.id));
+    const kind = classifyManualWorkout({
+      sessionType: row.sessionType,
+      muscleGroups: Array.isArray(row.muscleGroups) ? row.muscleGroups : undefined,
+      title: row.title,
+    }) ?? (pair ? classifySyncedWorkout(pair.workout_type, pair.activity_identifier) : null);
+    return { row, kind, appleWorkoutId: pair?.id };
+  });
+  const recorded = [...watch].filter(([id]) => !linked.has(id))
+    .map(([, row]) => ({ row, kind: classifySyncedWorkout(row.workout_type, row.activity_identifier) }));
+  return { recorded, logged };
+}
 
 /** Filter today's recorded and manual rows to counted gym sessions and runs for proactive workout facts. */
 export function todayCountedWorkouts(today: string, workouts: Row[], manual: Row[]) {
@@ -49,56 +66,29 @@ export function todayCountedWorkouts(today: string, workouts: Row[], manual: Row
     const valueAt = stamp(value);
     return valueAt !== null && dayKey(new Date(valueAt)) === today;
   };
-  const recordedWorkouts = [...new Map(workouts.map(row => [String(row.id), row])).values()]
-    .filter(row => onToday(row.start_at) && classifySyncedWorkout(row.workout_type, row.activity_identifier) !== null)
-    .map(row => ({
+  const { recorded, logged } = joinWorkouts(workouts, manual);
+  const recordedWorkouts = recorded
+    .filter(({ row, kind }) => onToday(row.start_at) && kind !== null)
+    .map(({ row }) => ({
       id: row.id, type: row.workout_type ?? row.activity_identifier, start: row.start_at,
     }));
-  const manualWorkouts = manual
-    .filter(row => onToday(row.startedAt) && classifyManualWorkout({
-      sessionType: row.sessionType,
-      muscleGroups: Array.isArray(row.muscleGroups) ? row.muscleGroups : undefined,
-      title: row.title,
-    }) !== null)
-    .map(row => ({
-      id: row.id, type: row.sessionType, start: row.startedAt,
+  const manualWorkouts = logged
+    .filter(({ row, kind }) => onToday(row.startedAt) && kind !== null)
+    .map(({ row, appleWorkoutId }) => ({
+      id: row.id, type: row.sessionType, start: row.startedAt, ...(appleWorkoutId ? { appleWorkoutId } : {}),
     }));
   return { recordedWorkouts, manualWorkouts };
 }
 
-/** Keep distinct HealthKit IDs; reconcile manual gym/run sessions using the app's two-hour match. */
+/** Count distinct HealthKit IDs and logged sessions; a linked pair counts once. */
 export function trainingProgress(now: Date, targets: StoredTrainingTargets, workouts: Row[], manual: Row[], steps: Row[], complete: boolean) {
   const { today, weekStart } = contextWindow(now);
-  const entries = [...new Map(workouts.map(row => [String(row.id), row])).values()]
-    .flatMap(row => {
-      const start = stamp(row.start_at);
-      const kind = classifySyncedWorkout(row.workout_type, row.activity_identifier);
-      return start && kind ? [{ start, ms: Date.parse(start), kind }] : [];
-    });
-  const manualEntries = manual.flatMap(row => {
-    const start = stamp(row.startedAt);
-    const kind = classifyManualWorkout({
-      sessionType: row.sessionType,
-      muscleGroups: Array.isArray(row.muscleGroups) ? row.muscleGroups : undefined,
-      title: row.title,
-    });
-    return start && kind ? [{ start, ms: Date.parse(start), kind }] : [];
-  });
-  const usedManual = new Set<(typeof manualEntries)[number]>();
-  for (const entry of entries) {
-    let nearest: (typeof manualEntries)[number] | undefined;
-    let distance = Number.POSITIVE_INFINITY;
-    for (const candidate of manualEntries) {
-      const delta = Math.abs(candidate.ms - entry.ms);
-      if (!usedManual.has(candidate) && candidate.kind === entry.kind && delta < workoutMatchWindowMs && delta < distance) {
-        nearest = candidate;
-        distance = delta;
-      }
-    }
-    if (nearest) usedManual.add(nearest);
-  }
-  const manualOnly = manualEntries.filter(candidate => !usedManual.has(candidate));
-  const current = [...entries, ...manualOnly].filter(row => dayKey(new Date(row.start)) >= weekStart && row.ms <= now.getTime());
+  const { recorded, logged } = joinWorkouts(workouts, manual);
+  const entries = [
+    ...recorded.map(({ row, kind }) => ({ start: stamp(row.start_at), kind })),
+    ...logged.map(({ row, kind }) => ({ start: stamp(row.startedAt), kind })),
+  ].flatMap(({ start, kind }) => start && kind ? [{ start, ms: Date.parse(start), kind }] : []);
+  const current = entries.filter(row => dayKey(new Date(row.start)) >= weekStart && row.ms <= now.getTime());
   const latestSteps = steps.find(row => date(row.metric_date) === today && number(row.value) !== null);
   const progress = (actual: number | null, target: number | null) => ({ actual, target,
     percent: actual !== null && target !== null && target > 0 ? Math.round(actual / target * 1000) / 10 : null,

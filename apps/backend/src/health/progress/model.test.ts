@@ -172,7 +172,7 @@ describe('training', () => {
       workout('apple-previous', '2026-05-05', '10:00', 'traditional_strength_training', 250),
     ],
     entries: [
-      entry('JARVIS-LINKED', '2026-05-11', '10:40', 'Chest,Triceps'),
+      entry('JARVIS-LINKED', '2026-05-11', '10:40', 'Chest,Triceps', { apple_workout_id: 'apple-strength' }),
       entry('jarvis-alone', '2026-05-12', '18:00', 'Back'),
     ],
     lifts: [
@@ -185,7 +185,7 @@ describe('training', () => {
   };
   const progress = build(rows);
 
-  it('counts a session seen by both sources once and leaves unsupported matches apart', () => {
+  it('counts a linked pair once and keeps unlinked records apart', () => {
     const { current, previous } = progress.training;
     expect(current.sessions.map(session => [session.source, session.category, session.appleWorkoutId, session.jarvisWorkoutId])).toEqual([
       ['both', 'gym', 'apple-strength', 'jarvis-linked'],
@@ -196,6 +196,22 @@ describe('training', () => {
     expect(current).toMatchObject({ gymSessions: 2, runs: 1, otherSessions: 1, workoutKcal: 390 });
     expect(previous).toEqual({ gymSessions: 1, runs: 0, otherSessions: 0, workoutKcal: 250 });
     expect(progress.days.every(day => day.activeKcal === null)).toBe(true);
+  });
+
+  it('never merges by time, and applies a link whatever the Watch activity is', () => {
+    const workouts = [
+      workout('watch-strength', '2026-05-11', '10:00', 'traditional_strength_training', 300),
+      workout('watch-hiit', '2026-05-12', '10:00', 'high_intensity_interval_training', 250),
+    ];
+    const training = build({ workouts, entries: [
+      entry('same-time', '2026-05-11', '10:00', 'Chest'),
+      entry('hiit-log', '2026-05-12', '10:05', 'Back', { apple_workout_id: 'watch-hiit' }),
+      entry('not-synced', '2026-05-13', '10:00', 'Back', { apple_workout_id: 'watch-missing' }),
+    ] }).training.current;
+    expect(training.sessions.map(session => [session.source, session.category, session.activeKcal])).toEqual([
+      ['apple_health', 'gym', 300], ['jarvis', 'gym', null], ['both', 'gym', 250], ['jarvis', 'gym', null],
+    ]);
+    expect(training).toMatchObject({ gymSessions: 4, otherSessions: 0, workoutKcal: 550 });
   });
 
   it('shows only logged muscle groups and lifts', () => {
