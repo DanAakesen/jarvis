@@ -6,6 +6,7 @@ import {
   WINDOWS_APP_DECISION_STATE_KEY,
   WINDOWS_APP_OPAQUE_SELECTION_REF,
   WINDOWS_APP_V2_ACTION_ENUM_TEXT,
+  PC_APP_WHOLE_REQUEST_NOTE,
   WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS,
   WINDOWS_DRAFT_TEXT_MAX_LENGTH,
   WINDOWS_NOTE_TITLE_MAX_LENGTH,
@@ -4123,6 +4124,18 @@ describe('windows-app-decision shared wire validation, client binding, visible-o
 
     // Idempotent when called repeatedly
     expect(alignWholeRequestQuestionForV2(aligned)).toEqual(aligned);
+  });
+
+  it.each([false, true])('drops the v2 app and browser exclusions when PC apps are offered (shared tab: %s)', (sharedTab) => {
+    const question = { type: 'noul', instructions: `Is this one command?${PC_APP_WHOLE_REQUEST_NOTE}` };
+    const state = { sharedTab, hasScrollState: false };
+
+    const aligned = alignWholeRequestQuestionForV2(question, state) as { instructions: string };
+
+    expect(aligned.instructions).toContain('memory, web search)');
+    expect(aligned.instructions.endsWith(PC_APP_WHOLE_REQUEST_NOTE)).toBe(true);
+    expect(aligned.instructions).not.toMatch(/another installed PC app|external browser such as Chrome/u);
+    expect(alignWholeRequestQuestionForV2(aligned, state)).toEqual(aligned);
   });
 
   it('rejects any non-whitespace past tok_47 when tokensTruncated across append, replace text/match, and note title, while allowing exact full spans and quote/tail/block payloads', () => {

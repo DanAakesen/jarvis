@@ -1493,7 +1493,6 @@ async function runPcOpen(
       if (!input.value.trim() || input.value.length > 128 || hasControlCharacters(input.value)) {
         throw new ToolRefusal('Provide an installed app name between 1 and 128 characters.');
       }
-      if (isEdgeAppName(input.value)) throw new ToolRefusal('Microsoft Edge cannot be launched; websites always open in Chrome.');
       command = { name: 'open_app', arguments: { app: input.value.trim() } };
       return handleAppOpen(await pc.execute(command, signal, logger));
     case 'folder': {
@@ -1634,12 +1633,6 @@ async function runCodexPrompt(
     result: `Typed the prompt into ${into} and pressed a control or key. Jarvis cannot verify that ` +
       `${windowId ? '' : 'it was Codex or that '}Codex received it; check Codex before sending it again.`,
   };
-}
-
-function isEdgeAppName(value: string): boolean {
-  return value.toLowerCase().replace(/[^a-z0-9]/gu, '') === 'edge' ||
-    value.toLowerCase().replace(/[^a-z0-9]/gu, '') === 'microsoftedge' ||
-    value.toLowerCase().replace(/[^a-z0-9]/gu, '') === 'msedge';
 }
 
 function handleAppOpen(result: Record<string, unknown>): Record<string, unknown> {

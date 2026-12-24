@@ -48,6 +48,7 @@ import { liveTypedReplyAloud } from './live-typed-input.js';
 import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFoundryService } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { registerVoiceSettingsRoutes, VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import { createArmModelCatalogueReader } from '../core/model-catalog.js';
 import { createLiveSpokenReplies, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
@@ -8554,6 +8555,150 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
       const everything = logs.join('\n');
       for (const secret of ['PRIVATE-OBSERVATION', 'PRIVATE-SPEECH', 'PRIVATE-WORDS', 'delegation-1', 'call-1', 'resp_1', sessionId]) expect(everything).not.toContain(secret);
+    });
+
+    // Whether the model stops when Dan talks over it, read from the provider's own transcript timeline. SIMULATED: every provider frame.
+    it('logs how long the model went on after Dan began talking over it, clipped to the overlap and whatever order fragments arrive in', async () => {
+      const logs: string[] = [];
+      const { service, device, sessionId } = await startTrialCall({ logs, shareCamera: true });
+      const stages = () => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"')).map(line => JSON.parse(line) as Record<string, unknown>);
+      const say = (side: 'input' | 'output', spans: readonly (readonly [number, number])[]) => {
+        for (const [start_ms, end_ms] of spans) service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta: 'PRIVATE', start_ms, end_ms });
+      };
+      // The model's stretches, delivered out of order. A break of 800 ms splits the first from the answer after it.
+      say('output', [[40_000, 41_000], [2_100, 4_000], [20_000, 23_000], [10_000, 11_000], [1_000, 2_000], [30_000, 33_000], [4_800, 6_000]]);
+      // His words arrive after the speech they overlapped, also out of order.
+      say('input', [
+        // 100 ms over the end of the model, then three seconds on his own.
+        [10_900, 14_000],
+        // Already talking when the model began, and carrying on: not an interruption.
+        [20_400, 21_000], [19_500, 20_200],
+        // Carried over, then a new interruption after a break.
+        [31_000, 31_500], [29_800, 30_200],
+        // Two fragments that overlap each other and run past the model's end.
+        [40_700, 41_500], [40_500, 40_900],
+        // A repeated fragment and one inside another count once.
+        [2_200, 2_400], [1_500, 1_900], [2_200, 2_400], [1_700, 1_900],
+        // He talks once the model has finished.
+        [7_000, 7_500],
+      ]);
+      // A delegation sent after those frames, on the same link, shows the host has read them.
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 42_000, delegation: { id: 'delegation-9', type: 'delegation', target: 'responses', response_id: 'resp_9' } });
+      await until(() => stages().some(row => row.stage === 'delegation'), 'the frames to be read');
+      expect(stages().filter(row => row.stage === 'overlap')).toEqual([]);
+
+      device.control('jarvis.live.hangup');
+      await until(() => stages().some(row => row.stage === 'overlap'), 'the overlap records');
+      const rows = stages().filter(row => row.stage === 'overlap');
+      expect(rows.map(({ epoch, sharing, ranOnMs, spokeMs }) => ({ epoch, sharing, ranOnMs, spokeMs }))).toEqual(
+        [[2_500, 600], [100, 100], [2_000, 500], [500, 500]].map(([ranOnMs, spokeMs]) => ({ epoch: 1, sharing: 'camera', ranOnMs, spokeMs })),
+      );
+      expect(logs.join('\n')).not.toContain('PRIVATE');
+    });
+
+    // A replaced session's link stays up until it confirms its close, and its timeline is not the new session's. SIMULATED: every provider frame.
+    it('keeps what a replaced session still sends out of the new session\'s diagnostics', async () => {
+      const logs: string[] = [];
+      const call = await startTrialCall({ logs });
+      const { service, device, sessionId } = call;
+      const rows = (stage: string) => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"'))
+        .map(line => JSON.parse(line) as Record<string, unknown>).filter(row => row.stage === stage);
+      const say = (session: string, side: 'input' | 'output', start_ms: number, end_ms: number) =>
+        service.emit(session, { type: `session.${side}_transcript.delta`, delta: 'PRIVATE', start_ms, end_ms });
+      const handoff = (session: string, id: string) =>
+        service.emit(session, { type: 'session.delegation.created', offset_ms: 20_000, delegation: { id, type: 'delegation', target: 'responses', response_id: `resp_${id}` } });
+      say(sessionId, 'output', 1_000, 3_000);
+      say(sessionId, 'input', 2_500, 2_900);
+      handoff(sessionId, 'delegation-1');
+      await until(() => rows('delegation').length === 1, 'the first session\'s frames');
+      await offerAgain(call);
+      const second = service.sessionIds()[1]!;
+
+      // Late from the replaced session: an overlap of its own, and speech that would stretch or hide the new session's.
+      say(sessionId, 'output', 1_000, 6_000);
+      say(sessionId, 'input', 2_000, 2_500);
+      say(sessionId, 'output', 12_200, 15_000);
+      say(sessionId, 'input', 9_800, 10_900);
+      handoff(sessionId, 'delegation-2');
+      await quiet(200);
+      say(second, 'output', 10_000, 12_000);
+      say(second, 'input', 11_000, 11_300);
+      handoff(second, 'delegation-3');
+      await until(() => rows('delegation').some(row => row.epoch === 2), 'the second session\'s frames');
+
+      device.control('jarvis.live.hangup');
+      await until(() => rows('overlap').some(row => row.epoch === 2), 'the overlap records');
+      expect(rows('overlap').map(({ epoch, ranOnMs, spokeMs }) => ({ epoch, ranOnMs, spokeMs }))).toEqual([
+        { epoch: 1, ranOnMs: 500, spokeMs: 400 },
+        { epoch: 2, ranOnMs: 1_000, spokeMs: 300 },
+      ]);
+      expect(rows('delegation').map(row => row.epoch)).toEqual([1, 2]);
+      expect(logs.join('\n')).not.toContain('PRIVATE');
+    });
+
+    // SIMULATED provider frames: whether Azure reflects input audio or delivers words this late is what these rows are to find out.
+    it('logs how much reflected input audio a delegation follows, and words that arrive after PI was asked, never the audio or words', async () => {
+      const logs: string[] = [];
+      const { service, provider, sessionId } = await startTrialCall({ logs });
+      const stages = (stage: string) => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"'))
+        .map(line => JSON.parse(line) as Record<string, unknown>).filter(row => row.stage === stage);
+      const input = (delta: string, start_ms: number) => service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 200 });
+      const audio = Buffer.alloc(100 * 48, 7).toString('base64');
+
+      service.emit(sessionId, { type: 'session.input_audio.append', audio });
+      service.emit(sessionId, { type: 'session.input_audio.append', audio });
+      input('PRIVATE-ASK', 100);
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 1_000, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+      await until(() => provider.runs.length === 1, 'PI asked');
+      input('PRIVATE-NEXT', 1_200);
+      input('PRIVATE-LATE', 400);
+      input('PRIVATE-LATER', 700);
+      await until(() => stages('late_input').length > 0, 'the late words to be seen');
+      provider.runs[0]!.finish('Done.');
+      await quiet(200);
+
+      expect(stages('delegation')).toEqual([expect.objectContaining({ offsetMs: 1_000, inputAudioMs: 200 })]);
+      expect(stages('late_input')).toEqual([expect.objectContaining({ behindMs: 600 })]);
+      const everything = logs.join('\n');
+      for (const secret of ['PRIVATE-', audio.slice(0, 32)]) expect(everything).not.toContain(secret);
+    });
+
+    it('holds a bounded number of delegations for late words, writes a bounded number of rows and forgets them with the session', () => {
+      const rows: Record<string, unknown>[] = [];
+      const diagnostics = createLiveShareDiagnostics({ log: { info: fields => rows.push(fields) }, now: () => 0, sharing: () => false });
+      const send = (event: Record<string, unknown>) => diagnostics.provider(event, 1);
+      const delegate = (n: number) => send({ type: 'session.delegation.created', offset_ms: n * 1_000, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses' } });
+      const ask = (n: number) => send({ type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{}' } } });
+      const late = () => send({ type: 'session.input_transcript.delta', delta: 'PRIVATE', start_ms: 1, end_ms: 2 });
+      const lateRows = () => rows.filter(row => row.stage === 'late_input').length;
+      const ready = () => diagnostics.lifecycle({ kind: 'ready', epoch: 1 } as LiveLifecycleEvent);
+
+      ready();
+      for (let n = 1; n <= 33; n += 1) delegate(n);
+      ask(1);
+      late();
+      expect(lateRows()).toBe(0);
+      ask(2);
+      late();
+      late();
+      expect(lateRows()).toBe(1);
+      // The offset was used up, so a second call of the same delegation starts nothing.
+      ask(2);
+      late();
+      expect(lateRows()).toBe(1);
+
+      for (let n = 34; n <= 100; n += 1) { delegate(n); ask(n); late(); }
+      expect(lateRows()).toBe(50);
+
+      ready();
+      delegate(1);
+      diagnostics.lifecycle({ kind: 'ended', epoch: 1 } as LiveLifecycleEvent);
+      ready();
+      ask(1);
+      late();
+      expect(lateRows()).toBe(50);
     });
   });
 

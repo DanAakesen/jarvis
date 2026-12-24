@@ -43,11 +43,15 @@ import {
 } from './attachment-files.js';
 import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import {
+  fastPathAnswerNote,
+  mayOpenWindowsApp,
   rememberFastPathAnswer,
+  runWindowsChatAppOpen,
   takeFastPathAnswer,
   tryStopActiveWindowsContinuousScroll,
   scrollMotionAtCue,
   type ActiveScrollStopOutcome,
+  type ReflexActionResult,
 } from './reflex.js';
 import type { StopMotion } from './work-context.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
@@ -992,9 +996,9 @@ return {
           ? { code: 'stopped', error: failureCopy.stopped.chat }
           : { error: piRequested ? cutOffCopy() : failureCopy.cut_off.chat });
         try {
-          // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
+          // Chat goes to PI with no blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
-          // The one exception is the targeted stop: a continuous scroll outlives the turn that started it, so a plain new
+          // Two targeted checks run first. A continuous scroll outlives the turn that started it, so a plain new
           // message while the shared tab is scrolling gets the same Decision-only check as /steer before PI starts.
           const scrollStop = piRequested && turnWindowsOrigin && app.reflexClassifier && attachmentContext.length === 0 &&
               !visualContext && !homeBriefing && !selection
@@ -1006,21 +1010,36 @@ return {
             recordChatScrollStop(request, scrollStop, { sessionId, revision: userMessage.id, chainId: userMessage.id });
           }
           const stopAnswered = scrollStop?.wholeRequest === true;
+          // The other one: a short message from a computer that can open apps may be just that, and PI takes seconds to do it.
+          let contextRead: Promise<string | undefined> | undefined;
+          let appOpen: ReflexActionResult | null = null;
+          if (!scrollStop && piRequested && turnWindowsOrigin && app.reflexClassifier && !session.runtimeTest &&
+              attachmentContext.length === 0 && !visualContext && !homeBriefing && !selection &&
+              request.body.sharedScreenContext === undefined && mayOpenWindowsApp(request, turnWindowsOrigin, text)) {
+            // Read beside the check, so a message that goes on to PI does not wait for both in turn.
+            contextRead = app.proactiveConversationContext?.read(request.principal!.objectId);
+            void contextRead?.catch(() => {});
+            appOpen = await runWindowsChatAppOpen(request, app.reflexClassifier, text, userMessage.id, turnWindowsOrigin,
+              controller.signal, (phase, startedAt) => logChatLatency(request, phase, startedAt));
+          }
+          const appReply = appOpen?.reply;
+          const answered = stopAnswered || appReply !== undefined;
           // A turn a targeted fast path (such as active continuous-scroll stop on /steer) answered without PI is reported once now.
-          const earlierAnswer = piRequested && !stopAnswered
+          const earlierAnswer = piRequested && !answered
             ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
           // Offline trial: facts other conversation sessions established, for the first round only.
-          const otherSessionWork = piRequested && !stopAnswered && moduleOptions.crossSessionWorkContext === true
+          const otherSessionWork = piRequested && !answered && moduleOptions.crossSessionWorkContext === true
             ? app.workContext?.noteFor(request.principal!.objectId, sessionId,
               workspaceSessionId => app.workspaceCommands?.windowsBrowserSessionLive(request.principal!.objectId, workspaceSessionId) === true)
             : undefined;
           let turnMessageId = userMessage.id;
           let turnMotion = motionAtAcceptance;
           let turnText = text;
-          let turnFastPathNote: string | undefined = stopAnswered ? undefined
-            : [earlierAnswer, otherSessionWork, scrollStop?.note].filter(Boolean).join('\n') || undefined;
-          let turnFastPathReply: string | undefined = stopAnswered ? scrollStop.reply : undefined;
-          let turnFastPathAnswer: string | undefined = stopAnswered ? scrollStop.note : undefined;
+          let turnFastPathNote: string | undefined = answered ? undefined
+            : [earlierAnswer, otherSessionWork, scrollStop?.note, appOpen?.note].filter(Boolean).join('\n') || undefined;
+          let turnFastPathReply: string | undefined = stopAnswered ? scrollStop.reply : appReply;
+          let turnFastPathAnswer: string | undefined = stopAnswered ? scrollStop.note
+            : appOpen ? fastPathAnswerNote(appOpen) : undefined;
           let isSteering = false;
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
@@ -1075,7 +1094,8 @@ return {
               } else {
                 let proactiveContext: string | undefined;
                 if (!session.runtimeTest && app.proactiveConversationContext) {
-                  const readPromise = app.proactiveConversationContext.read(request.principal!.objectId);
+                  const readPromise = contextRead ?? app.proactiveConversationContext.read(request.principal!.objectId);
+                  contextRead = undefined;
                   try {
                     if (signal.aborted) {
                       void readPromise.catch(() => {});
@@ -1403,7 +1423,10 @@ return {
               turnText = nextFollowUp.message.text;
               turnFastPathReply = nextFollowUp.fastPathReply;
               turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
-              turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
+              // A follow-up sent while a fast path was answering goes to PI, which has to be told what that answer did.
+              turnFastPathNote = nextFollowUp.fastPathReply !== undefined ? undefined
+                : [piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined,
+                  nextFollowUp.fastPathNote].filter(Boolean).join('\n') || undefined;
               isSteering = true;
               activeTurn.roundController = null;
               continue;
