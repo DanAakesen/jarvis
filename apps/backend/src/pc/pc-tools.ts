@@ -29,6 +29,7 @@ import {
 } from '../core/keyboard-actions.js';
 import {
   checkPcActGoal,
+  hasQuotedText,
   isObservedApplication,
   runPcAct,
   UnconfirmedInput,
@@ -72,6 +73,8 @@ const unprovenDocumentNote = 'No new empty document could be confirmed, so nothi
 const noNewDocument = 'No new empty document was made, so nothing was typed. Tell Dan, and do not type it into another window of that app.';
 const onlyNewDocument = 'This request writes only into the new empty document it made, so nothing was clicked or typed here. Tell Dan.';
 const unwrittenDocument = 'Jarvis could not write into the new empty document, so nothing was typed and it will not try again for this request. Tell Dan, and do not type it into another window of that app.';
+const correctableDocument = (reason: string): string =>
+  `Nothing was typed into the new empty document. ${reason.slice(0, 250)} Call pc_act once more now, with all of the text in one quoted value for the text editor. Do not open anything first.`;
 // What to say of more text for a new document that has, or may have, its one write.
 const writtenDocument = {
   entered: 'The first text is already in the new document and no extra text was added. Jarvis cannot add to it. Tell Dan, and do not type it into another window or document.',
@@ -569,6 +572,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
   type TurnDocument = {
     app: string; made?: Promise<Record<string, unknown>>; failed?: true; written?: true; inherited?: true;
     text?: PcWritten['text'];
+    // The target to go back to for the one corrected call after a stop that sent nothing, and that it was offered.
+    correct?: TurnTarget; corrected?: true;
   };
   const noDocument = (app: string, documents: readonly TurnDocument[]): string => {
     const wrote = pcTurn.getStore()?.wrote;
@@ -1038,6 +1043,15 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const use = holdUse();
           inheritDocument();
           await followOpen(use, signal);
+          const turnId = currentConfirmationTurn();
+          const documents = turnId ? turnDocuments.get(turnId) ?? [] : [];
+          // Only while the turn still holds nothing because of that stop: a window opened since keeps its own target.
+          const retried = documents.find((entry) => entry.correct && lackedApp(targets.get()) === entry.app);
+          if (retried) {
+            targets.set(retried.correct!);
+            delete retried.correct;
+            delete retried.failed;
+          }
           const target = targets.get();
           const unnamed = target !== undefined && 'unnamed' in target;
           // An app that names windows shows it in this read, before anything is typed.
@@ -1045,8 +1059,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log);
           }
           const lacked = lackedApp(target);
-          const turnId = currentConfirmationTurn();
-          const documents = turnId ? turnDocuments.get(turnId) ?? [] : [];
           if (target && ('unconfirmed' in target || (unnamed && pc.namesWindows())))
             throw new ToolRefusal(lacked ? noDocument(lacked, documents) : unconfirmedOpen);
           const settings = request.server.settingsStore
@@ -1069,6 +1081,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
           // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
           let observed = false;
+          let decided = false;
+          let inputAsked = false;
           let switched: ToolRefusal | undefined;
           // Holds the rest of this request, and a hand-off back to Voice, to what this run worked in.
           const keepTarget = (document: PcDocument | undefined): void => {
@@ -1127,6 +1141,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             windowTitle: (commandSignal) => guarded.windowTitle!(commandSignal),
             browserContext: (commandSignal) => guarded.browserContext!(commandSignal),
             act: async (action, commandSignal) => {
+              inputAsked = true;
               if (!inBlankDocument || (action.action !== 'type' && action.action !== 'type_focused'))
                 return guarded.act(action, commandSignal);
               try {
@@ -1153,6 +1168,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               }
             },
             actPoint: async (action, commandSignal) => {
+              inputAsked = true;
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
               return guarded.sendInput(
               action.action === 'click'
@@ -1182,6 +1198,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const planner: PcActPlanner = {
             decide: async (choice, commandSignal) => {
               const decision = await options.pcActPlanner!.decide(choice, commandSignal);
+              decided = true;
+              // Nothing has been written, so a quoted text cannot already be there.
+              if (writing && !writing.text && !guarded.sent() && decision && !isJevFailure(decision) &&
+                  decision.operation === 'done' && hasQuotedText(choice.goal))
+                throw new ToolRefusal('The decision provider reported the text as written before anything was typed.');
               if (decision && !isJevFailure(decision) &&
                   !['scroll_up', 'scroll_down', 'wait'].includes(decision.operation) &&
                   !(decision.operation === 'done' && guarded.sent())) {
@@ -1222,9 +1243,17 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             const nothingSent = !guarded.sent() &&
               (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown));
             if (writing && writing.text !== 'entered' && !guarded.sent()) {
+              // Only a stop of the decision itself; a write the PC was asked for is never offered again.
+              const correctable = decided && !inputAsked && !switched && nothingSent && !signal.aborted &&
+                !writing.text && !writing.corrected && targets.get() === target;
+              if (correctable) {
+                writing.correct = target!;
+                writing.corrected = true;
+              }
               writing.failed = true;
               holdLacking(writing.app);
               noteActed();
+              if (correctable) throw new ToolRefusal(correctableDocument((error as Error).message));
               if (nothingSent && !signal.aborted) throw new ToolRefusal(unwrittenDocument);
               throw error;
             }

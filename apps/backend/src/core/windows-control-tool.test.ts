@@ -2525,6 +2525,82 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
     });
 
+    const stops: Array<[string, Record<string, string>]> = [
+      ['declines', { operation: 'blocked' }],
+      ['picks no control', { operation: 'type', target: 'none', text_value: 'value_0' }],
+      ['calls it done before writing', { operation: 'done' }],
+    ];
+    const twoLines = 'Fyrtårn\nHavbrise';
+    const twoLineGoal = `Type ${JSON.stringify(twoLines)} into the text editor`;
+
+    it.each(stops)('keeps the new empty document for one corrected call when Jev first %s', async (_case, stop) => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([stop, typeIntoEditor, { operation: 'done' }]),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          for (let attempt = 0; attempt < 2; attempt += 1)
+            results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([
+        { outcome: 'refused', result: { refused: expect.stringMatching(/Nothing was typed.*once more/u) } },
+        { outcome: 'ok' },
+      ]);
+      expect(h.pc.typed).toEqual([twoLines]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toHaveLength(1);
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app')).toHaveLength(1);
+    });
+
+    it.each(stops)('gives the new empty document up when Jev %s twice', async (_case, stop) => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([stop, stop, typeIntoEditor]),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          for (let attempt = 0; attempt < 3; attempt += 1)
+            results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'refused' }, { outcome: 'refused' }]);
+      expect(h.pc.typed).toEqual([]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toEqual([]);
+    });
+
+    it('does not carry the correction to another window of that app', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([{ operation: 'blocked' }, typeIntoEditor, typeIntoEditor]),
+        async *piStream(_input, { callTool }) {
+          const write = async () => results.push((await callTool('pc_act', { goal: twoLineGoal })).body);
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          await write();
+          await callTool('pc_open', { target: 'window', value: snapshotIdFor('window', 'notepad') });
+          await write();
+          yield 'Checked.';
+        },
+      });
+      await h.app.workspaceCommands.desktopPc.request('open_app', { app: 'Notepad' }, new AbortController().signal);
+      h.pc.commands.splice(0);
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'refused' }, { outcome: 'refused' }]);
+      expect(h.pc.typed).toEqual([]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toEqual([]);
+    });
+
     it.each([
       ['an ordinary window', false, typeIntoEditor, `Type "${taskLines}" into Notepad`],
       ['an ordinary window, escaped', false, typeIntoEditor, `Type ${JSON.stringify(taskLines)} into Notepad`],

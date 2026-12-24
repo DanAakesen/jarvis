@@ -268,6 +268,9 @@ function quotedValues(goal: string, multiline = false): string[] {
   return [...new Set(quoted.filter(value => value.length > 0 && !rejected(value)))].slice(0, 8);
 }
 
+/** Whether a new-document goal names text to write. */
+export const hasQuotedText = (goal: string): boolean => quotedValues(goal, true).length > 0;
+
 /** An input that left for the PC without a definite answer, so it may or may not have been applied. */
 export class UnconfirmedInput extends ToolFailure {
   constructor(message: string) {
