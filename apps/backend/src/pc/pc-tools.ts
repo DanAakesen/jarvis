@@ -14,6 +14,7 @@ import {
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { isJevFailure } from '../core/jev.js';
 import { currentConfirmationTurn } from '../core/owner-interactions.js';
+import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import {
   afterAppLaunches, isLaunchingApp, isSameApp, repeatedAppOpen, turnAppLaunches,
 } from '../core/app-launch.js';
@@ -29,10 +30,15 @@ import {
 } from '../core/keyboard-actions.js';
 import {
   checkPcActGoal,
+  describePcActStop,
+  hasQuotedText,
   isObservedApplication,
+  newDocumentWrite,
   runPcAct,
   UnconfirmedInput,
   type PcActBridge,
+  type PcActStepReached,
+  type PcActStop,
   type PcActOptions,
   type PcActPlanner,
   type PcActVisionModel,
@@ -46,6 +52,9 @@ const controlActions = new Set<PcCommand['name']>([
 ]);
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
+// The process name of the installed Jarvis app, as its snapshots report it.
+const jarvisApplication = 'jarvis';
+const jarvisInFront = 'Jarvis itself is the window in front, so nothing was clicked or typed in it. Switch to the window Dan means with pc_open target window first; if it is unclear which, ask him. Name Jarvis there only if he means Jarvis.';
 const captureNotFound = 'The foreground Windows window is unavailable.';
 const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
 const overtakenRequest = 'A later request has since used the PC, so nothing was clicked or typed for this one. If you know which window Dan meant, switch to it with pc_open target window first; otherwise tell him.';
@@ -343,6 +352,7 @@ export interface PcModuleOptions {
   readonly pcActPlanner?: PcActPlanner;
   readonly pcActVisionModel?: PcActVisionModel;
   readonly onPcActStep?: PcActOptions['onStep'];
+  readonly onPcActStop?: (stop: PcActStop) => void;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -432,6 +442,8 @@ export class PcDispatcher {
 
   /** Whether the connected desktop app has shown that it ties input to windows. */
   namesWindows(): boolean { return this.desktop?.namesWindows === true; }
+
+  servesDesktop(command: PcCommand['name']): boolean { return this.desktop?.serves(command) === true; }
 
   async execute(command: PcCommand, signal: AbortSignal, logger: PcTimingLogger): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
@@ -562,6 +574,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     },
   });
   const targets = createTurnTargets();
+  // Windows a request has already sent input to, so its own later runs do not pull them in front again.
+  const typedWindows = new Set<string>();
   // Window ids of the empty documents the PC made, with their app. Each is already a new tab and takes one write.
   const blankDocuments = new Map<string, string>();
   // One new document per app and turn: a repeat gets the same one, and an unknown outcome is never retried.
@@ -1059,8 +1073,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           const started = held?.document !== undefined &&
             !('tabId' in held.document && held.document.url === undefined);
           const openedApp = held && 'apps' in held && !held.carried ? held.apps?.[0] : undefined;
-          let guarded = guardedPcActBridge(pc, request.log, held, held?.carried ? carriedWindowMoved
-            : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved);
+          const heldMoved = held?.carried ? carriedWindowMoved
+            : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved;
+          let guarded = guardedPcActBridge(pc, request.log, held, heldMoved);
           // Also true for a follow-up carried back to that document, which may save it but never write to it.
           const ownDocument = held?.windowId !== undefined && blankDocuments.has(held.windowId);
           const inBlankDocument = ownDocument && !held!.carried;
@@ -1070,6 +1085,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
           let observed = false;
           let switched: ToolRefusal | undefined;
+          // How far the current step got, to say why a requested text was not written.
+          let step: PcActStepReached = {};
           // Holds the rest of this request, and a hand-off back to Voice, to what this run worked in.
           const keepTarget = (document: PcDocument | undefined): void => {
             const windowId = guarded.usedWindow();
@@ -1080,8 +1097,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               ...(target && 'apps' in target && target.windowId === windowId ? { apps: target.apps! } : {}),
             });
           };
-          const noteActed = (): void => {
+          const noteActed = (error?: unknown): void => {
             if (!switched && guarded.sent()) markActed();
+            const used = guarded.usedWindow();
+            // Unconfirmed input may have arrived too.
+            if (turnId && used && (guarded.sent() || error instanceof UnconfirmedInput)) {
+              typedWindows.add(`${turnId} ${used}`);
+              if (typedWindows.size > maxTurnTargets) typedWindows.delete(typedWindows.values().next().value!);
+            }
           };
           const recordKept = (): void => {
             const kept = heldWindow(targets.get());
@@ -1108,9 +1131,16 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           };
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
+              step = {};
               let snapshot;
               try {
-                snapshot = await guarded.observe(commandSignal);
+                snapshot = await guarded.observe(commandSignal).catch(async (error: unknown) => {
+                  // Only for a window this request named itself, on the run's first look, and never after input.
+                  if (observed || !held?.windowId || held.carried || typedWindows.has(`${turnId} ${held.windowId}`) ||
+                      !(error instanceof ToolRefusal && error.message === heldMoved) ||
+                      !await raiseFromJarvis(pc, held.windowId, commandSignal, request.log)) throw error;
+                  return guarded.observe(commandSignal);
+                });
               } catch (error) {
                 if (observed || !held?.carried || !(error instanceof ToolRefusal) ||
                     (error.message !== carriedWindowMoved && error.message !== documentMoved)) throw error;
@@ -1122,11 +1152,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               }
               observed = true;
               application = isRecord(snapshot) && typeof snapshot.application === 'string' ? snapshot.application : '';
+              // Jarvis is never taken just because it is in front.
+              if (application === jarvisApplication && (switched || !held?.windowId)) throw new ToolRefusal(jarvisInFront);
               return snapshot;
             },
             windowTitle: (commandSignal) => guarded.windowTitle!(commandSignal),
             browserContext: (commandSignal) => guarded.browserContext!(commandSignal),
             act: async (action, commandSignal) => {
+              step.input = true;
               if (!inBlankDocument || (action.action !== 'type' && action.action !== 'type_focused'))
                 return guarded.act(action, commandSignal);
               try {
@@ -1153,6 +1186,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               }
             },
             actPoint: async (action, commandSignal) => {
+              step.input = true;
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
               return guarded.sendInput(
               action.action === 'click'
@@ -1181,7 +1215,18 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           let stoppedIn: string | undefined;
           const planner: PcActPlanner = {
             decide: async (choice, commandSignal) => {
-              const decision = await options.pcActPlanner!.decide(choice, commandSignal);
+              step = { asked: choice };
+              const bound = writing && !writing.text && !guarded.sent() && choice.step === 1
+                ? newDocumentWrite(choice.goal,
+                  (await readAttachedOwnerMessage(request, commandSignal).catch(() => undefined))?.text,
+                  choice.snapshot)
+                : undefined;
+              const decision = bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
+              step.decision = decision;
+              // Nothing has been written, so a quoted text cannot already be there.
+              if (writing && !writing.text && !guarded.sent() && decision && !isJevFailure(decision) &&
+                  decision.operation === 'done' && hasQuotedText(choice.goal))
+                throw new ToolRefusal('The decision provider reported the text as written before anything was typed.');
               if (decision && !isJevFailure(decision) &&
                   !['scroll_up', 'scroll_down', 'wait'].includes(decision.operation) &&
                   !(decision.operation === 'done' && guarded.sent())) {
@@ -1207,6 +1252,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           };
           // A goal that cannot run is corrected and asked again; it is not the document's one write.
           if (inBlankDocument) checkPcActGoal(input, request, true);
+          const goal = isRecord(input) && typeof input.goal === 'string' ? input.goal : '';
+          const reportStop = (): void => {
+            if (!writing && !hasQuotedText(goal)) return;
+            options.onPcActStop?.(describePcActStop(step, {
+              goal, newDocument: inBlankDocument, cancelled: signal.aborted,
+              unconfirmed: writing?.text === 'unconfirmed', switched: Boolean(switched),
+            }));
+          };
           let acted;
           try {
             acted = await runPcAct(input, request, signal, bridge, {
@@ -1221,10 +1274,11 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           } catch (error) {
             const nothingSent = !guarded.sent() &&
               (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown));
+            if (writing ? writing.text !== 'entered' : !guarded.sent()) reportStop();
             if (writing && writing.text !== 'entered' && !guarded.sent()) {
               writing.failed = true;
               holdLacking(writing.app);
-              noteActed();
+              noteActed(error);
               if (nothingSent && !signal.aborted) throw new ToolRefusal(unwrittenDocument);
               throw error;
             }
@@ -1235,10 +1289,12 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               keepTarget(guarded.boundTab());
               recordKept();
             }
-            noteActed();
+            noteActed(error);
             throw error;
           }
           if (writing && acted.textEntered) writing.written = true;
+          // A run can end as finished without ever typing the text.
+          if (!acted.textEntered && (writing ? !writing.text : !guarded.sent())) reportStop();
           noteActed();
           if (switched) {
             recordKept();
@@ -1416,6 +1472,28 @@ async function readWindowsObservation(
       Buffer.from(result.png, 'base64').fill(0);
       result.png = '';
     }
+  }
+}
+
+/**
+ * Dan types in Jarvis, so its own window can be in front of the one his request named. That window is raised only from
+ * there; the caller's bound read is what proves it is in front.
+ */
+async function raiseFromJarvis(pc: PcDispatcher, windowId: string, signal: AbortSignal, logger: PcTimingLogger): Promise<boolean> {
+  if (!pc.namesWindows() || !pc.servesDesktop('focus_window')) return false;
+  try {
+    const front = await pc.execute({ name: 'active_window', arguments: {} }, signal, logger);
+    // The title alone proves nothing, and no other app's window is read.
+    if (!isWindowId(front.windowId) || typeof front.title !== 'string' || !/^Jarvis(?: |$)/u.test(front.title)) return false;
+    const shown = await pc.execute({ name: 'uia_snapshot', arguments: { windowId: front.windowId } }, signal, logger);
+    if (typeof shown.application !== 'string' || shown.application.toLowerCase() !== jarvisApplication) return false;
+    await pc.execute({ name: 'focus_window', arguments: { windowId } }, signal, logger);
+    return true;
+  } catch (error) {
+    // A closed window or a lost focus race leaves the caller's own refusal standing.
+    if (signal.aborted || !(error instanceof ToolFailure || error instanceof ToolRefusal && error.message === observationNotFound))
+      throw error;
+    return false;
   }
 }
 

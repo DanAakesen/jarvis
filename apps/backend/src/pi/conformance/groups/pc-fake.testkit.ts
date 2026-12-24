@@ -57,6 +57,7 @@ const installed: readonly DesktopApp[] = [
   { application: 'msedge', display: 'Microsoft Edge', title: 'New tab - Microsoft Edge', controls: [] },
   // A canvas app: UI Automation sees almost nothing, so pc_act falls back to the vision model to find controls.
   { application: 'mspaint', display: 'Paint', title: 'Untitled - Paint', controls: [['control', 'Canvas']] },
+  { application: 'jarvis', display: 'Jarvis', title: 'Jarvis', controls: [['edit', 'Message']] },
 ];
 
 const running = ['vscode', 'spotify', 'notepad', 'chrome'] as const;
@@ -143,6 +144,11 @@ export class FakePc {
     const close = this.close;
     this.close = undefined;
     close?.();
+  }
+
+  /** Dan clicks another window. */
+  switchTo(application: string): void {
+    this.bringToFront(this.app(application).application);
   }
 
   /** Brings the fake in line with the dependency tokens a case asks to fail. Called before every tool runs. */

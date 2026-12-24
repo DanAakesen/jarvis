@@ -1845,6 +1845,20 @@ describe('structured log export', () => {
     expect(JSON.parse(records[1]!)).not.toHaveProperty('reason');
     logger.info({ reason: 'billing' }, 'reflex.decision');
     expect(JSON.parse(records[2]!)).toHaveProperty('reason', 'billing');
+    const gates = {
+      reason: 'app_opens_selected', appIntent: '≥0.9', appIndependent: '0.8–0.9', appTogether: '0.5–0.8', appOnly: '<0.5',
+      appCount: 'missing', appsCounted: 2, appsNamed: 1, appsUnsure: 0, appsHeld: 1, appSteps: 2,
+    };
+    logger.info(gates, 'reflex.decision');
+    expect(JSON.parse(records[3]!)).toMatchObject(gates);
+    logger.info({ appTogether: 'band-secret', appCount: 0.93, appsNamed: 'name-secret', appsUnsure: 256 }, 'reflex.decision');
+    for (const field of ['appTogether', 'appCount', 'appsNamed', 'appsUnsure']) {
+      expect(JSON.parse(records[4]!)).not.toHaveProperty(field);
+    }
+    logger.info({ step: 2, state: 'blocked', ms: 12, app: 'app-secret' }, 'app.open_step');
+    expect(JSON.parse(records[5]!)).toMatchObject({ step: 2, state: 'blocked', ms: 12 });
+    logger.info({ step: 300, state: 'state-secret', ms: 600_001 }, 'app.open_step');
+    for (const field of ['step', 'state', 'ms']) expect(JSON.parse(records[6]!)).not.toHaveProperty(field);
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });
@@ -1872,6 +1886,26 @@ describe('structured log export', () => {
     expect(JSON.parse(records[1]!)).toMatchObject({ msg: 'pc_act.step' });
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
       message: 'pc_act.step', properties: { service: 'jarvis-backend', ...step },
+    }));
+    expect(records.join('')).not.toContain('secret');
+    expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
+  });
+  it('exports why a text was not written as codes and counts only', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const stop = {
+      reason: 'low_confidence', newDocument: true, quotedValues: 1, multiline: true,
+      action: 'type', confidence: 0.4, controls: 12,
+    };
+
+    logger.info({ ...stop, confidence: 0.4012, goal: 'goal-secret', text: 'typed-secret' }, 'pc_act.document_stop');
+    logger.info({ reason: 'reason-secret', action: 'action-secret', controls: 'count-secret' }, 'pc_act.document_stop');
+
+    expect(JSON.parse(records[0]!)).toMatchObject({ ...stop, msg: 'pc_act.document_stop' });
+    expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'pc_act.document_stop', properties: { service: 'jarvis-backend', ...stop },
     }));
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');

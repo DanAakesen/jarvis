@@ -4,7 +4,7 @@ import type { BriefingTurn } from '../home/briefing.js';
 import type { VisualContext } from '../core/visual-context.js';
 import {
   appOpensAction, fastPathAnswerNote, findAppOpens, mayOpenWindowsApp, rememberFastPathAnswer, startAppOpens,
-  startWindowsVoiceFastPath, takeFastPathAnswer, type ClassificationAppOpens, type ReflexTarget,
+  startWindowsVoiceFastPath, takeFastPathAnswer, writeLiteralAfterOpen, type ClassificationAppOpens, type ReflexTarget,
   type WindowsVoiceFastPathOptions,
 } from '../core/reflex.js';
 import { appLaunchProblem } from '../core/app-launch.js';
@@ -661,9 +661,16 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
             ownerRequest, appOpens.targets, request.messageId, windowsOrigin, signal,
           ))
         : undefined;
-      // Words that were only these opens are answered by their receipts; PI has nothing left to do.
-      if (appOpens?.complete && opening) {
-        const action = await appOpensAction(opening.launches);
+      // Words that were only these opens, or one open and words to type as they were said, are answered by their
+      // receipts; PI has nothing left to do.
+      const direct = !opening ? null
+        : appOpens!.complete ? await appOpensAction(opening.launches)
+          : appOpens!.literalWrite && windowsOrigin ? await pcTurnScope.run(pcTurn, () => writeLiteralAfterOpen(
+            ownerRequest, app.reflexClassifier!, request.text, request.messageId, windowsOrigin, opening.launches, signal,
+          ))
+            : null;
+      if (direct) {
+        const action = direct;
         settlePcTurn(action.outcome === 'ok');
         rememberFastPathAnswer(ownerId, 'voice', request.sessionId,
           [earlierAnswer, fastPathAnswerNote(action)].filter(Boolean).join('\n'));

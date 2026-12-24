@@ -159,8 +159,8 @@ const events = new Set([
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
-  'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
-  'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
+  'pc_act.step', 'pc_act.document_stop', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
+  'browser_do.fast_open', 'reflex.decision', 'app.open_step', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
   'voice.control_timing',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
@@ -277,9 +277,10 @@ const reflexReasons = new Set([
   'low_confidence', 'confirmation_required', 'no_target', 'unsafe_target', 'unauthorized',
   'audit_unavailable', 'invalid_arguments', 'execution_failed', 'refused', 'error',
   'already_executed', 'shared_context_required', 'billing', 'auth', 'rate_limited', 'timeout',
-  'invalid_answer', 'network_error', 'partial_request',
+  'invalid_answer', 'network_error', 'partial_request', 'app_opens_selected',
   ...windowsCommandTerminalStatuses,
 ]);
+const appGateBands = new Set(['missing', '<0.5', '0.5–0.8', '0.8–0.9', '≥0.9']);
 const visualPathReasons = new Set([
   'image_attached', 'image_request_accepted', 'image_context_limit',
   'image_accepted', 'image_rejected', 'image_timeout', 'image_unavailable',
@@ -1286,6 +1287,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       const value = input[key];
       if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
     }
+    for (const key of ['appIntent', 'appIndependent', 'appTogether', 'appOnly', 'appCount', 'appLiteral']) {
+      if (appGateBands.has(String(input[key]))) fields[key] = input[key];
+    }
+    for (const key of ['appsCounted', 'appsNamed', 'appsUnsure', 'appsHeld', 'appSteps']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 255) fields[key] = value;
+    }
     if (typeof input.tool === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(input.tool)) fields.tool = input.tool;
     if (typeof input.reason === 'string' &&
         (reflexReasons.has(input.reason) || /^http_[1-5]\d{2}$/u.test(input.reason))) {
@@ -1296,6 +1304,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.latencyMs === 'number' && Number.isFinite(input.latencyMs) &&
         input.latencyMs >= 0 && input.latencyMs <= 600_000) fields.latencyMs = input.latencyMs;
+  }
+  if (input.msg === 'app.open_step') {
+    if (typeof input.step === 'number' && Number.isInteger(input.step) && input.step >= 1 && input.step <= 255) {
+      fields.step = input.step;
+    }
+    if (['dispatched', 'opened', 'refused', 'unknown', 'blocked'].includes(String(input.state))) fields.state = input.state;
+    if (typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 && input.ms <= 600_000) fields.ms = input.ms;
   }
   for (const key of ['statusCode', 'responseTime', 'port']) {
     if (typeof input[key] === 'number' && Number.isFinite(input[key])) fields[key] = input[key];
@@ -1404,6 +1419,24 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+  }
+  if (input.msg === 'pc_act.document_stop') {
+    if (['cancelled', 'write_unconfirmed', 'window_changed', 'pc_refused', 'before_decision', 'decision_unavailable',
+      'low_confidence', 'declined', 'done_without_input', 'no_control', 'decision_rejected']
+      .includes(String(input.reason))) fields.reason = input.reason;
+    if (['click', 'type', 'type_focused', 'keys', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
+      .includes(String(input.action))) fields.action = input.action;
+    if (typeof input.confidence === 'number' && input.confidence >= 0 && input.confidence <= 1) {
+      fields.confidence = Math.round(input.confidence * 100) / 100;
+    }
+    for (const [key, max] of [['controls', 200], ['quotedValues', 8]] as const) {
+      if (Number.isSafeInteger(input[key]) && Number(input[key]) >= 0 && Number(input[key]) <= max) {
+        fields[key] = input[key];
+      }
+    }
+    for (const key of ['newDocument', 'multiline']) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
   }
   if (input.msg === 'browser_do.opened_unverified' || input.msg === 'browser_do.open_receipt') {
     if (input.msg === 'browser_do.opened_unverified' &&
