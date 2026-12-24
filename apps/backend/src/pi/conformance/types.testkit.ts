@@ -26,6 +26,8 @@ export interface ConformanceContext {
   readonly down: Set<string>;
   /** The turn registry the MCP door uses. Tools that prove the turn they run in (a PI activation, a brain wake) must be built with this one. */
   readonly registry?: PiTurnRegistry;
+  /** The fake iPhone uploads its map card through the real route, as the app does after acknowledging a lookup. */
+  shareMapCard?: (lookupId: string, sessionId: string) => Promise<unknown>;
 }
 
 /** One call through `call_tool`, with arguments that are valid for the schema the model sees. */

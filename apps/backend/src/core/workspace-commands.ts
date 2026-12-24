@@ -761,10 +761,11 @@ export class WorkspaceCommandBroker {
     }
   }
 
-  async appleMaps(ownerId: string, query: AppleMapsQuery, speakResult: boolean, signal: AbortSignal) {
+  // Never asks the phone to read the result out: the reply is the one voice, and the phone would play over it.
+  async appleMaps(ownerId: string, query: AppleMapsQuery, signal: AbortSignal) {
     const lookupId = randomUUID();
     const receipt = await this.dispatch(ownerId, {
-      ...query, operation: 'apple-maps', target: 'phone', commandId: lookupId, ...(speakResult ? { speakResult } : {}),
+      ...query, operation: 'apple-maps', target: 'phone', commandId: lookupId,
     }, signal);
     if (!receipt) throw new ToolFailure('Apple Maps did not acknowledge the lookup.');
     return { lookupId, ...receipt };

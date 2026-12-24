@@ -49,7 +49,7 @@ function withStoredMessageTimes(module: BackendModule): BackendModule {
 }
 
 /** Health as production composes it (`composeHealth`), over in-memory stores and a stubbed Frida service. */
-function composeHealthModule(context: Parameters<GroupFactory>[0], healthTextModel?: HealthData['healthTextModel']) {
+export function composeHealthModule(context: Parameters<GroupFactory>[0], healthTextModel?: HealthData['healthTextModel']) {
   const owner = context.owner;
   const changes = createHealthChanges();
   const owned = (request: FastifyRequest) => {
@@ -132,7 +132,7 @@ function composeHealthModule(context: Parameters<GroupFactory>[0], healthTextMod
     ...(healthTextModel ? { healthTextModel } : {}),
   };
   const module = createHealthModules(true, data, undefined, nutrition as never, nutrition as never, targets, suggestions, trainingTargets)[0]!;
-  return { module: withStoredMessageTimes(module), day };
+  return { module: withStoredMessageTimes(module), day, stores: { nutrition: nutritionStore, workouts: workoutStore } };
 }
 
 const record = (value: unknown) => value as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any

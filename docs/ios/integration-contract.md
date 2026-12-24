@@ -109,7 +109,9 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
 
 The conversation retains the map lookup ID. After a successful MapKit acknowledgement, its originating iPhone can PUT a MapKit JPEG and up to three ranked places to `/now/workspace/maps/{lookupId}` with its live workspace session ID and the phone cache expiry in Unix milliseconds. The owner can GET the card there. A 204 means the temporary result is unavailable. The server keeps at most eight cards in memory for up to five minutes. Clients evict expired cards and keep them out of offline history. Older iPhone builds continue to send the original acknowledgement.
 
-For place searches and direct routes in Chat the backend waits up to eight seconds after acknowledgement for this upload, because the phone uploads after rendering the preview. When the map card is attached to the reply, the PI receipt includes `place` (name and non-empty address) for one match or `places` with one-based ordinals for several. It includes `route` for one match or `routes` for multiple matches with available timings. Each timing has the original one-based ordinal, mode and `durationSeconds` from the phone's `travelSeconds`. With `arriveBy` it includes that time and `leaveBy`, subtracting the duration and requested buffer just as the phone does. A missing upload gives no place or timing and a `details` note that they are unconfirmed. Place searches use no timing. Nearby and nearest lookups and Voice keep the original receipt.
+For every lookup in Chat, Voice or Live the backend waits up to eight seconds after acknowledgement for this upload, because the phone uploads after rendering the preview. When the map card is attached to the reply or opened on the phone, the PI receipt includes `place` (name and non-empty address) for one match or `places` with one-based ordinals for several. It includes `route` for one match or `routes` for multiple matches with available timings. Each timing has the original one-based ordinal, mode and `durationSeconds` from the phone's `travelSeconds`. With `arriveBy` it includes that time and `leaveBy`, subtracting the duration and requested buffer just as the phone does. A `{lookupId, ordinal}` choice from an earlier turn has no stored search, so its timing omits mode and `arriveBy`. A missing upload gives no place or timing and a `details` note that they are unconfirmed. Place searches use no timing.
+
+The backend no longer sends `speakResult` on `apple-maps` commands, so the phone does not read results aloud and reports `spoken: false`; PI's reply is the only voice. The field stays in the contract for installed app builds.
 
 ### Apple Maps from the server
 
@@ -119,7 +121,7 @@ The `apple_maps` tool can answer some lookups on the backend with the Apple Maps
 
 | Request | Path |
 | --- | --- |
-| Route with `origin` (no `searchOnly`, `nearby` or `nearest`), or `searchOnly` with no `origin`, while an Apple Maps iPhone is connected | iPhone, as before, in a Voice turn (map on the phone, spoken result) and in a Chat turn without a Windows origin (the iPhone's map card). Server in a Chat turn with a Windows origin and in a background wake. |
+| Route with `origin` (no `searchOnly`, `nearby` or `nearest`), or `searchOnly` with no `origin`, while an Apple Maps iPhone is connected | iPhone, as before, in a Voice turn (map on the phone, told in Jarvis's reply) and in a Chat turn without a Windows origin (the iPhone's map card). Server in a Chat turn with a Windows origin and in a background wake. |
 | The same requests with no Apple Maps iPhone connected | Server, in every turn kind. |
 | Route with no `origin` (current location), `nearby`, `nearest`, `searchOnly` with `origin`, or a `{lookupId, ordinal}` choice | iPhone. With the key and no Apple Maps iPhone connected, refused with the device-only text below. |
 
