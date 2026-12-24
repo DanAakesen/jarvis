@@ -150,7 +150,7 @@ describe('a PI turn that runs while many others do', () => {
       await own.client.find(long, 'pc_act');
       const done = await own.client.call(long, 'pc_act', { goal: 'Type "milk" into the note' });
       long.close();
-      expect(done.raw).toContain('The window this request opened is not in front');
+      expect(done.raw).toContain('could not confirm that the window this request opened is in front');
       expect(pc.typed).toHaveLength(typed);
     } finally {
       await own.close();

@@ -39,6 +39,7 @@ import {
   type DecisionTargetResolver,
 } from './decision-provider.js';
 import { withConfirmationTurn } from './owner-interactions.js';
+import { appLaunchNote, appLaunchOutcome, isSameApp, listedApps, startAppLaunch, type AppLaunch } from './app-launch.js';
 import type { WindowsVoiceControlTimingHooks } from '../voice/windows-control-timing.js';
 import {
   assertScrollStopStillMeant,
@@ -259,30 +260,99 @@ function decisionTargetDescription(target: ReflexTarget): string {
 
 const appNamePunctuation = /^[.,;:!?"'()[\]{}…«»“”‘’]+|[.,;:!?"'()[\]{}…«»“”‘’]+$/gu;
 
-/** The word runs of Dan's message Decision may name as the app, in his own spelling; null when none can be offered. */
-function buildAppNameChoices(text: string, maxChoices: number): {
+/** The longest message whose app can also be named for an open or close that is all it asks for. */
+const appActionMaxWords = 40;
+
+interface AppNameChoices {
   readonly criteria: Readonly<Record<string, string>>;
   readonly names: ReadonlyMap<string, string>;
-} | null {
-  const words = [...text.matchAll(/\S+/gu)];
-  if (words.length === 0 || words.length > 40) return null;
-  const spans = new Set<string>();
-  for (let start = 0; start < words.length; start += 1) {
-    for (let end = start; end < Math.min(words.length, start + 4); end += 1) {
-      const span = text.slice(words[start]!.index, words[end]!.index + words[end]![0].length)
-        .replace(appNamePunctuation, '');
-      if (span && span.length <= 128 && !/\p{Cc}/u.test(span)) spans.add(span);
-    }
+}
+
+/** The word runs of up to four words that start at `start`, in Dan's own spelling. */
+function appNameSpansAt(text: string, words: readonly RegExpExecArray[], start: number): readonly string[] {
+  const spans: string[] = [];
+  for (let end = start; end < Math.min(words.length, start + 4); end += 1) {
+    const span = text.slice(words[start]!.index, words[end]!.index + words[end]![0].length)
+      .replace(appNamePunctuation, '');
+    if (span && span.length <= 128 && !/\p{Cc}/u.test(span)) spans.push(span);
   }
-  if (spans.size === 0 || spans.size >= maxChoices) return null;
-  const names = new Map([...spans].map((span, index) => [`app_${index + 1}`, span]));
+  return spans;
+}
+
+function appNameChoices(spans: readonly string[], none: string): AppNameChoices {
+  const names = new Map(spans.map((span, index) => [`app_${index + 1}`, span]));
   return {
     criteria: Object.fromEntries([
-      ['none', 'Dan names no app to open or close.'],
+      ['none', none],
       ...[...names].map(([id, span]) => [id, JSON.stringify(span)]),
     ]) as Record<string, string>,
     names,
   };
+}
+
+/** The app names a short message offers, for any app action; null when none can be offered. */
+function buildAppNameChoices(text: string, maxChoices: number): AppNameChoices | null {
+  const words = [...text.matchAll(/\S+/gu)];
+  if (words.length === 0 || words.length > appActionMaxWords) return null;
+  const spans = [...new Set(words.flatMap((_, start) => appNameSpansAt(text, words, start)))];
+  return spans.length === 0 || spans.length >= maxChoices ? null
+    : appNameChoices(spans, 'Dan names no app to open or close.');
+}
+
+interface AppOpenQuestions {
+  readonly questions: Readonly<Record<string, unknown>>;
+  /** One question for each word an app name may start at, in message order. */
+  readonly positions: readonly {
+    readonly key: string; readonly start: number; readonly names: ReadonlyMap<string, string>;
+  }[];
+}
+
+/**
+ * The questions that find every app a message asks to open now, in the one Decision request. Decision answers one choice
+ * per question, so each word is asked whether a named app starts there. Null when the set would take more than `maxBytes`
+ * of the request; the message then goes on as if nothing had been asked.
+ */
+function buildAppOpenQuestions(text: string, maxChoices: number, maxBytes: number): AppOpenQuestions | null {
+  const words = [...text.matchAll(/\S+/gu)];
+  if (maxChoices < 2 || words.length === 0) return null;
+  const counts = Math.min(words.length, maxChoices - 1, DECISION_CHOICE_MAX_OPTIONS - 1);
+  const questions: Record<string, unknown> = {
+    independent_app_open: {
+      type: 'noul',
+      instructions: 'Looking only at state.text, does Dan ask for at least one app or installed browser on this PC to be opened now? Answer 1 if there is at least one such affirmative, immediate and unconditional request. Answer 0 if every opening he mentions is negated, conditional, for later, after other work, one of several alternatives, or depends on something still to be found out.',
+    },
+    app_opens_together: {
+      type: 'noul',
+      instructions: 'Looking only at state.text, may all the apps and browsers Dan asks to have opened now be started at the same moment? Answer 0 if he states an order among them, such as first, then, after that or before, or if one of them depends on another or on other work.',
+    },
+    only_app_opens: {
+      type: 'noul',
+      instructions: 'Looking only at state.text, is Dan\'s whole message nothing but asking for apps or installed browsers on this PC to be opened now? Answer 0 if it asks for anything else, such as playing something, opening a website, a search, or anything to do inside an app.',
+    },
+    app_open_count: {
+      type: 'choice',
+      instructions: 'Looking only at state.text, how many different apps or installed browsers on this PC does Dan ask to have opened now?',
+      criteria: Object.fromEntries(Array.from({ length: counts + 1 }, (_, count) => [`count_${count}`, String(count)])),
+    },
+  };
+  let bytes = Buffer.byteLength(JSON.stringify(questions), 'utf8');
+  const positions: AppOpenQuestions['positions'][number][] = [];
+  for (let start = 0; start < words.length; start += 1) {
+    const spans = appNameSpansAt(text, words, start).slice(0, maxChoices - 1);
+    if (spans.length === 0) continue;
+    const key = `app_at_${start + 1}`;
+    const { criteria, names } = appNameChoices(spans, 'No such name starts there.');
+    const question = {
+      type: 'choice',
+      instructions: `Looking only at state.text: if the full name of an app or installed browser Dan asks to have opened now on this PC begins at word ${start + 1} (${JSON.stringify(words[start]![0])}), choose it; otherwise none, also when that opening is negated, conditional or later.`,
+      criteria,
+    };
+    bytes += Buffer.byteLength(JSON.stringify({ [key]: question }), 'utf8');
+    if (bytes > maxBytes) return null;
+    questions[key] = question;
+    positions.push({ key, start, names });
+  }
+  return positions.length > 0 ? { questions, positions } : null;
 }
 
 function buildDecisionTargetLayout(
@@ -544,6 +614,13 @@ export interface WindowsV2ClassificationPayload {
   readonly failure?: JevFailure;
 }
 
+export interface ClassificationAppOpens {
+  /** One open per app, in the order Dan named them. */
+  readonly targets: readonly ReflexTarget[];
+  /** Opening several apps is all Dan asked for, so their receipts answer the message without PI. */
+  readonly complete: boolean;
+}
+
 export interface ReflexClassification {
   readonly addressed: boolean;
   readonly intent: 'action' | 'question' | 'other';
@@ -555,6 +632,8 @@ export interface ReflexClassification {
   readonly wholeRequest?: boolean;
   /** Raw probability for `whole_request` (0..1) so uncertain standalone-ness can refuse as ambiguous instead of falling back to PI. */
   readonly wholeRequestScore?: number;
+  /** Apps Dan asks to have opened now, each safe to start at once; see `startAppOpens`. */
+  readonly appOpens?: ClassificationAppOpens;
   readonly target: ReflexTarget | null;
   /** Set when Decision identifies a Windows app or browser command that cannot execute (zero tool calls, zero PI). */
   readonly terminalCommand?: WindowsCommandNoExecReason;
@@ -994,6 +1073,12 @@ export function createJevReflexClassifier(
       const offersPcApps = targets.some((target) => target.ownerTextArgument !== undefined);
       const appNames = targets.some(({ ownerTextArgument }) => ownerTextArgument === 'value' || ownerTextArgument === 'app')
         ? buildAppNameChoices(text, maxChoices) : null;
+      const offersAppOpen = !context?.partial && targets.some(({ choice }) => choice === 'pc_app_open');
+      const appNameInstructions = 'Looking only at state.text, if Dan asks to open or close an app on his PC, choose the exact words that name that app, without the surrounding verb, article or other words. Choose none otherwise.';
+      // Half the request is left for everything else, so a very long message loses only the early app opens.
+      const appOpenQuestions = offersAppOpen
+        ? buildAppOpenQuestions(text, maxChoices, Math.min(maxRequestBytes, WINDOWS_DECISION_MAX_REQUEST_BYTES) / 2)
+        : null;
 
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
       // System One questions execute independently against shared `state` only — never reference `target` or "listed choices".
@@ -1068,12 +1153,9 @@ export function createJevReflexClassifier(
             },
           } : {}),
           ...(appNames ? {
-            app_name: {
-              type: 'choice',
-              instructions: 'Looking only at state.text, if Dan asks to open or close an app on his PC, choose the exact words that name that app, without the surrounding verb, article or other words. Choose none otherwise.',
-              criteria: appNames.criteria,
-            },
+            app_name: { type: 'choice', instructions: appNameInstructions, criteria: appNames.criteria },
           } : {}),
+          ...appOpenQuestions?.questions,
           ...(spokenState ? {
             spoken_domain_start: {
               type: 'choice',
@@ -1792,22 +1874,81 @@ export function createJevReflexClassifier(
           target = candidate;
         }
       }
+
+      let appOpens: ClassificationAppOpens | undefined;
+      // Several apps in one message: no single control target can stand for it.
+      let severalApps = false;
+      let appsOnly = false;
+      const appTarget = targets.find((item) => item.choice === 'pc_app_open');
+      if (appOpenQuestions && appTarget?.ownerTextArgument &&
+          Object.hasOwn(activeRequest.questions, 'independent_app_open')) {
+        const confidently = (key: string): boolean => {
+          const score = answer(answers, key, 'noul')?.noul;
+          return validProbability(score) && score >= reflexCompleteCommandThreshold;
+        };
+        const confidentChoice = (key: string): string | undefined => {
+          const given = answer(answers, key, 'choice');
+          return typeof given?.choice === 'string' && validProbability(given.confidence) &&
+              given.confidence >= jevChoiceConfidenceThreshold
+            ? given.choice : undefined;
+        };
+        if (confidently('independent_app_open') && addressed >= reflexAddressedThreshold && intent === 'action' &&
+            intentAnswer.confidence >= jevChoiceConfidenceThreshold &&
+            (completeCommandScore === undefined || completeCommandScore >= reflexCompleteCommandThreshold)) {
+          const names: string[] = [];
+          let covered = 0;
+          for (const { key, start, names: offered } of appOpenQuestions.positions) {
+            if (start < covered) continue;
+            const app = offered.get(confidentChoice(key) ?? '');
+            if (!app) continue;
+            covered = start + app.split(/\s+/u).length;
+            if (!names.some((name) => isSameApp(name, app))) names.push(app);
+          }
+          const counted = confidentChoice('app_open_count');
+          const count = counted === undefined ? undefined : Number(counted.slice('count_'.length));
+          severalApps = names.length > 1 || (count ?? 0) > 1;
+          // An order between the apps is left to the main agent, which opens them one after another.
+          const launchable = !severalApps || confidently('app_opens_together') ? names : [];
+          const complete = severalApps && launchable.length > 1 && count === launchable.length &&
+            confidently('only_app_opens');
+          // They only open apps: none carries a turn-ending reply or scope.
+          const { choice: appChoice, tool, description, ownerTextArgument, arguments: args } = appTarget;
+          if (launchable.length > 0) {
+            appOpens = {
+              targets: launchable.map((app) => ({
+                choice: appChoice, tool, ownerTextArgument,
+                ...(description === undefined ? {} : { description }),
+                arguments: { ...args, [ownerTextArgument]: app },
+              })),
+              complete,
+            };
+          }
+          if (severalApps) {
+            appsOnly = !target || target.choice === 'pc_app_open';
+            target = null;
+            terminalCommand = undefined;
+          }
+        }
+      }
+      const wholeRequestScore = severalApps ? (appOpens?.complete ? 1 : 0)
+        : validProbability(wholeRequest) ? wholeRequest : undefined;
       return {
         addressed: addressed >= reflexAddressedThreshold,
         intent,
         confidence,
         // An app action replays no listed control; the PC tool's own approval stays the authority.
-        needsConfirmation: !target?.ownerTextArgument && validProbability(confirmation)
+        needsConfirmation: !appsOnly && !target?.ownerTextArgument && validProbability(confirmation)
           ? confirmation >= reflexConfirmationThreshold : false,
         ...(completeCommandScore === undefined ? {} : { completeCommand: completeCommandScore >= reflexCompleteCommandThreshold }),
-        ...(validProbability(wholeRequest) ? {
-          wholeRequest: wholeRequest >= reflexCompleteCommandThreshold,
-          wholeRequestScore: wholeRequest,
-        } : {}),
+        ...(wholeRequestScore === undefined ? {} : {
+          wholeRequest: wholeRequestScore >= reflexCompleteCommandThreshold,
+          wholeRequestScore,
+        }),
         ...(selectedContradiction === undefined ? {} : {
           contradictedAction: selectedContradiction === 'none' ? null : selectedContradiction,
         }),
         ...(terminalCommand ? { terminalCommand } : {}),
+        ...(appOpens ? { appOpens } : {}),
         ...(v2Prepared && (v2Prepared.status === 'eligible' || v2Prepared.status === 'degraded') ? {
           windowsV2: {
             prepared: v2Prepared,
@@ -3753,6 +3894,8 @@ export interface ReflexTurnOptions {
   readonly onBeyondOneCommand?: () => void;
   /** Decision could not place the words and nothing was dispatched (`isUnplaced`). */
   readonly onUnplaced?: () => void;
+  /** Apps the message asks for now that PI should not wait for; the caller starts them if PI takes the message. */
+  readonly onIndependentAppOpen?: (targets: readonly ReflexTarget[]) => void;
 }
 
 const beyondOneCommandReasons = new Set(['compound_command', 'compound_edit_and_save', 'partial_request', 'whole_request_uncertain']);
@@ -4134,20 +4277,28 @@ export async function runReflexTurn(
       const actionStartedAt = performance.now();
       const executionMode: 'partial' | 'final' = options.source === 'voice-partial' ? 'partial' : 'final';
       enteredExecution = true;
-      action = await executeReflexAction(classification, request, messageId, runSignal, executionMode, {
-        ...(turnLedger ? { turnLedger } : {}),
-        ...(options.timingHooks ? { timingHooks: options.timingHooks } : {}),
-        onDispatchStart: () => {
-          dispatchStarted = true;
-          options.onDispatchStart?.();
-        },
-      });
+      const dispatchStart = () => {
+        dispatchStarted = true;
+        options.onDispatchStart?.();
+      };
+      const whole = executionMode === 'final' && classification?.appOpens?.complete
+        ? launchApps(request, classification.appOpens.targets, messageId, runSignal, dispatchStart)
+        : undefined;
+      action = whole ? await appOpensAction(whole.launches)
+        : await executeReflexAction(classification, request, messageId, runSignal, executionMode, {
+          ...(turnLedger ? { turnLedger } : {}),
+          ...(options.timingHooks ? { timingHooks: options.timingHooks } : {}),
+          onDispatchStart: dispatchStart,
+        });
       // The action is timed apart from the decision: for a browser open it is the native open, its receipt and one read.
       if (action && action.tool !== 'windows_command') {
         actionMs = performance.now() - actionStartedAt;
         options.onLatency?.('reflex_action', actionStartedAt);
       }
       if (options.source !== 'voice-partial' && !dispatchStarted && !runSignal.aborted && request.server.toolCallStore) {
+        if (classification?.appOpens && classification.wholeRequest !== true) {
+          options.onIndependentAppOpen?.(classification.appOpens.targets);
+        }
         if (isBeyondOneCommand(classification, action)) options.onBeyondOneCommand?.();
         else if (isUnplaced(classification, action)) options.onUnplaced?.();
       }
@@ -4247,6 +4398,8 @@ export interface WindowsFastPathOutcome {
   readonly piHandOff?: true;
   /** With `piHandOff`: Decision could not place the words, so they refer to the earlier action the caller named. */
   readonly followUpHandOff?: true;
+  /** With `piHandOff`: the apps to open while PI handles the whole request (`startAppOpens`). */
+  readonly independentAppOpens?: readonly ReflexTarget[];
 }
 
 function deriveActionTerminalStatus(action: ReflexActionResult): WindowsCommandTerminalStatus {
@@ -4331,6 +4484,7 @@ export function startWindowsVoiceFastPath(
   let dispatchStarted = false;
   let beyondOneCommand = false;
   let unplaced = false;
+  let independentAppOpens: readonly ReflexTarget[] | undefined;
   const cue = options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion };
   const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
     source,
@@ -4339,6 +4493,7 @@ export function startWindowsVoiceFastPath(
     onDispatchStart: () => { dispatchStarted = true; },
     onBeyondOneCommand: () => { beyondOneCommand = true; },
     onUnplaced: () => { unplaced = true; },
+    onIndependentAppOpen: (targets) => { independentAppOpens = targets; },
     ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
     ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
     ...(options.precomputedTargets !== undefined ? { precomputedTargets: options.precomputedTargets } : {}),
@@ -4361,6 +4516,7 @@ export function startWindowsVoiceFastPath(
           ...windowsFastPathOutcome(action),
           piHandOff: true as const,
           ...(followUpHandOff ? { followUpHandOff: true as const } : {}),
+          ...(independentAppOpens ? { independentAppOpens } : {}),
         };
       }
       finish(action);
@@ -4453,20 +4609,161 @@ export async function runWindowsChatControl(
   }
 }
 
-/** A longer message is not a plain request to open an app, so it never waits for the check. */
-const chatAppOpenMaxChars = 80;
-
-/** True when this Windows turn is worth one Decision check before PI: a short line from the computer that can open the app. */
-export function mayOpenWindowsApp(request: FastifyRequest, origin: WindowsTurnOrigin, text: string): boolean {
+/** True when this Windows turn is worth a Decision check before PI: it comes from the computer that can open the app. */
+export function mayOpenWindowsApp(request: FastifyRequest, origin: WindowsTurnOrigin): boolean {
   const desktopPc = request.server.workspaceCommands?.desktopPc;
-  return text.length <= chatAppOpenMaxChars && !text.includes('\n') &&
-    desktopPc?.isOriginHost(origin) === true && desktopPc.serves('open_app') && !desktopPc.controlPaused;
+  return desktopPc?.isOriginHost(origin) === true && desktopPc.serves('open_app') && !desktopPc.controlPaused;
+}
+
+export interface IndependentAppOpen {
+  /** Trusted note for PI, which handles the whole message meanwhile. */
+  readonly note: string;
+  readonly launches: readonly AppLaunch[];
 }
 
 /**
- * Chat's one Decision check before PI: opening one installed app on the Windows computer the message came from. It asks the
- * same questions as Voice and acts only when the whole message is that one open. Anything else, any doubt and any failure
- * before dispatch returns null, and PI gets the turn as if nothing had been asked.
+ * Starts every app before any receipt, each reserved once for its message. Call inside the Windows turn's origin.
+ * Undefined when none was started.
+ */
+function launchApps(
+  turnRequest: FastifyRequest,
+  targets: readonly ReflexTarget[],
+  messageId: string,
+  signal: AbortSignal,
+  onDispatchStart?: () => void,
+): IndependentAppOpen | undefined {
+  const scope = turnRequest.server.toolCallStore;
+  if (!scope) return undefined;
+  const launches = new Set<AppLaunch>();
+  for (const target of targets) {
+    const classification: ReflexClassification = {
+      addressed: true, intent: 'action', confidence: 1, needsConfirmation: false, target,
+    };
+    if (reflexSkipReason(classification, turnRequest, signal, 'final')) continue;
+    const app = String(target.arguments.value);
+    launches.add(startAppLaunch(scope, messageId, app, async () => {
+      let dispatched = false;
+      const action = await executeReflexAction(classification, turnRequest, messageId, signal, 'final', {
+        onDispatchStart: () => {
+          dispatched = true;
+          onDispatchStart?.();
+        },
+      });
+      if (action) return appLaunchOutcome(app, action.outcome, action.result);
+      return appLaunchOutcome(app, 'error', dispatched ? { outcomeUnknown: true } : { failure: 'nothing was sent to your PC.' });
+    }));
+  }
+  if (launches.size === 0) return undefined;
+  return { note: appLaunchNote([...launches].map((launch) => launch.app)), launches: [...launches] };
+}
+
+/** Opens the apps a message asks for now without waiting for them, while PI handles the whole message. */
+export function startAppOpens(
+  request: FastifyRequest,
+  targets: readonly ReflexTarget[],
+  messageId: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+): IndependentAppOpen | undefined {
+  if (!mayOpenWindowsApp(request, origin)) return undefined;
+  return windowsTurn.run(origin, () => launchApps(windowsTurnRequest(request, origin), targets, messageId, signal));
+}
+
+/** The answer to a message that asked only for these apps, from their receipts alone. */
+export async function appOpensAction(launches: readonly AppLaunch[]): Promise<ReflexActionResult> {
+  const settled = await Promise.all(launches.map(async (launch) => {
+    const outcome = await launch.settled;
+    if (outcome.state !== 'opened') {
+      return { launch, state: outcome.state, name: launch.app, problem: outcome.message };
+    }
+    const terminal = pcAppTerminal('pc_open', 'ok', outcome.receipt);
+    const name = typeof outcome.receipt.app === 'string' ? outcome.receipt.app : launch.app;
+    return terminal.status === 'completed'
+      ? { launch, state: 'opened' as const, name }
+      : { launch, state: 'unknown' as const, name, problem: `${name}: ${terminal.reply}` };
+  }));
+  const opened = settled.filter(({ state }) => state === 'opened').map(({ name }) => name);
+  const problems = settled.flatMap(({ problem }) => problem ? [problem] : []);
+  const reply = [...opened.length ? [`Opened ${listedApps(opened)}.`] : [], ...problems].join(' ');
+  const unknown = settled.some(({ state }) => state === 'unknown');
+  const refused = settled.every(({ state }) => state === 'refused');
+  return {
+    tool: 'pc_open',
+    arguments: { target: 'app', values: launches.map(({ app }) => app) },
+    result: {
+      apps: settled.map(({ name, state }) => ({ app: name, state })),
+      ...(unknown ? { outcomeUnknown: true } : {}),
+    },
+    outcome: problems.length === 0 ? 'ok' : refused ? 'refused' : 'error',
+    note: `Asked Dan's PC to open ${listedApps(launches.map(({ app }) => app))}: ${reply}`,
+    reply,
+    terminalStatus: problems.length === 0 ? 'completed' : unknown ? 'unverified' : refused ? 'refused' : 'failed',
+  };
+}
+
+/** The one Decision check Chat and Live make before PI. It dispatches nothing. */
+async function classifyWindowsAppOpen(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+  onLatency?: (phase: 'reflex_targets' | 'jev', startedAt: number) => void,
+): Promise<ReflexClassification | JevFailure | null> {
+  const startedAt = performance.now();
+  const targets = await raceWithAbort(reflexTargets(request, text), signal);
+  onLatency?.('reflex_targets', startedAt);
+  if (!targets) return null;
+  const jevStartedAt = performance.now();
+  const result = await raceWithAbort(
+    classifier.classify(text, targets, signal, { windows: { surface: origin.surface, sharedTab: false } }),
+    signal,
+  );
+  onLatency?.('jev', jevStartedAt);
+  return result ?? null;
+}
+
+/** For a spoken request that goes straight to PI: the apps, if any, that Decision says can open now. */
+export function findAppOpens(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+): Promise<ClassificationAppOpens | undefined> {
+  const turnRequest = windowsTurnRequest(request, origin);
+  return windowsTurn.run(origin, async () => {
+    const startedAt = performance.now();
+    const decisionSignal = AbortSignal.any([signal, AbortSignal.timeout(windowsReflexBudgetMs)]);
+    let classification: ReflexClassification | null = null;
+    let failureReason: string | undefined;
+    let provider: DecisionProviderId | undefined;
+    try {
+      const result = await classifyWindowsAppOpen(turnRequest, classifier, text, origin, decisionSignal);
+      if (result && isJevFailure(result)) {
+        failureReason = result.failure;
+        provider = result.provider;
+        return undefined;
+      }
+      classification = result;
+      const opens = classification?.appOpens;
+      // One app that is all the message asks for stays with PI, as before.
+      return opens && (opens.complete || classification?.wholeRequest !== true) ? opens : undefined;
+    } catch {
+      failureReason = 'unexpected_error';
+      return undefined;
+    } finally {
+      logReflexDecision(request, classification, 'voice-final', startedAt, decisionSignal, null, failureReason, provider);
+    }
+  });
+}
+
+/**
+ * Chat's one Decision check before PI: opening installed apps on the Windows computer the message came from. It asks the
+ * same questions as Voice. A message that is only those opens is answered by their receipts. A message that also asks for
+ * other work starts the apps without waiting (`onIndependentOpen`) and returns null, so PI gets the whole message.
+ * Anything else, any doubt and any failure before dispatch also returns null, and PI gets the turn as if nothing had been
+ * asked.
  */
 export async function runWindowsChatAppOpen(
   request: FastifyRequest,
@@ -4476,6 +4773,7 @@ export async function runWindowsChatAppOpen(
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
   onLatency?: (phase: 'reflex_targets' | 'jev' | 'reflex_action', startedAt: number) => void,
+  onIndependentOpen?: (opening: IndependentAppOpen) => void,
 ): Promise<ReflexActionResult | null> {
   return windowsTurn.run(origin, async () => {
     const startedAt = performance.now();
@@ -4487,29 +4785,32 @@ export async function runWindowsChatAppOpen(
     let decisionMs: number | undefined;
     let actionStartedAt: number | undefined;
     let dispatched = false;
+    const onDispatchStart = () => { dispatched = true; };
     try {
-      const targets = await raceWithAbort(reflexTargets(request, text), decisionSignal);
-      onLatency?.('reflex_targets', startedAt);
-      if (!targets) return null;
-      const jevStartedAt = performance.now();
-      const result = await raceWithAbort(
-        classifier.classify(text, targets, decisionSignal, { windows: { surface: origin.surface, sharedTab: false } }),
-        decisionSignal,
-      );
-      onLatency?.('jev', jevStartedAt);
+      const result = await classifyWindowsAppOpen(request, classifier, text, origin, decisionSignal, onLatency);
       decisionMs = performance.now() - startedAt;
       if (result && isJevFailure(result)) {
         failureReason = result.failure;
         provider = result.provider;
         return null;
       }
-      classification = result ?? null;
-      if (classification?.target?.choice !== 'pc_app_open' || classification.terminalCommand ||
-          reflexSkipReason(classification, request, decisionSignal, 'final')) return null;
-      actionStartedAt = performance.now();
-      action = await executeReflexAction(classification, request, messageId, signal, 'final', {
-        onDispatchStart: () => { dispatched = true; },
-      });
+      classification = result;
+      const opens = classification?.appOpens;
+      if (opens?.complete) {
+        const launched = launchApps(request, opens.targets, messageId, signal, onDispatchStart);
+        if (!launched) return null;
+        actionStartedAt = performance.now();
+        action = await appOpensAction(launched.launches);
+      } else if (onIndependentOpen && opens && classification?.wholeRequest !== true) {
+        const opening = startAppOpens(request, opens.targets, messageId, origin, signal);
+        if (opening) onIndependentOpen(opening);
+        return null;
+      } else {
+        if (classification?.target?.choice !== 'pc_app_open' || classification.terminalCommand ||
+            reflexSkipReason(classification, request, decisionSignal, 'final')) return null;
+        actionStartedAt = performance.now();
+        action = await executeReflexAction(classification, request, messageId, signal, 'final', { onDispatchStart });
+      }
     } catch {
       failureReason = 'unexpected_error';
       if (dispatched) action = makeUnknownEffectWindowsReflexAction('unexpected_error_after_dispatch');

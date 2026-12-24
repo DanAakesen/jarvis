@@ -149,7 +149,7 @@ describe('the confirmation of a failed or refused tool call', () => {
     expect(confirmToolCall('pc_open', 'ok', { launched: true, verified: false, app: 'Codex' }))
       .toBe('Asked Windows to start Codex, but I could not confirm that it opened in front.');
     expect(confirmToolCall('pc_open', 'ok', { launched: true, inFront: false, app: 'Notepad' }))
-      .toBe('Started Notepad, but Windows did not bring it to the front.');
+      .toBe('Started Notepad, but could not confirm that it is in front.');
   });
 
   it('says Looked it up for declared reads and falls back neutrally for unreceipted writes', () => {
