@@ -275,6 +275,8 @@ export class FakePc {
     if (args.snapshotId !== snapshotIdFor('uia', front.application)) throw new Refused('stale');
     const action = asString(args.action);
     const document = this.documents.get(this.observedId as string);
+    // As the PC app does: line breaks are only taken as one value set into a new document.
+    if (/[\r\n]/u.test(String(args.text ?? '')) && !(document && action === 'type')) throw new Refused('not_allowed');
     if (document && action !== 'click') {
       if (document.written) throw new Refused('stale');
       document.written = true;

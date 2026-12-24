@@ -2489,6 +2489,55 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     );
 
     const writing = 'Write my vault tasks in a new Notepad tab';
+    const taskLines = 'Call the dentist\nFinish the report\nBook the train';
+    const typeIntoEditor = { operation: 'type', target: 'element_0', text_value: 'value_0' };
+
+    it.each([
+      ['vault tasks in straight quotes', `Type "${taskLines}" into the text editor`, taskLines],
+      ['vault tasks with escaped breaks', `Type ${JSON.stringify(taskLines)} into the text editor`, taskLines],
+      ['a calendar in curly quotes with CRLF', 'Type “Man 09:00 Standup\r\nOns 13:00 Tandlæge” into the text editor',
+        'Man 09:00 Standup\nOns 13:00 Tandlæge'],
+    ])('writes %s into a new empty document as one value, once', async (_case, goal, written) => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([typeIntoEditor, { operation: 'done' }, typeIntoEditor]),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          for (let attempt = 0; attempt < 2; attempt += 1) results.push((await callTool('pc_act', { goal })).body);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'ok' }, { outcome: 'refused' }]);
+      expect(h.pc.typed).toEqual([written]);
+    });
+
+    it.each([
+      ['an ordinary window', false, typeIntoEditor, `Type "${taskLines}" into Notepad`],
+      ['an ordinary window, escaped', false, typeIntoEditor, `Type ${JSON.stringify(taskLines)} into Notepad`],
+      ['typed keys', true, { operation: 'type_focused', text_value: 'value_0' }, `Type "${taskLines}" into Notepad`],
+      ['a new document holding a card number split over lines', true, typeIntoEditor,
+        'Type "411\n111\n111\n111\n111\n1" into Notepad'],
+    ])('sends no text of several lines to %s', async (_case, newDocument, step, goal) => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([step, { operation: 'done' }]),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', ...(newDocument ? { newDocument } : {}) });
+          results.push((await callTool('pc_act', { goal })).body);
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'refused' }]);
+      expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toEqual([]);
+    });
 
     it.each([true, false])(
       'types nothing when an older PC app refuses newDocument, launched beside the turn: %s',
