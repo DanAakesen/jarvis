@@ -3,8 +3,19 @@ import { healthQuerySources } from '@jarvis/contracts';
 import { loadConfig } from '../config.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
+import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
+import { DesktopPcChannel } from '../core/desktop-pc.js';
+import { createFakeDrive, driveIds, mailIds as driveMailIds } from '../google/drive-fake.testkit.js';
+import { createGoogleDriveModule } from '../google/drive-tools.js';
 import { travelLegIds } from '../google/tools.js';
+import { createPcModule } from '../pc/pc-tools.js';
+import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
+import {
+  createFakeBrowserPlanner, createFakePcActPlanner, createFakeVisionModel, createFakeVisionUsage, ensureWorkspaceTab, fakeBrowserTextModel,
+  fakePcActVisionModel,
+} from '../pi/conformance/groups/pc-stubs.testkit.js';
 import { dayKey } from '../proactive/time.js';
+import { createVisionWatchModule, VisionWatchService } from '../vision/watch.js';
 import {
   createOwnerInteractionsFake, seededJobIds, type createBackgroundJobFake, type createContainerAppScalerFake,
   type createCredentialStatusFake, type createSettingsFake,
@@ -53,6 +64,8 @@ interface Action extends Call {
   readonly said: string;
   /** More calls PI makes in the same turn, after the first. */
   readonly then?: readonly Call[];
+  /** Handlers the called tool runs itself, such as the browser task's own PC steps; they get no ledger row of their own. */
+  readonly inner?: readonly string[];
   /** A read leaves state alone; anything else must change it (Google actions are checked by their writes instead). */
   readonly read?: true;
   /** Google requests that change something; per surface where the behaviour differs by design. */
@@ -159,6 +172,11 @@ const mail = () => google(fake => [
     verify: () => { expect(fake.drafts().filter(draft => draft.body.includes('will pay it on Friday'))).toHaveLength(1); },
   },
   {
+    tool: 'mail_update_draft', said: 'change my draft to Anna to say I will pay by Friday and want a receipt', writes: 1,
+    args: { draftId: draftIds.invoiceReply, to: ['anna@example.com'], subject: 'Re: Invoice 2026-114 for November', body: 'Hi Anna, I will pay by Friday. Please send the receipt. Dan' },
+    verify: () => { expect(fake.drafts().find(draft => draft.draftId === draftIds.invoiceReply)?.body).toContain('send the receipt'); },
+  },
+  {
     tool: 'mail_archive', said: 'archive the club newsletter', writes: 1, args: { messageId: mailIds.archiveMe },
     verify: () => { expect(fake.message(mailIds.archiveMe)?.labelIds).not.toContain('INBOX'); },
   },
@@ -166,11 +184,6 @@ const mail = () => google(fake => [
     tool: 'mail_label', said: 'label the train receipt as Receipts and mark it as read', writes: 1,
     args: { messageId: mailIds.labelMe, add: ['Receipts'], remove: ['UNREAD'] },
     verify: () => { expect(fake.message(mailIds.labelMe)?.labelIds).toContain(labelIds.receipts); },
-  },
-  {
-    tool: 'mail_update_draft', said: 'change my draft to Anna to say I will pay by Friday and want a receipt', writes: 1,
-    args: { draftId: draftIds.invoiceReply, to: ['anna@example.com'], subject: 'Re: Invoice 2026-114 for November', body: 'Hi Anna, I will pay by Friday. Please send the receipt. Dan' },
-    verify: () => { expect(fake.drafts().find(draft => draft.draftId === draftIds.invoiceReply)?.body).toContain('send the receipt'); },
   },
   {
     tool: 'mail_delete_draft', said: 'delete my meeting notes draft', writes: 1, args: { draftId: draftIds.notes },
@@ -1030,6 +1043,7 @@ async function speaker(surface: Surface, world: ParityWorld): Promise<Speaker> {
 const latestDan = (world: ParityWorld) => world.store.messages.filter(message => message.role === 'dan').at(-1)!;
 
 const calls = (action: Action): readonly Call[] => [action, ...(action.then ?? [])];
+const handlerRuns = (action: Action): readonly string[] => [...calls(action).map(call => call.tool), ...(action.inner ?? [])];
 const refusedOn = (call: Call, surface: Surface) => call.refused === true || (call.refused?.includes(surface) ?? false);
 
 const savedId = (number: number) => `5eed0000-0000-4000-8000-${String(number).padStart(12, '0')}`;
@@ -1160,6 +1174,116 @@ function watching(): Domain {
   };
 }
 
+/** PC commands that only look. */
+const pcReads = new Set(['active_window', 'uia_snapshot', 'window_capture', 'clipboard_read', 'browser_tabs', 'browser_snapshot']);
+
+/** Dan's PC from his phone: the production PC, browser and watch tools against the in-process fake PC, with fake Jev and vision models. */
+function pcControl(): Domain {
+  const desktop = new DesktopPcChannel(10_000);
+  const bridge = createPcModule({ desktop, pcActPlanner: createFakePcActPlanner(), pcActVisionModel: fakePcActVisionModel });
+  const pc = new FakePc(desktop, { owner: parityOwner });
+  pc.attach();
+  const agent = createBrowserAgent(createFakeBrowserPlanner(), fakeBrowserTextModel);
+  const watches: Result[] = [];
+  const changes = () => pc.commands.filter(sent => !pcReads.has(sent.command));
+  const sent = (command: string, args: Result = {}) => { expect(changes().at(-1)).toMatchObject({ command, arguments: args }); };
+  const prompt = 'Summarise the open pull requests in this repo';
+  const note = 'Meeting moved to Friday at 10:30';
+  const actions: readonly Action[] = [
+    { tool: 'pc_open', said: 'open Spotify on my PC', writes: 1, args: { target: 'app', value: 'Spotify' },
+      verify: result => { expect(result).toMatchObject({ opened: true, app: 'Spotify' }); sent('open_app', { app: 'Spotify' }); } },
+    { tool: 'pc_open', said: 'open dmi.dk on my PC', writes: 1, args: { target: 'url', value: 'https://www.dmi.dk/vejr/' },
+      verify: result => { expect(result).toMatchObject({ opened: true }); sent('open_url', { url: 'https://www.dmi.dk/vejr/' }); } },
+    { tool: 'pc_open', said: 'open the apps folder in the repo', writes: 1, args: { target: 'folder', value: 'jarvis/apps' },
+      verify: result => { expect(result).toMatchObject({ opened: true }); sent('open_folder', { relativePath: 'jarvis\\apps' }); } },
+    { tool: 'pc_act', said: 'press the Run button on my screen', writes: 1, args: { goal: 'Click the Run button' },
+      verify: result => { expect(result).toMatchObject({ status: 'completed' }); sent('uia_act', { action: 'click' }); } },
+    { tool: 'pc_active_window', said: 'which window is in front on my PC?', read: true, writes: 0, args: {},
+      verify: result => { expect(result).toMatchObject({ title: 'Visual Studio Code' }); } },
+    { tool: 'pc_media', said: 'skip to the next song on my PC', writes: 1, args: { action: 'next' },
+      verify: result => { expect(result).toMatchObject({ controlled: true }); sent('media', { action: 'next' }); } },
+    { tool: 'pc_clipboard_write', said: `put "${note}" on my PC clipboard`, writes: 1, args: { text: note },
+      verify: () => { expect(pc.clipboard).toBe(note); } },
+    { tool: 'pc_clipboard_read', said: 'read what is on my PC clipboard', read: true, writes: 0, args: {},
+      verify: result => { expect(result).toMatchObject({ text: note }); } },
+    { tool: 'pc_browser_tabs', said: 'which tabs do I have open in Chrome?', read: true, writes: 0, args: {},
+      verify: result => { expect(result.tabs.map((tab: Result) => tab.id)).toContain('tab-101'); } },
+    { tool: 'pc_browser_snapshot', said: 'what can I click on the Jarvis tab?', read: true, writes: 0, args: { tabId: 'tab-101' },
+      verify: result => { expect(result).toMatchObject({ tabId: 'tab-101', title: 'Jarvis – Home' }); } },
+    { tool: 'pc_browser_act', said: 'click Search on the Jarvis tab in Chrome', writes: 1,
+      args: { tabId: 'tab-101', snapshotId: snapshotIdFor('tab', 'tab-101'), action: 'click', elementIndex: 2 },
+      verify: result => { expect(result).toEqual({ acted: true, action: 'click' }); sent('browser_act', { tabId: 'tab-101', elementIndex: 2 }); } },
+    { tool: 'browser_do', said: 'click the search button on the page in my Chrome', writes: 1,
+      args: { goal: 'Click the search button on this page', surface: 'chrome' },
+      inner: ['pc_browser_tabs', 'pc_browser_snapshot', 'pc_browser_act', 'pc_browser_snapshot', 'pc_browser_snapshot'],
+      verify: result => { expect(result).toMatchObject({ status: 'completed' }); sent('browser_act', { action: 'click' }); } },
+    // Focus Codex, type the prompt and press send.
+    { tool: 'codex_prompt', said: `ask Codex to ${prompt.toLowerCase()}`, writes: 3, args: { prompt },
+      verify: result => { expect(result).toMatchObject({ status: 'unverified' }); expect(pc.typed).toEqual([prompt]); } },
+    { tool: 'pc_close', said: 'close Notepad on my PC', writes: 1, args: { app: 'Notepad' },
+      verify: result => { expect(result).toMatchObject({ closing: true, windows: 1 }); sent('close_app', { app: 'Notepad' }); } },
+    { tool: 'watch_for', said: 'watch the camera and tell me when a parcel arrives', args: { source: 'camera', what: 'a parcel arriving' },
+      verify: result => {
+        expect(result).toMatchObject({ instructionsSaved: true, source: 'camera', cameraFeed: 'unconfirmed' });
+        expect(watches.at(-1)).toEqual({ source: 'camera', what: 'a parcel arriving', inThisConversation: true });
+      } },
+    { tool: 'stop_watching_for', said: 'stop watching the camera', args: { source: 'camera' },
+      verify: result => {
+        expect(result).toMatchObject({ stopped: 'camera' });
+        expect(watches.at(-1)).toEqual({ source: 'camera', what: null, inThisConversation: true });
+      } },
+  ];
+  return {
+    options: {
+      appOptions: { browserAgent: agent },
+      modules: store => {
+        const service = new VisionWatchService(createFakeVisionModel(), createFakeVisionUsage().watch, store);
+        const setInstruction = service.setInstruction.bind(service);
+        service.setInstruction = async (sessionId, source, what, continuous) => {
+          await setInstruction(sessionId, source, what, continuous);
+          const current = store.messages.filter(message => message.role === 'dan').at(-1)?.sessionId;
+          watches.push({ source, what, inThisConversation: sessionId === current });
+        };
+        return [bridge, createBrowserAgentModule(agent), createVisionWatchModule(service)];
+      },
+    },
+    writes: () => changes().map(command => command.command),
+    state: async () => ({ commands: changes(), clipboard: pc.clipboard, typed: pc.typed, tabs: pc.tabs, watches }),
+    // browser_do shows its progress on the screen that asked, so the Live iPhone streams its workspace as with the app open.
+    connect: async world => {
+      ensureWorkspaceTab(world.app.workspaceCommands, parityOwner);
+      await connectPhone(world, []);
+    },
+    close: () => { void bridge.pc.close(); },
+    actions,
+  };
+}
+
+function driveFiles(): Domain {
+  const fake = createFakeDrive();
+  const changes = () => fake.calls.filter(call => call.method !== 'GET').map(call => `${call.method} ${call.path}`);
+  return {
+    options: {
+      modules: () => [createGoogleDriveModule(fake.client, { maxFileBytes: 5 * 1024 * 1024, maxPdfPages: 20, dailyDownloadBytes: 50 * 1024 * 1024 })],
+    },
+    writes: changes,
+    state: async () => [...fake.files.values()],
+    actions: [
+      { tool: 'drive_search', said: 'find my insurance policy in Google Drive', read: true, writes: 0, args: { query: 'notice period' },
+        verify: result => { expect(result.files.map((file: Result) => file.id)).toContain(driveIds.policy); } },
+      { tool: 'drive_read', said: 'what does my insurance policy say about notice?', read: true, writes: 0, args: { fileId: driveIds.policy },
+        verify: result => { expect(result).toMatchObject({ status: 'ok', more: true, nextOffset: 8000 }); } },
+      // The first save makes the Jarvis folder, then uploads into it.
+      { tool: 'drive_save_attachment', said: 'save the attachment from the invoice mail to Drive', writes: 2,
+        args: { messageId: driveMailIds.invoice },
+        verify: result => {
+          expect(result).toMatchObject({ status: 'saved', fileName: 'invoice-114.pdf' });
+          expect([...fake.files.values()].filter(file => file.name === 'invoice-114.pdf')).toHaveLength(1);
+        } },
+    ],
+  };
+}
+
 const script = (action: Action, record: (tools: readonly McpRecord[]) => void) => ({
   steps: [
     ...calls(action).flatMap(call => [
@@ -1197,7 +1321,7 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
       const results = outcomes.map(outcome => (outcome.body?.result ?? {}) as Result);
 
       const check = async (when: string) => {
-        expect(runs.slice(runsBefore), `${where} handler runs ${when}`).toEqual(calls(action).map(call => call.tool));
+        expect(runs.slice(runsBefore), `${where} handler runs ${when}`).toEqual(handlerRuns(action));
         expect(world.store.toolCalls.slice(ledgerBefore).map(entry => `${entry.messageId}:${entry.tool}:${entry.outcome}`), `${where} ledger ${when}`)
           .toEqual(calls(action).map(call => `${latestDan(world).id}:${call.tool}:${refusedOn(call, surface) ? 'refused' : 'ok'}`));
         if (action.writes !== undefined) expect(domain.writes().slice(writesBefore), `${where} Google writes ${when}`).toHaveLength(per(action.writes));
@@ -1222,7 +1346,7 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
     // A late second PI turn, handler run or write would show by now.
     await sleep(1_000);
     expect(world.foundry.requests.filter(request => request.kind === 'turn'), `${surface} PI turns`).toHaveLength(domain.actions.length);
-    expect(runs, `${surface} handler runs in total`).toEqual(domain.actions.flatMap(action => calls(action).map(call => call.tool)));
+    expect(runs, `${surface} handler runs in total`).toEqual(domain.actions.flatMap(handlerRuns));
     await voice.end();
     return said;
   } finally {
@@ -1246,6 +1370,8 @@ describe('everyday actions through Chat, Voice and Live', () => {
     ['Maps and drives with the iPhone', mapsOnIphone],
     ['Maps and drives without an iPhone', mapsOnServer],
     ['drives Dan adjusted or removed', adjustedDrives],
+    ['the PC from the phone', pcControl],
+    ['Google Drive', driveFiles],
   ] as const)('%s run once and end the same way', { timeout: 600_000 }, async (_name, build) => {
     const outcomes: Said[][] = [];
     for (const surface of surfaces) outcomes.push(await perform(surface, build));

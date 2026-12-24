@@ -570,18 +570,19 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
       ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' }, refresh: false }
       : { ok: false as const, reason: 'unknown_session' as const, prefix: 'unk' },
   } as unknown as OwnerSessionService;
-  const counted = (modules: readonly BackendModule[]): BackendModule[] => modules.map((module) => !options.onToolRun || !module.tools ? module : {
+  const countRuns = (modules: readonly BackendModule[]): BackendModule[] => modules.map((module) => !options.onToolRun || !module.tools ? module : {
     ...module,
     tools: module.tools.map((tool) => ({
       ...tool,
       execute: (...args: Parameters<typeof tool.execute>) => { options.onToolRun!(tool.name); return tool.execute(...args); },
     })),
   });
-
   // A production module's tool replaces the stand-in of the same name.
-  const withFixtureTools = (modules: readonly BackendModule[]): BackendModule[] => {
-    const provided = new Set(modules.flatMap(module => (module.tools ?? []).map(tool => tool.name)));
-    return [{ id: 'parity', tools: fixtureTools().filter(tool => !provided.has(tool.name)), registerRoutes: async () => {} }, ...modules];
+  const counted = (modules: readonly BackendModule[]): BackendModule[] => {
+    const provided = new Set(modules.filter(module => module.id !== 'parity')
+      .flatMap(module => (module.tools ?? []).map(tool => tool.name)));
+    return countRuns(modules.map(module => module.id !== 'parity' ? module
+      : { ...module, tools: module.tools!.filter(tool => !provided.has(tool.name)) }));
   };
 
   const app = buildApp(liveService ? liveConfig : config, logger, {
@@ -607,10 +608,11 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
         connectTranscription: () => new WebSocket(maiUpstreamUrl),
         ...(greetingContinuity ? { greetingContinuity } : {}),
       }),
-      ...counted(withFixtureTools([
+      ...counted([
+        { id: 'parity', tools: fixtureTools(), registerRoutes: async () => {} },
         ...(options.modules ? options.modules(store) : daily.modules),
         createGoogleModule(options.googleFake?.client ?? google, { timeZone: 'Europe/Copenhagen', now: options.googleFake?.now ?? (() => fixedNow) }),
-      ])),
+      ]),
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway, registry, auth: secretAuth, monthlyCapDkk: options.monthlyCapDkk ?? 250 }) },
       ...(liveService ? [createLiveTrialModule({
         trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
