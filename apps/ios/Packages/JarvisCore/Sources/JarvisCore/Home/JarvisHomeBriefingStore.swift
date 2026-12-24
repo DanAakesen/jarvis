@@ -134,6 +134,8 @@ public final class JarvisHomeBriefingStore {
     @ObservationIgnored private let sleep: @Sendable (TimeInterval) async throws -> Void
     @ObservationIgnored private var session = UUID()
     @ObservationIgnored private var checkedAt: Date?
+    /// The host refused a follow-up from this copy; the next usable answer of the server clears it.
+    @ObservationIgnored private var isOutdated = false
     @ObservationIgnored private var gone: [String] = []
     @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var inflight: Task<Void, Never>?
@@ -209,6 +211,11 @@ public final class JarvisHomeBriefingStore {
         item.expiresAt > now() && failure == nil && !isLoading
     }
 
+    /// A Live call may be opened for this message: it is current and the host has not refused this copy.
+    public func canFollowUp(_ item: JarvisHomeBriefingItem) -> Bool {
+        !isOutdated && isCurrent(item)
+    }
+
     // MARK: Connection
 
     /// Starts serving one account. A second call with the reader already set is ignored.
@@ -255,6 +262,7 @@ public final class JarvisHomeBriefingStore {
         generatedAt = nil
         readAt = nil
         checkedAt = nil
+        isOutdated = false
         gone = []
         epoch += 1
         releaseVoteWaiters()
@@ -305,6 +313,22 @@ public final class JarvisHomeBriefingStore {
     /// asks for a new briefing, and a wait the server named holds it like any other read.
     public func reloadAfterLook() async {
         guard isConnected, !isHeld else { return }
+        let current = session
+        if let inflight {
+            await inflight.value
+            guard isConnected, session == current else { return }
+        }
+        await reload()
+    }
+
+    /// The host refused a follow-up as stale or unavailable, so this copy is behind however young it is. Reads again
+    /// unless the server named a wait; a read already in flight is dropped. No message is offered for another
+    /// follow-up until a usable answer arrives.
+    public func reloadAfterRefusal() async {
+        guard isConnected else { return }
+        isOutdated = true
+        checkedAt = nil
+        epoch += 1
         let current = session
         if let inflight {
             await inflight.value
@@ -567,6 +591,7 @@ public final class JarvisHomeBriefingStore {
         } else {
             items = live
             failure = nil
+            isOutdated = false
             generatedAt = briefing.generatedAt ?? generatedAt
         }
         // An answer of the server that leaves nothing to show (empty, or all dismissed) is a confirmation; messages

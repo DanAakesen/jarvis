@@ -307,14 +307,15 @@ struct JarvisTodayScreen: View {
     /// call is a plain one. Its id and revision go to Live; its text never does.
     private var briefingToDiscuss: JarvisHomeBriefingRef? {
         guard visibleSections.contains(.briefing), let item = model.briefing.selected,
-              model.briefing.isCurrent(item) else { return nil }
+              model.briefing.canFollowUp(item) else { return nil }
         return item.ref
     }
 
     /// Voice from Home. The message is staged just before Voice opens; only a call that is about to start in Live takes
-    /// it, and the root clears it when the navigation is refused.
+    /// it, and the root clears it when the navigation is refused. A refusal reads the briefing again.
     private func openVoice() {
-        voiceModel?.stageHomeBriefing(briefingToDiscuss)
+        let briefing = model.briefing
+        voiceModel?.stageHomeBriefing(briefingToDiscuss) { Task { await briefing.reloadAfterRefusal() } }
         onVoice()
     }
 

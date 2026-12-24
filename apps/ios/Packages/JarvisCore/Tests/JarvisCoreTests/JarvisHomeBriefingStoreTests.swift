@@ -136,6 +136,27 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(old, 2)
     }
 
+    func testARefusedFollowUpReadsAYoungCopyAgainAndOffersNothingUntilAnswered() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a", expires: 3_000)]))),
+            .failure(JarvisClientError.networkFailure),
+            .success(.briefing(briefing([item("a", revision: "r2", expires: 3_000)], generated: -10))),
+        ])
+        let store = makeStore(reader)
+        await store.reload()
+        XCTAssertTrue(store.canFollowUp(store.items[0]))
+        await store.reloadAfterRefusal()
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 2, "a young copy is read again")
+        XCTAssertFalse(store.canFollowUp(store.items[0]), "offline, the refused copy is not offered")
+        clock.advance(JarvisHomeBriefingStore.freshAfterFailure + 1)
+        await store.ensure()
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3)
+        XCTAssertEqual(store.items.map(\.revision), ["r2"])
+        XCTAssertTrue(store.canFollowUp(store.items[0]))
+    }
+
     func testUnavailableKeepsWhatIsStillTrueAndSaysSo() async {
         let reader = FakeBriefingReader(reads: [
             .success(.briefing(briefing([item("a", expires: 3_000)]))),
