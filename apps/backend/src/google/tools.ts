@@ -68,7 +68,7 @@ import {
 import { alignRecurrenceKind, calendarIdPattern, eventsPath } from './calendar-series.js';
 import { PendingGoogleActions, type GoogleActionScope, type ReplyGate } from './pending-actions.js';
 import { approvalNotPending, classifyApprovalReply } from '../core/approval.js';
-import { approvalDeciderFor } from '../core/approval-interpreter.js';
+import { approvalDeciderFor, approvalInterpretationFor } from '../core/approval-interpreter.js';
 import { detectLanguage } from '../proactive/language.js';
 import { safeErrorFields } from '../logging.js';
 
@@ -1076,13 +1076,22 @@ function replyGate(request: FastifyRequest, pending: PendingGoogleActions): Repl
   };
 }
 
-/** Mail writes run on Dan's own request, so a bare answer to a delete question must not count as one. */
-async function claimForMail(request: FastifyRequest, pending: PendingGoogleActions): Promise<void> {
+/** Mail writes run on Dan's own request, so an answer to a delete question must not count as one. */
+async function claimForMail(request: FastifyRequest, pending: PendingGoogleActions, signal: AbortSignal): Promise<void> {
   if (isPiWake(request)) return;
   const message = await currentDanMessage(request);
-  if (classifyApprovalReply(message.text) !== undefined) {
-    const previous = await previousMessageId(request, message.sessionId!, message.id);
-    if (previous !== undefined && pending.showedQuestion(previous)) throw new ToolRefusal(oneReplyOneThing);
+  const previous = await previousMessageId(request, message.sessionId!, message.id);
+  const asked = previous === undefined ? undefined : pending.questionShownIn(previous);
+  if (asked) {
+    // The same question the confirmation puts to the interpreter, so both share one judgment of this reply.
+    const { verdict, path } = await approvalInterpretationFor(request)({
+      reply: message.text, summary: asked.summary, family: asked.scope,
+      messageId: message.id, sessionId: message.sessionId!, actionKey: asked.actionKey,
+    }, signal);
+    if (path === 'failed') {
+      throw new ToolRefusal('Nothing was sent, changed or deleted. Jarvis could not tell whether Dan’s message answers the delete question. Ask him to request this again in its own message.');
+    }
+    if (verdict !== 'neither') throw new ToolRefusal(oneReplyOneThing);
   }
   if (!pending.claim(message.id, 'mail')) throw new ToolRefusal(oneReplyOneThing);
 }
@@ -3126,7 +3135,7 @@ export function createGoogleModule(
     tools: tools.map((tool) => (mailWriteTools.has(tool.name) ? {
       ...tool,
       execute: async (input, request, signal) => {
-        await claimForMail(request, pendingActions);
+        await claimForMail(request, pendingActions, signal);
         return tool.execute(input, request, signal);
       },
     } : tool)),

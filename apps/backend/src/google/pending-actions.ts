@@ -70,6 +70,13 @@ export type ReplyGate = (
   reply: ConversationMessage,
 ) => Promise<void>;
 
+/** What a stored question asked about: enough to judge a later reply the way its confirmation would. */
+export interface AskedQuestion {
+  readonly scope: GoogleActionScope;
+  readonly summary: string;
+  readonly actionKey: string;
+}
+
 export class PendingGoogleActions {
   onChanged: () => void = () => {};
   onConfirmationPending: (confirmation: BrowserConfirmation) => void | Promise<void> = () => {};
@@ -82,14 +89,14 @@ export class PendingGoogleActions {
   } | undefined;
 
   /** Stored replies that showed a delete or mail question, kept after the action itself is gone. */
-  private readonly questionReplies = new Map<string, true>();
+  private readonly questionReplies = new Map<string, AskedQuestion>();
   /** What each of Dan's messages was used to authorise. */
   private readonly authority = new Map<string, GoogleAuthority>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  showedQuestion(replyId: string): boolean {
-    return this.questionReplies.has(replyId);
+  questionShownIn(replyId: string): AskedQuestion | undefined {
+    return this.questionReplies.get(replyId);
   }
 
   /** One message authorises one kind of thing. False when it was already used for another. */
@@ -284,7 +291,8 @@ export class PendingGoogleActions {
     return {
       question: action.question,
       shown: (replyId, answerable) => {
-        remembered(this.questionReplies, replyId, true);
+        remembered(this.questionReplies, replyId,
+          { scope: action.scope, summary: action.summary, actionKey: action.code });
         if (answerable) action.askedReplyId = replyId;
       },
     };

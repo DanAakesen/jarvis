@@ -1,8 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyRequest } from 'fastify';
 import pino from 'pino';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { localDateTimeUtc } from '../calendar-time.js';
+import { createApprovalInterpreter, type ApprovalInterpreter } from '../core/approval-interpreter.js';
 import { vaultCredentials, type Account, type ICloudCredentials } from '../icloud/credentials.js';
 import { ICloudCalendar } from '../icloud/calendar.js';
 import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
@@ -1384,7 +1385,7 @@ describe('refusals and failures in plain English', () => {
 
 describe('calendar deletes wait for Dan’s confirmation', () => {
   /** A chat thread: Dan's messages, Jarvis's replies, and the delete tools reading both from the store. */
-  function chat(options: Parameters<typeof scriptedGoogle>[0] = {}, approvalInterpreter?: () => Promise<Json>) {
+  function chat(options: Parameters<typeof scriptedGoogle>[0] = {}, approvalInterpreter?: ApprovalInterpreter) {
     const clock = { at: Date.parse('2026-11-23T07:00:00Z') };
     const pendingActions = new PendingGoogleActions(() => clock.at);
     const { client, calls, events } = scriptedGoogle({
@@ -1461,25 +1462,55 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
     }
   });
 
-  it('one longer reply read as agreement sends mail or deletes, never both', async () => {
+  /** The real interpreter with a scripted model, for the sentences the fixed phrases do not cover. */
+  function judged() {
+    const model = vi.fn(async ({ user }: { user: string }) => JSON.stringify({
+      verdict: /Ja, slet den|yes, delete it/u.test(user) ? 'approve' : /Nej, behold den/u.test(user) ? 'decline' : 'neither',
+      confidence: 1,
+    }));
+    return { model, interpreter: createApprovalInterpreter({ model }) };
+  }
+
+  it.each(['Ja, slet den', 'yes, delete it'])('"%s" deletes and cannot also write mail, in either order', async (words) => {
     for (const mailFirst of [true, false]) {
-      const { add, ask, call, confirm, deletes, mailWrites } = chat({}, async () => ({ verdict: 'approve', path: 'model' }));
+      const { model, interpreter } = judged();
+      const { add, ask, call, confirm, deletes, mailWrites } = chat({}, interpreter);
       const { code } = await ask();
-      const yes = add('dan', 'Yes, go ahead with that and the mail too');
-      if (mailFirst) {
-        expect(await call('mail_send', sendNote, yes)).toMatchObject({ status: 'completed' });
-        expect(await confirm(code, yes)).toEqual(oneThing);
-      } else {
-        expect(await confirm(code, yes)).toMatchObject({ deleted: true });
-        expect(await call('mail_send', sendNote, yes)).toEqual(oneThing);
-      }
-      expect(mailWrites()).toHaveLength(mailFirst ? 1 : 0);
-      expect(deletes()).toHaveLength(mailFirst ? 0 : 1);
+      const yes = add('dan', words);
+      if (mailFirst) expect(await call('mail_send', sendNote, yes)).toEqual(oneThing);
+      expect(await confirm(code, yes)).toMatchObject({ status: 'completed', deleted: true });
+      if (!mailFirst) expect(await call('mail_send', sendNote, yes)).toEqual(oneThing);
+      expect(mailWrites()).toEqual([]);
+      expect(deletes()).toHaveLength(1);
+      expect(model).toHaveBeenCalledTimes(1);
     }
   });
 
+  it('a longer no keeps the event and cannot write mail, in either order', async () => {
+    for (const mailFirst of [true, false]) {
+      const { add, ask, call, confirm, deletes, mailWrites } = chat({}, judged().interpreter);
+      const { code } = await ask();
+      const no = add('dan', 'Nej, behold den');
+      if (mailFirst) expect(await call('mail_send', sendNote, no)).toEqual(oneThing);
+      expect(await confirm(code, no)).toMatchObject({ status: 'cancelled' });
+      if (!mailFirst) expect(await call('mail_send', sendNote, no)).toEqual(oneThing);
+      expect(mailWrites()).toEqual([]);
+      expect(deletes()).toEqual([]);
+    }
+  });
+
+  it('writes no mail when the reply to the question cannot be judged', async () => {
+    const { add, ask, call, confirm, deletes, mailWrites } = chat();
+    const { code } = await ask();
+    const yes = add('dan', 'Ja, slet den');
+    expect(await call('mail_send', sendNote, yes)).toEqual({ refused: expect.stringContaining('could not tell') });
+    expect(await confirm(code, yes)).toHaveProperty('refused');
+    expect(mailWrites()).toEqual([]);
+    expect(deletes()).toEqual([]);
+  });
+
   it('runs a mail request made in its own message, also after a delete question', async () => {
-    const { add, ask, call, mailWrites, deletes } = chat();
+    const { add, ask, call, mailWrites, deletes } = chat({}, judged().interpreter);
     await ask();
     expect(await call('mail_send', sendNote, add('dan', 'Send Ann a note saying hi'))).toMatchObject({ status: 'completed' });
     add('jarvis', 'Sent.');
@@ -1662,7 +1693,7 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
     const draft = { draftId: 'draft-1' };
 
     /** Dan asks, the draft delete is only proposed and Jarvis puts the question to him. */
-    async function asked(headers: Record<string, string> = {}, interpreter?: () => Promise<Json>) {
+    async function asked(headers: Record<string, string> = {}, interpreter?: ApprovalInterpreter) {
       const thread = chat({}, interpreter);
       const request = thread.add('dan', 'Delete the old note draft');
       const proposed = await thread.call('mail_delete_draft', draft, request, headers);
@@ -1739,19 +1770,15 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
       expect(draftDeletes()).toEqual([]);
     });
 
-    it('cannot let one yes both delete the draft and send mail, in either order', async () => {
+    it('a longer yes to the draft question deletes and cannot also send mail, in either order', async () => {
       for (const sendFirst of [true, false]) {
-        const { add, call, approve, mailWrites, draftDeletes } = await asked({}, async () => ({ verdict: 'approve', path: 'model' }));
-        const yes = add('dan', 'Yes, go ahead with that and the mail too');
-        if (sendFirst) {
-          expect(await call('mail_send', sendNote, yes)).toMatchObject({ status: 'completed' });
-          expect(await approve(yes)).toEqual(oneThing);
-        } else {
-          expect(await approve(yes)).toMatchObject({ deleted: true });
-          expect(await call('mail_send', sendNote, yes)).toEqual(oneThing);
-        }
+        const { add, call, approve, mailWrites, draftDeletes } = await asked({}, judged().interpreter);
+        const yes = add('dan', 'yes, delete it');
+        if (sendFirst) expect(await call('mail_send', sendNote, yes)).toEqual(oneThing);
+        expect(await approve(yes)).toMatchObject({ deleted: true });
+        if (!sendFirst) expect(await call('mail_send', sendNote, yes)).toEqual(oneThing);
         expect(mailWrites()).toHaveLength(1);
-        expect(draftDeletes()).toHaveLength(sendFirst ? 0 : 1);
+        expect(draftDeletes()).toHaveLength(1);
       }
     });
 
