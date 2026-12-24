@@ -1406,27 +1406,35 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
       getDanMessagesAfter: async ({ after }: { after: string }) => history.filter((item) => item.role === 'dan' && Number(item.id) > Number(after)),
       getHistory: async ({ before }: { before: string }) => ({ messages: history.filter((item) => Number(item.id) < Number(before)).slice(-1) }),
     };
-    const call = async (name: string, input: Json, message: (typeof history)[number], headers: Record<string, string> = {}) => {
+    const call = async (name: string, input: Json, message: (typeof history)[number], headers: Record<string, string> = {},
+      signal = AbortSignal.timeout(5_000)) => {
       const request = {
         headers, principal: { objectId: 'owner' }, agentPrincipal: null, jarvisConversationMessage: message,
         server: { conversationStore }, log: { info() {}, error() {} },
       } as unknown as FastifyRequest;
       try {
-        return await module.tools.find((tool) => tool.name === name)!.execute(input, request, AbortSignal.timeout(5_000)) as Json;
+        return await module.tools.find((tool) => tool.name === name)!.execute(input, request, signal) as Json;
       } catch (error) {
         if (error instanceof ToolRefusal) return { refused: error.message };
         throw error;
       }
     };
+    /** Stores Jarvis's reply as the chat route does: the server's delete question last, then recorded as asked. */
+    const reply = (text: string, turn: string) => {
+      const proposal = pendingActions.unaskedQuestion('7', turn);
+      const message = add('jarvis', proposal ? `${text}\n\n${proposal.question}` : text, turn);
+      proposal?.asked(message.id);
+      return message;
+    };
     /** Dan asks, the delete is only proposed and Jarvis puts the question to him. */
     const ask = async (eventId = 'planning', headers: Record<string, string> = {}) => {
       const request = add('dan', `Delete ${eventId}`);
       const proposed = await call('calendar_delete_event', { eventId }, request, headers);
-      add('jarvis', 'Delete it?', request.id);
+      reply('Sure.', request.id);
       return { request, proposed, code: proposed.confirmationCode as string };
     };
-    const confirm = (code: string, message: (typeof history)[number], headers: Record<string, string> = {}) =>
-      call('calendar_confirm_change', { confirmationCode: code }, message, headers);
+    const confirm = (code: string, message: (typeof history)[number], headers: Record<string, string> = {}, signal?: AbortSignal) =>
+      call('calendar_confirm_change', { confirmationCode: code }, message, headers, signal);
     const tap = async () => {
       const [card] = pendingActions.pendingBrowserConfirmations();
       return card ? pendingActions.resolveBrowserConfirmation(card.id, 'approve', AbortSignal.timeout(5_000)) : false;
@@ -1499,6 +1507,25 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
     expect(await confirm(confirmationCode as string, request)).toHaveProperty('refused');
     expect(await confirm(confirmationCode as string, earlier)).toHaveProperty('refused');
     expect(deletes()).toEqual([]);
+  });
+
+  it('needs a card tap when the question never reached a stored reply', async () => {
+    const { add, call, confirm, tap, deletes } = chat();
+    const request = add('dan', 'Delete planning');
+    const { confirmationCode } = await call('calendar_delete_event', { eventId: 'planning' }, request);
+    add('jarvis', 'Delete "Planning" from Google Calendar?', request.id);
+    expect(await confirm(confirmationCode as string, add('dan', 'Yes'))).toHaveProperty('refused');
+    expect(deletes()).toEqual([]);
+    await tap();
+    expect(deletes()).toHaveLength(1);
+  });
+
+  it('deletes nothing when the confirmation is cancelled', async () => {
+    const { add, ask, confirm, deletes, pendingActions } = chat();
+    const { code } = await ask();
+    expect(await confirm(code, add('dan', 'Yes'), {}, AbortSignal.abort())).toHaveProperty('refused');
+    expect(deletes()).toEqual([]);
+    expect(pendingActions.pendingBrowserConfirmations()).toHaveLength(1);
   });
 
   it('never deletes on a spoken yes, but a card tap does', async () => {

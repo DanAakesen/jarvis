@@ -1042,26 +1042,24 @@ function spokenRequest(request: FastifyRequest): boolean {
     (request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice');
 }
 
-/** True when this is Dan's first message after the asking turn and it follows that turn's own reply. */
-async function repliesToQuestion(
-  request: FastifyRequest, sessionId: string, askedIn: string, replyId: string,
+/** True when the message right before Dan's reply is the stored reply that carried this proposal's question. */
+async function answersQuestion(
+  request: FastifyRequest, sessionId: string, askedReplyId: string | undefined, replyId: string,
 ): Promise<boolean> {
   const store = request.server?.conversationStore;
-  if (!store) return false;
-  const [next] = await store.getDanMessagesAfter({ sessionId, after: askedIn, limit: 1 });
-  if (next?.id !== replyId) return false;
+  if (!store || askedReplyId === undefined) return false;
   const { messages: [previous] } = await store.getHistory({ sessionId, before: replyId, limit: 1 });
-  return previous?.role === 'jarvis' && previous.replyToTurnId === askedIn;
+  return previous?.id === askedReplyId;
 }
 
-// A delete needs a card tap or a typed reply to the question just asked; an earlier or unrelated "yes" is not one.
+// A delete needs a card tap or a typed reply to the server's own question; an earlier or unrelated "yes" is not one.
 function deleteReplyGate(request: FastifyRequest): ReplyGate {
-  return async ({ sourceMessageId, sourceSessionId }, reply) => {
+  return async ({ sourceSessionId, askedReplyId }, reply) => {
     if (spokenRequest(request)) {
       throw new ToolRefusal('Nothing was deleted. A spoken yes cannot delete a calendar event. Tell Dan to tap Approve on Now or in the notification.');
     }
-    if (!await repliesToQuestion(request, sourceSessionId, sourceMessageId, reply.id)) {
-      throw new ToolRefusal('Nothing was deleted. Dan’s message does not directly answer the delete question. If he still wants it, call calendar_delete_event again and ask him, or he can tap Approve.');
+    if (!await answersQuestion(request, sourceSessionId, askedReplyId, reply.id)) {
+      throw new ToolRefusal('Nothing was deleted. Dan’s message does not directly answer the delete question. If he still wants it, call calendar_delete_event again so the question is shown again, or he can tap Approve.');
     }
   };
 }
@@ -1077,7 +1075,7 @@ function deleteQuestion(
     expiresAt: pending.expiresAt,
     instruction: spokenRequest(request)
       ? 'Nothing has been deleted. Tell Dan in one short sentence what would be deleted and that he approves it by tapping Approve on Now or in the notification. A spoken yes does not delete. Never say it is deleted.'
-      : 'Nothing has been deleted. Ask Dan one short yes-or-no question naming the event and date, without showing the code; he can also tap Approve on Now. Only when his next reply agrees, call calendar_confirm_change with confirmationCode. Never say it is deleted before that succeeds.',
+      : 'Nothing has been deleted. Jarvis adds the exact delete question to the end of your reply, so do not ask it or any other question yourself, and never show the code. He can also tap Approve on Now. Only when his next reply agrees, call calendar_confirm_change with confirmationCode. Never say it is deleted before that succeeds.',
   };
 }
 
@@ -2365,15 +2363,17 @@ export function createGoogleModule(
             return deleteQuestion(request, waiting);
           }
           if (waiting?.requestKey === requestKey && (spokenRequest(request) ||
-              await repliesToQuestion(request, source.sessionId, waiting.sourceMessageId, source.id))) {
+              await answersQuestion(request, source.sessionId, waiting.askedReplyId, source.id))) {
             return deleteQuestion(request, waiting);
           }
+          const summary = deleteSummary(event, timeZone, sendToWork);
           return deleteQuestion(request, pendingActions.stage({
             scope: 'calendar',
             sourceMessageId: source.id,
             sourceSessionId: source.sessionId,
-            summary: deleteSummary(event, timeZone, sendToWork),
+            summary,
             guardedReply: true,
+            question: `Confirm this delete: ${summary.replace(/\s+/g, ' ')} Reply yes to delete it, or no to keep it.`,
             requestKey,
             execute: async (confirmSignal) => {
               try {

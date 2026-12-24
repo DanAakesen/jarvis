@@ -200,6 +200,19 @@ function setupChatApp(
   return { app, runTurn, messages, savedVoiceWindows };
 }
 
+function calendarToolsModule(client: Parameters<typeof createGoogleModule>[0]): BackendModule {
+  const google = createGoogleModule(client, {
+    timeZone: 'Europe/Copenhagen',
+    now: () => new Date('2026-12-15T07:00:00Z'),
+  });
+  return {
+    id: 'test-google-calendar',
+    registerRoutes: async () => {},
+    registerServices: google.registerServices,
+    tools: google.tools.filter((tool) => tool.name.startsWith('calendar_')),
+  };
+}
+
 function authHeaders(turnMessageId: string, extra: Record<string, string> = {}) {
   return {
     authorization: 'Bearer agent.b.c',
@@ -500,15 +513,7 @@ describe('server-derived nativeResults (#2588)', () => {
       },
     };
 
-    const googleTools = createGoogleModule(fakeGoogle, {
-      timeZone: 'Europe/Copenhagen',
-      now: () => new Date('2026-12-15T07:00:00Z'),
-    }).tools;
-    const calendarModule: BackendModule = {
-      id: 'test-google-calendar',
-      registerRoutes: async () => {},
-      tools: googleTools.filter((tool) => tool.name.startsWith('calendar_')),
-    };
+    const calendarModule = calendarToolsModule(fakeGoogle);
 
     // Turn 1: list primary + secondary (verified readOnly), create an event and ask to delete ev-primary (only asked).
     // Turn 2: Dan says yes; list again and confirm the delete -> ev-primary pruned!
@@ -620,6 +625,111 @@ describe('server-derived nativeResults (#2588)', () => {
     });
     expect(resFree.statusCode).toBe(200);
     expect(app.nativeResults.finalizeChatReply({ ownerId, turnId: '999', blocks: [] }).nativeResults).toBeUndefined();
+  });
+
+  describe('a typed yes deletes only after the server’s own question', () => {
+    const question = 'Confirm this delete: Delete "Dentist" (15 December 2026 at 10:00) from Google Calendar. Reply yes to delete it, or no to keep it.';
+
+    type Server = ReturnType<typeof buildApp>;
+    function chat(script: (round: number, turn: {
+      server: Server; propose: () => Promise<void>; confirm: () => Promise<string>;
+    }) => AsyncGenerator<string>) {
+      const deletes: Array<string | undefined> = [];
+      const calendar = calendarToolsModule({
+        request: async (_api: string, path: string, options?: { method?: string; ifMatch?: string }) => {
+          if (options?.method === 'DELETE') { deletes.push(options.ifMatch); return {}; }
+          if (path.includes('/events/ev-primary')) {
+            return { id: 'ev-primary', etag: '"et-1"', summary: 'Dentist',
+              start: { dateTime: '2026-12-15T09:00:00Z' }, end: { dateTime: '2026-12-15T10:00:00Z' } };
+          }
+          return { items: [] };
+        },
+      });
+      let round = 0;
+      let code = '';
+      const app = setupChatApp(async function* (server, turnId) {
+        const call = async (tool: string, payload: Record<string, unknown>) => (await server.inject({
+          method: 'POST', url: `/tools/${tool}`, payload, headers: authHeaders(turnId),
+        })).json() as { outcome: string; result: { confirmationCode?: string; status?: string } };
+        yield* script(++round, {
+          server,
+          propose: async () => { code = (await call('calendar_delete_event', { eventId: 'ev-primary' })).result.confirmationCode!; },
+          confirm: async () => {
+            const done = await call('calendar_confirm_change', { confirmationCode: code });
+            return done.result.status ?? done.outcome;
+          },
+        });
+      }, [calendar]);
+      const send = async (text: string) => {
+        const frames = await app.runTurn(text);
+        return {
+          reply: frames.find((frame) => frame.name === 'done')!.data.text as string,
+          streamed: frames.filter((frame) => frame.name === 'delta').map((frame) => frame.data.text).join(''),
+        };
+      };
+      return { send, deletes };
+    }
+
+    it.each([
+      ['no question from the model', 'Okay.'],
+      ['a question about another event', 'Should I delete Standup?'],
+      ['an unrelated final question', 'I can remove that. Do you also want a reminder?'],
+    ])('ends the reply with the exact delete question after %s', async (_name, words) => {
+      const outcomes: string[] = [];
+      const { send, deletes } = chat(async function* (round, { propose, confirm }) {
+        if (round === 1) { await propose(); yield words; return; }
+        outcomes.push(await confirm());
+        yield 'Done.';
+      });
+      const asked = await send('Delete the dentist, and remind me about milk');
+      expect(asked.reply).toBe(`${words}\n\n${question}`);
+      expect(asked.streamed).toBe(asked.reply);
+      expect(deletes).toEqual([]);
+      await send('Yes');
+      expect(outcomes).toEqual(['completed']);
+      expect(deletes).toEqual(['"et-1"']);
+    });
+
+    it('refuses a yes typed before the question was shown, then takes the next one', async () => {
+      const outcomes: string[] = [];
+      const { send, deletes } = chat(async function* (round, { server, propose, confirm }) {
+        if (round === 1) {
+          await propose();
+          const steer = await server.inject({ method: 'POST', url: '/conversation/sessions/7/steer',
+            payload: { text: 'Yes' }, headers: { authorization: 'Bearer a.b.c' } });
+          expect(steer.statusCode).toBe(202);
+          yield 'One moment.';
+          return;
+        }
+        outcomes.push(await confirm());
+        yield round === 2 ? 'Not yet.' : 'Done.';
+      });
+      expect((await send('Delete the dentist')).reply).toBe(`Not yet.\n\n${question}`);
+      expect(deletes).toEqual([]);
+      await send('Yes');
+      expect(outcomes).toEqual(['refused', 'completed']);
+      expect(deletes).toEqual(['"et-1"']);
+    });
+
+    it('does not take a yes that was refused as busy and sent after the question', async () => {
+      const outcomes: string[] = [];
+      const { send, deletes } = chat(async function* (round, { server, propose, confirm }) {
+        if (round === 1) {
+          await propose();
+          const busy = await server.inject({ method: 'POST', url: '/conversation/sessions/7/turns',
+            payload: { text: 'Yes' }, headers: { authorization: 'Bearer a.b.c' } });
+          expect(busy.json()).toMatchObject({ code: 'chat_turn_active' });
+          yield 'One moment.';
+          return;
+        }
+        outcomes.push(await confirm());
+        yield 'Not yet.';
+      });
+      await send('Delete the dentist');
+      await send('Yes');
+      expect(outcomes).toEqual(['refused']);
+      expect(deletes).toEqual([]);
+    });
   });
 
   it('Voice: keeps live Phone Voice presentation unchanged, archives verified results on delivery failure, and blocks forged Voice window links', async () => {

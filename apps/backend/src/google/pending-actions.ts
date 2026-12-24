@@ -40,6 +40,10 @@ interface PendingAction {
   readonly items?: readonly string[];
   /** A destructive write: a card tap approves it, and a reply only when the caller's gate also accepts that reply. */
   readonly guardedReply?: true;
+  /** The server's own words asking Dan about this write, stored at the end of a reply so a typed yes has something to answer. */
+  readonly question?: string;
+  /** The stored reply that carried the question. Unset means Dan was never provably asked. */
+  askedReplyId?: string;
   /** Identifies the exact write, so a repeated proposal is not asked twice. */
   readonly requestKey?: string;
   readonly execute: (signal: AbortSignal) => Promise<unknown>;
@@ -49,7 +53,7 @@ interface PendingAction {
 
 /** Throws a refusal when an agreeing reply is not proof enough for a guarded action. */
 export type ReplyGate = (
-  action: { readonly sourceMessageId: string; readonly sourceSessionId: string },
+  action: { readonly sourceSessionId: string; readonly askedReplyId?: string },
   reply: ConversationMessage,
 ) => Promise<void>;
 
@@ -227,10 +231,22 @@ export class PendingGoogleActions {
       sourceMessageId: action.sourceMessageId,
       sourceSessionId: action.sourceSessionId,
       requestKey: action.requestKey,
+      askedReplyId: action.askedReplyId,
       summary: action.summary,
       confirmationCode: action.code,
       expiresAt: action.confirmation.presentation.expiresAt,
     } : undefined;
+  }
+
+  /** The question still to be shown for a proposal staged by this chat turn or one of its follow-ups. */
+  unaskedQuestion(sessionId: string, turnRootMessageId: string):
+    { readonly question: string; readonly asked: (replyId: string) => void } | undefined {
+    this.removeExpired();
+    const action = [...this.actions.values()].find((candidate) => candidate.question !== undefined &&
+      candidate.askedReplyId === undefined && candidate.sourceSessionId === sessionId &&
+      BigInt(candidate.sourceMessageId) >= BigInt(turnRootMessageId));
+    if (action?.question === undefined) return undefined;
+    return { question: action.question, asked: (replyId) => { action.askedReplyId = replyId; } };
   }
 
   pendingBrowserConfirmations(): readonly BrowserConfirmation[] {

@@ -250,6 +250,8 @@ interface ActiveChatTurn {
   roundController: AbortController | null;
   steeringWrites: Promise<void>;
   readonly pendingFollowUps: PendingChatFollowUp[];
+  /** A request was refused as busy. A client may send it after this reply, so it cannot count as Dan's answer to it. */
+  refusedWhileAnswering?: boolean;
 }
 
 function validId(value: string): boolean {
@@ -843,6 +845,7 @@ return {
       if (recoverableTurns.size >= 20) return reply.code(429).send({ error: 'Too many recent replies. Try again shortly.' });
       const busyTurn = activeTurns.get(sessionId);
       if (busyTurn) {
+        busyTurn.refusedWhileAnswering = true;
         // Nothing is stored for the refused request, so it has no turn id. The typed body lets a client queue it as its own next
         // turn instead of steering a turn it does not own; turnId is the running turn, only when it can be attached to.
         const running = busyTurn.runtimeTest === undefined && recoverableTurns.has(busyTurn.rootMessageId) ? busyTurn.rootMessageId : undefined;
@@ -1446,6 +1449,13 @@ return {
             });
             const replyBlocks = finalizedReply?.blocks ?? rawReplyBlocks;
             const replyNativeResults = finalizedReply?.nativeResults;
+            // The server words the delete question itself, so the stored reply ends with exactly what a yes would approve.
+            const proposal = app.pendingGoogleActions?.unaskedQuestion(sessionId, userMessage.id);
+            if (proposal) {
+              const question = `${partial.trim() ? '\n\n' : ''}${proposal.question}`;
+              partial += question;
+              yield streamEvent('delta', { text: question });
+            }
             if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError(piRequested && nothingRan());
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
@@ -1466,6 +1476,7 @@ return {
               } : {}),
             });
             if (!assistantMessage) throw new Error('Chat session ended');
+            if (!activeTurn.refusedWhileAnswering) proposal?.asked(assistantMessage.id);
             if (piRequested && !receiptFailure && turnFastPathReply === undefined) {
               app.workContext?.recordReply(request.principal!.objectId, {
                 sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
