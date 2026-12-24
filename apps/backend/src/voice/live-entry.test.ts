@@ -7224,6 +7224,54 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs[1]!.text).toBe('Add milk. Please.');
   });
 
+  // As the sideband reflects Dan's input audio (PCM16, 48 bytes a millisecond); the content is never read.
+  const reflectedAudio = (ms: number) => ({ type: 'session.input_audio.append', audio: Buffer.alloc(ms * 48, 7).toString('base64') });
+
+  // The same events in the same order; only where the first words sit on the session timeline differs from the 3 s of audio at Send.
+  it.each([
+    ['transcribes words said before Send', 1_000, ' Stop.', ['Stop.']],
+    ['transcribes words said before Send', 1_000, undefined, []],
+    ['hears the same words said after Send', 4_000, ' Stop.', ['Delete the old file. Stop.']],
+    ['hears the same words said after Send', 4_000, undefined, ['Delete the old file.']],
+  ] as const)('after an unspoken typed message, when Live late %s (at %i ms) and then %j', async (_name, at, more, asked) => {
+    const logs: string[] = [];
+    const call = await startTrialCall({ logs });
+    const { service, provider, sessionId } = call;
+    const live = speaker(service, sessionId);
+    service.emit(sessionId, reflectedAudio(3_000));
+    await quiet(200);
+    const turn = await sendTyped(call);
+    live.dan('Delete the old file.', at);
+    if (more) live.dan(more, 5_200);
+    await quiet();
+    turn.fail('upstream is gone');
+    await quiet(200);
+    live.handoff(1, 6_000);
+    live.toolCall(1);
+    if (asked.length > 0) await until(() => provider.runs.length === 2, 'the spoken turn');
+    else await until(() => JSON.stringify(service.received(sessionId)).includes('typed_answer_only'), 'the refusal handed back to the model');
+    expect(provider.runs.slice(1).map(run => run.text)).toEqual(asked);
+    expect(logs.filter(line => line.includes('"msg":"voice.live_entry.typed_boundary"') && line.includes('"outcome":"audio"'))).toHaveLength(1);
+  });
+
+  it.each(['runs', 'has ended unanswered'])('keeps a Stop that starts before where the audio stood at Send, while the typed message %s', async state => {
+    const call = await startTrialCall();
+    const { service, provider, sessionId } = call;
+    const live = speaker(service, sessionId);
+    service.emit(sessionId, reflectedAudio(3_000));
+    await quiet(200);
+    const turn = await sendTyped(call);
+    if (state !== 'runs') { turn.fail('upstream is gone'); await quiet(200); }
+    live.dan('Delete the old file.', 1_000);
+    live.dan(' Stop.', 2_500);
+    live.handoff(1, 4_000);
+    live.toolCall(1);
+    await quiet(200);
+    if (state === 'runs') turn.fail('upstream is gone');
+    await until(() => provider.runs.length === 2, 'the spoken turn');
+    expect(provider.runs[1]!.text).toBe('Stop.');
+  });
+
   it('keeps the boundary where a typed message was first sent when its frame arrives twice', async () => {
     const call = await startTrialCall();
     const { service, provider, device, sessionId } = call;
@@ -9561,6 +9609,31 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(asked('none')).toEqual({ status: 'words', text: 'Tomorrow.' });
     expect(asked('unanswered')).toEqual({ status: 'words', text: 'Tomorrow.' });
     expect(asked('replayed')).toEqual({ status: 'words', text: 'Call Mum. Tomorrow.' });
+  });
+
+  // What arrives after Send is the same in kind each time; a delegation follows at 9 s. No acknowledgement of anything is given.
+  it.each([
+    ['late old words and then Stop, no audio reflected', undefined, [], [['Delete the file.', 1_000], [' Stop.', 2_000]], 'Stop.'],
+    ['unpunctuated old words, and stop past where the audio stood', 3_000, [], [['delete the file', 2_000], [' stop', 3_200]], 'stop'],
+    ['unpunctuated old words, and stop after a pause', undefined, [], [['delete the file', 1_000], [' stop', 5_200]], 'stop'],
+    ['old words transcribed before Send, and stop after it', undefined, [['delete the file', 1_000]], [[' stop', 2_000]], 'stop'],
+    ['a cancel that comes in pieces', undefined, [], [['Delete the file.', 1_000], [' No,', 2_000], [' cancel that.', 2_600]], 'No, cancel that.'],
+    ['a stop that belongs to its sentence', undefined, [], [['Don’t', 1_000], [' stop.', 1_300]], 'Don’t stop.'],
+    ['a sentence that ends in the word', undefined, [], [['Add a bus', 1_000], [' stop', 1_300]], 'Add a bus stop'],
+    ['all of it said after where the audio stood', 500, [], [['Delete the old file.', 1_000], [' Stop.', 5_200]], 'Delete the old file. Stop.'],
+  ] as const)('after a typed message, takes a bare cancel without the older words: %s', (_name, audio, earlier, later, asked) => {
+    for (const unanswered of [false, true]) {
+      const words = createLiveSpokenWords();
+      const say = ([delta, start_ms]: readonly [string, number]) =>
+        words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+      if (audio !== undefined) words.observe({ type: 'session.input_audio.append', audio: Buffer.alloc(audio * 48).toString('base64') });
+      earlier.forEach(say);
+      const sent = words.typedMessageSent();
+      if (unanswered) sent.unanswered();
+      later.forEach(say);
+      words.observe({ type: 'session.delegation.created', offset_ms: 9_000, delegation: { id: 'd' } });
+      expect(words.read('d')).toEqual({ status: 'words', text: asked });
+    }
   });
 
   it('takes a delegation after a typed hand-off as the model reading that answer unless Dan has spoken since', () => {

@@ -42,8 +42,16 @@
  * unverified: without a capital or a number at its start nothing is carried, an answered sentence written without its full stop
  * would be taken again with a follow-on in lower case, a number or "I", and any other words that arrive too late for their request
  * stay in front of the next one. With no earlier delegation, a reply whose transcript arrives after a later read is still no
- * boundary for it. Where a typed message was sent is only as late as what had been heard of by then, so words said before it and
- * transcribed after it can lie past that point; only a handed-over answer's acknowledgement places them.
+ * boundary for it.
+ *
+ * What had been heard of when a typed message was sent lags what had been said. Where the sideband reflects Dan's input audio, how
+ * much had arrived as the message came in is a second, later boundary under the same two conditions. It is an estimate: that the
+ * audio's length is a place on the session timeline is unverified (G1), and words said just before Send can still be on their way.
+ * Without reflected audio, words said before Send and transcribed after it can lie past the boundary.
+ *
+ * A bare "stop" or "cancel" that arrives after a typed message and stands by itself reaches a tool whatever those boundaries say,
+ * and nothing said before it goes along: a cancel repeats no action. It stands by itself after a finished sentence, a pause, a
+ * capital or the Send. Run on in lower case with no full stop, no pause and no such boundary, it cannot be told from one sentence.
  *
  * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
  * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
@@ -61,6 +69,8 @@ export type LiveSpokenWordsRead =
   | { readonly status: 'no_transcript' };
 
 export interface LiveTypedSend {
+  /** How far the reflected audio had run past the latest transcript at Send; absent when the sideband reflected no audio. */
+  readonly audioLagMs?: number;
   /** The press was one already saved, sent again: it starts no newer turn. */
   replayed(): void;
   /** The typed message's turn ended without its answer being handed to this session's model. */
@@ -144,6 +154,12 @@ const CARRIES_ON = /^[\s"'’“‘«(-]*(?:\p{Ll}|\p{N}|[,;:–—]|I(?![\p{L}\
 const LEFT_OPEN = /[,;:–—]\s*$/u;
 /** Nothing but "not" or "ikke", closed as its own sentence and written as the end of the one before. */
 const LONE_NEGATION = /^[\s,;:–—-]*(?:not|ikke)\s*[.!]+\s*$/u;
+/** Nothing but a cancel, in English or Danish. */
+const BARE_CANCEL = /^[\s"'“‘«(-]*(?:(?:no|okay|ok|wait|please|nej|vent)[\s,.!-]+)*(?:stop|cancel|annuller|annullér|afbryd)(?:[\s,.!]+(?:stop|it|that|this|now|please|det|den|nu))*[\s.!…"'”’»)\]-]*$/iu;
+const BARE_CANCEL_MAX_CHARS = 60;
+const BEGINS_CAPITAL = /^[\s"'“‘«(-]*\p{Lu}/u;
+// PCM16 mono 24 kHz, as the sideband reflects Dan's input audio.
+const PCM_BYTES_PER_MS = 48;
 
 const runsInto = (earlier: LiveFragment, later: LiveFragment) =>
   !ENDS_SENTENCE.test(earlier.text) && later.start - earlier.end <= LIVE_SENTENCE_PAUSE_MS;
@@ -168,10 +184,12 @@ export function createLiveSpokenWords(): LiveSpokenWords {
   const output: LiveFragment[] = [];
   // Each typed turn's boundary (a hand-off, or an unanswered message) with the latest place on the timeline heard of by then and,
   // once known, where it starts on it; and how many of them each delegation was first seen after.
-  const typed: Array<{ readonly eventId: string | undefined; readonly seen: number; at?: number }> = [];
+  const typed: Array<{ readonly eventId: string | undefined; readonly seen: number; at?: number; readonly audio?: number | undefined }> = [];
   const typedBefore = new Map<string, number>();
-  // Each typed message still counted as a new turn, with the latest place on the timeline heard of when it was sent.
-  const sends = new Set<{ readonly seen: number }>();
+  // Each typed message still counted as a new turn: the latest place on the timeline heard of when it was sent, where the reflected
+  // audio had got to when that is later, and how many input fragments had arrived.
+  const sends = new Set<{ readonly seen: number; readonly audio: number | undefined; readonly fragments: number }>();
+  let audioBytes = 0;
   let latest = 0;
   // A redelivered input fragment (same words at the same place) is not said twice.
   const taken = new Set<string>();
@@ -183,6 +201,31 @@ export function createLiveSpokenWords(): LiveSpokenWords {
   const passedElsewhere = (fragment: LiveFragment, delegationId: string) => (passedOn.get(fragment) ?? delegationId) !== delegationId;
   const byStart = (fragments: readonly LiveFragment[]) => [...fragments].sort((left, right) => left.start - right.start);
   const askedAfter = (at: number) => [...offsets].some(([id, offset]) => offset > at && !reports.only(id));
+  /** The bare cancel that ends what Dan has said since `floor`, when it arrived after the last typed message and older words precede it. */
+  const cancelAfterSend = (delegationId: string, floor: number, at: number): LiveFragment | undefined => {
+    const send = [...sends].at(-1);
+    if (!send) return undefined;
+    // Once something he said after Send has been delegated, that delegation is the boundary.
+    if ([...offsets].some(([id, offset]) => id !== delegationId && !reports.only(id) && offset > send.seen && offset < at)) return undefined;
+    const said = byStart(input.filter(fragment => fragment.text.trim() && fragment.start >= floor && fragment.start < at
+      && !passedElsewhere(fragment, delegationId)));
+    // Everything he said is known to be newer than Send: it stays whole.
+    if (said.length > 1 && send.audio !== undefined && said[0]!.start >= send.audio) return undefined;
+    const arrivedAfter = (fragment: LiveFragment) => input.indexOf(fragment) >= send.fragments;
+    let cancel: LiveFragment | undefined;
+    let text = '';
+    for (let index = said.length - 1; index >= 0 && text.length <= BARE_CANCEL_MAX_CHARS; index -= 1) {
+      const first = said[index]!;
+      const before = said[index - 1];
+      text = first.text + text;
+      if (!arrivedAfter(first) || !BARE_CANCEL.test(text)) continue;
+      if (!before || ENDS_SENTENCE.test(before.text) || first.start - before.end > LIVE_SENTENCE_PAUSE_MS || BEGINS_CAPITAL.test(first.text)
+        || !arrivedAfter(before) || [send.seen, send.audio].some(edge => edge !== undefined && before.start < edge && first.start >= edge)) {
+        cancel = first;
+      }
+    }
+    return cancel;
+  };
   const window = (delegationId: string) => {
     const at = offsets.get(delegationId);
     if (at === undefined) return undefined;
@@ -195,14 +238,19 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     }
     for (const speech of output) if (speech.end <= at) from = Math.max(from, speech.end);
     // What Dan says after sending a typed message is a new request, with nothing said before it.
-    for (const { seen } of sends) {
-      if (input.some(fragment => fragment.text.trim() && fragment.start >= seen && fragment.start < at)) from = Math.max(from, seen);
+    for (const { seen, audio } of sends) {
+      for (const sentAt of [seen, audio]) {
+        if (sentAt !== undefined && input.some(fragment => fragment.text.trim() && fragment.start >= sentAt && fragment.start < at)) {
+          from = Math.max(from, sentAt);
+        }
+      }
     }
     // A typed message is a newer turn: what was said before its answer was handed over is not asked again, however late the
     // transcript comes. Unacknowledged, the hand-off is placed at the latest point heard of when it was made.
     for (const sent of typed.slice(0, typedBefore.get(delegationId))) {
       const placed = sent.at ?? sent.seen;
       if (placed <= at) from = Math.max(from, placed);
+      if (sent.audio !== undefined && sent.audio <= at) from = Math.max(from, sent.audio);
     }
     // The sentence the model's speech or a report falls inside of is taken from where it began.
     let floor = boundary;
@@ -217,6 +265,7 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     const fresh = added.findIndex((fragment, index) => index > 0 && BEGINS_SENTENCE.test(fragment.text));
     if (given && fresh > 0 && added[0]!.start - given.end <= LIVE_SENTENCE_PAUSE_MS
       && LONE_NEGATION.test(added.slice(0, fresh).map(fragment => fragment.text).join(''))) from = added[fresh]!.start;
+    from = cancelAfterSend(delegationId, floor, at)?.start ?? from;
 
     let until = at;
     for (const [fragment, id] of passedOn) if (id === delegationId) until = Math.max(until, fragment.start + 1);
@@ -237,11 +286,13 @@ export function createLiveSpokenWords(): LiveSpokenWords {
   };
   return {
     typedMessageSent: () => {
-      const send = { seen: latest };
+      const audioMs = audioBytes > 0 ? Math.round(audioBytes / PCM_BYTES_PER_MS) : undefined;
+      const send = { seen: latest, audio: audioMs !== undefined && audioMs > latest ? audioMs : undefined, fragments: input.length };
       sends.add(send);
       return {
+        ...(audioMs === undefined ? {} : { audioLagMs: audioMs - send.seen }),
         replayed: () => { sends.delete(send); },
-        unanswered: () => { typed.push({ eventId: undefined, seen: send.seen, at: send.seen }); },
+        unanswered: () => { typed.push({ eventId: undefined, seen: send.seen, at: send.seen, audio: send.audio }); },
       };
     },
     typedAnswerHandedOff: eventId => { typed.push({ eventId, seen: latest }); },
@@ -253,7 +304,10 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     },
     observe: event => {
       reports.observe(event);
-      if (event.type === 'session.input_transcript.delta') {
+      if (event.type === 'session.input_audio.append') {
+        // Only the length is kept, never the audio.
+        if (typeof event.audio === 'string') audioBytes += Buffer.byteLength(event.audio, 'base64');
+      } else if (event.type === 'session.input_transcript.delta') {
         const fragment = readLiveFragment(event);
         const key = fragment && `${fragment.start}:${fragment.end}:${fragment.text}`;
         if (!fragment || !key || taken.has(key)) return;
