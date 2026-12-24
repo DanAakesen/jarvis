@@ -2855,9 +2855,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         piResults.push(await call('pc_open', { target: 'app', value: 'Notesblok', newDocument: true }));
         piResults.push(await call('pc_act', { goal: 'Type "Fyrtårn\nHavbrise" into the text editor' }));
       };
+      // What stopped the real message: the PC showed the empty tab and the step decision never typed.
+      const step = vi.fn<PcActPlanner['decide']>(async () => ({ operation: 'blocked', confidence: 0.99 }));
       const h = pcHarness({
         onDecision: (body) => { bodies.push(body); return decide(body); },
-        pcActPlanner: scriptedPcAct([typeIntoEditor, { operation: 'done' }]),
+        pcActPlanner: { decide: step },
         async *piStream(input, { callTool }) {
           piNotes.push(input.fastPathNote);
           await work(async (name, payload) => (await callTool(name, payload)).body);
@@ -2895,7 +2897,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
           signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
         });
       };
-      return { h, run, bodies, piNotes, piResults };
+      return { h, run, bodies, piNotes, piResults, step };
     }
 
     const inputs = (h: ReturnType<typeof pcHarness>) =>
@@ -2903,7 +2905,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it.each(literalChannels)(
       'opens one new tab and types the given lines once in %s, without PI or a lookup', async (channel) => {
-        const { h, run, bodies, piNotes } = literalTurn(channel, literalDecision());
+        const { h, run, bodies, piNotes, step } = literalTurn(channel, literalDecision());
         const release = heldReceipts(h);
 
         const turn = run();
@@ -2919,8 +2921,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         expect(launches(h)).toBe(1);
         expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
         expect(inputs(h)).toMatchObject([{ action: 'type', text: 'Fyrtårn\nHavbrise' }]);
-        // One call to route the message and one to select the words.
+        // One call to route the message and one to select the words, none for the write itself.
         expect(bodies).toHaveLength(2);
+        expect(step).not.toHaveBeenCalled();
         // The PC reports the app by its own name.
         const opened = 'Opened Notepad. Typed it in the app on your PC; I pressed nothing after it.';
         if (channel === 'Chat') expect(h.messages.at(-1)).toMatchObject({ text: opened, model: null });
@@ -2931,6 +2934,31 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         }
       },
     );
+
+    // Chat has the focus when the new tab is first looked at, or Dan has gone on to another app.
+    it.each([
+      ['raises the new tab past Jarvis and writes once', 'jarvis', ['Fyrtårn\nHavbrise']],
+      ['writes nothing and takes no focus from another app', 'spotify', []],
+    ])('%s', async (_case, front, typed) => {
+      const { h, run, piNotes, step } = literalTurn('Chat', literalDecision());
+      const release = heldReceipts(h);
+
+      const turn = run();
+      await vi.waitFor(() => expect(launches(h)).toBe(1), { timeout: 10_000 });
+      h.pc.switchTo(front);
+      release();
+      await turn;
+
+      const tab = snapshotIdFor('window', 'notepad:document:0');
+      expect(piNotes).toEqual([]);
+      expect(step).not.toHaveBeenCalled();
+      expect(launches(h)).toBe(1);
+      expect(h.pc.typed).toEqual(typed);
+      expect(inputs(h)).toHaveLength(typed.length);
+      expect(h.pc.commands.filter(({ command }) => command === 'focus_window').map(({ arguments: args }) => args))
+        .toEqual(typed.length ? [{ windowId: tab }] : []);
+      expect(h.messages.at(-1)!.text).toContain(typed.length ? 'Typed it' : 'Nothing was typed');
+    });
 
     it.each(literalChannels)(
       'hands %s to PI when Decision is unsure of the words, keeping the one open', async (channel) => {

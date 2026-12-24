@@ -4964,18 +4964,22 @@ export async function writeLiteralAfterOpen(
     }
     const literal = await selected;
     if (literal === null) return null;
+    // A call made here carries no message header, and pc_act reads Dan's message to see the words are his.
+    const writeRequest = Object.assign(Object.create(windowsTurnRequest(request, origin)) as FastifyRequest,
+      { jarvisMemorySourceMessageId: messageId });
     const written = await executeReflexAction({
       addressed: true, intent: 'action', confidence: 1, needsConfirmation: false, wholeRequest: true,
       target: {
         choice: pcAppRoutes.pc_act!.choice,
         tool,
-        arguments: { goal: `Type ${JSON.stringify(literal)} into the text editor of the new document` },
+        // Only words newDocumentWrite accepts, so the proven empty document needs no step decision.
+        arguments: { goal: `Type ${JSON.stringify(literal)} into the text editor` },
         windowsCommand: true,
         turnScope: pcAppRoutes.pc_act!.scope,
         turnReply: (result, value) => pcAppTerminal('pc_act', result, value).reply,
         turnStatus: (result, value) => pcAppTerminal('pc_act', result, value).status,
       },
-    }, windowsTurnRequest(request, origin), messageId, signal, 'final');
+    }, writeRequest, messageId, signal, 'final');
     if (!written?.reply) return null;
     // The app is open by now, so nothing here may send the message to PI again.
     return {
