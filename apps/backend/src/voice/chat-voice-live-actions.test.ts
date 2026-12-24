@@ -47,7 +47,20 @@ interface Action extends Call {
   readonly external?: number | Readonly<Record<Surface, number>>;
   /** Fields that differ by design between Chat and speech: `verify` pins both values, the cross-surface comparison skips them. */
   readonly channelKeys?: readonly string[];
+  /** This delete only asks; `deletionTurns` replaces the single turn with the question and Dan's answers. */
+  readonly deletion?: Deletion;
+  /** What Dan does outside the conversation once the turn and its redelivery are done. */
+  readonly after?: () => Promise<void>;
   readonly verify: (result: Result, surface: Surface, results: readonly Result[], tools: readonly McpRecord[]) => void | Promise<void>;
+}
+
+interface Deletion {
+  readonly confirmTool: 'calendar_confirm_change' | 'mail_confirm_action';
+  readonly card: 'calendar_change' | 'delete';
+  readonly summary: RegExp;
+  /** The path of the one Google request the approval may make. */
+  readonly path: string;
+  readonly exists: () => boolean;
 }
 
 interface Domain {
@@ -106,9 +119,13 @@ const calendar = () => google(fake => [
     },
   },
   {
-    tool: 'calendar_delete_event', said: 'delete the old subscription call from my calendar', writes: 1,
+    tool: 'calendar_delete_event', said: 'delete the old subscription call from my calendar',
     args: { eventId: eventIds.oldCall },
-    verify: () => { expect(fake.event(eventIds.oldCall)).toBeUndefined(); },
+    deletion: {
+      confirmTool: 'calendar_confirm_change', card: 'calendar_change', summary: /^Delete .+ from Google Calendar\.$/u,
+      path: `/calendars/primary/events/${eventIds.oldCall}`, exists: () => fake.event(eventIds.oldCall) !== undefined,
+    },
+    verify: () => {},
   },
   {
     tool: 'calendar_create_events', said: 'book both the meeting with Mette and training tomorrow', writes: 2,
@@ -148,8 +165,12 @@ const mail = () => google(fake => [
     verify: () => { expect(fake.message(mailIds.labelMe)?.labelIds).toContain(labelIds.receipts); },
   },
   {
-    tool: 'mail_delete_draft', said: 'delete my meeting notes draft', writes: 1, args: { draftId: draftIds.notes },
-    verify: () => { expect(fake.drafts().map(draft => draft.draftId)).not.toContain(draftIds.notes); },
+    tool: 'mail_delete_draft', said: 'delete my meeting notes draft', args: { draftId: draftIds.notes },
+    deletion: {
+      confirmTool: 'mail_confirm_action', card: 'delete', summary: /^Permanently delete the Gmail draft /u,
+      path: `/users/me/drafts/${draftIds.notes}`, exists: () => fake.drafts().some(draft => draft.draftId === draftIds.notes),
+    },
+    verify: () => {},
   },
   {
     tool: 'mail_list_drafts', said: 'show my email drafts', read: true, writes: 0, args: {},
@@ -632,6 +653,76 @@ const script = (action: Action, record: (tools: readonly McpRecord[]) => void) =
   ],
 });
 
+/**
+ * Dan is asked, says no, asks again and says yes. A typed "Yes" deletes in Chat; in Voice and Live the
+ * spoken "Yes" is refused and only the Approve card deletes.
+ */
+function deletionTurns(
+  action: Action, deletion: Deletion, surface: Surface, world: ParityWorld, writes: () => readonly string[],
+): readonly Action[] {
+  const spoken = surface !== 'chat';
+  const cards = () => world.app.pendingGoogleActions!.pendingBrowserConfirmations();
+  let code: unknown;
+  let writesWhenAsked = 0;
+  const untouched = () => {
+    expect(writes().slice(writesWhenAsked), `${surface} ${action.tool} writes before approval`).toEqual([]);
+    expect(deletion.exists()).toBe(true);
+  };
+  const deletedOnce = () => {
+    expect(writes().slice(writesWhenAsked), `${surface} ${action.tool} writes after approval`)
+      .toEqual([expect.stringMatching(new RegExp(`^DELETE \\S+${deletion.path}$`, 'u'))]);
+    expect(deletion.exists()).toBe(false);
+    expect(cards()).toEqual([]);
+  };
+  const ask: Action = {
+    ...action, writes: 0, channelKeys: ['confirmationCode', 'instruction'],
+    verify: result => {
+      expect(result).toMatchObject({ status: 'awaiting_confirmation', summary: expect.stringMatching(deletion.summary) });
+      expect(result.instruction).toMatch(spoken ? /A spoken yes does not delete/u : /exact delete question/u);
+      expect(cards()).toMatchObject([{ actionKind: deletion.card, summary: result.summary }]);
+      code = result.confirmationCode;
+      writesWhenAsked = writes().length;
+      untouched();
+    },
+  };
+  const answer = { tool: deletion.confirmTool, args: () => ({ confirmationCode: code }) };
+  const decline: Action = {
+    ...answer, said: 'No', writes: 0,
+    verify: result => {
+      expect(result).toMatchObject({ status: 'cancelled' });
+      expect(cards()).toEqual([]);
+      untouched();
+    },
+  };
+  const approve: Action = {
+    ...answer, said: 'Yes', writes: { chat: 1, voice: 0, live: 0 }, ...(spoken ? { refused: true as const } : {}),
+    channelKeys: ['status', 'deleted', 'detail', 'event', 'subject', 'summary', 'instruction', 'refused'],
+    verify: result => {
+      if (!spoken) {
+        expect(result).toMatchObject({ status: 'completed', deleted: true });
+        deletedOnce();
+        return;
+      }
+      expect(result.refused).toMatch(/A spoken yes cannot delete/u);
+      untouched();
+      expect(cards()).toHaveLength(1);
+    },
+    after: async () => {
+      if (!spoken) return deletedOnce();
+      const { id } = cards()[0]!;
+      const tap = () => world.app.inject({
+        method: 'POST', url: `/now/confirmations/${id}`,
+        headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload: { decision: 'approve' },
+      });
+      expect((await tap()).statusCode).toBe(204);
+      deletedOnce();
+      expect((await tap()).statusCode).toBe(404);
+      deletedOnce();
+    },
+  };
+  return [ask, decline, ask, approve];
+}
+
 async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
   const domain = build();
   const runs: string[] = [];
@@ -642,7 +733,9 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
     const said: Said[] = [];
     const per = (value: number | Readonly<Record<Surface, number>>) => typeof value === 'number' ? value : value[surface];
     const provider = () => domain.external?.().length ?? 0;
-    for (const [index, action] of domain.actions.entries()) {
+    const actions = domain.actions.flatMap(action => action.deletion
+      ? deletionTurns(action, action.deletion, surface, world, domain.writes) : [action]);
+    for (const [index, action] of actions.entries()) {
       const where = `${surface} turn ${index + 1} (${action.said})`;
       const before = normalize(await domain.state());
       const writesBefore = domain.writes().length;
@@ -680,11 +773,12 @@ async function perform(surface: Surface, build: () => Domain): Promise<Said[]> {
       const keys = action.channelKeys ?? [];
       said.push({ tool: action.said, result: without(normalize(results), keys), state: without(after, keys),
         writes: typeof action.writes === 'object' ? [] : domain.writes().slice(writesBefore) });
+      await action.after?.();
     }
     // A late second PI turn, handler run or write would show by now.
     await sleep(1_000);
-    expect(world.foundry.requests.filter(request => request.kind === 'turn'), `${surface} PI turns`).toHaveLength(domain.actions.length);
-    expect(runs, `${surface} handler runs in total`).toEqual(domain.actions.flatMap(action => calls(action).map(call => call.tool)));
+    expect(world.foundry.requests.filter(request => request.kind === 'turn'), `${surface} PI turns`).toHaveLength(actions.length);
+    expect(runs, `${surface} handler runs in total`).toEqual(actions.flatMap(action => calls(action).map(call => call.tool)));
     await voice.end();
     return said;
   } finally {

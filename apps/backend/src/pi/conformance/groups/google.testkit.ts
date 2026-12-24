@@ -189,10 +189,13 @@ export const googleGroup: GroupFactory = (context) => {
       ],
       calendar_delete_event: [
         named('an old call', { eventId: eventIds.oldCall }, 'delete the old subscription call from my calendar', (result) => {
-          completed(result);
-          expect(fake.event(eventIds.oldCall)).toBeUndefined();
+          expect(object(result).status, 'deleting waits for Dan').toBe('awaiting_confirmation');
+          expect(fake.event(eventIds.oldCall)).toBeDefined();
         }),
         named('an event that does not exist', { eventId: eventIds.missing }, 'delete that event', undefined, 'error'),
+      ],
+      calendar_confirm_change: [
+        named('a code that is not waiting', { confirmationCode: '00000000' }, 'yes, delete it', undefined, 'refused'),
       ],
       mail_search: [
         named('from a person about a topic', { query: 'from:anna invoice' }, 'find the email from Anna about the invoice', (result) => {
@@ -266,10 +269,13 @@ export const googleGroup: GroupFactory = (context) => {
       ],
       mail_delete_draft: [
         named('the meeting notes draft', { draftId: draftIds.notes }, 'delete my meeting notes draft', (result) => {
-          completed(result);
-          expect(fake.drafts().map((draft) => draft.draftId)).not.toContain(draftIds.notes);
+          expect(object(result).status, 'deleting waits for Dan').toBe('awaiting_confirmation');
+          expect(fake.drafts().map((draft) => draft.draftId)).toContain(draftIds.notes);
         }),
         named('a draft that does not exist', { draftId: draftIds.missing }, 'delete that draft', undefined, 'error'),
+      ],
+      mail_confirm_action: [
+        named('nothing is waiting', {}, 'yes, delete it', undefined, 'refused'),
       ],
       mail_archive: [
         named('a club newsletter', { messageId: mailIds.archiveMe }, 'archive the club newsletter', (result) => {

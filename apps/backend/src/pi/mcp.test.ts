@@ -797,7 +797,9 @@ describe('PI MCP server', () => {
       ...createWatchTools({ watches: empty, registry: turns, memoryStore: empty }),
       ...createSituationTools({ registry: turns, service: empty, now }),
       // The older approval flow: registered, but no turn may find it.
-      ...['get_pending_issue', 'confirm_create_issue', 'confirm_project_archive', 'calendar_get_pending_change', 'calendar_confirm_change', 'mail_confirm_action'].map(standIn),
+      ...['get_pending_issue', 'confirm_create_issue', 'confirm_project_archive'].map(standIn),
+      // Answering a calendar or draft delete question: chat and voice only.
+      ...['calendar_get_pending_change', 'calendar_confirm_change', 'mail_confirm_action'].map(standIn),
     ] });
     const chat = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: live() });
     const wake = registry.open({
@@ -825,7 +827,7 @@ describe('PI MCP server', () => {
       .toEqual({
         'only in a wake': wakeOnly,
         'only in chat': [
-          'add_windows_passage_to_draft', 'cancel_job', 'control_windows', 'get_current_location', 'renew_credential', 'set_jarvis_model',
+          'add_windows_passage_to_draft', 'calendar_confirm_change', 'calendar_get_pending_change', 'cancel_job', 'control_windows', 'get_current_location', 'mail_confirm_action', 'renew_credential', 'set_jarvis_model',
           'set_theme', 'update_profile', 'update_settings', 'workspace_command',
         ],
       });
