@@ -11,18 +11,18 @@ function oneLine(text: string): string {
 }
 
 /** The chat line that closes a decided approval: the outcome, plus a follow-up question when one helps. */
-export function approvalReplyText(outcome: ApprovalOutcome, summary: string): string {
+export function approvalReplyText(outcome: ApprovalOutcome, summary: string, place = 'the calendar'): string {
   const line = oneLine(summary);
   const subject = /[.!?]$/u.test(line) ? line : `${line}.`;
   if (outcome === 'completed') return `Done: ${subject} Do you want me to do anything else around it?`;
   if (outcome === 'cancelled') return `Okay, I did not make the change: ${subject} Would you like me to suggest something different?`;
-  return `I cannot confirm the change went through: ${subject} Check the calendar before I try again. Should I check it for you?`;
+  return `I cannot confirm the change went through: ${subject} Check ${place} before I try again. Should I check it for you?`;
 }
 
 /** Posts the outcome of a tapped approval into the chat session that proposed it. Never throws. */
 export async function postApprovalReply(
   conversations: Pick<ConversationStore, 'getSession' | 'addMessage'> | null,
-  action: { readonly sessionId: string; readonly summary: string } | undefined,
+  action: { readonly sessionId: string; readonly summary: string; readonly scope?: string } | undefined,
   outcome: ApprovalOutcome,
 ): Promise<boolean> {
   if (!conversations || !action) return false;
@@ -32,7 +32,7 @@ export async function postApprovalReply(
     const message = await conversations.addMessage({
       sessionId: action.sessionId,
       role: 'jarvis',
-      text: approvalReplyText(outcome, action.summary),
+      text: approvalReplyText(outcome, action.summary, action.scope === 'mail' ? 'Gmail drafts' : undefined),
       model: null,
     });
     return message !== null;

@@ -9,6 +9,7 @@ import { generatedViewValidationOptions } from '../../core/generated-view-valida
 import { nativeResultTurn } from '../../core/native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { resolveHealthOwner } from '../owner.js';
+import { withoutPartialTotals } from '../nutrition/budget.js';
 import type { HealthQueryService } from '../query.js';
 import {
   buildHealthView, healthShowSources, isHealthShowSource, maxShownRows,
@@ -195,8 +196,9 @@ export function healthShowTool(service: Pick<HealthQueryService, 'query'>): Jarv
       }
       const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(showDeadlineMs)]);
       try {
-        const result = await service.query(query, request, operationSignal);
+        const read = await service.query(query, request, operationSignal);
         operationSignal.throwIfAborted();
+        const result = read.source === sources.metrics ? { ...read, items: read.items.map(withoutPartialTotals) } : read;
         const build = buildHealthView(result, { display, metric, workoutId });
         // An empty or unmatched read is a sentence, not a window: the model gets it to say or write, and nothing is shown.
         if (build.answer !== undefined) {

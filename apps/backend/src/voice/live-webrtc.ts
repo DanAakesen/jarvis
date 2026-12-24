@@ -11,7 +11,7 @@ import {
   type LiveToolCall,
 } from './live-delegation.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolOutput, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
-import { serializeAskJarvis } from './tool-policy.js';
+import { handOffToPi, serializeAskJarvis } from './tool-policy.js';
 
 /*
  * Foundry GPT-Live over WebRTC: the transport broker, offline and unwired. No socket, no HTTP route, no Azure call, no token: every
@@ -95,7 +95,8 @@ import { serializeAskJarvis } from './tool-policy.js';
  *  W12 Dan's typed text has no documented path to the live model. The only documented text-in events are the three `session.*.append`
  *     events (instructions: trusted application text, never Dan's; commentary: spoken aloud; thinking: quiet context, no reply,
  *     500 tokens, `delegation_id` null for the whole session). `appendContext` sends the quiet one, and its `*.appended` ack
- *     means "accepted for injection", never "the model used it". The host decides whether to call it at all (live-typed-input.ts).
+ *     means "accepted for injection", never "the model used it". The host decides whether to call it at all. A typed Send uses it
+ *     to carry the finished answer with an instruction to say it aloud (live-typed-input.ts T12), unverified on a real call.
  *  W13 `appendSpoken` sends `session.commentary.append` with `delegation_id` null: the documented "content the model should say aloud".
  *     UNVERIFIED: whether a session-level commentary with no delegation open is voiced at once, after the model's current turn, or
  *     not at all, and in what words. Nothing reports that it was heard: WebRTC audio is a media track with no output-audio-done
@@ -448,7 +449,8 @@ export interface LiveLedgerEntry {
 /**
  * A lookup Dan typed that the host asked on this grant's lane (W14), named by its own epoch and call id (`typed_<messageId>`, the host's
  * namespace, never the provider's). It has no `delegationId`: that is Foundry's, and nothing here invents one. `running` covers both
- * waiting on the lane and running; `dispatched` says which. Never a device effect: `reportEffect` does not know it.
+ * waiting on the lane and running; `dispatched` says which. A device receipt for a motion it started is recorded here and never sent
+ * to the device, which reads an effect only for a provider call.
  */
 export interface LiveHostLookup {
   readonly epoch: number;
@@ -459,8 +461,13 @@ export interface LiveHostLookup {
   lateResultWithheld: boolean;
   /** The executor dispatched it (its own signal, as the executor reads it). */
   dispatched: boolean;
-  /** Set once Dan stopped the lookup or it failed. A failure says nothing about what it did first: `unconfirmed` once dispatched or reported uncertain. */
+  /**
+   * Set once Dan stopped the lookup, it failed, or a device receipt confirmed a motion it started stopped. A failure says nothing
+   * about what it did first: `unconfirmed` once dispatched or reported uncertain.
+   */
   effect?: LiveWorkEffect;
+  /** The device's own stop id, when a receipt confirmed the motion. */
+  receiptId?: string;
 }
 
 export type LiveMarkName =
@@ -667,7 +674,7 @@ export interface LiveTransport {
   revokeShare(source: LiveShareSource, reason?: string): void;
   /** The host's receipt route says what a device did about a call this transport stopped (W9). */
   reportEffect(report: LiveEffectReport): LiveEffectOutcome;
-  /** Quiet context for the live session (W12): never spoken, never a reply, never work. The answer arrives as a `context` lifecycle event. */
+  /** Quiet context for the live session (W12): the channel itself asks for no reply and starts no work. The answer arrives as a `context` lifecycle event. */
   appendContext(content: string, eventId: string): LiveContextOutcome;
   /** Content the live model should say aloud, session-level (W13). Acknowledged is not spoken, and nothing says it was heard. */
   appendSpoken(content: string, eventId: string): LiveContextOutcome;
@@ -678,6 +685,11 @@ export interface LiveTransport {
    * it (`retained_work`) resolves this promise `abandoned` at once; a call id already listed (running or finished) is refused.
    */
   askJarvis(run: VoiceToolRun, hold?: LiveAnswerHold): Promise<VoiceToolSettlement>;
+  /**
+   * The host answers a running, undispatched typed lookup itself (a typed stop it carried out): it ends completed and leaves the
+   * lane. Nothing is sent for a lookup that is not listed, already dispatched or ended.
+   */
+  answerLookup(callId: string): void;
   snapshot(): LiveTransportSnapshot;
   /** Resolves once every `closeOrphan` started so far has ended (so a host that closes the transport can wait before it exits). Never rejects. */
   settled(): Promise<void>;
@@ -906,7 +918,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     };
   };
 
-  const lane = serializeAskJarvis({
+  const lane = handOffToPi(serializeAskJarvis({
     async execute(run) {
       const state = lookupOf.get(run);
       const settlement = await options.executor.execute(run);
@@ -924,7 +936,8 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       if (hold && settlement.kind === 'output') await holdLane(run.signal, hold, settlement, error => options.onError?.(error, 'tool'));
       return settlement;
     },
-  }, options.freeLaneOn ? { freeLaneOn: options.freeLaneOn } : {});
+    arrive: run => options.executor.arrive?.(run),
+  }, options.freeLaneOn ? { freeLaneOn: options.freeLaneOn } : {}));
 
   // A session is reported once, however many paths find it unclosed, and the host's close of it is started once.
   const orphan = (sessionId: string) => {
@@ -1724,8 +1737,11 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
 
     reportEffect(report) {
       const entry = ledger.get(ledgerKey(report.epoch, report.callId));
-      if (!entry) return 'unknown_work';
-      if (entry.effect === 'device_stopped' || entry.effect === 'device_not_stopped') return 'duplicate';
+      // A typed lookup (W14) is a call of this grant too: a motion it started is named by its own epoch and call id.
+      const hosted = entry ? undefined : lookups.get(report.callId)?.lookup;
+      const work = entry ?? (hosted?.epoch === report.epoch ? hosted : undefined);
+      if (!work) return 'unknown_work';
+      if (work.effect === 'device_stopped' || work.effect === 'device_not_stopped') return 'duplicate';
       // Authority ended: a call the revoke itself stopped is `unconfirmed` and no host unbinding is waited for, so no report is
       // recorded or sent for any call, whichever way it was stopped. A receipt already recorded stays (answered `duplicate` above).
       if (revoked) return 'not_stopped';
@@ -1733,24 +1749,36 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       // A stopped device is claimed only on a valid receipt id, whichever way the call ended. Without one nothing is recorded or sent, the
       // call stays as it was and a later valid receipt can still be the one. `device_not_stopped` needs no id.
       if (report.effect === 'device_stopped' && receiptId === undefined) return 'not_stopped';
-      if (entry.effect !== 'unconfirmed') {
+      if (work.effect !== 'unconfirmed') {
         // W15: a call this transport never stopped (it finished, or is still running) has a device effect only when the host stamped it
         // as the call that moved the device and the executor dispatched it, and only a verified stop receipt can say it stopped. A
         // refusal is never recorded here, and nothing the transport itself saw (a timeout, a cancel, `nothing_running`) is a report.
-        const eligible = report.effect === 'device_stopped' && entry.mayMoveDevice === true && entry.dispatched;
+        // A typed lookup carries no stamp flag: only a motion the host started under its id is ever reported for it.
+        const eligible = report.effect === 'device_stopped' && work.dispatched && (!entry || entry.mayMoveDevice === true);
         if (!eligible) return 'not_stopped';
       }
-      entry.effect = report.effect;
-      if (receiptId) entry.receiptId = receiptId;
-      toClient(entry.epoch, {
-        type: 'jarvis.live.work.effect',
-        delegationId: entry.delegationId,
-        callId: entry.callId,
-        effect: report.effect,
-        ...(receiptId ? { receiptId } : {}),
-      });
-      mark('effect.reported', { n: entry.epoch });
+      work.effect = report.effect;
+      if (receiptId) work.receiptId = receiptId;
+      // A device reads an effect only for a provider call, so a typed lookup's receipt is recorded and nothing is sent.
+      if (entry) {
+        toClient(entry.epoch, {
+          type: 'jarvis.live.work.effect',
+          delegationId: entry.delegationId,
+          callId: entry.callId,
+          effect: report.effect,
+          ...(receiptId ? { receiptId } : {}),
+        });
+      }
+      mark('effect.reported', { n: work.epoch });
       return 'recorded';
+    },
+
+    answerLookup(callId) {
+      const state = lookups.get(callId);
+      if (!state || state.lookup.outcome !== 'running' || state.lookup.dispatched) return;
+      closeLookup(state, 'answered');
+      state.own.abort();
+      state.release();
     },
 
     appendContext(content, eventId) {

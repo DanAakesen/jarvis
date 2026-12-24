@@ -135,8 +135,10 @@ export function registerNowRoutes(app: FastifyInstance) {
     if (!service && !app.pendingGoogleActions) {
       return reply.code(503).send({ error: 'Confirmation service unavailable' });
     }
-    const calendarAction = app.pendingGoogleActions?.browserActionContext(request.params.id);
-    const postReply = (outcome: ApprovalOutcome) => postApprovalReply(app.conversationStore, calendarAction, outcome);
+    const googleAction = app.pendingGoogleActions?.browserActionContext(request.params.id);
+    const postReply = (outcome: ApprovalOutcome) => postApprovalReply(app.conversationStore, googleAction, outcome);
+    const [subject, place] = googleAction?.scope === 'mail' ? ['Gmail', 'Gmail drafts'] : ['Calendar', 'the calendar'];
+    const unverified = `${subject} result is unverified.`;
     let resolved: boolean | { readonly result: unknown } | undefined =
       await service?.resolveBrowserConfirmation(request.params.id, request.body.decision);
     if (!resolved) {
@@ -145,7 +147,7 @@ export function registerNowRoutes(app: FastifyInstance) {
           request.params.id, request.body.decision, AbortSignal.timeout(30_000),
         );
       } catch {
-        const error = 'Calendar result is unverified. Check the calendar before retrying; do not repeat the write.';
+        const error = `${unverified} Check ${place} before retrying; do not repeat the write.`;
         await app.nowFeedStore?.recordNotification?.('error', error).catch(() => {});
         await postReply('unverified');
         app.nowEventHub.publish({ type: 'refresh' });
@@ -161,9 +163,9 @@ export function registerNowRoutes(app: FastifyInstance) {
       if (result?.status !== 'completed' && result?.status !== 'cancelled') {
         const details = result?.items?.filter((item) => item.status !== 'completed')
           .map((item) => `${item.summary ?? ''}: ${item.detail ?? item.status ?? 'unverified'}`).join('\n');
-        const caution = 'Check the calendar before retrying; do not repeat completed or unverified writes.';
+        const caution = `Check ${place} before retrying; do not repeat completed or unverified writes.`;
         const notices = [
-          `${(result?.detail ?? 'Calendar result is unverified.').slice(0, 240)} ${caution}`,
+          `${(result?.detail ?? unverified).slice(0, 240)} ${caution}`,
           ...result?.items?.filter((item) => item.status !== 'completed').slice(0, 10)
             .map((item) => `${(item.summary ?? '').slice(0, 200)}: ${(item.detail ?? item.status ?? 'unverified').slice(0, 100)} ${caution}`) ?? [],
         ];
@@ -173,7 +175,7 @@ export function registerNowRoutes(app: FastifyInstance) {
         await postReply('unverified');
         app.nowEventHub.publish({ type: 'refresh' });
         return reply.code(502).send({ error: [
-          result?.detail ?? 'Calendar result is unverified.',
+          result?.detail ?? unverified,
           details, caution,
         ].filter(Boolean).join('\n') });
       }
@@ -342,7 +344,7 @@ data: ${JSON.stringify(frame.data)}
 
 `);
         return true;
-      }) : undefined;
+      }, windowsClientId) : undefined;
     // Bind contextual Jarvis UI navigation strictly to this authenticated SSE stream's server-issued
     // `workspaceConnection.sessionId` (and optional owner session). Clients negotiate capabilities
     // against this live `sessionId`, receive a fresh `bindingToken`, and teardown revokes everything.

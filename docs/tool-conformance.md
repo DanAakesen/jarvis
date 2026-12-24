@@ -22,18 +22,18 @@ and when this file no longer matches the registry.
 | What | Count |
 | --- | ---: |
 | Registered tools | 177 |
-| Visible to chat and voice | 162 |
+| Visible to chat and voice | 165 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 5 |
-| Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
+| Legacy confirmation endpoints (HTTP only, not advertised) | 3 |
 | Static contract ok | 177 |
-| Discoverable, top 3 | 171 |
+| Discoverable, top 3 | 174 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 167 |
-| Callable: refusal | 2 |
+| Callable: ok | 168 |
+| Callable: refusal | 4 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
-| Callable: not advertised (legacy) | 6 |
+| Callable: not advertised (legacy) | 3 |
 | Callable: skipped | 2 |
 
 ## The 15 largest schemas
@@ -49,12 +49,12 @@ and when this file no longer matches the registry.
 | 7 | `health_food` | 690 | 690 | 1037 |
 | 8 | `navigate_jarvis_ui` | 600 | 600 | 764 |
 | 9 | `github_write` | 590 | 590 | 946 |
-| 10 | `apple_maps` | 536 | 536 | 951 |
+| 10 | `apple_maps` | 536 | 536 | 960 |
 | 11 | `health_show` | 498 | 498 | 1106 |
 | 12 | `health_saved_food` | 489 | 489 | 686 |
 | 13 | `health_nutrition_history` | 447 | 447 | 686 |
 | 14 | `message_dan` | 444 | 444 | 880 |
-| 15 | `health_query` | 391 | 391 | 1182 |
+| 15 | `health_query` | 391 | 391 | 1209 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
 
@@ -82,12 +82,12 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #1) | ok (3 calls) | 97 |  |
 | `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 76 |  |
 | `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add an 18 minute travel buffer from my office to the clinic before my…" (en, #1) | ok | 239 |  |
-| `calendar_confirm_change` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
+| `calendar_confirm_change` | google | chat and voice | action | ok | "Complete or discard the latest pending calendar change, such as a del…" (derived, #1) | refusal | 39 | "No change was made. The pending change is missing, has expired, or Dan has not replied af…" |
 | `calendar_create_event` | google | chat and voice | action | ok | "add a meeting with Anna tomorrow at 10 to my calendar" (en, #1) | ok (4 calls, 1 typed refusals or failures proven) | 791 |  |
 | `calendar_create_events` | google | chat and voice | action | ok | "plan lunch with Peter on Thursday" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 349 |  |
-| `calendar_delete_event` | google | chat and voice | action | ok | "cancel the meeting tomorrow" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 50 |  |
+| `calendar_delete_event` | google | chat and voice | action | ok | "cancel the meeting tomorrow" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 50 |  |
 | `calendar_find_free_slots` | google | chat and voice | unclassified | ok | "when am I free on Friday" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 124 |  |
-| `calendar_get_pending_change` | google | HTTP only (legacy) | unclassified | ok | n/a | not advertised | 16 | kept for cached clients; the door refuses it |
+| `calendar_get_pending_change` | google | chat and voice | unclassified | ok | "Recover the latest actually staged calendar change and its original c…" (derived, #2) | ok | 16 |  |
 | `calendar_list_events` | google | chat and voice | read | ok | "what is on my calendar next week" (en, #2) | ok (6 calls, 1 typed refusals or failures proven) | 280 |  |
 | `calendar_move_event` | google | chat and voice | action | ok | "move my dentist appointment to Monday" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 227 |  |
 | `calendar_next_event` | google | chat and voice | unclassified | ok | "when is my next meeting" (en, #1) | ok (3 calls) | 53 |  |
@@ -128,7 +128,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `github_write` | factory | chat and voice | action | ok | "merge pull requesten" (da, #2) | ok (13 calls) | 590 |  |
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
 | `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 279 |  |
-| `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 204 |  |
+| `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (7 calls, 1 typed refusals or failures proven) | 204 |  |
 | `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (10 calls, 1 typed refusals or failures proven) | 690 |  |
 | `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 972 |  |
 | `health_nutrition_history` | health | chat and voice | unclassified | ok | "correct the burger in my food log" (en, #3) | ok (5 calls, 1 typed refusals or failures proven) | 447 |  |
@@ -145,13 +145,13 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `inbox_trail` | pi | background wake | action | ok | "Add one dated line to an inbox item's trail, for example that I nudge…" (derived, #1) | ok | 49 |  |
 | `issue_comment` | factory | chat and voice | action | ok | "Post a comment directly to a GitHub issue" (derived, #1) | ok | 200 |  |
 | `list_capabilities` | factory | chat and voice | unclassified | ok | "what can you do" (en, #2) | ok (2 calls) | 47 |  |
-| `list_jobs` | core | chat and voice | unclassified | ok | "what jobs are running in the background" (en, #1) | ok | 16 |  |
+| `list_jobs` | core | chat and voice | unclassified | ok | "what jobs are running in the background" (en, #2) | ok | 16 |  |
 | `list_projects` | factory | chat and voice | unclassified | ok | "list my projects" (en, #1) | ok | 16 |  |
 | `list_releases` | factory | chat and voice | unclassified | ok | "List the recorded releases for an active Software Factory project" (derived, #1) | ok (2 calls) | 41 |  |
 | `list_tasks` | factory | chat and voice | unclassified | ok | "which tasks are running" (en, #2) | ok (3 calls) | 145 |  |
 | `mail_archive` | google | chat and voice | action | ok | "archive that email" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 37 |  |
-| `mail_confirm_action` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
-| `mail_delete_draft` | google | chat and voice | action | ok | "permanently delete one Gmail draft" (derived, #1) | ok (2 calls, 1 typed refusals or failures proven) | 36 |  |
+| `mail_confirm_action` | google | chat and voice | action | ok | "Complete or discard the pending Gmail draft delete after Dan answers …" (derived, #2) | refusal | 31 | "No change was made. The pending change is missing, has expired, or Dan has not replied af…" |
+| `mail_delete_draft` | google | chat and voice | action | ok | "Ask Dan to confirm permanently deleting one Gmail draft" (derived, #1) | ok (2 calls, 1 typed refusals or failures proven) | 36 |  |
 | `mail_draft_reply` | google | chat and voice | action | ok | "reply to the email from Anna" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 55 |  |
 | `mail_label` | google | chat and voice | action | ok | "mark that email as read" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 84 |  |
 | `mail_list_drafts` | google | chat and voice | unclassified | ok | "show my email drafts" (en, #1) | ok (2 calls) | 30 |  |
@@ -180,7 +180,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pc_clipboard_write` | pc | chat and voice | action | ok | "Write the exact text Dan provides in the current message to the Windo…" (derived, #1) | ok (2 calls) | 31 |  |
 | `pc_close` | pc | chat and voice | action | ok | "close Spotify on my computer" (en, #1) | ok | 34 |  |
 | `pc_media` | pc | chat and voice | action | ok | "pause the music on my computer" (en, #1) | ok (6 calls) | 46 |  |
-| `pc_open` | pc | chat and voice | action | ok | "open Spotify on my PC" (en, #1) | ok (5 calls) | 92 |  |
+| `pc_open` | pc | chat and voice | action | ok | "open Spotify on my PC" (en, #1) | ok (5 calls) | 101 |  |
 | `pi_note` | pi | background wake | action | ok | "Keep a private free-text working note (logical path under PI/Notes) f…" (derived, #2) | ok (3 calls) | 63 |  |
 | `pi_note_read` | pi | chat and voice | read | ok | "Read a page of one PI private working note, watch or decision log fro…" (derived, #1) | ok | 62 |  |
 | `pi_notes_list` | pi | chat and voice | read | ok | "List a page of PI private working notes, watches or decision logs fro…" (derived, #1) | ok | 70 |  |
@@ -209,7 +209,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `search_x` | pi | chat and voice | read | ok | "search recent public posts on X for model releases" (en, #1) | ok | 53 |  |
 | `set_jarvis_model` | core | chat and voice | action | ok | "turn up the reasoning" (en, #1) | ok (3 calls) | 59 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
-| `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 1114 |  |
+| `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #3) | ok (3 calls) | 1114 |  |
 | `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |

@@ -442,6 +442,18 @@ describe('GET /health/workouts history windows, limit, and hasMore', () => {
   });
   afterAll(() => app.close());
 
+  it('keeps installed clients safe on the retired manual-link routes without touching the store', async () => {
+    const headers = { authorization, accept: 'application/json' };
+    const id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    const candidates = await app.inject({ method: 'GET', url: `/health/workouts/${id}/link-candidates`, headers });
+    expect([candidates.statusCode, candidates.json()]).toEqual([200, { items: [] }]);
+    for (const request of [{ method: 'PUT' as const, payload: { appleWorkoutId: 'watch' } }, { method: 'DELETE' as const }]) {
+      const response = await app.inject({ ...request, url: `/health/workouts/${id}/link`, headers });
+      expect(response.statusCode).toBe(410);
+    }
+    expect((await app.inject({ method: 'GET', url: `/health/workouts/${id}/link-candidates` })).statusCode).toBe(401);
+  });
+
   it('accepts 7, 14, 30, 90, 182 and 365 day windows, limit up to 500, and muscleGroup across longer windows while rejecting invalid values with 400', async () => {
     const headers = { authorization, accept: 'application/json' };
     const recentId = workouts.seed({ type: 'chest_triceps_core', muscleGroups: ['Chest'], startedAt: daysAgo(5), durationMinutes: 45 });

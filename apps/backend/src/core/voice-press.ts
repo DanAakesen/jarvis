@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { MailSelection } from '@jarvis/contracts';
+import type { MailSelection, VoiceInputVisual } from '@jarvis/contracts';
 import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
@@ -27,28 +27,32 @@ import type { WindowsOriginInput } from './windows-origin.js';
  * running its effects a second time. Nothing here compares or infers from text: only the client's own ID names an earlier press.
  */
 
-/** What changes the meaning of the press: pass the same fields on every retry (the Windows origin, the mail selection). */
+/** What changes the meaning of the press: pass the same fields on every retry (the Windows origin, the mail selection, the visual). */
 export type VoicePressContext = Readonly<Record<string, unknown>>;
 
-/** The only two identities that belong in a press's context. Anything else a transport knows (see `voicePressContext`) stays out. */
+/** The only identities that belong in a press's context. Anything else a transport knows (see `voicePressContext`) stays out. */
 export interface VoicePressContextFields {
   readonly windowsOrigin?: WindowsOriginInput;
   readonly mailSelection?: MailSelection;
+  /** The picture of the share the press was sent with (Live only). A retry repeats it exactly, even after its frame expired. */
+  readonly visual?: VoiceInputVisual;
 }
 
 /**
  * The one context both transports pass, so a press hashes the same from Realtime, Live and a reconnect of either: the Windows
- * origin the client named (`sessionId`, `surface`, `tabId` for a browser tab) and the mail selection it named (`accountId`,
- * `threadId`, `messageId`, `revision`), exactly as sent. It picks those keys and nothing else, so a tab-share grant or its epoch,
- * the call identity, the Live grant, a source item or any other per-call or per-connection value passed by mistake is dropped,
- * never hashed. Nothing absent is invented, and no fields give `undefined`, which hashes the same as no context.
+ * origin the client named (`sessionId`, `surface`, `tabId` for a browser tab), the mail selection it named (`accountId`,
+ * `threadId`, `messageId`, `revision`) and the visual frame it named (`source`, `turnId`, `frameId`, `capturedAt`), exactly as
+ * sent. It picks those keys and nothing else, so a tab-share grant or its epoch, the call identity, the Live grant, a source item
+ * or any other per-call or per-connection value passed by mistake is dropped, never hashed. Nothing absent is invented, and no
+ * fields give `undefined`, which hashes the same as no context.
  */
 export function voicePressContext(fields: VoicePressContextFields): VoicePressContext | undefined {
-  const { windowsOrigin: origin, mailSelection: mail } = fields;
-  if (!origin && !mail) return undefined;
+  const { windowsOrigin: origin, mailSelection: mail, visual } = fields;
+  if (!origin && !mail && !visual) return undefined;
   return {
     ...(origin ? { windowsOrigin: { sessionId: origin.sessionId, surface: origin.surface, tabId: origin.tabId } } : {}),
     ...(mail ? { mailSelection: { accountId: mail.accountId, threadId: mail.threadId, messageId: mail.messageId, revision: mail.revision } } : {}),
+    ...(visual ? { visual: { source: visual.source, turnId: visual.turnId, frameId: visual.frameId, capturedAt: visual.capturedAt } } : {}),
   };
 }
 
@@ -209,9 +213,10 @@ export async function saveTypedAnswer(
 }
 
 /**
- * Records that a press this call just stored (`saveVoicePress` returned `stored`) was never handed to the model, for the one case a
- * transport can prove it: the call had already ended when the save finished, so no dispatch was attempted. Only that first writer may
- * call it, once, and only on that proof. A `saved` replay, a failed or abandoned dispatch, a crash and any other doubt leave the press
+ * Records that a press this call just stored (`saveVoicePress` returned `stored`) was never handed to the model, for the cases a
+ * transport can prove it: no dispatch was or ever will be attempted (the call had already ended when the save finished, it ended
+ * while the turn still waited to be dispatched, or the turn was abandoned before dispatch). Only that first writer may call it, once,
+ * and only on that proof. A `saved` replay, a dispatched turn whatever happened next, a crash and any other doubt leave the press
  * unmarked, which History and replays report as unknown. It adds evidence to the owner's receipt and starts nothing: the press is
  * never sent, retried or replaced, and an `answered` refusal keeps the stored answer and the contradiction as they are.
  */

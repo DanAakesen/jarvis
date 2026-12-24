@@ -49,6 +49,8 @@ const REQUESTED_OR_QUEUED_STATUSES: ReadonlySet<string> = new Set([
   'requested', 'queued', 'pending', 'dispatched', 'rerun_requested', 'accepted', 'running', 'building', 'pausing',
   // A Voice correction the provider answered: it was handed over, and that does not say the answer used it.
   'delivered',
+  // A spoken control request passed to PI because one control action could not do it.
+  'handed_to_pi',
   // Live's own close of an orphaned session that Foundry has not confirmed yet: asked for, not known to be over.
   'closing',
 ]);
@@ -76,7 +78,7 @@ const NOT_DONE_STATUSES: ReadonlySet<string> = new Set([
   'daily_limit', 'limit', 'invalid_range', 'session_missing', 'too_large', 'no_text', 'unreadable',
   'unsupported', 'not_configured', 'unsafe_content', 'label_failed', 'not_stopped',
   // What the Voice relay hands the model when it refuses or cancels a call before anything ran, and a Voice correction no turn took.
-  'cancelled_before_dispatch', 'refused_ambiguous', 'transcription_unavailable', 'uncorrelated_turn', 'invalid_arguments', 'too_late',
+  'cancelled_before_dispatch', 'refused_ambiguous', 'transcription_unavailable', 'uncorrelated_turn', 'typed_answer_only', 'invalid_arguments', 'too_late',
   // What a Live call's handshake answers when it refuses the device (`denied`) or hands it to the existing Realtime path
   // (`fallback`). Neither means a Live call exists. Only a Live door returns `status: 'fallback'`: elsewhere the word is an `outcome` or a source.
   'denied', 'fallback',

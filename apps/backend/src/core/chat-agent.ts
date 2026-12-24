@@ -52,6 +52,8 @@ export interface ConversationAgentInput {
   readonly windowsSurface?: import('./windows-origin.js').WindowsSurface;
   /** Trusted note: the Decision fast path already acted on this message before the turn started (see core/reflex.ts). */
   readonly fastPathNote?: string;
+  /** Where PI keeps the PC window this turn's screen actions act on. Set for a control request handed to PI. */
+  readonly pcTurn?: import('../pc/pc-tools.js').PcTurn;
   /** Trusted note: the screen the originating Windows app shows and the visible controls it lists (WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /** Trusted note: foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */

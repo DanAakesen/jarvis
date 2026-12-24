@@ -534,7 +534,10 @@ export function createWorkspaceTabFake(context: ConformanceContext): WorkspaceCo
       const location = command.operation === 'current-location'
         ? { latitude: 12.3456, longitude: 23.4567, accuracyMeters: 8, observedAt: new Date().toISOString(), streetAddress: 'Example Street 4' }
         : undefined;
-      queueMicrotask(() => { broker.acknowledge(context.owner, phone.sessionId, command.commandId, true, undefined, undefined, map, location); });
+      queueMicrotask(() => {
+        broker.acknowledge(context.owner, phone.sessionId, command.commandId, true, undefined, undefined, map, location);
+        if (map) void context.shareMapCard?.(command.commandId, phone.sessionId);
+      });
     }
     return true;
   });

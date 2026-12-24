@@ -66,9 +66,10 @@ import {
   type MirrorEmails,
 } from './calendar-mirror.js';
 import { alignRecurrenceKind, calendarIdPattern, eventsPath } from './calendar-series.js';
-import { PendingGoogleActions, type GoogleActionScope } from './pending-actions.js';
-import { classifyApprovalReply } from '../core/approval.js';
-import { approvalDeciderFor } from '../core/approval-interpreter.js';
+import { asksToSend, PendingGoogleActions, type GoogleActionScope, type ReplyGate } from './pending-actions.js';
+import { approvalNotPending, classifyApprovalReply } from '../core/approval.js';
+import { approvalDeciderFor, approvalInterpretationFor } from '../core/approval-interpreter.js';
+import { detectLanguage } from '../proactive/language.js';
 import { safeErrorFields } from '../logging.js';
 
 declare module 'fastify' {
@@ -1035,6 +1036,134 @@ function declinedByDan(event: Record<string, unknown>): boolean {
   });
 }
 
+/** A turn whose words were spoken. A transcript can arrive after the question it seems to answer. */
+function spokenRequest(request: FastifyRequest): boolean {
+  return request.headers['x-jarvis-voice-item-id'] !== undefined ||
+    request.headers['x-jarvis-phone-session-id'] !== undefined ||
+    (request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice');
+}
+
+async function previousMessageId(
+  request: FastifyRequest, sessionId: string, messageId: string,
+): Promise<string | undefined> {
+  const store = request.server?.conversationStore;
+  if (!store) return undefined;
+  const { messages: [previous] } = await store.getHistory({ sessionId, before: messageId, limit: 1 });
+  return previous?.id;
+}
+
+/** True when the message right before Dan's reply is the stored reply that carried this proposal's question. */
+async function answersQuestion(
+  request: FastifyRequest, sessionId: string, askedReplyId: string | undefined, replyId: string,
+): Promise<boolean> {
+  return askedReplyId !== undefined && await previousMessageId(request, sessionId, replyId) === askedReplyId;
+}
+
+const oneReplyOneThing = 'Nothing was sent, changed or deleted. Dan’s message already answers something else. Ask him to request this in its own message.';
+
+// A guarded change needs a typed reply to the server's own question; an earlier or unrelated "yes" is not one.
+function replyGate(request: FastifyRequest, pending: PendingGoogleActions): ReplyGate {
+  return async ({ scope, sourceSessionId, askedReplyId }, reply) => {
+    const [target, tool] = scope === 'calendar'
+      ? ['a calendar event', 'calendar_delete_event'] : ['an email draft', 'mail_delete_draft'];
+    if (spokenRequest(request)) {
+      throw new ToolRefusal(`Nothing was deleted. A spoken yes cannot delete ${target}. Tell Dan to tap Approve on Now or in the notification.`);
+    }
+    if (!await answersQuestion(request, sourceSessionId, askedReplyId, reply.id)) {
+      throw new ToolRefusal(`Nothing was deleted. Dan’s message does not directly answer the delete question. If he still wants it, call ${tool} again so the question is shown again, or he can tap Approve.`);
+    }
+    if (!pending.claim(reply.id, scope === 'mail' ? 'mail-delete' : scope)) throw new ToolRefusal(oneReplyOneThing);
+  };
+}
+
+/** Mail writes run on Dan's own request, so an answer to a delete question must not count as one. */
+async function claimForMail(request: FastifyRequest, pending: PendingGoogleActions, signal: AbortSignal): Promise<void> {
+  if (isPiWake(request)) return;
+  const message = await currentDanMessage(request);
+  const previous = await previousMessageId(request, message.sessionId!, message.id);
+  const asked = previous === undefined ? undefined : pending.questionShownIn(previous);
+  // A request to send is Dan's own mail request, not an answer to the delete question.
+  if (asked && !asksToSend(message.text)) {
+    // The same question the confirmation puts to the interpreter, so both share one judgment of this reply.
+    const { verdict, path } = await approvalInterpretationFor(request)({
+      reply: message.text, summary: asked.summary, family: asked.scope,
+      messageId: message.id, sessionId: message.sessionId!, actionKey: asked.actionKey,
+    }, signal);
+    if (path === 'failed') {
+      throw new ToolRefusal('Nothing was sent, changed or deleted. Jarvis could not tell whether Dan’s message answers the delete question. Ask him to request this again in its own message.');
+    }
+    if (verdict !== 'neither') throw new ToolRefusal(oneReplyOneThing);
+  }
+  if (!pending.claim(message.id, 'mail')) throw new ToolRefusal(oneReplyOneThing);
+}
+
+// mail_delete_draft is not here: it only proposes, and confirming it has its own authority.
+const mailWriteTools: ReadonlySet<string> = new Set([
+  'mail_send', 'mail_update_draft', 'mail_archive', 'mail_label', 'mail_draft_reply',
+]);
+
+const oneDeleteAtATime = 'Another delete is waiting for Dan’s answer. Ask about that one first, one delete at a time. Nothing was deleted.';
+
+function deleteQuestion(
+  request: FastifyRequest,
+  pending: { readonly summary: string; readonly confirmationCode: string; readonly expiresAt: string },
+  confirmTool: 'calendar_confirm_change' | 'mail_confirm_action',
+) {
+  return {
+    status: 'awaiting_confirmation' as const,
+    summary: pending.summary,
+    confirmationCode: pending.confirmationCode,
+    expiresAt: pending.expiresAt,
+    instruction: spokenRequest(request)
+      ? 'Nothing has been deleted. Tell Dan in one short sentence what would be deleted and that he approves it by tapping Approve on Now or in the notification. A spoken yes does not delete. Never say it is deleted.'
+      : `Nothing has been deleted. Jarvis adds the exact delete question to the end of your reply, so do not ask it or any other question yourself, and never show the code. He can also tap Approve on Now. Only when his next reply agrees, call ${confirmTool} with confirmationCode. Never say it is deleted before that succeeds.`,
+  };
+}
+
+function deleteSummary(
+  event: Record<string, unknown>, timeZone: string, mirrored: boolean, language: 'da' | 'en' = 'en',
+): string {
+  const da = language === 'da';
+  const when = safeReadout(() => {
+    const preview = eventSummary(event, timeZone);
+    if (!('startLocal' in preview)) return `${preview.start}, ${da ? 'hele dagen' : 'all day'}`;
+    return da ? new Intl.DateTimeFormat('da-DK', {
+      timeZone, day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).format(new Date(preview.start!)) : preview.startLocal;
+  });
+  const title = `"${event.summary}"${when ? ` (${when})` : ''}`;
+  const series = Array.isArray(event.recurrence) && event.recurrence.length > 0;
+  const occurrence = typeof event.recurringEventId === 'string';
+  if (da) {
+    const what = series ? `hele serien ${title}, alle forekomster,` : occurrence ? `kun denne forekomst af ${title}` : title;
+    return `Slet ${what} fra Google Kalender.${mirrored ? ' Den aflyses også i din arbejdskalender.' : ''}`;
+  }
+  const what = series ? `the whole series ${title}, every occurrence,` : occurrence ? `only this occurrence of ${title}` : title;
+  return `Delete ${what} from Google Calendar.${mirrored ? ' It is also cancelled on your work calendar.' : ''}`;
+}
+
+function deleteQuestionText(
+  event: Record<string, unknown>, timeZone: string, mirrored: boolean, language: 'da' | 'en',
+): string {
+  return confirmDeleteText(deleteSummary(event, timeZone, mirrored, language), language);
+}
+
+function confirmDeleteText(summary: string, language: 'da' | 'en'): string {
+  const line = summary.replace(/\s+/g, ' ');
+  return language === 'da'
+    ? `Bekræft sletningen: ${line} Svar ja for at slette, eller nej for at beholde.`
+    : `Confirm this delete: ${line} Reply yes to delete it, or no to keep it.`;
+}
+
+function draftDeleteSummary(headers: Record<string, string>, language: 'da' | 'en' = 'en'): string {
+  const da = language === 'da';
+  const subject = (headers.subject || (da ? '(intet emne)' : '(no subject)')).slice(0, 200);
+  const to = headers.to?.slice(0, 200);
+  return da
+    ? `Slet Gmail-kladden "${subject}"${to ? ` til ${to}` : ''} permanent.`
+    : `Permanently delete the Gmail draft "${subject}"${to ? ` to ${to}` : ''}.`;
+}
+
 function confirmationResult(
   pending: PendingGoogleActions,
   scope: GoogleActionScope,
@@ -1044,7 +1173,7 @@ function confirmationResult(
 ): Promise<unknown> {
   const code = string(object(input)?.confirmationCode, 'Confirmation code', 8, 8);
   return currentDanMessage(request)
-    .then((message) => pending.confirm(scope, code, message, signal, approvalDeciderFor(request)))
+    .then((message) => pending.confirm(scope, code, message, signal, approvalDeciderFor(request), replyGate(request, pending)))
     .catch((error) => {
       if (error instanceof GoogleApiError) googleFailure(error);
       throw error;
@@ -1452,7 +1581,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_add_travel_buffer',
-      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events. For a drive after an event to a place the owner names, use fromEventId and leave the event’s location as it is; take the owner’s time or duration, else an apple_maps route with origin set to the event’s location.',
+      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events. For a drive after an event to a place the owner names, use fromEventId and leave the event’s location as it is; take the owner’s time or duration, else an apple_maps route with origin set to the event’s location. It changes an existing block only while that block is as you last wrote it; change any other with calendar_update_event, and only when Dan asks.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1584,6 +1713,13 @@ export function createGoogleModule(
             if (wake && !origin && !destination) {
               throw new ToolRefusal('Use the linked calendar event for a missing leg. A key alone cannot identify the trip. Nothing was added.');
             }
+            // A later turn may move only a block that still has Jarvis's last written version, so Dan's adjustment stays.
+            const jarvisBlock = !existing || await wakeWrites.proof(id, existing.etag) === 'current';
+            if (!jarvisBlock && !sameTravelBody(existing!, body)) {
+              return { status: 'completed', changed: false, eventId: id,
+                detail: 'This travel block changed after I wrote it, or I cannot verify that I wrote it. I left it as it is. Change it with calendar_update_event only if Dan asks.',
+                start: object(existing!.start)?.dateTime, end: object(existing!.end)?.dateTime };
+            }
             const conflicts: Record<string, unknown>[] = [];
             const { copies } = await personalRange(google, calendars, { from: start, to: end });
             const endpoints = [fromEvent, toEvent].filter(isRecord);
@@ -1627,12 +1763,14 @@ export function createGoogleModule(
             // The block as it was before this write; a failed write below re-reads `existing`.
             const previous = existing;
             try {
+              let written: Record<string, unknown>;
               if (existing) {
-                await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body: writeBody });
+                written = await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body: writeBody });
               } else {
-                const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), { method: 'POST', signal: executeSignal, body: { id, ...writeBody } });
-                if (missingOnly) await wakeWrites.record(id, created, aliases);
+                written = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), { method: 'POST', signal: executeSignal, body: { id, ...writeBody } });
               }
+              // Inviting the work calendar to Dan's adjusted block must not make it Jarvis's again.
+              if (jarvisBlock) await wakeWrites.record(id, written, missingOnly ? aliases : undefined);
             } catch (error) {
               try { existing = await getCalendarEvent(google, id, executeSignal); }
               catch { throw new ToolFailure('The travel block may have been written, but its result could not be checked. Read the primary calendar before retrying.', { outcomeUnknown: true }); }
@@ -1794,7 +1932,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_update_event',
-      description: 'Update a Google Calendar event by eventId. In Chat, for a missing place first use apple_maps driving with query=location and arriveBy=start unless travel is unwanted. Report both outcomes. Default to one occurrence (scope="series" for all). Use startDate/exclusive endDate or startDateTime/endDateTime. Change recurring schedules via master recurrence lines ([] clears). Omitted fields and guests stay unchanged.',
+      description: 'Update a Google Calendar event by eventId. In Chat, Voice and Live, for a missing place first use apple_maps driving with query=location and arriveBy=start unless travel is unwanted. Report both outcomes. Default to one occurrence (scope="series" for all). Use startDate/exclusive endDate or startDateTime/endDateTime. Change recurring schedules via master recurrence lines ([] clears). Omitted fields and guests stay unchanged.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2270,7 +2408,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_delete_event',
-      description: 'Delete the exact event occurrence, or use scope="series" to delete its whole recurring series. Use the actual occurrence/master id.',
+      description: 'Ask Dan to confirm deleting the exact event occurrence, or with scope="series" its whole recurring series. Use the actual occurrence/master id. Nothing is deleted until he taps Approve, or agrees in a typed reply and you call calendar_confirm_change. A spoken yes cannot delete.',
       inputSchema: {
         type: 'object',
         properties: { eventId: { type: 'string', minLength: 1, maxLength: 512 }, scope: { type: 'string', enum: ['instance', 'series'] } },
@@ -2280,9 +2418,8 @@ export function createGoogleModule(
       sensitive: true,
       receipt: {
         intent: () => 'delete a calendar event',
-        changed: (result) => result.status === 'completed'
-          ? `I deleted ${about('event', result.event)} from your calendar${result.workCalendarMirrored === true ? ' and cancelled it on your work calendar' : ''}.`
-          : undefined,
+        // This call only asks; calendar_confirm_change reports the deletion.
+        changed: () => undefined,
       },
       execute: async (raw, request, signal) => {
         refuseInWake(request, 'A background check never deletes events from Dan’s Google Calendar. Nothing was deleted.');
@@ -2294,27 +2431,55 @@ export function createGoogleModule(
         try {
           const target = await calendarTarget(google, eventId, scope, signal);
           const event = target.event;
+          if (event.status === 'cancelled') throw new ToolRefusal('That event is already deleted. Nothing was changed.');
+          const etag = eventEtag(event);
           const sendToWork = Boolean(mirrorEmail && hasMirrorAttendee(event, mirrorEmail));
           const path = withSendUpdates(`/calendars/primary/events/${encodeURIComponent(target.id)}`, sendToWork ? 'all' : undefined);
-          return pendingActions.executeRequested({
-          signal, requestKey: JSON.stringify(raw),
+          const requestKey = JSON.stringify([target.id, etag, sendToWork]);
+          signal.throwIfAborted();
+          const waiting = pendingActions.waiting('calendar', source.sessionId);
+          if (pendingActions.waiting('mail', source.sessionId)?.sourceMessageId === source.id) {
+            throw new ToolRefusal(oneDeleteAtATime);
+          }
+          if (waiting?.sourceMessageId === source.id) {
+            if (waiting.requestKey !== requestKey) throw new ToolRefusal(oneDeleteAtATime);
+            return deleteQuestion(request, waiting, 'calendar_confirm_change');
+          }
+          if (waiting?.requestKey === requestKey && (spokenRequest(request) ||
+              await answersQuestion(request, source.sessionId, waiting.askedReplyId, source.id))) {
+            return deleteQuestion(request, waiting, 'calendar_confirm_change');
+          }
+          return deleteQuestion(request, pendingActions.stage({
             scope: 'calendar',
             sourceMessageId: source.id,
             sourceSessionId: source.sessionId,
-            summary: `Delete "${event.summary}" from Google Calendar.`,
+            summary: deleteSummary(event, timeZone, sendToWork),
+            guardedReply: true,
+            question: deleteQuestionText(event, timeZone, sendToWork, detectLanguage([source.text])),
+            requestKey,
             execute: async (confirmSignal) => {
               try {
-                await google.request('calendar', path, { method: 'DELETE', ifMatch: eventEtag(event), signal: confirmSignal });
-                stageDeletedCalendarEvent('primary', target.id);
+                await google.request('calendar', path, { method: 'DELETE', ifMatch: etag, signal: confirmSignal });
+              } catch (error) {
+                if (!(error instanceof GoogleApiError) || error.kind === 'uncertain') googleFailure(error, 'calendar event');
                 return {
-                  status: 'completed',
-                  detail: 'The event was deleted from Google Calendar.',
-                  event: event.summary,
-                  ...(sendToWork ? { workCalendarMirrored: true } : {}),
+                  status: 'failed',
+                  deleted: false,
+                  detail: error.statusCode === 412 ? 'The event changed after Dan was asked, so nothing was deleted. Ask again.'
+                    : error.statusCode === 404 || error.statusCode === 410 ? 'The event no longer exists, so there was nothing to delete.'
+                      : `${googleFailureReason(error, 'calendar event')} Nothing was deleted.`,
                 };
-              } catch (error) { googleFailure(error, 'calendar event'); }
+              }
+              stageDeletedCalendarEvent('primary', target.id);
+              return {
+                status: 'completed',
+                deleted: true,
+                detail: 'The event was deleted from Google Calendar.',
+                event: event.summary,
+                ...(sendToWork ? { workCalendarMirrored: true } : {}),
+              };
             },
-          });
+          }), 'calendar_confirm_change');
         } catch (error) { googleFailure(error, 'calendar event'); }
       },
     },
@@ -2337,9 +2502,15 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_confirm_change',
-      description: 'Complete or discard the latest pending calendar change using its returned code. The server reads Dan’s own later message (within ten minutes) to decide whether it approves or declines; nothing you pass can approve it. If the server finds his reply unclear it refuses; then ask him one short natural question instead of repeating the proposal.',
+      description: 'Complete or discard the latest pending calendar change, such as a delete, using its returned code. The server reads Dan’s own later message (within ten minutes) to decide whether it approves or declines; nothing you pass can approve it. If the server finds his reply unclear it refuses; then ask him one short natural question instead of repeating the proposal.',
       inputSchema: confirmationSchema,
       sensitive: true,
+      receipt: {
+        intent: () => 'confirm a calendar change',
+        changed: (result) => result.status === 'completed' && result.deleted === true
+          ? `I deleted ${about('event', result.event)} from your calendar${result.workCalendarMirrored === true ? ' and cancelled it on your work calendar' : ''}.`
+          : undefined,
+      },
       execute: (input, request, signal) => confirmationResult(
         pendingActions, 'calendar', request, input, signal,
       ),
@@ -2588,7 +2759,7 @@ export function createGoogleModule(
     },
     {
       name: 'mail_delete_draft',
-      description: 'permanently delete one Gmail draft. Execute the owner request without another approval.',
+      description: 'Ask Dan to confirm permanently deleting one Gmail draft. Nothing is deleted until he taps Approve, or agrees in a typed reply and you call mail_confirm_action. A spoken yes cannot delete.',
       inputSchema: {
         type: 'object',
         properties: { draftId: { type: 'string', minLength: 1, maxLength: 512 } },
@@ -2598,7 +2769,8 @@ export function createGoogleModule(
       sensitive: true,
       receipt: {
         intent: () => 'delete an email draft',
-        changed: (result) => result.status === 'completed' ? `I deleted ${about('email draft', result.subject)}.` : undefined,
+        // This call only asks; mail_confirm_action reports the deletion.
+        changed: () => undefined,
       },
       execute: async (raw, request, signal) => {
         refuseInWake(request, 'A background check never deletes drafts in Dan’s Google mail. Nothing was deleted.');
@@ -2608,21 +2780,69 @@ export function createGoogleModule(
         try {
           const draft = await google.request('gmail', `${path}?format=metadata`, { signal });
           const message = object(draft.message);
-          if (draft.id !== draftId || !message) throw new ToolFailure('Gmail did not return the draft message.');
-          const subject = (gmailHeaders(message).subject ?? '(no subject)').slice(0, 200);
-          return pendingActions.executeRequested({
-          signal, requestKey: JSON.stringify(raw),
+          if (draft.id !== draftId || !message || typeof message.id !== 'string' || !message.id) {
+            throw new ToolFailure('Gmail did not return the draft message.');
+          }
+          // Gmail gives a draft a new message id on every change, so this is the version Dan is asked about.
+          const version = message.id;
+          const headers = gmailHeaders(message);
+          const requestKey = JSON.stringify([draftId, version]);
+          signal.throwIfAborted();
+          if (pendingActions.waiting('calendar', source.sessionId)?.sourceMessageId === source.id) {
+            throw new ToolRefusal(oneDeleteAtATime);
+          }
+          const waiting = pendingActions.waiting('mail', source.sessionId);
+          if (waiting?.sourceMessageId === source.id) {
+            if (waiting.requestKey !== requestKey) throw new ToolRefusal(oneDeleteAtATime);
+            return deleteQuestion(request, waiting, 'mail_confirm_action');
+          }
+          if (waiting?.requestKey === requestKey && (spokenRequest(request) ||
+              await answersQuestion(request, source.sessionId, waiting.askedReplyId, source.id))) {
+            return deleteQuestion(request, waiting, 'mail_confirm_action');
+          }
+          const language = detectLanguage([source.text]);
+          return deleteQuestion(request, pendingActions.stage({
             scope: 'mail',
+            card: 'delete',
             sourceMessageId: source.id,
             sourceSessionId: source.sessionId,
-            summary: `Delete Gmail draft "${subject}" (${draftId}).`,
+            summary: draftDeleteSummary(headers),
+            question: confirmDeleteText(draftDeleteSummary(headers, language), language),
+            requestKey,
             execute: async (confirmSignal) => {
               try {
+                const current = await google.request('gmail', `${path}?format=minimal`, { signal: confirmSignal });
+                if (object(current.message)?.id !== version) {
+                  return { status: 'failed', deleted: false, detail: 'The draft changed after Dan was asked, so nothing was deleted. Ask again.' };
+                }
+              } catch (error) {
+                return {
+                  status: 'failed',
+                  deleted: false,
+                  detail: error instanceof GoogleApiError && error.kind === 'not-found'
+                    ? 'The draft no longer exists, so there was nothing to delete.'
+                    : 'Gmail could not be checked, so nothing was deleted.',
+                };
+              }
+              try {
                 await google.request('gmail', path, { method: 'DELETE', signal: confirmSignal });
-                return { status: 'completed', detail: 'The Gmail draft was deleted.', subject };
-              } catch (error) { googleFailure(error, 'Gmail draft'); }
+              } catch (error) {
+                if (!(error instanceof GoogleApiError) || error.kind === 'uncertain') googleFailure(error, 'Gmail draft');
+                return {
+                  status: 'failed',
+                  deleted: false,
+                  detail: error.kind === 'not-found' ? 'The draft no longer exists, so there was nothing to delete.'
+                    : `${googleFailureReason(error, 'Gmail draft')} Nothing was deleted.`,
+                };
+              }
+              return {
+                status: 'completed',
+                deleted: true,
+                detail: 'The Gmail draft was deleted.',
+                subject: (headers.subject || '(no subject)').slice(0, 200),
+              };
             },
-          });
+          }), 'mail_confirm_action');
         } catch (error) { googleFailure(error, 'Gmail draft'); }
       },
     },
@@ -2899,18 +3119,36 @@ export function createGoogleModule(
     },
     {
       name: 'mail_confirm_action',
-      description: 'Complete or discard a pending Gmail draft, delete, archive, label, or send action using its returned code. The server reads Dan’s own later message to decide whether it approves or declines; nothing you pass can approve it. If it is unclear the server refuses; then ask him one short natural question.',
-      inputSchema: confirmationSchema,
+      description: 'Complete or discard the pending Gmail draft delete after Dan answers the delete question. Pass its confirmationCode, or omit it to use the delete waiting in this chat. The server reads Dan’s own later message (within ten minutes) to decide whether it approves or declines; nothing you pass can approve it. If it is unclear the server refuses; then ask him one short natural question.',
+      inputSchema: { type: 'object', properties: confirmationSchema.properties, additionalProperties: false },
       sensitive: true,
-      execute: (input, request, signal) => confirmationResult(
-        pendingActions, 'mail', request, input, signal,
-      ),
+      receipt: {
+        intent: () => 'confirm a draft delete',
+        changed: (result) => result.status === 'completed' && result.deleted === true
+          ? `I deleted ${about('email draft', result.subject)}.` : undefined,
+      },
+      execute: async (input, request, signal) => {
+        // The code leaves turn history with the private tool result; the server still knows what is waiting.
+        let code = object(input)?.confirmationCode;
+        if (code === undefined) {
+          const { sessionId } = await currentDanMessage(request);
+          code = pendingActions.waiting('mail', sessionId!)?.confirmationCode;
+          if (code === undefined) throw new ToolRefusal(approvalNotPending);
+        }
+        return confirmationResult(pendingActions, 'mail', request, { confirmationCode: code }, signal);
+      },
     },
   ];
 
   return {
     id: 'google',
-    tools,
+    tools: tools.map((tool) => (mailWriteTools.has(tool.name) ? {
+      ...tool,
+      execute: async (input, request, signal) => {
+        await claimForMail(request, pendingActions, signal);
+        return tool.execute(input, request, signal);
+      },
+    } : tool)),
     registerServices: (app) => {
       app.decorate('pendingGoogleActions', pendingActions);
       pendingActions.onChanged = () => app.nowEventHub.publish({ type: 'refresh' });

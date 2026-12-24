@@ -138,8 +138,12 @@ export type LiveOwnerWords = Omit<VoiceToolRequest, keyof VoiceToolIdentity | 't
  */
 export type LiveOwnerWordsResult =
   | { readonly kind: 'final'; readonly words: LiveOwnerWords }
+  /** The call may come from the model reading a typed answer, with no new spoken words. */
+  | { readonly kind: 'typed_answer' }
   /** No spoken request is associated with the call. */
   | { readonly kind: 'uncorrelated' }
+  /** Those words already went with an earlier request; `by` names the delegations that got them. */
+  | { readonly kind: 'taken'; readonly by: readonly string[] }
   /** An utterance exists but no final words; `recognitionDown` when speech recognition itself is unavailable. */
   | { readonly kind: 'unavailable'; readonly recognitionDown: boolean };
 
@@ -255,11 +259,30 @@ export interface LiveDelegationAdapter {
   detach(keep: (identity: VoiceToolIdentity & { readonly delegationId: string }, tool: string) => boolean): readonly LiveDetachedCall[];
 }
 
+// Live only. The model must not fill the air after the typed answer, so this never asks for a repeat on its own.
+const TYPED_ANSWER: VoiceToolOutput = {
+  ok: false,
+  status: 'typed_answer_only',
+  doNotRetry: true,
+  message: 'Nothing was run: the typed message is already answered. Add nothing to that answer. Only if Dan also asked aloud for something that is not done, ask him to say it again.',
+};
 // The same refusals Realtime gives (relay.ts), so the model hears one wording on both families.
 const UNCORRELATED: VoiceToolOutput = {
   ok: false,
   status: 'uncorrelated_turn',
   message: 'No spoken request was associated with that tool call. Please repeat what you wanted.',
+};
+
+type EarlierStatus = 'pending' | 'completed' | 'failed' | 'stopped';
+// What the model is told when a call's words went with an earlier request. The words never run again by themselves.
+const TAKEN_PENDING = 'Dan\'s words for this call went with an earlier request that has not finished. Nothing more is run for them. Do not say it is done: wait for that result, and do not ask Dan to repeat them.';
+const TAKEN_COMPLETED = 'Dan\'s words for this call went with an earlier request, which has returned its result. Do not run them again. Say only what that result confirms: anything it leaves out is not confirmed, and a question in it still needs Dan\'s answer.';
+const TAKEN_UNKNOWN = 'Dan\'s words for this call went with an earlier request and what became of it is not known. Do not say it was done. Do not run them again yourself.';
+const takenUnfinished = (status: 'failed' | 'stopped', mayHaveRun: boolean): string => {
+  const ended = status === 'failed' ? 'that failed' : 'that was stopped';
+  return mayHaveRun
+    ? `Dan's words for this call went with an earlier request ${ended}. Some of it may already have happened, so say neither that it was done nor that nothing was. Tell Dan ${status === 'failed' ? 'it did not complete' : 'it was stopped'} and to check before asking again. Do not run them again yourself.`
+    : `Dan's words for this call went with an earlier request ${ended} before anything was started, so nothing was done for them. Tell Dan, who can ask again. Do not run them yourself.`;
 };
 const unavailableWords = (recognitionDown: boolean): VoiceToolOutput => (recognitionDown
   ? {
@@ -313,9 +336,45 @@ interface CallSlot {
   executing: boolean;
   /** Kept running past the session by `detach`. */
   detached: boolean;
+  /** Asked for Dan's words and was not turned away, so its outcome speaks for any words it took. */
+  tookWords: boolean;
+  /** The output it was answered with; absent when its response ended first. */
+  result?: VoiceToolOutput;
   /** Set for a call of a side tool (G11): its arguments and what the host saw when the call arrived. */
   readonly side?: { readonly tool: LiveSideTool; readonly args: Readonly<Record<string, unknown>> | undefined; readonly arrived: unknown };
 }
+
+const earlierStatus = (slot: CallSlot): EarlierStatus => {
+  if (!slot.settled) return 'pending';
+  const result = slot.result;
+  // Settled with no result is work that went with its ended response.
+  if (!result || result.interrupted === true || result.outcome === 'cancelled' || result.outcome === 'superseded') return 'stopped';
+  return result.ok === true ? 'completed' : 'failed';
+};
+
+/** The answer to a call whose words the calls in `took` were given. */
+const takenAnswer = (took: readonly CallSlot[]): VoiceToolOutput => {
+  // A resumed response's call that was refused before it started says nothing about the one that ran.
+  const ran = took.filter(slot => slot.dispatched || !slot.settled || slot.result?.ok === true);
+  const slots = ran.length > 0 ? ran : took;
+  const statuses = slots.map(earlierStatus);
+  const status = (['pending', 'failed', 'stopped', 'completed'] as const).find(candidate => statuses.includes(candidate));
+  const mayHaveRun = slots.some(slot => slot.dispatched || slot.result?.ok === true);
+  const outcomeUnknown = status === 'completed'
+    ? slots.some(slot => slot.result?.uncertainEffect === true)
+    : status === undefined || status === 'pending' || mayHaveRun;
+  return {
+    ok: false,
+    status: 'already_executed',
+    doNotRetry: true,
+    ...(status ? { earlierStatus: status } : {}),
+    ...(outcomeUnknown ? { outcomeUnknown: true } : {}),
+    message: status === undefined ? TAKEN_UNKNOWN
+      : status === 'pending' ? TAKEN_PENDING
+        : status === 'completed' ? TAKEN_COMPLETED
+          : takenUnfinished(status, mayHaveRun),
+  };
+};
 
 const parseObject = (text: string | undefined): Readonly<Record<string, unknown>> | undefined => {
   if (text === undefined) return undefined;
@@ -374,6 +433,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       return;
     }
     slot.settled = true;
+    slot.result = payload;
     slot.delegation.pending.delete(slot.identity.callId);
     slot.delegation.answered += 1;
     send({
@@ -384,6 +444,14 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
   };
 
   const answerStopped = (slot: CallSlot) => answer(slot, slot.dispatched ? interruptedAfterDispatch : cancelledBeforeDispatch, false);
+
+  const ownerWords = async (slot: CallSlot, tool: string): Promise<LiveOwnerWordsResult> => {
+    slot.tookWords = true;
+    const owner = await options.resolveOwnerWords({ identity: slot.identity, tool }, slot.controller.signal);
+    if (owner.kind !== 'final') slot.tookWords = false;
+    return owner;
+  };
+  const taken = (by: readonly string[]) => takenAnswer([...calls.values()].filter(slot => slot.tookWords && by.includes(slot.identity.delegationId)));
 
   const stop = (slot: CallSlot) => {
     slot.controller.abort();
@@ -396,9 +464,11 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       if (!side.args) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: slot.tool }, 'invalid_arguments').output);
       let owner: LiveOwnerWords | undefined;
       if (side.tool.needsOwnerWords) {
-        const resolved = await options.resolveOwnerWords({ identity: slot.identity, tool: slot.tool }, slot.controller.signal);
+        const resolved = await ownerWords(slot, slot.tool);
         if (slot.settled) return;
+        if (resolved.kind === 'typed_answer') return answer(slot, TYPED_ANSWER);
         if (resolved.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
+        if (resolved.kind === 'taken') return answer(slot, taken(resolved.by));
         if (resolved.kind === 'unavailable') return answer(slot, unavailableWords(resolved.recognitionDown));
         owner = resolved.words;
       }
@@ -429,9 +499,11 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
     try {
       if (!call.valid || !call.requestText) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: call.name }, 'invalid_arguments').output);
       if (!isVoiceServerToolName(call.name)) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: call.name }, 'unsupported_tool').output);
-      const owner = await options.resolveOwnerWords({ identity: slot.identity, tool: call.name }, slot.controller.signal);
+      const owner = await ownerWords(slot, call.name);
       if (slot.settled) return;
+      if (owner.kind === 'typed_answer') return answer(slot, TYPED_ANSWER);
       if (owner.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
+      if (owner.kind === 'taken') return answer(slot, taken(owner.by));
       if (owner.kind === 'unavailable') return answer(slot, unavailableWords(owner.recognitionDown));
       slot.executing = true;
       const settlement = await executor.execute({
@@ -490,6 +562,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       settled: false,
       executing: false,
       detached: false,
+      tookWords: false,
       ...(side ? { side } : {}),
     };
     calls.set(call.callId, slot);

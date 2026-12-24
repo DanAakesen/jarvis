@@ -40,6 +40,8 @@ export interface WindowsLiveEffects {
    * proof: the motion has stopped only when the app's accepted receipt for the stop is reported.
    */
   stop(owner: string, work: LiveWorkName, signal: AbortSignal): Promise<unknown>;
+  /** The same stop for every motion this grant's calls are still moving. Each is sent even if another is refused; then it rejects. */
+  stopAll(owner: string, signal: AbortSignal): Promise<void>;
   close(): void;
 }
 
@@ -116,6 +118,14 @@ export function linkWindowsStopsToLive(
       const target = resolve(owner, work);
       if (!target) throw new ToolRefusal('That call is no longer moving anything, so no stop was sent.');
       return channel.stopMotion(owner, target, signal);
+    },
+    async stopAll(owner, signal) {
+      const targets = [...motions.values()].filter(motion => motion.owner === owner &&
+        channel.isMotionRunning(owner, motion.session, motion.tabId, motion.grant, motion.motionId));
+      const sent = await Promise.allSettled(targets.map(({ session, tabId, grant, motionId }) =>
+        channel.stopMotion(owner, { session, tabId, grant, motionId }, signal)));
+      const refused = sent.find(result => result.status === 'rejected');
+      if (refused) throw refused.reason;
     },
     close() {
       unobserve();

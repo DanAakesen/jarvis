@@ -431,14 +431,40 @@ describe('voice startup greeting and direct-speech continuity', () => {
     const hangingContinuity = createOwnerGreetingContinuity({
       timeZone: 'Europe/Copenhagen',
       now: () => new Date('2026-04-15T06:30:00Z'),
-      startupTimeoutMs: 40,
+      // Parked: the test ends the startup budget itself, so voice setup speed cannot decide whether Dan or Jarvis is first.
+      startupTimeoutMs: 60_000,
       situation: { read: async () => freshSituation() },
       nowFeed: { read: () => never() },
       conversationStore: { getHistory: () => never() },
     });
+    const openWithHeldBudget = async () => {
+      const budget = new AbortController();
+      const read: { cancelled?: AbortSignal; settled: boolean } = { settled: false };
+      const harness = await openVoiceHarness({
+        startupGreetingEnabled: true,
+        continuity: {
+          ...hangingContinuity,
+          prepareVoiceStartupGreeting: (input) => {
+            read.cancelled = input.signal;
+            return hangingContinuity
+              .prepareVoiceStartupGreeting({ ...input, signal: AbortSignal.any([input.signal, budget.signal]) })
+              .finally(() => { read.settled = true; });
+          },
+        },
+      });
+      expect(read.settled).toBe(false);
+      expect(announcementEvents(harness.upstreamEvents)).toHaveLength(0);
+      return { harness, budget, read };
+    };
 
-    const harness = await openVoiceHarness({ continuity: hangingContinuity, startupGreetingEnabled: true });
-    // Owner starts speaking immediately while non-abortable reads are pending.
+    // Control: with the same hanging reads and a silent owner, the spent budget does produce a greeting.
+    const silent = await openWithHeldBudget();
+    silent.budget.abort();
+    await waitForSocket(() => announcementEvents(silent.harness.upstreamEvents).length > 0, 'greeting for a silent owner');
+
+    const { harness, budget, read } = await openWithHeldBudget();
+    // Owner starts speaking while non-abortable reads are pending.
+    harness.client.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     harness.client.send(JSON.stringify({
       type: 'jarvis.voice.input_audio.append',
       audio: Buffer.alloc(320, 3).toString('base64'),
@@ -461,9 +487,13 @@ describe('voice startup greeting and direct-speech continuity', () => {
       item_id: 'item-in-1',
       delta: 'Check the weather in Copenhagen',
     }));
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await waitForSocket(() => read.cancelled?.aborted === true && read.settled, 'owner speech cancelling the startup read');
+    budget.abort();
     await settle(liveSockets);
 
+    // A failed session would also stay silent, so the call must still be alive and have heard Dan.
+    expect(harness.clientEvents.some((e) => e.type === 'jarvis.session.failed')).toBe(false);
+    expect(harness.client.readyState).toBe(WebSocket.OPEN);
     expect(announcementEvents(harness.upstreamEvents)).toHaveLength(0);
   });
 

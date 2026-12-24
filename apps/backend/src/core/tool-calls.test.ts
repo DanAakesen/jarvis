@@ -143,6 +143,15 @@ describe('the confirmation of a failed or refused tool call', () => {
     })).toBe('Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.');
   });
 
+  it('says when a PC launch could not be confirmed', () => {
+    expect(confirmToolCall('pc_open', 'ok', { launched: true, verified: false }))
+      .toBe('Asked your PC to open it, but I could not confirm that it is showing.');
+    expect(confirmToolCall('pc_open', 'ok', { launched: true, verified: false, app: 'Codex' }))
+      .toBe('Asked Windows to start Codex, but I could not confirm that it opened in front.');
+    expect(confirmToolCall('pc_open', 'ok', { launched: true, inFront: false, app: 'Notepad' }))
+      .toBe('Started Notepad, but could not confirm that it is in front.');
+  });
+
   it('says Looked it up for declared reads and falls back neutrally for unreceipted writes', () => {
     expect(confirmToolCall('weather', 'ok', {}, { effect: 'read' })).toBe('Looked it up.');
     expect(confirmToolCall('get_settings', 'ok', {})).toBe('Looked it up.');

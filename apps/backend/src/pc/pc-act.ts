@@ -17,6 +17,7 @@ import {
   commonShortcutsFor,
   isIrreversibleKeySequence,
   isSafeKeySequence,
+  isSaveKeySequence,
   keySequenceChoiceOptions,
   keySequenceFromChoice,
   keySequencesFor,
@@ -74,6 +75,8 @@ export interface PcActDecision {
   readonly targetIndex?: number;
   readonly text?: string;
   readonly keys?: KeySequence;
+  /** The run ends once this action is done, without asking for a next one. */
+  readonly final?: true;
 }
 
 export interface PcActDecisionInput {
@@ -81,6 +84,8 @@ export interface PcActDecisionInput {
   readonly step: number;
   readonly previousActions: readonly string[];
   readonly snapshot: PcActSnapshot;
+  /** The window is an empty document the PC just made for this request. */
+  readonly newDocument?: boolean;
 }
 
 export interface PcActPlanner {
@@ -142,6 +147,9 @@ export interface PcActOptions {
   readonly visionModel?: PcActVisionModel;
   readonly visionDeployment?: string;
   readonly confirmOverwrites?: boolean;
+  readonly newDocument?: boolean;
+  /** The target is a document Jarvis made, so saving it opens Save As, which is Dan's to answer. */
+  readonly stopAfterSave?: boolean;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -236,18 +244,147 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   }
 }
 
-function quotedValues(goal: string): string[] {
-  const quoted = [...goal.matchAll(/"(?:[^"\\]|\\.){1,4096}"|“[^”\r\n]{1,4096}”/gu)]
+const lineBreak = /\r\n?|\n/gu;
+const quotedToken = /"(?:[^"\\]|\\.){1,4096}"|“[^”]{1,4096}”/gu;
+
+function hasControlCharactersBesidesLineBreaks(value: string): boolean {
+  return hasControlCharacters(value.replace(lineBreak, ''));
+}
+
+/** `multiline` is only for a new document, where the whole text is set at once and no key is pressed. */
+function quotedValues(goal: string, multiline = false): string[] {
+  const pattern = multiline
+    ? quotedToken
+    : /"(?:[^"\\]|\\.){1,4096}"|“[^”\r\n]{1,4096}”/gu;
+  const quoted = [...goal.matchAll(pattern)]
     .flatMap(([token]) => {
       try {
-        return token.startsWith('"')
-          ? [JSON.parse(token) as string]
-          : [token.slice(1, -1).trim()];
+        const value = token.startsWith('"')
+          ? JSON.parse(multiline ? token.replace(lineBreak, '\\n') : token) as string
+          : token.slice(1, -1).trim();
+        return [multiline ? value.replace(lineBreak, '\n') : value];
       } catch {
         return [];
       }
     });
-  return [...new Set(quoted.filter(value => value.length > 0 && !hasControlCharacters(value)))].slice(0, 8);
+  const rejected = multiline ? hasControlCharactersBesidesLineBreaks : hasControlCharacters;
+  return [...new Set(quoted.filter(value => value.length > 0 && !rejected(value)))].slice(0, 8);
+}
+
+/** Whether a new-document goal names text to write. */
+export const hasQuotedText = (goal: string): boolean => quotedValues(goal, true).length > 0;
+
+const notSaving = /\b(?:(?:do not|don['’]t) save|without saving|uden at gemme|gem (?:(?:det|den|filen) )?ikke)(?: (?:it|anything|the (?:file|document)|filen|det|den|noget))?/giu;
+// What a goal may say and still ask for nothing but the write. Any other word leaves the choice to the planner.
+const writeWords = new Set((
+  'write type insert the these this following exact exactly only just please text line lines two three separate ' +
+  'each its own as with and nothing else in into on a an new empty blank notepad tab document editor ' +
+  'skriv indtast indsæt tekst teksten linje linjer linjerne de disse følgende præcis præcist kun to tre hver sin ' +
+  'som med og intet andet i på ind en et det den nye ny tom tomme notesblok fane fanen dokument dokumentet ' +
+  'teksteditor teksteditoren'
+).split(' '));
+
+/** Each line of `text` stands in Dan's own message, as whole words and in the same order. */
+function saidByOwner(text: string, ownerText: string): boolean {
+  const said = ownerText.replace(lineBreak, '\n');
+  let from = 0;
+  return text.split('\n').every((line) => {
+    if (!line.trim()) return false;
+    const words = new RegExp(
+      `(?<![\\p{L}\\p{N}])${line.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}(?![\\p{L}\\p{N}])`, 'gu');
+    words.lastIndex = from;
+    if (!words.exec(said)) return false;
+    from = words.lastIndex;
+    return true;
+  });
+}
+
+/**
+ * The first write of a new document when there is nothing to decide: the goal asks only to write one quoted value,
+ * and Dan said it himself. The PC refuses anything but the new tab's empty editor before typing.
+ */
+export function newDocumentWrite(
+  goal: string, ownerText: string | undefined, snapshot: PcActSnapshot,
+): PcActDecision | undefined {
+  const [token, ...otherTokens] = goal.match(quotedToken) ?? [];
+  const [text] = quotedValues(goal, true);
+  if (!token || otherTokens.length || !text || !ownerText || snapshot.visual) return undefined;
+  const rest = goal.replace(token, ' ').replace(notSaving, ' ').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (!rest.every(word => writeWords.has(word)) || !saidByOwner(text, ownerText)) return undefined;
+  // One line is typed where the cursor is, which the PC proves. Several lines are set into a named control.
+  if (!text.includes('\n')) return { operation: 'type_focused', text, confidence: 1, final: true };
+  const [editor, ...others] = snapshot.elements.filter(
+    ({ role, name }) => (role === 'control' || role === 'edit') && /editor/iu.test(name));
+  return editor && !others.length
+    ? { operation: 'type', targetIndex: editor.index, text, confidence: 1, final: true }
+    : undefined;
+}
+
+/** How far the last step of a run got. */
+export interface PcActStepReached {
+  asked?: PcActDecisionInput;
+  decision?: PcActDecision | JevFailure | null;
+  input?: true;
+}
+
+/** Why a requested text was not written. It reaches the logs, so it must never carry text or control names. */
+export interface PcActStop {
+  readonly reason: 'cancelled' | 'write_unconfirmed' | 'window_changed' | 'pc_refused' | 'before_decision' |
+    'decision_unavailable' | 'low_confidence' | 'declined' | 'done_without_input' | 'no_control' | 'decision_rejected';
+  readonly newDocument: boolean;
+  readonly quotedValues: number;
+  readonly multiline: boolean;
+  readonly action?: PcActOperation;
+  readonly confidence?: number;
+  readonly controls?: number;
+}
+
+export function describePcActStop(
+  step: PcActStepReached,
+  run: {
+    goal: string; newDocument: boolean; cancelled: boolean; unconfirmed: boolean; switched: boolean;
+  },
+): PcActStop {
+  const answer = step.decision && !isJevFailure(step.decision) ? step.decision : undefined;
+  const reason = (): PcActStop['reason'] => {
+    if (run.cancelled) return 'cancelled';
+    if (run.unconfirmed) return 'write_unconfirmed';
+    if (run.switched) return 'window_changed';
+    if (step.input) return 'pc_refused';
+    if (!step.asked) return 'before_decision';
+    if (!answer) return 'decision_unavailable';
+    if (!(answer.confidence >= jevChoiceConfidenceThreshold)) return 'low_confidence';
+    if (answer.operation === 'blocked') return 'declined';
+    if (answer.operation === 'done') return 'done_without_input';
+    if (['click', 'type', 'scroll_up', 'scroll_down'].includes(answer.operation) && answer.targetIndex === undefined)
+      return 'no_control';
+    return 'decision_rejected';
+  };
+  const values = quotedValues(run.goal, true);
+  return {
+    reason: reason(),
+    newDocument: run.newDocument,
+    quotedValues: values.length,
+    multiline: values.some((value) => value.includes('\n')),
+    ...(answer ? { action: answer.operation, confidence: answer.confidence } : {}),
+    ...(step.asked ? { controls: step.asked.snapshot.elements.length } : {}),
+  };
+}
+
+/** An input that left for the PC without a definite answer, so it may or may not have been applied. */
+export class UnconfirmedInput extends ToolFailure {
+  constructor(message: string) {
+    super(message, { outcomeUnknown: true });
+  }
+}
+
+/** Once input reached the app, a later stop must not read as "nothing happened": a repeat could send twice. */
+function afterInput(error: unknown, usedApp: boolean): unknown {
+  if (!usedApp || !(error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown))) {
+    return error;
+  }
+  const note = 'Jarvis had already sent typing or a press to the app, so check it before trying again.';
+  return new ToolFailure(`${error.message.slice(0, 499 - note.length)} ${note}`, { outcomeUnknown: true });
 }
 
 function hasLuhnCardNumber(value: string): boolean {
@@ -271,10 +408,12 @@ function hasLuhnCardNumber(value: string): boolean {
 }
 
 function sensitiveLabel(value: string): boolean {
-  return sensitiveRequestPattern.test(value) ||
-    sensitiveIdentifierPattern.test(value) ||
-    sensitiveNumericPattern.test(value) ||
-    hasLuhnCardNumber(value);
+  // A number split over lines is still that number.
+  const text = value.replace(lineBreak, ' ');
+  return sensitiveRequestPattern.test(text) ||
+    sensitiveIdentifierPattern.test(text) ||
+    sensitiveNumericPattern.test(text) ||
+    hasLuhnCardNumber(text);
 }
 
 function sensitiveGoal(value: string): boolean {
@@ -285,11 +424,16 @@ function sensitiveText(value: string): boolean {
   return sensitiveGoal(value);
 }
 
+/** The PC host's rule for an observed application: "notepad++" is the only name with a plus sign. */
+export function isObservedApplication(value: unknown): value is string {
+  return typeof value === 'string' && (/^[\p{L}\p{N}_.-]{1,128}$/u.test(value) || /^notepad\+\+$/iu.test(value));
+}
+
 function validSnapshot(value: unknown): value is PcActSnapshot {
   return isRecord(value) && Object.keys(value).length === 3 &&
     typeof value.snapshotId === 'string' &&
     /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
-    typeof value.application === 'string' && /^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) &&
+    isObservedApplication(value.application) &&
     Array.isArray(value.elements) && value.elements.length <= 100 &&
     value.elements.every((element, index) => isRecord(element) &&
       Object.keys(element).length === 3 && element.index === index &&
@@ -311,8 +455,7 @@ function readCapture(value: unknown): PcActCapture | undefined {
   if (!isRecord(value) || Object.keys(value).length !== 5 ||
       typeof value.snapshotId !== 'string' ||
       !/^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) ||
-      typeof value.application !== 'string' ||
-      !/^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) ||
+      !isObservedApplication(value.application) ||
       !Number.isInteger(value.width) || (value.width as number) < 1 || (value.width as number) > 1280 ||
       !Number.isInteger(value.height) || (value.height as number) < 1 || (value.height as number) > 720 ||
       typeof value.png !== 'string' || value.png.length === 0 ||
@@ -392,7 +535,7 @@ function approvalSummary(
     ? 'VS Code'
     : application === 'explorer'
       ? 'File Explorer'
-      : application.replace(/[^\p{L}\p{N} ._-]/gu, ' ').slice(0, 80);
+      : application.replace(/[^\p{L}\p{N} ._+-]/gu, ' ').slice(0, 80);
   const targetName = target.name.replace(/[^\p{L}\p{N} .,:'/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 80);
   const description = targetName ? `${target.role} "${targetName}"` : target.role;
   return operation === 'type'
@@ -432,8 +575,10 @@ export function createJevPcActPlanner(
     const model = decision.model;
     const apiKey = decision.token;
     {
-      const values = quotedValues(input.goal).filter(value => !sensitiveText(value));
-      const keyboardOptions = keySequencesFor(input.snapshot.application, input.goal);
+      const values = quotedValues(input.goal, input.newDocument).filter(value => !sensitiveText(value));
+      // Typed keys would turn each line break into Enter, so several lines are only offered to `type`.
+      const severalLines = values.some(value => value.includes('\n'));
+      const keyboardOptions = keySequencesFor(input.snapshot.application, input.goal, input.newDocument);
       const closeIntent = closeIntentFor(input.goal);
       const body = JSON.stringify({
         model,
@@ -443,7 +588,11 @@ export function createJevPcActPlanner(
           previousActions: input.previousActions,
           application: input.snapshot.application,
           ...(input.snapshot.visual ? { visual: input.snapshot.visual } : {}),
-          commonShortcuts: commonShortcutsFor(input.snapshot.application),
+          commonShortcuts: commonShortcutsFor(input.snapshot.application, input.newDocument),
+          ...(input.newDocument ? {
+            openDocument: 'A new, empty document is already open. Never open another tab or window; type into its text editor.' +
+              (severalLines ? ' Enter the text of several lines once, with type, into the text editor control.' : ''),
+          } : {}),
           elements: input.snapshot.elements,
         },
         questions: {
@@ -454,7 +603,9 @@ export function createJevPcActPlanner(
               click: 'Activate one matching visible, non-sensitive control.',
               ...(!input.snapshot.visual ? {
                 type: 'Enter one exact quoted, non-sensitive value into one matching text field.',
-                type_focused: 'Type one exact quoted, non-sensitive value into the currently focused control.',
+                ...(severalLines ? {} : {
+                  type_focused: 'Type one exact quoted, non-sensitive value into the currently focused control.',
+                }),
               } : {}),
               ...(!input.snapshot.visual
                 ? { keys: 'Send one bounded sequence of keyboard chords to the foreground app.' }
@@ -534,7 +685,8 @@ export function createJevPcActPlanner(
       const operations: readonly PcActOperation[] = input.snapshot.visual
         ? ['click', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
         : ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked'];
-      if (!operation || !operations.includes(operation.choice as PcActOperation)) {
+      if (!operation || !operations.includes(operation.choice as PcActOperation) ||
+          (severalLines && operation.choice === 'type_focused')) {
         return { failure: 'invalid_answer' };
       }
       const selected = operation.choice as PcActOperation;
@@ -627,10 +779,12 @@ export function createJevPcActPlanner(
 }
 
 /** The refusals that need no PC, in the order `runPcAct` applies them. `codex_prompt` applies them before it opens Codex. */
-export function checkPcActGoal(input: unknown, request: FastifyRequest): asserts input is { goal: string } {
+export function checkPcActGoal(
+  input: unknown, request: FastifyRequest, multiline = false,
+): asserts input is { goal: string } {
   if (!isRecord(input) || Object.keys(input).length !== 1 ||
       typeof input.goal !== 'string' || !input.goal.trim() || input.goal.length > maxGoalLength ||
-      hasControlCharacters(input.goal)) {
+      (multiline ? hasControlCharactersBesidesLineBreaks : hasControlCharacters)(input.goal)) {
     throw new ToolRefusal(`Provide a PC goal between 1 and ${maxGoalLength} characters.`);
   }
   if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for PC actions.');
@@ -641,19 +795,50 @@ export function checkPcActGoal(input: unknown, request: FastifyRequest): asserts
   refuseGmailComputerAccess(input.goal);
 }
 
+/** What the actions prove. No Windows snapshot carries a field's contents, so a submission is never verified. */
+export interface PcActResult {
+  /** `unverified` once something was pressed after typing, because the app may have sent the text. */
+  readonly status: 'completed' | 'unverified';
+  readonly steps: number;
+  readonly textEntered: boolean;
+  /** `unverified` once a control or key was pressed after any typing, even if more was typed afterwards. */
+  readonly submission: 'not_attempted' | 'unverified';
+  readonly result: string;
+}
+
+function pcActResult(steps: number, textEntered: boolean, maySend: boolean, pressedSinceTyping: boolean): PcActResult {
+  const result = !textEntered
+    ? 'Jev marked the requested goal complete from the current Windows controls.' +
+      (pressedSinceTyping ? ' Jarvis cannot verify that anything was sent.' : '')
+    : maySend
+      ? 'Jarvis typed the text and pressed a control or key. It cannot verify what was sent; check the app.'
+      : 'Jarvis typed the text and pressed nothing after it, so it was not sent.';
+  return {
+    status: maySend ? 'unverified' : 'completed',
+    steps,
+    textEntered,
+    submission: maySend || pressedSinceTyping ? 'unverified' : 'not_attempted',
+    result,
+  };
+}
+
 export async function runPcAct(
   input: unknown,
   request: FastifyRequest,
   signal: AbortSignal,
   bridge: PcActBridge,
   options: PcActOptions,
-): Promise<{ status: 'completed'; steps: number; result: string }> {
-  checkPcActGoal(input, request);
+): Promise<PcActResult> {
+  checkPcActGoal(input, request, options.newDocument);
   const runRequested: NonNullable<PcActOptions['runRequested']> = options.runRequested ??
     (async (_summary, action, actionSignal) => { actionSignal.throwIfAborted(); return action(); });
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(maxRunMs)]);
   const goal = input.goal.trim();
   const previousActions: string[] = [];
+  let textEntered = false;
+  let pressed = false;
+  let pressedSinceTyping = false;
+  let maySend = false;
   for (let step = 1; step <= maxSteps; step += 1) {
     if (deadline.aborted) break;
     let operation: PcActOperation = 'blocked';
@@ -705,7 +890,9 @@ export async function runPcAct(
         };
       }
       const jevStartedAt = performance.now();
-      const result = await options.planner.decide({ goal, step, previousActions, snapshot }, deadline);
+      const result = await options.planner.decide({
+        goal, step, previousActions, snapshot, ...(options.newDocument ? { newDocument: true } : {}),
+      }, deadline);
       if (isJevFailure(result)) {
         logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
         throw new ToolRefusal('The decision provider could not return a valid PC decision. Please try again.');
@@ -724,11 +911,7 @@ export async function runPcAct(
       }
       if (operation === 'done') {
         logStep(options.onStep, step, operation, 'completed');
-        return {
-          status: 'completed',
-          steps: step,
-          result: 'Jev marked the requested goal complete from the current Windows controls.',
-        };
+        return pcActResult(step, textEntered, maySend, pressedSinceTyping);
       }
       if (operation === 'wait') {
         await wait(250, deadline);
@@ -742,8 +925,8 @@ export async function runPcAct(
           throw new ToolRefusal('Jev did not choose a safe, listed keyboard sequence.');
         }
       } else if (operation === 'type_focused') {
-        if (!decision.text || sensitiveText(decision.text) ||
-            !quotedValues(goal).includes(decision.text)) {
+        if (!decision.text || sensitiveText(decision.text) || decision.text.includes('\n') ||
+            !quotedValues(goal, options.newDocument).includes(decision.text)) {
           throw new ToolRefusal('Jarvis can type only an explicit, non-sensitive value quoted in the request.');
         }
       } else {
@@ -757,7 +940,7 @@ export async function runPcAct(
         if (operation === 'type' && (!decision.text || sensitiveText(decision.text))) {
           throw new ToolRefusal('Provide one explicit, non-sensitive value in quotation marks before asking Jarvis to type.');
         }
-        if (operation === 'type' && !quotedValues(goal).includes(decision.text!)) {
+        if (operation === 'type' && !quotedValues(goal, options.newDocument).includes(decision.text!)) {
           throw new ToolRefusal('Jarvis can type only a non-sensitive value quoted in the request.');
         }
       }
@@ -838,7 +1021,26 @@ export async function runPcAct(
         await runRequested(error.summary, () => action(true), deadline);
       }
 
+      if (operation === 'type' || operation === 'type_focused') {
+        textEntered = true;
+        pressedSinceTyping = false;
+      } else if (operation === 'click' || operation === 'keys') {
+        pressed = true;
+        pressedSinceTyping = true;
+        maySend ||= textEntered;
+      }
       logStep(options.onStep, step, operation, 'completed');
+      if (options.stopAfterSave && operation === 'keys' && isSaveKeySequence(decision.keys!)) {
+        return {
+          status: 'unverified',
+          steps: step,
+          textEntered,
+          submission: 'unverified',
+          result: (textEntered ? 'Jarvis typed the text and pressed save. ' : 'Jarvis pressed save. ') +
+            'It cannot verify that anything was saved: a Save As dialog may be open, and Jarvis left it for Dan.',
+        };
+      }
+      if (decision.final) return pcActResult(step, textEntered, maySend, pressedSinceTyping);
       previousActions.push(operation === 'type' || operation === 'type_focused'
         ? 'entered the user-provided text'
         : operation === 'keys'
@@ -846,15 +1048,22 @@ export async function runPcAct(
           : `${operation} on observed ${target!.role}`);
     } catch (error) {
       logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
-      if (signal.aborted) throw new ToolRefusal('PC task stopped before completion.');
-      if (deadline.aborted) throw new ToolRefusal('PC task reached its 30-second time limit before completion.');
-      throw error;
+      // Scrolling sends nothing, so only an unanswered type or press leaves the outcome open.
+      const unconfirmed = error instanceof UnconfirmedInput && !operation.startsWith('scroll');
+      throw afterInput(
+        signal.aborted ? new ToolRefusal('PC task stopped before completion.')
+          : deadline.aborted ? new ToolRefusal('PC task reached its 30-second time limit before completion.')
+            : error,
+        textEntered || pressed || unconfirmed,
+      );
     }
   }
 
-  if (signal.aborted) throw new ToolRefusal('PC task stopped before completion.');
-  if (deadline.aborted) throw new ToolRefusal('PC task reached its 30-second time limit before completion.');
-  throw new ToolRefusal('PC task stopped after 20 steps without Jev confirming completion.');
+  throw afterInput(new ToolRefusal(
+    signal.aborted ? 'PC task stopped before completion.'
+      : deadline.aborted ? 'PC task reached its 30-second time limit before completion.'
+        : 'PC task stopped after 20 steps without Jev confirming completion.',
+  ), textEntered || pressed);
 }
 
 class ConfirmationNeeded extends Error {

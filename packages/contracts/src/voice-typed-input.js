@@ -10,6 +10,15 @@ export const voiceInputTextReadySchema = z.strictObject({
   interruptResponse: z.boolean().optional(),
   // The relay reads `microphoneSuspended` on a typed frame; a client sends it only after this is advertised.
   acceptsMicrophoneSuspended: z.boolean().optional(),
+  // A typed frame may name the picture of the running camera or screen share taken at Send. Absent means `visual` is refused.
+  acceptsVisualFrame: z.literal(true).optional(),
+});
+// A `POST /screen/frames` handle, uploaded with `turnId` set to this message's `clientMessageId` and echoed here unchanged.
+export const voiceInputVisualSchema = z.strictObject({
+  source: z.enum(['camera', 'screen']),
+  turnId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u),
+  frameId: z.string().regex(/^[A-Za-z0-9_-]{32}$/u),
+  capturedAt: z.iso.datetime({ offset: true }).max(40),
 });
 export const voiceInputTextSchema = z.strictObject({
   type: z.literal('jarvis.voice.input_text'),
@@ -20,6 +29,7 @@ export const voiceInputTextSchema = z.strictObject({
   windowsOrigin: z.looseObject({}).optional(),
   windowsTabGrant: z.string().optional(),
   mailSelection: mailSelectionSchema.optional(),
+  visual: voiceInputVisualSchema.optional(),
 });
 // The iPhone has no Windows origin, tab grant or Mail selection: a frame carrying one is invalid there.
 export const voiceInputTextIphoneSchema = voiceInputTextSchema.omit({

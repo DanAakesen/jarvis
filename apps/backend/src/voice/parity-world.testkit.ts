@@ -1,11 +1,12 @@
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
-import { buildApp } from '../app.js';
+import { buildApp, type BuildAppOptions } from '../app.js';
 import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import type { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
+import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { createConversationModule } from '../core/conversation.js';
@@ -14,10 +15,13 @@ import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { defaultSettings } from '../core/settings.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import type { JarvisTool } from '../core/tool-registry.js';
+import type { OwnerInteractionService } from '../core/owner-interactions.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
 import type { GoogleApiClient } from '../google/api-client.js';
+import { PendingGoogleActions } from '../google/pending-actions.js';
 import { createGoogleModule } from '../google/tools.js';
 import { createLogger } from '../logging.js';
+import type { BackendModule } from '../modules.js';
 import type { PiActivationService } from '../pi/activation.js';
 import { buildPiContext, buildPiEnvironment } from '../pi/context.js';
 import { createPiGateway, type PiGateway } from '../pi/gateway.js';
@@ -40,7 +44,7 @@ import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
-// Only a world that opens the Live trial entry needs owner-session sign-in, so Chat and Voice worlds stay exactly as they were.
+// Only a world with an iPhone call needs owner-session sign-in, so other Chat and Voice worlds stay exactly as they were.
 const liveConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', JARVIS_OWNER_SESSION_ENABLED: 'true' });
 export const parityOwner = config.auth.ownerObjectId;
 const liveIphoneToken = `${ownerSessionTokenPrefix}iphone.session`;
@@ -74,8 +78,24 @@ export interface WorldOptions {
    * speak to it. Provider and Foundry are loopback fakes; nothing is paid or reached on a network.
    */
   readonly live?: boolean;
+  /** `openVoice()` is the call Dan's iPhone makes: `?scope=iphone`, signed in with the phone's own owner session, as the workspace stream is. */
+  readonly iphoneVoice?: boolean;
   /** Wire the Chat/Voice continuity owner into the gateway and the relay, as `index.ts` does. */
   readonly continuity?: boolean;
+  /** A complete Google client and its clock in place of the `google` stub, e.g. the conformance fake; `googleCalls` then stays empty. */
+  readonly googleFake?: { readonly client: GoogleApiClient; readonly now: () => Date };
+  /** Modules in place of the daily-core ones (vault, gym, Jarvis work, nutrition), built over this world's conversation store. */
+  readonly modules?: (store: MemoryConversationStore) => readonly BackendModule[];
+  /** Stores and services those modules read through the app; the world's own options win. */
+  readonly appOptions?: BuildAppOptions;
+  /** Told of every tool handler run, before any dedupe inside the handler or its store. */
+  readonly onToolRun?: (tool: string) => void;
+  /** The delete-approval service some tools require; the app has none by default. */
+  readonly ownerInteractions?: OwnerInteractionService;
+  /** A fake Apple Maps Server API; without it every lookup needs a connected iPhone. */
+  readonly appleMapsServer?: AppleMapsServer;
+  /** Stamps new messages, for tools that only act on a recent owner request; fixed times by default. */
+  readonly messageClock?: () => Date;
 }
 
 export interface ChatTurn {
@@ -113,6 +133,8 @@ export interface LiveCall {
   say(text: string): string;
   /** The delegation ids of the utterances Dan has spoken, in order. */
   delegations(): string[];
+  /** The provider delivers one delegation's frames again, as a duplicated sideband delivery would. */
+  redeliver(delegationId: string): void;
   /**
    * The `session.commentary.append` frames the backend wrote: PI's note while a lookup runs. A note names no delegation (`delegationId`
    * null), so `before` is the delegation of the next result the backend wrote after it.
@@ -138,6 +160,8 @@ export interface GrantFacts {
 }
 
 export interface ParityWorld {
+  /** The Live provider fake, the only server of this world that is reached through `fetch`; unset without `live`. */
+  readonly liveOrigin: string | undefined;
   readonly app: ReturnType<typeof buildApp>;
   readonly store: MemoryConversationStore;
   readonly piStore: ReturnType<typeof createMemoryPiStore>;
@@ -266,7 +290,7 @@ export function createParityWorld(options: WorldOptions = {}): Promise<ParityWor
 }
 
 async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
-  const store = createMemoryConversationStore();
+  const store = createMemoryConversationStore(options.messageClock);
   const piStore = createMemoryPiStore(() => fixedNow);
   if (options.spendUnreadable) piStore.spendSince = async () => { throw new Error('SQL unavailable'); };
   const registry = createPiTurnRegistry();
@@ -280,7 +304,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   const taps: ParityWorld['taps'] = [];
   const today = dayKey(new Date());
   const tomorrow = dayKey(new Date(Date.now() + 86_400_000));
-  const daily = createDailyCore(store, today);
+  const daily = createDailyCore(store, today, parityOwner);
   const secretAuth = createPiAuth(config.auth.tenantId, mcpSecret);
 
   const logger = createLogger({ ...config, logLevel: 'info' } as typeof config, undefined, new Writable({
@@ -551,29 +575,53 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
       ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' }, refresh: false }
       : { ok: false as const, reason: 'unknown_session' as const, prefix: 'unk' },
   } as unknown as OwnerSessionService;
-  const app = buildApp(liveService ? liveConfig : config, logger, {
+  const countRuns = (modules: readonly BackendModule[]): BackendModule[] => modules.map((module) => !options.onToolRun || !module.tools ? module : {
+    ...module,
+    tools: module.tools.map((tool) => ({
+      ...tool,
+      execute: (...args: Parameters<typeof tool.execute>) => { options.onToolRun!(tool.name); return tool.execute(...args); },
+    })),
+  });
+  // A production module's tool replaces the stand-in of the same name.
+  const counted = (modules: readonly BackendModule[]): BackendModule[] => {
+    const provided = new Set(modules.filter(module => module.id !== 'parity')
+      .flatMap(module => (module.tools ?? []).map(tool => tool.name)));
+    return countRuns(modules.map(module => module.id !== 'parity' ? module
+      : { ...module, tools: module.tools!.filter(tool => !provided.has(tool.name)) }));
+  };
+
+  const app = buildApp(liveService || options.iphoneVoice ? liveConfig : config, logger, {
+    ...options.appOptions,
     approvalInterpreter: createApprovalInterpreter({ model: async () =>
       JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     auth: async () => ({ objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
-    ...(liveService ? { ownerSessions } : {}),
+    ...(liveService || options.iphoneVoice ? { ownerSessions } : {}),
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
+    ...(options.ownerInteractions ? { ownerInteractions: options.ownerInteractions } : {}),
     proactiveConversationContext: createProactiveConversationContext(
       parityOwner, { get: async () => undefined },
       { read: async () => undefined, select: async () => true }, piStore, () => fixedNow,
     ),
     notifyReply: (reply) => { replyPushes.push({ sessionId: reply.sessionId, messageId: reply.messageId }); },
     awaitReplyNotificationApproval: async () => {},
+    ...(options.appleMapsServer ? { appleMapsServer: options.appleMapsServer } : {}),
     modules: [
-      coreModule, createConversationModule(),
+      ...counted([coreModule, createConversationModule()]),
       createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
         connectTranscription: () => new WebSocket(maiUpstreamUrl),
         ...(greetingContinuity ? { greetingContinuity } : {}),
       }),
-      { id: 'parity', tools: fixtureTools(), registerRoutes: async () => {} },
-      ...daily.modules,
-      createGoogleModule(google, { timeZone: 'Europe/Copenhagen', now: () => fixedNow }),
+      ...counted([
+        { id: 'parity', tools: fixtureTools(), registerRoutes: async () => {} },
+        ...(options.modules ? options.modules(store) : daily.modules),
+        createGoogleModule(options.googleFake?.client ?? google, {
+          timeZone: 'Europe/Copenhagen', now: options.googleFake?.now ?? (() => fixedNow),
+          // Pending changes must share the clock that stamps Dan's messages, or no later reply could confirm them.
+          pendingActions: new PendingGoogleActions(() => (store.messages.at(-1)?.at.getTime() ?? fixedNow.getTime()) + 1),
+        }),
+      ]),
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway, registry, auth: secretAuth, monthlyCapDkk: options.monthlyCapDkk ?? 250 }) },
       ...(liveService ? [createLiveTrialModule({
         trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
@@ -632,8 +680,10 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   async function openVoice(voiceOptions?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall> {
     const before = upstreamSockets.length;
     const beforeMai = maiSockets.length;
-    const query = voiceOptions ? `?scope=${voiceOptions.scope}` : '';
-    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice${query}`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
+    const scope = voiceOptions?.scope ?? (options.iphoneVoice ? 'iphone' : undefined);
+    const query = scope ? `?scope=${scope}` : '';
+    const token = options.iphoneVoice && scope === 'iphone' ? liveIphoneToken : 'aaa.bbb.ccc';
+    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice${query}`, [VOICE_SUBPROTOCOL, `jarvis.auth.${token}`]);
     const received: Array<Record<string, unknown>> = [];
     browser.on('message', (data) => { received.push(JSON.parse(data.toString()) as Record<string, unknown>); });
     cleanups.push(async () => { browser.terminate(); });
@@ -803,6 +853,8 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
       if (item?.type !== 'function_call_output' || typeof item.call_id !== 'string' || typeof item.output !== 'string') return [];
       return [{ delegationId: item.call_id.replace(/-call$/u, ''), output: JSON.parse(item.output) as Record<string, unknown> }];
     });
+    const delegationFrames = new Map<string, Array<Record<string, unknown>>>();
+    const redeliver = (id: string) => { for (const frame of delegationFrames.get(id) ?? []) liveService.emit(providerSession, frame); };
     return {
       sessionId: device.binding()!.jarvisSessionId,
       say(text) {
@@ -813,16 +865,20 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
         const end = start + 1_000;
         liveService.emit(providerSession, { type: 'session.input_transcript.delta', delta: text.slice(0, middle), start_ms: start, end_ms: start + 500 });
         liveService.emit(providerSession, { type: 'session.input_transcript.delta', delta: text.slice(middle), start_ms: start + 500, end_ms: end });
-        liveService.emit(providerSession, { type: 'session.delegation.created', offset_ms: end + 100, delegation: { id, type: 'delegation', target: 'responses', response_id: `${id}-response` } });
-        // The model's own paraphrase is never what runs; only the provider's transcript of Dan is.
-        liveService.emit(providerSession, {
-          type: 'response.event', delegation_id: id,
-          event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `${id}-call`, name: 'ask_jarvis', arguments: JSON.stringify({ request: 'the model paraphrase' }) } },
-        });
-        liveService.emit(providerSession, { type: 'response.event', delegation_id: id, event: { type: 'response.completed' } });
+        delegationFrames.set(id, [
+          { type: 'session.delegation.created', offset_ms: end + 100, delegation: { id, type: 'delegation', target: 'responses', response_id: `${id}-response` } },
+          // The model's own paraphrase is never what runs; only the provider's transcript of Dan is.
+          {
+            type: 'response.event', delegation_id: id,
+            event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `${id}-call`, name: 'ask_jarvis', arguments: JSON.stringify({ request: 'the model paraphrase' }) } },
+          },
+          { type: 'response.event', delegation_id: id, event: { type: 'response.completed' } },
+        ]);
+        redeliver(id);
         timeline = end + 200;
         return id;
       },
+      redeliver,
       delegations: () => [...delegationIds],
       outputs,
       commentary: () => liveService.received(providerSession).flatMap((frame, index, frames) => {
@@ -841,7 +897,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   }
 
   Object.assign(world, {
-    app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
+    liveOrigin: liveService?.baseUrl, app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
     registrySize: () => registry.size, mcp, chat, openVoice, openLive,
     grantFacts: (): GrantFacts[] => grants.map(grant => ({
       ownerObjectId: grant.ownerObjectId, sessionId: grant.sessionId, messageId: grant.messageId,

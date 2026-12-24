@@ -43,10 +43,19 @@ import {
 } from './attachment-files.js';
 import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import {
+  fastPathAnswerNote,
+  mayOpenWindowsApp,
   rememberFastPathAnswer,
+  runWindowsChatAppOpen,
   takeFastPathAnswer,
   tryStopActiveWindowsContinuousScroll,
+  scrollMotionAtCue,
+  type ActiveScrollStopOutcome,
+  type IndependentAppOpen,
+  type ReflexActionResult,
 } from './reflex.js';
+import { appLaunchProblem } from './app-launch.js';
+import type { StopMotion } from './work-context.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
 import type { FrameStore } from '../vision/frame-store.js';
@@ -225,6 +234,7 @@ interface PendingChatFollowUp {
   readonly message: ConversationSteeringMessage;
   readonly fastPathReply?: string;
   readonly fastPathNote?: string;
+  readonly expectedMotion?: StopMotion | null;
 }
 
 interface ActiveChatTurn {
@@ -242,6 +252,8 @@ interface ActiveChatTurn {
   roundController: AbortController | null;
   steeringWrites: Promise<void>;
   readonly pendingFollowUps: PendingChatFollowUp[];
+  /** A request was refused as busy. A client may send it after this reply, so it cannot count as Dan's answer to it. */
+  refusedWhileAnswering?: boolean;
 }
 
 function validId(value: string): boolean {
@@ -480,6 +492,17 @@ return {
     // ignores the abort finishes first and its answer is never stored. Until then the turn is stopping, and neither a new turn nor
     // a steer can use it.
     const isStopping = (turn: ActiveChatTurn) => recoverableTurns.get(turn.rootMessageId)?.controller.signal.aborted === true;
+    // Evidence for later turns: which motion stopped, where the page said it rested, and which message stopped it.
+    const recordChatScrollStop = (request: FastifyRequest, outcome: ActiveScrollStopOutcome,
+      at: { readonly sessionId: string; readonly revision: string; readonly chainId: string }) => {
+      if (!outcome.stopped || !request.principal) return;
+      app.workContext?.recordScrollStop(request.principal.objectId, {
+        ...at, channel: 'chat',
+        ...(outcome.motion ? { motion: outcome.motion } : {}),
+        ...(outcome.stopId ? { stopId: outcome.stopId } : {}),
+        ...(outcome.evidence ? { evidence: outcome.evidence } : {}),
+      });
+    };
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
     });
@@ -727,6 +750,12 @@ return {
       // Before any await: a stop that lands while this request looks things up or is saved is not the one Dan had in view.
       const requestOwner = draftOwner(request);
       const requestView = requestOwner ? app.workContext?.acceptRequest(requestOwner) : undefined;
+      // The scroll on the shared tab as this message arrived: a stop for it never ends a newer one.
+      const acceptedOrigin = request.body.windowsOrigin && request.principal
+        ? app.workspaceCommands.resolveWindowsOrigin(request.principal.objectId, request.body.windowsOrigin) : undefined;
+      const acceptedTab = request.body.sharedScreenContext?.windowsTab;
+      const motionAtAcceptance = acceptedOrigin && acceptedTab && acceptedOrigin.tabId === acceptedTab.id
+        ? scrollMotionAtCue(request, { ...acceptedOrigin, grant: acceptedTab.grant }) : undefined;
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
       const submission = submissionScope(request, request.body.submissionId);
@@ -818,6 +847,7 @@ return {
       if (recoverableTurns.size >= 20) return reply.code(429).send({ error: 'Too many recent replies. Try again shortly.' });
       const busyTurn = activeTurns.get(sessionId);
       if (busyTurn) {
+        busyTurn.refusedWhileAnswering = true;
         // Nothing is stored for the refused request, so it has no turn id. The typed body lets a client queue it as its own next
         // turn instead of steering a turn it does not own; turnId is the running turn, only when it can be attached to.
         const running = busyTurn.runtimeTest === undefined && recoverableTurns.has(busyTurn.rootMessageId) ? busyTurn.rootMessageId : undefined;
@@ -835,8 +865,10 @@ return {
       const visualTurnKey = visualContext?.turnId ?? visualContext?.frameId;
       const sourceItemId = visualTurnKey === undefined ? undefined
         : `screen:chat:${createHash('sha256').update(`${sessionId}:${visualTurnKey}`).digest('hex')}`;
+      // As in Live: a share that ends leaves this turn no Windows access, never the access an unshared turn has.
       const turnWindowsOrigin = origin && sharedTab && origin.tabId === sharedTab.id
-        ? { ...origin, grant: sharedTab.grant }
+        ? { ...origin, grant: sharedTab.grant,
+          held: () => !app.workspaceCommands.windowsBrowser.isRevoked(sharedTab.grant) }
         : origin;
       const turnSubmission = session.runtimeTest ? undefined : submission;
       const activeTurn: ActiveChatTurn = {
@@ -958,9 +990,13 @@ return {
         const uiDraftRevisionHeader = readHeader(uiNavigationHeaders.draftRevision);
         const uiDraftTargetRefHeader = readHeader(uiNavigationHeaders.targetRef);
         let toolStarted = false;
+        // Apps opened beside the PI turn (`startAppOpens`), which its ledger does not count.
+        let independentOpen: IndependentAppOpen | undefined;
         // From the server's own tool ledger when the engine reports it (the PI gateway always does): whether the round could have changed anything.
         let effectsPossible: boolean | undefined;
-        const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible);
+        const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible) &&
+          (!independentOpen || independentOpen.launches.every((launch) =>
+            launch.outcome?.state === 'refused' || launch.outcome?.state === 'blocked'));
         // A failure that gave no words. Without the ledger the engine may have done part of it; with it, a retry can be known to be safe.
         // The message is one plain sentence in the owner's language, and it warns only when something may have changed.
         const cutOffCopy = () => failureWords(detectLanguage([text]), !nothingRan());
@@ -969,20 +1005,52 @@ return {
           ? { code: 'stopped', error: failureCopy.stopped.chat }
           : { error: piRequested ? cutOffCopy() : failureCopy.cut_off.chat });
         try {
-          // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
+          // Chat goes to PI with no blanket Decision pre-classification; PI explicitly calls control_windows on
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
+          // Two targeted checks run first. A continuous scroll outlives the turn that started it, so a plain new
+          // message while the shared tab is scrolling gets the same Decision-only check as /steer before PI starts.
+          const scrollStop = piRequested && turnWindowsOrigin && app.reflexClassifier && attachmentContext.length === 0 &&
+              !visualContext && !homeBriefing && !selection
+            ? await tryStopActiveWindowsContinuousScroll(request, app.reflexClassifier, text, turnWindowsOrigin,
+              AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+              motionAtAcceptance === undefined ? {} : { expectedMotion: motionAtAcceptance })
+            : null;
+          if (scrollStop) {
+            recordChatScrollStop(request, scrollStop, { sessionId, revision: userMessage.id, chainId: userMessage.id });
+          }
+          const stopAnswered = scrollStop?.wholeRequest === true;
+          // The other one: a message from a computer that can open apps may ask for one, and PI takes seconds to do it.
+          let contextRead: Promise<string | undefined> | undefined;
+          let appOpen: ReflexActionResult | null = null;
+          if (!scrollStop && piRequested && turnWindowsOrigin && app.reflexClassifier && !session.runtimeTest &&
+              attachmentContext.length === 0 && !visualContext && !homeBriefing && !selection &&
+              request.body.sharedScreenContext === undefined && mayOpenWindowsApp(request, turnWindowsOrigin)) {
+            // Read beside the check, so a message that goes on to PI does not wait for both in turn.
+            contextRead = app.proactiveConversationContext?.read(request.principal!.objectId);
+            void contextRead?.catch(() => {});
+            appOpen = await runWindowsChatAppOpen(request, app.reflexClassifier, text, userMessage.id, turnWindowsOrigin,
+              controller.signal, (phase, startedAt) => logChatLatency(request, phase, startedAt),
+              (opening) => { independentOpen = opening; });
+          }
+          const appReply = appOpen?.reply;
+          const answered = stopAnswered || appReply !== undefined;
           // A turn a targeted fast path (such as active continuous-scroll stop on /steer) answered without PI is reported once now.
-          const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
+          const earlierAnswer = piRequested && !answered
+            ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
           // Offline trial: facts other conversation sessions established, for the first round only.
-          const otherSessionWork = piRequested && moduleOptions.crossSessionWorkContext === true
+          const otherSessionWork = piRequested && !answered && moduleOptions.crossSessionWorkContext === true
             ? app.workContext?.noteFor(request.principal!.objectId, sessionId,
               workspaceSessionId => app.workspaceCommands?.windowsBrowserSessionLive(request.principal!.objectId, workspaceSessionId) === true)
             : undefined;
           let turnMessageId = userMessage.id;
+          let turnMotion = motionAtAcceptance;
           let turnText = text;
-          let turnFastPathNote: string | undefined = [earlierAnswer, otherSessionWork].filter(Boolean).join('\n') || undefined;
-          let turnFastPathReply: string | undefined;
-          let turnFastPathAnswer: string | undefined;
+          let turnFastPathNote: string | undefined = answered ? undefined
+            : [earlierAnswer, otherSessionWork, scrollStop?.note, appOpen?.note, independentOpen?.note]
+              .filter(Boolean).join('\n') || undefined;
+          let turnFastPathReply: string | undefined = stopAnswered ? scrollStop.reply : appReply;
+          let turnFastPathAnswer: string | undefined = stopAnswered ? scrollStop.note
+            : appOpen ? fastPathAnswerNote(appOpen) : undefined;
           let isSteering = false;
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
@@ -1037,7 +1105,8 @@ return {
               } else {
                 let proactiveContext: string | undefined;
                 if (!session.runtimeTest && app.proactiveConversationContext) {
-                  const readPromise = app.proactiveConversationContext.read(request.principal!.objectId);
+                  const readPromise = contextRead ?? app.proactiveConversationContext.read(request.principal!.objectId);
+                  contextRead = undefined;
                   try {
                     if (signal.aborted) {
                       void readPromise.catch(() => {});
@@ -1065,7 +1134,7 @@ return {
                 if (turnWindowsOrigin && piRequested) {
                   const mail = selection && !isSteering ? { selection, sessionId,
                     active: () => !signal.aborted && !!app.workspaceCommands.resolveWindowsContextUpdate(turnWindowsOrigin,request.body.windowsOrigin) } : undefined;
-                  bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request);
+                  bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request, turnMotion);
                   windowsMessages.add(turnMessageId);
                 }
                 let uiNavigationContext: string | undefined;
@@ -1318,6 +1387,16 @@ return {
               if (presented.startsWith(partial)) yield streamEvent('delta', { text: presented.slice(partial.length) });
               partial = presented;
             }
+            // Dan hears it when the app opened beside this reply did not open, or may not have.
+            if (independentOpen && turnMessageId === userMessage.id) {
+              const problem = await appLaunchProblem(independentOpen.launches);
+              if (controller.signal.aborted) break;
+              if (problem) {
+                const added = partial.trim() ? `\n\n${problem}` : problem;
+                partial += added;
+                yield streamEvent('delta', { text: added });
+              }
+            }
             if (!isSteering && visualContext) {
               const metadata = { ...persistedVisualContext(visualContext),
                 ...(visualResult?.visualPath === 'caption' && visualResult.description
@@ -1361,10 +1440,14 @@ return {
               }
               activeTurn.consumedThrough = nextFollowUp.message.id;
               turnMessageId = nextFollowUp.message.id;
+              turnMotion = nextFollowUp.expectedMotion;
               turnText = nextFollowUp.message.text;
               turnFastPathReply = nextFollowUp.fastPathReply;
               turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
-              turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
+              // A follow-up sent while a fast path was answering goes to PI, which has to be told what that answer did.
+              turnFastPathNote = nextFollowUp.fastPathReply !== undefined ? undefined
+                : [piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined,
+                  nextFollowUp.fastPathNote].filter(Boolean).join('\n') || undefined;
               isSteering = true;
               activeTurn.roundController = null;
               continue;
@@ -1384,6 +1467,13 @@ return {
             });
             const replyBlocks = finalizedReply?.blocks ?? rawReplyBlocks;
             const replyNativeResults = finalizedReply?.nativeResults;
+            // The server words the delete question itself, so the stored reply ends with exactly what a yes would approve.
+            const proposal = app.pendingGoogleActions?.unaskedQuestion(sessionId, userMessage.id);
+            if (proposal) {
+              const question = `${partial.trim() ? '\n\n' : ''}${proposal.question}`;
+              partial += question;
+              yield streamEvent('delta', { text: question });
+            }
             if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError(piRequested && nothingRan());
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
@@ -1404,6 +1494,7 @@ return {
               } : {}),
             });
             if (!assistantMessage) throw new Error('Chat session ended');
+            proposal?.shown(assistantMessage.id, !activeTurn.refusedWhileAnswering);
             if (piRequested && !receiptFailure && turnFastPathReply === undefined) {
               app.workContext?.recordReply(request.principal!.objectId, {
                 sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
@@ -1534,6 +1625,10 @@ return {
       const owner = draftOwner(request);
       // Before any await: a stop that lands while this steer waits for an earlier write or is saved is not the one in view.
       const requestView = owner ? app.workContext?.acceptRequest(owner) : undefined;
+      // Likewise the scroll on the running turn's shared tab, so a stop delayed behind earlier writes never ends a newer one.
+      const viewedOrigin = activeTurns.get(sessionId)?.windowsOrigin;
+      const motionAtAcceptance = viewedOrigin ? scrollMotionAtCue(request, viewedOrigin) : undefined;
+      const motion = motionAtAcceptance === undefined ? {} : { expectedMotion: motionAtAcceptance };
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
       const submission = submissionScope(request, request.body.submissionId);
       const priorSteer = await priorSubmission(submission, text, []);
@@ -1581,25 +1676,20 @@ return {
                 text,
                 activeTurn.windowsOrigin,
                 AbortSignal.timeout(5_000),
+                motion,
               )
               : null;
             if (stopOutcome) {
-              if (stopOutcome.stopped && request.principal) {
-                // Evidence for later turns: which motion stopped, where the page said it rested, and which message stopped it.
-                app.workContext?.recordScrollStop(request.principal.objectId, {
-                  sessionId, channel: 'chat', revision: saved.id, chainId: activeTurn.rootMessageId,
-                  ...(stopOutcome.motion ? { motion: stopOutcome.motion } : {}),
-                  ...(stopOutcome.stopId ? { stopId: stopOutcome.stopId } : {}),
-                  ...(stopOutcome.evidence ? { evidence: stopOutcome.evidence } : {}),
-                });
-              }
+              recordChatScrollStop(request, stopOutcome,
+                { sessionId, revision: saved.id, chainId: activeTurn.rootMessageId });
               activeTurn.pendingFollowUps.push({
                 message: saved,
                 ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),
                 fastPathNote: stopOutcome.note,
+                ...motion,
               });
             } else {
-              activeTurn.pendingFollowUps.push({ message: saved });
+              activeTurn.pendingFollowUps.push({ message: saved, ...motion });
             }
           }
         } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {

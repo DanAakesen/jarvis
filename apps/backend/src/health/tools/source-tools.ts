@@ -1,10 +1,10 @@
 import type { FastifyRequest } from 'fastify';
 import { healthQuerySources, isHealthQuery } from '@jarvis/contracts';
 import type { HealthCursor } from '../health/read-model.js';
-import { classifySyncedWorkout } from '../health/workout-type.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { dateOnly } from '../health/value.js';
-import { activeEnergyMetrics } from '../nutrition/budget.js';
+import { activeEnergyMetrics, pickDailyEnergy, restingEnergyMetrics, withoutPartialTotals } from '../nutrition/budget.js';
+import { progressRanges } from '../progress/model.js';
 import type { NutritionStore } from '../nutrition/store.js';
 import { instant as nutritionInstant, text as nutritionText } from '../nutrition/model.js';
 import { projectNutritionRecord, healthResultByteLimit } from '../query.js';
@@ -12,7 +12,9 @@ import type { HealthCoachStore } from '../coach-store.js';
 import type { HealthData } from '../query.js';
 import { profilePatch } from '../coach-store.js';
 import { resolveHealthOwner } from '../owner.js';
-import { presentTrainingTargets } from '../training/targets.js';
+import type { NutritionTargetsAccess } from '../nutrition/targets-store.js';
+import { parseTrainingTargetsPatch, presentTrainingTargets } from '../training/targets.js';
+import { parseSleepHours } from '../sleep-target.js';
 
 type Input = Record<string, unknown>;
 type CoachAccess = (request: FastifyRequest) => HealthCoachStore;
@@ -123,32 +125,79 @@ function bound<T>(result: T): T {
   return result;
 }
 function rows<T extends Record<string, unknown>>(page: { items?: T[]; rows?: T[] }) { return page.items ?? page.rows ?? []; }
+// The training the Health pages count: sessions, plus muscles by local day from the muscle log. Null when unreadable.
+async function currentTraining(data: HealthData, today: string, signal: AbortSignal) {
+  if (!data.progress) return null;
+  try {
+    // Seven days always include this week's Monday. Goals are not used, so a failed goal read must not hide the sessions.
+    return (await data.progress.readWithReadableGoals({ period: '7d', date: today }, signal)).training.current;
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
+}
+// workoutCount stays the gym + runs figure the weekly goals use; allSessions is every session.
+function sessionBreakdown(training: Awaited<ReturnType<typeof currentTraining>>, from: string) {
+  if (!training) return { allSessions: null, workoutCount: null, gymSessions: null, runs: null, otherSessions: null, sessions: null, muscleDays: null };
+  const counts = { gym: 0, run: 0, other: 0 };
+  const counted = training.sessions.filter(session => session.date >= from);
+  for (const session of counted) counts[session.category] += 1;
+  return { allSessions: counted.length, workoutCount: counts.gym + counts.run,
+    gymSessions: counts.gym, runs: counts.run, otherSessions: counts.other, sessions: counted,
+    muscleDays: training.muscleDays.filter(day => day.date >= from) };
+}
+
+// Says that a legacy `workouts` list has no Jarvis-only sessions; `sessions` is the matched list the counts use.
+const syncedOnly = 'synced_apple_health_only';
+
+// Every stored row in the range: one page of all metrics can end after a few weeks.
+async function metricHistory(health: ReturnType<NonNullable<HealthData['health']>>,
+  period: { startDate: string; endDate: string }, signal: AbortSignal) {
+  const items: Record<string, unknown>[] = [];
+  let after: HealthCursor | undefined;
+  for (let page = 0; page < 40; page++) {
+    const result = await health.history('metrics', { ...period, limit: 500, ...(after ? { after } : {}) }, signal);
+    items.push(...result.items);
+    if (!result.next) return { items, truncated: false };
+    after = result.next;
+  }
+  return { items, truncated: true };
+}
+
 async function healthSummary(data: HealthData, request: FastifyRequest, signal: AbortSignal, now: number) {
   if (!data.health) throw new ToolFailure('Health reads are unavailable.');
   const health = data.health(request);
   const today = copenhagenToday(now);
   const weekStart = new Date(Date.parse(`${today}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
-  const [metrics, sleep, workouts, weeklyWorkouts, sync] = await Promise.all([
+  const monday = progressRanges('week', today, today).current.from;
+  const [metrics, sleep, workouts, weeklyWorkouts, sync, training] = await Promise.all([
     health.history('metrics', { startDate: today, endDate: today, limit: 200 }, signal),
     health.history('sleep', { startDate: today, endDate: today, limit: 100 }, signal),
     health.history('workouts', { startDate: today, endDate: today, limit: 100 }, signal),
     health.history('workouts', { startDate: weekStart, endDate: today, limit: 100 }, signal),
     health.sync(signal),
+    currentTraining(data, today, signal),
   ]);
   const metricRows = rows(metrics);
   const sleepRows = rows(sleep);
   const workoutRows = rows(workouts);
   const weeklyRows = rows(weeklyWorkouts);
-  const countedWeeklyWorkouts = weeklyRows.filter(row =>
-    classifySyncedWorkout(row.workout_type, row.activity_identifier) !== null);
   return {
-    status: metricRows.length || sleepRows.length || workoutRows.length ? 'available' : 'empty',
+    status: metricRows.length || sleepRows.length || workoutRows.length || training?.sessions.some(session => session.date === today) ||
+      training?.muscleDays.some(day => day.date === today)
+      ? 'available' : 'empty',
     timeZone: 'Europe/Copenhagen',
-    today: { date: today, metrics: metricRows, sleep: sleepRows, workouts: workoutRows },
-    rolling7: { startDate: weekStart, endDate: today, workouts: weeklyRows, workoutCount: weeklyWorkouts.truncated ? null : countedWeeklyWorkouts.length },
+    today: { date: today, metrics: metricRows.map(withoutPartialTotals), sleep: sleepRows,
+      workouts: workoutRows, workoutsScope: syncedOnly },
+    thisWeek: { startDate: monday, endDate: today, ...sessionBreakdown(training, monday) },
+    rolling7: { startDate: weekStart, endDate: today, workouts: weeklyRows, workoutsScope: syncedOnly,
+      ...sessionBreakdown(training, weekStart) },
     sync: { feeds: sync.feeds, heartbeat: sync.heartbeat, inbox: sync.inbox },
     targets: data.trainingTargets
-      ? presentTrainingTargets(await data.trainingTargets(request).read(signal))
+      ? await data.trainingTargets(request).read(signal).then(presentTrainingTargets, () => {
+        signal.throwIfAborted();
+        return { status: 'unavailable' };
+      })
       : { status: 'unavailable' },
     coverage: {
       sourceCompleteness: 'unknown',
@@ -159,7 +208,85 @@ async function healthSummary(data: HealthData, request: FastifyRequest, signal: 
   };
 }
 
-export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, coach: CoachAccess, now: () => number = Date.now): JarvisTool[] {
+// Goals Dan sets in Settings. The coach profile still stores older copies, which Chat must neither show nor change.
+const nutritionGoalFields = ['deficitRate', 'proteinMinimumGrams', 'proteinPerKg'];
+const trainingGoalFields: Record<string, string> = {
+  stepsTarget: 'dailySteps', gymTargetWeekly: 'gymSessionsPerWeek', runTargetWeekly: 'runSessionsPerWeek',
+};
+const profileGoalFields = new Set([...nutritionGoalFields, ...Object.keys(trainingGoalFields), 'sleepTargetHours']);
+const withoutGoals = (profile: Record<string, unknown> | null) => profile &&
+  Object.fromEntries(Object.entries(profile).filter(([field]) => !profileGoalFields.has(field)));
+
+// Never rejects: a goal that cannot be read is listed in `unavailable`, which is not the same as an unset (null) goal.
+async function settingsGoals(data: HealthData, nutritionTargets: NutritionTargetsAccess | undefined, request: FastifyRequest, signal: AbortSignal) {
+  const reads = [
+    { fields: ['restingKcal', 'deficitKcal', 'proteinGrams'], read: async () => {
+      const { targets } = await nutritionTargets!(request).read(signal);
+      return { restingKcal: targets.restingKcal, deficitKcal: targets.deficitKcal, proteinGrams: targets.proteinGrams };
+    } },
+    { fields: ['steps', 'gymSessionsPerWeek', 'runsPerWeek'], read: async () => {
+      const { targets } = await data.trainingTargets!(request).read(signal);
+      return { steps: targets.dailySteps, gymSessionsPerWeek: targets.gymSessionsPerWeek, runsPerWeek: targets.runSessionsPerWeek };
+    } },
+    { fields: ['sleepHours'], read: async () => ({ sleepHours: (await data.sleepTarget!(request).read(signal)).sleepHours }) },
+  ];
+  const results = await Promise.allSettled(reads.map(entry => entry.read()));
+  const goals: Record<string, number | null> = {};
+  const unavailable: string[] = [];
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') Object.assign(goals, result.value);
+    else unavailable.push(...reads[index]!.fields);
+  });
+  return { ...goals, ...(unavailable.length ? { unavailable } : {}) };
+}
+
+const goalLabels: Record<string, string> = {
+  stepsTarget: 'daily steps', gymTargetWeekly: 'gym sessions per week', runTargetWeekly: 'runs per week', sleepTargetHours: 'sleep hours',
+};
+
+async function saveGoals(data: HealthData, patch: Record<string, unknown>, request: FastifyRequest, signal: AbortSignal) {
+  const fields = Object.keys(patch);
+  if (fields.some(field => !profileGoalFields.has(field))) {
+    throw new ToolRefusal('Change Settings goals separately from other profile fields. Nothing was changed.');
+  }
+  if (fields.some(field => nutritionGoalFields.includes(field))) {
+    throw new ToolRefusal('Protein and deficit goals are the Settings nutrition targets; use health_nutrition_targets. Nothing was changed.');
+  }
+  const trainingFields = fields.filter(field => field in trainingGoalFields);
+  const training = Object.fromEntries(trainingFields.map(field => [trainingGoalFields[field]!, patch[field]]));
+  const parsed = trainingFields.length ? parseTrainingTargetsPatch(training) : undefined;
+  if (parsed && !parsed.ok) throw new ToolRefusal(`${parsed.reason} Nothing was changed.`);
+  const sleepHours = fields.includes('sleepTargetHours') ? parseSleepHours(patch.sleepTargetHours) : undefined;
+  if (sleepHours === null) throw new ToolRefusal('Sleep per night must be a number from 0 to 24 h. Nothing was changed.');
+  if (parsed && !data.trainingTargets || sleepHours !== undefined && !data.sleepTarget) {
+    throw new ToolFailure('Settings goals are unavailable. Nothing was changed.');
+  }
+  const interactions = request.server.ownerInteractions;
+  if (!interactions) throw new ToolRefusal('Action execution is unavailable. No goal was changed.');
+  const named = (names: readonly string[]) => names.map(field => `${goalLabels[field]} ${String(patch[field])}`).join(', ');
+  const uncertain = (report: string) =>
+    new ToolFailure(`${report} Read the Settings goals before retrying.`, { outcomeUnknown: true });
+  await interactions.runRequested('other', `Review this exact Settings goal change in Now.\n${JSON.stringify({ patch })}`, async () => {
+    if (parsed) {
+      try {
+        await data.trainingTargets!(request).write(parsed.patch, signal);
+      } catch {
+        throw uncertain(`Unknown whether saved: ${named(trainingFields)}.` +
+          (sleepHours === undefined ? '' : ` Not saved, not attempted: ${named(['sleepTargetHours'])}.`));
+      }
+    }
+    if (sleepHours === undefined) return;
+    try {
+      await data.sleepTarget!(request).write(sleepHours, signal);
+    } catch {
+      throw uncertain((parsed ? `Confirmed saved: ${named(trainingFields)}. ` : '') +
+        `Unknown whether saved: ${named(['sleepTargetHours'])}.`);
+    }
+  }, signal, { channel: 'browser', lifetimeSeconds: 120 });
+}
+
+export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, coach: CoachAccess, now: () => number = Date.now,
+  nutritionTargets?: NutritionTargetsAccess): JarvisTool[] {
   const readTool = (name: string, description: string, inputSchema: Record<string, unknown>, execute: JarvisTool['execute']): JarvisTool => ({
     name, description, inputSchema, sensitive: true, denyOnPhone: true,
     execute: async (input, request, signal) => {
@@ -173,10 +300,10 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
     },
   });
   const healthSummaryTool = readTool('health_summary',
-    'Read today’s retained Health metrics, sleep, workouts and upload freshness, plus seven-day workout rows and the owner’s configured training targets. Unset targets remain null and are listed as missing; no defaults are inferred. Unknown or absent data stays explicit; freshness is processing evidence, not proof of source completeness. No fixed renderer, estimate, or live-device claim.',
+    'Read today’s retained Health metrics, sleep, workouts and upload freshness, plus workout sessions, their counts and the owner’s configured training targets. For “this week” use thisWeek (Monday to today); use rolling7 only for the last 7 days. Both count and list (sessions) the sessions from Apple Health and the Jarvis log, matched as on the Health page. For how many workouts, use allSessions (gym, runs and every other activity, such as cycling); only gymSessions and runs count towards the weekly goals, and workoutCount is just those two added. Gym sessions are only Apple Health Traditional Strength Training workouts. A session marked strengthTypeUnverified has only a generic label such as gym, so it is not counted; say its Apple type is unknown. Jarvis muscle logs are never workouts and need no linking; muscleDays lists the muscles trained on each local day with that day’s gym workout ids (possibly none), so count each muscle once per day, however many logs or workouts that day has. Answer which workouts from sessions; the workouts lists (today and rolling7) hold only synced Apple Health rows. A metric with dailyTotal unknown is a partial or invalid upload: say the day’s total is unknown, never add it up or call it zero. Null means unavailable. Unset targets remain null and are listed as missing; no defaults are inferred. Unknown or absent data stays explicit; freshness is processing evidence, not proof of source completeness. No fixed renderer, estimate, or live-device claim.',
     schema(), async (_input, request, signal) => healthSummary(data, request, signal, now()));
   const healthHistoryTool = readTool('health_history',
-    'Read retained health metrics, sleep and workouts in at most one 93-date Europe/Copenhagen window per call. Replay coverage.continuation with the same explicit requested dates; exhausted categories are not replayed. Defaults to the latest 30 days. Future dates are refused.',
+    'Read retained health metrics, sleep and workouts in at most one 93-date Europe/Copenhagen window per call. Replay coverage.continuation with the same explicit requested dates; exhausted categories are not replayed. Defaults to the latest 30 days. Future dates are refused. A metric with dailyTotal unknown is a partial or invalid upload: treat that day’s total as unknown, not zero. Workouts are synced Apple Health rows only; Jarvis-logged sessions are not in them.',
     schema({ ...rangeProperties, limit: { type: 'integer', minimum: 1, maximum: 100 }, continuation: continuationSchema }), async (raw, request, signal) => {
       const input = toolInput(raw, ['startDate', 'endDate', 'limit', 'continuation']);
       const { requestedPeriod, period, cursors } = historyScope(input, now(), 'health');
@@ -196,7 +323,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       return {
         status: coverage.hasMore ? 'partial' : coverage.returned ? 'available' : 'empty',
         period, requestedPeriod, timezone: period.timeZone, coverage,
-        metrics: { items: metrics.items, next: metrics.next, hasMore: metrics.truncated, units: 'retained per-record unit' },
+        metrics: { items: metrics.items.map(withoutPartialTotals), next: metrics.next, hasMore: metrics.truncated, units: 'retained per-record unit' },
         sleep: { items: sleep.items, next: sleep.next, hasMore: sleep.truncated, units: 'hours as retained by the source processor' },
         workouts: { items: workouts.items, next: workouts.next, hasMore: workouts.truncated, units: 'retained per-record unit' },
         sourceProcessedCommittedAt: sync.feeds,
@@ -268,7 +395,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
         units: { energy_kcal: 'kcal', '*_grams': 'g' } };
     });
   const calorieBalanceTool = readTool('health_calorie_balance',
-    'Compare canonical named-meal intake with retained active and resting Health energy in an inclusive date range of at most 366 days. Energy is converted only for recognized kcal/kJ units; unknown components remain null. Recovery dates are excluded from totals. Never infer expenditure, maintenance or calories remaining.',
+    'Compare canonical named-meal intake with retained active and resting Health energy in an inclusive date range of at most 366 days. Daily energy follows the food budget rule, so a partial iPhone upload is unknown. Energy is converted only for recognized kcal/kJ units; unknown components remain null. Recovery dates are excluded from totals. Never infer expenditure, maintenance or calories remaining.',
     schema(rangeProperties), async (raw, request, signal) => {
       const input = toolInput(raw, ['startDate', 'endDate']);
       const period = range(input, now(), 366);
@@ -276,29 +403,24 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       if (!health) throw new ToolFailure('Health reads are unavailable.');
       const [mealDays, metricsPage, recovery] = await Promise.all([
         nutrition(request).days({ from: period.startDate, to: period.endDate, limit: 400 }, signal),
-        health.history('metrics', { ...period, limit: 500 }, signal),
+        metricHistory(health, period, signal),
         coach(request).recovery(period.startDate, period.endDate, signal),
       ]);
       const recoveryDates = new Set(recovery.map(row => row.recovery_date instanceof Date ? row.recovery_date.toISOString().slice(0, 10) : String(row.recovery_date).slice(0, 10)));
       const metricRows = metricsPage.items;
+      const energyRows = metricRows.map(row => (row.unit === 'kJ' || row.unit === 'kj') && typeof row.value === 'number'
+        ? { ...row, unit: 'kcal', value: row.value / 4.184 } : row);
+      const readAt = new Date(now()).toISOString();
       const metricKcal = (date: string, names: readonly string[]) => {
-        const matches = metricRows.filter(row => {
-          const rowDate = row.metric_date instanceof Date ? row.metric_date.toISOString().slice(0, 10) : String(row.metric_date).slice(0, 10);
-          return rowDate === date && names.includes(String(row.metric_name));
-        });
-        if (matches.length !== 1) return null;
-        const row = matches[0]!;
-        if (typeof row.value !== 'number' || !Number.isFinite(row.value) || row.value < 0) return null;
-        if (row.unit === 'kcal') return row.value;
-        if (row.unit === 'kJ' || row.unit === 'kj') return row.value / 4.184;
-        return null;
+        const energy = pickDailyEnergy(names, energyRows, { today: date, now: readAt, complete: !metricsPage.truncated });
+        return energy.known ? energy.kcal : null;
       };
       const dates = new Set([...mealDays.rows.map(row => row.meal_date instanceof Date ? row.meal_date.toISOString().slice(0, 10) : String(row.meal_date).slice(0, 10)),
         ...metricRows.map(row => row.metric_date instanceof Date ? row.metric_date.toISOString().slice(0, 10) : String(row.metric_date).slice(0, 10))]);
       const daily = [...dates].sort().map(date => {
         const meals = mealDays.rows.find(row => (row.meal_date instanceof Date ? row.meal_date.toISOString().slice(0, 10) : String(row.meal_date).slice(0, 10)) === date);
         const activeKcal = metricKcal(date, activeEnergyMetrics);
-        const restingKcal = metricKcal(date, ['resting_energy', 'basal_energy_burned', 'basal_energy']);
+        const restingKcal = metricKcal(date, restingEnergyMetrics);
         return { date, recovery: recoveryDates.has(date), intakeKcal: meals?.energy_kcal ?? null, activeKcal, restingKcal,
           netKcal: typeof meals?.energy_kcal === 'number' && activeKcal !== null && restingKcal !== null
             ? meals.energy_kcal - activeKcal - restingKcal : null,
@@ -325,15 +447,16 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       const summary = await healthSummary(data, request, signal, now());
       const today = copenhagenToday(now());
       const weekStart = new Date(Date.parse(`${today}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
-      const [mealDays, profile, recovery] = await Promise.all([
+      const [mealDays, stored, recovery, goals] = await Promise.all([
         nutrition(request).days({ from: weekStart, to: today, limit: 20 }, signal),
         coach(request).profile(signal),
         coach(request).recovery(weekStart, today, signal),
+        settingsGoals(data, nutritionTargets, request, signal),
       ]);
       return { generatedAt: new Date(now()).toISOString(), timeZone: 'Europe/Copenhagen', health: summary,
         nutrition: { period: { startDate: weekStart, endDate: today }, days: mealDays.rows, source: 'daily.nutrition_meals',
           sourceCompleteness: 'unknown' },
-        profile, recoveryDays: recovery.map(row => row.recovery_date instanceof Date ? row.recovery_date.toISOString().slice(0, 10) : String(row.recovery_date).slice(0, 10)),
+        profile: { ...stored, profile: withoutGoals(stored.profile) }, settingsGoals: goals, recoveryDays: recovery.map(row => row.recovery_date instanceof Date ? row.recovery_date.toISOString().slice(0, 10) : String(row.recovery_date).slice(0, 10)),
         coachingJudgment: null, fixedRenderer: false, commitments: null };
     });
   const coachProfileTool: JarvisTool = {
@@ -350,21 +473,26 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       const store = coach(request);
       if (input.operation === 'read') {
         if ('patch' in input) throw new ToolRefusal('Profile reads do not accept a patch.');
-        return store.profile(signal);
+        const [stored, goals] = await Promise.all([store.profile(signal), settingsGoals(data, nutritionTargets, request, signal)]);
+        return { ...stored, profile: withoutGoals(stored.profile), settingsGoals: goals };
       }
       if (input.operation !== 'update' || !input.patch || typeof input.patch !== 'object' || Array.isArray(input.patch)) throw new ToolRefusal('Choose read or update with a profile patch.');
       const patch = profilePatch(input.patch);
+      if (Object.keys(patch).some(field => profileGoalFields.has(field))) {
+        await saveGoals(data, patch, request, signal);
+        return { status: 'committed', settingsGoals: await settingsGoals(data, nutritionTargets, request, signal) };
+      }
       const current = await store.profile(signal);
       if (current.status !== 'available') throw new ToolRefusal('The coach profile is not configured; no defaults are invented.');
       const revision = BigInt(String(current.profile.revision));
-      const summary = `Review this exact coach profile update in Now. Nothing has changed yet.\n${JSON.stringify({ before: current.profile, patch })}`;
+      const summary = `Review this exact coach profile update in Now. Nothing has changed yet.\n${JSON.stringify({ before: withoutGoals(current.profile), patch })}`;
       if (summary.length > 8_000) throw new ToolRefusal('The profile change is too large to review safely.');
       const interactions = request.server.ownerInteractions;
       if (!interactions) throw new ToolRefusal('Action execution is unavailable. No profile field was changed.');
       return interactions.runRequested('other', summary, async () => {
         const latest = await store.profile(signal);
         if (latest.status !== 'available' || BigInt(String(latest.profile.revision)) !== revision) throw new ToolRefusal('The coach profile changed. Read it and review the update again.');
-        return { status: 'committed', profile: await store.updateProfile(patch, revision, signal) };
+        return { status: 'committed', profile: withoutGoals(await store.updateProfile(patch, revision, signal)) };
       }, signal, { channel: 'browser', lifetimeSeconds: 120 });
     },
   };
@@ -463,7 +591,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
   };
   return [
     grouped('health_summary',
-      'Read source-compatible health summary or historical health. Set operation to get_health_summary or get_health_history. Each history call reads one window of at most 93 dates/100 rows per category. For wider periods or more rows, replay coverage.continuation with the original explicit startDate/endDate until exhausted or the assistant tool/time budget is reached. Null category cursors mean exhausted, not restart. Fetch subsequent pages when the answer requires them; otherwise disclose actual loaded windows/records and remaining limits. A first page is not the full year/history; failed, interrupted or budget-limited traversal is partial. Source completeness stays unknown even after retained exhaustion.',
+      'Read source-compatible health summary or historical health. Set operation to get_health_summary or get_health_history. The summary’s thisWeek (Monday to today) answers “this week”; rolling7 is only the last 7 days. For workouts in general use allSessions; workoutCount is only the gym and run goal sessions. Name them from thisWeek.sessions or rolling7.sessions, not the synced-only workouts lists. A metric with dailyTotal unknown has an unknown day total, not zero. Each history call reads one window of at most 93 dates/100 rows per category. For wider periods or more rows, replay coverage.continuation with the original explicit startDate/endDate until exhausted or the assistant tool/time budget is reached. Null category cursors mean exhausted, not restart. Fetch subsequent pages when the answer requires them; otherwise disclose actual loaded windows/records and remaining limits. A first page is not the full year/history; failed, interrupted or budget-limited traversal is partial. Source completeness stays unknown even after retained exhaustion.',
       [{ operation: 'get_health_summary', tool: healthSummaryTool },
         { operation: 'get_health_history', tool: healthHistoryTool }]),
     {
@@ -479,7 +607,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
     },
     {
       ...grouped('health_coach_status',
-        'Read conversational Status, read or update the saved coach profile, or mark/clear recovery dates. Use get_coach_status, get_coach_profile, update_coach_profile, or set_recovery_period. Execute requested writes directly; no fixed Status renderer, commitments, defaults or measured-data changes.',
+        'Read conversational Status, read or update the saved coach profile, or mark/clear recovery dates. Use get_coach_status, get_coach_profile, update_coach_profile, or set_recovery_period. Goals are settingsGoals from Settings; a patch with only stepsTarget, gymTargetWeekly, runTargetWeekly or sleepTargetHours changes that Settings goal, and protein or deficit goals use health_nutrition_targets. Execute requested writes directly; no fixed Status renderer, commitments, defaults or measured-data changes.',
         [{ operation: 'get_coach_status', tool: coachStatusTool },
           { operation: 'get_coach_profile', tool: coachProfileTool, injected: { operation: 'read' }, exclude: ['patch'] },
           { operation: 'update_coach_profile', tool: coachProfileTool, required: ['patch'], injected: { operation: 'update' } },

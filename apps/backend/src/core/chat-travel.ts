@@ -7,7 +7,7 @@ export interface TurnLookup { search: AppleMapsSearch; seconds?: number; departu
 
 const same = (left: string | undefined, right: string) => left !== undefined && left.trim().toLowerCase() === right.trim().toLowerCase();
 
-/** Only shared by calls on one live PI Chat grant. No location data goes into the tool audit. */
+/** Only shared by calls on one live PI Chat or Voice grant. No location data goes into the tool audit. */
 export class ChatTravel {
   readonly placed = new Map<string, { location: string; arrival: number }>();
   readonly lookups = new Map<string, TurnLookup>();
@@ -28,13 +28,15 @@ export class ChatTravel {
   async place(app: FastifyInstance, sessionId: string, eventId: string, location: string, start: Date) {
     this.placed.set(eventId, { location, arrival: start.getTime() });
     const sameArrival = (search: AppleMapsSearch) => search.arriveBy && Date.parse(search.arriveBy) === start.getTime();
-    for (const [id, lookup] of [...this.lookups].reverse()) {
+    // A nearby or nearest lookup answers a question: it never becomes a drive, and its card stays.
+    const routable = [...this.lookups].filter(([, { search }]) => !search.nearby && !search.nearest);
+    for (const [id, lookup] of [...routable].reverse()) {
       const { search } = lookup;
       if (!sameArrival(search)) continue;
       const seconds = await this.drive(app, id, lookup, location);
       if (!seconds) continue;
       const superseded = new Set<string>();
-      for (const [other, candidate] of this.lookups) {
+      for (const [other, candidate] of routable) {
         if (other !== id && (candidate.search.arriveBy ? sameArrival(candidate.search) : !candidate.seconds)) superseded.add(other);
       }
       app.chatBlocks.discardMaps(sessionId, superseded);

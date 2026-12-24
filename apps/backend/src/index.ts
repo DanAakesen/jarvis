@@ -284,6 +284,7 @@ import { createHomeBriefing } from './home/briefing.js';
 import {
   createHomeGenerationStore, createHomeGenerator, type HomeGenerator, type HomeModel,
 } from './home/generation.js';
+import { composeHomeHealth } from './home/health-composition.js';
 import { createFoundryHomeModel } from './home/model.js';
 import { createSqlHomeBackend } from './database/home-generation-store.js';
 import { registerBriefingRoutes } from './home/briefing-routes.js';
@@ -1280,6 +1281,7 @@ try {
     ...(pcActPlanner ? {
       pcActPlanner,
       onPcActStep: (activity) => logger.info(activity, 'pc_act.step'),
+      onPcActStop: (stop) => logger.info(stop, 'pc_act.document_stop'),
     } : {}),
     ...(pcStatusStore ? {
       onStatusChange: (online, controlPaused) => pcStatusStore.setStatus(online, controlPaused),
@@ -1531,6 +1533,7 @@ try {
       // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
       budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',
       onRequested: () => homeGenerator?.wake(),
+      ...composeHomeHealth(config, database.pool, logger),
     }) : undefined;
   if (briefing && database && homeModel) {
     homeGenerator = createHomeGenerator({
@@ -1725,6 +1728,7 @@ try {
     modules.push(createLiveTrialModule({
       trial: config.liveTrial,
       ports: createLiveTrialPorts({ projectEndpoint: config.foundryProjectEndpoint, credential }),
+      ...(voiceVision ? { vision: voiceVision } : {}),
     }));
   }
   const budgetAlertStore = alertActivityStore;

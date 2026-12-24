@@ -263,6 +263,8 @@ export function presentWorkoutEntry(entry: WorkoutEntry) {
     deletedAt: entry.deletedAt,
     updatedAt: entry.updatedAt,
     revision: entry.revision,
+    // Manual links are retired; installed clients still decode the field.
+    appleWorkoutId: null,
     // The database is the sole training store; keep the legacy field as 'synced' for installed clients.
     vault: 'synced' as const,
   };

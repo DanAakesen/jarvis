@@ -323,7 +323,8 @@ export class WorkspaceCommandBroker {
    * `freshTab` marks an open Dan explicitly asked to put in a new tab; any other create is allowed only when the
    * originating app's snapshot verifies it has no internal browser tab (#2553).
    */
-  requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal, options: { freshTab?: true } = {}) {
+  requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal,
+    options: { freshTab?: true; overtaken?: (() => boolean) | undefined } = {}) {
     const connection = this.originatingConnection(origin);
     if (!connection?.snapshot || (origin.tabId && request.tabId !== origin.tabId)) {
       throw new ToolRefusal('The originating internal browser tab is unavailable.');
@@ -343,7 +344,7 @@ export class WorkspaceCommandBroker {
     } else if (request.kind === 'open' && request.create) {
       throw new ToolRefusal('A new internal browser tab is opened only when Dan asks for one or has none, fresh and without another tab’s share, so nothing was opened.');
     }
-    return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant, origin.liveWork);
+    return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant, origin.liveWork, options.overtaken);
   }
 
   windowsBrowserScrollState(origin: WindowsTurnOrigin | undefined, tabId: string): SharedTabScrollState | undefined {
@@ -493,6 +494,7 @@ export class WorkspaceCommandBroker {
   }
 
   private originatingConnection(origin: WindowsTurnOrigin) {
+    if (origin.held?.() === false) return undefined;
     const matches = [...(this.connections.get(origin.ownerId)?.values() ?? [])].filter(c => c.windowsClientId === origin.clientId);
     return matches.length === 1 ? matches[0] : undefined;
   }
@@ -759,10 +761,11 @@ export class WorkspaceCommandBroker {
     }
   }
 
-  async appleMaps(ownerId: string, query: AppleMapsQuery, speakResult: boolean, signal: AbortSignal) {
+  // Never asks the phone to read the result out: the reply is the one voice, and the phone would play over it.
+  async appleMaps(ownerId: string, query: AppleMapsQuery, signal: AbortSignal) {
     const lookupId = randomUUID();
     const receipt = await this.dispatch(ownerId, {
-      ...query, operation: 'apple-maps', target: 'phone', commandId: lookupId, ...(speakResult ? { speakResult } : {}),
+      ...query, operation: 'apple-maps', target: 'phone', commandId: lookupId,
     }, signal);
     if (!receipt) throw new ToolFailure('Apple Maps did not acknowledge the lookup.');
     return { lookupId, ...receipt };
@@ -831,6 +834,11 @@ export class WorkspaceCommandBroker {
     ) {
       assertWindowsActionsAllowed(ownerId);
       if ((command.target ?? 'active') === 'active' && recipientsOnly !== 'browsers') assertImplicitWindowsTargetAllowed(ownerId);
+      // A turn that lost its Windows access reaches no Windows app, also not one picked by naming the desktop or every device.
+      const turn = windowsTurn.getStore();
+      if (recipientsOnly !== 'browsers' && turn?.ownerId === ownerId && turn.held?.() === false) {
+        throw new ToolRefusal('Windows access for this request ended, so nothing was sent.');
+      }
     }
     if (signal.aborted) throw new WorkspaceDispatchError('not_sent', 'cancelled_before_send', 'Workspace command was cancelled before delivery.');
     const ownerConnections = this.connections.get(ownerId);
@@ -1040,6 +1048,7 @@ export class WorkspaceCommandBroker {
       return { ok: true, value: undefined };
     }
     if (
+      activeOrigin.held?.() === false ||
       origin &&
       (activeOrigin.ownerId !== origin.ownerId ||
         activeOrigin.clientId !== origin.clientId ||
@@ -1072,6 +1081,7 @@ export class WorkspaceCommandBroker {
       return { ok: true, value: undefined };
     }
     if (
+      activeOrigin.held?.() === false ||
       activeOrigin.ownerId !== binding.ownerId ||
       activeOrigin.clientId !== binding.clientId ||
       activeOrigin.surface !== binding.originSurface ||
@@ -1272,6 +1282,7 @@ export class WorkspaceCommandBroker {
       );
     }
     if (
+      activeOrigin.held?.() === false ||
       activeOrigin.ownerId !== binding.ownerId ||
       activeOrigin.clientId !== binding.clientId ||
       activeOrigin.surface !== binding.originSurface ||

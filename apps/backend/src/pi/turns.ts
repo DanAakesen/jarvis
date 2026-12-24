@@ -164,6 +164,7 @@ export interface PiTurnWriteOutcome {
 export interface PiTurnGrant {
   readonly calendarDiscovery: CalendarDiscovery;
   chatTravel?: import('../core/chat-travel.js').ChatTravel;
+  pcTurn?: import('../pc/pc-tools.js').PcTurn;
   readonly turn: string;
   readonly ownerObjectId: string;
   readonly sessionId: string;

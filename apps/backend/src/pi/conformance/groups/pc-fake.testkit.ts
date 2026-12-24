@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { changesNoText } from '../../../core/keyboard-actions.js';
 import type { DesktopPcChannel } from '../../../core/desktop-pc.js';
 
 /**
@@ -45,14 +46,18 @@ const installed: readonly DesktopApp[] = [
     controls: [['button', 'Play'], ['button', 'Next'], ['edit', 'Search'], ['listitem', 'Liked Songs']] },
   { application: 'notepad', display: 'Notepad', title: 'Untitled - Notepad',
     controls: [['edit', 'Text editor'], ['menuitem', 'File'], ['menuitem', 'Edit']] },
+  { application: 'notepad++', display: 'Notepad++', title: 'new 1 - Notepad++',
+    controls: [['edit', 'Editor'], ['menuitem', 'File']] },
   { application: 'codex', display: 'Codex', title: 'Codex',
     controls: [['edit', 'Prompt'], ['button', 'Send'], ['button', 'New chat']] },
   { application: 'explorer', display: 'File Explorer', title: 'Repo - File Explorer',
     controls: [['treeitem', 'jarvis'], ['listitem', 'README.md'], ['button', 'Back']] },
   { application: 'chrome', display: 'Google Chrome', title: 'Jarvis – Home - Google Chrome',
     controls: [['tab', 'Jarvis – Home'], ['edit', 'Address and search bar'], ['button', 'Reload']] },
+  { application: 'msedge', display: 'Microsoft Edge', title: 'New tab - Microsoft Edge', controls: [] },
   // A canvas app: UI Automation sees almost nothing, so pc_act falls back to the vision model to find controls.
   { application: 'mspaint', display: 'Paint', title: 'Untitled - Paint', controls: [['control', 'Canvas']] },
+  { application: 'jarvis', display: 'Jarvis', title: 'Jarvis', controls: [['edit', 'Message']] },
 ];
 
 const running = ['vscode', 'spotify', 'notepad', 'chrome'] as const;
@@ -76,14 +81,15 @@ const repoFiles = new Set(['jarvis\\README.md', 'jarvis\\apps\\backend\\package.
 /** A real 1x1 PNG: the capture validators check the PNG signature and the base64 round trip. */
 const onePixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
-/** A stable, valid UUID for a snapshot, so a case can name the snapshot a fresh snapshot call returns. */
-export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab', key: string): string {
+/** A stable, valid UUID for a snapshot or window, so a case can name what a fresh call returns. */
+export function snapshotIdFor(kind: 'uia' | 'capture' | 'tab' | 'window', key: string): string {
   const hex = createHash('sha256').update(`${kind}:${key}`).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-const owner = 'conformance-pc-owner';
-const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/gu, '');
+const conformanceOwner = 'conformance-pc-owner';
+const normalize = (value: string) =>
+  value.toLowerCase().replaceAll('+', 'plus').replaceAll('#', 'sharp').replace(/[^a-z0-9]/gu, '');
 const asString = (value: unknown): string => {
   if (typeof value !== 'string') throw new Refused('not_allowed');
   return value;
@@ -98,23 +104,37 @@ export class FakePc {
   clipboard = 'Meeting notes: call Anna at 10 about the invoice';
   readonly tabs: ChromeTab[] = initialTabs();
   readonly typed: string[] = [];
+  /** Ids of commands the backend told the PC to abandon. */
+  readonly cancelled: string[] = [];
+  /** How the PC app takes `newDocument`: an older one refuses the argument, `unproven` cannot confirm the new tab. */
+  newDocuments: 'supported' | 'older' | 'unproven' = 'supported';
+  /** Empty documents made for Dan by id, each of which takes one write. */
+  private readonly documents = new Map<string, { application: string; written: boolean }>();
+  private observedId: unknown;
   private readonly windows: string[] = [...running];
   private foreground = 0;
   private nextTab = 104;
   private close: (() => void) | undefined;
+  private readonly owner: string;
 
-  constructor(private readonly channel: DesktopPcChannel) {}
+  constructor(
+    private readonly channel: DesktopPcChannel,
+    private readonly identity: { readonly owner?: string; readonly client?: string } = {},
+  ) {
+    this.owner = identity.owner ?? conformanceOwner;
+  }
 
   get attached(): boolean { return this.close !== undefined; }
 
   /** Jarvis opens on Dan's PC: the app takes the PC host role on its event stream and says what it serves. */
   attach(): void {
     const session = randomUUID();
-    this.close = this.channel.connect(owner, session, (frame) => {
+    this.close = this.channel.connect(this.owner, session, (frame) => {
       if (frame.event === 'pc-command') this.receive(session, frame.data);
+      if (frame.event === 'pc-cancel') this.cancelled.push(frame.data.id);
       return true;
-    });
-    this.channel.updateStatus(owner, session, {
+    }, this.identity.client);
+    this.channel.updateStatus(this.owner, session, {
       controlPaused: false, wakeWord: false, capabilities: ['apps', 'media', 'clipboard', 'windows', 'chrome'],
     });
   }
@@ -126,11 +146,16 @@ export class FakePc {
     close?.();
   }
 
+  /** Dan clicks another window. */
+  switchTo(application: string): void {
+    this.bringToFront(this.app(application).application);
+  }
+
   /** Brings the fake in line with the dependency tokens a case asks to fail. Called before every tool runs. */
   sync(down: ReadonlySet<string>): void {
     if (down.has('pc')) { this.detach(); return; }
     this.mode = down.has('pc-drops') ? 'drops' : down.has('pc-failing') ? 'failing' : down.has('pc-garbled') ? 'garbled'
-      : down.has('pc-inconsistent') ? 'inconsistent' : 'healthy';
+      : down.has('pc-inconsistent') ? 'inconsistent' : down.has('pc-silent') ? 'silent' : 'healthy';
     this.chromeOff = down.has('pc-chrome');
     if (!this.attached) this.attach();
   }
@@ -152,7 +177,7 @@ export class FakePc {
         reply = { type: 'error', error: error.code };
       }
     }
-    setImmediate(() => { this.channel.receipt(owner, session, message.id, reply); });
+    setImmediate(() => { this.channel.receipt(this.owner, session, message.id, reply); });
   }
 
   /** An answer the reply check accepts but that is not what was asked: another tab's snapshot, another action's acknowledgement. */
@@ -166,6 +191,13 @@ export class FakePc {
 
   private app(application: string): DesktopApp { return installed.find((entry) => entry.application === application)!; }
   private get front(): DesktopApp { return this.app(this.windows[this.foreground] ?? 'vscode'); }
+  /** A read that names a window is refused once that window is no longer in front. */
+  private observed(args: Args): DesktopApp {
+    const front = this.front;
+    if (args.windowId !== undefined && args.windowId !== snapshotIdFor('window', front.application) &&
+        this.documents.get(args.windowId as string)?.application !== front.application) throw new Refused('not_found');
+    return front;
+  }
   private bringToFront(application: string): void {
     if (!this.windows.includes(application)) this.windows.push(application);
     this.foreground = this.windows.indexOf(application);
@@ -175,29 +207,32 @@ export class FakePc {
     if (command.startsWith('browser_')) return this.browser(command, args);
     switch (command) {
       case 'open_url': return this.openUrl(asString(args.url));
-      case 'open_app': return this.openApp(asString(args.app));
+      case 'open_app': return this.openApp(args);
       case 'close_app': return this.closeApp(asString(args.app));
       case 'media': return { controlled: true, action: args.action };
       case 'open_folder': {
         if (!repoFolders.has(asString(args.relativePath))) throw new Refused('not_found');
-        this.bringToFront('explorer');
-        return { opened: true };
+        this.bringToFront('vscode');
+        return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
       case 'open_file': {
         if (!repoFiles.has(asString(args.relativePath))) throw new Refused('not_found');
         this.bringToFront('vscode');
-        return { opened: true };
+        return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
-      case 'active_window': return { title: this.front.title };
+      case 'active_window': return { title: this.front.title, windowId: snapshotIdFor('window', this.front.application) };
       case 'focus_window': {
-        const wanted = asString(args.title);
-        const match = this.windows.find((application) => this.app(application).title === wanted);
+        const document = this.documents.get(args.windowId as string);
+        const match = this.windows.find((application) => args.windowId === undefined
+          ? this.app(application).title === asString(args.title)
+          : snapshotIdFor('window', application) === args.windowId || document?.application === application);
         if (!match) throw new Refused('not_found');
         this.bringToFront(match);
-        return { activated: true };
+        return { activated: true, windowId: document ? args.windowId : snapshotIdFor('window', match) };
       }
       case 'uia_snapshot': {
-        const front = this.front;
+        const front = this.observed(args);
+        this.observedId = args.windowId;
         return {
           snapshotId: snapshotIdFor('uia', front.application), application: front.application,
           elements: front.controls.map(([role, name], index) => ({ index, role, name })),
@@ -205,7 +240,7 @@ export class FakePc {
       }
       case 'uia_act': return this.uiaAct(args);
       case 'window_capture': {
-        const front = this.front;
+        const front = this.observed(args);
         return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png: onePixelPng };
       }
       case 'click_point': return { acted: true, action: 'click' };
@@ -216,15 +251,23 @@ export class FakePc {
     }
   }
 
-  private openApp(wanted: string): Result {
-    const key = normalize(wanted);
+  private openApp(args: Args): Result {
+    const blank = args.newDocument;
+    if (blank !== undefined && (this.newDocuments === 'older' || typeof blank !== 'boolean')) throw new Refused('not_allowed');
+    // Danish Windows calls Notepad "Notesblok".
+    const spoken = normalize(asString(args.app));
+    const key = spoken === 'notesblok' ? 'notepad' : spoken;
     const exact = installed.filter((entry) => normalize(entry.display) === key || entry.application === key);
     const candidates = exact.length > 0 ? exact : installed.filter((entry) => normalize(entry.display).includes(key));
     if (candidates.length === 0) throw new Refused('not_found');
     if (candidates.length > 1) return { opened: false, candidates: candidates.map((entry) => entry.display) };
     const app = candidates[0]!;
     this.bringToFront(app.application);
-    return { opened: true, app: app.display };
+    if (blank !== true) return { opened: true, app: app.display, windowId: snapshotIdFor('window', app.application) };
+    if (this.newDocuments === 'unproven') return { opened: true, app: app.display, foreground: false };
+    const windowId = snapshotIdFor('window', `${app.application}:document:${this.documents.size}`);
+    this.documents.set(windowId, { application: app.application, written: false });
+    return { opened: true, app: app.display, windowId };
   }
 
   private closeApp(wanted: string): Result {
@@ -240,6 +283,14 @@ export class FakePc {
     const front = this.front;
     if (args.snapshotId !== snapshotIdFor('uia', front.application)) throw new Refused('stale');
     const action = asString(args.action);
+    const document = this.documents.get(this.observedId as string);
+    // As the PC app does: line breaks are only taken as one value set into a new document.
+    if (/[\r\n]/u.test(String(args.text ?? '')) && !(document && action === 'type')) throw new Refused('not_allowed');
+    // Saving and moving around change no text, so they are not the document's one write.
+    if (document && action !== 'click' && !(action === 'keys' && changesNoText(args.keys as string[]))) {
+      if (document.written) throw new Refused('stale');
+      document.written = true;
+    }
     if (action === 'keys' || action === 'type_focused') {
       if (action === 'type_focused') this.typed.push(asString(args.text));
       return { acted: true, action };

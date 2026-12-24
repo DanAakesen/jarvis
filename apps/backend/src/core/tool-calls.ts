@@ -213,6 +213,12 @@ function confirmFromSignals(tool: string, result: unknown): string | undefined {
   return undefined;
 }
 
+/** A `pc_open` that ran but was not seen to work: Activity and history must not show it as succeeded. */
+export function isOpenedUnverifiedPcResult(tool: string, result: unknown): boolean {
+  const opened = result as { launched?: unknown; verified?: unknown; inFront?: unknown } | null | undefined;
+  return tool === 'pc_open' && opened?.launched === true && (opened.verified === false || opened.inFront === false);
+}
+
 /**
  * The confirmation Jarvis relays about an action (L16). It is derived only from the
  * recorded outcome and result, never from the model's own wording.
@@ -226,6 +232,19 @@ export function confirmToolCall(
   if (outcome === 'ok') {
     if (tool === 'apple_maps') return confirmAppleMaps(result);
     if (tool === 'get_work_status') return workStatusText;
+    if (tool === 'pc_open') {
+      const opened = result as { verified?: unknown; inFront?: unknown; app?: unknown } | null;
+      if (opened?.verified === false) {
+        const app = safeDetail(opened.app, 128);
+        return app
+          ? `Asked Windows to start ${app}, but I could not confirm that it opened in front.`
+          // An older PC app names no app, so this covers any app as well as a folder or file.
+          : 'Asked your PC to open it, but I could not confirm that it is showing.';
+      }
+      if (opened?.inFront === false) {
+        return `Started ${safeDetail(opened.app, 128) ?? 'the app'}, but could not confirm that it is in front.`;
+      }
+    }
     if (tool === 'gym_lifts') {
       const saved = result as {
         status?: unknown; reason?: unknown; phoneLogs?: { status?: unknown; reason?: unknown } | null;

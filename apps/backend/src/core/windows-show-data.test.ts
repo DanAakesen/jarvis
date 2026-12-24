@@ -659,7 +659,7 @@ describe('windows-show-data v2 capability snapshot gating', () => {
       snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
     });
     expect(trainingRes.command).toEqual({ operation: 'show-data', topic: 'training', period: 'month', muscle: 'Chest' });
-    expect(trainingRes.answer).toContain('1 Chest manual training session');
+    expect(trainingRes.answer).toContain('Chest trained on 1 day');
     expect(trainingRes.answer).toContain('the past 30 days');
 
     const tasksRes = await resolveWindowsShowData(request, { topic: 'tasks' }, new AbortController().signal, {
@@ -992,10 +992,10 @@ describe('windows-show-data topic resolvers', () => {
       { now: fixedNow },
     );
     expect(result.command).toEqual({ operation: 'show-data', topic: 'training', period: 'last_month', muscle: 'Chest' });
-    expect(result.answer).toContain('2 Chest manual training sessions in last calendar month (2026-03)');
+    expect(result.answer).toContain('Chest trained on 2 days in last calendar month (2026-03)');
     expect(result.answer).toContain('2026-03-14, 2026-03-27');
-    expect(result.answer).toContain('105 min');
-    expect(result.answer).toContain('Apple Health watch workouts are not included');
+    expect(result.answer).not.toContain('min');
+    expect(result.answer).toContain('Apple Health workouts are not included');
 
     // Limited + empty, limited + never reached endDate, limited + zero matches inside window, and missing startedAt all fail closed
     const badGymPayloads = [
@@ -1026,8 +1026,23 @@ describe('windows-show-data topic resolvers', () => {
       new AbortController().signal,
       { now: fixedNow },
     );
-    expect(partialGym.answer).toContain('At least 1 Chest manual training session');
+    expect(partialGym.answer).toContain('Chest trained on at least 1 day');
     expect(partialGym.answer).toContain('omitted by history limit');
+
+    // Duplicate logs on one day count the muscle once; runs keep their own count and duration.
+    const { request: dayReq } = makeRequest({
+      tools: [makeTool('gym_sessions', async () => ({
+        items: [
+          { startedAt: '2026-03-20T07:00:00.000Z', muscleGroups: ['Chest'], durationMinutes: 45, deletedAt: null },
+          { startedAt: '2026-03-20T18:00:00.000Z', muscleGroups: ['Chest', 'Back'], durationMinutes: 30, deletedAt: null },
+          { startedAt: '2026-03-21T10:00:00.000Z', sessionType: 'running', durationMinutes: 25, deletedAt: null },
+        ],
+      }))],
+    });
+    const month = await resolveWindowsShowData(
+      dayReq, { topic: 'training', period: 'last_month' }, new AbortController().signal, { now: fixedNow },
+    );
+    expect(month.answer).toContain('Muscle training logged on 1 day in last calendar month (2026-03) (2026-03-20); 1 manual run, total 25 min.');
   });
 
   it('resolves overdue Work tasks via owner /vault/tasks only, rejects truncated results, and never falls back to vault_search', async () => {
@@ -2151,6 +2166,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
   const fixedNow = () => new Date('2026-04-15T10:00:00Z');
 
   it('integrates with real HealthQueryService + healthQueryTool for paginated sleep and steps', async () => {
+    let stepIngestion = 'ing-1';
     const service = new HealthQueryService({
       health: () => ({
         history: async (kind: string, range: { after?: unknown }) => {
@@ -2167,7 +2183,7 @@ describe('windows-show-data offline integration with real backend tools and vaul
                   max_value: null,
                   sample_count: 10,
                   fields: null,
-                  ingestion_id: 'ing-1',
+                  ingestion_id: stepIngestion,
                   updated_at: '2026-04-15T09:50:00Z',
                 },
               ],
@@ -2245,6 +2261,14 @@ describe('windows-show-data offline integration with real backend tools and vaul
     });
     expect(stepsRes.answer).toContain('9,321 steps');
 
+    stepIngestion = 'ios-unmarked';
+    const partialRes = await resolveWindowsShowData(request, { topic: 'steps', period: 'today' }, new AbortController().signal, {
+      now: fixedNow,
+      snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
+    });
+    expect(partialRes.answer).toContain("Today's step total (2026-04-15) is unknown");
+    expect(partialRes.answer).not.toContain('9,321');
+
     const sleepRes = await resolveWindowsShowData(request, { topic: 'sleep', period: 'week' }, new AbortController().signal, {
       now: fixedNow,
       snapshot: REAL_V2_WORKSPACE_SNAPSHOT,
@@ -2304,9 +2328,8 @@ describe('windows-show-data offline integration with real backend tools and vaul
       { now: fixedNow, snapshot: REAL_V2_WORKSPACE_SNAPSHOT },
     );
     expect(res.command).toEqual({ operation: 'show-data', topic: 'training', period: 'last_month', muscle: 'Chest' });
-    expect(res.answer).toContain('1 Chest manual training session in last calendar month (2026-03)');
+    expect(res.answer).toContain('Chest trained on 1 day in last calendar month (2026-03)');
     expect(res.answer).toContain('2026-03-19');
-    expect(res.answer).toContain('55 min');
   });
 
   it('integrates with real getUsageTool and surfaces UTC range, estimated pricing, and unpriced tool calls', async () => {

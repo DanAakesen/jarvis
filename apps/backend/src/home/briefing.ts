@@ -5,12 +5,15 @@ import {
   type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
 } from '@jarvis/contracts';
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
+import {
+  homeHealthFacts, homeHealthRefPrefix, homeHealthSummary, type HomeHealth, type HomeHealthFact,
+} from './health.js';
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
-import { dayKey, localTimeLabel } from '../proactive/time.js';
+import { dayKey, localTimeLabel, nextCopenhagenDayStart } from '../proactive/time.js';
 import { findingCategories, type ProactiveSettings } from '../proactive/types.js';
 
 const draft = z.strictObject({
@@ -36,6 +39,8 @@ type Document = {
   basis?: string;
   /** Set when Dan dismissed the last item, so a dismissed assessment is not mistaken for an intentionally empty one. */
   closed?: 'dismissed';
+  /** The vote on the health card Home builds without a model; the card itself is never stored. */
+  healthVote?: { id: string; feedback: 'up' | 'down' };
 };
 export interface BriefingStore {
   read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
@@ -61,6 +66,8 @@ type Options = {
   /** The person's saved Home briefing instruction, verbatim. An empty string is a deliberate empty instruction, never a missing one. */
   instruction(): Promise<string>;
   now(): Date;
+  /** Today's figures from the Health service. A failure or a slow answer leaves health out and keeps the rest of Home. */
+  health?(signal: AbortSignal): Promise<HomeHealth | null>;
   /** Called after a manual request is saved so an independent generator can act at once. It must not throw or block. */
   onRequested?(): void;
 };
@@ -69,14 +76,28 @@ const minute = 60_000;
 const maxAge = 24 * 60 * minute;
 export const unavailableBriefing: HomeBriefing = { state: 'unavailable', generatedAt: null, items: [] };
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
-const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + item.body));
+// A stored item keeps its figures while they move a little, so it says when they were right. The mark is display only.
+const asOfMark = / As of \d{2}:\d{2}\.$/u;
+const unmarked = (body: string) => body.replace(asOfMark, '');
+const dated = (body: string, at: Date) => {
+  const next = `${unmarked(body)} As of ${localTimeLabel(at)}.`;
+  return /\d/u.test(body) && next.length <= 400 ? next : body;
+};
+const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + unmarked(item.body)));
+// One card per day: a removal or a vote holds while its figures move.
+const healthCardId = (day: string) => `${homeHealthRefPrefix}${day}`;
+const healthRemoved = (day: string) => {
+  const marker = digest(['home-health-today', day]);
+  return { copy: marker, evidence: marker };
+};
+const citesToday = (entry: Entry) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
 const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
 const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
 
 const evidenceKey = (stamps: string[]) => digest([...stamps].sort());
 const identity = (entry: Entry) => digest([copyKey(entry.item), evidenceKey(entry.stamps), entry.scope, entry.category]);
 const dismissalFor = (entry: Entry) => ({
-  copy: copyKey(entry.item), evidence: digest([evidenceKey(entry.stamps), normalizeEvidence(entry.item.body)]),
+  copy: copyKey(entry.item), evidence: digest([evidenceKey(entry.stamps), normalizeEvidence(unmarked(entry.item.body))]),
 });
 const suppressed = (state: Document, entry: Entry) => {
   const key = dismissalFor(entry);
@@ -105,18 +126,25 @@ function basisOf(view: PiSituationView, settings: ProactiveSettings, at: number)
 
 // A ref that has only a label is still offered when its source keeps no text (mail, location). For any other source the
 // text is read once per process, so until it arrives the ref cannot be judged and counts as pending, not as quiet.
-function candidatesOf(view: PiSituationView, settings: ProactiveSettings, at: number) {
+type Candidate = {
+  refId: string; source: string; label: string; expiresAt: string | null;
+  facts: string[]; followUps: { text: string; dueAt: string | null }[]; evidence?: string;
+};
+const healthCandidate = ({ refId, source, label, text }: HomeHealthFact): Candidate =>
+  ({ refId, source, label, expiresAt: null, facts: [], followUps: [], evidence: text });
+
+function candidatesOf(view: PiSituationView, settings: ProactiveSettings, at: number, health: readonly HomeHealthFact[] = []) {
   const state = view.state;
   if (!state) return { offered: [], pending: 0 };
-  const offered: {
-    refId: string; source: string; label: string; expiresAt: string | null;
-    facts: string[]; followUps: { text: string; dueAt: string | null }[]; evidence?: string;
-  }[] = [];
+  const offered: Candidate[] = [];
   let pending = 0;
   for (const r of state.refs) {
     if (!refUsable(view, settings, r, at)) continue;
     const facts = state.facts.filter(f => !f.stale && f.refIds.includes(r.id)).map(f => f.text.slice(0, 300));
     const followUps = state.followUps.filter(f => f.refIds.includes(r.id)).map(f => ({ text: f.text.slice(0, 200), dueAt: f.dueAt }));
+    // A current health figure replaces the source's own report of it. Refs that carry working facts stay.
+    if (!facts.length && !followUps.length && (r.source === 'health' || r.source === 'nutrition') &&
+        health.some(h => h.covers.includes(r.identity))) continue;
     const seen = view.observed?.get(r.id);
     const text = seen && seen.materialHash === r.materialHash ? seen.text : undefined;
     if (text === undefined && !facts.length && !followUps.length && view.observed && retainsObservedText(r.source)) {
@@ -185,7 +213,10 @@ function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonN
 
 // Only refs retained by the situation authority and seen in this activation are eligible.
 // Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups retire the copy.
-function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number) {
+function stampsFor(
+  view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number,
+  health: ReadonlyMap<string, HomeHealthFact>,
+) {
   const { item, category, scope, refIds } = entry;
   const state = view.state;
   if (!state || !Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= at ||
@@ -199,18 +230,26 @@ function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Om
   const normalized = normalizeEvidence(text);
   const identifiers = [
     ...state.refs.flatMap(r => [r.id, r.identity, r.materialHash]),
-    ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id),
+    ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id), ...health.keys(),
   ];
   if (identifiers.some(id => id && containsIdentifier(text, normalized, id))) return;
   // A copied subject remains private even if the draft cites a different source.
   if (view.evidence && copiesSubject(normalized, view.evidence.values())) return;
   const opposite = oppositeScope(settings);
   if (opposite && suggestionScopeWord(text, opposite)) return;
-  const sources = refIds.map(id => state.refs.find(r => r.id === id)?.source);
+  const sources = refIds.map(id => health.get(id)?.source ?? state.refs.find(r => r.id === id)?.source);
   if ((sources.includes('weather') || category === 'weather') &&
       (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
   if (sources.includes('travel') && !settings.categories.travel) return;
   for (const id of refIds) {
+    const figure = health.get(id);
+    if (figure) {
+      if (glance.some(value => /\d/u.test(value))) return;
+      // Numbers without room for their "as of" mark must not outlive the exact figure.
+      const undated = /\d/u.test(item.body) && !asOfMark.test(item.body);
+      stamps.push(digest([id, undated ? figure.text : figure.material]));
+      continue;
+    }
     const ref = state.refs.find(r => r.id === id);
     if (!ref || !refUsable(view, settings, ref, at)) return;
     const facts = state.facts.filter(f => f.refIds.includes(id)).map(f => f.text);
@@ -236,6 +275,16 @@ async function boundedRead<T>(signal: AbortSignal, read: () => Promise<T>): Prom
 
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
+  async function readHealth(settings: ProactiveSettings, signal: AbortSignal) {
+    if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) return [];
+    try {
+      const bounded = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+      return homeHealthFacts(await boundedRead(bounded, () => options.health!(bounded)), dayKey(now()), settings);
+    } catch {
+      signal.throwIfAborted();
+      return [];
+    }
+  }
   async function snapshot(signal: AbortSignal, activation?: PiSituationView) {
     const settings = await options.settings(signal);
     if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
@@ -243,8 +292,17 @@ export function createHomeBriefing(options: Options) {
     signal.throwIfAborted();
     const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
     const at = now().getTime();
+    // Read only when something needs it: a stored item that cites a figure, or an assessment about to be made.
+    const health = new Map<string, HomeHealthFact>();
+    let healthRead = false;
+    const loadHealth = async () => {
+      if (!healthRead) for (const figure of await readHealth(settings, signal)) health.set(figure.refId, figure);
+      healthRead = true;
+      return [...health.values()];
+    };
+    if (state.entries.some(e => e.refIds.some(id => id.startsWith(homeHealthRefPrefix)))) await loadHealth();
     const valid = (entry: Entry) => {
-      const stamps = stampsFor(view, settings, entry, at);
+      const stamps = stampsFor(view, settings, entry, at, health);
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
         !suppressed(state, entry);
     };
@@ -252,13 +310,33 @@ export function createHomeBriefing(options: Options) {
     const current = homeBriefingSchema.parse({
       state: entries.length ? 'ready' : 'empty', generatedAt: state.generatedAt, items: entries.map(e => e.item),
     });
-    return { current, state, entries, settings, valid, view, save: (next: Document) => {
+    return { current, state, entries, settings, valid, view, health, loadHealth, save: (next: Document) => {
       signal.throwIfAborted();
       return store.save(row?.revision ?? null, next, signal);
     } };
   }
+  // Today's figures beside the last assessment, also when it is empty. Built on each read: no model call, nothing stored.
+  async function feed(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>): Promise<HomeBriefing> {
+    const day = dayKey(now());
+    if (!options.health || snap.current.items.length >= 7 || snap.entries.some(citesToday) ||
+        snap.state.dismissed.some(d => d.copy === healthRemoved(day).copy)) return snap.current;
+    const reported = new Set(snap.entries.flatMap(e => e.refIds)
+      .map(id => snap.view.state?.refs.find(r => r.id === id)?.identity));
+    const opposite = oppositeScope(snap.settings);
+    const summary = homeHealthSummary((await snap.loadHealth()).filter(figure =>
+      !figure.covers.some(identity => reported.has(identity)) && !privateCopy.test(figure.text) &&
+      !(opposite && suggestionScopeWord(figure.text, opposite))));
+    if (!summary) return snap.current;
+    const id = healthCardId(day);
+    const vote = snap.state.healthVote?.id === id ? snap.state.healthVote.feedback : null;
+    const item = homeBriefingItemSchema.safeParse({ ...summary, id, revision: digest([summary, vote]), feedback: vote,
+      expiresAt: nextCopenhagenDayStart(now()).toISOString() });
+    if (!item.success) return snap.current;
+    return homeBriefingSchema.parse({ ...snap.current, state: 'ready', items: [...snap.current.items, item.data] });
+  }
   async function read(signal: AbortSignal) {
-    return (await snapshot(signal))?.current ?? unavailableBriefing;
+    const snap = await snapshot(signal);
+    return snap ? feed(snap) : unavailableBriefing;
   }
   async function resolve(ref: HomeBriefingRef, signal: AbortSignal) {
     const current = await read(signal);
@@ -270,15 +348,24 @@ export function createHomeBriefing(options: Options) {
     for (let attempt = 0; attempt < 4; attempt++) {
       const snap = await snapshot(signal);
       const target = snap?.entries.find(e => e.item.id === id && e.item.revision === input.expectedRevision);
-      if (!snap || !target) return { error: 'stale_briefing', current: snap?.current ?? unavailableBriefing };
-      const next = { ...snap.state, entries: snap.entries };
+      const shown = snap && !target ? await feed(snap) : undefined;
+      if (!snap || (!target && !shown?.items.some(i => i.id === id && i.revision === input.expectedRevision))) {
+        return { error: 'stale_briefing', current: shown ?? unavailableBriefing };
+      }
+      const next = { ...snap.state, entries: target ? snap.entries : snap.state.entries };
       if (input.action === 'dismiss') {
-        next.entries = snap.entries.filter(e => e !== target);
-        const dismissal = dismissalFor(target);
-        next.dismissed = [...next.dismissed, dismissal].slice(-256);
-        if (!next.entries.length) next.closed = 'dismissed';
-      } else {
+        const removals = target ? [dismissalFor(target)] : [];
+        // Removing any card about today's figures also keeps the built one away for the day.
+        if (!target || citesToday(target)) removals.push(healthRemoved(dayKey(now())));
+        next.dismissed = [...next.dismissed, ...removals].slice(-256);
+        if (target) {
+          next.entries = snap.entries.filter(e => e !== target);
+          if (!next.entries.length) next.closed = 'dismissed';
+        }
+      } else if (target) {
         target.item = { ...target.item, feedback: input.action, revision: randomUUID() };
+      } else {
+        next.healthVote = { id, feedback: input.action };
       }
       if (await snap.save(next)) return read(signal);
     }
@@ -287,8 +374,9 @@ export function createHomeBriefing(options: Options) {
   async function refresh(signal: AbortSignal): Promise<HomeBriefingRefresh> {
     for (let attempt = 0; attempt < 4; attempt++) {
       const snap = await snapshot(signal);
+      const current = snap ? await feed(snap) : unavailableBriefing;
       const result = (outcome: HomeBriefingRefresh['outcome'], retryAfterSeconds: number | null = null) =>
-        ({ outcome, retryAfterSeconds, current: snap?.current ?? unavailableBriefing });
+        ({ outcome, retryAfterSeconds, current });
       if (!snap) return result('paused');
       const at = now();
       const budget = await options.budget(snap.settings, at);
@@ -315,7 +403,10 @@ export function createHomeBriefing(options: Options) {
     const instruction = await options.instruction();
     signal.throwIfAborted();
     const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
-    return build(snap, view, wake, JSON.stringify({ instruction: instructionData(instruction), prior }));
+    const health = (await snap.loadHealth()).map(healthCandidate).map(({ refId, evidence }) => ({ refId, evidence }));
+    signal.throwIfAborted();
+    return build(snap, view, wake, JSON.stringify({ instruction: instructionData(instruction), prior,
+      ...(health.length ? { health } : {}) }));
   }
   function build(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, view: PiSituationView, wake: string | BriefingEvidence, prompt: string): BriefingAssessment {
     const { state, settings } = snap;
@@ -335,8 +426,10 @@ export function createHomeBriefing(options: Options) {
           if (!item.success) return false;
           // Catch pasted correspondence in the supplied wake without reading or retaining another copy of a mailbox.
           if (evidence.matches(copy.headline, copy.body)) return false;
-          const data = { item: item.data, refIds, category, scope };
-          const stamps = stampsFor(view, settings, data, at.getTime());
+          const shown = refIds.some(id => snap.health.has(id))
+            ? { ...item.data, body: dated(item.data.body, at) } : item.data;
+          const data = { item: shown, refIds, category, scope };
+          const stamps = stampsFor(view, settings, data, at.getTime(), snap.health);
           if (!stamps || suppressed(state, { ...data, stamps }) ||
               entries.some(e => evidenceKey(e.stamps) === evidenceKey(stamps) || copyKey(e.item) === copyKey(data.item))) return false;
           entries.push({ ...data, stamps });
@@ -348,7 +441,11 @@ export function createHomeBriefing(options: Options) {
         if (!staged) return 'skipped';
         for (let attempt = 0; attempt < 4; attempt++) {
           if (publicationSignal.aborted) return 'skipped';
-          const latest = await boundedRead(publicationSignal, () => snapshot(publicationSignal)).catch(error => {
+          const latest = await boundedRead(publicationSignal, async () => {
+            const current = await snapshot(publicationSignal);
+            if (staged!.some(e => e.refIds.some(id => id.startsWith(homeHealthRefPrefix)))) await current?.loadHealth();
+            return current;
+          }).catch(error => {
             if (publicationSignal.aborted) return null;
             throw error;
           });
@@ -417,11 +514,15 @@ export function createHomeBriefing(options: Options) {
       : state.basis !== undefined && changed && atMs - previous.getTime() >= 15 * minute ? 'material'
       : undefined;
     if (!trigger) return { kind: 'skip', reason: 'idle' };
-    const { offered: candidates, pending } = candidatesOf(view, settings, atMs);
+    const health = await snap.loadHealth();
+    signal.throwIfAborted();
+    const { offered, pending } = candidatesOf(view, settings, atMs, health);
+    // Health goes last, so the size bound drops it before anything else about the day.
+    const candidates = [...offered, ...health.map(healthCandidate)];
     const requestedAt = manual ? state.requestedAt : 0;
+    // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
+    if (!offered.length && (!view.freshSources.length || pending)) return { kind: 'skip', reason: 'waiting_for_sources' };
     if (!candidates.length) {
-      // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
-      if (!view.freshSources.length || pending) return { kind: 'skip', reason: 'waiting_for_sources' };
       // Sources are fresh but offer nothing worth saying: publish that fact without a model call.
       const assessment = build(snap, view, '', '');
       assessment.stage({ items: [] });

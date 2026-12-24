@@ -366,6 +366,38 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
+  it('keeps only the closed goal and reason of a dropped Home goal, and no goal on other events', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const privateFields = {
+      reqId: '28d1efca-d8d7-4090-8822-9105c58652ad', route: '/private', value: 'private', err: new Error('private'),
+    };
+    for (const goal of ['nutrition', 'training', 'sleep']) {
+      for (const reason of ['failed', 'timeout']) {
+        logger.warn({ ...privateFields, goal, reason }, 'health.home_goal_unavailable');
+        expect(JSON.parse(records.at(-1)!)).toEqual({
+          level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'health.home_goal_unavailable', goal, reason,
+        });
+        expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({
+          message: 'health.home_goal_unavailable', properties: { service: 'jarvis-backend', goal, reason },
+        }));
+      }
+    }
+    logger.warn({ goal: 'private weight goal', reason: 'private timeout text' }, 'health.home_goal_unavailable');
+    logger.warn({ goal: ['sleep', 'private'], reason: { private: true } }, 'health.home_goal_unavailable');
+    for (const record of records.slice(-2)) {
+      expect(JSON.parse(record)).toEqual({
+        level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'health.home_goal_unavailable',
+      });
+    }
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+    for (const msg of ['daily.gym_log', 'request.failed', 'backend.event']) {
+      expect(safeHistoricalLogFields({ msg, goal: 'sleep' })).not.toHaveProperty('goal');
+    }
+  });
+
   it('exports only allowlisted fields for reminder planning logs', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -907,9 +939,12 @@ describe('structured log export', () => {
     ['voice.live_entry.typed_refused', { outcome: 'conflict', reason: 'conversation' }],
     ['voice.live_entry.typed_answer', { outcome: 'existing' }],
     ['voice.live_entry.device_stop', { outcome: 'recorded' }],
+    ['voice.live_entry.device_stop_not_sent', { failure: 'TypeError' }],
+    ['voice.live_entry.typed_picture', { outcome: 'image_accepted', captionMs: 420 }],
     ['voice.live_entry.typed_stop', { outcome: 'refused', why: 'unknown_turn' }],
     ['voice.live_entry.typed_handoff', { outcome: 'refused', reason: 'invalid_request', epoch: 2 }],
     ['voice.live_entry.typed_handoff', { outcome: 'not_delivered', why: 'session_changed', epoch: 1 }],
+    ['voice.live_entry.typed_delegation', { outcome: 'refused', epoch: 1 }],
     ['voice.live_entry.typed_speech', { outcome: 'no_model_speech_seen', why: 'dan_spoke_first', epoch: 1 }],
     ['voice.live_entry.proactive_context_unavailable', { failure: 'timeout' }],
     ['voice.live_entry.offer', { scope: 'windows', outcome: 'denied', reason: 'windows_context_unavailable' }],
@@ -925,6 +960,9 @@ describe('structured log export', () => {
     ['voice.live_entry.shared_view', { stage: 'call', epoch: 1, tool: 'watch_for_change', sharing: 'both', inputFragments: 2 }],
     ['voice.live_entry.shared_view', { stage: 'result', epoch: 1, tool: 'report_observation', source: 'camera', then: 'respond', watch: true, status: 'not_recorded', reason: 'not_sharing' }],
     ['voice.live_entry.shared_view', { stage: 'spoke', epoch: 1, after: 'report_observation', ms: 820 }],
+    ['voice.live_entry.shared_view', { stage: 'overlap', epoch: 1, sharing: 'screen', ranOnMs: 4_200, spokeMs: 900 }],
+    ['voice.live_entry.shared_view', { stage: 'delegation', epoch: 1, target: 'responses', sharing: 'camera', inputFragments: 1, offsetMs: 6_900, inputAudioMs: 7_000 }],
+    ['voice.live_entry.shared_view', { stage: 'late_input', epoch: 1, behindMs: 600 }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
     ['proactive.tibo_stream', { state: 'connected', gapMs: 18004 }],
     ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
@@ -1807,6 +1845,20 @@ describe('structured log export', () => {
     expect(JSON.parse(records[1]!)).not.toHaveProperty('reason');
     logger.info({ reason: 'billing' }, 'reflex.decision');
     expect(JSON.parse(records[2]!)).toHaveProperty('reason', 'billing');
+    const gates = {
+      reason: 'app_opens_selected', appIntent: '≥0.9', appIndependent: '0.8–0.9', appTogether: '0.5–0.8', appOnly: '<0.5',
+      appCount: 'missing', appsCounted: 2, appsNamed: 1, appsUnsure: 0, appsHeld: 1, appSteps: 2,
+    };
+    logger.info(gates, 'reflex.decision');
+    expect(JSON.parse(records[3]!)).toMatchObject(gates);
+    logger.info({ appTogether: 'band-secret', appCount: 0.93, appsNamed: 'name-secret', appsUnsure: 256 }, 'reflex.decision');
+    for (const field of ['appTogether', 'appCount', 'appsNamed', 'appsUnsure']) {
+      expect(JSON.parse(records[4]!)).not.toHaveProperty(field);
+    }
+    logger.info({ step: 2, state: 'blocked', ms: 12, app: 'app-secret' }, 'app.open_step');
+    expect(JSON.parse(records[5]!)).toMatchObject({ step: 2, state: 'blocked', ms: 12 });
+    logger.info({ step: 300, state: 'state-secret', ms: 600_001 }, 'app.open_step');
+    for (const field of ['step', 'state', 'ms']) expect(JSON.parse(records[6]!)).not.toHaveProperty(field);
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });
@@ -1834,6 +1886,26 @@ describe('structured log export', () => {
     expect(JSON.parse(records[1]!)).toMatchObject({ msg: 'pc_act.step' });
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
       message: 'pc_act.step', properties: { service: 'jarvis-backend', ...step },
+    }));
+    expect(records.join('')).not.toContain('secret');
+    expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
+  });
+  it('exports why a text was not written as codes and counts only', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const stop = {
+      reason: 'low_confidence', newDocument: true, quotedValues: 1, multiline: true,
+      action: 'type', confidence: 0.4, controls: 12,
+    };
+
+    logger.info({ ...stop, confidence: 0.4012, goal: 'goal-secret', text: 'typed-secret' }, 'pc_act.document_stop');
+    logger.info({ reason: 'reason-secret', action: 'action-secret', controls: 'count-secret' }, 'pc_act.document_stop');
+
+    expect(JSON.parse(records[0]!)).toMatchObject({ ...stop, msg: 'pc_act.document_stop' });
+    expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'pc_act.document_stop', properties: { service: 'jarvis-backend', ...stop },
     }));
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');

@@ -86,6 +86,22 @@ export function workoutRoutes(access: WorkoutEntriesAccess): FastifyPluginAsync 
       });
     });
 
+    // Manual links are retired (logs match Apple workouts by training day). These answers keep installed clients safe.
+    app.get('/health/workouts/:id/link-candidates', { onRequest: noQuery }, async (request, reply) => {
+      const id = (request.params as { id: string }).id;
+      if (!uuid.test(id)) return reply.code(400).send({ error: 'Invalid workout id' });
+      return { items: [] };
+    });
+
+    for (const method of ['PUT', 'DELETE'] as const) {
+      app.route({ method, url: '/health/workouts/:id/link', bodyLimit: 2048, onRequest: noQuery,
+        handler: async (request, reply) => {
+          const id = (request.params as { id: string }).id;
+          if (!uuid.test(id)) return reply.code(400).send({ error: 'Invalid workout id' });
+          return reply.code(410).send({ error: 'Muscle logs now match workouts by date automatically.' });
+        } });
+    }
+
     app.delete('/health/workouts/:id', { onRequest: noQuery }, async (request, reply) => {
       const id = (request.params as { id: string }).id;
       if (!uuid.test(id)) return reply.code(400).send({ error: 'Invalid workout id' });

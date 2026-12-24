@@ -140,9 +140,10 @@ const liveEntryEvents = new Set([
   'voice.live_entry.close_failed', 'voice.live_entry.conversation_end_failed', 'voice.live_entry.typed_saved',
   'voice.live_entry.typed_refused', 'voice.live_entry.typed_answer', 'voice.live_entry.device_stop',
   'voice.live_entry.typed_undispatched', 'voice.live_entry.typed_undispatched_failed', 'voice.live_entry.typed_stop',
-  'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech', 'voice.live_entry.proactive_context_unavailable',
+  'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech', 'voice.live_entry.typed_delegation', 'voice.live_entry.proactive_context_unavailable',
   'voice.live_entry.windows_context', 'voice.live_entry.home_briefing', 'voice.live_entry.answer_stored', 'voice.live_entry.speech_stored',
-  'voice.live_entry.shared_view',
+  'voice.live_entry.shared_view', 'voice.live_entry.device_stop_not_sent', 'voice.live_entry.typed_picture',
+  'voice.live_entry.typed_boundary',
 ]);
 
 const events = new Set([
@@ -158,8 +159,8 @@ const events = new Set([
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
-  'pc_act.step', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
-  'browser_do.fast_open', 'reflex.decision', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
+  'pc_act.step', 'pc_act.document_stop', 'browser_do.verification_failed', 'browser_do.opened_unverified', 'browser_do.open_receipt',
+  'browser_do.fast_open', 'reflex.decision', 'app.open_step', 'windows_browser.operation', 'ui_navigation.command', 'voice.windows_context',
   'voice.control_timing',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path', 'health.meal_estimate',
@@ -193,6 +194,7 @@ const events = new Set([
   'system.smoke_check',
   'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
   'budget_alert.checked',
+  'health.home_goal_unavailable',
   'proactive.events', 'proactive.events_disabled', 'proactive.event_model_failed', 'proactive.event_producer',
   'proactive.event_source', 'proactive.repository_events_closed', 'pi.priority',
   'phone.call_callback_processed', 'phone.incoming_call_rejected', 'phone.session_started',
@@ -215,6 +217,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
     'errorClass', 'surface', 'model', 'reasoningEffort', 'configuredModel', 'configuredEffort', 'costStatus', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
   ]);
+  if (input.msg === 'health.home_goal_unavailable') categories.add('goal');
   return Object.fromEntries(Object.entries(safeFields(input, true)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
     (typeof value === 'string' && categories.has(key))));
@@ -274,9 +277,10 @@ const reflexReasons = new Set([
   'low_confidence', 'confirmation_required', 'no_target', 'unsafe_target', 'unauthorized',
   'audit_unavailable', 'invalid_arguments', 'execution_failed', 'refused', 'error',
   'already_executed', 'shared_context_required', 'billing', 'auth', 'rate_limited', 'timeout',
-  'invalid_answer', 'network_error', 'partial_request',
+  'invalid_answer', 'network_error', 'partial_request', 'app_opens_selected',
   ...windowsCommandTerminalStatuses,
 ]);
+const appGateBands = new Set(['missing', '<0.5', '0.5–0.8', '0.8–0.9', '≥0.9']);
 const visualPathReasons = new Set([
   'image_attached', 'image_request_accepted', 'image_context_limit',
   'image_accepted', 'image_rejected', 'image_timeout', 'image_unavailable',
@@ -465,7 +469,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof value === 'string' && allowed.includes(value)) fields[key] = value;
     };
     const tools = ['ask_jarvis', 'watch_for_change', 'report_observation', 'other'];
-    pick('stage', ['share', 'delegation', 'call', 'result', 'spoke']);
+    pick('stage', ['share', 'delegation', 'call', 'result', 'spoke', 'overlap', 'late_input']);
     pick('source', ['camera', 'screen']);
     pick('state', ['started', 'stopped', 'revoked']);
     pick('target', ['client', 'responses']);
@@ -479,7 +483,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.watch === 'boolean') fields.watch = input.watch;
     if (Number.isSafeInteger(input.epoch) && Number(input.epoch) >= 1 && Number(input.epoch) <= 1_000) fields.epoch = input.epoch;
-    for (const key of ['inputFragments', 'sinceInputMs', 'ms'] as const) {
+    for (const key of ['inputFragments', 'sinceInputMs', 'ms', 'ranOnMs', 'spokeMs', 'offsetMs', 'inputAudioMs', 'behindMs'] as const) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 86_400_000) fields[key] = value;
     }
@@ -494,6 +498,9 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof value === 'string' && /^[a-z_]{1,40}$/u.test(value)) fields[key] = value;
     }
     if (Number.isSafeInteger(input.tokenMs) && Number(input.tokenMs) >= 0 && Number(input.tokenMs) <= 86_400_000) fields.tokenMs = input.tokenMs;
+    if (Number.isSafeInteger(input.lagMs) && Math.abs(Number(input.lagMs)) <= 86_400_000) fields.lagMs = input.lagMs;
+    if (typeof input.captionMs === 'number' && Number.isFinite(input.captionMs) &&
+        input.captionMs >= 0 && input.captionMs <= 600_000) fields.captionMs = input.captionMs;
     if (typeof input.failure === 'string' && /^[A-Za-z0-9_]{1,60}$/u.test(input.failure)) fields.failure = input.failure;
     if (Number.isSafeInteger(input.epoch) && Number(input.epoch) >= 1 && Number(input.epoch) <= 1_000) fields.epoch = input.epoch;
     // How a close went: the attempt number, the HTTP status Foundry refused an attach with, the sideband's WebSocket close code, the
@@ -829,6 +836,12 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) &&
         input.durationMs >= 0 && input.durationMs <= 180_000) fields.durationMs = input.durationMs;
+    return fields;
+  }
+  if (input.msg === 'health.home_goal_unavailable') {
+    const fields: Record<string, unknown> = {};
+    if (input.goal === 'nutrition' || input.goal === 'training' || input.goal === 'sleep') fields.goal = input.goal;
+    if (input.reason === 'failed' || input.reason === 'timeout') fields.reason = input.reason;
     return fields;
   }
   if (input.msg === 'daily.gym_log') {
@@ -1274,6 +1287,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       const value = input[key];
       if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600_000) fields[key] = value;
     }
+    for (const key of ['appIntent', 'appIndependent', 'appTogether', 'appOnly', 'appCount', 'appLiteral']) {
+      if (appGateBands.has(String(input[key]))) fields[key] = input[key];
+    }
+    for (const key of ['appsCounted', 'appsNamed', 'appsUnsure', 'appsHeld', 'appSteps']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 255) fields[key] = value;
+    }
     if (typeof input.tool === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(input.tool)) fields.tool = input.tool;
     if (typeof input.reason === 'string' &&
         (reflexReasons.has(input.reason) || /^http_[1-5]\d{2}$/u.test(input.reason))) {
@@ -1284,6 +1304,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.latencyMs === 'number' && Number.isFinite(input.latencyMs) &&
         input.latencyMs >= 0 && input.latencyMs <= 600_000) fields.latencyMs = input.latencyMs;
+  }
+  if (input.msg === 'app.open_step') {
+    if (typeof input.step === 'number' && Number.isInteger(input.step) && input.step >= 1 && input.step <= 255) {
+      fields.step = input.step;
+    }
+    if (['dispatched', 'opened', 'refused', 'unknown', 'blocked'].includes(String(input.state))) fields.state = input.state;
+    if (typeof input.ms === 'number' && Number.isFinite(input.ms) && input.ms >= 0 && input.ms <= 600_000) fields.ms = input.ms;
   }
   for (const key of ['statusCode', 'responseTime', 'port']) {
     if (typeof input[key] === 'number' && Number.isFinite(input[key])) fields[key] = input[key];
@@ -1392,6 +1419,24 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+  }
+  if (input.msg === 'pc_act.document_stop') {
+    if (['cancelled', 'write_unconfirmed', 'window_changed', 'pc_refused', 'before_decision', 'decision_unavailable',
+      'low_confidence', 'declined', 'done_without_input', 'no_control', 'decision_rejected']
+      .includes(String(input.reason))) fields.reason = input.reason;
+    if (['click', 'type', 'type_focused', 'keys', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
+      .includes(String(input.action))) fields.action = input.action;
+    if (typeof input.confidence === 'number' && input.confidence >= 0 && input.confidence <= 1) {
+      fields.confidence = Math.round(input.confidence * 100) / 100;
+    }
+    for (const [key, max] of [['controls', 200], ['quotedValues', 8]] as const) {
+      if (Number.isSafeInteger(input[key]) && Number(input[key]) >= 0 && Number(input[key]) <= max) {
+        fields[key] = input[key];
+      }
+    }
+    for (const key of ['newDocument', 'multiline']) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
   }
   if (input.msg === 'browser_do.opened_unverified' || input.msg === 'browser_do.open_receipt') {
     if (input.msg === 'browser_do.opened_unverified' &&

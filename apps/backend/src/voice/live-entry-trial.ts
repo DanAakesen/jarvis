@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
 import { voiceLiveReasoningEffortOptions, voiceLiveVerbosityOptions } from '@jarvis/contracts';
+import { scrollMotionAtCue } from '../core/reflex.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
+import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, systemLiveClock, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveSpeechCues } from './live-motion-cues.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenHistory, type LiveSpeech } from './live-spoken-replies.js';
@@ -45,18 +49,21 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *  - A correction of a running Live lookup: Live joins are off, so none reaches `PiVoiceTurns.correct`, and the Live turn carries no
  *    Live grant identity (`PiVoiceTurn.live`) either. A correction that is ever wired must compute its origin with the executor's own
  *    `voiceTurnOrigin` plus that identity, never a second rule; until then Dan's words are kept for him.
- *  - `control_windows` and `navigate_jarvis_ui`: the session offers `ask_jarvis` and the two shared-view tools (`live-shared-view.ts`:
- *    `watch_for_change`, `report_observation`), as `buildRealtimeTools({})` does without its
- *    Windows and navigation flags. The Live wire has no frame that carries a UI-navigation session, a screen capture or iPhone
+ *  - `navigate_jarvis_ui`: the session offers `ask_jarvis`, the two shared-view tools (`live-shared-view.ts`: `watch_for_change`,
+ *    `report_observation`) and, only for a call whose first offer named a verified Windows origin, `control_windows`, built by the same
+ *    `buildRealtimeTools`/`buildRealtimeInstructions` flags Realtime uses (`control_windows` also covers Jarvis's own screens). The Live
+ *    wire has no frame that carries a UI-navigation session, a screen capture or iPhone
  *    vision to the backend (the camera and screen share is WebRTC video sent to Foundry, which the documented contract describes
  *    only as audio input, so what the model perceives is unproven), so those inputs are no-ops
  *    here. The iPhone's origin needs no frame: the executor derives it on the server (`phoneVoiceOrigin`).
- *  - A Windows origin on a TYPED request, and a Mail selection on any request: a typed lookup has no `delegationId`, so the Windows app
- *    treats it as never device motion and cannot confirm a stamp on it, and a selection needs a revisioned update frame that does not
- *    exist yet. Both stay absent; a request that needs them is marked unbound, never guessed.
+ *    The one exception is a typed Send that names the picture Dan's client uploaded at that moment (`input_text.visual`,
+ *    `live-typed-visual.ts`): it is captioned once, for that message only, when the host has `vision`. Speech still gets no picture.
+ *  - A Mail selection on any request: it needs a revisioned update frame that does not exist yet. It stays absent; a request that
+ *    needs it is marked unbound, never guessed.
  *
  * What IS carried from the first offer: a Windows origin on a SPOKEN request is the one the offer named and the host verified
- * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A call whose offer named none gets
+ * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A TYPED request gets the same
+ * origin from the host (`createLiveTypedWorkspace`), with the `liveWork` name `typed_<messageId>`. A call whose offer named none gets
  * none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of the ask answer as on any call; a request to act
  * on a Windows tab or screen does not). The Home card the offer named (`homeBriefingRef`, either scope) is read again by the first ask
  * that reaches dispatch and goes to PI as that turn's selection, exactly as Chat's and Realtime's does (see `bindLiveWork`). No
@@ -113,6 +120,8 @@ export interface LiveTrialSettings {
 export interface LiveTrialModuleOptions {
   readonly trial: LiveTrialSettings;
   readonly ports: LiveFoundryTrialPorts;
+  /** The app's `/screen/frames` captioner, so a typed Send can name what it shows. Absent: typed input stays words only. */
+  readonly vision?: VoiceFrameCaptioner;
   readonly clock?: LiveClock;
   readonly bounds?: LiveBounds;
 }
@@ -201,7 +210,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     log: turn => { app.log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn'); },
   });
   // The same two notes the Realtime relay gives its PI turns, from the same owner (`voice-context.ts`). Only verified material goes in.
-  const history = createVoiceHistory();
+  // Stored order: two asks can reach PI in another order than Dan spoke them.
+  const history = createVoiceHistory({ storedOrder: true });
   const proactiveContext = createProactiveContextRead({
     reader: () => app.proactiveConversationContext,
     ownerId: context.ownerObjectId,
@@ -303,6 +313,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       // The result goes back under the provider's own identity.
       return rekeyed && settlement.kind === 'output' ? { ...settlement, identity: voiceToolIdentity(asked) } : settlement;
     },
+    arrive: run => askExecutor.arrive?.(run),
   };
   // Dan's words are read per provider session: each counts its timeline from zero and names its own delegations.
   const transcripts = new Map<number, LiveSpokenWords>();
@@ -310,6 +321,16 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     let words = transcripts.get(epoch);
     if (!words) transcripts.set(epoch, words = createLiveSpokenWords());
     return words;
+  };
+  const makeCues = (epoch: number) => createLiveSpeechCues(wordsIn(epoch), () => {
+    const origin = context.windowsOrigin?.();
+    return { origin, motion: origin ? scrollMotionAtCue(request, origin) : undefined };
+  });
+  const cues = new Map<number, ReturnType<typeof makeCues>>();
+  const cuesIn = (epoch: number) => {
+    let current = cues.get(epoch);
+    if (!current) cues.set(epoch, current = makeCues(epoch));
+    return current;
   };
   // Messages, Dan's and Jarvis's, are written one after another and never on the audio path: the model gets a result as soon as the
   // executor settles. A delegated request the call has not stored yet waits for them, so History keeps the order of the call.
@@ -426,13 +447,14 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     const view = context.acceptRequest();
     // When History already takes these words in a message of Dan's, that message is the request: never a second copy.
     const span = wordsIn(epoch).window(delegationId);
-    const claimed = span && replies.claim(epoch, span.from, span.at);
+    const claimed = span && replies.claim(epoch, span.from, span.until);
     const pending = (async (): Promise<SpokenRequest> => {
       const held = await claimed?.stored;
       if (claimed && held !== undefined) {
         context.signal.throwIfAborted();
         context.anchorRequest(held, view);
-        savedWords.set(held, claimed.text);
+        // Saved apart before the sentence was whole, the message holds only a part of the request: quote the request.
+        savedWords.set(held, claimed.text.includes(text) ? claimed.text : text);
         return { text, messageId: held };
       }
       await writes;
@@ -474,31 +496,47 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       if (tool !== VOICE_TOOL_ASK_JARVIS) return;
       piTurns.cancel(identity.delegationId === undefined ? identity.callId : liveTurnId(epoch, identity.delegationId));
     },
-    observeProvider: (event, epoch) => { wordsIn(epoch).observe(event); replies.observe(event, epoch); diagnostics.provider(event); },
+    observeProvider: (event, epoch) => { wordsIn(epoch).observe(event); cuesIn(epoch).observe(event); replies.observe(event, epoch); diagnostics.provider(event, epoch); },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
+    typedMessageSent: epoch => {
+      const sent = wordsIn(epoch).typedMessageSent();
+      const lag = sent.audioLagMs;
+      app.log.info({ outcome: lag === undefined ? 'no_audio' : 'audio', epoch, ...(lag === undefined ? {} : { lagMs: lag }) }, 'voice.live_entry.typed_boundary');
+      return sent;
+    },
+    typedAnswerHandedOff: (epoch, eventId) => { wordsIn(epoch).typedAnswerHandedOff(eventId); },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;
       const turnId = liveTurnId(call.epoch, delegationId);
       turnEpochs.set(turnId, call.epoch);
+      if (wordsIn(call.epoch).onlyTypedAnswer(delegationId)) {
+        app.log.info({ outcome: 'refused', epoch: call.epoch }, 'voice.live_entry.typed_delegation');
+        return { kind: 'typed_answer' };
+      }
       const stored = spoken.get(turnId);
       let words: SpokenRequest;
       if (stored) words = await stored;
       else {
-        const heard = wordsIn(call.epoch).read(delegationId);
+        const heard = wordsIn(call.epoch).read(delegationId, call.tool === VOICE_TOOL_ASK_JARVIS);
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
+        if (heard.status === 'taken') return { kind: 'taken', by: heard.by };
         words = await storeSpoken(call.epoch, delegationId, heard.text);
       }
-      // The origin is the one the host verified at the first offer (`windowsOrigin` getter), re-read per request so a revoked tab grant
-      // is gone; none when the offer named none, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
-      const windowsOrigin = context.windowsOrigin?.();
+      // Where Dan was as his words arrived, as the host verified it (`windowsOrigin` getter; a revoked tab grant is gone); none when it
+      // could not be verified, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
+      const cue = cuesIn(call.epoch).at(delegationId);
+      const windowsOrigin = cue ? cue.origin && context.windowsOrigin?.(cue.origin) : context.windowsOrigin?.();
+      const expectedMotion = windowsOrigin ? cue?.motion : undefined;
       return {
         kind: 'final',
         words: {
           turnId, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
+          wholeWords: () => wordsIn(call.epoch).readOn(delegationId),
           ...(windowsOrigin ? { windowsOrigin } : {}),
+          ...(expectedMotion !== undefined ? { expectedMotion } : {}),
         },
       };
     },
@@ -515,9 +553,16 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         app.log.warn({ failure: 'pi_unavailable' }, 'voice.live_entry.failed');
         return;
       }
-      const instructions = buildRealtimeInstructions({ language: 'en' });
-      const tools = [...(buildRealtimeTools({}) as unknown as readonly LiveTrialFunctionTool[]), ...LIVE_SHARED_VIEW_TOOLS];
-      const configFor = (text: string, live: VoiceLiveOverrides = {}) => createLiveTrialSessionConfig({
+      // The same Voice instructions and tools Realtime builds: `control_windows` only for a call whose first offer named a verified Windows
+      // origin, and the model is told either way what this surface can control.
+      const work = (windows: boolean, pcAppsAvailable = false) => ({
+        instructions: buildRealtimeInstructions({ language: 'en', windowsControlAvailable: windows, pcAppsAvailable }),
+        tools: [...(buildRealtimeTools({ windowsControlAvailable: windows, pcAppsAvailable }) as unknown as readonly LiveTrialFunctionTool[]), ...LIVE_SHARED_VIEW_TOOLS],
+      });
+      const withoutWindows = work(false);
+      const withWindows = work(true);
+      const withPcApps = work(true, true);
+      const configFor = ({ tools }: ReturnType<typeof work>, text: string, live: VoiceLiveOverrides = {}) => createLiveTrialSessionConfig({
         liveDeployment: options.trial.deployment,
         instructions: text,
         ...(live.voice === undefined ? {} : { voice: live.voice }),
@@ -530,10 +575,10 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         },
       });
       // Built once here as well, so a wrong deployment name or tool still fails at start-up, as it did before the body was read per call.
-      configFor(instructions);
+      for (const variant of [withoutWindows, withWindows, withPcApps]) configFor(variant, variant.instructions);
       // One session body per call, read when Dan's first offer arrives, so an edit to his shared-view Instructions applies to the next call. A blank
       // one (he removed it) drops only the text: the two tools stay, because a share can still be reported on and a watch still registered.
-      const sessionBody = async () => {
+      const sessionBody = async (_grant: unknown, call: { readonly windows: boolean; readonly origin?: WindowsTurnOrigin }) => {
         let shared: string = defaultSettings.voice.sharedViewInstruction;
         if (app.settingsStore) {
           try { shared = (await readSettings(app.settingsStore)).voice.sharedViewInstruction; } catch {
@@ -541,7 +586,9 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
           }
         }
         const live = await readLivePreferences(app);
-        return configFor(shared.trim().length > 0 ? `${instructions}\n\n${shared.trim()}` : instructions, live)();
+        const pcApps = call.origin !== undefined && app.workspaceCommands.desktopPc.opensAppsFor(call.origin);
+        const variant = !call.windows ? withoutWindows : pcApps ? withPcApps : withWindows;
+        return configFor(variant, shared.trim().length > 0 ? `${variant.instructions}\n\n${shared.trim()}` : variant.instructions, live)();
       };
       const entry = createLiveEntryModule({
         enabled: true,
@@ -549,6 +596,7 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         sessionConfig: sessionBody,
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.bounds ? { bounds: options.bounds } : {}),
+        ...(options.vision ? { vision: options.vision } : {}),
         bind: context => bindLiveWork(app, context, { deployment: options.trial.deployment, clock: options.clock ?? systemLiveClock }),
         // The database-backed usage store records each call's provider-reported seconds and closure (migration 0158); absent without a database.
         ...(app.usageStore ? { usage: app.usageStore } : {}),

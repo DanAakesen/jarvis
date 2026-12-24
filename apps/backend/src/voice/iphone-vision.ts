@@ -1,5 +1,5 @@
 import type { VisualContext } from '../core/visual-context.js';
-import type { FrameStore } from '../vision/frame-store.js';
+import type { FrameShare, FrameStore } from '../vision/frame-store.js';
 import { ScreenVisionError, type ScreenVisionService } from '../vision/screen.js';
 
 const MAX_CAPTURED_AT_SKEW_MS = 60_000;
@@ -10,7 +10,7 @@ const CAPTURE_TIMEOUT_MS = 14_000;
 const MAX_BUFFERED_TURN_FRAMES = 4;
 const MAX_UNAVAILABLE_TURNS = 8;
 const VALID_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
-const UNAVAILABLE_DESCRIPTION = 'Shared frame unavailable for this request.';
+export const UNAVAILABLE_DESCRIPTION = 'Shared frame unavailable for this request.';
 
 export type VoiceVisualReason =
   | 'image_accepted'
@@ -32,6 +32,8 @@ export interface VoiceFrameCaptioner {
     readonly messageId?: string;
     readonly question?: string;
     readonly capturedAt?: Date;
+    // Live typed: the frame must be of this share generation and `capturedAt` the time stored at upload, which is what is used.
+    readonly shareId?: string;
     readonly signal: AbortSignal;
   }): Promise<{ readonly description: string; readonly capturedAt: string; readonly captionMs: number }>;
   discardFrame?(input: {
@@ -40,10 +42,16 @@ export interface VoiceFrameCaptioner {
     readonly frameId: string;
     readonly turnId?: string;
   }): void;
+  /** Opens a share generation that Live uploads bind to. Without it typed Send takes no picture. */
+  openShare?(input: Parameters<FrameStore['openShare']>[0]): FrameShare;
+  /** A frame kept from a lost call, and Dan's Stop or End of it: see `FrameStore`. */
+  lostShare?: FrameStore['lostShare'];
+  forgetLost?: FrameStore['forgetLost'];
 }
 
 export function createVoiceFrameCaptioner(dependencies: {
-  readonly frameStore: Pick<FrameStore, 'bind' | 'consume' | 'discard'>;
+  readonly frameStore: Pick<FrameStore, 'bind' | 'consume' | 'discard'> &
+    Partial<Pick<FrameStore, 'metadata' | 'openShare' | 'lostShare' | 'forgetLost'>>;
   readonly screenVision: Pick<ScreenVisionService, 'caption'>;
   readonly readVisionSettings: () => Promise<{
     readonly model: string;
@@ -51,7 +59,13 @@ export function createVoiceFrameCaptioner(dependencies: {
     readonly limitUsd: number;
   }>;
 }): VoiceFrameCaptioner {
+  const openShare = dependencies.frameStore.openShare?.bind(dependencies.frameStore);
+  const lostShare = dependencies.frameStore.lostShare?.bind(dependencies.frameStore);
+  const forgetLost = dependencies.frameStore.forgetLost?.bind(dependencies.frameStore);
   return {
+    ...(openShare ? { openShare } : {}),
+    ...(lostShare ? { lostShare } : {}),
+    ...(forgetLost ? { forgetLost } : {}),
     async captionFrame(input) {
       const identity = {
         ownerObjectId: input.ownerObjectId,
@@ -61,6 +75,15 @@ export function createVoiceFrameCaptioner(dependencies: {
       };
       if (!dependencies.frameStore.bind(input.frameId, identity)) {
         throw new ScreenVisionError(404, 'Frame unavailable');
+      }
+      let capturedAt = input.capturedAt;
+      if (input.shareId !== undefined) {
+        const stored = dependencies.frameStore.metadata?.(input.frameId, identity);
+        if (stored?.shareId !== input.shareId || stored.capturedAt === undefined ||
+            (capturedAt !== undefined && capturedAt.getTime() !== stored.capturedAt)) {
+          throw new ScreenVisionError(404, 'Frame unavailable');
+        }
+        capturedAt = new Date(stored.capturedAt);
       }
       const image = dependencies.frameStore.consume(input.frameId, identity);
       if (!image) throw new ScreenVisionError(404, 'Frame unavailable');
@@ -75,7 +98,7 @@ export function createVoiceFrameCaptioner(dependencies: {
           signal: input.signal,
           ...(input.question === undefined ? {} : { question: input.question }),
           ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
-          ...(input.capturedAt === undefined ? {} : { capturedAt: input.capturedAt }),
+          ...(capturedAt === undefined ? {} : { capturedAt }),
         });
         return { description: result.description, capturedAt: result.capturedAt, captionMs: result.captionMs };
       } finally {

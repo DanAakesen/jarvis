@@ -15,10 +15,30 @@ interface StoredFrame extends FrameIdentity {
   resolved?: boolean;
   readonly capturedAt?: number;
   readonly question?: string;
+  readonly shareId?: string;
+  /** Set when the call it was shared on was lost rather than stopped. */
+  lostSource?: 'camera' | 'screen';
+}
+
+/** One generation of a Live share: a stop, switch, revoke, reconnect or the end of the call ends it, and a restart is a new one. */
+export interface FrameShare {
+  readonly shareId: string;
+  readonly ownerObjectId: string;
+  readonly sessionId: string;
+  readonly grantId: string;
+  readonly epoch: number;
+  readonly source: 'camera' | 'screen';
+  /** Aborted the moment this generation ends. */
+  readonly signal: AbortSignal;
+  /** Aborts the signal and zeroes every frame uploaded for this generation. */
+  end(): void;
+  /** The call was lost, not stopped by Dan: the generation ends, but what was already uploaded stays until it expires. */
+  lose(): void;
 }
 
 export class FrameStore {
   private readonly frames = new Map<string, StoredFrame>();
+  private readonly shares = new Map<string, FrameShare>();
   private closed = false;
   private pending = 0;
 
@@ -33,8 +53,36 @@ export class FrameStore {
     }
   }
 
-  async put(input: FrameIdentity & { readonly image: Buffer; readonly capturedAt?: number; readonly question?: string }): Promise<string> {
+  openShare(input: Omit<FrameShare, 'shareId' | 'signal' | 'end' | 'lose'>): FrameShare {
+    const controller = new AbortController();
+    const shareId = randomBytes(18).toString('base64url');
+    const close = () => {
+      this.shares.delete(shareId);
+      controller.abort();
+    };
+    const share: FrameShare = { ...input, shareId, signal: controller.signal, end: () => {
+      close();
+      for (const [id, frame] of this.frames) if (frame.shareId === shareId) this.remove(id);
+    }, lose: () => {
+      close();
+      for (const frame of this.frames.values()) if (frame.shareId === shareId) frame.lostSource = input.source;
+    } };
+    if (this.closed) controller.abort();
+    else this.shares.set(shareId, share);
+    return share;
+  }
+
+  /** The running generation named by a client, only for the owner and conversation it was opened for. */
+  share(shareId: string, identity: Pick<FrameIdentity, 'ownerObjectId' | 'sessionId'>): FrameShare | undefined {
+    const share = this.shares.get(shareId);
+    return share && share.ownerObjectId.toLowerCase() === identity.ownerObjectId.toLowerCase() &&
+      share.sessionId === identity.sessionId ? share : undefined;
+  }
+
+  async put(input: FrameIdentity & { readonly image: Buffer; readonly capturedAt?: number; readonly question?: string;
+    readonly share?: FrameShare }): Promise<string> {
     if (this.closed) throw new Error('Private frame store closed');
+    if (input.share?.signal.aborted) throw new Error('Private frame share ended');
     if (this.pending >= 8) throw new Error('Private frame preprocessing busy');
     this.pending++;
     let image: Buffer;
@@ -46,6 +94,10 @@ export class FrameStore {
     if (this.closed) {
       image.fill(0);
       throw new Error('Private frame store closed');
+    }
+    if (input.share?.signal.aborted) {
+      image.fill(0);
+      throw new Error('Private frame share ended');
     }
     if (image.length > 1_000_000) {
       image.fill(0);
@@ -69,6 +121,7 @@ export class FrameStore {
       ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
       ...(input.capturedAt === undefined ? {} : { capturedAt: input.capturedAt }),
       ...(input.question === undefined ? {} : { question: input.question }),
+      ...(input.share === undefined ? {} : { shareId: input.share.shareId }),
       image, expiresAt, timer });
     return frameId;
   }
@@ -96,13 +149,29 @@ export class FrameStore {
   }
 
   metadata(frameId: string, identity: FrameIdentity & { readonly messageId: string }):
-    { readonly capturedAt?: number; readonly question?: string } | undefined {
+    { readonly capturedAt?: number; readonly question?: string; readonly shareId?: string } | undefined {
     const frame = this.authorized(frameId, identity);
     if (!frame || frame.messageId !== identity.messageId) return undefined;
     return {
       ...(frame.capturedAt === undefined ? {} : { capturedAt: frame.capturedAt }),
       ...(frame.question === undefined ? {} : { question: frame.question }),
+      ...(frame.shareId === undefined ? {} : { shareId: frame.shareId }),
     };
+  }
+
+  /** The ended generation of a frame kept from a lost call, only for its own owner, conversation, turn and source. */
+  lostShare(frameId: string, identity: FrameIdentity, source: 'camera' | 'screen'): string | undefined {
+    const frame = this.authorized(frameId, identity);
+    return frame?.lostSource === source ? frame.shareId : undefined;
+  }
+
+  /** Dan's Stop or End: nothing kept from an earlier lost call of this conversation survives it. */
+  forgetLost(identity: Pick<FrameIdentity, 'ownerObjectId' | 'sessionId'>, source?: 'camera' | 'screen'): void {
+    for (const [id, frame] of this.frames) {
+      if (frame.lostSource !== undefined && (source === undefined || frame.lostSource === source) &&
+          frame.ownerObjectId.toLowerCase() === identity.ownerObjectId.toLowerCase() &&
+          frame.sessionId === identity.sessionId) this.remove(id);
+    }
   }
 
   discard(frameId: string, identity: FrameIdentity): boolean {
@@ -112,11 +181,13 @@ export class FrameStore {
   }
 
   forgetSession(sessionId: string): void {
+    for (const share of this.shares.values()) if (share.sessionId === sessionId) share.end();
     for (const [id, frame] of this.frames) if (frame.sessionId === sessionId) this.remove(id);
   }
 
   close(): void {
     this.closed = true;
+    for (const share of this.shares.values()) share.end();
     for (const id of this.frames.keys()) this.remove(id);
   }
 
