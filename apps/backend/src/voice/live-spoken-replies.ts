@@ -19,8 +19,8 @@
  * gives back the message that holds those fragments, even when it was saved before the tool call came and holds more than them, so
  * the request is in History once. It goes by place on the timeline, never by text: the same words said twice stay two messages. A
  * message is one request's only. A word he adds after a handoff is its own message, whether or not the request was saved yet. Where
- * the request's words begin never cuts his message by itself: G1 may start them where Jarvis's speech ended, and speech over him
- * must not split his sentence in History.
+ * the request's words begin cuts his open message only between two sentences (the transcriber ended one and began the next): G1 may
+ * start them where Jarvis's speech ended, and speech over him must not split his sentence in History.
  *
  * Nothing links speech to a PI answer, so a message counts as that answer said aloud only when all of it repeats the answer word for
  * word, from three words on, or as the next words of a reading already under way. It may instead be the reply to something Dan has
@@ -43,6 +43,10 @@ const REPEAT_WORDS = 3;
 const DAN_FRAGMENTS_KEPT = 32;
 const JARVIS_FRAGMENTS_KEPT = 256;
 const HEARD_KEPT = 8;
+
+// The transcriber's own marks of where one sentence of Dan's ends and another begins.
+const ENDS_SENTENCE = /[.!?…]["'”’»)\]]*\s*$/u;
+const BEGINS_SENTENCE = /^[\s"'“‘«(-]*\p{Lu}/u;
 
 // Lower case words between single spaces, with a space at each end so a match starts and ends on a whole word.
 const wordsOf = (text: string) => ` ${text.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
@@ -280,6 +284,10 @@ export function createLiveSpokenReplies(options: {
       // Speech Dan has spoken after is over, also when its transcript came only after those words.
       const speaking = open;
       if (speaking && dan.some(fragment => fragment.start >= speaking.end)) close();
+      // This request's handoff can overtake the one before it, leaving only `from` to part their words.
+      const words = dan.filter(fragment => fragment.text.trim()).sort((left, right) => left.start - right.start);
+      const next = words.findIndex(fragment => fragment.start >= from);
+      if (next > 0 && ENDS_SENTENCE.test(words[next - 1]!.text) && BEGINS_SENTENCE.test(words[next]!.text)) closeDan(from);
       closeDan(at);
       const request = [...heard].reverse().find(message => !message.claimed && message.said.some(word => word.start >= from && word.start < at));
       if (request) request.claimed = true;

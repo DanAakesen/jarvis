@@ -6872,6 +6872,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     ['Jarvis is saved before either request is transcribed', 'greeting reply quiet calendar mail H2 T2 H1 T1'],
     ['everything comes in timeline order', 'calendar H1 greeting mail H2 reply T1 T2'],
     ['Jarvis replies over the end of his words', 'calendar mail H2 greeting earlyReply T2 H1 T1'],
+    ['Jarvis talks over the first request and its handoff comes after the mail lookup', 'calendar mail H2 talkOver reply T2 H1 T1'],
   ])('saves and quotes each request once when %s', async (_name, order) => {
     const { service, store, provider, device, sessionId, clock } = await startTrialCall();
     const live = speaker(service, sessionId);
@@ -6883,6 +6884,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       greeting: () => live.jarvis('How can I help?', 2_200),
       reply: () => live.jarvis('Sure.', 4_900),
       earlyReply: () => live.jarvis('Sure.', 4_500),
+      talkOver: () => live.jarvis('How can I help?', 1_200),
       H1: () => live.handoff(1, 1_900),
       H2: () => live.handoff(2, 4_850),
     };
