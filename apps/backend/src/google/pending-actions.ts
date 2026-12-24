@@ -33,6 +33,10 @@ const batchChangedNothing = (result: unknown): boolean => {
 
 export type GoogleActionScope = 'calendar' | 'mail';
 
+// The general reading takes "send it" as agreement. Sending is another action, so such words never approve a delete.
+const sendWording = /send|forward|(?<!\p{L})(?:re)?sent(?!\p{L})/iu;
+export const asksToSend = (text: string): boolean => sendWording.test(text.normalize('NFC'));
+
 /** What one of Dan's messages may authorise. Deleting a draft is its own kind, apart from other mail writes. */
 export type GoogleAuthority = GoogleActionScope | 'mail-delete';
 
@@ -63,6 +67,12 @@ interface PendingAction {
   readonly confirmation: Confirmation;
   notificationReady?: Promise<void>;
 }
+
+/** A guarded (delete) action settles send wording itself, before the fixed phrases or the model see it. */
+const readingFor = (action: { readonly guardedReply?: true }, decide: ApprovalDecider): ApprovalDecider =>
+  action.guardedReply
+    ? async (question, signal) => asksToSend(question.reply) ? 'neither' : decide(question, signal)
+    : decide;
 
 /** Throws a refusal when an agreeing reply is not proof enough for a guarded action. */
 export type ReplyGate = (
@@ -235,7 +245,7 @@ export class PendingGoogleActions {
   ): Promise<ApprovalVerdict | undefined> {
     const eligible = this.eligible(scope, code, message);
     if (!eligible) return undefined;
-    return eligible.action.confirmation.decision(eligible.message, decide, signal);
+    return eligible.action.confirmation.decision(eligible.message, readingFor(eligible.action, decide), signal);
   }
 
   async confirm(
@@ -249,7 +259,7 @@ export class PendingGoogleActions {
     const eligible = this.eligible(scope, code, message);
     if (!eligible) throw new ToolRefusal(approvalNotPending);
     const { action } = eligible;
-    const verdict = await action.confirmation.decision(eligible.message, decide, signal);
+    const verdict = await action.confirmation.decision(eligible.message, readingFor(action, decide), signal);
     if (verdict === 'approve' && action.guardedReply) {
       if (!gate) throw new ToolRefusal(approvalNotPending);
       await gate(action, eligible.message);

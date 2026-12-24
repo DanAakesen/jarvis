@@ -66,7 +66,7 @@ import {
   type MirrorEmails,
 } from './calendar-mirror.js';
 import { alignRecurrenceKind, calendarIdPattern, eventsPath } from './calendar-series.js';
-import { PendingGoogleActions, type GoogleActionScope, type ReplyGate } from './pending-actions.js';
+import { asksToSend, PendingGoogleActions, type GoogleActionScope, type ReplyGate } from './pending-actions.js';
 import { approvalNotPending, classifyApprovalReply } from '../core/approval.js';
 import { approvalDeciderFor, approvalInterpretationFor } from '../core/approval-interpreter.js';
 import { detectLanguage } from '../proactive/language.js';
@@ -1082,7 +1082,8 @@ async function claimForMail(request: FastifyRequest, pending: PendingGoogleActio
   const message = await currentDanMessage(request);
   const previous = await previousMessageId(request, message.sessionId!, message.id);
   const asked = previous === undefined ? undefined : pending.questionShownIn(previous);
-  if (asked) {
+  // A request to send is Dan's own mail request, not an answer to the delete question.
+  if (asked && !asksToSend(message.text)) {
     // The same question the confirmation puts to the interpreter, so both share one judgment of this reply.
     const { verdict, path } = await approvalInterpretationFor(request)({
       reply: message.text, summary: asked.summary, family: asked.scope,

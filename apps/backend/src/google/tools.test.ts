@@ -1771,6 +1771,31 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
       expect(draftDeletes()).toEqual([]);
     });
 
+    it.each(['send it', 'send den', 'Yes, send it', 'Ja, send den', 'ok send it', 'send it please', 'send den nu',
+      'yes, send', 'videresend den', 'forward it'])('"%s" deletes neither an event nor a draft, and still sends mail', async (words) => {
+      const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 1 }));
+      const interpreter = createApprovalInterpreter({ model });
+      for (const send of ['none', 'before', 'after'] as const) {
+        const calendar = chat({}, interpreter);
+        const { code } = await calendar.ask();
+        const note = await asked({}, interpreter);
+        for (const [thread, confirm] of [
+          [calendar, (message: ReturnType<typeof calendar.add>) => calendar.confirm(code, message)],
+          [note, note.approve],
+        ] as const) {
+          const reply = thread.add('dan', words);
+          if (send === 'before') expect(await thread.call('mail_send', sendNote, reply)).toMatchObject({ status: 'completed' });
+          expect(await confirm(reply)).toHaveProperty('refused');
+          if (send === 'after') expect(await thread.call('mail_send', sendNote, reply)).toMatchObject({ status: 'completed' });
+          expect(thread.mailWrites().map((item) => item.method)).toEqual(send === 'none' ? [] : ['POST']);
+          expect(thread.pendingActions.pendingBrowserConfirmations()).toHaveLength(1);
+        }
+        expect(calendar.deletes()).toEqual([]);
+        expect(note.draftDeletes()).toEqual([]);
+      }
+      expect(model).not.toHaveBeenCalled();
+    });
+
     it('a longer yes to the draft question deletes and cannot also send mail, in either order', async () => {
       for (const sendFirst of [true, false]) {
         const { add, call, approve, mailWrites, draftDeletes } = await asked({}, judged().interpreter);
