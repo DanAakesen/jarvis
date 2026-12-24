@@ -9636,6 +9636,18 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     ['old command, Don’t | stop', undefined, [['Delete the file.', 1_000], [' Don’t', 2_000]], [[' stop', 2_600]], 'Don’t stop'],
     ['a negation that ended its own sentence', undefined, [['I don’t know.', 1_000]], [[' Stop.', 2_000]], 'Stop.'],
     ['Don’t | Delete it, written as a new sentence', undefined, [['Don’t', 1_000]], [[' Delete it', 1_600]], 'Don’t Delete it'],
+    ['I don’t want you to | Delete it', undefined, [['I don’t want you to', 1_000]], [[' Delete it', 1_600]], 'I don’t want you to Delete it'],
+    ['Lad vær med at | Stop', undefined, [['Lad vær med at', 1_000]], [[' Stop', 1_600]], 'Lad vær med at Stop'],
+    ['a finished question that ends in not', undefined, [['Delete the file, why not?', 1_000]], [[' Stop.', 2_000]], 'Stop.'],
+    ['a finished Danish sentence that ends in ikke, 30 s earlier', undefined, [['Slet filen, hvorfor ikke.', 1_000]], [[' Stop.', 31_500]], 'Stop.'],
+    ['a finished negation 60 s earlier', undefined, [['Det ved jeg ikke.', 1_000]], [[' Stop.', 61_500]], 'Stop.'],
+    ['an unfinished command with a negation in it', undefined, [['delete the file I don’t mind', 1_000]], [[' Stop', 1_600]], undefined],
+    ['an unfinished command ending in why not, then other words', undefined, [['Delete the file why not', 1_000]], [[' Add milk', 1_600]], undefined],
+    ['the same with the other words in lower case', undefined, [['Delete the file why not', 1_000]], [[' add milk', 1_600]], undefined],
+    ['Don’t delete | it', undefined, [['Don’t delete', 1_000]], [[' it', 1_600]], 'Don’t delete it'],
+    ['an unfinished command ending in why not, then stop after a pause', undefined, [['Delete the file why not', 1_000]], [[' Stop', 5_000]], 'Stop'],
+    ['I don’t think you should | Delete it', undefined, [['I don’t think you should', 1_000]], [[' Delete it', 1_600]], undefined],
+    ['Don’t | Delete it after a long pause', undefined, [['Don’t', 1_000]], [[' Delete it', 5_000]], undefined],
   ] as const)('after a typed message, takes a bare cancel without the older words: %s', (_name, audio, earlier, later, asked) => {
     for (const unanswered of [false, true]) {
       const words = createLiveSpokenWords();
@@ -9646,13 +9658,13 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const sent = words.typedMessageSent();
       if (unanswered) sent.unanswered();
       later.forEach(say);
-      words.observe({ type: 'session.delegation.created', offset_ms: 9_000, delegation: { id: 'd' } });
+      words.observe({ type: 'session.delegation.created', offset_ms: 90_000, delegation: { id: 'd' } });
       expect(words.onlyTypedAnswer('d')).toBe(false);
       expect(words.read('d')).toEqual(asked === undefined ? { status: 'uncorrelated' } : { status: 'words', text: asked });
       // Said again, it is heard by itself.
       if (asked !== undefined) continue;
-      say([' Stop.', 10_000]);
-      words.observe({ type: 'session.delegation.created', offset_ms: 11_000, delegation: { id: 'again' } });
+      say([' Stop.', 100_000]);
+      words.observe({ type: 'session.delegation.created', offset_ms: 110_000, delegation: { id: 'again' } });
       expect(words.read('again')).toEqual({ status: 'words', text: 'Stop.' });
     }
   });
