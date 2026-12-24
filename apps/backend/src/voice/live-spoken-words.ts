@@ -19,10 +19,12 @@
  * on this session, the service gave no transcript. Fragments are kept for the life of the grant, which is the call, at most two hours.
  *
  * The model's speech does not show that Dan's sentence ended: it says "mm-hm" inside it and talks over its start. So a sentence the
- * transcriber began with a capital and did not end, carried on in lower case within a short pause, is taken whole
- * (`liveSentenceStart`): "Do not", "Mm-hm.", "delete it." is one request. For `ask_jarvis`, which gets the words once, the same goes
- * for words that start after `offset_ms` and have arrived by the read ("Slet den", handoff, "ikke"). It never reaches back past a
- * delegation or over words already passed on, so nothing PI was asked is asked again.
+ * transcriber began with a capital or a number and did not end is taken whole when it carries on within a short pause
+ * (`liveSentenceStart`): "Do not", "Mm-hm.", "delete it." is one request. It carries on in lower case, with a comma, a number or
+ * "I", or with anything after a comma. For `ask_jarvis`, which gets the words once, the same goes for words that start after
+ * `offset_ms` and have arrived by the read ("Slet den", handoff, ", ikke"). It never reaches back past a delegation or over words
+ * already passed on, so nothing PI was asked is asked again. Words that add to a request already passed on ("ikke.") are left out of
+ * the next delegation's when a new sentence follows them; alone they are that delegation's words.
  *
  * With the camera or screen shared the model delegates `report_observation` on its own (`createLiveViewReports`). Such a delegation
  * asks nothing, so an unfinished sentence carries across its `offset_ms`. This is the one place a tool call's name is read here.
@@ -30,12 +32,14 @@
  * and a new request whose transcript is late looks the same.
  *
  * Known limits (#2755), where the words stay cut: a delegation between the two halves that is not, or not yet known to be, only a
- * report; a half that the transcriber ended with punctuation or carried on with a capital (a name); a longer pause; a sentence Jarvis
- * talked over to its end, or a report followed by no words before the ask, both left `uncorrelated`; a word delivered after the
- * request was read, which no second dispatch adds; and, for PC control and screen tools, a word after `offset_ms` except where PI
- * is handed the rest (`readOn`). That real Live transcripts are punctuated and capitalised like this is unverified: without capitals
- * nothing is carried, and an answered sentence written without its full stop would be taken again with a lower-case follow-on. With
- * no earlier delegation, a reply whose transcript arrives after a later read is still no boundary for it.
+ * report; a half that the transcriber ended with a full stop, or carried on with a capital (a name) and no comma before it; a longer
+ * pause; a sentence Jarvis talked over to its end, or a report followed by no words before the ask, both left `uncorrelated`; a word
+ * delivered after the request was read, which no second dispatch adds; and, for PC control and screen tools, a word after
+ * `offset_ms` except where PI is handed the rest (`readOn`). That real Live transcripts are punctuated and capitalised like this is
+ * unverified: without a capital or a number at its start nothing is carried, an answered sentence written without its full stop
+ * would be taken again with a follow-on in lower case, a number or "I", and late words run into a new sentence without a full stop
+ * or a pause stay in front of it. With no earlier delegation, a reply whose transcript arrives after a later read is still no
+ * boundary for it.
  *
  * One of these holds ONE provider session's events: each session counts its timeline from zero, a replaced one can still be sending,
  * and nothing says a delegation id is not reused. The join keeps one per the broker's epoch.
@@ -109,8 +113,20 @@ export function createLiveViewReports() {
 /** A longer pause on the timeline ends a sentence even without punctuation. */
 export const LIVE_SENTENCE_PAUSE_MS = 2_000;
 const ENDS_SENTENCE = /[.!?…]["'”’»)\]]*\s*$/u;
-const BEGINS_SENTENCE = /^[\s"'“‘«(-]*\p{Lu}/u;
-const CARRIES_ON = /^[\s"'’“‘«(-]*\p{Ll}/u;
+const BEGINS_SENTENCE = /^[\s"'“‘«(-]*[\p{Lu}\p{N}]/u;
+// A comma, a number and the pronoun "I" are no sign of a new sentence.
+const CARRIES_ON = /^[\s"'’“‘«(-]*(?:\p{Ll}|\p{N}|[,;:–—]|I(?![\p{L}\p{N}]))/u;
+const LEFT_OPEN = /[,;:–—]\s*$/u;
+
+const runsInto = (earlier: LiveFragment, later: LiveFragment) =>
+  !ENDS_SENTENCE.test(earlier.text) && later.start - earlier.end <= LIVE_SENTENCE_PAUSE_MS;
+const carriesOn = (earlier: LiveFragment, later: LiveFragment) =>
+  runsInto(earlier, later) && (CARRIES_ON.test(later.text) || LEFT_OPEN.test(earlier.text));
+/** `later` adds to `given`, even where the transcriber had already put a full stop. */
+const addsTo = (given: LiveFragment, later: LiveFragment) =>
+  later.start - given.end <= LIVE_SENTENCE_PAUSE_MS
+  && (CARRIES_ON.test(later.text) || LEFT_OPEN.test(given.text))
+  && !(ENDS_SENTENCE.test(given.text) && BEGINS_SENTENCE.test(later.text));
 
 /**
  * The first fragment of the sentence that `said` leaves open, and that `next` carries on when given; nothing when it ended or `next`
@@ -118,11 +134,9 @@ const CARRIES_ON = /^[\s"'’“‘«(-]*\p{Ll}/u;
  */
 export function liveSentenceStart(said: readonly LiveFragment[], next?: LiveFragment): LiveFragment | undefined {
   const words = said.filter(fragment => fragment.text.trim()).sort((left, right) => left.start - right.start);
-  const runsInto = (earlier: LiveFragment, later: LiveFragment) =>
-    !ENDS_SENTENCE.test(earlier.text) && later.start - earlier.end <= LIVE_SENTENCE_PAUSE_MS;
   let index = words.length - 1;
   const last = words[index];
-  if (!last || ENDS_SENTENCE.test(last.text) || (next && !(CARRIES_ON.test(next.text) && runsInto(last, next)))) return undefined;
+  if (!last || ENDS_SENTENCE.test(last.text) || (next && !carriesOn(last, next))) return undefined;
   while (index > 0 && runsInto(words[index - 1]!, words[index]!)) index -= 1;
   return BEGINS_SENTENCE.test(words[index]!.text) ? words[index] : undefined;
 }
@@ -157,6 +171,13 @@ export function createLiveSpokenWords(): LiveSpokenWords {
     const since = byStart(input.filter(fragment => fragment.text.trim() && fragment.start >= floor && fragment.start < at));
     const next = since.find(fragment => fragment.start >= from);
     if (next) from = liveSentenceStart(since.filter(fragment => fragment.start < from), next)?.start ?? from;
+    // What he added to a request after it was passed on is not put in front of the next one.
+    const given = byStart([...passedOn.keys()].filter(fragment => passedElsewhere(fragment, delegationId) && fragment.start < at)).at(-1);
+    const added = since.filter(fragment => fragment.start >= from);
+    if (given && added[0] && addsTo(given, added[0])) {
+      const fresh = added.find((fragment, index) => index > 0 && BEGINS_SENTENCE.test(fragment.text) && !runsInto(added[index - 1]!, fragment));
+      if (fresh) from = fresh.start;
+    }
 
     let until = at;
     for (const [fragment, id] of passedOn) if (id === delegationId) until = Math.max(until, fragment.start + 1);

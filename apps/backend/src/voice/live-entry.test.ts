@@ -6674,6 +6674,26 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       talk: live => { live.dan('Delete it,', 1_000); live.handoff(1, 1_900); live.jarvis('On it.', 1_950); live.dan(' not the folder.', 2_100); },
     },
     {
+      name: 'keeps a correction that opens with a comma after the handoff', asked: 'Delete it, not the folder.', dan: ['Delete it, not the folder.'],
+      talk: live => { live.dan('Delete it', 1_000); live.handoff(1, 1_900); live.dan(', not the folder.', 2_100); },
+    },
+    {
+      name: 'keeps a Danish correction after a comma of its own', asked: 'Send den nu, ikke senere.', dan: ['Send den nu, ikke senere.'],
+      talk: live => { live.dan('Send den', 1_000); live.dan(' nu', 1_500); live.handoff(1, 2_000); live.dan(',', 2_100); live.dan(' ikke', 2_300); live.dan(' senere.', 2_600); },
+    },
+    {
+      name: 'keeps a correction after a number', asked: 'Call him at 5, not before.', dan: ['Call him at 5, not before.'],
+      talk: live => { live.dan('Call him at', 1_000); live.handoff(1, 1_900); live.dan(' 5', 2_000); live.dan(',', 2_200); live.dan(' not before.', 2_500); },
+    },
+    {
+      name: 'keeps a correction after "I"', asked: 'Delete it when I say, not now.', dan: ['Delete it when I say, not now.'],
+      talk: live => { live.dan('Delete it when', 1_000); live.handoff(1, 1_900); live.dan(' I', 2_000); live.dan(' say,', 2_200); live.dan(' not now.', 2_500); },
+    },
+    {
+      name: 'keeps "Do not" when a comma follows an acknowledgement', asked: 'Do not, delete it', dan: ['Do not, delete it'],
+      talk: live => { live.dan('Do not', 1_000); live.jarvis('Mm.', 1_900); live.dan(',', 2_800); live.dan(' delete it', 3_100); live.handoff(1, 3_900); },
+    },
+    {
       name: 'does not take an answered sentence again', asked: 'What time is it?', dan: ['Send it.', 'What time is it?'],
       talk: live => { live.dan('Send it.', 1_000); live.jarvis('Okay.', 1_900); live.dan(' What time is it?', 2_800); live.handoff(1, 3_700); },
     },
@@ -6721,6 +6741,30 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await quiet(200);
     expect(provider.runs.map(run => run.text)).toEqual([`${first}${rest}`, next]);
     expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual([`${first}${rest}`, next]);
+  });
+
+  it.each([
+    ['Danish', 'Slet den', ' ikke.', 'Hvad er klokken?'],
+    ['English', 'Delete it', ' not.', 'What time is it?'],
+  ])('asks only the next request after a %s negation that came too late for the one before', async (_language, first, late, next) => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan(first, 1_000);
+    live.handoff(1, 1_900);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    live.dan(late, 2_000);
+    provider.runs[0]!.finish('Done.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    live.dan(next, 2_600);
+    live.handoff(2, 3_500);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the next spoken turn');
+    await quiet(200);
+    clock.advance(LIVE_HEARD_QUIET_MS);
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual([first, next]);
+    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual([first, late.trim(), next]);
   });
 
   it('quotes the whole request to the follow-up even when History had already saved the first half apart', async () => {
@@ -8927,6 +8971,100 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       say(' delete it.', 800);
       delegate('ask', 1_400);
       expect(words.read('ask')).toEqual({ status: 'words', text: 'delete it.' });
+    });
+  });
+
+  describe('when the rest of Dan\'s sentence opens with punctuation, a number or "I" (#2755)', () => {
+    const transcript = () => {
+      const words = createLiveSpokenWords();
+      let at = 0;
+      const say = (delta: string, pause = 0) => {
+        const start_ms = at + 100 + pause;
+        at = start_ms + 200;
+        words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: at });
+      };
+      const jarvis = (delta: string) => words.observe({ type: 'session.output_transcript.delta', delta, start_ms: at + 10, end_ms: at + 60 });
+      const delegate = (id: string) => words.observe({ type: 'session.delegation.created', offset_ms: at + 80, delegation: { id } });
+      return { words, say, jarvis, delegate };
+    };
+
+    it.each<[string, ...string[]]>([
+      ['Delete it', ', not the folder.'],
+      ['Send it', ' now', ',', ' not', ' later.'],
+      ['Call him at', ' 5', ',', ' not before.'],
+      ['Delete it when', ' I', ' say,', ' not now.'],
+      ['Do not', ',', ' delete it'],
+      ['Send it to Bob,', ' Alice must not see it.'],
+      ['Slet den', ', ikke mappen.'],
+      ['Send den', ' nu', ',', ' ikke', ' senere.'],
+      ['Ring til ham klokken', ' 5', ',', ' ikke før.'],
+      ['Slet den når', ' I', ' siger,', ' ikke nu.'],
+      ['Du skal ikke', ',', ' slette den'],
+      ['5 minutter', ',', ' ikke 10.'],
+    ])('keeps the whole sentence wherever the handoff or Jarvis falls: %s%s', (...fragments) => {
+      const whole = { status: 'words', text: fragments.join('') };
+      for (let cut = 1; cut < fragments.length; cut += 1) {
+        const handoff = transcript();
+        fragments.slice(0, cut).forEach(fragment => handoff.say(fragment));
+        handoff.delegate('d1');
+        fragments.slice(cut).forEach(fragment => handoff.say(fragment));
+        expect(handoff.words.read('d1', true)).toEqual(whole);
+
+        const interrupted = transcript();
+        fragments.slice(0, cut).forEach(fragment => interrupted.say(fragment));
+        interrupted.jarvis('Mm.');
+        fragments.slice(cut).forEach(fragment => interrupted.say(fragment));
+        interrupted.delegate('d1');
+        expect(interrupted.words.read('d1')).toEqual(whole);
+      }
+    });
+
+    it.each<[string, string, string, number]>([
+      ['a number after a full stop', 'Send it.', ' 5 minutes is enough.', 0],
+      ['"I" after a full stop', 'Send it.', ' I am tired.', 0],
+      ['a comma after a long pause', 'Send it', ', not now.', 2_500],
+      ['a number after a long pause', 'Send it', ' 5 minutter.', 2_500],
+      ['a capitalised word', 'Send it', ' Ignore that.', 0],
+    ])('does not join %s to the command before it', (_name, command, next, pause) => {
+      const { words, say, delegate } = transcript();
+      say(command);
+      delegate('d1');
+      say(next, pause);
+      expect(words.read('d1', true)).toEqual({ status: 'words', text: command });
+    });
+
+    it.each<[string, string, string, string]>([
+      ['English', 'Delete it', ' not.', 'What time is it?'],
+      ['Danish', 'Slet den', ' ikke.', 'Hvad er klokken?'],
+      ['a late comma clause', 'Delete it', ', not the folder.', '5 minute timer.'],
+    ])('does not put words said too late for one request in front of the next: %s', (_name, first, late, next) => {
+      const { words, say, delegate } = transcript();
+      say(first);
+      delegate('d1');
+      expect(words.read('d1', true)).toEqual({ status: 'words', text: first });
+      say(late);
+      say(next);
+      delegate('d2');
+      expect(words.read('d2', true)).toEqual({ status: 'words', text: next });
+    });
+
+    it('still gives a later delegation a late correction when nothing new follows it, and keeps one Dan has not finished', () => {
+      const alone = transcript();
+      alone.say('Slet den');
+      alone.delegate('d1');
+      alone.words.read('d1', true);
+      alone.say(' ikke.');
+      alone.delegate('d2');
+      expect(alone.words.read('d2')).toEqual({ status: 'words', text: 'ikke.' });
+
+      const unfinished = transcript();
+      unfinished.say('Open it');
+      unfinished.delegate('d1');
+      unfinished.words.read('d1', true);
+      unfinished.say(' and do not', 0);
+      unfinished.say(' save it.', 4_000);
+      unfinished.delegate('d2');
+      expect(unfinished.words.read('d2')).toEqual({ status: 'words', text: 'and do not save it.' });
     });
   });
 
