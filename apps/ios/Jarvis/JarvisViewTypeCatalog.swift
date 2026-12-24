@@ -146,7 +146,6 @@ enum JarvisViewTypeCatalog {
         ("JarvisHealthStateLine", { JarvisHealthStateLine.Body.self }),
         ("JarvisHealthSyncIssue", { JarvisHealthSyncIssue.Body.self }),
         ("JarvisHealthSyncSheet", { JarvisHealthSyncSheet.Body.self }),
-        ("JarvisHealthTabBar", { JarvisHealthTabBar.Body.self }),
         ("JarvisHealthTrainingTab", { JarvisHealthTrainingTab.Body.self }),
         ("JarvisHeatmap", { JarvisHeatmap.Body.self }),
         ("JarvisHistoryChart", { JarvisHistoryChart.Body.self }),

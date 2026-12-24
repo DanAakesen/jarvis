@@ -396,4 +396,51 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertEqual(JarvisHealthProgress.nightHours(on: "2026-12-09", in: [progress], stored: 7), 7)
         XCTAssertEqual(JarvisHealthProgress.nightHours(on: "2026-12-11", in: [progress], stored: 7), 6.5)
     }
+
+    private func bodyRows(_ readings: [(String, Double)], unit: String) -> [[String: JSONValue]] {
+        readings.map { ["metric_date": .string($0.0), "value": .number($0.1), "unit": .string(unit)] }
+    }
+
+    func testBodyShowsTheNewestReadingNeverAnAverageAndMeasuresItsChangeInsideThePeriod() throws {
+        // Sparse and out of order, with today's weigh-in newer than the last body fat.
+        let body = JarvisHealthBodyReadings(
+            weight: bodyRows([("2026-12-20", 82), ("2026-09-01", 90), ("2026-12-15", 84), ("2026-12-01", 85)], unit: "kg"),
+            bodyFat: bodyRows([("2026-12-15", 0.2)], unit: "fraction"),
+            leanMass: bodyRows([("2026-10-01", 60)], unit: "kg"),
+            progress: [nil], today: "2026-12-20"
+        )
+        func latest(_ weeks: Int) throws -> [JarvisHealthBodyReading] {
+            body.latest(in: try XCTUnwrap(JarvisHealthWindow(weeks: weeks, today: "2026-12-20")))
+        }
+        let month = try latest(4)
+        XCTAssertEqual(month.map(\.measure), [.fatMass, .leanMass, .weight, .bodyFat])
+        XCTAssertEqual(month.map(\.day), ["2026-12-15", "2026-10-01", "2026-12-20", "2026-12-15"])
+        XCTAssertEqual(month.map(\.value), [16.8, 60, 82, 20])
+        XCTAssertEqual(month.map(\.unit), ["kg", "kg", "kg", "%"])
+        XCTAssertEqual(month.map(\.change), [nil, nil, .init(value: -3, since: "2026-12-01"), nil],
+                       "one reading in the period, or a newest one before it, is no trend")
+
+        XCTAssertEqual(try latest(1)[2].change, .init(value: -2, since: "2026-12-15"))
+        XCTAssertEqual(try latest(52)[2].change, .init(value: -8, since: "2026-09-01"))
+        XCTAssertEqual(try latest(52).map(\.value), month.map(\.value), "the period never changes the newest reading")
+    }
+
+    func testBodyLeavesOutRejectedReadingsAndDoesNotCompareUnits() throws {
+        let progress = try JSONDecoder().decode(JarvisHealthProgress.self, from: Data(#"""
+        {"date":"2026-12-20","days":[{"date":"2026-12-20","mealsLogged":0,"excludedReadings":["weightKg"]}],
+        "previousDays":[],"summaries":{},
+        "todayBudget":{"protein":{"targetGrams":null,"eatenKnownGrams":null,"unknownProteinMeals":0}},
+        "targets":{"proteinGrams":null,"steps":null,"sleepHours":null}}
+        """#.utf8))
+        let body = JarvisHealthBodyReadings(
+            weight: bodyRows([("2026-12-18", 176)], unit: "lb") + bodyRows([("2026-12-19", 80), ("2026-12-20", 55)], unit: "kg"),
+            bodyFat: bodyRows([("2026-12-20", 25)], unit: "percent"),
+            leanMass: [], progress: [nil, progress], today: "2026-12-20"
+        )
+        let readings = body.latest(in: try XCTUnwrap(JarvisHealthWindow(weeks: 4, today: "2026-12-20")))
+        XCTAssertEqual(readings.map(\.measure), [.weight, .bodyFat], "no fat mass from another person's weight")
+        XCTAssertEqual(readings.first?.day, "2026-12-19")
+        XCTAssertEqual(readings.first?.value, 80)
+        XCTAssertNil(readings.first?.change)
+    }
 }

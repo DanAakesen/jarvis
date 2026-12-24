@@ -15,8 +15,7 @@ enum JarvisHealthLayout {
     static let targetLineWidth: CGFloat = 1
     static let numberColumnWidth: CGFloat = 52
     static let heartChartHeight: CGFloat = 96
-    /// The Overview's body trend lines and its week of sleep stages.
-    static let overviewTrendHeight: CGFloat = 56
+    /// The Overview's sleep chart.
     static let overviewNightsHeight: CGFloat = 104
 }
 
@@ -34,8 +33,9 @@ enum JarvisHealthTab: String, CaseIterable, Identifiable {
     }
 }
 
-/// How far back a Health tab looks: the period menu in the floating bar. Every period is whole weeks ending today, so
-/// no week is cut in half (`JarvisHealthWindow`). Training and Nutrition follow it; Overview is today and this week.
+/// How far back Health looks: the one period menu in the floating bar, shared by all three tabs. Every period is
+/// whole weeks ending today, so no week is cut in half (`JarvisHealthWindow`). Overview's today, last night and weekly
+/// goals say so and do not follow it.
 enum JarvisHealthSpan: String, CaseIterable, Identifiable {
     case week, month, threeMonths, year
 
@@ -48,6 +48,16 @@ enum JarvisHealthSpan: String, CaseIterable, Identifiable {
         case .month: "4 weeks"
         case .threeMonths: "13 weeks"
         case .year: "52 weeks"
+        }
+    }
+
+    /// The name in the floating bar.
+    var shortTitle: String {
+        switch self {
+        case .week: "7D"
+        case .month: "4W"
+        case .threeMonths: "13W"
+        case .year: "52W"
         }
     }
 
@@ -70,11 +80,6 @@ enum JarvisHealthSpan: String, CaseIterable, Identifiable {
         case .week, .month: .day
         case .threeMonths, .year: .week
         }
-    }
-
-    /// The periods a tab offers; the Overview has none.
-    static func options(for tab: JarvisHealthTab) -> [Self] {
-        tab == .overview ? [] : allCases
     }
 }
 

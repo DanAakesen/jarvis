@@ -3,9 +3,10 @@ import SwiftUI
 
 // MARK: - Overview
 
-/// The first Health tab: the Health Briefing, today's energy, protein, steps and sleep, this week's training, body
-/// composition and the week's sleep stages. Calories, protein and goals come from the server; a figure that was not
-/// read shows a dash. Workout energy is part of active energy, so only the Training tab shows it.
+/// The first Health tab: the Health Briefing, today's energy, protein, steps and sleep, training, body composition
+/// and sleep. Training totals and sleep follow the shared period and the body changes are measured inside it; today,
+/// last night and the weekly goals are named and stay put. Calories, protein and goals come from the server; a figure
+/// that was not read shows a dash. Workout energy is part of active energy, so only the Training tab shows it.
 struct JarvisHealthOverviewTab: View {
     static let sleepAnchor = "health.overview.sleep"
 
@@ -13,11 +14,13 @@ struct JarvisHealthOverviewTab: View {
     let derived: JarvisHealthDerived
     let actions: JarvisHealthActions
     let format: JarvisHealthFormat
+    let span: JarvisHealthSpan
     let open: (JarvisHealthTab) -> Void
     let showSleep: () -> Void
     @State private var selectedNight: String?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var data: JarvisHealthDashboardData { snapshot.data }
     private var today: String { snapshot.today }
@@ -31,6 +34,7 @@ struct JarvisHealthOverviewTab: View {
             bodyCard
             sleepCard.id(Self.sleepAnchor)
         }
+        .onChange(of: span) { selectedNight = nil }
     }
 
     // MARK: Figures
@@ -319,8 +323,9 @@ struct JarvisHealthOverviewTab: View {
         let read = data.workouts
         let week = weekSessions
         let latest = derived.countedSessions.first { $0.day <= today }
+        let period = derived.countedSessions(in: span)
         return framed(JarvisPanel(title: "Training", accessory: {
-            JarvisLabelledButton(title: "This week", trailingSystemImage: "chevron.right",
+            JarvisLabelledButton(title: "Details", trailingSystemImage: "chevron.right",
                                  identifier: "health.overview.openTraining", isCompact: true,
                                  hint: "Opens Training", action: { open(.training) })
         }) {
@@ -329,9 +334,14 @@ struct JarvisHealthOverviewTab: View {
                                        retry: actions.retry)
             } else {
                 HStack(alignment: .top, spacing: theme.spacing.medium) {
-                    figure("Gym sessions", sessionCount(week.filter { $0.kind == .gym }.count, derived.gymTarget))
-                    figure("Runs", sessionCount(week.filter { $0.kind == .run }.count, derived.runTarget))
+                    figure("Gym this week", sessionCount(week.filter { $0.kind == .gym }.count, derived.gymTarget))
+                    figure("Runs this week", sessionCount(week.filter { $0.kind == .run }.count, derived.runTarget))
                 }
+                JarvisKeyValueRow(
+                    label: span.periodTitle,
+                    value: "Gym \(period.filter { $0.kind == .gym }.count) · Runs \(period.filter { $0.kind == .run }.count)",
+                    showsTopDivider: true
+                )
                 if let latest { latestWorkout(latest) } else { caption("No workout logged.") }
             }
         }, id: "training", dimmed: isDimmed([read]))
@@ -355,66 +365,91 @@ struct JarvisHealthOverviewTab: View {
 
     // MARK: Body composition
 
+    /// The newest dated reading of each measure, with its change inside the selected period. Never an average.
     private var bodyCard: some View {
-        framed(JarvisPanel(title: "Body composition", accessory: { caption("This week") }) {
-            if let progress = data.progress {
-                bodyGrid(progress)
+        let readings = derived.window(span).map { derived.body.latest(in: $0) } ?? []
+        return framed(JarvisPanel(title: "Body composition") {
+            if readings.isEmpty {
+                bodyStatus
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(readings) { reading in
+                        if reading.id != readings.first?.id { JarvisDivider() }
+                        bodyRow(reading)
+                    }
+                }
                 DisclosureGroup {
-                    caption("Dashed lines show the previous period. Values are averages of available readings. "
-                        + "Fat mass uses weight and body fat from the same weigh-in. Lean mass includes water, bone "
-                        + "and organs as well as muscle.")
+                    caption("The newest reading of each measure from Apple Health. The change is from the first "
+                        + "reading in the selected period to that one. Fat mass uses weight and body fat from the "
+                        + "same day. Lean mass includes water, bone and organs as well as muscle.")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } label: {
                     Text("Scale readings and sources").jarvisType(.subheading).foregroundStyle(palette.ink)
                 }
                 .tint(JarvisPalette.shared.primaryColor)
-            } else if data.loading {
-                placeholder(height: JarvisHealthLayout.overviewTrendHeight)
-            } else {
-                JarvisHealthNote(text: "Body composition is not available.")
             }
-        }, id: "body")
+        }, id: "body", dimmed: isDimmed(data.bodyMetrics.map(\.read)))
     }
 
-    private func bodyGrid(_ progress: JarvisHealthProgress) -> some View {
-        Grid(alignment: .topLeading, horizontalSpacing: theme.spacing.medium, verticalSpacing: theme.spacing.medium) {
-            GridRow {
-                bodyTile(progress, "Fat mass", key: "fatMassKg", path: \.fatMassKg, unit: "kg", lowerIsBetter: true)
-                bodyTile(progress, "Lean mass", key: "leanBodyMassKg", path: \.leanBodyMassKg, unit: "kg",
-                         lowerIsBetter: false)
-            }
-            GridRow {
-                bodyTile(progress, "Weight", key: "weightKg", path: \.weightKg, unit: "kg", lowerIsBetter: nil)
-                bodyTile(progress, "Body fat", key: "bodyFatPercent", path: \.bodyFatPercent, unit: "%",
-                         changeUnit: "pp", lowerIsBetter: true)
-            }
+    @ViewBuilder private var bodyStatus: some View {
+        let states = data.bodyMetrics.map(\.read.state) + [data.metricCatalog.state]
+        if states.contains(.loading) || (data.bodyMetrics.isEmpty && data.loading) {
+            placeholder(height: theme.size.skeletonLineHeight)
+        } else if states.contains(.failed) || states.contains(.offline) {
+            couldNotLoad
+        } else if data.metricCatalog.state == .notServed {
+            JarvisHealthNote(text: "Body composition is not available.")
+        } else {
+            JarvisHealthNote(text: "No body readings in the last year.")
         }
     }
 
-    private func bodyTile(
-        _ progress: JarvisHealthProgress, _ title: String, key: String,
-        path: KeyPath<JarvisHealthProgress.Day, Double?>, unit: String, changeUnit: String? = nil,
-        lowerIsBetter: Bool?
-    ) -> some View {
-        let summary = progress.summaries[key]
+    private func bodyRow(_ reading: JarvisHealthBodyReading) -> some View {
+        let title: String
+        let lowerIsBetter: Bool?
+        switch reading.measure {
+        case .fatMass: (title, lowerIsBetter) = ("Fat mass", true)
+        case .leanMass: (title, lowerIsBetter) = ("Lean mass", false)
+        case .weight: (title, lowerIsBetter) = ("Weight", nil)
+        case .bodyFat: (title, lowerIsBetter) = ("Body fat", true)
+        }
+        // At accessibility text sizes each value goes under its label.
+        let isStacked = dynamicTypeSize.isAccessibilitySize
+        let layout = isStacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.xxSmall))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: theme.spacing.small))
         return VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-            figure(title, summary?.current.average.map { format.number($0, fraction: 1) } ?? "—", unit: unit)
-            if let change = summary?.averageChange {
-                if abs(change) < 0.05 {
-                    caption("No change")
-                } else {
-                    JarvisDelta(text: "\(format.number(abs(change), fraction: 1)) \(changeUnit ?? unit)", isUp: change > 0,
-                                isGood: lowerIsBetter.map { $0 == (change < 0) })
-                }
-            } else {
-                caption("No comparison")
+            layout {
+                Text(title).jarvisType(.body).foregroundStyle(palette.ink)
+                if !isStacked { Spacer(minLength: 0) }
+                Text("\(format.number(reading.value, fraction: 1)) \(reading.unit)")
+                    .jarvisType(.subheading).monospacedDigit().foregroundStyle(palette.ink)
             }
-            JarvisSparkline(values: progress.days.map { $0[keyPath: path] },
-                            comparison: progress.previousDays.map { $0[keyPath: path] },
-                            height: JarvisHealthLayout.overviewTrendHeight)
+            layout {
+                caption(reading.day == today ? "Today" : format.day(reading.day))
+                if !isStacked { Spacer(minLength: 0) }
+                if let change = reading.change {
+                    bodyChange(change, unit: reading.unit == "%" ? "pp" : reading.unit, lowerIsBetter: lowerIsBetter)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, theme.spacing.xSmall)
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func bodyChange(
+        _ change: JarvisHealthBodyReading.Change, unit: String, lowerIsBetter: Bool?
+    ) -> some View {
+        if abs(change.value) < 0.05 {
+            caption("No change since \(format.day(change.since))")
+        } else {
+            HStack(spacing: theme.spacing.xxSmall) {
+                JarvisDelta(text: "\(format.number(abs(change.value), fraction: 1)) \(unit)", isUp: change.value > 0,
+                            isGood: lowerIsBetter.map { $0 == (change.value < 0) })
+                caption("since \(format.day(change.since))")
+            }
+        }
     }
 
     // MARK: Sleep
@@ -433,7 +468,7 @@ struct JarvisHealthOverviewTab: View {
         }
     }
 
-    /// The server's night with its stored stages. The month's days cover the rolling week the chart shows.
+    /// The server's night with its stored stages.
     private func night(on day: String) -> Night? {
         let stored = derived.nights[day]
         guard let total = JarvisHealthProgress.nightHours(
@@ -443,45 +478,66 @@ struct JarvisHealthOverviewTab: View {
                      deep: stored?.deep)
     }
 
-    private var weekNights: [(day: String, night: Night?)] {
-        (0..<7).compactMap { offset in
-            JarvisHealthDays.adding(offset - 6, to: today).map { (day: $0, night: night(on: $0)) }
-        }
-    }
-
+    /// One bar a night up to 4 weeks, one bar a week (the average of its recorded nights) beyond.
     private var sleepCard: some View {
-        let nights = weekNights
-        let recorded = nights.compactMap(\.night)
-        let selected = recorded.first { $0.date == selectedNight } ?? recorded.last
-        let average = recorded.isEmpty ? nil : recorded.map(\.total).reduce(0, +) / Double(recorded.count)
+        let window = derived.window(span)
+        let nights = (window?.days ?? []).compactMap { night(on: $0) }
+        let byDay = Dictionary(nights.map { ($0.date, $0) }) { _, newest in newest }
+        let hours = byDay.mapValues(\.total)
+        let buckets = window?.buckets(span.grain) ?? []
+        let filled = buckets.filter { JarvisHealthBuckets.average(hours, in: $0) != nil }
+        let selected = filled.first { $0.id == selectedNight } ?? filled.last
+        let average = nights.isEmpty ? nil : nights.map(\.total).reduce(0, +) / Double(nights.count)
         return framed(JarvisPanel(title: "Sleep", accessory: {
-            if let average { caption("7 nights · \(format.hours(average)) avg") }
+            if let average, let window {
+                caption("\(nights.count) of \(window.dayCount) nights · \(format.hours(average)) avg")
+            }
         }) {
             if let selected {
                 JarvisStackedBarChart(
-                    buckets: nights.map { bucket($0.day, $0.night) }, height: JarvisHealthLayout.overviewNightsHeight,
+                    buckets: buckets.map { bucket($0, nights: byDay, hours: hours) },
+                    height: JarvisHealthLayout.overviewNightsHeight,
                     selectedID: selectedNight, onSelect: { selectedNight = $0 }
                 )
-                nightDetail(selected)
+                if span.grain == .day, let night = byDay[selected.start] {
+                    nightDetail(night)
+                } else {
+                    weekDetail(selected, hours: hours)
+                }
             } else {
-                JarvisHealthReadStatus(read: data.sleep, emptyText: "No sleep recorded in the last 7 nights.",
+                JarvisHealthReadStatus(read: data.sleep, emptyText: "No sleep recorded in the selected period.",
                                        language: snapshot.language, retry: actions.retry)
             }
         }, id: "sleep", dimmed: isDimmed([data.sleep]))
     }
 
-    private func bucket(_ day: String, _ night: Night?) -> JarvisStackedBarBucket {
+    private func bucket(
+        _ bucket: JarvisHealthBucket, nights: [String: Night], hours: [String: Double]
+    ) -> JarvisStackedBarBucket {
         var segments: [JarvisStackedBarSegment] = []
-        if let night {
+        if span.grain == .day, let night = nights[bucket.start] {
             // The chart stacks the first segment at the bottom.
             segments = night.stages.reversed().map {
                 JarvisStackedBarSegment(id: $0.stage.rawValue, value: $0.hours, color: $0.stage.color(palette))
             }
-            if segments.isEmpty {
-                segments = [JarvisStackedBarSegment(id: "asleep", value: night.total, color: palette.data1)]
+        }
+        if segments.isEmpty, let average = JarvisHealthBuckets.average(hours, in: bucket) {
+            segments = [JarvisStackedBarSegment(id: "asleep", value: average, color: palette.data1)]
+        }
+        let label = span == .week ? format.weekday(bucket.start) : format.day(bucket.start)
+        return JarvisStackedBarBucket(id: bucket.id, label: label, segments: segments)
+    }
+
+    private func weekDetail(_ week: JarvisHealthBucket, hours: [String: Double]) -> some View {
+        let recorded = hours.keys.filter(week.contains).count
+        return HStack(alignment: .firstTextBaseline) {
+            Text("\(format.day(week.start)) – \(format.day(week.end))")
+                .jarvisType(.subheading).foregroundStyle(palette.ink)
+            Spacer(minLength: 0)
+            if let average = JarvisHealthBuckets.average(hours, in: week) {
+                caption("\(format.hours(average)) avg of \(recorded) \(recorded == 1 ? "night" : "nights")")
             }
         }
-        return JarvisStackedBarBucket(id: day, label: format.weekday(day), segments: segments)
     }
 
     private func nightDetail(_ night: Night) -> some View {

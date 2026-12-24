@@ -12,6 +12,8 @@ public struct JarvisHealthProgress: Codable, Equatable, Sendable {
         public let fatMassKg: Double?
         public let leanBodyMassKg: Double?
         public let sleepHours: Double?
+        /// Body figures the server rejected as another baseline; missing from an older server.
+        public let excludedReadings: [String]?
     }
     public struct Stat: Codable, Equatable, Sendable {
         public let average: Double?

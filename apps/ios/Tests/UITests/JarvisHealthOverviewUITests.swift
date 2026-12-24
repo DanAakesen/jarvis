@@ -3,8 +3,8 @@ import XCTest
 /// Opens the Health overview (#2447) on the synthetic Health fixture and attaches pictures, so a pull request's
 /// tap-test artifact shows the page: each part of the overview, Training and Nutrition on the 13 weeks period and the
 /// overview in the dark theme. It checks that the Health Briefing is drawn, that a card opens its tab, that the Period
-/// menu changes the period and that Overview, Training and Nutrition are the only tabs. Kept short: it shares the tap
-/// test's time limit. Synthetic fixture data only.
+/// menu is in the bottom bar of all three tabs and keeps one selection across them, and that Overview, Training and
+/// Nutrition are the only tabs. Kept short: it shares the tap test's time limit. Synthetic fixture data only.
 final class JarvisHealthOverviewUITests: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
@@ -31,21 +31,24 @@ final class JarvisHealthOverviewUITests: XCTestCase {
         guard training.waitForExistence(timeout: 5), scrollClear(training) else {
             return XCTFail("The Training card never showed")
         }
-        tapVisiblePart(of: training)
         let period = element("health.span")
-        XCTAssertTrue(period.waitForExistence(timeout: 5), "The Training card did not open Training")
+        XCTAssertTrue(period.exists, "Overview has no Period menu")
+        tapVisiblePart(of: training)
+        XCTAssertTrue(training.waitForNonExistence(timeout: 5), "The Training card did not open Training")
         picture("health-training")
 
         period.tap()
-        let weeks = element("health.span.threeMonths")
+        let weeks = app.buttons["13 weeks"]
         guard weeks.waitForExistence(timeout: 5) else { return XCTFail("The Period menu did not open") }
         weeks.tap()
-        XCTAssertEqual(period.value as? String, "13 weeks", "The Period menu did not change the period")
+        XCTAssertEqual(period.label, "Period: 13 weeks", "The Period menu did not change the period")
         picture("health-training-13-weeks")
         element("health.tab.nutrition").tap()
+        XCTAssertEqual(period.label, "Period: 13 weeks", "Nutrition did not keep the period")
         picture("health-nutrition-13-weeks")
         element("health.tab.overview").tap()
         XCTAssertTrue(element("health.overview.briefing").waitForExistence(timeout: 5), "Overview did not return")
+        XCTAssertEqual(period.label, "Period: 13 weeks", "Overview did not keep the period")
 
         app.terminate()
         app.launchArguments = ["--screenshot-health-fixture", "--appearance-audit=dark-composer-radius"]

@@ -33,6 +33,7 @@ struct JarvisHealthPage: View {
     /// The series the tabs draw, read out of the rows once per snapshot rather than in every redraw.
     @State private var derivedCache = JarvisHealthDerivedCache()
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(
         snapshot: JarvisHealthSnapshot, actions: JarvisHealthActions,
@@ -103,44 +104,44 @@ struct JarvisHealthPage: View {
     // MARK: Tab bar
 
     private var bar: some View {
-        let options = JarvisHealthSpan.options(for: tab)
-        return VStack(spacing: theme.spacing.small) {
+        VStack(spacing: theme.spacing.small) {
             if tab == .overview { logDock }
-            JarvisFloatingBar(showsSearch: false) {
-                JarvisHealthTabBar(
-                    title: copy.text(.title),
-                    items: JarvisHealthTab.allCases.map {
-                        JarvisTabItem(tag: $0, title: $0.title, identifier: "health.tab.\($0.rawValue)")
-                    },
-                    selection: $tab
-                )
-                // The Overview is always this week, so it has no period to choose.
-                if !options.isEmpty {
-                    JarvisFloatingBarSeparator()
-                    JarvisMenuButton(
-                        title: "Period", systemImage: "calendar", identifier: "health.span", text: span.title,
-                        hint: "The period of this tab's charts and totals.", value: span.title,
-                        showsBackground: false
-                    ) {
-                        ForEach(options) { option in
-                            Button {
-                                span = option
-                            } label: {
-                                if option == span {
-                                    Label(option.title, systemImage: "checkmark")
-                                } else {
-                                    Text(option.title)
-                                }
-                            }
-                            .accessibilityIdentifier("health.span.\(option.rawValue)")
-                        }
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-                }
+            // The period is named beside its icon when there is room; the icon alone still speaks it.
+            ViewThatFits(in: .horizontal) {
+                if !dynamicTypeSize.isAccessibilitySize { tabBar(showsPeriodTitle: true) }
+                tabBar(showsPeriodTitle: false)
             }
         }
         .padding(.vertical, theme.spacing.small)
+    }
+
+    private func tabBar(showsPeriodTitle: Bool) -> some View {
+        JarvisFloatingBar(isHug: true, showsSearch: false) {
+            JarvisFloatingBarTabs(
+                title: copy.text(.title),
+                items: JarvisHealthTab.allCases.map {
+                    JarvisTabItem(tag: $0, title: $0.title, identifier: "health.tab.\($0.rawValue)")
+                },
+                selection: $tab,
+                isHug: true
+            )
+            JarvisFloatingBarSeparator()
+            JarvisFloatingBarMenu(
+                title: span.shortTitle,
+                systemImage: "calendar",
+                showsTitle: showsPeriodTitle,
+                isActive: span != .month,
+                identifier: "health.span",
+                accessibilityTitle: "Period: \(span.title)"
+            ) {
+                Picker("Period", selection: $span) {
+                    ForEach(JarvisHealthSpan.allCases) { option in
+                        Text(option.title).tag(option)
+                            .accessibilityIdentifier("health.span.\(option.rawValue)")
+                    }
+                }
+            }
+        }
     }
 
     /// The Overview's log buttons, floating above the tabs within thumb reach. They open the same sheets as Home.
@@ -214,7 +215,7 @@ struct JarvisHealthPage: View {
         let derived = derivedCache.derived(for: snapshot)
         switch tab {
         case .overview:
-            JarvisHealthOverviewTab(snapshot: snapshot, derived: derived, actions: actions, format: format,
+            JarvisHealthOverviewTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: span,
                                     open: { tab = $0 }, showSleep: showSleep)
         case .training:
             JarvisHealthTrainingTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: span,

@@ -20,6 +20,7 @@ final class JarvisHealthDerived {
     let loggedDays: Set<String>
     let kcal: [String: Double]
     let protein: [String: Double]
+    let body: JarvisHealthBodyReadings
     /// The calendar week in progress, Monday first: the Overview's goals are weekly.
     let week: [String]
     let dailyStepTarget: Double?
@@ -41,6 +42,13 @@ final class JarvisHealthDerived {
         loggedDays = JarvisHealthSeries.loggedDays(snapshot.data.nutritionDays.items)
         kcal = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: .kcal)
         protein = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: .protein)
+        func bodyRows(_ title: JarvisHealthLocalizationKey) -> [[String: JSONValue]] {
+            snapshot.data.bodyMetrics.first { $0.title == title }?.read.items ?? []
+        }
+        body = JarvisHealthBodyReadings(
+            weight: bodyRows(.weight), bodyFat: bodyRows(.bodyFat), leanMass: bodyRows(.leanMass),
+            progress: [snapshot.data.progress, snapshot.data.monthProgress], today: snapshot.today
+        )
         week = JarvisHealthWeek.days(of: snapshot.today)
         let targets = snapshot.data.trainingTargets?.targets
         dailyStepTarget = targets?.dailySteps.flatMap { $0 > 0 ? $0 : nil }
@@ -133,6 +141,7 @@ final class JarvisHealthDerivedCache {
         let nutritionDays: [[String: JSONValue]]
         let bodyNames: [String]
         let body: [[[String: JSONValue]]]
+        let progress: [JarvisHealthProgress?]
         let dailySteps: Double?
         let gym: Double?
         let run: Double?
@@ -146,6 +155,7 @@ final class JarvisHealthDerivedCache {
             nutritionDays = snapshot.data.nutritionDays.items
             bodyNames = snapshot.data.bodyMetrics.map(\.metricName)
             body = snapshot.data.bodyMetrics.map(\.read.items)
+            progress = [snapshot.data.progress, snapshot.data.monthProgress]
             let targets = snapshot.data.trainingTargets?.targets
             dailySteps = targets?.dailySteps
             gym = targets?.gymSessionsPerWeek
