@@ -1384,13 +1384,14 @@ describe('refusals and failures in plain English', () => {
 
 describe('calendar deletes wait for Dan’s confirmation', () => {
   /** A chat thread: Dan's messages, Jarvis's replies, and the delete tools reading both from the store. */
-  function chat(options: Parameters<typeof scriptedGoogle>[0] = {}) {
+  function chat(options: Parameters<typeof scriptedGoogle>[0] = {}, approvalInterpreter?: () => Promise<Json>) {
     const clock = { at: Date.parse('2026-11-23T07:00:00Z') };
     const pendingActions = new PendingGoogleActions(() => clock.at);
     const { client, calls } = scriptedGoogle({
       events: [
         event('planning', 'Planning', '10:00', '11:00', { etag: '"v1"' }),
         event('lunch', 'Lunch', '12:00', '13:00', { etag: '"v2"' }),
+        { id: 'draft-1', message: { id: 'mail-2', payload: { headers: [{ name: 'Subject', value: 'Old note' }] } } },
       ],
       ...options,
     });
@@ -1410,7 +1411,7 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
       signal = AbortSignal.timeout(5_000)) => {
       const request = {
         headers, principal: { objectId: 'owner' }, agentPrincipal: null, jarvisConversationMessage: message,
-        server: { conversationStore }, log: { info() {}, error() {} },
+        server: { conversationStore, approvalInterpreter }, log: { info() {}, error() {} },
       } as unknown as FastifyRequest;
       try {
         return await module.tools.find((tool) => tool.name === name)!.execute(input, request, signal) as Json;
@@ -1423,7 +1424,7 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
     const reply = (text: string, turn: string) => {
       const proposal = pendingActions.unaskedQuestion('7', turn);
       const message = add('jarvis', proposal ? `${text}\n\n${proposal.question}` : text, turn);
-      proposal?.asked(message.id);
+      proposal?.shown(message.id, true);
       return message;
     };
     /** Dan asks, the delete is only proposed and Jarvis puts the question to him. */
@@ -1439,9 +1440,105 @@ describe('calendar deletes wait for Dan’s confirmation', () => {
       const [card] = pendingActions.pendingBrowserConfirmations();
       return card ? pendingActions.resolveBrowserConfirmation(card.id, 'approve', AbortSignal.timeout(5_000)) : false;
     };
-    const deletes = () => calls.filter((item) => item.method === 'DELETE');
-    return { add, ask, call, confirm, tap, deletes, pendingActions, clock };
+    const deletes = () => calls.filter((item) => item.method === 'DELETE' && item.path.startsWith('/calendars/'));
+    const mailWrites = () => calls.filter((item) => item.method !== 'GET' && item.path.startsWith('/users/me/'));
+    return { add, ask, call, reply, confirm, tap, deletes, mailWrites, pendingActions, clock };
   }
+
+  const sendNote = { to: ['ann@example.test'], subject: 'Note', body: 'Hi' };
+  const mailWrite = [['mail_send', sendNote], ['mail_delete_draft', { draftId: 'draft-1' }]] as const;
+  const oneThing = { refused: expect.stringContaining('already answers something else') };
+
+  it.each(mailWrite)('a bare yes to the delete question cannot also run %s, in either order', async (name, input) => {
+    for (const mailFirst of [true, false]) {
+      const { add, ask, call, confirm, deletes, mailWrites } = chat();
+      const { code } = await ask();
+      const yes = add('dan', 'Yes');
+      if (mailFirst) expect(await call(name, input, yes)).toEqual(oneThing);
+      expect(await confirm(code, yes)).toMatchObject({ status: 'completed', deleted: true });
+      if (!mailFirst) expect(await call(name, input, yes)).toEqual(oneThing);
+      expect(mailWrites()).toEqual([]);
+      expect(deletes()).toHaveLength(1);
+    }
+  });
+
+  it.each(mailWrite)('one longer reply read as agreement runs %s or the delete, never both', async (name, input) => {
+    for (const mailFirst of [true, false]) {
+      const { add, ask, call, confirm, deletes, mailWrites } = chat({}, async () => ({ verdict: 'approve', path: 'model' }));
+      const { code } = await ask();
+      const yes = add('dan', 'Yes, go ahead with that and the mail too');
+      if (mailFirst) {
+        expect(await call(name, input, yes)).toMatchObject({ status: 'completed' });
+        expect(await confirm(code, yes)).toEqual(oneThing);
+      } else {
+        expect(await confirm(code, yes)).toMatchObject({ deleted: true });
+        expect(await call(name, input, yes)).toEqual(oneThing);
+      }
+      expect(mailWrites()).toHaveLength(mailFirst ? 1 : 0);
+      expect(deletes()).toHaveLength(mailFirst ? 0 : 1);
+    }
+  });
+
+  it('runs a mail request made in its own message, also after a delete question', async () => {
+    const { add, ask, call, mailWrites, deletes } = chat();
+    await ask();
+    expect(await call('mail_send', sendNote, add('dan', 'Send Ann a note saying hi'))).toMatchObject({ status: 'completed' });
+    add('jarvis', 'Sent.');
+    expect(await call('mail_delete_draft', { draftId: 'draft-1' }, add('dan', 'Yes'))).toMatchObject({ status: 'completed' });
+    expect(mailWrites()).toHaveLength(2);
+    expect(deletes()).toEqual([]);
+  });
+
+  it.each([['the delete was asked first', false], ['the mail action was asked first', true]])(
+    'with both waiting, one yes approves only the question shown: %s', async (_why, mailFirst) => {
+      const { add, call, reply, confirm, deletes, pendingActions } = chat();
+      const request = add('dan', 'Delete planning and clear out that mail');
+      let mailRuns = 0;
+      const stageMail = () => pendingActions.stage({
+        scope: 'mail', sourceMessageId: request.id, sourceSessionId: '7', summary: 'Delete the draft.',
+        question: 'Delete the draft? Reply yes or no.', execute: async () => { mailRuns += 1; return { status: 'completed' }; },
+      }).confirmationCode;
+      let mailCode = mailFirst ? stageMail() : '';
+      const { confirmationCode } = await call('calendar_delete_event', { eventId: 'planning' }, request);
+      if (!mailFirst) mailCode = stageMail();
+      const shown = reply('Sure.', request.id);
+      expect(shown.text.match(/Reply yes/gu)).toHaveLength(1);
+
+      const yes = add('dan', 'Yes');
+      const mail = await call('mail_confirm_action', { confirmationCode: mailCode }, yes);
+      const calendar = await confirm(confirmationCode as string, yes);
+      expect(mailRuns).toBe(mailFirst ? 1 : 0);
+      expect(deletes()).toHaveLength(mailFirst ? 0 : 1);
+      expect(mailFirst ? calendar : mail).toHaveProperty('refused');
+    });
+
+  it('approves neither waiting action from a reply to an unrelated prompt', async () => {
+    const { add, ask, call, confirm, deletes, pendingActions } = chat();
+    const { request, code } = await ask();
+    let mailRuns = 0;
+    const { confirmationCode } = pendingActions.stage({
+      scope: 'mail', sourceMessageId: request.id, sourceSessionId: '7', summary: 'Delete the draft.',
+      question: 'Delete the draft? Reply yes or no.', execute: async () => { mailRuns += 1; return {}; },
+    });
+    add('jarvis', 'Should I also remind you about milk?');
+    const yes = add('dan', 'Yes');
+    expect(await confirm(code, yes)).toHaveProperty('refused');
+    expect(await call('mail_confirm_action', { confirmationCode }, yes)).toHaveProperty('refused');
+    expect(mailRuns).toBe(0);
+    expect(deletes()).toEqual([]);
+  });
+
+  it.each([
+    ['Slet planlægningsmødet i morgen', 'Bekræft sletningen: Slet "Planning" (23. november 2026 kl. 10.00) fra Google Kalender. Svar ja for at slette, eller nej for at beholde.'],
+    ['Delete planning', 'Confirm this delete: Delete "Planning" (23 November 2026 at 10:00) from Google Calendar. Reply yes to delete it, or no to keep it.'],
+  ])('asks in the language of "%s" and takes the yes', async (words, question) => {
+    const { add, call, reply, confirm, deletes } = chat();
+    const request = add('dan', words);
+    const { confirmationCode } = await call('calendar_delete_event', { eventId: 'planning' }, request);
+    expect(reply('Ok.', request.id).text).toBe(`Ok.\n\n${question}`);
+    await confirm(confirmationCode as string, add('dan', words.startsWith('Slet') ? 'Ja' : 'Yes'));
+    expect(deletes()).toHaveLength(1);
+  });
 
   it('only asks on the first request, then deletes exactly once after a typed yes and says so', async () => {
     const { add, ask, confirm, tap, deletes, pendingActions } = chat();

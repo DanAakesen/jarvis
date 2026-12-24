@@ -69,6 +69,7 @@ import { alignRecurrenceKind, calendarIdPattern, eventsPath } from './calendar-s
 import { PendingGoogleActions, type GoogleActionScope, type ReplyGate } from './pending-actions.js';
 import { classifyApprovalReply } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
+import { detectLanguage } from '../proactive/language.js';
 import { safeErrorFields } from '../logging.js';
 
 declare module 'fastify' {
@@ -1042,27 +1043,55 @@ function spokenRequest(request: FastifyRequest): boolean {
     (request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice');
 }
 
+async function previousMessageId(
+  request: FastifyRequest, sessionId: string, messageId: string,
+): Promise<string | undefined> {
+  const store = request.server?.conversationStore;
+  if (!store) return undefined;
+  const { messages: [previous] } = await store.getHistory({ sessionId, before: messageId, limit: 1 });
+  return previous?.id;
+}
+
 /** True when the message right before Dan's reply is the stored reply that carried this proposal's question. */
 async function answersQuestion(
   request: FastifyRequest, sessionId: string, askedReplyId: string | undefined, replyId: string,
 ): Promise<boolean> {
-  const store = request.server?.conversationStore;
-  if (!store || askedReplyId === undefined) return false;
-  const { messages: [previous] } = await store.getHistory({ sessionId, before: replyId, limit: 1 });
-  return previous?.id === askedReplyId;
+  return askedReplyId !== undefined && await previousMessageId(request, sessionId, replyId) === askedReplyId;
 }
 
-// A delete needs a card tap or a typed reply to the server's own question; an earlier or unrelated "yes" is not one.
-function deleteReplyGate(request: FastifyRequest): ReplyGate {
-  return async ({ sourceSessionId, askedReplyId }, reply) => {
+const oneReplyOneThing = 'Nothing was sent, changed or deleted. Dan’s message already answers something else. Ask him to request this in its own message.';
+
+// A guarded change needs a typed reply to the server's own question; an earlier or unrelated "yes" is not one.
+function replyGate(request: FastifyRequest, pending: PendingGoogleActions): ReplyGate {
+  return async ({ scope, sourceSessionId, askedReplyId }, reply) => {
     if (spokenRequest(request)) {
-      throw new ToolRefusal('Nothing was deleted. A spoken yes cannot delete a calendar event. Tell Dan to tap Approve on Now or in the notification.');
+      throw new ToolRefusal(scope === 'calendar'
+        ? 'Nothing was deleted. A spoken yes cannot delete a calendar event. Tell Dan to tap Approve on Now or in the notification.'
+        : 'Nothing was changed. A spoken yes cannot approve this mail action.');
     }
     if (!await answersQuestion(request, sourceSessionId, askedReplyId, reply.id)) {
-      throw new ToolRefusal('Nothing was deleted. Dan’s message does not directly answer the delete question. If he still wants it, call calendar_delete_event again so the question is shown again, or he can tap Approve.');
+      throw new ToolRefusal(scope === 'calendar'
+        ? 'Nothing was deleted. Dan’s message does not directly answer the delete question. If he still wants it, call calendar_delete_event again so the question is shown again, or he can tap Approve.'
+        : 'Nothing was changed. Dan’s message does not directly answer a question about this mail action.');
     }
+    if (!pending.claim(reply.id, scope)) throw new ToolRefusal(oneReplyOneThing);
   };
 }
+
+/** Mail writes run on Dan's own request, so a bare answer to a delete question must not count as one. */
+async function claimForMail(request: FastifyRequest, pending: PendingGoogleActions): Promise<void> {
+  if (isPiWake(request)) return;
+  const message = await currentDanMessage(request);
+  if (classifyApprovalReply(message.text) !== undefined) {
+    const previous = await previousMessageId(request, message.sessionId!, message.id);
+    if (previous !== undefined && pending.showedQuestion(previous)) throw new ToolRefusal(oneReplyOneThing);
+  }
+  if (!pending.claim(message.id, 'mail')) throw new ToolRefusal(oneReplyOneThing);
+}
+
+const mailWriteTools: ReadonlySet<string> = new Set([
+  'mail_send', 'mail_delete_draft', 'mail_update_draft', 'mail_archive', 'mail_label', 'mail_draft_reply',
+]);
 
 function deleteQuestion(
   request: FastifyRequest,
@@ -1079,16 +1108,35 @@ function deleteQuestion(
   };
 }
 
-function deleteSummary(event: Record<string, unknown>, timeZone: string, mirrored: boolean): string {
+function deleteSummary(
+  event: Record<string, unknown>, timeZone: string, mirrored: boolean, language: 'da' | 'en' = 'en',
+): string {
+  const da = language === 'da';
   const when = safeReadout(() => {
     const preview = eventSummary(event, timeZone);
-    return 'startLocal' in preview ? preview.startLocal : `${preview.start}, all day`;
+    if (!('startLocal' in preview)) return `${preview.start}, ${da ? 'hele dagen' : 'all day'}`;
+    return da ? new Intl.DateTimeFormat('da-DK', {
+      timeZone, day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).format(new Date(preview.start!)) : preview.startLocal;
   });
   const title = `"${event.summary}"${when ? ` (${when})` : ''}`;
-  const what = Array.isArray(event.recurrence) && event.recurrence.length > 0
-    ? `the whole series ${title}, every occurrence,`
-    : typeof event.recurringEventId === 'string' ? `only this occurrence of ${title}` : title;
+  const series = Array.isArray(event.recurrence) && event.recurrence.length > 0;
+  const occurrence = typeof event.recurringEventId === 'string';
+  if (da) {
+    const what = series ? `hele serien ${title}, alle forekomster,` : occurrence ? `kun denne forekomst af ${title}` : title;
+    return `Slet ${what} fra Google Kalender.${mirrored ? ' Den aflyses også i din arbejdskalender.' : ''}`;
+  }
+  const what = series ? `the whole series ${title}, every occurrence,` : occurrence ? `only this occurrence of ${title}` : title;
   return `Delete ${what} from Google Calendar.${mirrored ? ' It is also cancelled on your work calendar.' : ''}`;
+}
+
+function deleteQuestionText(
+  event: Record<string, unknown>, timeZone: string, mirrored: boolean, language: 'da' | 'en',
+): string {
+  const summary = deleteSummary(event, timeZone, mirrored, language).replace(/\s+/g, ' ');
+  return language === 'da'
+    ? `Bekræft sletningen: ${summary} Svar ja for at slette, eller nej for at beholde.`
+    : `Confirm this delete: ${summary} Reply yes to delete it, or no to keep it.`;
 }
 
 function confirmationResult(
@@ -1100,7 +1148,7 @@ function confirmationResult(
 ): Promise<unknown> {
   const code = string(object(input)?.confirmationCode, 'Confirmation code', 8, 8);
   return currentDanMessage(request)
-    .then((message) => pending.confirm(scope, code, message, signal, approvalDeciderFor(request), deleteReplyGate(request)))
+    .then((message) => pending.confirm(scope, code, message, signal, approvalDeciderFor(request), replyGate(request, pending)))
     .catch((error) => {
       if (error instanceof GoogleApiError) googleFailure(error);
       throw error;
@@ -2366,14 +2414,13 @@ export function createGoogleModule(
               await answersQuestion(request, source.sessionId, waiting.askedReplyId, source.id))) {
             return deleteQuestion(request, waiting);
           }
-          const summary = deleteSummary(event, timeZone, sendToWork);
           return deleteQuestion(request, pendingActions.stage({
             scope: 'calendar',
             sourceMessageId: source.id,
             sourceSessionId: source.sessionId,
-            summary,
+            summary: deleteSummary(event, timeZone, sendToWork),
             guardedReply: true,
-            question: `Confirm this delete: ${summary.replace(/\s+/g, ' ')} Reply yes to delete it, or no to keep it.`,
+            question: deleteQuestionText(event, timeZone, sendToWork, detectLanguage([source.text])),
             requestKey,
             execute: async (confirmSignal) => {
               try {
@@ -2999,7 +3046,13 @@ export function createGoogleModule(
 
   return {
     id: 'google',
-    tools,
+    tools: tools.map((tool) => (mailWriteTools.has(tool.name) ? {
+      ...tool,
+      execute: async (input, request, signal) => {
+        await claimForMail(request, pendingActions);
+        return tool.execute(input, request, signal);
+      },
+    } : tool)),
     registerServices: (app) => {
       app.decorate('pendingGoogleActions', pendingActions);
       pendingActions.onChanged = () => app.nowEventHub.publish({ type: 'refresh' });

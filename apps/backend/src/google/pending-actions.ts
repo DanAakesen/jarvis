@@ -12,6 +12,11 @@ import { GoogleApiError } from './api-client.js';
 
 const ACTION_TTL_MS = 10 * 60_000;
 const MAX_PENDING_ACTIONS = 50;
+const MAX_REMEMBERED_REPLIES = 500;
+const remembered = <T>(entries: Map<string, T>, key: string, value: T): void => {
+  entries.set(key, value);
+  if (entries.size > MAX_REMEMBERED_REPLIES) entries.delete(entries.keys().next().value!);
+};
 const COMPLETED_ACTION_REPLY_INSTRUCTION =
   'The action is done. Confirm it in one short sentence without reading the details aloud; they are on screen.';
 
@@ -53,7 +58,7 @@ interface PendingAction {
 
 /** Throws a refusal when an agreeing reply is not proof enough for a guarded action. */
 export type ReplyGate = (
-  action: { readonly sourceSessionId: string; readonly askedReplyId?: string },
+  action: { readonly scope: GoogleActionScope; readonly sourceSessionId: string; readonly askedReplyId?: string },
   reply: ConversationMessage,
 ) => Promise<void>;
 
@@ -68,7 +73,23 @@ export class PendingGoogleActions {
     readonly result: Record<string, unknown>;
   } | undefined;
 
+  /** Stored replies that showed a delete or mail question, kept after the action itself is gone. */
+  private readonly questionReplies = new Map<string, true>();
+  /** What each of Dan's messages was used to authorise. */
+  private readonly authority = new Map<string, GoogleActionScope>();
+
   constructor(private readonly now: () => number = Date.now) {}
+
+  showedQuestion(replyId: string): boolean {
+    return this.questionReplies.has(replyId);
+  }
+
+  /** One message authorises one kind of thing. False when it was already used for the other. */
+  claim(messageId: string, scope: GoogleActionScope): boolean {
+    if ((this.authority.get(messageId) ?? scope) !== scope) return false;
+    remembered(this.authority, messageId, scope);
+    return true;
+  }
 
   private readonly requested = new Map<string, { expiresAt: number; result: Promise<unknown> }>();
 
@@ -141,6 +162,8 @@ export class PendingGoogleActions {
     });
     const action: PendingAction = {
       ...input, ...(input.items ? { items: Object.freeze([...input.items]) } : {}),
+      // A mail approval is never taken from a reply to something else.
+      ...(input.scope === 'mail' ? { guardedReply: true as const } : {}),
       code, browserId: randomBytes(32).toString('base64url'), createdAt, confirmation,
     };
     this.actions.set(code, action);
@@ -238,15 +261,24 @@ export class PendingGoogleActions {
     } : undefined;
   }
 
-  /** The question still to be shown for a proposal staged by this chat turn or one of its follow-ups. */
+  /**
+   * The question still to be shown for a proposal staged by this chat turn or one of its follow-ups.
+   * `shown` records the stored reply; only an answerable one lets a typed reply approve.
+   */
   unaskedQuestion(sessionId: string, turnRootMessageId: string):
-    { readonly question: string; readonly asked: (replyId: string) => void } | undefined {
+    { readonly question: string; readonly shown: (replyId: string, answerable: boolean) => void } | undefined {
     this.removeExpired();
     const action = [...this.actions.values()].find((candidate) => candidate.question !== undefined &&
       candidate.askedReplyId === undefined && candidate.sourceSessionId === sessionId &&
       BigInt(candidate.sourceMessageId) >= BigInt(turnRootMessageId));
     if (action?.question === undefined) return undefined;
-    return { question: action.question, asked: (replyId) => { action.askedReplyId = replyId; } };
+    return {
+      question: action.question,
+      shown: (replyId, answerable) => {
+        remembered(this.questionReplies, replyId, true);
+        if (answerable) action.askedReplyId = replyId;
+      },
+    };
   }
 
   pendingBrowserConfirmations(): readonly BrowserConfirmation[] {

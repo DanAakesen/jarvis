@@ -1476,7 +1476,7 @@ return {
               } : {}),
             });
             if (!assistantMessage) throw new Error('Chat session ended');
-            if (!activeTurn.refusedWhileAnswering) proposal?.asked(assistantMessage.id);
+            proposal?.shown(assistantMessage.id, !activeTurn.refusedWhileAnswering);
             if (piRequested && !receiptFailure && turnFastPathReply === undefined) {
               app.workContext?.recordReply(request.principal!.objectId, {
                 sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
