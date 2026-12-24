@@ -22,18 +22,18 @@ and when this file no longer matches the registry.
 | What | Count |
 | --- | ---: |
 | Registered tools | 177 |
-| Visible to chat and voice | 162 |
+| Visible to chat and voice | 164 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 5 |
-| Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
+| Legacy confirmation endpoints (HTTP only, not advertised) | 4 |
 | Static contract ok | 177 |
-| Discoverable, top 3 | 171 |
+| Discoverable, top 3 | 173 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 167 |
-| Callable: refusal | 2 |
+| Callable: ok | 168 |
+| Callable: refusal | 3 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
-| Callable: not advertised (legacy) | 6 |
+| Callable: not advertised (legacy) | 4 |
 | Callable: skipped | 2 |
 
 ## The 15 largest schemas
@@ -82,12 +82,12 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #1) | ok (3 calls) | 97 |  |
 | `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 76 |  |
 | `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add an 18 minute travel buffer from my office to the clinic before my…" (en, #1) | ok | 239 |  |
-| `calendar_confirm_change` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
+| `calendar_confirm_change` | google | chat and voice | action | ok | "Complete or discard the latest pending calendar change, such as a del…" (derived, #1) | refusal | 39 | "No change was made. The pending change is missing, has expired, or Dan has not replied af…" |
 | `calendar_create_event` | google | chat and voice | action | ok | "add a meeting with Anna tomorrow at 10 to my calendar" (en, #1) | ok (4 calls, 1 typed refusals or failures proven) | 791 |  |
 | `calendar_create_events` | google | chat and voice | action | ok | "plan lunch with Peter on Thursday" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 349 |  |
-| `calendar_delete_event` | google | chat and voice | action | ok | "cancel the meeting tomorrow" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 50 |  |
+| `calendar_delete_event` | google | chat and voice | action | ok | "cancel the meeting tomorrow" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 50 |  |
 | `calendar_find_free_slots` | google | chat and voice | unclassified | ok | "when am I free on Friday" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 124 |  |
-| `calendar_get_pending_change` | google | HTTP only (legacy) | unclassified | ok | n/a | not advertised | 16 | kept for cached clients; the door refuses it |
+| `calendar_get_pending_change` | google | chat and voice | unclassified | ok | "Recover the latest actually staged calendar change and its original c…" (derived, #2) | ok | 16 |  |
 | `calendar_list_events` | google | chat and voice | read | ok | "what is on my calendar next week" (en, #2) | ok (6 calls, 1 typed refusals or failures proven) | 280 |  |
 | `calendar_move_event` | google | chat and voice | action | ok | "move my dentist appointment to Monday" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 227 |  |
 | `calendar_next_event` | google | chat and voice | unclassified | ok | "when is my next meeting" (en, #1) | ok (3 calls) | 53 |  |
@@ -209,7 +209,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `search_x` | pi | chat and voice | read | ok | "search recent public posts on X for model releases" (en, #1) | ok | 53 |  |
 | `set_jarvis_model` | core | chat and voice | action | ok | "turn up the reasoning" (en, #1) | ok (3 calls) | 59 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
-| `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 1114 |  |
+| `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #3) | ok (3 calls) | 1114 |  |
 | `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |

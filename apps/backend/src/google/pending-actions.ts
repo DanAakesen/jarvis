@@ -38,10 +38,20 @@ interface PendingAction {
   readonly createdAt: number;
   readonly summary: string;
   readonly items?: readonly string[];
+  /** A destructive write: a card tap approves it, and a reply only when the caller's gate also accepts that reply. */
+  readonly guardedReply?: true;
+  /** Identifies the exact write, so a repeated proposal is not asked twice. */
+  readonly requestKey?: string;
   readonly execute: (signal: AbortSignal) => Promise<unknown>;
   readonly confirmation: Confirmation;
   notificationReady?: Promise<void>;
 }
+
+/** Throws a refusal when an agreeing reply is not proof enough for a guarded action. */
+export type ReplyGate = (
+  action: { readonly sourceMessageId: string; readonly sourceSessionId: string },
+  reply: ConversationMessage,
+) => Promise<void>;
 
 export class PendingGoogleActions {
   onChanged: () => void = () => {};
@@ -95,6 +105,7 @@ export class PendingGoogleActions {
     readonly status: 'awaiting_confirmation';
     readonly summary: string;
     readonly confirmationCode: string;
+    readonly expiresAt: string;
     readonly instruction: string;
     readonly items?: readonly { readonly summary: string }[];
   } {
@@ -190,16 +201,36 @@ export class PendingGoogleActions {
     message: ConversationMessage | undefined,
     signal: AbortSignal,
     decide: ApprovalDecider = fastApprovalDecider,
+    gate?: ReplyGate,
   ): Promise<unknown> {
     const eligible = this.eligible(scope, code, message);
     if (!eligible) throw new ToolRefusal(approvalNotPending);
     const { action } = eligible;
     const verdict = await action.confirmation.decision(eligible.message, decide, signal);
-    // The interpreter awaited: another confirmation may have consumed, replaced or expired this action meanwhile.
+    if (verdict === 'approve' && action.guardedReply) {
+      if (!gate) throw new ToolRefusal(approvalNotPending);
+      await gate(action, eligible.message);
+    }
+    // The interpreter and gate awaited: another confirmation may have consumed, replaced or expired this action meanwhile.
     // Nothing below this check awaits before the action is consumed, so exactly one confirmation can proceed.
     this.removeExpired();
     if (signal.aborted || this.actions.get(code) !== action) throw new ToolRefusal(approvalNotPending);
     return this.complete(action, verdict, signal);
+  }
+
+  /** The proposal still waiting for Dan in this session, if any. */
+  waiting(scope: GoogleActionScope, sessionId: string) {
+    this.removeExpired();
+    const action = [...this.actions.values()].find((candidate) =>
+      candidate.scope === scope && candidate.sourceSessionId === sessionId);
+    return action ? {
+      sourceMessageId: action.sourceMessageId,
+      sourceSessionId: action.sourceSessionId,
+      requestKey: action.requestKey,
+      summary: action.summary,
+      confirmationCode: action.code,
+      expiresAt: action.confirmation.presentation.expiresAt,
+    } : undefined;
   }
 
   pendingBrowserConfirmations(): readonly BrowserConfirmation[] {

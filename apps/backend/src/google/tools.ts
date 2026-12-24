@@ -66,7 +66,7 @@ import {
   type MirrorEmails,
 } from './calendar-mirror.js';
 import { alignRecurrenceKind, calendarIdPattern, eventsPath } from './calendar-series.js';
-import { PendingGoogleActions, type GoogleActionScope } from './pending-actions.js';
+import { PendingGoogleActions, type GoogleActionScope, type ReplyGate } from './pending-actions.js';
 import { classifyApprovalReply } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { safeErrorFields } from '../logging.js';
@@ -1035,6 +1035,64 @@ function declinedByDan(event: Record<string, unknown>): boolean {
   });
 }
 
+/** A turn whose words were spoken. A transcript can arrive after the question it seems to answer. */
+function spokenRequest(request: FastifyRequest): boolean {
+  return request.headers['x-jarvis-voice-item-id'] !== undefined ||
+    request.headers['x-jarvis-phone-session-id'] !== undefined ||
+    (request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice');
+}
+
+/** True when this is Dan's first message after the asking turn and it follows that turn's own reply. */
+async function repliesToQuestion(
+  request: FastifyRequest, sessionId: string, askedIn: string, replyId: string,
+): Promise<boolean> {
+  const store = request.server?.conversationStore;
+  if (!store) return false;
+  const [next] = await store.getDanMessagesAfter({ sessionId, after: askedIn, limit: 1 });
+  if (next?.id !== replyId) return false;
+  const { messages: [previous] } = await store.getHistory({ sessionId, before: replyId, limit: 1 });
+  return previous?.role === 'jarvis' && previous.replyToTurnId === askedIn;
+}
+
+// A delete needs a card tap or a typed reply to the question just asked; an earlier or unrelated "yes" is not one.
+function deleteReplyGate(request: FastifyRequest): ReplyGate {
+  return async ({ sourceMessageId, sourceSessionId }, reply) => {
+    if (spokenRequest(request)) {
+      throw new ToolRefusal('Nothing was deleted. A spoken yes cannot delete a calendar event. Tell Dan to tap Approve on Now or in the notification.');
+    }
+    if (!await repliesToQuestion(request, sourceSessionId, sourceMessageId, reply.id)) {
+      throw new ToolRefusal('Nothing was deleted. Dan’s message does not directly answer the delete question. If he still wants it, call calendar_delete_event again and ask him, or he can tap Approve.');
+    }
+  };
+}
+
+function deleteQuestion(
+  request: FastifyRequest,
+  pending: { readonly summary: string; readonly confirmationCode: string; readonly expiresAt: string },
+) {
+  return {
+    status: 'awaiting_confirmation' as const,
+    summary: pending.summary,
+    confirmationCode: pending.confirmationCode,
+    expiresAt: pending.expiresAt,
+    instruction: spokenRequest(request)
+      ? 'Nothing has been deleted. Tell Dan in one short sentence what would be deleted and that he approves it by tapping Approve on Now or in the notification. A spoken yes does not delete. Never say it is deleted.'
+      : 'Nothing has been deleted. Ask Dan one short yes-or-no question naming the event and date, without showing the code; he can also tap Approve on Now. Only when his next reply agrees, call calendar_confirm_change with confirmationCode. Never say it is deleted before that succeeds.',
+  };
+}
+
+function deleteSummary(event: Record<string, unknown>, timeZone: string, mirrored: boolean): string {
+  const when = safeReadout(() => {
+    const preview = eventSummary(event, timeZone);
+    return 'startLocal' in preview ? preview.startLocal : `${preview.start}, all day`;
+  });
+  const title = `"${event.summary}"${when ? ` (${when})` : ''}`;
+  const what = Array.isArray(event.recurrence) && event.recurrence.length > 0
+    ? `the whole series ${title}, every occurrence,`
+    : typeof event.recurringEventId === 'string' ? `only this occurrence of ${title}` : title;
+  return `Delete ${what} from Google Calendar.${mirrored ? ' It is also cancelled on your work calendar.' : ''}`;
+}
+
 function confirmationResult(
   pending: PendingGoogleActions,
   scope: GoogleActionScope,
@@ -1044,7 +1102,7 @@ function confirmationResult(
 ): Promise<unknown> {
   const code = string(object(input)?.confirmationCode, 'Confirmation code', 8, 8);
   return currentDanMessage(request)
-    .then((message) => pending.confirm(scope, code, message, signal, approvalDeciderFor(request)))
+    .then((message) => pending.confirm(scope, code, message, signal, approvalDeciderFor(request), deleteReplyGate(request)))
     .catch((error) => {
       if (error instanceof GoogleApiError) googleFailure(error);
       throw error;
@@ -2270,7 +2328,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_delete_event',
-      description: 'Delete the exact event occurrence, or use scope="series" to delete its whole recurring series. Use the actual occurrence/master id.',
+      description: 'Ask Dan to confirm deleting the exact event occurrence, or with scope="series" its whole recurring series. Use the actual occurrence/master id. Nothing is deleted until he taps Approve, or agrees in a typed reply and you call calendar_confirm_change. A spoken yes cannot delete.',
       inputSchema: {
         type: 'object',
         properties: { eventId: { type: 'string', minLength: 1, maxLength: 512 }, scope: { type: 'string', enum: ['instance', 'series'] } },
@@ -2280,9 +2338,8 @@ export function createGoogleModule(
       sensitive: true,
       receipt: {
         intent: () => 'delete a calendar event',
-        changed: (result) => result.status === 'completed'
-          ? `I deleted ${about('event', result.event)} from your calendar${result.workCalendarMirrored === true ? ' and cancelled it on your work calendar' : ''}.`
-          : undefined,
+        // This call only asks; calendar_confirm_change reports the deletion.
+        changed: () => undefined,
       },
       execute: async (raw, request, signal) => {
         refuseInWake(request, 'A background check never deletes events from Dan’s Google Calendar. Nothing was deleted.');
@@ -2294,27 +2351,53 @@ export function createGoogleModule(
         try {
           const target = await calendarTarget(google, eventId, scope, signal);
           const event = target.event;
+          if (event.status === 'cancelled') throw new ToolRefusal('That event is already deleted. Nothing was changed.');
+          const etag = eventEtag(event);
           const sendToWork = Boolean(mirrorEmail && hasMirrorAttendee(event, mirrorEmail));
           const path = withSendUpdates(`/calendars/primary/events/${encodeURIComponent(target.id)}`, sendToWork ? 'all' : undefined);
-          return pendingActions.executeRequested({
-          signal, requestKey: JSON.stringify(raw),
+          const requestKey = JSON.stringify([target.id, etag, sendToWork]);
+          signal.throwIfAborted();
+          const waiting = pendingActions.waiting('calendar', source.sessionId);
+          if (waiting?.sourceMessageId === source.id) {
+            if (waiting.requestKey !== requestKey) {
+              throw new ToolRefusal('Another delete is waiting for Dan’s answer. Ask about that one first, one delete at a time. Nothing was deleted.');
+            }
+            return deleteQuestion(request, waiting);
+          }
+          if (waiting?.requestKey === requestKey && (spokenRequest(request) ||
+              await repliesToQuestion(request, source.sessionId, waiting.sourceMessageId, source.id))) {
+            return deleteQuestion(request, waiting);
+          }
+          return deleteQuestion(request, pendingActions.stage({
             scope: 'calendar',
             sourceMessageId: source.id,
             sourceSessionId: source.sessionId,
-            summary: `Delete "${event.summary}" from Google Calendar.`,
+            summary: deleteSummary(event, timeZone, sendToWork),
+            guardedReply: true,
+            requestKey,
             execute: async (confirmSignal) => {
               try {
-                await google.request('calendar', path, { method: 'DELETE', ifMatch: eventEtag(event), signal: confirmSignal });
-                stageDeletedCalendarEvent('primary', target.id);
+                await google.request('calendar', path, { method: 'DELETE', ifMatch: etag, signal: confirmSignal });
+              } catch (error) {
+                if (!(error instanceof GoogleApiError) || error.kind === 'uncertain') googleFailure(error, 'calendar event');
                 return {
-                  status: 'completed',
-                  detail: 'The event was deleted from Google Calendar.',
-                  event: event.summary,
-                  ...(sendToWork ? { workCalendarMirrored: true } : {}),
+                  status: 'failed',
+                  deleted: false,
+                  detail: error.statusCode === 412 ? 'The event changed after Dan was asked, so nothing was deleted. Ask again.'
+                    : error.statusCode === 404 || error.statusCode === 410 ? 'The event no longer exists, so there was nothing to delete.'
+                      : `${googleFailureReason(error, 'calendar event')} Nothing was deleted.`,
                 };
-              } catch (error) { googleFailure(error, 'calendar event'); }
+              }
+              stageDeletedCalendarEvent('primary', target.id);
+              return {
+                status: 'completed',
+                deleted: true,
+                detail: 'The event was deleted from Google Calendar.',
+                event: event.summary,
+                ...(sendToWork ? { workCalendarMirrored: true } : {}),
+              };
             },
-          });
+          }));
         } catch (error) { googleFailure(error, 'calendar event'); }
       },
     },
@@ -2337,9 +2420,15 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_confirm_change',
-      description: 'Complete or discard the latest pending calendar change using its returned code. The server reads Dan’s own later message (within ten minutes) to decide whether it approves or declines; nothing you pass can approve it. If the server finds his reply unclear it refuses; then ask him one short natural question instead of repeating the proposal.',
+      description: 'Complete or discard the latest pending calendar change, such as a delete, using its returned code. The server reads Dan’s own later message (within ten minutes) to decide whether it approves or declines; nothing you pass can approve it. If the server finds his reply unclear it refuses; then ask him one short natural question instead of repeating the proposal.',
       inputSchema: confirmationSchema,
       sensitive: true,
+      receipt: {
+        intent: () => 'confirm a calendar change',
+        changed: (result) => result.status === 'completed' && result.deleted === true
+          ? `I deleted ${about('event', result.event)} from your calendar${result.workCalendarMirrored === true ? ' and cancelled it on your work calendar' : ''}.`
+          : undefined,
+      },
       execute: (input, request, signal) => confirmationResult(
         pendingActions, 'calendar', request, input, signal,
       ),

@@ -90,8 +90,10 @@ function setupChatApp(
   const store = {
     getSession: async (id: string) => ({ id, channel, language: 'en', startedAt: new Date(), endedAt: null }),
     getMessageSessionId: async () => '7',
-    getHistory: async () => ({
-      messages: messages.map((message) => ({
+    getHistory: async (input?: { before?: string; limit?: number }) => ({
+      messages: (input?.before
+        ? messages.filter((message) => Number(message.id) < Number(input.before)).slice(-(input.limit ?? messages.length))
+        : messages).map((message) => ({
         ...message,
         channel,
         language: 'en',
@@ -109,6 +111,7 @@ function setupChatApp(
       model: string | null;
       blocks?: readonly ChatBlock[];
       nativeResults?: readonly NativeResult[];
+      replyToTurnId?: string;
     }) => {
       const id = String(messages.length + 1);
       if (input.role === 'dan') running.lastDanId = id;
@@ -121,6 +124,7 @@ function setupChatApp(
         at: new Date(),
         ...(input.blocks ? { blocks: input.blocks } : {}),
         ...(input.nativeResults ? { nativeResults: input.nativeResults } : {}),
+        ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
       };
       messages.push(message);
       return message;
@@ -141,7 +145,8 @@ function setupChatApp(
       });
       return { id: String(100 + savedVoiceWindows.length), sessionId, role: 'jarvis' as const, text, model: null, at: new Date(), blocks: [block], ...(nativeResult ? { nativeResults: [nativeResult] } : {}) };
     },
-    getDanMessagesAfter: async () => [],
+    getDanMessagesAfter: async ({ after }: { after: string }) =>
+      messages.filter((message) => message.role === 'dan' && Number(message.id) > Number(after)),
     getDanMessageIdBySourceItemId: async () => null,
     readRecentUserMessages: async () => [],
   } as unknown as ConversationStore;
@@ -505,14 +510,29 @@ describe('server-derived nativeResults (#2588)', () => {
       tools: googleTools.filter((tool) => tool.name.startsWith('calendar_')),
     };
 
-    // Turn 1: list primary + secondary (verified readOnly), create an event, delete ev-primary -> ev-primary pruned!
+    // Turn 1: list primary + secondary (verified readOnly), create an event and ask to delete ev-primary (only asked).
+    // Turn 2: Dan says yes; list again and confirm the delete -> ev-primary pruned!
+    let turnNumber = 0;
+    let deleteCode = '';
     const { app, runTurn } = setupChatApp(async function* (server, turnId) {
+      turnNumber += 1;
       await server.inject({
         method: 'POST',
         url: '/tools/calendar_list_events',
         payload: { start: '2026-12-15', end: '2026-12-15', present: 'visual' },
         headers: authHeaders(turnId),
       });
+      if (turnNumber === 2) {
+        const confirmed = await server.inject({
+          method: 'POST',
+          url: '/tools/calendar_confirm_change',
+          payload: { confirmationCode: deleteCode },
+          headers: authHeaders(turnId),
+        });
+        expect(confirmed.json()).toMatchObject({ outcome: 'ok', result: { status: 'completed', deleted: true } });
+        yield 'Deleted.';
+        return;
+      }
       await server.inject({
         method: 'POST',
         url: '/tools/calendar_create_event',
@@ -523,13 +543,15 @@ describe('server-derived nativeResults (#2588)', () => {
         },
         headers: authHeaders(turnId),
       });
-      await server.inject({
+      const asked = await server.inject({
         method: 'POST',
         url: '/tools/calendar_delete_event',
         payload: { eventId: 'ev-primary' },
         headers: authHeaders(turnId),
       });
-      yield 'Updated your calendar.';
+      expect(asked.json()).toMatchObject({ outcome: 'ok', result: { status: 'awaiting_confirmation' } });
+      deleteCode = asked.json().result.confirmationCode as string;
+      yield 'Added Gym. Delete Dentist?';
     }, [calendarModule]);
 
     const frames1 = await runTurn('Check, add Gym, and cancel Dentist');
@@ -537,11 +559,19 @@ describe('server-derived nativeResults (#2588)', () => {
     const blocks1 = done1.data.blocks as ChatBlock[];
     const native1 = done1.data.nativeResults as NativeResult[];
     expect(createCalls).toBe(1);
+    expect(googleRequests.filter((call) => call.method === 'DELETE')).toHaveLength(0);
     expect(blocks1).toHaveLength(2);
-    expect(native1).toEqual([
+    expect((native1[0] as { events: { eventId: string }[] }).events.map((event) => event.eventId)).toEqual(['ev-primary', 'ev-secondary']);
+
+    const frames2 = await runTurn('Yes');
+    const done2 = frames2.find((frame) => frame.name === 'done')!;
+    const blocks2 = done2.data.blocks as ChatBlock[];
+    expect(googleRequests.filter((call) => call.method === 'DELETE')).toHaveLength(1);
+    expect(blocks2).toHaveLength(1);
+    expect(done2.data.nativeResults).toEqual([
       {
         version: 1,
-        blockId: blocks1[0]!.id,
+        blockId: blocks2[0]!.id,
         kind: 'calendar-schedule',
         timeZone: 'Europe/Copenhagen',
         range: { start: '2026-12-14T23:00:00.000Z', end: '2026-12-15T23:00:00.000Z' },
@@ -556,18 +586,18 @@ describe('server-derived nativeResults (#2588)', () => {
           end: '2026-12-15T16:00:00.000Z',
         }],
       },
-      {
-        version: 1,
-        blockId: blocks1[1]!.id,
-        kind: 'calendar',
-        events: [{ eventId: 'ev-created-1', calendarId: 'primary', readOnly: false }],
-      },
     ]);
+    expect(native1[1]).toEqual({
+      version: 1,
+      blockId: blocks1[1]!.id,
+      kind: 'calendar',
+      events: [{ eventId: 'ev-created-1', calendarId: 'primary', readOnly: false }],
+    });
     // Fallback items match exact pruned membership for each displayed block.
-    expect('view' in blocks1[0]!.data && blocks1[0]!.data.view.renderer === 'list' && blocks1[0]!.data.view.data.items).toHaveLength(1);
+    expect('view' in blocks2[0]!.data && blocks2[0]!.data.view.renderer === 'list' && blocks2[0]!.data.view.data.items).toHaveLength(1);
     expect('view' in blocks1[1]!.data && blocks1[1]!.data.view.renderer === 'list' && blocks1[1]!.data.view.data.items).toHaveLength(1);
 
-    // Turn 2: unknown accessRole on single-event lookup (calendarList 403) + free slots -> left static (no nativeResults).
+    // Next: unknown accessRole on single-event lookup (calendarList 403) + free slots -> left static (no nativeResults).
     listForbidden = true;
     const resExact = await app.inject({
       method: 'POST',
