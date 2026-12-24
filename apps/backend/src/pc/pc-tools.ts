@@ -14,6 +14,7 @@ import {
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { isJevFailure } from '../core/jev.js';
 import { currentConfirmationTurn } from '../core/owner-interactions.js';
+import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import {
   afterAppLaunches, isLaunchingApp, isSameApp, repeatedAppOpen, turnAppLaunches,
 } from '../core/app-launch.js';
@@ -29,10 +30,15 @@ import {
 } from '../core/keyboard-actions.js';
 import {
   checkPcActGoal,
+  describePcActStop,
+  hasQuotedText,
   isObservedApplication,
+  newDocumentWrite,
   runPcAct,
   UnconfirmedInput,
   type PcActBridge,
+  type PcActStepReached,
+  type PcActStop,
   type PcActOptions,
   type PcActPlanner,
   type PcActVisionModel,
@@ -346,6 +352,7 @@ export interface PcModuleOptions {
   readonly pcActPlanner?: PcActPlanner;
   readonly pcActVisionModel?: PcActVisionModel;
   readonly onPcActStep?: PcActOptions['onStep'];
+  readonly onPcActStop?: (stop: PcActStop) => void;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -1078,6 +1085,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
           let observed = false;
           let switched: ToolRefusal | undefined;
+          // How far the current step got, to say why a requested text was not written.
+          let step: PcActStepReached = {};
           // Holds the rest of this request, and a hand-off back to Voice, to what this run worked in.
           const keepTarget = (document: PcDocument | undefined): void => {
             const windowId = guarded.usedWindow();
@@ -1122,6 +1131,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           };
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
+              step = {};
               let snapshot;
               try {
                 snapshot = await guarded.observe(commandSignal).catch(async (error: unknown) => {
@@ -1149,6 +1159,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             windowTitle: (commandSignal) => guarded.windowTitle!(commandSignal),
             browserContext: (commandSignal) => guarded.browserContext!(commandSignal),
             act: async (action, commandSignal) => {
+              step.input = true;
               if (!inBlankDocument || (action.action !== 'type' && action.action !== 'type_focused'))
                 return guarded.act(action, commandSignal);
               try {
@@ -1175,6 +1186,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               }
             },
             actPoint: async (action, commandSignal) => {
+              step.input = true;
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
               return guarded.sendInput(
               action.action === 'click'
@@ -1203,7 +1215,18 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           let stoppedIn: string | undefined;
           const planner: PcActPlanner = {
             decide: async (choice, commandSignal) => {
-              const decision = await options.pcActPlanner!.decide(choice, commandSignal);
+              step = { asked: choice };
+              const bound = writing && !writing.text && !guarded.sent() && choice.step === 1
+                ? newDocumentWrite(choice.goal,
+                  (await readAttachedOwnerMessage(request, commandSignal).catch(() => undefined))?.text,
+                  choice.snapshot)
+                : undefined;
+              const decision = bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
+              step.decision = decision;
+              // Nothing has been written, so a quoted text cannot already be there.
+              if (writing && !writing.text && !guarded.sent() && decision && !isJevFailure(decision) &&
+                  decision.operation === 'done' && hasQuotedText(choice.goal))
+                throw new ToolRefusal('The decision provider reported the text as written before anything was typed.');
               if (decision && !isJevFailure(decision) &&
                   !['scroll_up', 'scroll_down', 'wait'].includes(decision.operation) &&
                   !(decision.operation === 'done' && guarded.sent())) {
@@ -1229,6 +1252,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           };
           // A goal that cannot run is corrected and asked again; it is not the document's one write.
           if (inBlankDocument) checkPcActGoal(input, request, true);
+          const goal = isRecord(input) && typeof input.goal === 'string' ? input.goal : '';
+          const reportStop = (): void => {
+            if (!writing && !hasQuotedText(goal)) return;
+            options.onPcActStop?.(describePcActStop(step, {
+              goal, newDocument: inBlankDocument, cancelled: signal.aborted,
+              unconfirmed: writing?.text === 'unconfirmed', switched: Boolean(switched),
+            }));
+          };
           let acted;
           try {
             acted = await runPcAct(input, request, signal, bridge, {
@@ -1243,6 +1274,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           } catch (error) {
             const nothingSent = !guarded.sent() &&
               (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown));
+            if (writing ? writing.text !== 'entered' : !guarded.sent()) reportStop();
             if (writing && writing.text !== 'entered' && !guarded.sent()) {
               writing.failed = true;
               holdLacking(writing.app);
@@ -1261,6 +1293,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             throw error;
           }
           if (writing && acted.textEntered) writing.written = true;
+          // A run can end as finished without ever typing the text.
+          if (!acted.textEntered && (writing ? !writing.text : !guarded.sent())) reportStop();
           noteActed();
           if (switched) {
             recordKept();

@@ -1281,6 +1281,7 @@ try {
     ...(pcActPlanner ? {
       pcActPlanner,
       onPcActStep: (activity) => logger.info(activity, 'pc_act.step'),
+      onPcActStop: (stop) => logger.info(stop, 'pc_act.document_stop'),
     } : {}),
     ...(pcStatusStore ? {
       onStatusChange: (online, controlPaused) => pcStatusStore.setStatus(online, controlPaused),
