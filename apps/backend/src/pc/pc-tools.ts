@@ -66,8 +66,9 @@ const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex 
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
 const pcRefused = 'The PC refused that action.';
-const olderDocumentNote = 'The Jarvis app on this PC cannot make a new document itself, so none was made. Open a new blank tab or document before typing.';
+const olderDocumentNote = 'The Jarvis app on this PC cannot make a new document, so nothing was typed and nothing may be typed there. Reopen Jarvis on the PC to update it, then ask again.';
 const unprovenDocumentNote = 'No new empty document could be confirmed, so nothing was typed and nothing may be typed there.';
+const noNewDocument = 'No new empty document was made, so nothing was typed. Tell Dan, and do not type it into another window of that app.';
 /** A target that is one identified window. */
 type WindowTarget = { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument; apps?: readonly string[] };
 /** Where pc_open said follow-on input of the same turn may go. */
@@ -543,7 +544,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
   // Window ids of the empty documents the PC made. Each is already a new tab and takes one write.
   const blankDocuments = new Set<string>();
   // One new document per app and turn: a repeat gets the same one, and an unknown outcome is never retried.
-  const turnDocuments = new Map<string, { app: string; made: Promise<Record<string, unknown>> }[]>();
+  const turnDocuments = new Map<string, { app: string; made: Promise<Record<string, unknown>>; failed?: true }[]>();
   const holdUse = (): PcWindowUse | undefined => {
     const use = pcTurn.getStore()?.used;
     if (use) recordUse(use, heldWindow(targets.get()));
@@ -661,8 +662,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
   };
   // Sends the new-document request for an app, also one this turn already launched: the PC adds the tab to it.
   const newDocument = (
-    input: Record<string, unknown> & { value: string }, already: ReturnType<typeof repeatedAppOpen>,
-    signal: AbortSignal, logger: PcTimingLogger,
+    input: Record<string, unknown> & { value: string }, signal: AbortSignal, logger: PcTimingLogger,
   ) => () => {
     const made = (async (): Promise<Record<string, unknown>> => {
       try {
@@ -677,11 +677,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         if (blankDocuments.size > maxTurnTargets) blankDocuments.delete(blankDocuments.values().next().value!);
         return { ...receipt, newDocument: true };
       } catch (error) {
-        // An older PC app refuses the argument before doing anything, so the app is opened as before.
+        // An older PC app refuses the argument before doing anything. A plain open could hand over text Dan already has.
         if (!(error instanceof ToolRefusal && error.message === pcRefused)) throw error;
-        const plain = already && 'receipt' in already ? already.receipt : await runPcOpen(pc, already
-          ? { target: 'window', value: already.switchTo } : { target: 'app', value: input.value }, signal, logger);
-        return { ...plain, newDocument: false, note: olderDocumentNote };
+        return { app: input.value, inFront: false, newDocument: false, note: olderDocumentNote };
       }
     })();
     const turn = currentConfirmationTurn();
@@ -689,12 +687,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     const documents = turnDocuments.get(turn) ?? [];
     turnDocuments.set(turn, documents);
     if (turnDocuments.size > maxTurnTargets) turnDocuments.delete(turnDocuments.keys().next().value!);
-    const entry = { app: input.value, made };
+    const entry: (typeof documents)[number] = { app: input.value, made };
     documents.push(entry);
-    // Nothing was made, so a later call of the turn runs as usual.
-    const forget = () => { documents.splice(documents.indexOf(entry), 1); };
-    void made.then((receipt) => { if (receipt.note === olderDocumentNote) forget(); },
-      (error: unknown) => { if (error instanceof ToolRefusal) forget(); });
+    void made.then((receipt) => { if (receipt.newDocument === false) entry.failed = true; }, (error: unknown) => {
+      // A refusal opened nothing, such as an ambiguous name, so a later call of the turn runs as usual.
+      if (error instanceof ToolRefusal) documents.splice(documents.indexOf(entry), 1);
+      else entry.failed = true;
+    });
     return made;
   };
   const open = async (
@@ -710,13 +709,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       if (document) {
         const receipt = await untilAborted(document.made, signal);
         const held = heldWindow(targets.get()).windowId;
-        if (!held || typeof receipt.windowId !== 'string' || held === receipt.windowId) {
-          return { ...receipt, alreadyOpened: true };
-        }
-        requested = { target: 'window', value: receipt.windowId };
+        // No document was made, so a repeat holds the turn to nothing, not to wherever it has moved since.
+        if (typeof receipt.windowId !== 'string') send = async () => ({ ...receipt, alreadyOpened: true });
+        else if (!held || held === receipt.windowId) return { ...receipt, alreadyOpened: true };
+        else requested = { target: 'window', value: receipt.windowId };
       } else {
         const already = repeatedAppOpen(app, () => heldWindow(targets.get()).windowId);
-        if (input.newDocument === true) send = newDocument({ ...input, value: app }, already, signal, logger);
+        if (input.newDocument === true) send = newDocument({ ...input, value: app }, signal, logger);
         else if (already && 'receipt' in already) return already.receipt;
         else if (already) requested = { target: 'window', value: already.switchTo };
       }
@@ -988,6 +987,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           let guarded = guardedPcActBridge(pc, request.log, held, held?.carried ? carriedWindowMoved
             : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved);
           const inBlankDocument = held?.windowId !== undefined && !held.carried && blankDocuments.has(held.windowId);
+          // A window switch can land back on text Dan already has, so after a failed new document only another proven
+          // one, or a different app opened by name, is written to.
+          const turnId = currentConfirmationTurn();
+          const failed = turnId ? turnDocuments.get(turnId)?.filter((entry) => entry.failed) ?? [] : [];
+          if (failed.length && !inBlankDocument && !(held && 'apps' in held && held.apps &&
+              !held.apps.some((app) => failed.some((entry) => isSameApp(app, entry.app))))) {
+            throw new ToolRefusal(noNewDocument);
+          }
           // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
           // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
           let observed = false;

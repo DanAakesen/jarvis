@@ -2491,13 +2491,24 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     const writing = 'Write my vault tasks in a new Notepad tab';
 
     it.each([true, false])(
-      'keeps working with an older PC app that refuses newDocument, launched beside the turn: %s',
+      'types nothing when an older PC app refuses newDocument, launched beside the turn: %s',
       async (beside) => {
         const results: unknown[] = [];
+        const script = scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]);
         const h = pcHarness({
           onDecision: beside ? alsoOpens('Notepad') : pcDecision('pc_app_open', 'thing', 0.2),
+          pcActPlanner: script,
           async *piStream(_input, { callTool }) {
-            results.push((await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true })).body);
+            const call = async (name: string, payload: Record<string, unknown>) =>
+              results.push((await callTool(name, payload)).body);
+            const type = () => call('pc_act', { goal: 'Type "Call the dentist" into Notepad' });
+            await call('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+            await type();
+            await call('pc_open', { target: 'app', value: 'Notepad' });
+            await type();
+            // The Notepad Dan already had open, with his text in it.
+            await call('pc_open', { target: 'window', value: snapshotIdFor('window', 'notepad') });
+            await type();
             yield 'Checked.';
           },
         });
@@ -2505,14 +2516,41 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
         await h.sendChat(writing);
 
-        expect(results).toMatchObject([{
-          outcome: 'ok', result: { newDocument: false, note: expect.stringContaining('Open a new blank tab') },
-        }]);
+        const refused = { outcome: 'refused' };
+        const none = { newDocument: false, inFront: false, note: expect.stringContaining('nothing was typed') };
+        expect(results).toMatchObject([
+          { outcome: 'ok', result: none }, refused,
+          { outcome: 'ok', result: { ...none, alreadyOpened: true } }, refused,
+          { outcome: 'ok' }, refused,
+        ]);
+        expect(results[0]).not.toHaveProperty('result.windowId');
         const plain = { app: 'Notepad' };
         const asked = { app: 'Notepad', newDocument: true };
-        expect(h.pc.commands.map(({ arguments: args }) => args)).toStrictEqual(beside ? [plain, asked] : [asked, plain]);
+        expect(h.pc.commands.filter(({ command }) => command === 'open_app').map(({ arguments: args }) => args))
+          .toStrictEqual(beside ? [plain, asked] : [asked]);
+        expect(h.pc.commands.filter(({ command }) => command === 'uia_act')).toEqual([]);
       },
     );
+
+    it('still writes into another app opened by name after a new document failed', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([{ operation: 'type_focused', text_value: 'value_0' }, { operation: 'done' }]),
+        async *piStream(_input, { callTool }) {
+          await callTool('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          await callTool('pc_open', { target: 'app', value: 'Spotify' });
+          results.push((await callTool('pc_act', { goal: 'Type "Jazz" into Spotify' })).body);
+          yield 'Checked.';
+        },
+      });
+      h.pc.newDocuments = 'older';
+
+      await h.sendChat('Write my vault tasks in a new Notepad tab, then search Spotify for Jazz');
+
+      expect(results).toMatchObject([{ outcome: 'ok' }]);
+      expect(h.pc.typed).toEqual(['Jazz']);
+    });
 
     it.each(['unproven', 'garbled'] as const)(
       'types nothing and asks once when the new document is %s',
