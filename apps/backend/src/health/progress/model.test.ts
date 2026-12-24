@@ -256,6 +256,24 @@ describe('training', () => {
     expect(training.muscleGroups).toEqual([{ group: 'Chest', sessions: 1 }]);
   });
 
+  it('keeps a Cardio-only log without a run title out of muscle frequency and off the gym workout', () => {
+    const training = build({
+      workouts: [
+        workout('monday', '2026-05-11', '10:00', 'traditional_strength_training'),
+        workout('tuesday', '2026-05-12', '10:00', 'traditional_strength_training'),
+      ],
+      entries: [
+        entry('muscles', '2026-05-11', '10:30', 'Chest'),
+        entry('untitled', '2026-05-11', '11:00', 'Cardio', { session_type: 'cardio' }),
+        entry('bike', '2026-05-12', '11:00', 'Cardio', { session_type: 'cardio', title: 'Gym bike' }),
+      ],
+    }).training.current;
+    expect(training.sessions.filter(session => session.category === 'gym').map(session => [session.id, session.muscleGroups]))
+      .toEqual([['monday', ['Chest']], ['tuesday', []]]);
+    expect(training.muscleDays).toEqual([{ date: '2026-05-11', muscleGroups: ['Chest'], appleWorkoutIds: ['monday'] }]);
+    expect(training.muscleGroups).toEqual([{ group: 'Chest', sessions: 1 }]);
+  });
+
   it('shows generic strength labels without counting them, and counts the workout once its Apple type arrives', () => {
     const logs = [entry('log', '2026-05-11', '08:00', 'Chest')];
     const generic = (activity_identifier: string | null) =>
