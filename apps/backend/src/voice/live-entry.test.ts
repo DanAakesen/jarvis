@@ -47,6 +47,7 @@ import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.te
 import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFoundryService } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { registerVoiceSettingsRoutes, VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import { createArmModelCatalogueReader } from '../core/model-catalog.js';
 import { createLiveSpokenReplies, LIVE_HEARD_QUIET_MS, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
@@ -9060,6 +9061,71 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ]);
       expect(rows('delegation').map(row => row.epoch)).toEqual([1, 2]);
       expect(logs.join('\n')).not.toContain('PRIVATE');
+    });
+
+    // SIMULATED provider frames: whether Azure reflects input audio or delivers words this late is what these rows are to find out.
+    it('logs how much reflected input audio a delegation follows, and words that arrive after PI was asked, never the audio or words', async () => {
+      const logs: string[] = [];
+      const { service, provider, sessionId } = await startTrialCall({ logs });
+      const stages = (stage: string) => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"'))
+        .map(line => JSON.parse(line) as Record<string, unknown>).filter(row => row.stage === stage);
+      const input = (delta: string, start_ms: number) => service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 200 });
+      const audio = Buffer.alloc(100 * 48, 7).toString('base64');
+
+      service.emit(sessionId, { type: 'session.input_audio.append', audio });
+      service.emit(sessionId, { type: 'session.input_audio.append', audio });
+      input('PRIVATE-ASK', 100);
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 1_000, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+      await until(() => provider.runs.length === 1, 'PI asked');
+      input('PRIVATE-NEXT', 1_200);
+      input('PRIVATE-LATE', 400);
+      input('PRIVATE-LATER', 700);
+      await until(() => stages('late_input').length > 0, 'the late words to be seen');
+      provider.runs[0]!.finish('Done.');
+      await quiet(200);
+
+      expect(stages('delegation')).toEqual([expect.objectContaining({ offsetMs: 1_000, inputAudioMs: 200 })]);
+      expect(stages('late_input')).toEqual([expect.objectContaining({ behindMs: 600 })]);
+      const everything = logs.join('\n');
+      for (const secret of ['PRIVATE-', audio.slice(0, 32)]) expect(everything).not.toContain(secret);
+    });
+
+    it('holds a bounded number of delegations for late words, writes a bounded number of rows and forgets them with the session', () => {
+      const rows: Record<string, unknown>[] = [];
+      const diagnostics = createLiveShareDiagnostics({ log: { info: fields => rows.push(fields) }, now: () => 0, sharing: () => false });
+      const send = (event: Record<string, unknown>) => diagnostics.provider(event, 1);
+      const delegate = (n: number) => send({ type: 'session.delegation.created', offset_ms: n * 1_000, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses' } });
+      const ask = (n: number) => send({ type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{}' } } });
+      const late = () => send({ type: 'session.input_transcript.delta', delta: 'PRIVATE', start_ms: 1, end_ms: 2 });
+      const lateRows = () => rows.filter(row => row.stage === 'late_input').length;
+      const ready = () => diagnostics.lifecycle({ kind: 'ready', epoch: 1 } as LiveLifecycleEvent);
+
+      ready();
+      for (let n = 1; n <= 33; n += 1) delegate(n);
+      ask(1);
+      late();
+      expect(lateRows()).toBe(0);
+      ask(2);
+      late();
+      late();
+      expect(lateRows()).toBe(1);
+      // The offset was used up, so a second call of the same delegation starts nothing.
+      ask(2);
+      late();
+      expect(lateRows()).toBe(1);
+
+      for (let n = 34; n <= 100; n += 1) { delegate(n); ask(n); late(); }
+      expect(lateRows()).toBe(50);
+
+      ready();
+      delegate(1);
+      diagnostics.lifecycle({ kind: 'ended', epoch: 1 } as LiveLifecycleEvent);
+      ready();
+      ask(1);
+      late();
+      expect(lateRows()).toBe(50);
     });
   });
 

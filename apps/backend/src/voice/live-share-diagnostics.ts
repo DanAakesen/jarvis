@@ -30,9 +30,21 @@ import { VOICE_TOOL_ASK_JARVIS } from './tool-contract.js';
  * Transcript fragments can arrive after the delegation they belong to, so `inputFragments` on `call` (counted at that later moment) is
  * the better reading when the two differ. None of this changes what the call does: every step here is observation, and a failure to log
  * is swallowed.
+ *
+ * Two readings are for attributing an ask that follows a camera report (#2634), which no documented event does:
+ *
+ *  - `offsetMs` and `inputAudioMs` on `delegation`: the delegation's place on the timeline, and how much of Dan's audio the sideband had
+ *    reflected by then (`session.input_audio.append`, PCM16 mono 24 kHz). Only its length is read. Absent when none was reflected.
+ *  - `late_input`  Words that start before an `ask_jarvis` delegation's `offset_ms` arrived after its call, `behindMs` before it. At
+ *                  most one row per ask and `LATE_MAX_ROWS` per session.
  */
 
 export const LIVE_SHARE_LOG = 'voice.live_entry.shared_view';
+
+const PCM_BYTES_PER_MS = 48;
+// Delegations whose offset is held for a later `ask_jarvis` call; the oldest is dropped first.
+const LATE_MAX_OFFSETS = 32;
+const LATE_MAX_ROWS = 50;
 
 // Shorter than `LIVE_SPEECH_GAP_MS`, which would read the model's answer to an interruption as the speech it was interrupted in.
 const OVERLAP_BREAK_MS = 500;
@@ -90,6 +102,16 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
   let answeredAt: { readonly tool: string; readonly at: number } | undefined;
   let modelSpans: Span[] = [];
   let danSpans: (Span & { readonly sharing: Sharing })[] = [];
+  let inputAudioBytes = 0;
+  const offsets = new Map<string, number>();
+  let askedUpTo: number | undefined;
+  let lateRows = 0;
+  const clearAttribution = () => {
+    inputAudioBytes = 0;
+    offsets.clear();
+    askedUpTo = undefined;
+    lateRows = 0;
+  };
 
   const emit = (fields: Record<string, unknown>) => {
     try {
@@ -134,11 +156,13 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
         answeredAt = undefined;
         modelSpans = [];
         danSpans = [];
+        clearAttribution();
       } else if (event.kind === 'share') {
         emit({ stage: 'share', epoch: event.epoch, source: event.source, state: event.state });
       } else if (event.kind === 'ended' && event.epoch === epoch) {
         answeredAt = undefined;
         reportOverlaps();
+        clearAttribution();
         epoch = undefined;
       }
     },
@@ -151,6 +175,16 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
           if (end !== undefined) lastInputEnd = end;
           const fragment = readLiveFragment(event);
           if (fragment && danSpans.length < OVERLAP_MAX_FRAGMENTS) danSpans.push({ start: fragment.start, end: fragment.end, sharing: sharingNow() });
+          const start = millis(event.start_ms);
+          if (askedUpTo !== undefined && start !== undefined && start < askedUpTo && lateRows < LATE_MAX_ROWS) {
+            lateRows += 1;
+            emit({ stage: 'late_input', behindMs: Math.round(askedUpTo - start) });
+            askedUpTo = undefined;
+          }
+          return;
+        }
+        if (event.type === 'session.input_audio.append') {
+          if (typeof event.audio === 'string') inputAudioBytes += Buffer.byteLength(event.audio, 'base64');
           return;
         }
         if (event.type === 'session.output_transcript.delta') {
@@ -165,13 +199,26 @@ export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions)
         const signal = readLiveDelegationEvent(event);
         if (signal.kind === 'delegation') {
           const offset = millis(event.offset_ms);
+          if (offset !== undefined) {
+            offsets.set(signal.delegationId, offset);
+            if (offsets.size > LATE_MAX_OFFSETS) offsets.delete(offsets.keys().next().value!);
+          }
           emit({
             stage: 'delegation', target: signal.target, sharing: sharingNow(), inputFragments,
             ...(offset !== undefined && lastInputEnd !== undefined ? { sinceInputMs: Math.max(0, Math.round(offset - lastInputEnd)) } : {}),
+            ...(offset !== undefined ? { offsetMs: Math.round(offset) } : {}),
+            ...(inputAudioBytes > 0 ? { inputAudioMs: Math.round(inputAudioBytes / PCM_BYTES_PER_MS) } : {}),
           });
           inputFragments = 0;
         } else if (signal.kind === 'tool_call') {
+          const offset = offsets.get(signal.delegationId);
+          if (signal.call.name === VOICE_TOOL_ASK_JARVIS && offset !== undefined) {
+            askedUpTo = Math.max(askedUpTo ?? 0, offset);
+            offsets.delete(signal.delegationId);
+          }
           emit({ stage: 'call', tool: toolName(signal.call.name), sharing: sharingNow(), inputFragments });
+        } else if (signal.kind === 'ended') {
+          offsets.delete(signal.delegationId);
         }
       } catch { /* A diagnostic never changes what the call does. */ }
     },

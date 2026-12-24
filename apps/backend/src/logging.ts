@@ -467,7 +467,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof value === 'string' && allowed.includes(value)) fields[key] = value;
     };
     const tools = ['ask_jarvis', 'watch_for_change', 'report_observation', 'other'];
-    pick('stage', ['share', 'delegation', 'call', 'result', 'spoke', 'overlap']);
+    pick('stage', ['share', 'delegation', 'call', 'result', 'spoke', 'overlap', 'late_input']);
     pick('source', ['camera', 'screen']);
     pick('state', ['started', 'stopped', 'revoked']);
     pick('target', ['client', 'responses']);
@@ -481,7 +481,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.watch === 'boolean') fields.watch = input.watch;
     if (Number.isSafeInteger(input.epoch) && Number(input.epoch) >= 1 && Number(input.epoch) <= 1_000) fields.epoch = input.epoch;
-    for (const key of ['inputFragments', 'sinceInputMs', 'ms', 'ranOnMs', 'spokeMs'] as const) {
+    for (const key of ['inputFragments', 'sinceInputMs', 'ms', 'ranOnMs', 'spokeMs', 'offsetMs', 'inputAudioMs', 'behindMs'] as const) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 86_400_000) fields[key] = value;
     }
