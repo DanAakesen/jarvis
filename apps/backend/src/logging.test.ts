@@ -959,6 +959,7 @@ describe('structured log export', () => {
     ['voice.live_entry.shared_view', { stage: 'call', epoch: 1, tool: 'watch_for_change', sharing: 'both', inputFragments: 2 }],
     ['voice.live_entry.shared_view', { stage: 'result', epoch: 1, tool: 'report_observation', source: 'camera', then: 'respond', watch: true, status: 'not_recorded', reason: 'not_sharing' }],
     ['voice.live_entry.shared_view', { stage: 'spoke', epoch: 1, after: 'report_observation', ms: 820 }],
+    ['voice.live_entry.shared_view', { stage: 'overlap', epoch: 1, sharing: 'screen', ranOnMs: 4_200, spokeMs: 900 }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
     ['proactive.tibo_stream', { state: 'connected', gapMs: 18004 }],
     ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
