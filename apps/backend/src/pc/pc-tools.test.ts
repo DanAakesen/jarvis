@@ -384,6 +384,7 @@ describe('codex_prompt', () => {
 
 describe('follow-on input of the same request', () => {
   const moved = 'Jarvis could not confirm that the window this request opened is in front, so it stopped. Switch to it with pc_open and check it before continuing.';
+  const appMoved = (app: string) => `Jarvis could not confirm that the window this request opened is in front, so it stopped. pc_open target window with value "${app}" returns to that same window; check it before continuing.`;
   const goal = { goal: 'Type "milk" into the note' };
   const notepad = { target: 'app', value: 'Notepad' };
   const noteField = () => ({ snapshotId: randomUUID(), application: 'Notepad', elements: [{ index: 0, role: 'edit', name: 'Note' }] });
@@ -445,7 +446,7 @@ describe('follow-on input of the same request', () => {
     await sent(2);
     expect(lastArguments()).toEqual({ windowId });
     app.answer({ type: 'error', error: 'not_found' });
-    expect((await acting).message).toBe(moved);
+    expect((await acting).message).toBe(appMoved('Notepad'));
     expect(commands(app.frames)).toEqual(['open_app', 'uia_snapshot']);
   });
 
@@ -464,7 +465,7 @@ describe('follow-on input of the same request', () => {
     await sent(2);
     expect(lastArguments()).toEqual({ windowId });
     app.answer({ type: 'error', error: 'not_found' });
-    expect((await acting).message).toBe(moved);
+    expect((await acting).message).toBe(appMoved('Notepad'));
   });
 
   it('observes only the VS Code window the PC proved has the folder', async () => {
@@ -661,7 +662,7 @@ describe('follow-on input of the same request', () => {
       await sent(3);
       expect(lastArguments()).toEqual({ windowId });
       app.answer({ type: 'error', error: 'not_found' });
-      expect((await typing).message).toBe(moved);
+      expect((await typing).message).toBe(appMoved('Spotify'));
     });
   });
 });
@@ -779,6 +780,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     const lateReceipts: (() => void)[] = [];
     const planned: string[] = [];
     const commands: string[] = [];
+    const focused: unknown[] = [];
     let inputs = 0;
     const channel = new DesktopPcChannel();
     const session = randomUUID();
@@ -797,6 +799,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       if (command === 'media') return { controlled: true, action: 'mute' };
       const named = front.tab ? { tab: front.tab } : {};
       if (command === 'focus_window') {
+        focused.push(args);
         after.focus?.();
         return { activated: true, windowId: args.windowId ?? front.windowId, ...named };
       }
@@ -860,7 +863,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       await channel.request('active_window', {}, live());
       front.windowId = current;
     };
-    return { front, after, lateReceipts, planned, commands, named, run, call, inputs: () => inputs };
+    return { front, after, lateReceipts, planned, commands, focused, named, run, call, inputs: () => inputs };
   }
 
   it.each<[string, Partial<ReturnType<typeof scripted>['front']>, PcWindowUse['document']]>([
@@ -1303,7 +1306,8 @@ describe('a pc_act run keeps to the window it started in', () => {
     const use = (name: string, input: unknown) => pcTurn.run(turn, () => pc.call(name, input));
 
     expect(await use('pc_open', { target: 'app', value: 'Codex' })).toMatchObject({ inFront: false, windowId });
-    expect(await rejection(use('pc_open', { target: 'window', value: value(windowId) }))).toBeInstanceOf(ToolRefusal);
+    expect(await rejection(use('pc_open', { target: 'window', value: value(windowId) }))).toBeInstanceOf(ToolFailure);
+    expect(pc.focused).toEqual([{ windowId }]);
     expect(await use('pc_act', { goal: 'Type "hello"' })).toMatchObject({ status: 'completed' });
     expect(pc.inputs()).toBe(1);
 
@@ -1312,6 +1316,40 @@ describe('a pc_act run keeps to the window it started in', () => {
     pc.front.windowId = randomUUID();
     expect((await rejection(use('pc_act', { goal: 'Type "hello"' }))).message).toContain('could not confirm');
     expect(pc.inputs()).toBe(1);
+  });
+
+  it.each([
+    ['raises it', false, 2],
+    ['cannot raise it', true, 1],
+  ])('returns to the opened window by its id when a sibling took the front and the PC %s', async (_case, refuses, sent) => {
+    const pc = scripted('click', 'type', 'done');
+    const opened = randomUUID();
+    const sibling = randomUUID();
+    Object.assign(pc.front, { windowId: opened, bindsReads: true });
+    await pc.named();
+    const turn: PcTurn = {};
+    const use = (name: string, input: unknown) => pcTurn.run(turn, () => pc.call(name, input));
+    await use('pc_open', { target: 'app', value: 'Notepad' });
+    // The first input leaves a second, equally named window in front.
+    pc.after.input = () => { pc.front.windowId = sibling; delete pc.after.input; };
+    const stopped = await rejection(use('pc_act', { goal: 'Type "hello" in a new tab' }));
+    expect(stopped.message).toContain('value "Notepad" returns to that same window');
+    expect(pc.inputs()).toBe(1);
+
+    pc.front.refusesFocus = refuses;
+    if (!refuses) pc.after.focus = () => { pc.front.windowId = opened; };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const switching = use('pc_open', { target: 'window', value: 'Notepad' });
+      if (refuses) await rejection(switching);
+      else await switching;
+    }
+    // Never by title, which the sibling shares.
+    expect(pc.focused).toEqual([{ windowId: opened }, { windowId: opened }]);
+    expect(turn.used).toEqual({ windowId: opened });
+    const retry = use('pc_act', { goal: 'Type "hello"' });
+    if (refuses) await rejection(retry);
+    else expect(await retry).toMatchObject({ status: 'completed' });
+    expect(pc.inputs()).toBe(sent);
   });
 
   it('types nothing after a switch to another window than the opened one is refused', async () => {

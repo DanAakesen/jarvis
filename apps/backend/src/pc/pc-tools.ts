@@ -51,6 +51,8 @@ const overtakenRequest = 'A later request has since used the PC, so nothing was 
 const overtakenRun = 'A later request has since used the PC, so Jarvis stopped before another step. Check what was already done before continuing.';
 const unopenedRequest = 'The app or window Dan asked to open just before was not confirmed, so nothing was clicked or typed. If you know which window he meant, switch to it with pc_open target window first; otherwise tell him.';
 const openedWindowMoved = 'Jarvis could not confirm that the window this request opened is in front, so it stopped. Switch to it with pc_open and check it before continuing.';
+const appWindowMoved = (app: string): string =>
+  `Jarvis could not confirm that the window this request opened is in front, so it stopped. pc_open target window with value "${app}" returns to that same window; check it before continuing.`;
 const startedWindowMoved = 'Jarvis could not confirm that the window this task started in is in front, so it stopped. Check it before continuing.';
 const carriedWindowMoved = 'Jarvis could not confirm that the window it last used for Dan is in front, so nothing was clicked or typed. If he means another window, switch to it with pc_open target window first; otherwise ask him.';
 const applicationChanged = 'The foreground Windows application changed. Observe it again before acting.';
@@ -63,6 +65,8 @@ const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex 
 // The PC matches app names loosely, so only the name in its receipt says that this is Codex.
 const codexAppName = /^(?:openai )?codex(?: \((?:beta|preview)\))?$/iu;
 const maxTurnTargets = 100;
+/** A target that is one identified window. */
+type WindowTarget = { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument; apps?: readonly string[] };
 /** Where pc_open said follow-on input of the same turn may go. */
 // `unnamed`: opened without a window id, which only an older PC app is excused for.
 // `carried`: the window an earlier request used, which a follow-up is held to.
@@ -70,7 +74,7 @@ const maxTurnTargets = 100;
 // the receipt named no tab; it holds follow-ups only, and the opening turn goes on with the window.
 type TurnTarget =
   // `apps`: the names of the app opened into the window, as asked for and as the PC named it.
-  | { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument; apps?: readonly string[] }
+  | WindowTarget
   // A tab an open receipt named before Chrome showed a window for it.
   | { windowId?: undefined; document: PcDocument; carried?: true; shown?: undefined }
   // `held`: what the turn was on before an open that was refused, or an opened page whose tab could not be proven.
@@ -580,6 +584,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     const use = holdUse();
     const held = use ? { ...use } : undefined;
     const previous = targets.peek();
+    // A sibling window of the same app can carry the same name, so the held one is asked for by its own id.
+    const own = previous && namesHeldWindow(input, previous) ? previous : undefined;
     // Until this open is confirmed, follow-on input must not fall back to whatever is in front.
     const pending: TurnTarget = { unconfirmed: true };
     targets.set(pending);
@@ -587,16 +593,18 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     recordUse(use, {});
     let receipt: Record<string, unknown>;
     try {
-      receipt = await runPcOpen(pc, input, signal, logger);
+      receipt = await runPcOpen(pc, own ? { target: 'window', value: own.windowId } : input, signal, logger);
     } catch (error) {
       // A refusal opened nothing, so the turn stays where it was. Not so for an app launched beside the turn: the turn
       // did not see that refusal, so its input must not reach the earlier window as if it were the new app.
       const nothingMoved = error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown);
-      if (previous && nothingMoved && namesHeldWindow(input, previous) && targets.get() === pending) {
+      // A Chrome tab may have changed when the PC raised the window without confirming it.
+      const tabHeld = own?.document !== undefined && 'tabId' in own.document;
+      if (own && (nothingMoved || (!tabHeld && own.apps !== undefined)) && targets.get() === pending) {
         // The PC would not raise the window this turn is already on. pc_act still reads that exact window before any
         // input, so it types only if the window really is in front.
-        targets.set(previous);
-        recordUse(use, heldWindow(previous));
+        targets.set(own);
+        recordUse(use, heldWindow(own));
       } else if (held && !isLaunchingApp() && error instanceof ToolRefusal && targets.get() === pending) {
         targets.set({ unconfirmed: true, held });
         recordUse(use, held);
@@ -619,6 +627,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       if (isRecord(input) && input.target === 'app' && 'windowId' in opened && opened.windowId) {
         opened.apps = [...new Set([input.value, result.app].filter((app): app is string => typeof app === 'string'))];
       }
+      if (own?.apps && 'windowId' in opened && opened.windowId === own.windowId) opened.apps = own.apps;
       targets.set(opened);
       const kept = heldWindow(opened);
       recordUse(use, kept);
@@ -914,8 +923,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           // A tab without a url is the one an open receipt named; no run has started there.
           const started = held?.document !== undefined &&
             !('tabId' in held.document && held.document.url === undefined);
-          let guarded = guardedPcActBridge(pc, request.log, held,
-            held?.carried ? carriedWindowMoved : started ? startedWindowMoved : openedWindowMoved);
+          const openedApp = held && 'apps' in held && !held.carried ? held.apps?.[0] : undefined;
+          let guarded = guardedPcActBridge(pc, request.log, held, held?.carried ? carriedWindowMoved
+            : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved);
           // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
           // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
           let observed = false;
@@ -1548,7 +1558,7 @@ async function runPcOpen(
 }
 
 /** Whether a pc_open switch names the window a target already holds, by its id or by the app opened into it. */
-function namesHeldWindow(input: unknown, target: TurnTarget): boolean {
+function namesHeldWindow(input: unknown, target: TurnTarget): target is WindowTarget {
   if (!isRecord(input) || input.target !== 'window' || typeof input.value !== 'string') return false;
   if (!('windowId' in target) || !target.windowId) return false;
   const { value } = input;
