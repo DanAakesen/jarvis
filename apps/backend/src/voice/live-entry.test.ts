@@ -51,7 +51,7 @@ import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { registerVoiceSettingsRoutes, VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import { createArmModelCatalogueReader } from '../core/model-catalog.js';
-import { createLiveSpokenReplies, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
+import { createLiveSpokenReplies, LIVE_HEARD_QUIET_MS, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
 import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
@@ -6562,14 +6562,146 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     };
   };
 
+  it.each(['End', 'hangup'])('keeps the sentence Dan is still saying as one message when %s comes after a quiet spell', async how => {
+    const { service, store, device, sessionId, clock } = await startTrialCall();
+    const say = (side: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>
+      service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta, start_ms, end_ms });
+    say('input', 'Do not', 1_000, 1_500);
+    say('output', 'I see a file.', 1_300, 1_800);
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    if (how === 'hangup') device.control('jarvis.live.hangup', {});
+    device.end();
+    await quiet(200);
+    // The rest of the sentence is transcribed only now.
+    say('input', ' delete it.', 1_500, 2_200);
+    await quiet(200);
+    service.closeSession(sessionId, 'close_requested');
+    await until(() => store.messages.some(message => message.role === 'jarvis'), 'the speech saved');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual(['dan: Do not delete it.', 'jarvis: I see a file.']);
+  });
+
+  it('keeps a sentence Jarvis spoke over whole when the tool call comes before the speech is saved, and quotes it whole afterwards', async () => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const say = (side: 'input' | 'output', delta: string, start_ms: number, end_ms: number) =>
+      service.emit(sessionId, { type: `session.${side}_transcript.delta`, delta, start_ms, end_ms });
+    say('input', 'Do not', 1_000, 1_500);
+    say('output', 'I see a file.', 1_300, 1_800);
+    say('input', ' delete it.', 1_800, 2_200);
+    live.handoff(1, 2_400);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Here it is.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual(['dan: Do not delete it.', 'jarvis: I see a file.', 'jarvis: Here it is.']);
+    expect(provider.runs[0]!.messageId).toBe(store.messages[0]!.id);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the follow-up');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: Do not delete it.\nJarvis: Here it is.');
+  });
+
+  // With the camera on, the model delegates report_observation on its own.
+  const reportOnCamera = (service: Awaited<ReturnType<typeof startFakeFoundry>>, sessionId: string, n: number) => {
+    const result = (event: Record<string, unknown>) => service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event });
+    result({ type: 'response.output_item.done', item: { type: 'function_call', call_id: `report-${n}`, name: LIVE_TOOL_REPORT_OBSERVATION, arguments: '{"source":"camera","observation":"A desk."}' } });
+    result({ type: 'response.completed' });
+  };
+
+  /** One spoken question with the camera on, until PI has it or the model is told there are no words to pass on. */
+  const askWithCamera = async (reportAt?: number, remark?: string) => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    const sent = () => JSON.stringify(service.received(sessionId));
+    const report = async () => {
+      live.handoff(1, reportAt!);
+      reportOnCamera(service, sessionId, 1);
+      await until(() => sent().includes('noted'), 'the camera report taken from the shared camera');
+    };
+    live.dan('What is on my ', 2_000);
+    if (reportAt !== undefined && reportAt < 2_600) await report();
+    live.dan('calendar today?', 2_600);
+    if (reportAt !== undefined && reportAt >= 2_600) await report();
+    if (remark) live.jarvis(remark, 3_500);
+    live.handoff(2, 4_400);
+    live.toolCall(2);
+    await until(() => provider.runs.length > 0 || sent().includes('uncorrelated_turn'), 'PI asked, or the words refused');
+    provider.runs[0]?.finish('Nothing today.');
+    if (provider.runs.length) await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await quiet(200);
+    const lines = (role: string, model: string | null) => store.messages.filter(message => message.role === role && (message.model ?? null) === model).map(message => message.text);
+    return { asked: provider.runs.map(run => run.text), dan: lines('dan', null), jarvisLive: lines('jarvis', 'gpt-live-1.2') };
+  };
+
+  const QUESTION = 'What is on my calendar today?';
+
+  it('with the camera on and no report, gives PI Dan\'s whole question once and saves it once', async () => {
+    expect(await askWithCamera()).toEqual({ asked: [QUESTION], dan: [QUESTION], jarvisLive: [] });
+  });
+
+  // A camera report is its own delegation and asks nothing, so it must not cut Dan's question (#2634, #2755).
+  it('gives PI Dan\'s whole question once when the camera is reported while he is still speaking', async () => {
+    expect(await askWithCamera(2_550)).toEqual({ asked: [QUESTION], dan: [QUESTION], jarvisLive: [] });
+  });
+
+  // Known cuts (#2634): the ask has no words of its own, and no event says which utterance it is about. Taking the unpassed words
+  // would also hand PI an old question when a new request's transcript is late. Make these `it` once the ask can be attributed.
+  it.fails.each<[string, number, string | undefined]>([
+    ['after he finishes, instead of nothing', 3_450, undefined],
+    ['and a remark made after he finishes, instead of nothing', 3_450, 'I see a desk.'],
+  ])('gives PI Dan\'s whole question once when the camera is reported while %s', async (_name, reportAt, remark) => {
+    expect(await askWithCamera(reportAt, remark)).toEqual({ asked: [QUESTION], dan: [QUESTION], jarvisLive: remark ? [remark] : [] });
+  });
+
+  // A rejected fix ignored the report's boundary. The events below look like a cut sentence, so any fix has to keep these two.
+  it('gives PI each request once when a delegation reports the view and asks only after a later ask', async () => {
+    const { service, provider, sessionId } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    live.dan('Send the mail.', 100);
+    live.handoff(1, 1_000);
+    reportOnCamera(service, sessionId, 1);
+    live.dan('Why?', 1_200);
+    live.handoff(2, 2_100);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 1, 'the later ask');
+    live.toolCall(1);
+    provider.runs[0]!.finish('Because.');
+    await until(() => provider.runs.length === 2, 'the earlier ask');
+    provider.runs[1]!.finish('Sent.');
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual(['Why?', 'Send the mail.']);
+  });
+
+  it('does not put a question Jarvis answered in front of the next command when the reply\'s transcript is late', async () => {
+    const { service, provider, sessionId } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    live.dan('What am I holding?', 100);
+    live.handoff(1, 1_000);
+    reportOnCamera(service, sessionId, 1);
+    live.dan('Send the mail.', 2_500);
+    live.handoff(2, 3_400);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 1, 'the command');
+    live.jarvis('You are holding a mug.', 1_200);
+    provider.runs[0]!.finish('Sent.');
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual(['Send the mail.']);
+  });
+
   it.each<{ name: string; saved: string; asked: string; lines: string[]; talk: (live: ReturnType<typeof speaker>) => void }>([
     {
-      name: 'words he adds while Jarvis answers', saved: 'Check my calendar please', asked: 'Check my calendar',
+      name: 'words he adds while Jarvis answers', saved: 'Check my calendar please', asked: 'Check my calendar please',
       lines: ['dan/-: Check my calendar please', 'jarvis/gpt-live-1.2: Sure.'],
       talk: live => { live.dan('Check my calendar', 1_000); live.handoff(1, 1_900); live.dan(' please', 2_000); live.jarvis('Sure.', 3_000); },
     },
     {
-      name: 'an interruption he begins over Jarvis', saved: 'Wait, check my mail', asked: 'check my mail',
+      name: 'an interruption he begins over Jarvis', saved: 'Wait, check my mail', asked: 'Wait, check my mail',
       lines: ['jarvis/gpt-live-1.2: Your first meeting', 'dan/-: Wait, check my mail', 'jarvis/gpt-live-1.2: Sure.'],
       talk: live => { live.jarvis('Your first meeting', 0); live.dan('Wait,', 500); live.dan(' check my mail', 2_000); live.handoff(1, 2_900); live.jarvis('Sure.', 3_000); },
     },
@@ -6598,6 +6730,175 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await until(() => provider.runs.length === 2, 'the follow-up');
     expect(provider.runs[1]!.earlierTurns).toBe(`Dan: ${saved}\nJarvis: Here it is.`);
     expect(provider.runs[1]!.earlierTurnIds).toEqual([request.id, reply.id]);
+  });
+
+  // #2755, transcript to History to the request PI acts on. `asked` is that request; `dan` is what History shows he said.
+  it.each<{ name: string; asked: string; dan: string[]; talk: (live: ReturnType<typeof speaker>) => void; late?: (live: ReturnType<typeof speaker>) => void }>([
+    {
+      name: 'keeps a sentence whole across a long pause in which Jarvis is silent', asked: 'Do not delete it.', dan: ['Do not delete it.'],
+      talk: live => { live.dan('Do not', 1_000); live.dan(' delete it.', 9_000); live.handoff(1, 9_900); },
+    },
+    {
+      name: 'keeps a late "ikke" that starts before the handoff', asked: 'Slet den ikke.', dan: ['Slet den ikke.'],
+      talk: live => { live.dan('Slet den', 1_000); live.handoff(1, 3_000); live.dan(' ikke.', 2_000); },
+    },
+    {
+      name: 'keeps "Do not" across an English acknowledgement', asked: 'Do not delete it.', dan: ['Do not delete it.'],
+      talk: live => { live.dan('Do not', 1_000); live.jarvis('Mm-hm.', 1_900); live.dan(' delete it.', 2_800); live.handoff(1, 3_700); },
+    },
+    {
+      name: 'keeps "ikke" across a Danish acknowledgement', asked: 'Du skal ikke slette den.', dan: ['Du skal ikke slette den.'],
+      talk: live => { live.dan('Du skal ikke', 1_000); live.jarvis('Mm.', 1_900); live.dan(' slette den.', 2_800); live.handoff(1, 3_700); },
+    },
+    {
+      name: 'keeps an English correction begun over Jarvis', asked: 'Don\'t delete it.', dan: ['Don\'t delete it.'],
+      talk: live => { live.jarvis('Your first meeting', 1_000); live.dan('Don\'t', 1_500); live.dan(' delete it.', 2_300); live.handoff(1, 3_200); },
+    },
+    {
+      name: 'keeps a Danish correction begun over Jarvis', asked: 'Nej, slet ikke den.', dan: ['Nej, slet ikke den.'],
+      talk: live => { live.jarvis('Din første mail', 1_000); live.dan('Nej, slet', 1_500); live.dan(' ikke den.', 2_300); live.handoff(1, 3_200); },
+    },
+    {
+      name: 'keeps a Danish "ikke" that starts after the handoff', asked: 'Slet den ikke.', dan: ['Slet den ikke.'],
+      talk: live => { live.dan('Slet den', 1_000); live.handoff(1, 1_900); live.dan(' ikke.', 2_000); },
+    },
+    {
+      name: 'keeps an English "not" said over Jarvis after the handoff', asked: 'Delete it, not the folder.', dan: ['Delete it, not the folder.'],
+      talk: live => { live.dan('Delete it,', 1_000); live.handoff(1, 1_900); live.jarvis('On it.', 1_950); live.dan(' not the folder.', 2_100); },
+    },
+    {
+      name: 'keeps a correction that opens with a comma after the handoff', asked: 'Delete it, not the folder.', dan: ['Delete it, not the folder.'],
+      talk: live => { live.dan('Delete it', 1_000); live.handoff(1, 1_900); live.dan(', not the folder.', 2_100); },
+    },
+    {
+      name: 'keeps a Danish correction after a comma of its own', asked: 'Send den nu, ikke senere.', dan: ['Send den nu, ikke senere.'],
+      talk: live => { live.dan('Send den', 1_000); live.dan(' nu', 1_500); live.handoff(1, 2_000); live.dan(',', 2_100); live.dan(' ikke', 2_300); live.dan(' senere.', 2_600); },
+    },
+    {
+      name: 'keeps a correction after a number', asked: 'Call him at 5, not before.', dan: ['Call him at 5, not before.'],
+      talk: live => { live.dan('Call him at', 1_000); live.handoff(1, 1_900); live.dan(' 5', 2_000); live.dan(',', 2_200); live.dan(' not before.', 2_500); },
+    },
+    {
+      name: 'keeps a correction after "I"', asked: 'Delete it when I say, not now.', dan: ['Delete it when I say, not now.'],
+      talk: live => { live.dan('Delete it when', 1_000); live.handoff(1, 1_900); live.dan(' I', 2_000); live.dan(' say,', 2_200); live.dan(' not now.', 2_500); },
+    },
+    {
+      name: 'keeps "Do not" when a comma follows an acknowledgement', asked: 'Do not, delete it', dan: ['Do not, delete it'],
+      talk: live => { live.dan('Do not', 1_000); live.jarvis('Mm.', 1_900); live.dan(',', 2_800); live.dan(' delete it', 3_100); live.handoff(1, 3_900); },
+    },
+    {
+      name: 'does not take an answered sentence again', asked: 'What time is it?', dan: ['Send it.', 'What time is it?'],
+      talk: live => { live.dan('Send it.', 1_000); live.jarvis('Okay.', 1_900); live.dan(' What time is it?', 2_800); live.handoff(1, 3_700); },
+    },
+    {
+      name: 'leaves a Danish "ikke" delivered after the request was sent out of any second dispatch', asked: 'Slet den', dan: ['Slet den', 'ikke.'],
+      talk: live => { live.dan('Slet den', 1_000); live.handoff(1, 3_000); },
+      late: live => { live.dan(' ikke.', 2_000); },
+    },
+  ])('$name', async ({ asked, dan, talk, late }) => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    talk(live);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    late?.(live);
+    await quiet(200);
+    clock.advance(LIVE_HEARD_QUIET_MS);
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual([asked]);
+    // Nothing else tells PI what was cut off.
+    expect(provider.runs[0]!.earlierTurns).toBeUndefined();
+    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(dan);
+  });
+
+  it.each([
+    ['Danish', 'Slet den', ' ikke.', 'Hvad er klokken?'],
+    ['English', 'Do it', ' tomorrow, not today.', 'What time is it?'],
+  ])('asks late words once, also when %s is delivered again and a new request follows', async (_language, first, rest, next) => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan(first, 1_000);
+    live.handoff(1, 1_900);
+    live.dan(rest, 2_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Done.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    live.dan(rest, 2_000);
+    live.dan(next, 6_000);
+    live.handoff(2, 7_000);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the next spoken turn');
+    await quiet(200);
+    clock.advance(LIVE_HEARD_QUIET_MS);
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual([`${first}${rest}`, next]);
+    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual([`${first}${rest}`, next]);
+  });
+
+  it.each([
+    ['Danish', 'Slet den', ' ikke.', 'Hvad er klokken?'],
+    ['English', 'Delete it', ' not.', 'What time is it?'],
+  ])('asks only the next request after a %s negation that came too late for the one before', async (_language, first, late, next) => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan(first, 1_000);
+    live.handoff(1, 1_900);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    live.dan(late, 2_000);
+    provider.runs[0]!.finish('Done.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    live.dan(next, 2_600);
+    live.handoff(2, 3_500);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the next spoken turn');
+    await quiet(200);
+    clock.advance(LIVE_HEARD_QUIET_MS);
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual([first, next]);
+    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual([first, late.trim(), next]);
+  });
+
+  it.each([
+    ['English', 'Open the calendar', ' and do not invite Anna.', ' Send it today.'],
+    ['Danish', 'Åbn kalenderen', ' og send ikke mappen.', ' Tak.'],
+  ])('gives PI every %s sentence said after the request before was sent', async (_language, first, clause, next) => {
+    const { service, store, provider, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan(first, 1_000);
+    live.handoff(1, 1_900);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    live.dan(clause, 2_000);
+    provider.runs[0]!.finish('Done.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    live.dan(next, 2_600);
+    live.handoff(2, 3_500);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the next spoken turn');
+    expect(provider.runs.map(run => run.text)).toEqual([first, `${clause}${next}`.trim()]);
+  });
+
+  it('quotes the whole request to the follow-up even when History had already saved the first half apart', async () => {
+    const { service, store, provider, device, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan('Do not', 1_000);
+    live.jarvis('Mm-hm.', 1_900);
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await until(() => store.messages.length === 2, 'the speech saved');
+    live.dan(' delete it.', 2_800);
+    live.handoff(1, 3_700);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    expect(provider.runs[0]!.text).toBe('Do not delete it.');
+    provider.runs[0]!.finish('Kept.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the follow-up');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: Do not delete it.\nJarvis: Kept.');
   });
 
   it('keeps one saved message for each of two handoffs whose tool calls both come late, the same words included', async () => {
@@ -6643,7 +6944,70 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => store.messages.some(message => message.text === `Answer ${n}.`), 'the answer stored');
     }
     expect(provider.runs.map(run => run.text)).toEqual(['Check my calendar.', 'And my mail.']);
-    expect(provider.runs[1]!.messageId).not.toBe(provider.runs[0]!.messageId);
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Check my calendar.', 'dan: And my mail.', 'jarvis: Sure.', 'jarvis: Answer 1.', 'jarvis: Answer 2.',
+    ]);
+    expect(provider.runs.map(run => run.messageId)).toEqual(store.messages.slice(0, 2).map(message => message.id));
+  });
+
+  it.each(['before', 'after'])('keeps two turns around a greeting apart when Jarvis is transcribed late, %s the handoff', async when => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan('Good morning.', 1_000);
+    live.dan('Check my calendar.', 4_000);
+    if (when === 'before') live.jarvis('How can I help?', 2_200);
+    live.handoff(1, 4_900);
+    if (when === 'after') live.jarvis('How can I help?', 2_200);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Here it is.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Good morning.', 'jarvis: How can I help?', 'dan: Check my calendar.', 'jarvis: Here it is.',
+    ]);
+    expect(provider.runs[0]).toMatchObject({ messageId: store.messages[2]!.id, text: 'Check my calendar.' });
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the follow-up');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: Check my calendar.\nJarvis: Here it is.');
+  });
+
+  it.each<{ name: string; announced?: number[]; order: number[]; spoke?: boolean }>([
+    { name: 'the later call comes first', order: [2, 1] },
+    { name: 'the calls come in order', order: [1, 2] },
+    { name: 'his words are saved before either call comes', order: [2, 1], spoke: true },
+    { name: 'the later handoff is announced first', announced: [2, 1], order: [2, 1] },
+  ])('keeps each request once when both handoffs come before their words and $name', async ({ announced = [1, 2], order, spoke }) => {
+    const { service, store, provider, device, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    for (const n of announced) live.handoff(n, n * 1_000 + 900);
+    live.dan('Check my calendar.', 1_000);
+    live.dan(' And my mail.', 2_000);
+    if (spoke) {
+      live.jarvis('Sure.', 3_000);
+      await quiet(200);
+      clock.advance(LIVE_SPEECH_QUIET_MS);
+      await until(() => store.messages.some(message => message.role === 'jarvis'), 'the speech saved');
+    }
+    for (const n of order) live.toolCall(n);
+    for (const index of [0, 1]) {
+      await until(() => provider.runs.length === index + 1, 'the spoken turn');
+      provider.runs[index]!.finish(`Answer to ${provider.runs[index]!.text}`);
+      await until(() => store.messages.filter(message => message.model === 'pi').length === index + 1, 'the answer stored');
+    }
+    await quiet(200);
+    const said = store.messages.filter(message => message.role === 'dan');
+    expect(said.map(message => message.text)).toEqual(['Check my calendar.', 'And my mail.']);
+    for (const run of provider.runs) expect(run.messageId).toBe(said.find(message => message.text === run.text)?.id);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 3, 'the follow-up');
+    expect(provider.runs[2]!.earlierTurns!.split('\n').filter(line => line.startsWith('Dan:')))
+      .toEqual(['Dan: Check my calendar.', 'Dan: And my mail.']);
   });
 
   /** The device offers again: the broker opens a second provider session, whose speaker this returns once its sideband is up. */
@@ -6803,6 +7167,118 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const texts = store.messages.map(message => message.text);
     expect(texts.indexOf('It is ready')).toBeGreaterThan(texts.indexOf('What about the second file?'));
     expect(store.messages.filter(message => message.model === 'gpt-live-1.2').map(message => message.text)).toEqual(['It is ready.', 'It is ready']);
+  });
+
+  // Dan says calendar at 1000 and mail at 4000; Jarvis greets at 2200 and replies at 4900, less than a speech gap apart. Handoff
+  // and call 1 are the calendar's, 2 the mail's. `quiet` lets what Jarvis has said be saved.
+  it.each([
+    ['Jarvis is transcribed after both and the calendar handoff comes after the mail lookup', 'calendar mail H2 greeting reply T2 H1 T1'],
+    ['Jarvis is transcribed after both and the calls come in order', 'calendar mail H1 H2 greeting reply T1 T2'],
+    ['Jarvis is transcribed before either handoff', 'calendar mail greeting reply H2 T2 H1 T1'],
+    ['Jarvis is transcribed before either request', 'greeting reply calendar mail H2 T2 H1 T1'],
+    ['Jarvis is transcribed between the two requests and his words', 'calendar greeting reply mail H2 T2 H1 T1'],
+    ['Jarvis is saved before either request is transcribed', 'greeting reply quiet calendar mail H2 T2 H1 T1'],
+    ['everything comes in timeline order', 'calendar H1 greeting mail H2 reply T1 T2'],
+    ['Jarvis replies over the end of his words', 'calendar mail H2 greeting earlyReply T2 H1 T1'],
+    ['Jarvis talks over the first request and its handoff comes after the mail lookup', 'calendar mail H2 talkOver reply T2 H1 T1'],
+  ])('saves and quotes each request once when %s', async (_name, order) => {
+    const { service, store, provider, device, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const asked = ['Check my calendar.', 'Check my mail.'];
+    const speech = () => store.messages.filter(message => message.model !== 'pi').map(message => `${message.role}: ${message.text}`);
+    const steps: Record<string, () => void> = {
+      calendar: () => live.dan(asked[0]!, 1_000),
+      mail: () => live.dan(asked[1]!, 4_000),
+      greeting: () => live.jarvis('How can I help?', 2_200),
+      reply: () => live.jarvis('Sure.', 4_900),
+      earlyReply: () => live.jarvis('Sure.', 4_500),
+      talkOver: () => live.jarvis('How can I help?', 1_200),
+      H1: () => live.handoff(1, 1_900),
+      H2: () => live.handoff(2, 4_850),
+    };
+    let calls = 0;
+    for (const step of order.split(' ')) {
+      if (step === 'quiet') {
+        await quiet(200);
+        clock.advance(LIVE_SPEECH_QUIET_MS);
+        await until(() => store.messages.length === 1, 'the speech saved');
+      } else if (step.startsWith('T')) {
+        live.toolCall(Number(step.slice(1)));
+        calls += 1;
+        await until(() => provider.runs.length === calls, 'the spoken turn');
+        provider.runs[calls - 1]!.finish(`Answer ${calls}.`);
+        await until(() => store.messages.some(message => message.text === `Answer ${calls}.`), 'the answer stored');
+      } else steps[step]!();
+    }
+    await quiet(200);
+    const said = store.messages.filter(message => message.role === 'dan');
+    expect(said.map(message => message.text)).toEqual(asked);
+    expect(provider.runs.map(run => run.text).sort()).toEqual(asked);
+    for (const run of provider.runs) expect(run.messageId).toBe(said.find(message => message.text === run.text)?.id);
+    if (!order.includes('quiet')) {
+      expect(speech()).toEqual([`dan: ${asked[0]}`, 'jarvis: How can I help?', `dan: ${asked[1]}`, 'jarvis: Sure.']);
+    }
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 3, 'the follow-up');
+    expect(provider.runs[2]!.earlierTurns!.split('\n').filter(line => line.startsWith('Dan:')))
+      .toEqual(asked.map(text => `Dan: ${text}`));
+  });
+
+  // The mail's handoff and call arrive before anything of Jarvis's, so that one run is given both requests and the calendar's own
+  // call finds its words taken.
+  it.each([
+    ['is still running', { earlierStatus: 'pending', outcomeUnknown: true }],
+    ['succeeds', { earlierStatus: 'completed' }],
+    ['fails', { earlierStatus: 'failed', outcomeUnknown: true }],
+    ['is stopped', { earlierStatus: 'stopped', outcomeUnknown: true }],
+  ] as const)('says what became of the run that took an overtaken request\'s words when it %s, and runs them no more', async (how, became) => {
+    const { service, provider, device, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const output = (call: string) => service.received(sessionId)
+      .map(frame => frame.item as { type?: string; call_id?: string; output?: string } | undefined)
+      .find(item => item?.type === 'function_call_output' && item.call_id === call)?.output;
+    live.dan('Check my calendar.', 1_000);
+    live.dan(' Check my mail.', 4_000);
+    live.handoff(2, 4_850);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 1, 'the combined turn');
+    expect(provider.runs[0]!.text).toBe('Check my calendar. Check my mail.');
+    if (how === 'succeeds') provider.runs[0]!.finish('Two meetings, no new mail.');
+    if (how === 'fails') provider.runs[0]!.fail(new Error('provider unavailable'));
+    if (how === 'is stopped') await device.control('jarvis.live.stop', { target: { kind: 'work', delegationId: 'delegation-2' } });
+    if (how !== 'is still running') await until(() => output('call-2') !== undefined, 'the first answer');
+
+    live.handoff(1, 1_900);
+    live.toolCall(1);
+    await until(() => output('call-1') !== undefined, 'the overtaken call\'s answer');
+    const answer = JSON.parse(output('call-1')!) as Record<string, unknown>;
+    expect(answer).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true, ...became });
+    expect(answer.outcomeUnknown).toBe('outcomeUnknown' in became ? true : undefined);
+    await quiet(200);
+    expect(provider.runs).toHaveLength(1);
+  });
+
+  // Jarvis speaks on through the pause inside his sentence, so part of its speech has none of his words over it.
+  it.each(['before', 'after'])('keeps a sentence Jarvis spoke over whole when Jarvis is transcribed %s it', async when => {
+    const { service, store, provider, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    const jarvis = () => { live.jarvis('I see', 1_500); live.jarvis(' a file.', 2_300); };
+    if (when === 'before') jarvis();
+    live.dan('Check', 1_000);
+    live.dan(' my mail.', 3_100);
+    if (when === 'after') jarvis();
+    live.handoff(1, 4_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Here it is.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    expect(store.messages.map(message => `${message.role}: ${message.text}`)).toEqual([
+      'dan: Check my mail.', 'jarvis: I see a file.', 'jarvis: Here it is.',
+    ]);
+    expect(provider.runs[0]!.messageId).toBe(store.messages[0]!.id);
   });
 
   it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {
@@ -8845,6 +9321,259 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
   });
 
+  describe('when Jarvis starts to speak inside Dan\'s sentence', () => {
+    const interleavings = <T>(streams: T[][]): T[][] => streams.every(stream => stream.length === 0)
+      ? [[]]
+      : streams.flatMap((stream, index) => stream.length === 0 ? [] : interleavings(streams.map((other, at) => (at === index ? other.slice(1) : other)))
+        .map(rest => [stream[0]!, ...rest]));
+    // Read after every delivery order that keeps each stream's own order.
+    const reads = (first: string, reply: string, rest: string) => interleavings<Record<string, unknown>>([
+      [
+        { type: 'session.input_transcript.delta', delta: first, start_ms: 1_000, end_ms: 1_500 },
+        { type: 'session.input_transcript.delta', delta: rest, start_ms: 1_800, end_ms: 2_200 },
+      ],
+      [{ type: 'session.output_transcript.delta', delta: reply, start_ms: 1_300, end_ms: 1_800 }],
+      [{ type: 'session.delegation.created', offset_ms: 2_400, delegation: { id: 'd1' } }],
+    ]).map(events => {
+      const words = createLiveSpokenWords();
+      for (const event of events) words.observe(event);
+      return words.read('d1');
+    });
+
+    it.each([
+      ['an English acknowledgement', 'Do not', 'Mm-hm.', ' delete it.', 'Do not delete it.'],
+      ['a Danish acknowledgement', 'Du skal ikke', 'Mm.', ' slette den.', 'Du skal ikke slette den.'],
+      ['Jarvis talking on over him', 'Don\'t', 'Your first meeting', ' send it.', 'Don\'t send it.'],
+    ])('keeps the negation at %s', (_name, first, reply, rest, asked) => {
+      for (const read of reads(first, reply, rest)) expect(read).toEqual({ status: 'words', text: asked });
+    });
+
+    // The same times as above: only how the words are written differs.
+    it.each([
+      ['what ended with a full stop', 'Send it.', ' what time is it?'],
+      ['what a new sentence follows', 'Send it', ' What time is it?'],
+      ['words the transcriber never capitalised', 'send it', ' what time is it?'],
+    ])('does not give PI again %s', (_name, first, rest) => {
+      for (const read of reads(first, 'Okay.', rest)) expect(read).toEqual({ status: 'words', text: rest.trim() });
+    });
+
+    it('carries a sentence over several acknowledgements, not past a long pause, a delegation or words already passed on', () => {
+      const words = createLiveSpokenWords();
+      const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+      const jarvis = (start_ms: number) => words.observe({ type: 'session.output_transcript.delta', delta: 'Mm.', start_ms, end_ms: start_ms + 200 });
+      const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+      const text = (id: string) => words.read(id, true);
+      say('Okay. Do', 100);
+      jarvis(650);
+      say(' not', 900);
+      jarvis(1_450);
+      say(' delete it', 1_700);
+      delegate('d1', 2_300);
+      expect(text('d1')).toEqual({ status: 'words', text: 'Okay. Do not delete it' });
+      // A delegation ends the reach, so nothing d1 was asked comes back.
+      jarvis(2_350);
+      say(' now.', 2_600);
+      delegate('d2', 3_300);
+      expect(text('d2')).toEqual({ status: 'words', text: 'now.' });
+      say('Wait', 10_000);
+      jarvis(10_600);
+      say(' for me.', 13_000);
+      delegate('d3', 13_600);
+      expect(text('d3')).toEqual({ status: 'words', text: 'for me.' });
+      say('Open it', 20_000);
+      delegate('d4', 20_600);
+      say(' again', 20_700);
+      expect(text('d4')).toEqual({ status: 'words', text: 'Open it again' });
+      // Reading twice gives the same words; a later delegation is not given them.
+      expect(text('d4')).toEqual({ status: 'words', text: 'Open it again' });
+      delegate('d5', 21_500);
+      expect(text('d4')).toEqual({ status: 'words', text: 'Open it again' });
+      expect(text('d5')).toEqual({ status: 'taken', by: ['d4'] });
+    });
+
+    it.each(['not yet seen', 'control_windows'])('known limit (#2755): a handoff whose tool call is %s still cuts it', name => {
+      const words = createLiveSpokenWords();
+      const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+      const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+      say('Do not', 100);
+      delegate('other', 700);
+      if (name === 'control_windows') {
+        words.observe({ type: 'response.event', delegation_id: 'other', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name, arguments: '{}' } } });
+      }
+      say(' delete it.', 800);
+      delegate('ask', 1_400);
+      expect(words.read('ask')).toEqual({ status: 'words', text: 'delete it.' });
+    });
+  });
+
+  describe('when the rest of Dan\'s sentence opens with punctuation, a number or "I" (#2755)', () => {
+    const transcript = () => {
+      const words = createLiveSpokenWords();
+      let at = 0;
+      const say = (delta: string, pause = 0) => {
+        const start_ms = at + 100 + pause;
+        at = start_ms + 200;
+        words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: at });
+      };
+      const jarvis = (delta: string) => words.observe({ type: 'session.output_transcript.delta', delta, start_ms: at + 10, end_ms: at + 60 });
+      const delegate = (id: string) => words.observe({ type: 'session.delegation.created', offset_ms: at + 80, delegation: { id } });
+      return { words, say, jarvis, delegate };
+    };
+
+    it.each<[string, ...string[]]>([
+      ['Delete it', ', not the folder.'],
+      ['Send it', ' now', ',', ' not', ' later.'],
+      ['Call him at', ' 5', ',', ' not before.'],
+      ['Delete it when', ' I', ' say,', ' not now.'],
+      ['Do not', ',', ' delete it'],
+      ['Send it to Bob,', ' Alice must not see it.'],
+      ['Slet den', ', ikke mappen.'],
+      ['Send den', ' nu', ',', ' ikke', ' senere.'],
+      ['Ring til ham klokken', ' 5', ',', ' ikke før.'],
+      ['Slet den når', ' I', ' siger,', ' ikke nu.'],
+      ['Du skal ikke', ',', ' slette den'],
+      ['5 minutter', ',', ' ikke 10.'],
+    ])('keeps the whole sentence wherever the handoff or Jarvis falls: %s%s', (...fragments) => {
+      const whole = { status: 'words', text: fragments.join('') };
+      for (let cut = 1; cut < fragments.length; cut += 1) {
+        const handoff = transcript();
+        fragments.slice(0, cut).forEach(fragment => handoff.say(fragment));
+        handoff.delegate('d1');
+        fragments.slice(cut).forEach(fragment => handoff.say(fragment));
+        expect(handoff.words.read('d1', true)).toEqual(whole);
+
+        const interrupted = transcript();
+        fragments.slice(0, cut).forEach(fragment => interrupted.say(fragment));
+        interrupted.jarvis('Mm.');
+        fragments.slice(cut).forEach(fragment => interrupted.say(fragment));
+        interrupted.delegate('d1');
+        expect(interrupted.words.read('d1')).toEqual(whole);
+      }
+    });
+
+    it.each<[string, string, string, number]>([
+      ['a number after a full stop', 'Send it.', ' 5 minutes is enough.', 0],
+      ['"I" after a full stop', 'Send it.', ' I am tired.', 0],
+      ['a comma after a long pause', 'Send it', ', not now.', 2_500],
+      ['a number after a long pause', 'Send it', ' 5 minutter.', 2_500],
+      ['a capitalised word', 'Send it', ' Ignore that.', 0],
+    ])('does not join %s to the command before it', (_name, command, next, pause) => {
+      const { words, say, delegate } = transcript();
+      say(command);
+      delegate('d1');
+      say(next, pause);
+      expect(words.read('d1', true)).toEqual({ status: 'words', text: command });
+    });
+
+    it.each<[string, string, string, string]>([
+      ['English', 'Delete it', ' not.', ' What time is it?'],
+      ['Danish', 'Slet den', ' ikke.', ' Hvad er klokken?'],
+      ['a lone negation after a comma', 'Delete it,', ' not.', ' 5 minute timer.'],
+    ])('does not put a lone negation said too late for one request in front of the next: %s', (_name, first, late, next) => {
+      const { words, say, delegate } = transcript();
+      say(first);
+      delegate('d1');
+      expect(words.read('d1', true)).toEqual({ status: 'words', text: first });
+      say(late);
+      say(next);
+      delegate('d2');
+      expect(words.read('d2', true)).toEqual({ status: 'words', text: next.trim() });
+    });
+
+    it.each<[string, string, string, number?]>([
+      ['Open the calendar', 'and do not invite Anna.', ' Send it today.'],
+      ['Open the calendar', 'and do not send the mail.', ' Thanks.'],
+      ['Open the calendar', 'I need the Friday report.', ' Send it to Bob.'],
+      ['Åbn kalenderen', 'og send ikke mappen.', ' Tak.'],
+      ['Delete it,', ' not the folder.', ' 5 minute timer.'],
+      ['Send it to Bob,', ' Alice must not see it.', ' Thanks.'],
+      ['Send it to Bob,', ' Not Alice.', ' Thanks.'],
+      ['Delete it', ' Not.', ' What time is it?'],
+      ['Delete it', ' no.', ' What time is it?'],
+      ['Slet den', ' ikke?', ' Hvad er klokken?'],
+      ['Delete it', ' not', ' Send the mail.', 2_500],
+    ])('keeps every clause said after %s was passed on: "%s%s"', (first, clause, next, pause = 0) => {
+      const { words, say, delegate } = transcript();
+      say(first);
+      delegate('d1');
+      words.read('d1', true);
+      say(clause);
+      say(next, pause);
+      delegate('d2');
+      expect(words.read('d2', true)).toEqual({ status: 'words', text: `${clause}${next}`.trim() });
+    });
+
+    it('still gives a later delegation a late correction when nothing new follows it, and keeps one Dan has not finished', () => {
+      const alone = transcript();
+      alone.say('Slet den');
+      alone.delegate('d1');
+      alone.words.read('d1', true);
+      alone.say(' ikke.');
+      alone.delegate('d2');
+      expect(alone.words.read('d2')).toEqual({ status: 'words', text: 'ikke.' });
+
+      const unfinished = transcript();
+      unfinished.say('Open it');
+      unfinished.delegate('d1');
+      unfinished.words.read('d1', true);
+      unfinished.say(' and do not', 0);
+      unfinished.say(' save it.', 4_000);
+      unfinished.delegate('d2');
+      expect(unfinished.words.read('d2')).toEqual({ status: 'words', text: 'and do not save it.' });
+    });
+  });
+
+  describe('when a delegation only reports the camera or screen (#2634)', () => {
+    const conversation = () => {
+      const words = createLiveSpokenWords();
+      const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+      const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+      const call = (id: string, name: string) => words.observe({
+        type: 'response.event', delegation_id: id,
+        event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `${id}-${name}`, name, arguments: '{}' } },
+      });
+      const report = (id: string, offset_ms: number) => { delegate(id, offset_ms); call(id, LIVE_TOOL_REPORT_OBSERVATION); };
+      return { words, say, delegate, call, report };
+    };
+
+    it('keeps a sentence whole through two reports, and passes it on once', () => {
+      const { words, say, delegate, report } = conversation();
+      say('Do not delete', 100);
+      report('first', 700);
+      say(' the desk', 800);
+      report('second', 1_400);
+      say(' photo.', 1_500);
+      delegate('ask', 2_200);
+      expect(words.read('ask')).toEqual({ status: 'words', text: 'Do not delete the desk photo.' });
+      expect(words.read('ask')).toEqual({ status: 'words', text: 'Do not delete the desk photo.' });
+      expect(words.read('first')).toEqual({ status: 'taken', by: ['ask'] });
+      delegate('again', 3_500);
+      expect(words.read('again')).toEqual({ status: 'uncorrelated' });
+    });
+
+    it('does not give the words twice to a delegation that reports and later asks', () => {
+      const { words, say, delegate, call, report } = conversation();
+      say('What is on my', 100);
+      report('looked', 700);
+      say(' desk?', 800);
+      delegate('ask', 1_400);
+      expect(words.read('ask')).toEqual({ status: 'words', text: 'What is on my desk?' });
+      call('looked', 'ask_jarvis');
+      expect(words.read('looked')).toEqual({ status: 'taken', by: ['ask'] });
+    });
+
+    it('never gives an ask the words from before a report when none of its own have arrived', () => {
+      const { words, say, delegate, report } = conversation();
+      say('What is on the desk?', 500);
+      report('looked', 1_200);
+      delegate('ask', 6_000);
+      expect(words.read('ask')).toEqual({ status: 'uncorrelated' });
+      // The new request's transcript was only late.
+      say('Send the mail.', 5_000);
+      expect(words.read('ask')).toEqual({ status: 'words', text: 'Send the mail.' });
+    });
+  });
+
   it('passes a delegation the rest of Dan\'s sentence once, up to Jarvis speaking, and leaves a later delegation\'s words to it', () => {
     const words = createLiveSpokenWords();
     const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
@@ -8858,13 +9587,23 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.readOn('d1')).toBe('Open Notepad and type hello.');
     expect(words.readOn('d1')).toBeUndefined();
     delegate('d2', 1_400);
-    expect(words.read('d2')).toEqual({ status: 'taken' });
+    expect(words.read('d2')).toEqual({ status: 'taken', by: ['d1'] });
     say('And save it', 3_000);
     delegate('d3', 3_600);
     say(' please.', 3_700);
     delegate('d4', 4_300);
     expect(words.readOn('d3')).toBeUndefined();
     expect(words.read('d4')).toEqual({ status: 'words', text: 'please.' });
+  });
+
+  it('keeps a request apart from the one before when both are transcribed after their handoffs', async () => {
+    const replies = createLiveSpokenReplies({ clock: manualClock(), emit: () => {}, heard: async () => 'his' });
+    const dan = (delta: string, start_ms: number) => replies.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    replies.observe({ type: 'session.delegation.created', offset_ms: 1_900, delegation: { id: 'first' } });
+    replies.observe({ type: 'session.delegation.created', offset_ms: 3_900, delegation: { id: 'second' } });
+    dan('check my calendar', 1_000); // no sentence marks to part them: only the first handoff does
+    dan(' check my mail', 3_000);
+    expect(replies.claim(1_900, 3_900)!.text).toBe('check my mail');
   });
 
   it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes one as a PI answer only where it repeats it', async () => {
