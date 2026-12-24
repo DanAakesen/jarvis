@@ -6810,6 +6810,26 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual([first, late.trim(), next]);
   });
 
+  it.each([
+    ['English', 'Open the calendar', ' and do not invite Anna.', ' Send it today.'],
+    ['Danish', 'Åbn kalenderen', ' og send ikke mappen.', ' Tak.'],
+  ])('gives PI every %s sentence said after the request before was sent', async (_language, first, clause, next) => {
+    const { service, store, provider, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan(first, 1_000);
+    live.handoff(1, 1_900);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    live.dan(clause, 2_000);
+    provider.runs[0]!.finish('Done.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    live.dan(next, 2_600);
+    live.handoff(2, 3_500);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the next spoken turn');
+    expect(provider.runs.map(run => run.text)).toEqual([first, `${clause}${next}`.trim()]);
+  });
+
   it('quotes the whole request to the follow-up even when History had already saved the first half apart', async () => {
     const { service, store, provider, device, sessionId, clock } = await startTrialCall();
     const live = speaker(service, sessionId);
@@ -9297,10 +9317,10 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
 
     it.each<[string, string, string, string]>([
-      ['English', 'Delete it', ' not.', 'What time is it?'],
-      ['Danish', 'Slet den', ' ikke.', 'Hvad er klokken?'],
-      ['a late comma clause', 'Delete it', ', not the folder.', '5 minute timer.'],
-    ])('does not put words said too late for one request in front of the next: %s', (_name, first, late, next) => {
+      ['English', 'Delete it', ' not.', ' What time is it?'],
+      ['Danish', 'Slet den', ' ikke.', ' Hvad er klokken?'],
+      ['a lone negation after a comma', 'Delete it,', ' not.', ' 5 minute timer.'],
+    ])('does not put a lone negation said too late for one request in front of the next: %s', (_name, first, late, next) => {
       const { words, say, delegate } = transcript();
       say(first);
       delegate('d1');
@@ -9308,7 +9328,30 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       say(late);
       say(next);
       delegate('d2');
-      expect(words.read('d2', true)).toEqual({ status: 'words', text: next });
+      expect(words.read('d2', true)).toEqual({ status: 'words', text: next.trim() });
+    });
+
+    it.each<[string, string, string, number?]>([
+      ['Open the calendar', 'and do not invite Anna.', ' Send it today.'],
+      ['Open the calendar', 'and do not send the mail.', ' Thanks.'],
+      ['Open the calendar', 'I need the Friday report.', ' Send it to Bob.'],
+      ['Åbn kalenderen', 'og send ikke mappen.', ' Tak.'],
+      ['Delete it,', ' not the folder.', ' 5 minute timer.'],
+      ['Send it to Bob,', ' Alice must not see it.', ' Thanks.'],
+      ['Send it to Bob,', ' Not Alice.', ' Thanks.'],
+      ['Delete it', ' Not.', ' What time is it?'],
+      ['Delete it', ' no.', ' What time is it?'],
+      ['Slet den', ' ikke?', ' Hvad er klokken?'],
+      ['Delete it', ' not', ' Send the mail.', 2_500],
+    ])('keeps every clause said after %s was passed on: "%s%s"', (first, clause, next, pause = 0) => {
+      const { words, say, delegate } = transcript();
+      say(first);
+      delegate('d1');
+      words.read('d1', true);
+      say(clause);
+      say(next, pause);
+      delegate('d2');
+      expect(words.read('d2', true)).toEqual({ status: 'words', text: `${clause}${next}`.trim() });
     });
 
     it('still gives a later delegation a late correction when nothing new follows it, and keeps one Dan has not finished', () => {
