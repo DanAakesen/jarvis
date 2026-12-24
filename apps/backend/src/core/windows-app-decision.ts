@@ -64,13 +64,17 @@ export const WINDOWS_APP_DEFAULT_NONCOMMAND_CONFIDENCE = 0.75;
 export const WINDOWS_APP_DEFAULT_NONCOMMAND_MARGIN = 0.25;
 export const WINDOWS_APP_DEFAULT_NONCOMMAND_MAX_COMPETING = 0.2;
 export const WINDOWS_APP_DEFAULT_NONCOMMAND_NO_MAP_CONFIDENCE = 0.8;
-// Added to Decision's wording only while app actions on the turn's own PC are among the targets.
-export const PC_APP_WHOLE_REQUEST_NOTE =
-  ' Exception: opening or closing an app on this PC, or doing one thing inside it, counts as one standalone command here, not external work or another installed PC app.';
+// The one generic instruction Chat and Live share, added only while app actions on the turn's own PC are among
+// the targets. Those requests also leave out the installed-app and external-browser exclusions it replaces.
+const PC_APP_NOTE =
+  ' Opening or closing any installed app on this PC, browsers included, or doing one thing inside the app in front, is a PC app action, not external work. Doing anything further in an external browser, such as opening a site or searching, is external work.';
+export const PC_APP_WHOLE_REQUEST_NOTE = `${PC_APP_NOTE} One PC app action with nothing else asked is one standalone command.`;
 export const PC_APP_TARGET_NOTE =
-  ' Opening or closing an app on this PC, or doing one thing inside it, is a listed pc_app_ action (category group_tools when categories are offered), not external work or another installed PC app. A Jarvis page, panel or window with its own listed target is never a pc_app_ action.';
-const PC_APP_ROUTE_NOTE =
-  ' Opening or closing another app on this PC, or doing one thing inside it, is `noncommand` here, not a Jarvis screen control.';
+  `${PC_APP_NOTE} A PC app action is a listed pc_app_ choice (category group_tools when categories are offered). A Jarvis page, panel or window with its own listed target is never a pc_app_ action.`;
+const PC_APP_ROUTE_NOTE = `${PC_APP_NOTE} A PC app action is \`noncommand\` here, not a Jarvis screen control.`;
+export const APP_AND_BROWSER_EXCLUSION =
+  ', an explicitly requested external browser such as Chrome or Edge, or another installed PC app';
+const SHORT_APP_AND_BROWSER_EXCLUSION = ', explicitly requested external browser, other PC apps';
 
 export interface DecisionNoulQuestion {
   readonly type: 'noul';
@@ -1523,10 +1527,10 @@ function buildBaseTerminalScopeAddendum(
   return `${scopePrefix}; do not pick this for screen controls or guided data/note requests advertised in \`windows_app\`${fallbackClause}.`;
 }
 export const WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS =
-  `Looking at state.text, state.windows_app, state.windows_surface, and state.windows_tab_shared, is Dan's whole message only a single unconditional, immediate, non-negated Jarvis Windows app command, internal browser command, or eligible safe PC media or pause-task utility command — including navigating Jarvis, controlling a workspace window, panel, layout, or Windows app screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), showing or answering a standalone factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task (including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen) — with nothing else requested? Answer 1 if the entire message is only that single unconditional, immediate, non-negated command or factual app data view/question (in any language, including polite question phrasing such as "can you open ...?" and translated or compound UI terms matching \`windows_app\`; a plain request to open a website or web address without naming an external browser or another app counts as opening it in the internal browser even when state.windows_tab_shared is false), OR that single \`windows_app\` command/view paired only with explicitly requested separate analysis, advice, or recommendations on its result. Answer 0 if the message negates the action (for example telling Jarvis not to save or change), makes it conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside Jarvis's \`windows_app\` data views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app), even if analysis or advice is also requested.`;
+  `Looking at state.text, state.windows_app, state.windows_surface, and state.windows_tab_shared, is Dan's whole message only a single unconditional, immediate, non-negated Jarvis Windows app command, internal browser command, or eligible safe PC media or pause-task utility command — including navigating Jarvis, controlling a workspace window, panel, layout, or Windows app screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), showing or answering a standalone factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), opening one website or web address in the internal browser, acting on the internal browser tab, adjusting PC media playback/volume, or pausing one running task (including a standalone Windows app/browser command whose target may be missing, ambiguous, or unsupported on this screen) — with nothing else requested? Answer 1 if the entire message is only that single unconditional, immediate, non-negated command or factual app data view/question (in any language, including polite question phrasing such as "can you open ...?" and translated or compound UI terms matching \`windows_app\`; a plain request to open a website or web address without naming an external browser or another app counts as opening it in the internal browser even when state.windows_tab_shared is false), OR that single \`windows_app\` command/view paired only with explicitly requested separate analysis, advice, or recommendations on its result. Answer 0 if the message negates the action (for example telling Jarvis not to save or change), makes it conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside Jarvis's \`windows_app\` data views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search${APP_AND_BROWSER_EXCLUSION}), even if analysis or advice is also requested.`;
 
 const baseWholeRequestV2Addendum =
-  ` Looking at state.text and state.windows_app, answer 1 when state.text (in any language, including polite question phrasing) is a single unconditional, immediate, non-negated Windows app control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) or factual app data view/question (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) covered by \`windows_app\`, standalone or paired only with explicitly requested separate analysis. Answer 0 if it negates the action, is conditional or delayed/later, combines multiple actions, is conversation, asks outside \`windows_app\` views, or asks for external work (email, reminders, calendar writes, memory, web search, explicitly requested external browser, other PC apps).`;
+  ` Looking at state.text and state.windows_app, answer 1 when state.text (in any language, including polite question phrasing) is a single unconditional, immediate, non-negated Windows app control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}) or factual app data view/question (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}) covered by \`windows_app\`, standalone or paired only with explicitly requested separate analysis. Answer 0 if it negates the action, is conditional or delayed/later, combines multiple actions, is conversation, asks outside \`windows_app\` views, or asks for external work (email, reminders, calendar writes, memory, web search${SHORT_APP_AND_BROWSER_EXCLUSION}).`;
 
 const reflexWindowsWholeRequestPattern = /Looking only at state\.text|state\.windows_surface|questions, reads, lists, or calendar/u;
 const baseNeedsConfirmationV2Addendum =
@@ -1574,7 +1578,7 @@ function buildSharedTabV2WholeRequestInstructions(
   const followUpNote = priorFollowUpDirection
     ? ` Because state.situation records a prior ${priorFollowUpDirection} scroll on this shared page, a terse continuation asking to move further in that recorded direction is one complete affirmative command.`
     : '';
-  return `Looking at ${stateFields}, is Dan's entire message a single immediate, unconditional, affirmative command (in any language, including polite question phrasing) for the shared internal browser tab, the Jarvis Windows app, or a safe PC media/pause-task utility, with nothing else requested? Answer 1 for: (a) one action on the shared internal browser tab — scrolling (finite step, continuous/slow reading scroll, or stop${followUpItem}), clicking or choosing a page or cookie/consent option (including a positive command to decline or reject a consent choice), typing, selecting, or pressing a key — even though web page controls and scroll areas are inspected by the subsequent browser planner rather than listed in \`windows_app\`; (b) opening one website or web address in the internal browser; (c) one Jarvis Windows app navigation, workspace/panel/layout or \`windows_app\` screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), or factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), including a standalone app/browser command whose target may be missing, ambiguous, or unsupported on this screen, or paired only with explicitly requested separate analysis/advice on that \`windows_app\` result; or (d) one safe PC media or pause-task command. A purpose clause explaining why (such as reading along) does not make a single command into two actions.${followUpNote} Answer 0 if the message negates or cancels an instruction by telling Jarvis not to act (as opposed to positively declining a page/consent choice), is conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside \`windows_app\` views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search, an explicitly requested external browser such as Chrome or Edge, or another installed PC app).`;
+  return `Looking at ${stateFields}, is Dan's entire message a single immediate, unconditional, affirmative command (in any language, including polite question phrasing) for the shared internal browser tab, the Jarvis Windows app, or a safe PC media/pause-task utility, with nothing else requested? Answer 1 for: (a) one action on the shared internal browser tab — scrolling (finite step, continuous/slow reading scroll, or stop${followUpItem}), clicking or choosing a page or cookie/consent option (including a positive command to decline or reject a consent choice), typing, selecting, or pressing a key — even though web page controls and scroll areas are inspected by the subsequent browser planner rather than listed in \`windows_app\`; (b) opening one website or web address in the internal browser; (c) one Jarvis Windows app navigation, workspace/panel/layout or \`windows_app\` screen control (${WINDOWS_APP_V2_ACTION_ENUM_TEXT}), or factual app data view/question covered by \`windows_app\` (${WINDOWS_APP_V2_TOPICS_ENUM_TEXT}), including a standalone app/browser command whose target may be missing, ambiguous, or unsupported on this screen, or paired only with explicitly requested separate analysis/advice on that \`windows_app\` result; or (d) one safe PC media or pause-task command. A purpose clause explaining why (such as reading along) does not make a single command into two actions.${followUpNote} Answer 0 if the message negates or cancels an instruction by telling Jarvis not to act (as opposed to positively declining a page/consent choice), is conditional or delayed/later, combines multiple actions, is ordinary conversation, asks a general question or read/list/describe request outside \`windows_app\` views, or asks for external work (email, reminders, calendar writes or general calendar reasoning outside \`windows_app\` views, memory, web search${APP_AND_BROWSER_EXCLUSION}).`;
 }
 
 function alignRouteQuestionForSharedTab(
@@ -1611,6 +1615,10 @@ function alignRouteQuestionForSharedTab(
   };
 }
 
+function withoutAppExclusions(instructions: string): string {
+  return instructions.replace(APP_AND_BROWSER_EXCLUSION, '').replace(SHORT_APP_AND_BROWSER_EXCLUSION, '');
+}
+
 /**
  * Reconciles a base `whole_request` noul question with Windows v2 screen-control actions and factual
  * `show-data` queries as one consistent numeric 1/0 rule before final request byte measurement
@@ -1628,7 +1636,7 @@ export function alignWholeRequestQuestionForV2(
       { ...question, instructions: question.instructions.replace(PC_APP_WHOLE_REQUEST_NOTE, '') },
       sharedState,
     ) as { readonly instructions: string };
-    return { ...aligned, instructions: `${aligned.instructions}${PC_APP_WHOLE_REQUEST_NOTE}` };
+    return { ...aligned, instructions: `${withoutAppExclusions(aligned.instructions)}${PC_APP_WHOLE_REQUEST_NOTE}` };
   }
   const targetInstructions = sharedState?.sharedTab
     ? buildSharedTabV2WholeRequestInstructions(
@@ -1637,17 +1645,20 @@ export function alignWholeRequestQuestionForV2(
       sharedState.continuousScrollActive,
     )
     : WINDOWS_APP_V2_WHOLE_REQUEST_INSTRUCTIONS;
-  const isAlreadySharedAligned =
-    question.instructions === buildSharedTabV2WholeRequestInstructions(false) ||
-    question.instructions === buildSharedTabV2WholeRequestInstructions(true) ||
-    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'up', false) ||
-    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'down', false) ||
-    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'up', true) ||
-    question.instructions === buildSharedTabV2WholeRequestInstructions(true, 'down', true);
+  // A question whose exclusions were already dropped for PC apps is still aligned.
+  const current = withoutAppExclusions(question.instructions);
+  const isAlreadySharedAligned = [
+    buildSharedTabV2WholeRequestInstructions(false),
+    buildSharedTabV2WholeRequestInstructions(true),
+    buildSharedTabV2WholeRequestInstructions(true, 'up', false),
+    buildSharedTabV2WholeRequestInstructions(true, 'down', false),
+    buildSharedTabV2WholeRequestInstructions(true, 'up', true),
+    buildSharedTabV2WholeRequestInstructions(true, 'down', true),
+  ].some((instructions) => current === withoutAppExclusions(instructions));
   if (
-    question.instructions === targetInstructions ||
+    current === withoutAppExclusions(targetInstructions) ||
     (!sharedState && isAlreadySharedAligned) ||
-    question.instructions.includes(baseWholeRequestV2Addendum)
+    current.includes(withoutAppExclusions(baseWholeRequestV2Addendum))
   ) {
     return question;
   }
