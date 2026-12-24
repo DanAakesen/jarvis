@@ -115,7 +115,7 @@ export function trainingProgress(now: Date, targets: StoredTrainingTargets, work
     gym: progress(current.some(row => row.kind === 'gym') ? current.filter(row => row.kind === 'gym').length : null, targets.targets.gymSessionsPerWeek),
     run: progress(current.some(row => row.kind === 'run') ? current.filter(row => row.kind === 'run').length : null, targets.targets.runSessionsPerWeek),
     steps: progress(number(latestSteps?.value), targets.targets.dailySteps),
-    muscles: muscleSummary(logged, today, weekStart),
+    muscles: muscleSummary(logged.filter(item => item.category === 'gym'), today, weekStart),
     note: 'Counts are recorded sessions, not proof of all activity. Missing means unknown, never zero. No streak is inferred.' };
 }
 

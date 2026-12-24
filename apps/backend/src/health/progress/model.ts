@@ -378,6 +378,18 @@ function muscleGroupsByDay(logs: readonly { readonly day: string; readonly group
   return new Map(Array.from(days, ([day, groups]) => [day, workoutMuscleGroups.filter(group => groups.has(group))] as const));
 }
 
+function classifyEntry(row: ProgressEntryRow) {
+  const groups = storedMuscleGroups(row);
+  const category: CountedWorkoutCategory | null = classifyManualWorkout({ sessionType: row.session_type, muscleGroups: groups, title: row.title });
+  return { row, groups, category, startedMs: timestamp(row.started_at) };
+}
+
+/** Only muscle logs count towards muscle frequency, so a logged run and its Cardio tag never do. */
+function muscleLogGroupsByDay(logged: readonly ReturnType<typeof classifyEntry>[]) {
+  return muscleGroupsByDay(logged.filter(item => item.category === 'gym')
+    .map(item => ({ day: item.row.day, groups: item.groups })));
+}
+
 /**
  * Apple Health workouts plus Jarvis run and other activity logs, each real session once. Muscle logs never become
  * sessions; they name the muscles of the Traditional Strength Training workouts on the same local day.
@@ -390,13 +402,8 @@ export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
     category: classifySyncedWorkout(row.workout_type, row.activity_identifier),
     startedMs: timestamp(row.start_at),
   })).sort((a, b) => (a.startedMs ?? 0) - (b.startedMs ?? 0));
-  const logged = rows.entries.map(row => {
-    const groups = storedMuscleGroups(row);
-    const category: CountedWorkoutCategory | null = classifyManualWorkout({ sessionType: row.session_type, muscleGroups: groups, title: row.title });
-    return { row, groups, category, startedMs: timestamp(row.started_at) };
-  });
-  const muscles = muscleGroupsByDay(logged.filter(item => item.category === 'gym')
-    .map(item => ({ day: item.row.day, groups: item.groups })));
+  const logged = rows.entries.map(classifyEntry);
+  const muscles = muscleLogGroupsByDay(logged);
   const activities = logged.filter(item => item.category !== 'gym');
   const matches = matchWorkouts(synced, activities);
   const matched = new Set(matches.values());
@@ -447,7 +454,7 @@ export function buildTraining(rows: ProgressRows, current: HealthProgressRange, 
   const all = buildSessions(rows);
   const sessions = all.filter(session => within(session.date, current));
   const shown = new Set(sessions.map(session => session.jarvisWorkoutId).filter(Boolean));
-  const muscleDays = Array.from(muscleGroupsByDay(rows.entries.map(row => ({ day: row.day, groups: storedMuscleGroups(row) }))),
+  const muscleDays = Array.from(muscleLogGroupsByDay(rows.entries.map(classifyEntry)),
     ([date, muscleGroups]) => ({
       date, muscleGroups,
       appleWorkoutIds: sessions.filter(session => session.date === date && session.category === 'gym').map(session => session.id),

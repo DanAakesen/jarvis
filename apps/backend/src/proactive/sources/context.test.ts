@@ -115,6 +115,17 @@ describe('proactive narrow workout counting', () => {
     }
   });
 
+  it('keeps a logged run with Cardio out of proactive muscle frequency', () => {
+    const logs = [
+      { id: 'muscles', sessionType: 'strength', muscleGroups: ['Chest'], startedAt: '2026-11-17T06:30:00.000Z' },
+      { id: 'run', sessionType: 'cardio', title: 'Evening run', muscleGroups: ['Cardio'], startedAt: '2026-11-17T17:00:00.000Z' },
+    ];
+    const workouts = [{ id: 'a', workout_type: 'traditional_strength_training', start_at: '2026-11-17T06:00:00.000Z' }];
+    const progress = trainingProgress(now, targets, workouts, logs, [], true);
+    expect([progress.gym.actual, progress.run.actual]).toEqual([1, 1]);
+    expect(progress.muscles.daysThisWeek).toEqual([{ group: 'Chest', days: 1 }]);
+  });
+
   it('does not count a generic strength label as a gym session in proactive facts', () => {
     const logs = [{ id: 'log', sessionType: 'strength', muscleGroups: ['Chest'], startedAt: '2026-11-17T12:00:00.000Z' }];
     const at = { start_at: '2026-11-17T06:00:00.000Z' };

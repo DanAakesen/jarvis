@@ -239,6 +239,23 @@ describe('training', () => {
       .toEqual([{ date: '2026-05-10', muscleGroups: ['Chest'], appleWorkoutIds: [] }]);
   });
 
+  it('keeps a logged run with Cardio out of muscle frequency while counting the run and gym workout separately', () => {
+    const training = build({
+      workouts: [workout('strength', '2026-05-11', '10:00', 'traditional_strength_training', 300)],
+      entries: [
+        entry('muscles', '2026-05-11', '10:30', 'Chest'),
+        entry('run', '2026-05-11', '18:00', 'Cardio', { session_type: 'cardio', title: 'Evening run' }),
+        entry('run-alone', '2026-05-12', '18:00', 'Cardio', { session_type: 'cardio', title: 'Evening run' }),
+      ],
+    }).training.current;
+    expect(training).toMatchObject({ gymSessions: 1, runs: 2, otherSessions: 0 });
+    expect(training.sessions.map(session => [session.id, session.category, session.muscleGroups])).toEqual([
+      ['strength', 'gym', ['Chest']], ['run', 'run', ['Cardio']], ['run-alone', 'run', ['Cardio']],
+    ]);
+    expect(training.muscleDays).toEqual([{ date: '2026-05-11', muscleGroups: ['Chest'], appleWorkoutIds: ['strength'] }]);
+    expect(training.muscleGroups).toEqual([{ group: 'Chest', sessions: 1 }]);
+  });
+
   it('shows generic strength labels without counting them, and counts the workout once its Apple type arrives', () => {
     const logs = [entry('log', '2026-05-11', '08:00', 'Chest')];
     const generic = (activity_identifier: string | null) =>
