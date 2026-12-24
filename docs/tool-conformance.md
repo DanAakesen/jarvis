@@ -180,7 +180,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pc_clipboard_write` | pc | chat and voice | action | ok | "Write the exact text Dan provides in the current message to the Windo…" (derived, #1) | ok (2 calls) | 31 |  |
 | `pc_close` | pc | chat and voice | action | ok | "close Spotify on my computer" (en, #1) | ok | 34 |  |
 | `pc_media` | pc | chat and voice | action | ok | "pause the music on my computer" (en, #1) | ok (6 calls) | 46 |  |
-| `pc_open` | pc | chat and voice | action | ok | "open Spotify on my PC" (en, #1) | ok (5 calls) | 92 |  |
+| `pc_open` | pc | chat and voice | action | ok | "open Spotify on my PC" (en, #1) | ok (5 calls) | 101 |  |
 | `pi_note` | pi | background wake | action | ok | "Keep a private free-text working note (logical path under PI/Notes) f…" (derived, #2) | ok (3 calls) | 63 |  |
 | `pi_note_read` | pi | chat and voice | read | ok | "Read a page of one PI private working note, watch or decision log fro…" (derived, #1) | ok | 62 |  |
 | `pi_notes_list` | pi | chat and voice | read | ok | "List a page of PI private working notes, watches or decision logs fro…" (derived, #1) | ok | 70 |  |
