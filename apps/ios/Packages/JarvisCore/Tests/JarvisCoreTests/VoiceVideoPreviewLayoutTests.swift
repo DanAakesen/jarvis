@@ -5,25 +5,27 @@ final class VoiceVideoPreviewLayoutTests: XCTestCase {
     private let phone = VoiceVideoPreviewLayout(areaWidth: 393, areaHeight: 759, bottomClearance: 150)
 
     func testSmallInTheTopRightWithRoomToSpare() {
-        XCTAssertEqual(phone.width, 152)
-        XCTAssertEqual(phone.height, 202.667, accuracy: 0.001)
+        XCTAssertEqual(phone.width, 156)
+        XCTAssertEqual(phone.height, 208)
         let center = phone.center(at: .topRight)
-        XCTAssertEqual(center.x, 393 - 12 - 76)
-        XCTAssertEqual(center.y, 6 + 101.333, accuracy: 0.001)
+        XCTAssertEqual(center.x, 393 - 12 - 78)
+        XCTAssertEqual(center.y, 6 + 104)
+    }
+
+    func testAnUprightCameraPictureHoldsThreeButtonsWithRoomBesideThem() {
+        let layout = VoiceVideoPreviewLayout(
+            areaWidth: 440, areaHeight: 860, bottomClearance: 150, pictureAspect: 9.0 / 16
+        )
+        XCTAssertEqual(layout.pictureWidth, 156)
+        XCTAssertEqual(layout.pictureHeight, 277.333, accuracy: 0.001)
+        XCTAssertEqual(layout.width, layout.pictureWidth)
+        XCTAssertEqual(layout.buttonInset, 12)
     }
 
     func testTakesThePicturesShapeSoNoStripIsLeftBesideIt() {
-        let upright = VoiceVideoPreviewLayout(
-            areaWidth: 393, areaHeight: 759, bottomClearance: 150, pictureAspect: 9.0 / 16
-        )
-        XCTAssertEqual(upright.pictureWidth, 114, accuracy: 0.001)
-        XCTAssertEqual(upright.pictureHeight, 202.667, accuracy: 0.001)
-        XCTAssertEqual(upright.width, 132)
-        XCTAssertEqual(upright.center(at: .topRight).x + upright.width / 2, 393 - 12)
-
         let wide = VoiceVideoPreviewLayout(areaWidth: 393, areaHeight: 759, bottomClearance: 150, pictureAspect: 16.0 / 9)
-        XCTAssertEqual(wide.pictureWidth, 152)
-        XCTAssertEqual(wide.pictureHeight, 85.5, accuracy: 0.001)
+        XCTAssertEqual(wide.pictureWidth, 156)
+        XCTAssertEqual(wide.pictureHeight, 87.75, accuracy: 0.001)
 
         // Above the keyboard the picture is narrower than the buttons, which keep their room.
         let typing = VoiceVideoPreviewLayout(
@@ -32,6 +34,8 @@ final class VoiceVideoPreviewLayoutTests: XCTestCase {
         XCTAssertEqual(typing.pictureWidth, 112.5)
         XCTAssertEqual(typing.pictureHeight, 200)
         XCTAssertEqual(typing.width, 132)
+        XCTAssertEqual(typing.buttonInset, 0)
+        XCTAssertEqual(typing.center(at: .topRight).x + typing.width / 2, 393 - 12)
     }
 
     func testADragStopsAtTheMarginsAndAboveTheControls() {

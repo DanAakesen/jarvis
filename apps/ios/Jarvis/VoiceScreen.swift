@@ -1045,9 +1045,9 @@ struct VoiceStoppedNotice: View {
     }
 }
 
-/// A Live call that opened has ended, by Dan's End, by leaving the app or by the host: its usage can be checked from
-/// Chat, Home or any page, without starting Voice again. It stays until the usage page is opened, Dan closes it, a new
-/// call starts, or the account changes. A call the host ended while it was minimised has its own notice first.
+/// A Live call ended on a fault: its usage can be checked from Chat, Home or any page, without starting Voice again.
+/// It stays until the usage page is opened, Dan closes it, a new call starts, or the account changes. A call the host
+/// ended while it was minimised has its own notice first.
 struct LiveUsageNotice: View {
     @Environment(\.jarvisOpenLiveUsage) private var openUsage
     let model: VoiceScreenModel

@@ -448,7 +448,7 @@ struct ContentView: View {
                     .accessibilityHidden(navigation.isSidebarOpen)
                 }
                 // A call that stopped while minimised leaves its notice in the bar's place, and a Live call that
-                // opened and ended leaves its usage check beside it.
+                // ended on a fault leaves its usage check beside it.
                 if ![.chat, .today, .voice].contains(navigation.currentDestination)
                     && (voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered) {
                     VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {

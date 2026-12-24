@@ -211,6 +211,7 @@ struct VoiceVideoTile: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        .padding(.horizontal, CGFloat(layout.buttonInset))
         .padding(.bottom, VoiceVideoMetrics.tileButtonsInset)
     }
 

@@ -17,12 +17,14 @@ public struct VoiceVideoPreviewPosition: Equatable, Sendable {
 
 /// The preview's size and the bounds it is dragged within: between the top of the stage and the control row (or the
 /// typed composer above the keyboard), inside the side margins. It is small, and shrinks only when the room does, down
-/// to what its buttons need. It is 3:4 unless the picture it draws whole has a shape of its own, which it then takes
-/// inside that box, so there is never an empty strip beside the picture.
+/// to what its buttons need. It is 3:4 unless the picture it draws whole has a shape of its own, which it then takes at
+/// the full width, so there is never an empty strip beside the picture and its buttons fit inside it.
 public struct VoiceVideoPreviewLayout: Equatable, Sendable {
-    public static let preferredWidth = 152.0
+    /// Three 44 pt buttons with 12 pt beside them.
+    public static let preferredWidth = minimumWidth + 2 * buttonSpace
     /// Three 44 pt buttons lie side by side along the bottom.
     public static let minimumWidth = 132.0
+    public static let buttonSpace = 12.0
     /// The 44 pt button above and the 44 pt button below, with a little between.
     public static let minimumHeight = 96.0
     public static let sideMargin = 12.0
@@ -34,6 +36,8 @@ public struct VoiceVideoPreviewLayout: Equatable, Sendable {
     public let height: Double
     public let pictureWidth: Double
     public let pictureHeight: Double
+    /// The room left beside the row of buttons; none once the preview is only as wide as they are.
+    public var buttonInset: Double { min(Self.buttonSpace, max(0, (width - Self.minimumWidth) / 2)) }
     private let areaWidth: Double
     private let areaHeight: Double
     private let bottomClearance: Double
@@ -49,7 +53,7 @@ public struct VoiceVideoPreviewLayout: Equatable, Sendable {
         let boxWidth = max(fitted, min(Self.minimumWidth, roomWidth))
         let boxHeight = min(boxWidth * 4 / 3, max(roomHeight, Self.minimumHeight))
         if let pictureAspect, pictureAspect > 0 {
-            pictureWidth = min(boxWidth, boxHeight * pictureAspect)
+            pictureWidth = min(Self.preferredWidth, roomWidth, max(roomHeight, Self.minimumHeight) * pictureAspect)
             pictureHeight = pictureWidth / pictureAspect
         } else {
             pictureWidth = boxWidth

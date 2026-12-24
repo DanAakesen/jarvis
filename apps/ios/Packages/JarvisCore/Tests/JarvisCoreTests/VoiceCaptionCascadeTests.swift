@@ -83,8 +83,19 @@ final class VoiceCaptionCascadeTests: XCTestCase {
 }
 
 final class VoiceStageUnderPreviewTests: XCTestCase {
-    /// The preview's lower edge as the screen lays it out (6 pt from the top, 3:4 of 152 pt wide).
-    private let previewBottom = 6 + 152.0 * 4 / 3
+    /// The preview's lower edge as the screen lays it out (6 pt from the top, 3:4 of 156 pt wide).
+    private let previewBottom = 6 + 156.0 * 4 / 3
+
+    func testAnUprightCameraPictureStillLeavesRoomOnASmallPhone() {
+        let available = 487.0
+        let layout = VoiceStageLayout.underPreview(
+            previewBottom: 6 + 156.0 * 16 / 9, availableHeight: available, maximumOrbDiameter: 343
+        )
+        let used = layout.orbTopMargin + layout.orbDiameter + VoiceStageLayout.columnGap + VoiceStageLayout.stateHeight
+            + VoiceStageLayout.stateToCaptionsGap + VoiceStageLayout.compactCaptionsMinHeight
+
+        XCTAssertLessThanOrEqual(used, available + 0.001)
+    }
 
     func testTheOrbStartsUnderThePreviewAndTakesTheRoomLeft() {
         let layout = VoiceStageLayout.underPreview(
