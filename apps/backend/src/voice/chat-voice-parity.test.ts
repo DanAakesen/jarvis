@@ -2,7 +2,6 @@ import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
-import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
 import type { PiMessageRecord } from '../pi/store.js';
@@ -11,6 +10,7 @@ import {
   chatProactiveContextHeader, compare, facetsOf, liveDifferences, observeChat, observeLive, observeVoice, renderTable, voiceProactiveContextHeader,
   type FacetRow, type IntentionalRule, type Observation, type Rules,
 } from './parity-report.testkit.js';
+import { liveTurn, voiceTurn } from './parity-turns.testkit.js';
 import {
   closeParityWorlds, createParityWorld, parityOwner, sleep, until, type ChatTurn, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
 } from './parity-world.testkit.js';
@@ -47,6 +47,8 @@ const result = (tools: Tools, index = -1) => tools.at(index)!.outcome.body!.resu
 const body = (tools: Tools, index = -1) => tools.at(index)!.outcome.body as Record<string, any>;
 /* eslint-enable @typescript-eslint/no-explicit-any */
 const confirmation = (tools: Tools) => String(body(tools).confirmation ?? '');
+/** Every tool execution in order. A repeated action shows here even when idempotent storage absorbs it. */
+const executed = (world: ParityWorld) => world.store.toolCalls.map(entry => `${entry.tool}:${entry.outcome}`);
 type Args = Record<string, unknown> | ((tools: Tools) => Record<string, unknown>);
 const call = (name: string, args: Args) => ({
   mcp: { tool: 'call_tool' as const, args: (tools: Tools) => ({ name, arguments: typeof args === 'function' ? args(tools) : args }) },
@@ -70,44 +72,10 @@ interface Drive {
   readonly background?: (text: string, role: string) => boolean;
 }
 
-const collapse = (text: string) => text.replace(/\s+/gu, ' ').trim();
-
-/**
- * The voice turn is over when PI finished and, when it spoke, everything that was said for it has been stored: GPT-Live's transcript
- * can be one message or two (progress note, answer), so the stored speech must hold the whole spoken text, and nothing more may be coming.
- */
-async function voiceTurn(world: ParityWorld, voice: VoiceCall, turns: number, speech = true): Promise<void> {
-  await until(() => world.logs.filter(record => record.msg === 'voice.pi_turn').length >= turns, `voice turn ${turns} to finish`, 60_000);
-  if (!speech) return;
-  // The relay speaks before it logs, so speech that is still on its way arrives within moments of the log.
-  const finishedAt = Date.now();
-  const delegation = voice.delegations().at(-1)!;
-  const spoken = () => collapse(voice.commentary().filter(part => part.delegationId === delegation).map(part => part.content).join(' '));
-  const stored = () => collapse(world.store.messages.filter(message => message.role === 'jarvis').map(message => message.text).join(' '));
-  try {
-    await until(() => Date.now() - Math.max(finishedAt, voice.lastCommentaryAt()) > 300 && spoken() !== '' && stored().includes(spoken()), `the speech of turn ${turns} to be stored`, 60_000);
-  } catch (error) {
-    const relayLogs = world.logs.filter(record => String(record.msg).startsWith('voice.')).map(record => `${record.level}:${record.msg}`).join(', ');
-    throw new Error(`${(error as Error).message}. Spoken: ${JSON.stringify(spoken())}. Stored: ${JSON.stringify(stored())}. Relay logs: ${relayLogs}`, { cause: error });
-  }
-}
-
 interface RunResult {
   chat: Observation; voice: Observation; rows: FacetRow[]; chatWorld: ParityWorld; voiceWorld: ParityWorld;
   /** Only when the drive has a `live` side. */
   live?: Observation; liveRows?: FacetRow[]; liveWorld?: ParityWorld;
-}
-
-/**
- * Live is finished with a turn when PI finished it and the model has been handed the `ask_jarvis` result. Live stores PI's confirmed answer from the
- * executor settlement, not from a provider transcript, so there is nothing further to wait for; the memory store takes that write within the
- * microtasks that precede the next poll.
- */
-async function liveTurn(world: ParityWorld, live: LiveCall, turns: number): Promise<void> {
-  await until(
-    () => world.logs.filter(record => record.msg === 'voice.pi_turn').length >= turns && live.outputs().length >= turns,
-    `Live turn ${turns} to finish`, 60_000,
-  );
 }
 
 async function runBoth(drive: Drive): Promise<RunResult> {
@@ -223,10 +191,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it('S2 Notes: save a note, then find it', async () => {
-      const { rows, chat, chatWorld, voiceWorld } = await runBoth({
+    it('S2 Notes: save a note, then find it, in all three', async () => {
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
         title: 'S2 Notes: "save a note ...", then "find my note about ..."',
-        ...sequence(['Save a note: the dentist is on Thursday at nine.', 'Find my note about the dentist.']),
+        ...sequenceLive(['Save a note: the dentist is on Thursday at nine.', 'Find my note about the dentist.']),
         script: [
           { steps: [
             { say: 'Saving that note.' }, find('save note vault write'),
@@ -239,10 +207,16 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           ] },
         ],
       });
-      expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply']);
-      for (const world of [chatWorld, voiceWorld]) expect(world.daily.vault.files.get('Personal/Dentist.md')?.content).toBe('The dentist is on Thursday at nine.');
+      for (const observation of [chat, voice, live!]) expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply']);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+        expect(world.daily.vault.files.get('Personal/Dentist.md')?.content).toBe('The dentist is on Thursday at nine.');
+        expect(world.store.toolCalls.filter(call => call.tool === 'vault_write')).toHaveLength(1);
+        expect(executed(world)).toEqual(['vault_write:ok', 'vault_search:ok']);
+        expect(world.daily.vault.writes.map(write => write.path)).toEqual(['Personal/Dentist.md']);
+      }
       expectParity(rows);
-    }, 90_000);
+      expectParity(liveRows!, ['voice', 'live']);
+    }, 120_000);
 
     it.each([false, true])('S2a finds and reads a note through both channels (rate limit after read: %s)', async lateRateLimit => {
       const path = 'Personal/Bluebird plan.md';
@@ -277,10 +251,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
-    it('S3 Tasks: create one due tomorrow, complete it, then ask what is due today', async () => {
-      const { rows, chat, chatWorld, voiceWorld } = await runBoth({
+    it('S3 Tasks: create one due tomorrow, complete it, then ask what is due today, in all three', async () => {
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
         title: 'S3 Tasks: "create a task ... due tomorrow", "complete it", "what is due today"',
-        ...sequence(['Create a task to call the dentist, due tomorrow.', 'Complete it.', 'What is due today?']),
+        ...sequenceLive(['Create a task to call the dentist, due tomorrow.', 'Complete it.', 'What is due today?']),
         script: world => [
           { steps: [
             { say: 'Adding that task.' }, find('create task'), call('vault_task_create', { text: 'Call the dentist', due: world.tomorrow }),
@@ -300,15 +274,20 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           ] },
         ],
       });
-      expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply']);
-      for (const world of [chatWorld, voiceWorld]) {
+      for (const observation of [chat, voice, live!]) expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply']);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
         const inbox = world.daily.vault.files.get('Personal/Personal tasks.md')!.content;
         expect(inbox).toMatch(/- \[x\] Call the dentist/u);
         expect(inbox).toContain('- [ ] Pay rent');
+        expect(world.store.toolCalls.filter(call => call.tool === 'vault_task_complete')).toHaveLength(1);
+        expect(executed(world)).toEqual(['vault_task_create:ok', 'vault_search:ok', 'vault_task_complete:ok', 'vault_search:ok']);
+        // One write creates the task and one completes it.
+        expect(world.daily.vault.writes.map(write => write.path)).toEqual(['Personal/Personal tasks.md', 'Personal/Personal tasks.md']);
         expect(world.piTurnLogs().map(record => record.channel)).toEqual(world === chatWorld ? ['chat', 'chat', 'chat'] : ['voice', 'voice', 'voice']);
       }
       expectParity(rows);
-    }, 120_000);
+      expectParity(liveRows!, ['voice', 'live']);
+    }, 150_000);
 
     it('S4 Workouts: log a bench press, then ask what was lifted last week', async () => {
       const { rows, chat, chatWorld, voiceWorld } = await runBoth({
@@ -332,56 +311,72 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it('S5 Nutrition: log a meal, ask for calories logged and left, then protein still needed', async () => {
+    it('S5 Nutrition: log a meal, ask for calories logged and left, then protein still needed, in all three', async () => {
       const approval = 'That portion sounds about right. Put it in my food diary.';
-      const approvalPrompts: string[] = [];
-      const { rows, chat, chatWorld, voiceWorld } = await runBoth({
-        title: 'S5 Nutrition: "log 200 g chicken and rice", "calories logged and left", "protein still needed"',
-        ...sequence(['Log 200 grams of chicken and rice.', approval, 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
+      const readerPrompts: Array<{ reply: { text: string }; draft: { messageId: string; mealName: string } }> = [];
+      const meals = async (world: ParityWorld) => (await world.daily.nutrition.store.history({ limit: 10 }, new AbortController().signal)).rows;
+      const captured = async (world: ParityWorld) => (await meals(world)).map(meal => meal.capture_method);
+      // The day every parity turn is stamped with, which is the day PI is told and the meal is filed under.
+      const turnDay = '2026-11-21';
+      const dayAndTargets = [
+        find('health query nutrition targets'),
+        call('health_query', { source: 'daily.nutrition.days', startDate: turnDay, endDate: turnDay }),
+        call('health_nutrition_targets', { operation: 'read' }),
+      ];
+      const logged = (tools: Parameters<typeof result>[0]) => result(tools, -2).items[0] as { energy_kcal: number; protein_grams: number };
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+        title: 'S5 Nutrition: "log 200 g chicken breast", "calories logged and left", "protein still needed"',
+        ...sequenceLive(['Log 200 grams of chicken breast.', approval, 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
         setup(world) {
-          world.app.approvalInterpreter = createApprovalInterpreter({ model: async prompt => {
-            approvalPrompts.push(prompt.user);
-            return JSON.stringify({ verdict: 'approve', confidence: 1 });
-          } });
+          world.daily.nutrition.reader = async prompt => {
+            const asked = JSON.parse(prompt.user) as typeof readerPrompts[number];
+            readerPrompts.push(asked);
+            return JSON.stringify({ status: 'approved', offerMessageId: asked.draft.messageId, food: null, mealType: null, mealDate: null, localTime: null });
+          };
         },
         script: [
           { steps: [
             { say: 'Logging that meal.' }, find('health food review log estimate'),
-            call('health_food_review', { change: { operation: 'log_estimate', food: { mealName: 'Chicken and rice', referenceComponents: [{ name: 'chicken', grams: 100 }, { name: 'rice', grams: 100 }] } } }),
+            call('health_food_review', { change: { operation: 'log_estimate', food: { mealName: 'Chicken breast', referenceComponents: [{ name: 'chicken breast', grams: 200, preparationMethod: null }] } } }),
             { say: tools => String(result(tools).presentation) },
           ] },
           { steps: [
             find('health food review confirm estimate'),
             call('health_food_review', { change: { operation: 'confirm_estimate' } }),
-            { say: tools => `Logged chicken and rice: about ${result(tools).record.energyKcal} calories and ${result(tools).record.proteinGrams} grams of protein.` },
+            { say: tools => `Logged chicken breast: about ${result(tools).record.energy_kcal} calories and ${result(tools).record.protein_grams} grams of protein.` },
           ] },
           { steps: [
-            { say: 'Checking your day.' }, find('health query nutrition targets'),
-            call('health_query', { source: 'nutrition' }), call('health_nutrition_targets', { operation: 'read' }),
-            { say: tools => `You have logged ${result(tools, -2).energyKcal} calories, so ${result(tools).targets.energyKcal - result(tools, -2).energyKcal} are left today.` },
+            { say: 'Checking your day.' }, ...dayAndTargets,
+            { say: tools => `You have logged ${logged(tools).energy_kcal} calories, so ${result(tools).targets.restingKcal - result(tools).targets.deficitKcal - logged(tools).energy_kcal} are left today.` },
           ] },
           { steps: [
-            { say: 'Checking protein.' }, find('health query nutrition targets'),
-            call('health_query', { source: 'nutrition' }), call('health_nutrition_targets', { operation: 'read' }),
-            { say: tools => `You still need ${result(tools).targets.proteinGrams - result(tools, -2).proteinGrams} grams of protein today.` },
+            { say: 'Checking protein.' }, ...dayAndTargets,
+            { say: tools => `You still need ${result(tools).targets.proteinGrams - logged(tools).protein_grams} grams of protein today.` },
           ] },
         ],
         rules: {
           'meal capture method': rule('the meal records how it was captured: typed text in chat, voice when spoken', ((chat: string[], voice: string[]) => chat.length === 1 && chat[0] === 'text' && voice.length === 1 && voice[0] === 'voice') as never),
         },
-        extra: (chatSide, voiceSide) => ({
-          'meal capture method': { chat: chatSide.daily.nutrition.meals.map(meal => meal.captureMethod), voice: voiceSide.daily.nutrition.meals.map(meal => meal.captureMethod) },
-        }),
+        extra: async (chatSide, voiceSide) => ({ 'meal capture method': { chat: await captured(chatSide), voice: await captured(voiceSide) } }),
       });
-      expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply', 'reply']);
-      expect([chatWorld.daily.nutrition.meals.length, voiceWorld.daily.nutrition.meals.length]).toEqual([1, 1]);
-      expect(approvalPrompts).toHaveLength(2);
-      for (const prompt of approvalPrompts) {
-        expect(prompt).toContain(approval);
-        expect(prompt).toContain('Chicken and rice');
+      for (const observation of [chat, voice, live!]) {
+        expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply', 'reply']);
+        expect(observation.turns.at(-2)!.reply).toContain('2070 are left today');
+        expect(observation.turns.at(-1)!.reply).toContain('need 88 grams of protein');
       }
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+        expect(await meals(world)).toEqual([expect.objectContaining({ energy_kcal: 330, protein_grams: 62 })]);
+        expect(world.daily.nutrition.reviews).toEqual(['log_estimate', 'confirm_estimate']);
+        expect(executed(world)).toEqual([
+          'health_food_review:ok', 'health_food_review:ok',
+          'health_query:ok', 'health_nutrition_targets:ok', 'health_query:ok', 'health_nutrition_targets:ok',
+        ]);
+      }
+      expect(await captured(liveWorld!)).toEqual(['voice']);
+      expect(readerPrompts.map(prompt => [prompt.reply.text, prompt.draft.mealName])).toEqual(Array(3).fill([approval, 'Chicken breast']));
       expectParity(rows);
-    }, 120_000);
+      expectParity(liveRows!, ['voice', 'live']);
+    }, 150_000);
   });
 
   describe('failures, writes and the harness', () => {
@@ -1226,19 +1221,52 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
     it.each([
       ['English', 'When is my next event?', [], /^I couldn't find your next event in the part of your calendar I read, so I can't say whether/u],
       ['Danish', 'Hvornår er min næste aftale?', [visit], /^Den næste aftale, jeg fandt, er mandag den 23\. november, 10:00 til 12:00, Visit\. Nogle kalendere kunne ikke læses/u],
-    ])('S18k never calls the next event certain or none coming when a calendar could not be read, in both channels (%s)', async (language, question, events, words) => {
-      const { rows, chat, voice } = await runBoth({
+    ])('S18k never calls the next event certain or none coming when a calendar could not be read, in all three (%s)', async (language, question, events, words) => {
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
         title: `S18k: a next-event read with an unreadable calendar ends with no text (${language})`,
         world: { google: withUnreadableCalendar(events) },
-        ...sequence([question]),
+        ...sequenceLive([question]),
         script: nextRead,
       });
-      for (const observation of [chat, voice]) {
+      for (const observation of [chat, voice, live!]) {
         expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringMatching(words) });
         expect(observation.turns[0]!.reply).not.toMatch(/nothing in your calendar|ikke noget i din kalender|Your next event|Din næste aftale er/u);
       }
-      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      expect([voice.turns[0]!.reply, live!.turns[0]!.reply]).toEqual([chat.turns[0]!.reply, chat.turns[0]!.reply]);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+        expect(executed(world)).toEqual(['calendar_next_event:ok']);
+        expect(world.googleCalls.filter(entry => entry.path.includes('/events'))).toHaveLength(2);
+      }
       expectParity(rows);
+      expectParity(liveRows!, ['voice', 'live']);
+    }, 60_000);
+
+    const readableCalendar = async (_api: string, path: string) => (path.includes('calendarList')
+      ? { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] }
+      : { items: [visit] });
+
+    it.each([
+      ['English', 'When is my next event?', /^Your next event is .*23.*10:00.*12:00.*Visit/u],
+      ['Danish', 'Hvornår er min næste aftale?', /^Din næste aftale er mandag den 23\. november, 10:00 til 12:00, Visit/u],
+    ])('S18l answers the next event once, from one calendar read, in all three (%s)', async (language, question, words) => {
+      const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+        title: `S18l: a next-event read ends with no text (${language})`,
+        world: { google: readableCalendar },
+        ...sequenceLive([question]),
+        script: nextRead,
+      });
+      for (const observation of [chat, voice, live!]) {
+        expect(observation.turns.map(turn => turn.kind)).toEqual(['receipt']);
+        expect(observation.turns[0]!.reply).toMatch(words);
+        expect(observation.turns[0]!.reply).not.toMatch(/could not be read|couldn't find|kunne ikke/u);
+      }
+      expect([voice.turns[0]!.reply, live!.turns[0]!.reply]).toEqual([chat.turns[0]!.reply, chat.turns[0]!.reply]);
+      for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+        expect(executed(world)).toEqual(['calendar_next_event:ok']);
+        expect(world.googleCalls.filter(entry => entry.path.includes('/events'))).toHaveLength(1);
+      }
+      expectParity(rows);
+      expectParity(liveRows!, ['voice', 'live']);
     }, 60_000);
 
     const journeys = [
@@ -1614,6 +1642,9 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
     for (const world of [chatWorld, voiceWorld, liveWorld!]) {
       expect(world.daily.factory.issues).toHaveLength(1);
       expect(world.daily.gym.lifts.filter(entry => entry.exerciseName === 'Bench press')).toHaveLength(1);
+      expect(executed(world)).toEqual(['get_work_status:ok', 'create_issue:ok', 'gym_lifts:ok', 'gym_lifts:ok']);
+      expect(world.daily.factory.calls).toEqual(['status', 'issue']);
+      expect(world.daily.gym.calls).toEqual(['create', 'read']);
     }
     expectParity(rows);
     expectParity(liveRows!, ['voice', 'live']);

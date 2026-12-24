@@ -28,6 +28,8 @@ export interface FakeEvent {
   attendees?: FakeAttendee[];
   recurringEventId?: string;
   recurrence?: string[];
+  /** Google gives every change a new ETag; a test that edits as the owner bumps this. */
+  revision?: number;
 }
 export interface FakeLabel { id: string; name: string; type: 'system' | 'user' }
 export interface FakePart {
@@ -264,7 +266,7 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
       : localMidnight(value.date!, timeZone);
 
   const resource = (event: FakeEvent): Json => ({
-    kind: 'calendar#event', etag: `"${event.id}"`, id: event.id, status: event.status,
+    kind: 'calendar#event', etag: `"${event.id}${event.revision ? '-' + event.revision : ''}"`, id: event.id, status: event.status,
     htmlLink: `https://www.google.com/calendar/event?eid=${event.id}`,
     ...(event.summary === undefined ? {} : { summary: event.summary }),
     ...(event.description === undefined ? {} : { description: event.description }),
@@ -415,6 +417,7 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
     if (draft.recurrence?.length && draft.start.dateTime && (!draft.start.timeZone || !draft.end.timeZone)) {
       return badRequest('Timed recurring events require a time zone.');
     }
+    draft.revision = (event.revision ?? 0) + 1;
     events.set(event.id, draft);
     return json(200, resource(draft));
   }

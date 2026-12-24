@@ -1,20 +1,28 @@
 import { createHash } from 'node:crypto';
-import { approvalDeciderFor } from '../core/approval-interpreter.js';
+import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import type { VaultIndexStore } from '../database/memory-store.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { workStatusReadout } from '../factory/work-status-readout.js';
+import { FridaLookupAdapter } from '../health/nutrition/frida.js';
+import { HealthQueryService, type HealthReaders } from '../health/query.js';
+import { createHealthChanges } from '../health/revisions.js';
+import { healthFoodReviewTool } from '../health/tools/food-review.js';
 import { gymTools } from '../health/tools/gym.js';
+import { healthNutritionTargetsTool } from '../health/tools/nutrition-targets.js';
+import { healthQueryTool } from '../health/tools/query.js';
 import type { BackendModule } from '../modules.js';
+import { FakeNutrition, FakeNutritionTargets, fridaStubFetch } from '../pi/conformance/groups/health-nutrition.testkit.js';
+import type { ConformanceContext } from '../pi/conformance/types.testkit.js';
 import { createVaultModule } from '../vault/index.js';
 import { VaultWriteConflictError, type createGitHubVaultClient } from '../vault/github-client.js';
 import type { MemoryConversationStore } from './parity-memory-store.testkit.js';
 
 /**
- * The daily-core tools Dan uses most: Jarvis work (Factory/GitHub), notes, tasks, gym lifts and nutrition. Notes, tasks and gym are
- * the production tool code on in-memory vault, index and lift stores. Factory and nutrition are contract fixtures with the real tool
- * names and result shapes, because their stores are SQL- or GitHub-backed: they read the owner message the same way the real ones do,
- * so they carry the same channel facts, but they say nothing about the real tools' own logic.
+ * The daily-core tools Dan uses most: Jarvis work (Factory/GitHub), notes, tasks, gym lifts and nutrition. Notes, tasks, gym and
+ * nutrition are the production tool code on in-memory vault, index, lift and nutrition stores. Factory tools are contract fixtures
+ * with the real tool names and result shapes, because their stores are SQL- or GitHub-backed: they read the owner message the same
+ * way the real ones do, so they carry the same channel facts, but they say nothing about the real tools' own logic.
  */
 
 export interface FakeVault {
@@ -60,6 +68,8 @@ function createFakeVault(today: string): { vault: FakeVault; client: unknown; in
 
 export interface FakeGym {
   readonly lifts: Array<Record<string, unknown>>;
+  /** Every lift store create and history read, counted before the store dedupes. */
+  readonly calls: Array<'create' | 'read'>;
 }
 
 function createFakeGym(): { gym: FakeGym; access: Parameters<typeof gymTools>[0] } {
@@ -68,11 +78,14 @@ function createFakeGym(): { gym: FakeGym; access: Parameters<typeof gymTools>[0]
     { id: '00000000-0000-4000-8000-0000000000a2', exerciseName: 'Deadlift', weightKg: 120, reps: 3, sets: 1, performedAt: '2026-11-17T17:30:00.000Z', deletedAt: null, updatedAt: '2026-11-17T17:30:00.000Z', revision: 1, workoutId: null, vault: 'synced', idempotencyKey: 'seed-2' },
   ];
   const present = (entry: Record<string, unknown>) => Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'idempotencyKey'));
+  const calls: FakeGym['calls'] = [];
   const store = {
     async history({ limit }: { limit: number }) {
+      calls.push('read');
       return { items: [...lifts].sort((a, b) => String(b.performedAt).localeCompare(String(a.performedAt))).slice(0, limit).map(present), next: null };
     },
     async create(value: Record<string, unknown>) {
+      calls.push('create');
       const existing = lifts.find(entry => entry.idempotencyKey === value.idempotencyKey);
       if (existing) return { entry: present(existing), replayed: true };
       const entry = {
@@ -86,20 +99,44 @@ function createFakeGym(): { gym: FakeGym; access: Parameters<typeof gymTools>[0]
     async update() { return null; },
     async delete() { return null; },
   };
-  return { gym: { lifts }, access: { lifts: () => store, workouts: () => ({ ...store, history: async () => ({ items: [] }) }) } as never };
+  return { gym: { lifts, calls }, access: { lifts: () => store, workouts: () => ({ ...store, history: async () => ({ items: [] }) }) } as never };
 }
 
-export interface FactoryFixture { readonly issues: Array<{ title: string; body: string; executor: string; ownerMessage: string }> }
-export interface NutritionFixture {
-  readonly meals: Array<{ name: string; kcal: number; proteinGrams: number; fatGrams: number; captureMethod: string; ownerMessage: string }>;
+export interface FactoryFixture {
+  readonly issues: Array<{ title: string; body: string; executor: string; ownerMessage: string }>;
+  /** Every status read and issue request, counted before `create_issue` dedupes. */
+  readonly calls: Array<'status' | 'issue'>;
+}
+export interface Nutrition {
+  readonly store: FakeNutrition;
+  /** The operation of every `health_food_review` handler run; the tool audit redacts a sensitive tool's arguments. */
+  readonly reviews: string[];
+  /** The text model that reads Dan's answer to a shown estimate (`healthTextModel` in production). A scenario sets it. */
+  reader: ApprovalModelPort;
 }
 
-const targets = { energyKcal: 2400, proteinGrams: 160 };
+function createNutrition(owner: string): { nutrition: Nutrition; tools: JarvisTool[] } {
+  const context = { owner, down: new Set<string>() } as unknown as ConformanceContext;
+  const meals = new FakeNutrition(context, createHealthChanges());
+  const targets = new FakeNutritionTargets({ restingKcal: 2700, deficitKcal: 300, proteinGrams: 150 });
+  const nutrition: Nutrition = { store: meals, reviews: [], reader: async () => JSON.stringify({ status: 'unanswered' }) };
+  const frida = new FridaLookupAdapter(fridaStubFetch(context));
+  const review = healthFoodReviewTool(() => meals, Date.now, (input, _request, signal) => frida.lookup(input, signal), (prompt, signal) => nutrition.reader(prompt, signal));
+  return {
+    nutrition,
+    tools: [
+      { ...review, execute: (input, request, signal) => {
+        nutrition.reviews.push((input as { change: { operation: string } }).change.operation);
+        return review.execute(input, request, signal);
+      } },
+      healthQueryTool(new HealthQueryService({ nutrition: () => meals } as unknown as HealthReaders)),
+      healthNutritionTargetsTool(() => targets),
+    ],
+  };
+}
 
-function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; factory: FactoryFixture; nutrition: NutritionFixture } {
-  const factory: FactoryFixture = { issues: [] };
-  const nutrition: NutritionFixture = { meals: [] };
-  const drafts = new Map<string, NutritionFixture['meals'][number]>();
+function fixtureTools(): { tools: JarvisTool[]; factory: FactoryFixture } {
+  const factory: FactoryFixture = { issues: [], calls: [] };
   const owner = async (request: Parameters<JarvisTool['execute']>[1], signal: AbortSignal) => {
     const message = await readAttachedOwnerMessage(request, signal);
     if (!message) throw new ToolRefusal('A verified Dan message is required for this change.');
@@ -112,12 +149,15 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
       inputSchema: { type: 'object', properties: { query: { type: 'string', minLength: 1, maxLength: 100 }, project: { type: 'string', maxLength: 80 } }, additionalProperties: false },
       execution: { defaultEffect: 'read' },
       readout: workStatusReadout,
-      execute: async () => ({
-        verdict: 'in_progress', project: { id: '1', name: 'Jarvis', repo: 'DanAakesen/jarvis' }, issue: null,
-        tasks: [{ id: '412', issueNumber: null, title: 'Keep chat and voice behaving the same', state: 'Running', activity: null, attemptCount: 1, linked: false }],
-        pullRequests: [{ number: 2004, url: 'https://github.com/DanAakesen/jarvis/pull/2004', state: 'merged', draft: false, merged: true, checks: 'passed', mergeSha: 'a'.repeat(40) }],
-        deployments: [{ sha: 'a'.repeat(40), status: 'pending', source: 'release', url: null }], warnings: [], partial: false,
-      }),
+      execute: async () => {
+        factory.calls.push('status');
+        return {
+          verdict: 'in_progress', project: { id: '1', name: 'Jarvis', repo: 'DanAakesen/jarvis' }, issue: null,
+          tasks: [{ id: '412', issueNumber: null, title: 'Keep chat and voice behaving the same', state: 'Running', activity: null, attemptCount: 1, linked: false }],
+          pullRequests: [{ number: 2004, url: 'https://github.com/DanAakesen/jarvis/pull/2004', state: 'merged', draft: false, merged: true, checks: 'passed', mergeSha: 'a'.repeat(40) }],
+          deployments: [{ sha: 'a'.repeat(40), status: 'pending', source: 'release', url: null }], warnings: [], partial: false,
+        };
+      },
     },
     {
       name: 'create_issue',
@@ -128,6 +168,7 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
       },
       execution: { defaultEffect: 'action' },
       execute: async (input, request, signal) => {
+        factory.calls.push('issue');
         const source = await owner(request, signal);
         const { title, body, executor } = input as { title: string; body: string; executor?: string };
         if (!factory.issues.some(issue => issue.ownerMessage === source.id && issue.title === title)) {
@@ -136,55 +177,8 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
         return { status: 'created', repository: 'DanAakesen/jarvis', taskCode: 'P11-211', title: `P11-211: ${title}`, issue: 2011 };
       },
     },
-    {
-      name: 'health_food_review',
-      description: 'Log an estimated meal Dan describes (change.operation log_estimate) and confirm the shown estimate when Dan agrees in his own words. Fixture with the real tool name and result shape.',
-      inputSchema: {
-        type: 'object',
-        properties: { change: { type: 'object', properties: { operation: { type: 'string', enum: ['log_estimate', 'confirm_estimate', 'correct', 'delete'] }, food: { type: 'object' } }, required: ['operation'], additionalProperties: false } },
-        required: ['change'], additionalProperties: false,
-      },
-      execution: { defaultEffect: 'action' },
-      execute: async (input, request, signal) => {
-        const source = await owner(request, signal);
-        // The real tool records how the meal was captured from the session it was said in: typed text or voice.
-        const captureMethod = (await store.getSession(source.sessionId))?.channel === 'voice' ? 'voice' : 'text';
-        const { change } = input as { change: { operation: string; food?: { mealName: string } } };
-        if (change.operation === 'log_estimate') {
-          const meal = { name: change.food!.mealName, kcal: 330, proteinGrams: 40, fatGrams: 4, captureMethod, ownerMessage: source.id };
-          drafts.set(source.sessionId, meal);
-          return { status: 'awaiting_confirmation', intakeLogged: false, presentation: 'Estimated chicken and rice: 330 kcal, 40 g protein and 4 g fat. Save it?' };
-        }
-        const meal = drafts.get(source.sessionId);
-        if (!meal) throw new Error('No meal estimate is pending.');
-        const verdict = await approvalDeciderFor(request)({
-          family: 'food', reply: source.text, summary: meal.name, actionKey: meal.ownerMessage,
-          sessionId: source.sessionId, messageId: source.id,
-        }, signal);
-        if (verdict !== 'approve') return { status: verdict === 'decline' ? 'declined' : 'needs_clarification', intakeLogged: false };
-        if (!nutrition.meals.some(existing => existing.ownerMessage === meal.ownerMessage)) nutrition.meals.push(meal);
-        return { status: 'committed', record: { id: 'meal-1', mealName: meal.name, energyKcal: meal.kcal, proteinGrams: meal.proteinGrams, captureMethod } };
-      },
-    },
-    {
-      name: 'health_query',
-      description: 'Read the logged nutrition totals for a day. Read-only. Fixture with the real tool name and result shape.',
-      inputSchema: { type: 'object', properties: { source: { type: 'string', enum: ['nutrition'] }, date: { type: 'string', maxLength: 10 } }, required: ['source'], additionalProperties: false },
-      execution: { defaultEffect: 'read' },
-      execute: async () => ({
-        date: 'today', energyKcal: nutrition.meals.reduce((sum, meal) => sum + meal.kcal, 0), proteinGrams: nutrition.meals.reduce((sum, meal) => sum + meal.proteinGrams, 0),
-        meals: nutrition.meals.length,
-      }),
-    },
-    {
-      name: 'health_nutrition_targets',
-      description: 'Read Dan\'s daily nutrition targets. Read-only. Fixture with the real tool name and result shape.',
-      inputSchema: { type: 'object', properties: { operation: { type: 'string', enum: ['read'] } }, required: ['operation'], additionalProperties: false },
-      execution: { defaultEffect: 'read' },
-      execute: async () => ({ targets }),
-    },
   ];
-  return { tools, factory, nutrition };
+  return { tools, factory };
 }
 
 export interface DailyCore {
@@ -193,13 +187,14 @@ export interface DailyCore {
   readonly vault: FakeVault;
   readonly gym: FakeGym;
   readonly factory: FactoryFixture;
-  readonly nutrition: NutritionFixture;
+  readonly nutrition: Nutrition;
 }
 
-export function createDailyCore(store: MemoryConversationStore, today: string): DailyCore {
+export function createDailyCore(store: MemoryConversationStore, today: string, owner: string): DailyCore {
   const { vault, client, indexStore } = createFakeVault(today);
   const { gym, access } = createFakeGym();
-  const { tools, factory, nutrition } = fixtureTools(store);
+  const { tools, factory } = fixtureTools();
+  const { nutrition, tools: nutritionTools } = createNutrition(owner);
   const vaultModule = createVaultModule({
     client: client as ReturnType<typeof createGitHubVaultClient>, indexStore,
     memoryStore: {
@@ -210,7 +205,7 @@ export function createDailyCore(store: MemoryConversationStore, today: string): 
     } as never,
   });
   return {
-    modules: [vaultModule, { id: 'gym', tools: gymTools({ ...access, phoneNotes: client }), registerRoutes: async () => {} }, { id: 'factory-fixture', tools, registerRoutes: async () => {} }],
+    modules: [vaultModule, { id: 'gym', tools: gymTools({ ...access, phoneNotes: client }), registerRoutes: async () => {} }, { id: 'factory-fixture', tools, registerRoutes: async () => {} }, { id: 'nutrition', tools: nutritionTools, registerRoutes: async () => {} }],
     async indexVault() { await vaultModule.synchronize(new AbortController().signal); },
     vault, gym, factory, nutrition,
   };

@@ -72,7 +72,7 @@ export function registerMapHandoff(app:FastifyInstance){
     const query={...req.body,nearest:true as const};
     if(!isAppleMapsQuery(query))return reply.code(400).send({error:'Invalid map search'});
     try{
-      const receipt=await app.workspaceCommands.appleMaps(owner,query,false,AbortSignal.timeout(45000));
+      const receipt=await app.workspaceCommands.appleMaps(owner,query,AbortSignal.timeout(45000));
       if(!receipt.matches||!receipt.nearest)return reply.code(422).send({error:'The iPhone could not confirm a nearest match'});
       return reply.send({lookupId:receipt.lookupId});
     }catch{
