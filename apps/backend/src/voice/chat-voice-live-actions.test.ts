@@ -100,11 +100,9 @@ const calendar = () => google(fake => [
   {
     tool: 'calendar_update_event', said: 'rename the quarterly review and say that it is in room 4', writes: 1,
     args: { eventId: eventIds.review, title: 'Quarterly review (room 4)', location: 'Room 4, Aarhus' },
-    // Only Chat shares the turn's Maps lookups (docs/architecture.md), so only Chat is told to add a matching drive.
-    channelKeys: ['detail'],
-    verify: (result, surface) => {
+    verify: result => {
       expect(fake.event(eventIds.review)).toMatchObject({ summary: 'Quarterly review (room 4)', location: 'Room 4, Aarhus' });
-      expect(result.detail).toMatch(surface === 'chat' ? /^Place saved\. Use any matching drive/u : /^The event was updated in Google Calendar\.$/u);
+      expect(result.detail).toMatch(/^Place saved\. Use any matching drive/u);
     },
   },
   {
@@ -159,6 +157,9 @@ const mail = () => google(fake => [
   },
 ]);
 
+/** One time for all three surfaces, so their reminders can be compared exactly. */
+const dentistReminderAt = hours(2);
+
 function notes(): Domain {
   let fixtures!: NotesFixtures;
   return {
@@ -205,7 +206,7 @@ function notes(): Domain {
       },
       {
         tool: 'owner_reminders', said: 'Remind me in two hours to call the dentist',
-        args: () => ({ operation: 'create', task: 'Call the dentist', fireAt: hours(2) }),
+        args: { operation: 'create', task: 'Call the dentist', fireAt: dentistReminderAt },
         verify: result => { expect(result).toMatchObject({ operation: 'create', created: true }); },
       },
       {
@@ -267,7 +268,8 @@ function health(): Domain {
 }
 
 const phoneMaps: Readonly<Record<Surface, number>> = { chat: 1, voice: 2, live: 2 };
-const phoneKeys = ['cardDisplay', 'presentation', 'place', 'places', 'route', 'routes', 'spoken'];
+// Only how the card reached the screen differs: attached to a typed reply, or opened on the phone for a spoken one.
+const phoneKeys = ['cardDisplay', 'presentation'];
 const timedEvent = (start: string, end: string, extra: Record<string, unknown>) =>
   ({ status: 'confirmed', start: { dateTime: start }, end: { dateTime: end }, ...extra });
 
@@ -289,7 +291,8 @@ async function connectPhone(world: ParityWorld, commands: Result[]) {
     const found = command.operation === 'apple-maps' ? places(command) : undefined;
     queueMicrotask(async () => {
       world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, true, undefined, undefined,
-        found && { matches: found.length, spoken: command.speakResult === true });
+        found && { matches: found.length, spoken: command.speakResult === true,
+          ...(command.nearest ? { nearest: true, originSource: 'precise_iphone' as const } : {}) });
       if (found) await world.app.inject({ method: 'PUT', url: `/now/workspace/maps/${command.commandId}`, headers, payload: {
         sessionId: phone.sessionId, jpeg: '/9j/AAAAAAAAAAAA/9k=', expiresAt: Date.now() + 60_000,
         places: found.map(place => ({ ...place, latitude: 56, longitude: 10 })) } });
@@ -297,7 +300,7 @@ async function connectPhone(world: ParityWorld, commands: Result[]) {
     return true;
   }, false, undefined, undefined, 'session-ios-1');
   await world.app.inject({ method: 'POST', url: '/now/workspace/state', headers, payload: {
-    sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } } });
+    sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true, appleMapsNearest: true } } });
 }
 
 function mapsOnIphone(): Domain {
@@ -308,10 +311,12 @@ function mapsOnIphone(): Domain {
     timedEvent('2026-11-30T09:00:00+01:00', '2026-11-30T10:00:00+01:00', { id: 'haircut', summary: 'Haircut' }),
     // A drive Jarvis added earlier that Dan then moved earlier.
     timedEvent('2026-11-30T08:00:00+01:00', '2026-11-30T08:30:00+01:00', { id: travelLegIds('haircut').there, summary: 'Drive to Salon Saks' }),
+    timedEvent('2026-12-02T12:00:00+01:00', '2026-12-02T13:00:00+01:00', { id: 'lunch', summary: 'Lunch' }),
   );
   const commands: Result[] = [];
   const lastLookup = () => commands.filter(command => command.operation === 'apple-maps').at(-1)!;
-  const spoken = (surface: Surface) => expect(lastLookup().speakResult).toBe(surface === 'chat' ? undefined : true);
+  // The reply is the only voice: the phone is never asked to read a result over it.
+  const silent = () => expect(commands.filter(command => 'speakResult' in command)).toEqual([]);
   const card = (result: Result, surface: Surface) => expect(result.cardDisplay).toBe(surface === 'chat' ? 'attached' : 'displayed');
   let lookupId = '';
   const domain = google(fake => [
@@ -319,39 +324,48 @@ function mapsOnIphone(): Domain {
       tool: 'apple_maps', said: 'where is Café Norden?', read: true, writes: 0, external: phoneMaps,
       args: { query: 'Café Norden', searchOnly: true }, channelKeys: phoneKeys,
       verify: (result, surface) => {
-        expect(result).toMatchObject({ source: 'iphone', matches: 1 });
+        expect(result).toMatchObject({ source: 'iphone', matches: 1, place: { name: 'Café Norden', address: 'Example Way 3' } });
         card(result, surface);
-        spoken(surface);
+        silent();
       },
     },
     {
       tool: 'apple_maps', said: 'how long is the drive to the dentist tomorrow at two?', read: true, writes: 0, external: phoneMaps,
       args: { query: 'Tandlæge Hansen', arriveBy: '2026-11-24T14:00:00+01:00', bufferMinutes: 5 }, channelKeys: phoneKeys,
-      // Only Chat hands PI the route: Voice and Live PI get the match count, and the phone speaks the time itself.
       verify: (result, surface) => {
         expect(result).toMatchObject({ source: 'iphone', matches: 1 });
         card(result, surface);
-        expect(result.route).toEqual(surface === 'chat'
-          ? { ordinal: 1, mode: 'driving', durationSeconds: 900, arriveBy: '2026-11-24T14:00:00+01:00', leaveBy: '2026-11-24T12:40:00.000Z' }
-          : undefined);
+        expect(result.route).toEqual({ ordinal: 1, mode: 'driving', durationSeconds: 900, arriveBy: '2026-11-24T14:00:00+01:00', leaveBy: '2026-11-24T12:40:00.000Z' });
       },
     },
     {
       tool: 'apple_maps', said: 'find a bike shop near Aarhus H', read: true, writes: 0, external: phoneMaps,
       args: { query: 'Bike shop', origin: 'Aarhus H', mode: 'walking' }, channelKeys: [...phoneKeys, 'lookupId'],
-      verify: (result, surface) => {
+      verify: (result) => {
         expect(result).toMatchObject({ source: 'iphone', matches: 2, lookupId: expect.any(String) });
         lookupId = result.lookupId as string;
-        expect(result.places?.map((place: Result) => place.name)).toEqual(surface === 'chat' ? ['Bike Shed North', 'Bike Shed South'] : undefined);
+        expect(result.places?.map((place: Result) => place.name)).toEqual(['Bike Shed North', 'Bike Shed South']);
       },
     },
     {
       tool: 'apple_maps', said: 'take the second one', read: true, writes: 0, external: phoneMaps,
       args: () => ({ lookupId, ordinal: 2 }), channelKeys: phoneKeys,
       verify: (result, surface) => {
-        expect(result).toMatchObject({ source: 'iphone', matches: 1 });
+        expect(result).toMatchObject({ source: 'iphone', matches: 1, place: { name: 'Bike Shed South' }, route: { durationSeconds: 600 } });
         expect(lastLookup()).toMatchObject({ lookupId, ordinal: 2 });
         card(result, surface);
+      },
+    },
+    {
+      tool: 'apple_maps', said: 'lunch is at the nearest Corner Cafe', writes: 1, external: phoneMaps,
+      args: { query: 'Corner Cafe', nearest: true, arriveBy: '2026-12-02T12:00:00+01:00' }, channelKeys: [...phoneKeys, 'detail'],
+      then: [{ tool: 'calendar_update_event', args: { eventId: 'lunch', location: 'Corner Cafe' } }],
+      // The closest match is named for the reply, and stays an answer: it never becomes a drive.
+      verify: (result, _surface, results) => {
+        expect(result).toMatchObject({ nearest: true, place: { name: 'Corner Cafe' }, route: { durationSeconds: 900 } });
+        expect(results[1]!.travel).toBeUndefined();
+        expect(fake.event(travelLegIds('lunch').there)).toBeUndefined();
+        silent();
       },
     },
     {
@@ -368,25 +382,23 @@ function mapsOnIphone(): Domain {
       verify: result => { expect(result).toMatchObject({ changed: false, eventId: 'ownerdrive', detail: 'Travel already exists.' }); },
     },
     {
-      tool: 'apple_maps', said: 'the Friday call is at the Fitness Centre', writes: { chat: 2, voice: 1, live: 1 }, external: phoneMaps,
+      tool: 'apple_maps', said: 'the Friday call is at the Fitness Centre', writes: 2, external: phoneMaps,
       args: { query: 'Fitness Centre', arriveBy: '2026-11-27T15:00:00+01:00' }, channelKeys: [...phoneKeys, 'detail', 'travel'],
       then: [{ tool: 'calendar_update_event', args: { eventId: eventIds.oldCall, location: 'Fitness Centre' } }],
-      // Documented (docs/architecture.md): only Chat adds the missing drive when the place is filled.
-      verify: (_result, surface, results) => {
+      verify: (_result, _surface, results) => {
         expect(fake.event(eventIds.oldCall)).toMatchObject({ location: 'Fitness Centre' });
-        expect(results[1]!.travel?.status).toBe(surface === 'chat' ? 'completed' : undefined);
-        expect(startsAt(fake.event(travelLegIds(eventIds.oldCall).there))).toBe(surface === 'chat' ? Date.parse('2026-11-27T13:45:00Z') : NaN);
+        expect(results[1]!.travel?.status).toBe('completed');
+        expect(startsAt(fake.event(travelLegIds(eventIds.oldCall).there))).toBe(Date.parse('2026-11-27T13:45:00Z'));
       },
     },
     {
-      tool: 'calendar_update_event', said: 'the haircut is at Salon Saks, add the drive', writes: { chat: 1, voice: 2, live: 2 }, external: 0,
+      tool: 'calendar_update_event', said: 'the haircut is at Salon Saks, add the drive', writes: 1, external: 0,
       args: { eventId: 'haircut', location: 'Salon Saks' }, channelKeys: ['detail', 'changed', 'changes', 'start', 'end'],
       then: [{ tool: 'calendar_add_travel_buffer', args: { toEventId: 'haircut', from: 'Home', to: 'Salon Saks', summary: 'Drive to Salon Saks',
         startDateTime: '2026-11-30T08:40:00+01:00', endDateTime: '2026-11-30T09:00:00+01:00' } }],
-      // Current behaviour, not the goal: Chat keeps the time Dan gave the existing drive, Voice and Live overwrite it.
-      verify: (_result, surface) => {
-        expect(startsAt(fake.event(travelLegIds('haircut').there)))
-          .toBe(Date.parse(surface === 'chat' ? '2026-11-30T08:00:00+01:00' : '2026-11-30T08:40:00+01:00'));
+      // The time Dan gave the existing drive stays.
+      verify: () => {
+        expect(startsAt(fake.event(travelLegIds('haircut').there))).toBe(Date.parse('2026-11-30T08:00:00+01:00'));
       },
     },
   ], seed);
@@ -422,12 +434,12 @@ function mapsOnServer(): Domain {
       verify: result => { expect(result.refused).toBe(deviceOnlyRefusal); },
     },
     {
-      tool: 'apple_maps', said: 'the Friday call is at the Fitness Centre', writes: { chat: 2, voice: 1, live: 1 }, external: 1,
+      tool: 'apple_maps', said: 'the Friday call is at the Fitness Centre', writes: 2, external: 1,
       args: { query: 'Fitness Centre', origin: 'Home', arriveBy: '2026-11-27T15:00:00+01:00' }, channelKeys: ['detail', 'travel'],
       then: [{ tool: 'calendar_update_event', args: { eventId: eventIds.oldCall, location: 'Fitness Centre' } }],
-      verify: (_result, surface, results) => {
-        expect(results[1]!.travel?.status).toBe(surface === 'chat' ? 'completed' : undefined);
-        expect(fake.event(travelLegIds(eventIds.oldCall).there)?.summary).toBe(surface === 'chat' ? 'Drive to Fitness Centre (estimate)' : undefined);
+      verify: (_result, _surface, results) => {
+        expect(results[1]!.travel?.status).toBe('completed');
+        expect(fake.event(travelLegIds(eventIds.oldCall).there)?.summary).toBe('Drive to Fitness Centre (estimate)');
       },
     },
   ]);

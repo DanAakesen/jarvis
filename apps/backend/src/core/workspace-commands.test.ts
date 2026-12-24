@@ -286,7 +286,7 @@ describe('Apple Maps phone acknowledgements', () => {
     const snapshot = { windows: [], contextPanelOpen: false, device: { kind: 'phone' as const } };
     broker.updateSnapshot('owner', phone.sessionId, { ...snapshot, device: { kind: 'phone', appleMaps: true } });
     broker.updateSnapshot('owner', other.sessionId, snapshot);
-    const answer = broker.appleMaps('owner', { query: 'station' }, false, new AbortController().signal);
+    const answer = broker.appleMaps('owner', { query: 'station' }, new AbortController().signal);
     const id = received[0]!;
     expect(broker.acknowledge('owner', other.sessionId, id, true, undefined, undefined, { matches: 1 })).toEqual({ status: 'stale' });
     expect(broker.acknowledge('owner', phone.sessionId, id, true)).toEqual({ status: 'unknown' });
@@ -297,15 +297,15 @@ describe('Apple Maps phone acknowledgements', () => {
     expect(broker.acknowledge('owner', phone.sessionId, id, true, undefined, undefined, { matches: 0, reason: 'needs_origin' })).toEqual({ status: 'accepted' });
     await expect(answer).resolves.toEqual({ lookupId: id, matches: 0, reason: 'needs_origin' });
 
-    const failed = broker.appleMaps('owner', { query: 'station' }, false, new AbortController().signal);
+    const failed = broker.appleMaps('owner', { query: 'station' }, new AbortController().signal);
     broker.acknowledge('owner', phone.sessionId, received[1]!, false, 'Private provider message.');
     await expect(failed).rejects.toThrow('Apple Maps was unavailable on the iPhone.');
     phone.close();
     broker.updateSnapshot('owner', other.sessionId, { ...snapshot, device: { kind: 'phone', appleMaps: true } });
-    await expect(broker.appleMaps('owner', { lookupId: id, ordinal: 1 }, false, new AbortController().signal))
+    await expect(broker.appleMaps('owner', { lookupId: id, ordinal: 1 }, new AbortController().signal))
       .resolves.toMatchObject({ matches: 0, reason: 'expired_lookup' });
     broker.updateSnapshot('owner', other.sessionId, snapshot);
-    await expect(broker.appleMaps('owner', { query: 'station' }, false, new AbortController().signal)).rejects.toThrow('Open Jarvis on an iPhone');
+    await expect(broker.appleMaps('owner', { query: 'station' }, new AbortController().signal)).rejects.toThrow('Open Jarvis on an iPhone');
   });
 });
 
