@@ -242,7 +242,7 @@ export function confirmToolCall(
           : 'Asked your PC to open it, but I could not confirm that it is showing.';
       }
       if (opened?.inFront === false) {
-        return `Started ${safeDetail(opened.app, 128) ?? 'the app'}, but Windows did not bring it to the front.`;
+        return `Started ${safeDetail(opened.app, 128) ?? 'the app'}, but could not confirm that it is in front.`;
       }
     }
     if (tool === 'gym_lifts') {

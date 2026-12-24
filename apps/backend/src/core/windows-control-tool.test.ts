@@ -1872,7 +1872,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
     it('does not tell Dan an app opened when Windows left it behind or never confirmed it', () => {
       expect(pcAppTerminal('pc_open', 'ok', { launched: true, inFront: false, app: 'Notepad' }))
-        .toEqual({ status: 'unverified', reply: 'Started Notepad, but Windows did not bring it to the front.' });
+        .toEqual({ status: 'unverified', reply: 'Started Notepad, but could not confirm that it is in front.' });
       expect(pcAppTerminal('pc_open', 'ok', { launched: true, verified: false, app: 'Codex' })).toEqual({
         status: 'unverified', reply: 'Asked Windows to start Codex, but I could not confirm that it opened in front.',
       });

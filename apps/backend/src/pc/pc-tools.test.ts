@@ -330,7 +330,7 @@ describe('codex_prompt', () => {
 
   it.each([
     ['did not come to the front', { opened: true, app: 'Codex', foreground: false },
-      'Codex did not come to the front; no prompt was entered.'],
+      'Jarvis could not confirm that Codex is in front, so no prompt was entered.'],
     ['was opened without naming its window', { opened: true, app: 'Codex' },
       'Jarvis could not confirm that Codex is in front, so no prompt was entered.'],
   ])('enters no prompt when Codex %s', async (_case, result, message) => {
@@ -383,7 +383,7 @@ describe('codex_prompt', () => {
 });
 
 describe('follow-on input of the same request', () => {
-  const moved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
+  const moved = 'Jarvis could not confirm that the window this request opened is in front, so it stopped. Switch to it with pc_open and check it before continuing.';
   const goal = { goal: 'Type "milk" into the note' };
   const notepad = { target: 'app', value: 'Notepad' };
   const noteField = () => ({ snapshotId: randomUUID(), application: 'Notepad', elements: [{ index: 0, role: 'edit', name: 'Note' }] });
@@ -457,7 +457,7 @@ describe('follow-on input of the same request', () => {
     const windowId = randomUUID();
     await pcUsedWindow.run(used, () => pcTurn.run(held, () =>
       open('101', notepad, { type: 'result', result: { opened: true, app: 'Notepad', windowId } })));
-    expect(held.target).toEqual({ windowId });
+    expect(held.target).toEqual({ windowId, apps: ['Notepad'] });
     expect(used).toEqual({ windowId });
 
     const acting = rejection(pcTurn.run(held, () => run('101', 'pc_act', goal)));
@@ -711,7 +711,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     app.answer({ type: 'error', error: 'not_found' });
     expect(await acting).toMatchObject({
       outcomeUnknown: true,
-      message: `The window this task started in is not in front, so Jarvis stopped. Check it before continuing. ${note}`,
+      message: `Jarvis could not confirm that the window this task started in is in front, so it stopped. Check it before continuing. ${note}`,
     });
     expect(inputs()).toHaveLength(1);
   });
@@ -745,7 +745,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     await reply('uia_snapshot', field());
 
     const refused = await acting;
-    expect(refused.message).toContain('The window Jarvis last used for Dan is not in front');
+    expect(refused.message).toContain('could not confirm that the window it last used for Dan is in front');
     expect(refused).not.toHaveProperty('outcomeUnknown', true);
     expect(inputs()).toEqual([]);
   });
@@ -1289,6 +1289,43 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(await act()).toMatchObject({ status: 'completed' });
     expect(used.windowId).toBe(second);
     expect(pc.inputs()).toBe(1);
+  });
+
+  it.each<[string, (windowId: string) => string]>([
+    ['the app it just opened', () => 'Codex'],
+    ['the title it passes for that app', () => 'codex app'],
+  ])('writes into the opened window after a switch to %s is refused, but only while it is in front', async (_case, value) => {
+    const pc = scripted('type', 'done', 'type');
+    const windowId = randomUUID();
+    Object.assign(pc.front, { windowId, background: true, bindsReads: true, refusesFocus: true });
+    await pc.named();
+    const turn: PcTurn = {};
+    const use = (name: string, input: unknown) => pcTurn.run(turn, () => pc.call(name, input));
+
+    expect(await use('pc_open', { target: 'app', value: 'Codex' })).toMatchObject({ inFront: false, windowId });
+    expect(await rejection(use('pc_open', { target: 'window', value: value(windowId) }))).toBeInstanceOf(ToolRefusal);
+    expect(await use('pc_act', { goal: 'Type "hello"' })).toMatchObject({ status: 'completed' });
+    expect(pc.inputs()).toBe(1);
+
+    // Still held to that window after writing, and nothing is typed once it is not the one in front.
+    await rejection(use('pc_open', { target: 'window', value: value(windowId) }));
+    pc.front.windowId = randomUUID();
+    expect((await rejection(use('pc_act', { goal: 'Type "hello"' }))).message).toContain('could not confirm');
+    expect(pc.inputs()).toBe(1);
+  });
+
+  it('types nothing after a switch to another window than the opened one is refused', async () => {
+    const pc = scripted('type', 'done');
+    const windowId = randomUUID();
+    Object.assign(pc.front, { windowId, refusesFocus: true });
+    await pc.named();
+    const turn: PcTurn = {};
+    await pcTurn.run(turn, async () => {
+      await pc.call('pc_open', { target: 'app', value: 'Codex' });
+      await rejection(pc.call('pc_open', { target: 'window', value: 'Word' }));
+      expect((await rejection(pc.call('pc_act', { goal: 'Type "hello"' }))).message).toContain('not confirmed in front');
+    });
+    expect(pc.inputs()).toBe(0);
   });
 
   it.each<[string, (windowId: string) => string, boolean]>([

@@ -14,7 +14,9 @@ import {
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { isJevFailure } from '../core/jev.js';
 import { currentConfirmationTurn } from '../core/owner-interactions.js';
-import { afterAppLaunches, isLaunchingApp, repeatedAppOpen, turnAppLaunches } from '../core/app-launch.js';
+import {
+  afterAppLaunches, isLaunchingApp, isSameApp, repeatedAppOpen, turnAppLaunches,
+} from '../core/app-launch.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { windowsTurn, windowsUnboundTurn } from '../core/windows-origin.js';
 import { listReadout } from '../core/list-readout.js';
@@ -48,9 +50,9 @@ const unconfirmedOpen = 'The page, app or window this request opened was not con
 const overtakenRequest = 'A later request has since used the PC, so nothing was clicked or typed for this one. If you know which window Dan meant, switch to it with pc_open target window first; otherwise tell him.';
 const overtakenRun = 'A later request has since used the PC, so Jarvis stopped before another step. Check what was already done before continuing.';
 const unopenedRequest = 'The app or window Dan asked to open just before was not confirmed, so nothing was clicked or typed. If you know which window he meant, switch to it with pc_open target window first; otherwise tell him.';
-const openedWindowMoved = 'The window this request opened is not in front, so Jarvis stopped. Switch to it with pc_open and check it before continuing.';
-const startedWindowMoved = 'The window this task started in is not in front, so Jarvis stopped. Check it before continuing.';
-const carriedWindowMoved = 'The window Jarvis last used for Dan is not in front, so nothing was clicked or typed. If he means another window, switch to it with pc_open target window first; otherwise ask him.';
+const openedWindowMoved = 'Jarvis could not confirm that the window this request opened is in front, so it stopped. Switch to it with pc_open and check it before continuing.';
+const startedWindowMoved = 'Jarvis could not confirm that the window this task started in is in front, so it stopped. Check it before continuing.';
+const carriedWindowMoved = 'Jarvis could not confirm that the window it last used for Dan is in front, so nothing was clicked or typed. If he means another window, switch to it with pc_open target window first; otherwise ask him.';
 const applicationChanged = 'The foreground Windows application changed. Observe it again before acting.';
 const tabChanged = 'The page this task started on is no longer showing, so Jarvis stopped. Check it before continuing.';
 const unprovenWindow = 'This PC app did not identify the window, so Jarvis stopped before another step. Updating the Jarvis Windows app may help.';
@@ -67,7 +69,8 @@ const maxTurnTargets = 100;
 // `document`: the tab the open receipt named, or what pc_act worked in. `shown`: what an opened window showed when
 // the receipt named no tab; it holds follow-ups only, and the opening turn goes on with the window.
 type TurnTarget =
-  | { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument }
+  // `apps`: the names of the app opened into the window, as asked for and as the PC named it.
+  | { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument; apps?: readonly string[] }
   // A tab an open receipt named before Chrome showed a window for it.
   | { windowId?: undefined; document: PcDocument; carried?: true; shown?: undefined }
   // `held`: what the turn was on before an open that was refused, or an opened page whose tab could not be proven.
@@ -576,6 +579,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
   ) => {
     const use = holdUse();
     const held = use ? { ...use } : undefined;
+    const previous = targets.peek();
     // Until this open is confirmed, follow-on input must not fall back to whatever is in front.
     const pending: TurnTarget = { unconfirmed: true };
     targets.set(pending);
@@ -587,7 +591,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     } catch (error) {
       // A refusal opened nothing, so the turn stays where it was. Not so for an app launched beside the turn: the turn
       // did not see that refusal, so its input must not reach the earlier window as if it were the new app.
-      if (held && !isLaunchingApp() && error instanceof ToolRefusal && targets.get() === pending) {
+      const nothingMoved = error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown);
+      if (previous && nothingMoved && namesHeldWindow(input, previous) && targets.get() === pending) {
+        // The PC would not raise the window this turn is already on. pc_act still reads that exact window before any
+        // input, so it types only if the window really is in front.
+        targets.set(previous);
+        recordUse(use, heldWindow(previous));
+      } else if (held && !isLaunchingApp() && error instanceof ToolRefusal && targets.get() === pending) {
         targets.set({ unconfirmed: true, held });
         recordUse(use, held);
       }
@@ -606,6 +616,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     // Another app than the caller asked for never becomes the target of follow-on input.
     if (accepts(result)) {
       const opened = openedTarget(result, tab, isRecord(input) && input.target === 'url');
+      if (isRecord(input) && input.target === 'app' && 'windowId' in opened && opened.windowId) {
+        opened.apps = [...new Set([input.value, result.app].filter((app): app is string => typeof app === 'string'))];
+      }
       targets.set(opened);
       const kept = heldWindow(opened);
       recordUse(use, kept);
@@ -649,14 +662,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       verified: new Promise((resolve) => { settle = () => resolve(proven); }),
     };
     try {
-      const result = await openTarget(requested, signal, logger, accepts);
-      const target = targets.get();
-      if (target && !('unconfirmed' in target) && !('unnamed' in target)) proven = heldWindow(target);
-      return result;
+      return await openTarget(requested, signal, logger, accepts);
     } catch (error) {
       if (error instanceof ToolRefusal) opening.refused = true;
       throw error;
     } finally {
+      // A refused switch may have kept the window this turn was on.
+      const target = turn.target;
+      if (target && !('unconfirmed' in target) && !('unnamed' in target)) proven = heldWindow(target);
       settle();
     }
   };
@@ -912,7 +925,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             const windowId = guarded.usedWindow();
             // A pc_open that ran meanwhile has named a new target.
             if (switched || !windowId || !document || targets.get() !== target) return;
-            targets.set({ windowId, document, ...(target && 'carried' in target ? { carried: true } : {}) });
+            targets.set({
+              windowId, document, ...(target && 'carried' in target ? { carried: true } : {}),
+              ...(target && 'apps' in target && target.windowId === windowId ? { apps: target.apps! } : {}),
+            });
           };
           const noteActed = (): void => {
             if (!switched && guarded.sent()) markActed();
@@ -1531,11 +1547,23 @@ async function runPcOpen(
   return pc.execute(command, signal, logger);
 }
 
+/** Whether a pc_open switch names the window a target already holds, by its id or by the app opened into it. */
+function namesHeldWindow(input: unknown, target: TurnTarget): boolean {
+  if (!isRecord(input) || input.target !== 'window' || typeof input.value !== 'string') return false;
+  if (!('windowId' in target) || !target.windowId) return false;
+  const { value } = input;
+  return value === target.windowId || target.apps?.some((app) => isSameApp(value, app)) === true;
+}
+
 function createTurnTargets() {
   const targets = new Map<string, TurnTarget>();
   // Message ids only grow, so any turn up to this one may have lost its entry to the cap.
   let forgotten = 0n;
   return {
+    peek: (): TurnTarget | undefined => {
+      const turn = currentConfirmationTurn();
+      return turn ? pcTurn.getStore()?.target ?? targets.get(turn) : undefined;
+    },
     get: (): TurnTarget | undefined => {
       const turn = currentConfirmationTurn();
       if (!turn) return undefined;
@@ -1618,7 +1646,9 @@ async function runCodexPrompt(
       `The PC opened ${JSON.stringify(opened.app.slice(0, 60))} instead of the Codex desktop app; no prompt was entered.`);
   }
   // Acting now would type the prompt into whichever other app is in front.
-  if (opened.inFront === false) throw new ToolRefusal('Codex did not come to the front; no prompt was entered.');
+  if (opened.inFront === false) {
+    throw new ToolRefusal('Jarvis could not confirm that Codex is in front, so no prompt was entered.');
+  }
   const windowId = isWindowId(opened.windowId) ? opened.windowId : undefined;
   // An older PC app names no window, so it keeps typing into whatever is in front and says so.
   if (!windowId && pc.namesWindows()) {
