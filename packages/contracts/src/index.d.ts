@@ -407,6 +407,8 @@ export interface HealthProgressSession {
   readonly activeKcal: number | null;
   readonly muscleGroups: readonly WorkoutMuscleGroup[];
   readonly lifts: readonly HealthProgressLift[];
+  /** Synced under a generic label such as "gym", so Traditional Strength Training cannot be confirmed; never a gym session. */
+  readonly strengthTypeUnverified?: true;
 }
 export interface HealthProgressTrainingCounts {
   readonly gymSessions: number;

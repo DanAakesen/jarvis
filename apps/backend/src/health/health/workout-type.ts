@@ -16,13 +16,6 @@ const canonicalWorkoutTypes: Readonly<Record<string, string>> = {
   // Strength & conditioning
   '50': 'traditional_strength_training',
   traditionalstrengthtraining: 'traditional_strength_training',
-  strengthtraining: 'traditional_strength_training',
-  strength: 'traditional_strength_training',
-  gym: 'traditional_strength_training',
-  gymworkout: 'traditional_strength_training',
-  gymsession: 'traditional_strength_training',
-  weighttraining: 'traditional_strength_training',
-  weightlifting: 'traditional_strength_training',
   '20': 'functional_strength_training',
   functionalstrengthtraining: 'functional_strength_training',
   '59': 'core_training',
@@ -111,8 +104,26 @@ const canonicalWorkoutTypes: Readonly<Record<string, string>> = {
   other: 'other',
 };
 
-/** Only Apple's Traditional Strength Training (HealthKit 50 and its aliases) is a gym session. */
+/** Only Apple's Traditional Strength Training, by name or HealthKit 50, is a gym session. */
 const countedGymAppleType = 'traditional_strength_training';
+
+const recognizedAppleTypes = new Set(Object.values(canonicalWorkoutTypes).filter(type => type !== 'other'));
+
+/** Compacted labels that name no Apple activity, so alone they cannot prove Traditional Strength Training. */
+const genericStrengthLabels = new Set([
+  'strength',
+  'strengthtraining',
+  'gym',
+  'gymworkout',
+  'gymsession',
+  'weighttraining',
+  'weightlifting',
+]);
+
+// `name` is left out: when sent it is already stored as workout_type.
+const sourceIdentityFields = [
+  'workoutType', 'activityType', 'activityIdentifier', 'activityTypeIdentifier', 'workoutActivityType',
+];
 
 const countedLegacyRunTypes = new Set([
   'runs',
@@ -213,11 +224,50 @@ export function classifySyncedWorkout(
 ): CountedWorkoutCategory | null {
   const direct = classifyAppleWorkoutValue(workoutType);
   if (direct) return direct;
+  if (isGenericStrengthLabel(workoutType)) {
+    return classifyAppleWorkoutValue(activityIdentifier) === 'gym' ? 'gym' : null;
+  }
   const normalizedType = normalizeAppleWorkoutType(workoutType);
   if (normalizedType !== null && !fallbackAppleWorkoutTypes.has(normalizedType)) {
     return null;
   }
   return classifyAppleWorkoutValue(activityIdentifier);
+}
+
+function isGenericStrengthLabel(value: unknown): boolean {
+  const compact = compactWorkoutType(value);
+  return compact !== null && genericStrengthLabels.has(compact);
+}
+
+/** A synced workout known only by a generic strength label: its Apple type is unknown, so it is not counted. */
+export function isUnverifiedStrength(workoutType: unknown, activityIdentifier?: unknown): boolean {
+  if (classifySyncedWorkout(workoutType, activityIdentifier)) return false;
+  if (recognizedAppleTypes.has(normalizeAppleWorkoutType(activityIdentifier) ?? '')) return false;
+  if (isGenericStrengthLabel(workoutType)) return true;
+  const normalizedType = normalizeAppleWorkoutType(workoutType);
+  return (normalizedType === null || fallbackAppleWorkoutTypes.has(normalizedType))
+    && isGenericStrengthLabel(activityIdentifier);
+}
+
+/**
+ * The activity identifier, or a Traditional Strength Training identity the source sent in another field
+ * (kept in detail_json.originalIdentity) when the identifier itself names no Apple activity.
+ */
+export function sourceActivityIdentifier(activityIdentifier: string | null, originalIdentity: unknown): string | null {
+  if (recognizedAppleTypes.has(normalizeAppleWorkoutType(activityIdentifier) ?? '')) return activityIdentifier;
+  let identity = originalIdentity;
+  if (typeof identity === 'string') {
+    try {
+      identity = JSON.parse(identity);
+    } catch {
+      return activityIdentifier;
+    }
+  }
+  if (!identity || typeof identity !== 'object') return activityIdentifier;
+  const evidence = sourceIdentityFields
+    .map(field => (identity as Record<string, unknown>)[field])
+    .find(value => normalizeAppleWorkoutType(value) === countedGymAppleType);
+  return evidence === undefined ? activityIdentifier : String(evidence);
 }
 
 function classifyManualTitle(title: unknown): CountedWorkoutCategory | null {
@@ -259,7 +309,7 @@ export function classifyManualWorkout(
   }
 
   if (sessionType && sessionType !== 'other') {
-    return classifyAppleWorkoutValue(sessionType);
+    return isGenericStrengthLabel(sessionType) ? 'gym' : classifyAppleWorkoutValue(sessionType);
   }
 
   return classifyManualTitle(input.title);

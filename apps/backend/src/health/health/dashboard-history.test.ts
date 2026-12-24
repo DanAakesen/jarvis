@@ -4,7 +4,9 @@ import {
   appleWorkoutGroup,
   classifyManualWorkout,
   classifySyncedWorkout,
+  isUnverifiedStrength,
   normalizeAppleWorkoutType,
+  sourceActivityIdentifier,
 } from './workout-type.js';
 
 describe('all-time training', () => {
@@ -105,15 +107,37 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     for (const gymType of [
       'Traditional Strength Training',
       'traditional_strength_training',
+      'TraditionalStrengthTraining',
+      'traditional_strenght_training',
+      'HKWorkoutActivityTypeTraditionalStrengthTraining',
       'HKWorkoutActivityType(rawValue: 50)',
+      'HKWorkoutActivityType.init(rawValue: 50)',
+      'healthkit_50',
       '50',
       50,
-      'Strenght Training',
-      'WeightTraining',
-      'Gym',
     ]) {
       expect(classifySyncedWorkout(gymType)).toBe('gym');
+      expect(isUnverifiedStrength(gymType)).toBe(false);
     }
+    // Generic labels and guessed titles name no Apple activity, so alone they are flagged or ignored, never counted.
+    for (const generic of [
+      'gym', 'Gym', 'strength', 'Strength', 'strength_training', 'Strength Training', 'Strenght Training',
+      'WeightTraining', 'Weight Training', 'weightlifting', 'Gym Workout', 'gym_session',
+    ]) {
+      expect(classifySyncedWorkout(generic)).toBeNull();
+      expect(isUnverifiedStrength(generic)).toBe(true);
+      expect(classifySyncedWorkout('Other', generic)).toBeNull();
+      expect(isUnverifiedStrength('Other', generic)).toBe(true);
+      expect(classifySyncedWorkout(generic, 'HKWorkoutActivityTypeTraditionalStrengthTraining')).toBe('gym');
+      expect(classifySyncedWorkout(generic, '50')).toBe('gym');
+      expect(classifySyncedWorkout(generic, 'HKWorkoutActivityType(rawValue: 20)')).toBeNull();
+      expect(isUnverifiedStrength(generic, 'HKWorkoutActivityType(rawValue: 20)')).toBe(false);
+    }
+    for (const title of ['Leg day', 'Morning gym', 'Upper body strength', 'Styrketræning']) {
+      expect(classifySyncedWorkout(title)).toBeNull();
+    }
+    expect(normalizeAppleWorkoutType('Gym')).toBe('gym');
+    expect(normalizeAppleWorkoutType('WeightTraining')).toBe('weight_training');
     for (const runType of [
       'Running',
       'runs',
@@ -247,5 +271,27 @@ describe('Apple Health workout_type read normalisation and narrow classifier', (
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Core training' })).toBeNull();
     expect(classifyManualWorkout({ sessionType: 'other', title: 'Football' })).toBeNull();
     expect(classifyManualWorkout({ sessionType: 'other', title: null })).toBeNull();
+    // A generic label typed into the muscle log is still a muscle log.
+    for (const sessionType of ['strength', 'gym', 'strength_training', 'weightlifting', 'Gym Workout']) {
+      expect(classifyManualWorkout({ sessionType })).toBe('gym');
+    }
+  });
+});
+
+describe('source identity kept before normalisation', () => {
+  it('recovers only an explicit Traditional Strength Training identity sent in another field', () => {
+    for (const original of [
+      { activityType: 50 },
+      { activityType: 'HKWorkoutActivityType(rawValue: 50)' },
+      JSON.stringify({ workoutType: 'Traditional Strength Training' }),
+    ]) {
+      expect(classifySyncedWorkout('Gym', sourceActivityIdentifier(null, original))).toBe('gym');
+    }
+    for (const original of [null, '', 'not json', {}, { activityType: 'Strength Training' }, { activityType: 20 }, { name: 'Gym' }]) {
+      expect(sourceActivityIdentifier(null, original)).toBeNull();
+      expect(sourceActivityIdentifier('source-id', original)).toBe('source-id');
+    }
+    // A recognised identifier is authoritative over other fields.
+    expect(sourceActivityIdentifier('20', { activityType: 50 })).toBe('20');
   });
 });

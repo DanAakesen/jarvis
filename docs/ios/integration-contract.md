@@ -544,6 +544,7 @@ Workout entry shape:
 - `PATCH /health/workouts/:id` (max 2 KB) — body with one or more of `muscleGroups`, `sessionType`, `title`, `durationMinutes`, `note`. Returns `200 { "entry" }` or `404`.
 - `DELETE /health/workouts/:id` — soft-deletes the workout and returns `200 { "entry" }` or `404`.
 - A muscle log is not a workout. Server totals count only synced Traditional Strength Training as gym sessions, and join muscle logs to them by Copenhagen training day with no link. The iPhone and Watch still merge and count on the device with their own two-hour rule, so their figures can differ until they follow this rule.
+- Traditional Strength Training means that exact activity (any spelling or HealthKit's enum form) or HealthKit 50. `gym`, `strength`, `strength training`, `weight training`, `weightlifting`, `gym workout`, `gym session` and titles are not counted; history returns them as their own `workout_type`, and a progress session carries `strengthTypeUnverified: true`. Clients must not count those labels either; the Windows, iPhone and Watch classifiers still do.
 - Manual links are retired. Every entry carries `appleWorkoutId: null`; `GET /health/workouts/:id/link-candidates` returns `200 { "items": [] }`; `PUT` and `DELETE /health/workouts/:id/link` return `410`.
 
 ### Max lifts (`/health/max-lifts` and legacy alias `/health/lifts`)

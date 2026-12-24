@@ -1,4 +1,5 @@
 import { day, extreme, firstNumber, HealthPayloadError, instant, isNutrition, key, mean, name, number, object, optionalInstant, optionalObject, rounded, sanitize, sum, text, unitConversion, type HealthObject } from './value.js';
+import { sourceActivityIdentifier } from './workout-type.js';
 
 export interface Metric extends HealthObject {
   metric_name: string; metric_date: string; unit: string | null; value: number | null; min_value: number | null;
@@ -262,7 +263,8 @@ function workoutRows(input: unknown[], output: NormalizedHealth) {
         detail[k] = v;
       }
     }
-    output.workouts.push({ id, workout_type, activity_identifier: text(w.activityIdentifier, w.activityTypeIdentifier, w.workoutActivityType, w.identifier),
+    output.workouts.push({ id, workout_type, activity_identifier: sourceActivityIdentifier(
+        text(w.activityIdentifier, w.activityTypeIdentifier, w.workoutActivityType, w.identifier), detail.originalIdentity),
       workout_date: day(start_at), start_at, end_at, duration_seconds: rounded(duration_seconds), source_name: text(w.source, w.sourceName, w.device, metadata.source, metadata.sourceName, metadata.device, ...nestedSources),
       is_indoor: typeof w.isIndoor === 'boolean' ? w.isIndoor : null,
       active_energy_value: active.value, active_energy_unit: active.unit, total_energy_value: total.value, total_energy_unit: total.unit,

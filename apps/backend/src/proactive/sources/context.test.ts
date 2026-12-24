@@ -115,6 +115,15 @@ describe('proactive narrow workout counting', () => {
     }
   });
 
+  it('does not count a generic strength label as a gym session in proactive facts', () => {
+    const logs = [{ id: 'log', sessionType: 'strength', muscleGroups: ['Chest'], startedAt: '2026-11-17T12:00:00.000Z' }];
+    const at = { start_at: '2026-11-17T06:00:00.000Z' };
+    const count = (workouts: Record<string, unknown>[]) => trainingProgress(now, targets, workouts, logs, [], true);
+    expect(count([{ id: 'a', workout_type: 'Gym', ...at }]).gym.actual).toBeNull();
+    expect(count([{ id: 'a', workout_type: 'Gym', activity_identifier: '50', ...at }]).gym.actual).toBe(1);
+    expect(count([{ id: 'a', workout_type: 'Gym', ...at }]).muscles.daysThisWeek).toEqual([{ group: 'Chest', days: 1 }]);
+  });
+
   it('emits only synced gym sessions and runs for today training:workouts facts', () => {
     const today = '2026-11-20';
     const result = todayCountedWorkouts(

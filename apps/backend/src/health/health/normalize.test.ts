@@ -72,6 +72,22 @@ describe('sleep nights', () => {
   });
 });
 
+describe('workout source identity', () => {
+  it('keeps Traditional Strength Training evidence sent beside a generic name, and adds none otherwise', () => {
+    const workout = (id: string, extra: Record<string, unknown>) =>
+      ({ id, name: 'Gym', start: '2026-12-10T10:00:00Z', end: '2026-12-10T11:00:00Z', ...extra });
+    const [numeric, named, unknown] = normalizeHealth({ data: { workouts: [
+      workout('numeric', { activityType: 50 }),
+      workout('named', { workoutType: 'Traditional Strength Training' }),
+      workout('unknown', {}),
+    ] } }).workouts;
+    expect([numeric, named, unknown].map(item => [item!.workout_type, item!.activity_identifier])).toEqual([
+      ['Gym', '50'], ['Gym', 'Traditional Strength Training'], ['Gym', null],
+    ]);
+    expect(numeric!.detail_json).toMatchObject({ originalIdentity: { name: 'Gym', activityType: 50 } });
+  });
+});
+
 describe('iPhone resting energy', () => {
   it('stores a merged day total instead of adding per-source samples to it', () => {
     const sample = (id: string, value: number, aggregation?: 'daily_total') => ({

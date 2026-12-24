@@ -12,7 +12,7 @@ import {
 } from '@jarvis/contracts';
 import { muscleGroupsFromLegacySessionType, workoutSessionTypes } from '../gym/workouts.js';
 import { matchWorkouts } from '../health/workout-match.js';
-import { classifyManualWorkout, classifySyncedWorkout, normalizeAppleWorkoutType, type CountedWorkoutCategory } from '../health/workout-type.js';
+import { classifyManualWorkout, classifySyncedWorkout, isUnverifiedStrength, normalizeAppleWorkoutType, type CountedWorkoutCategory } from '../health/workout-type.js';
 import {
   activeEnergyMetrics, deriveBudget, partialPhoneBatch, pickActiveEnergy, pickDailyEnergy, restingEnergyMetrics, totalMeals,
   type ActiveEnergy,
@@ -420,6 +420,7 @@ export function buildSessions(rows: ProgressRows): HealthProgressSession[] {
       activeKcal: apple ? workoutKcal(apple.row) : null,
       muscleGroups: apple?.category === 'gym' ? muscles.get(apple.row.day) ?? [] : jarvis?.groups ?? [],
       lifts: jarvisId === null ? [] : lifts.filter(lift => lift.workoutId === jarvisId).map(liftFigures),
+      ...(apple && isUnverifiedStrength(apple.row.workout_type, apple.row.activity_identifier) ? { strengthTypeUnverified: true as const } : {}),
     };
   };
 

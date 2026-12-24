@@ -239,6 +239,22 @@ describe('training', () => {
       .toEqual([{ date: '2026-05-10', muscleGroups: ['Chest'], appleWorkoutIds: [] }]);
   });
 
+  it('shows generic strength labels without counting them, and counts the workout once its Apple type arrives', () => {
+    const logs = [entry('log', '2026-05-11', '08:00', 'Chest')];
+    const generic = (activity_identifier: string | null) =>
+      ({ ...workout('generic', '2026-05-11', '10:00', 'Gym', 100), activity_identifier });
+    const before = build({ workouts: [generic(null)], entries: logs }).training.current;
+    expect(before).toMatchObject({ gymSessions: 0, otherSessions: 1 });
+    expect(before.sessions).toMatchObject([{ category: 'other', strengthTypeUnverified: true, muscleGroups: [] }]);
+    expect(before.muscleDays).toEqual([{ date: '2026-05-11', muscleGroups: ['Chest'], appleWorkoutIds: [] }]);
+
+    const after = build({ workouts: [generic('50')], entries: logs }).training.current;
+    expect(after).toMatchObject({ gymSessions: 1, otherSessions: 0 });
+    expect(after.sessions).toMatchObject([{ category: 'gym', muscleGroups: ['Chest'] }]);
+    expect(after.sessions[0]).not.toHaveProperty('strengthTypeUnverified');
+    expect(after.muscleGroups).toEqual(before.muscleGroups);
+  });
+
   it('shows only logged muscle groups and lifts', () => {
     const [gym, walk] = progress.training.current.sessions;
     expect(gym).toMatchObject({ durationMinutes: 60, muscleGroups: ['Chest', 'Triceps'], lifts: [] });
