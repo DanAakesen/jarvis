@@ -7,7 +7,7 @@ import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { createJevPcActPlanner, type PcActPlanner } from '../pc/pc-act.js';
-import { createPcModule, pcNotOriginComputer } from '../pc/pc-tools.js';
+import { createPcModule, pcNotOriginComputer, pcTurn } from '../pc/pc-tools.js';
 import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { isSameApp } from './app-launch.js';
 import { createPiVoiceTurns, type PiVoiceTurn, type PiVoiceTurnLog } from '../voice/pi-voice.js';
@@ -2651,6 +2651,196 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         expect(results.at(-1)).toMatchObject({ outcome: 'refused' });
         expect(h.pc.commands.filter(({ command }) => command === 'open_app')).toHaveLength(1);
         expect(h.pc.typed).toEqual([]);
+      },
+    );
+
+    const calendarGoal = 'In Notepad, type "Standup" into the text editor';
+    const restoredWindow = snapshotIdFor('window', 'notepad');
+    /** The tab is gone by the time of the write. */
+    const loseDocuments = (h: ReturnType<typeof pcHarness>) =>
+      (Reflect.get(h.pc, 'documents') as Map<string, unknown>).clear();
+    /** Notepad is already showing a restored document. */
+    const showRestoredNotepad = async (h: ReturnType<typeof pcHarness>) => {
+      await h.app.workspaceCommands.desktopPc.request('open_app', { app: 'Notepad' }, new AbortController().signal);
+      h.pc.commands.splice(0);
+    };
+
+    it.each(['unproven', 'older', 'lost'] as const)(
+      'never writes over a restored Notepad tab when the new document is %s, however PI tries again',
+      async (failure) => {
+        const replies: Array<Record<string, unknown>> = [];
+        const script: Array<Record<string, string>> = [];
+        let retry = false;
+        const h = pcHarness({
+          onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+          pcActPlanner: scriptedPcAct(script),
+          async *piStream(_input, { callTool }) {
+            const call = async (name: string, payload: Record<string, unknown>) => {
+              replies.push((await callTool(name, payload)).body);
+            };
+            const openNew = () => call('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+            const write = async () => {
+              script.splice(0, script.length, typeIntoEditor, { operation: 'done' });
+              await call('pc_act', { goal: calendarGoal });
+            };
+            await openNew();
+            if (!retry) {
+              if (failure === 'lost') loseDocuments(h);
+              await write();
+              await call('pc_open', { target: 'window', value: restoredWindow });
+              await write();
+              await call('pc_open', { target: 'app', value: 'Notepad' });
+              await openNew();
+            }
+            await write();
+            yield 'Checked.';
+          },
+        });
+        await showRestoredNotepad(h);
+        h.pc.newDocuments = failure === 'lost' ? 'supported' : failure;
+
+        await h.sendChat(writing);
+
+        expect(replies.map(({ outcome }) => outcome)).toEqual(['ok', 'refused', 'ok', 'refused', 'ok', 'ok', 'refused']);
+        // No refusal sends PI to the old window.
+        expect(JSON.stringify(replies.filter(({ outcome }) => outcome === 'refused'))).not.toContain('pc_open');
+        expect(h.pc.typed).toEqual([]);
+        // One request for the tab, and never a plain open in its place.
+        expect(h.pc.commands.filter(({ command }) => command === 'open_app').map(({ arguments: args }) => args))
+          .toStrictEqual([{ app: 'Notepad', newDocument: true }]);
+
+        retry = true;
+        h.pc.newDocuments = 'supported';
+        replies.splice(0);
+        await h.sendChat('Try the calendar again in a new blank tab');
+
+        expect(replies.map(({ outcome }) => outcome)).toEqual(['ok', 'ok']);
+        expect(h.pc.typed).toEqual(['Standup']);
+      },
+    );
+
+    it('writes nothing more into Notepad after its one write, by any window', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([typeIntoEditor, { operation: 'done' }, typeIntoEditor]),
+        async *piStream(_input, { callTool }) {
+          const call = async (name: string, payload: Record<string, unknown>) =>
+            results.push((await callTool(name, payload)).body);
+          await call('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          await call('pc_act', { goal: calendarGoal });
+          await call('pc_open', { target: 'window', value: restoredWindow });
+          await call('pc_act', { goal: calendarGoal });
+          yield 'Checked.';
+        },
+      });
+      await showRestoredNotepad(h);
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'ok' }, { outcome: 'ok' }, { outcome: 'ok' }, { outcome: 'refused' }]);
+      expect(h.pc.typed).toEqual(['Standup']);
+    });
+
+    it('writes into the new tab after another app of the request came forward', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_open', 'thing', 0.2),
+        pcActPlanner: scriptedPcAct([typeIntoEditor, { operation: 'done' }]),
+        async *piStream(_input, { callTool }) {
+          const call = async (name: string, payload: Record<string, unknown>) =>
+            results.push((await callTool(name, payload)).body);
+          await call('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+          await call('pc_open', { target: 'app', value: 'Spotify' });
+          await call('pc_open', { target: 'app', value: 'Notepad' });
+          await call('pc_act', { goal: calendarGoal });
+          yield 'Checked.';
+        },
+      });
+
+      await h.sendChat(writing);
+
+      expect(results).toMatchObject([{ outcome: 'ok' }, { outcome: 'ok' }, { outcome: 'ok' }, { outcome: 'ok' }]);
+      expect(h.pc.typed).toEqual(['Standup']);
+    });
+
+    it.each(['unproven', 'older', 'lost'] as const)(
+      'holds a spoken follow-up of a %s new note away from Notepad until a new tab is proven',
+      async (failure) => {
+        const script: Array<Record<string, string>> = [];
+        const replies: Array<Record<string, unknown>> = [];
+        const typedBeforeProof: string[] = [];
+        let turn = 1;
+        const h = pcHarness({ pcActPlanner: scriptedPcAct(script) });
+        await showRestoredNotepad(h);
+        h.pc.newDocuments = failure === 'lost' ? 'supported' : failure;
+        const executor = createVoiceToolExecutor({
+          ...liveHost(h, []),
+          piTurns: createPiVoiceTurns({
+            agent: {
+              async *stream(input) {
+                const call = async (name: string, payload: Record<string, unknown>) => {
+                  // Production runs PI's tool calls in the turn's own window scope, as the MCP bridge does.
+                  replies.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
+                    method: 'POST', url: `/tools/${name}`, payload,
+                    headers: {
+                      authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                      'x-jarvis-pi': 'turn', 'x-jarvis-message-id': String(4710 + turn),
+                    },
+                  }))).json());
+                };
+                const openNew = () => call('pc_open', { target: 'app', value: 'Notepad', newDocument: true });
+                const write = async () => {
+                  script.splice(0, script.length, typeIntoEditor, { operation: 'done' });
+                  await call('pc_act', { goal: calendarGoal });
+                };
+                if (turn === 1) {
+                  await openNew();
+                  if (failure === 'lost') {
+                    loseDocuments(h);
+                    await write();
+                  }
+                } else if (turn === 2) {
+                  await write();
+                  await call('pc_open', { target: 'window', value: restoredWindow });
+                  await write();
+                } else {
+                  await write();
+                  typedBeforeProof.push(...h.pc.typed);
+                  h.pc.newDocuments = 'supported';
+                  await openNew();
+                  await write();
+                }
+                yield 'Checked.';
+              },
+            },
+            signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+          }),
+        });
+        const say = async (text: string) => {
+          const id = String(4710 + turn);
+          h.messages.push({ id, sessionId: '101', role: 'dan', text, model: null, at: new Date() });
+          await executor.execute({
+            request: {
+              tool: VOICE_TOOL_ASK_JARVIS, callId: `call-${turn}`, turnId: `turn-${turn}`, text, messageId: id,
+              sessionId: '101', carPlay: false, typed: false,
+              windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+            },
+            signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+          });
+        };
+
+        await say('Write my calendar in a new blank tab in Notepad');
+        turn = 2;
+        await say('Try again');
+        turn = 3;
+        await say('Write it now');
+
+        expect(replies.map(({ outcome }) => outcome)).toEqual([
+          'ok', ...(failure === 'lost' ? ['refused'] : []), 'refused', 'ok', 'refused', 'refused', 'ok', 'ok',
+        ]);
+        expect(typedBeforeProof).toEqual([]);
+        expect(h.pc.typed).toEqual(['Standup']);
       },
     );
 

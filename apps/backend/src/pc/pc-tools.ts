@@ -69,6 +69,8 @@ const pcRefused = 'The PC refused that action.';
 const olderDocumentNote = 'The Jarvis app on this PC cannot make a new document, so nothing was typed and nothing may be typed there. Reopen Jarvis on the PC to update it, then ask again.';
 const unprovenDocumentNote = 'No new empty document could be confirmed, so nothing was typed and nothing may be typed there.';
 const noNewDocument = 'No new empty document was made, so nothing was typed. Tell Dan, and do not type it into another window of that app.';
+const onlyNewDocument = 'This request writes only into the new empty document it made, so nothing was clicked or typed here. Tell Dan.';
+const unwrittenDocument = 'Jarvis could not write into the new empty document, so nothing was typed and it will not try again for this request. Tell Dan, and do not type it into another window of that app.';
 /** A target that is one identified window. */
 type WindowTarget = { windowId: string; document?: PcDocument; carried?: true; shown?: PcDocument; apps?: readonly string[] };
 /** Where pc_open said follow-on input of the same turn may go. */
@@ -89,8 +91,15 @@ type TurnTarget =
  * It belongs to its windowId: carry or replace the two together.
  */
 // A tab named by an open receipt has no url until something is typed, so its redirects stay the same document.
-export type PcDocument = { tabId: string; url?: string } | { title: string } | { unverified: true };
+// `lacks`: the app whose new document was never made or written, so follow-ups do not type into what it shows.
+export type PcDocument = { tabId: string; url?: string } | { title: string } | { unverified: true; lacks?: string };
 export type PcWindowUse = { windowId?: string; document?: PcDocument };
+const lacking = (app: string): TurnTarget => ({ unconfirmed: true, held: { document: { unverified: true, lacks: app } } });
+function lackedApp(target: TurnTarget | undefined): string | undefined {
+  if (!target || 'unnamed' in target) return undefined;
+  const document = 'unconfirmed' in target ? target.held?.document : target.document;
+  return document && 'lacks' in document ? document.lacks : undefined;
+}
 // Apps mark unsaved changes in front of the title.
 const documentTitle = (title: string): string => title.replace(/^[\s*●]+/u, '');
 const forgottenOpen = 'Jarvis no longer knows which window this request opened, so nothing was clicked or typed. Switch to it with pc_open target window first.';
@@ -105,8 +114,11 @@ export type PcTurn = {
   target?: TurnTarget; used?: PcWindowUse; acted?: true; overtaken?: () => boolean;
   opening?: PcOpening; after?: readonly Promise<PcOpening | undefined>[]; onCall?: () => void;
 };
-// `verified`: what the open proved it landed on, if anything. `refused`: nothing opened.
-export type PcOpening = { readonly verified: Promise<PcWindowUse | undefined>; refused?: true };
+// `verified`: what the open proved it landed on, if anything. `refused`: nothing opened. `newDocumentOf`: the app it
+// asked for a new document, which never hands input to an earlier window.
+export type PcOpening = {
+  readonly verified: Promise<PcWindowUse | undefined>; refused?: true; readonly newDocumentOf?: string;
+};
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
 const isOvertaken = (): boolean => pcTurn.getStore()?.overtaken?.() === true;
 // A window or Chrome tab of its own proves where input goes, whatever a later request brings forward.
@@ -541,10 +553,27 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     },
   });
   const targets = createTurnTargets();
-  // Window ids of the empty documents the PC made. Each is already a new tab and takes one write.
-  const blankDocuments = new Set<string>();
+  // Window ids of the empty documents the PC made, with their app. Each is already a new tab and takes one write.
+  const blankDocuments = new Map<string, string>();
   // One new document per app and turn: a repeat gets the same one, and an unknown outcome is never retried.
-  const turnDocuments = new Map<string, { app: string; made: Promise<Record<string, unknown>>; failed?: true }[]>();
+  // Such a turn writes into that app only there. `inherited`: an earlier request's failure, not this one's.
+  type TurnDocument = {
+    app: string; made?: Promise<Record<string, unknown>>; failed?: true; written?: true; inherited?: true;
+  };
+  const turnDocuments = new Map<string, TurnDocument[]>();
+  const documentsOf = (turn: string): TurnDocument[] => {
+    const documents = turnDocuments.get(turn) ?? [];
+    turnDocuments.set(turn, documents);
+    if (turnDocuments.size > maxTurnTargets) turnDocuments.delete(turnDocuments.keys().next().value!);
+    return documents;
+  };
+  const inheritDocument = (): void => {
+    const turn = currentConfirmationTurn();
+    const app = lackedApp(targets.peek());
+    if (turn && app && !turnDocuments.get(turn)?.some((entry) => isSameApp(app, entry.app))) {
+      documentsOf(turn).push({ app, failed: true, inherited: true });
+    }
+  };
   const holdUse = (): PcWindowUse | undefined => {
     const use = pcTurn.getStore()?.used;
     if (use) recordUse(use, heldWindow(targets.get()));
@@ -560,11 +589,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     if (own && !('carried' in own && own.carried)) return;
     let asked = false;
     let found: PcWindowUse | undefined;
+    let lacked: string | undefined;
     try {
       for (const entry of after) {
         const opening = await untilAborted(entry, signal);
         if (!opening) continue;
         asked = true;
+        lacked = opening.newDocumentOf;
         found = await untilAborted(opening.verified, signal);
         // A refused open opened nothing, so an earlier one still counts.
         if (found || !opening.refused) break;
@@ -577,6 +608,12 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     if (turn.after !== after) return;
     delete turn.after;
     if (!asked) return;
+    if (!found && lacked) {
+      targets.set(lacking(lacked));
+      recordUse(use, heldWindow(lacking(lacked)));
+      inheritDocument();
+      throw new ToolRefusal(noNewDocument);
+    }
     if (!found) {
       targets.set({ unconfirmed: true });
       delete turn.used;
@@ -595,11 +632,12 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     const previous = targets.peek();
     // A sibling window of the same app can carry the same name, so the held one is asked for by its own id.
     const own = previous && namesHeldWindow(input, previous) ? previous : undefined;
+    const creating = isRecord(input) && input.newDocument === true && typeof input.value === 'string' ? input.value : undefined;
     // Until this open is confirmed, follow-on input must not fall back to whatever is in front.
-    const pending: TurnTarget = { unconfirmed: true };
+    const pending: TurnTarget = creating ? lacking(creating) : { unconfirmed: true };
     targets.set(pending);
     // Naming another window lets go of the held one at once: a stopped or unverified open may already have moved the PC.
-    recordUse(use, {});
+    recordUse(use, heldWindow(pending));
     let receipt: Record<string, unknown>;
     try {
       receipt = await (own ? runPcOpen(pc, { target: 'window', value: own.windowId }, signal, logger) : send());
@@ -614,7 +652,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         // input, so it types only if the window really is in front.
         targets.set(own);
         recordUse(use, heldWindow(own));
-      } else if (held && !isLaunchingApp() && error instanceof ToolRefusal && targets.get() === pending) {
+      } else if (held && !creating && !isLaunchingApp() && error instanceof ToolRefusal && targets.get() === pending) {
         targets.set({ unconfirmed: true, held });
         recordUse(use, held);
       }
@@ -632,7 +670,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     }
     // Another app than the caller asked for never becomes the target of follow-on input.
     if (accepts(result)) {
-      const opened = openedTarget(result, tab, isRecord(input) && input.target === 'url');
+      const opened = creating && result.newDocument === false
+        ? lacking(typeof result.app === 'string' ? result.app : creating)
+        : openedTarget(result, tab, isRecord(input) && input.target === 'url');
       if (isRecord(input) && input.target === 'app' && 'windowId' in opened && opened.windowId) {
         opened.apps = [...new Set([input.value, result.app].filter((app): app is string => typeof app === 'string'))];
       }
@@ -673,8 +713,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           delete unproven.windowId;
           return unproven;
         }
-        blankDocuments.add(receipt.windowId);
-        if (blankDocuments.size > maxTurnTargets) blankDocuments.delete(blankDocuments.values().next().value!);
+        blankDocuments.set(receipt.windowId, input.value);
+        if (blankDocuments.size > maxTurnTargets) blankDocuments.delete(blankDocuments.keys().next().value!);
         return { ...receipt, newDocument: true };
       } catch (error) {
         // An older PC app refuses the argument before doing anything. A plain open could hand over text Dan already has.
@@ -684,15 +724,18 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     })();
     const turn = currentConfirmationTurn();
     if (!turn) return made;
-    const documents = turnDocuments.get(turn) ?? [];
-    turnDocuments.set(turn, documents);
-    if (turnDocuments.size > maxTurnTargets) turnDocuments.delete(turnDocuments.keys().next().value!);
-    const entry: (typeof documents)[number] = { app: input.value, made };
-    documents.push(entry);
-    void made.then((receipt) => { if (receipt.newDocument === false) entry.failed = true; }, (error: unknown) => {
-      // A refusal opened nothing, such as an ambiguous name, so a later call of the turn runs as usual.
-      if (error instanceof ToolRefusal) documents.splice(documents.indexOf(entry), 1);
-      else entry.failed = true;
+    const documents = documentsOf(turn);
+    let entry = documents.find((candidate) => !candidate.made && isSameApp(input.value, candidate.app));
+    if (!entry) documents.push(entry = { app: input.value });
+    const asked = entry;
+    asked.made = made;
+    delete asked.failed;
+    delete asked.inherited;
+    delete asked.written;
+    void made.then((receipt) => { if (receipt.newDocument === false) asked.failed = true; }, (error: unknown) => {
+      asked.failed = true;
+      // A refusal opened nothing, such as an ambiguous name, so a later call of the turn may ask again.
+      if (error instanceof ToolRefusal) delete asked.made;
     });
     return made;
   };
@@ -700,6 +743,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     input: unknown, signal: AbortSignal, logger: PcTimingLogger,
     accepts: (result: Record<string, unknown>) => boolean = () => true,
   ) => {
+    inheritDocument();
     if (isRecord(input) && input.newDocument === true && input.target !== 'app') {
       // Only an app can make one. Dropping the flag would leave a window with Dan's text open to typing.
       targets.set({ unconfirmed: true });
@@ -710,8 +754,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     if (isRecord(input) && input.target === 'app' && typeof input.value === 'string') {
       const app = input.value;
       const id = currentConfirmationTurn();
-      const document = id ? turnDocuments.get(id)?.find((entry) => isSameApp(app, entry.app)) : undefined;
-      if (document) {
+      const document = id ? turnDocuments.get(id)?.find((entry) => entry.made && isSameApp(app, entry.app)) : undefined;
+      if (document?.made) {
         const receipt = await untilAborted(document.made, signal);
         const held = heldWindow(targets.get()).windowId;
         // No document was made, so a repeat holds the turn to nothing, not to wherever it has moved since.
@@ -731,13 +775,17 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     delete turn.after;
     let proven: PcWindowUse | undefined;
     let settle!: () => void;
+    const newDocumentOf = isRecord(requested) && requested.newDocument === true && typeof requested.value === 'string'
+      ? requested.value : undefined;
     const opening: PcOpening = turn.opening = {
       verified: new Promise((resolve) => { settle = () => resolve(proven); }),
+      ...(newDocumentOf ? { newDocumentOf } : {}),
     };
     try {
       return await openTarget(requested, signal, logger, accepts, send);
     } catch (error) {
-      if (error instanceof ToolRefusal) opening.refused = true;
+      // A refused new document still leaves the request unable to type into what was there before.
+      if (error instanceof ToolRefusal && !newDocumentOf) opening.refused = true;
       throw error;
     } finally {
       // A refused switch may have kept the window this turn was on.
@@ -971,6 +1019,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         sensitive: true,
         execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
           const use = holdUse();
+          inheritDocument();
           await followOpen(use, signal);
           const target = targets.get();
           const unnamed = target !== undefined && 'unnamed' in target;
@@ -978,12 +1027,14 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           if (unnamed && !pc.namesWindows()) {
             await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log);
           }
+          const lacked = lackedApp(target);
           if (target && ('unconfirmed' in target || (unnamed && pc.namesWindows())))
-            throw new ToolRefusal(unconfirmedOpen);
+            throw new ToolRefusal(lacked ? noNewDocument : unconfirmedOpen);
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
-          const held = target && ('windowId' in target || 'document' in target) ? target : undefined;
+          // A carried lack names no window: the run takes the one in front and is stopped there if it is that app.
+          const held = !lacked && target && ('windowId' in target || 'document' in target) ? target : undefined;
           if (!isPinned(held) && isOvertaken()) throw new ToolRefusal(overtakenRequest);
           // A tab without a url is the one an open receipt named; no run has started there.
           const started = held?.document !== undefined &&
@@ -992,14 +1043,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           let guarded = guardedPcActBridge(pc, request.log, held, held?.carried ? carriedWindowMoved
             : openedApp ? appWindowMoved(openedApp) : started ? startedWindowMoved : openedWindowMoved);
           const inBlankDocument = held?.windowId !== undefined && !held.carried && blankDocuments.has(held.windowId);
-          // A window switch can land back on text Dan already has, so after a failed new document only another proven
-          // one, or a different app opened by name, is written to.
           const turnId = currentConfirmationTurn();
-          const failed = turnId ? turnDocuments.get(turnId)?.filter((entry) => entry.failed) ?? [] : [];
-          if (failed.length && !inBlankDocument && !(held && 'apps' in held && held.apps &&
-              !held.apps.some((app) => failed.some((entry) => isSameApp(app, entry.app))))) {
-            throw new ToolRefusal(noNewDocument);
-          }
+          const documents = turnId ? turnDocuments.get(turnId) ?? [] : [];
+          const writing = inBlankDocument
+            ? documents.find((entry) => isSameApp(blankDocuments.get(held!.windowId!)!, entry.app)) : undefined;
           // Dan may switch tab or window himself and then ask for something new. A scroll is no correction that could
           // go astray, so it alone goes to what he switched to. Typing and clicking stay held where they were.
           let observed = false;
@@ -1022,6 +1069,18 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             recordUse(use, kept);
             if (kept.windowId || kept.document) recordUse(pcUsedWindow.getStore(), kept);
           };
+          const holdLacking = (app: string): void => {
+            targets.set(lacking(app));
+            recordKept();
+          };
+          // A window switch can land back on text Dan already has, so after a new document this request asked for
+          // failed, only another proven one, or a different app opened by name, is written to.
+          const unmade = documents.find((entry) => entry.failed && !entry.inherited);
+          if (unmade && !inBlankDocument && !(held && 'apps' in held && held.apps && !held.apps.some((app) =>
+              documents.some((entry) => entry.failed && isSameApp(app, entry.app))))) {
+            holdLacking(unmade.app);
+            throw new ToolRefusal(noNewDocument);
+          }
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
               let snapshot;
@@ -1082,15 +1141,29 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               );
             },
           };
+          let stoppedIn: string | undefined;
           const planner: PcActPlanner = {
             decide: async (choice, commandSignal) => {
               const decision = await options.pcActPlanner!.decide(choice, commandSignal);
-              if (switched && decision && !isJevFailure(decision) &&
+              if (decision && !isJevFailure(decision) &&
                   !['scroll_up', 'scroll_down', 'wait'].includes(decision.operation) &&
-                  !(decision.operation === 'done' && guarded.sent())) throw switched;
+                  !(decision.operation === 'done' && guarded.sent())) {
+                if (switched) throw switched;
+                const own = inBlankDocument
+                  ? [] : documents.filter((entry) => isSameApp(choice.snapshot.application, entry.app));
+                const unmadeHere = own.find((entry) => entry.failed);
+                if (unmadeHere) {
+                  stoppedIn = unmadeHere.app;
+                  throw new ToolRefusal(noNewDocument);
+                }
+                if (own.some((entry) => entry.written) && ['type', 'type_focused', 'keys'].includes(decision.operation))
+                  throw new ToolRefusal(onlyNewDocument);
+              }
               return decision;
             },
           };
+          // A goal that cannot run is corrected and asked again; it is not the document's one write.
+          if (inBlankDocument) checkPcActGoal(input, request, true);
           let acted;
           try {
             acted = await runPcAct(input, request, signal, bridge, {
@@ -1102,12 +1175,26 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
           } catch (error) {
+            const nothingSent = !guarded.sent() &&
+              (error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown));
+            if (writing && !guarded.sent()) {
+              writing.failed = true;
+              holdLacking(writing.app);
+              noteActed();
+              if (nothingSent && !signal.aborted) throw new ToolRefusal(unwrittenDocument);
+              throw error;
+            }
+            if (writing) writing.written = true;
             // A retry or a follow-up must not move on to whatever tab is showing by then.
-            keepTarget(guarded.boundTab());
-            recordKept();
+            if (stoppedIn) holdLacking(stoppedIn);
+            else {
+              keepTarget(guarded.boundTab());
+              recordKept();
+            }
             noteActed();
             throw error;
           }
+          if (writing && acted.textEntered) writing.written = true;
           noteActed();
           if (switched) {
             recordKept();
