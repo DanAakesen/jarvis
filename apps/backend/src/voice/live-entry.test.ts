@@ -44,6 +44,7 @@ import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindCont
 import { applyLiveObservation, summarizeLiveUsage, type LiveCallObservation, type LiveCallRow } from '../core/live-usage.js';
 import { connectLiveDevice, type LiveDevice } from './live-entry-client.testkit.js';
 import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.testkit.js';
+import { liveTypedReplyAloud } from './live-typed-input.js';
 import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFoundryService } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
@@ -92,6 +93,9 @@ const typedId = (n: number) => `5b0e7a11-3c2d-4f10-9a01-6d2c8b1e${String(n).padS
 const offerSdp = (version: number, kinds: readonly string[] = ['audio', 'application']) => `${['v=0', `o=- ${version} 1 IN IP4 127.0.0.1`, 's=-', 't=0 0', ...kinds.map(kind => (kind === 'application' ? 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel' : `m=${kind} 9 UDP/TLS/RTP/SAVPF 111`))].join('\r\n')}\r\n`;
 // A short real window for something that should NOT happen: only a real socket makes it necessary.
 const quiet = (ms = 40) => new Promise<void>(resolve => setTimeout(resolve, ms));
+// What the host writes to be said aloud: a commentary note or spoken lookup, and a typed answer with its reply-aloud instruction.
+const isVoiced = (frame: Frame) => frame.type === 'session.commentary.append'
+  || (frame.type === 'session.thinking.append' && String(frame.content).startsWith('The caller typed '));
 const types = (frames: readonly Frame[]) => frames.map(frame => String(frame.type));
 
 interface ManualClock extends LiveClock { advance(ms: number): void }
@@ -1766,9 +1770,9 @@ describe('Live entry: typed text, saved once and handed off once', () => {
     }]);
     expect(device.typed.view().saved).toEqual([{ messageId: '1', text: 'What is next today?' }]);
     // Saved is not answered: nothing has been stored for Jarvis, spoken or written to Foundry yet.
-    expect(harness.service.received(call.sessionId).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+    expect(harness.service.received(call.sessionId).some(isVoiced)).toBe(false);
     harness.held.get(harness.started[0]!.callId)!('Your next meeting is at ten.');
-    await until(() => harness.service.received(call.sessionId).filter(frame => frame.type === 'session.commentary.append').length === 1, 'the answer written to Foundry');
+    await until(() => harness.service.received(call.sessionId).filter(isVoiced).length === 1, 'the answer written to Foundry');
     // The answer is a second stored message, keyed on Dan's stored message, and the one work turn is the only one.
     expect(harness.store.messages[1]).toMatchObject({ id: '2', sessionId: call.jarvisSessionId, role: 'jarvis', sourceItemId: 'typed-answer:1' });
     expect(harness.started).toHaveLength(1);
@@ -1785,7 +1789,7 @@ describe('Live entry: typed text, saved once and handed off once', () => {
     harness.held.get(harness.started[1]!.callId)!('Too late.');
     await quiet();
     expect(harness.service.received(call.sessionId)).toHaveLength(before);
-    expect(harness.service.received(call.sessionId).filter(frame => frame.type === 'session.commentary.append')).toHaveLength(1);
+    expect(harness.service.received(call.sessionId).filter(isVoiced)).toHaveLength(1);
     expect(harness.started).toHaveLength(2);
     expect(harness.service.creates).toHaveLength(1);
     await until(() => harness.store.ended.length === 1, 'the conversation to end');
@@ -1810,7 +1814,7 @@ describe('Live entry: typed text, saved once and handed off once', () => {
     expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
     expect(harness.started).toEqual([]);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
-    expect(harness.service.received(call.sessionId).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+    expect(harness.service.received(call.sessionId).some(isVoiced)).toBe(false);
     expect(noted).not.toHaveBeenCalled();
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_saved"') && line.includes('"outcome":"replayed"'))).toHaveLength(1);
     expect(device.closedWith()).toBeUndefined();
@@ -1987,7 +1991,7 @@ describe('Live entry: typed text, saved once and handed off once', () => {
     expect(harness.store.messages).toEqual([expect.objectContaining({ id: '1', role: 'dan', text: 'Open the second tab.' })]);
     expect(harness.started).toEqual([]);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
-    expect(harness.service.received(call.sessionId).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+    expect(harness.service.received(call.sessionId).some(isVoiced)).toBe(false);
 
     // The client sends the same press again. It is the press the call already saved: acknowledged with its first message, never run.
     device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Open the second tab.' }));
@@ -2009,7 +2013,7 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     await until(() => harness.started.length === 1, 'the work turn');
     return { device, call, callId: harness.started[0]!.callId };
   }
-  const commentary = (harness: Harness, sessionId: string) => harness.service.received(sessionId).filter(frame => frame.type === 'session.commentary.append');
+  const commentary = (harness: Harness, sessionId: string) => harness.service.received(sessionId).filter(isVoiced);
 
   it('an answer already committed for the press stays the answer and is not voiced again: this run\'s different text is dropped, the log says it was already stored, and the device is told nothing', async () => {
     const harness = await startHarness();
@@ -2120,18 +2124,20 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     expect(line).not.toContain('calendar');
   });
 
-  it('the log records what Foundry did with the spoken append and whether the model spoke after it, without ever claiming it was heard or logging any text', async () => {
+  it('the log records what Foundry did with the typed answer append and whether the model spoke after it, without ever claiming it was heard or logging any text', async () => {
     const harness = await startHarness();
     const { call, callId } = await answered(harness);
     // The model has spoken on this call, so a later silence is evidence rather than a blind spot.
     harness.service.emit(call.sessionId, { type: 'session.output_transcript.delta', delta: 'Let me check that.', start_ms: 0, end_ms: 900 });
     harness.held.get(callId)!('Your next meeting is at ten.');
     await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
-    expect(commentary(harness, call.sessionId)).toEqual([expect.objectContaining({ delegation_id: null, content: 'Your next meeting is at ten.' })]);
+    expect(commentary(harness, call.sessionId)).toEqual([expect.objectContaining({
+      type: 'session.thinking.append', delegation_id: null, content: liveTypedReplyAloud('What is next today?', 'Your next meeting is at ten.'),
+    })]);
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_handoff"') && line.includes('"outcome":"sent"'))).toHaveLength(1);
     expect(harness.logged('voice.live_entry.typed_speech')).toBe(0);
 
-    harness.service.emit(call.sessionId, { type: 'session.commentary.appended', client_event_id: commentary(harness, call.sessionId)[0]!.event_id });
+    harness.service.emit(call.sessionId, { type: 'session.thinking.appended', client_event_id: commentary(harness, call.sessionId)[0]!.event_id });
     await until(() => harness.logs.some(line => line.includes('"msg":"voice.live_entry.typed_handoff"') && line.includes('"outcome":"acknowledged"')), 'the acknowledgement to be logged');
     harness.service.emit(call.sessionId, { type: 'session.input_transcript.delta', delta: 'Never mind that.', start_ms: 2_000, end_ms: 2_600 });
     await until(() => harness.logged('voice.live_entry.typed_speech') === 1, 'the speech evidence to be logged');
@@ -2140,7 +2146,7 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     const typedLines = harness.logs.filter(line => /"msg":"voice\.live_entry\.typed_(handoff|speech)"/.test(line)).join('\n');
     expect(typedLines).not.toMatch(/meeting is at ten|Never mind|Let me check/);
     expect(typedLines).not.toMatch(/heard/i);
-    // Nothing the host sends changed: the one null-delegation commentary is still the only extra frame for this answer.
+    // The one null-delegation append is still the only frame for this answer: the evidence never retries it.
     expect(commentary(harness, call.sessionId)).toHaveLength(1);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
   });
@@ -2189,7 +2195,7 @@ describe('Live entry: a typed Send carries one picture of what Dan shares, uploa
       payload: { sessionId: device.binding()!.jarvisSessionId, frame: image, turnId, liveShareId, ...extra },
     });
     // The upload response has more fields than `visual` takes; only these two are copied.
-    const send = (n: number, { frameId, capturedAt }: Record<string, unknown>) => device.sendRaw(JSON.stringify({
+    const send = (n: number, { frameId, capturedAt }: Record<string, unknown>, on = device) => on.sendRaw(JSON.stringify({
       type: TYPED, clientMessageId: typedId(n), text: 'What is this?', visual: { source: 'camera', turnId: typedId(n), frameId, capturedAt },
     }));
     const receipts = () => device.of(`${TYPED}.receipt`);
@@ -2247,6 +2253,37 @@ describe('Live entry: a typed Send carries one picture of what Dan shares, uploa
     expect(w.harness.store.messages.map(message => message.role)).toEqual(['dan']);
   });
 
+  it.each([
+    ['describes the send-time picture', false, 'A red mug.'],
+    ['says it is unavailable when Dan stops the camera first', true, 'Shared frame unavailable for this request.'],
+  ])('a Send lost with the line, retried verbatim on the returning call, %s', async (_label, stopFirst, description) => {
+    const w = await sharing();
+    const { frameId, capturedAt } = (await w.upload(w.shareId, typedId(905))).json() as { frameId: string; capturedAt: string };
+    const conversation = w.device.binding()!.jarvisSessionId;
+    w.device.close();
+    await until(() => w.harness.logged('voice.live_entry.ended') === 1, 'the call to end');
+
+    const second = w.harness.device();
+    await second.waitFor(() => second.state() === 'entry', 'the entry frame');
+    second.offer(offerSdp(2, ['audio', 'video', 'application']), { resume: conversation, share: 'camera' });
+    await second.waitFor(() => second.state() === 'live', 'jarvis.live.ready');
+    await second.waitFor(() => second.typed.view().ready, 'typed ready');
+    await second.waitFor(() => second.of('jarvis.live.share.bound').length === 1, 'the new share generation');
+    if (stopFirst) {
+      const id = second.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await second.waitFor(() => second.results.has(id), 'the share to stop');
+    }
+    w.send(905, { frameId, capturedAt }, second);
+    await until(() => w.provider.runs.length === 1, 'the Jarvis turn');
+
+    expect(w.provider.runs[0]!.visualContext).toMatchObject({ source: 'camera', turnId: typedId(905), description });
+    expect(w.captioned).toHaveLength(stopFirst ? 0 : 1);
+    expect(w.harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    await second.waitFor(() => second.of(`${TYPED}.receipt`).length === 1, 'the receipt');
+    expect(second.of(`${TYPED}.receipt`)[0]).toMatchObject({ clientMessageId: typedId(905), status: 'accepted' });
+    w.provider.runs[0]!.finish('Done.');
+  });
+
   it('refuses a frame of a stopped or unknown share, and a picture uploaded before Stop is said as unavailable, never captioned', async () => {
     const w = await sharing();
     expect((await w.upload(w.shareId, typedId(902), {})).statusCode).toBe(400);
@@ -2274,7 +2311,7 @@ describe('Live entry: a typed Send carries one picture of what Dan shares, uploa
 });
 
 describe('Live entry: Dan stops just the typed lookup, and only that dispatched turn is cancelled', () => {
-  const commentary = (harness: Harness, sessionId: string) => harness.service.received(sessionId).filter(frame => frame.type === 'session.commentary.append');
+  const commentary = (harness: Harness, sessionId: string) => harness.service.received(sessionId).filter(isVoiced);
   const typedStarts = (device: LiveDevice) => device.of('jarvis.live.work.started').filter(frame => !('delegationId' in frame));
   const byName = (callId: string, epoch: unknown = 1): Frame => ({ kind: 'retained_work', epoch, callId });
   async function stopNamed(device: LiveDevice, target: Frame, envelope: Frame = {}): Promise<Frame> {
@@ -2769,7 +2806,7 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
 
     // Ordinary typed Send is unchanged: one turn, one stored answer on the press's own message, voiced once. No correction became a message or a turn.
     run.finish('Your next meeting is at ten.');
-    await until(() => harness.service.received(call.sessionId).filter(frame => frame.type === 'session.commentary.append').length === 1, 'the answer written to Foundry');
+    await until(() => harness.service.received(call.sessionId).filter(isVoiced).length === 1, 'the answer written to Foundry');
     expect(provider.runs).toHaveLength(1);
     expect(harness.store.messages).toHaveLength(messages + 1);
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
@@ -5127,7 +5164,7 @@ describe('Live entry: a typed press saved after its call ended is recorded as ne
     await quiet();
     expect(harness.started).toEqual([]);
     expect(device.of(`${TYPED}.receipt`)).toEqual([]);
-    expect(harness.service.received(call.sessionId).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+    expect(harness.service.received(call.sessionId).some(isVoiced)).toBe(false);
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_undispatched"') && line.includes('"outcome":"stored"'))).toHaveLength(1);
     expect(harness.store.marks).toHaveLength(1);
   });
@@ -5362,7 +5399,7 @@ describe('Live entry: a lost socket is a lost call, not a lost conversation', ()
     expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
     expect(harness.started).toHaveLength(1);
     expect(noted.mock.calls).toHaveLength(pinned);
-    expect(harness.service.received(secondSession).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+    expect(harness.service.received(secondSession).some(isVoiced)).toBe(false);
 
     second.end();
     await closed(second);
@@ -5980,7 +6017,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const device = await dial();
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
-    return { app, service, store, provider, device, dial, sessionId, clock, windows, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
+    return { app, service, store, provider, device, dial, sessionId, clock, windows, commentary: () => service.received(sessionId).filter(isVoiced) };
   }
 
   it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
@@ -6130,13 +6167,56 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await quiet(200);
     clock.advance(LIVE_SPEECH_QUIET_MS);
     await quiet(200);
-    expect(commentary().map(frame => frame.content)).toEqual(['Checking your calendar.', 'Your next meeting is at ten.']);
+    expect(commentary().map(frame => [frame.type, frame.content])).toEqual([
+      ['session.commentary.append', 'Checking your calendar.'],
+      ['session.thinking.append', liveTypedReplyAloud('What is on my agenda today?', 'Your next meeting is at ten.')],
+    ]);
     expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
       'dan/-: What is on my agenda today?',
       'jarvis/gpt-live-1.2: Checking your calendar.',
       'jarvis/-: Your next meeting is at ten.',
     ]);
     expect(device.of('jarvis.live.work.finished')).toEqual([expect.objectContaining({ callId: 'typed_1', outcome: 'answered' })]);
+  });
+
+  it('a greeting then typed "How are you?" and "?" each run PI once, are told to be said aloud once and leave one History reply; a delegation after that runs nothing', async () => {
+    const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall();
+    const say = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const settle = async () => { await quiet(200); clock.advance(LIVE_SPEECH_QUIET_MS); await quiet(200); };
+    service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'Hello', start_ms: 1_000, end_ms: 1_800 });
+    say('Hello Dan.', 2_000);
+    await settle();
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    const turns = [['How are you?', 'Doing well, thank you.'], ['?', 'Did you want to ask something else?']] as const;
+    for (const [index, [asked, answer]] of turns.entries()) {
+      device.sendTyped(asked);
+      await until(() => provider.runs.length === index + 1, 'the typed turn');
+      provider.runs[index]!.finish(answer);
+      await until(() => commentary().length === index + 1, 'the answer written to Foundry');
+      expect(commentary()[index]).toMatchObject({ type: 'session.thinking.append', delegation_id: null, content: liveTypedReplyAloud(asked, answer) });
+      service.emit(sessionId, { type: 'session.thinking.appended', client_event_id: commentary()[index]!.event_id });
+      say(answer, 8_000 * (index + 1));
+      await settle();
+    }
+
+    // The model delegating on the quoted words gets no words of Dan's from them, so nothing runs a second time.
+    service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 30_000, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"How are you?"}' } } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+    await until(() => service.received(sessionId).some(frame => frame.type === 'response.item.create'), 'the refusal handed back to the model');
+    expect(JSON.stringify(service.received(sessionId))).toContain('typed_answer_only');
+    expect(provider.runs.map(run => run.text)).toEqual(['How are you?', '?']);
+    expect(commentary()).toHaveLength(2);
+    expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
+      'dan/-: Hello',
+      'jarvis/gpt-live-1.2: Hello Dan.',
+      'dan/-: How are you?',
+      'jarvis/-: Doing well, thank you.',
+      'dan/-: ?',
+      'jarvis/-: Did you want to ask something else?',
+    ]);
   });
 
   it('a typed Send is answered once through the real executor, a second lookup is stopped by name and cancels only its own turn, and a spoken call without verified words is refused', async () => {
@@ -6970,6 +7050,43 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await device.waitFor(() => device.state() === 'live', 'the second epoch');
     return speaker(service, second);
   };
+
+  it('runs nothing the model delegates on reading a typed answer, unanswered older words included, and runs what Dan asks next, before and after a reconnect', async () => {
+    const call = await startTrialCall();
+    const { service, store, provider, device, sessionId, commentary } = call;
+    const first = speaker(service, sessionId);
+    first.dan('Delete the old file.', 1_000);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next?');
+    await until(() => provider.runs.length === 1, 'the typed turn');
+    provider.runs[0]!.finish('Your next meeting is at ten.');
+    await until(() => commentary().length === 1, 'the answer written to Foundry');
+    service.emit(sessionId, { type: 'session.thinking.appended', client_event_id: commentary()[0]!.event_id, start_ms: 5_000, end_ms: 5_100 });
+    first.handoff(1, 6_000);
+    first.toolCall(1);
+    await until(() => JSON.stringify(service.received(sessionId)).includes('typed_answer_only'), 'the refusal handed back to the model');
+    expect(provider.runs).toHaveLength(1);
+
+    first.jarvis('Your next meeting is at ten.', 7_000);
+    first.dan('And tomorrow?', 9_000);
+    first.handoff(2, 10_000);
+    first.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the next spoken turn');
+    expect(provider.runs[1]!.text).toBe('And tomorrow?');
+    provider.runs[1]!.finish('Nothing tomorrow.');
+    await until(() => store.messages.some(message => message.text === 'Nothing tomorrow.'), 'the answer stored');
+
+    service.closeSession(sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    const second = await offerAgain(call);
+    second.dan('What is on Friday?', 100);
+    second.handoff(3, 2_000);
+    second.toolCall(3);
+    await until(() => provider.runs.length === 3, 'the spoken turn after the reconnect');
+    expect(provider.runs[2]!.text).toBe('What is on Friday?');
+    // The typed answer is never written to the new session.
+    expect(service.received(service.sessionIds()[1]!).filter(frame => frame.type === 'session.thinking.append')).toEqual([]);
+  });
 
   it('takes nothing from before a reconnect, whose new session counts its timeline from zero', async () => {
     const call = await startTrialCall();
@@ -8515,7 +8632,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
     };
     const messages = ({ store }: Held) => store.messages.map(message => [message.role, message.text]);
-    const spoken = ({ service }: Held) => service.sessionIds().flatMap(id => service.received(id)).filter(frame => frame.type === 'session.commentary.append');
+    const spoken = ({ service }: Held) => service.sessionIds().flatMap(id => service.received(id)).filter(isVoiced);
 
     it.each([
       ['the call reconnected', 'The call connection changed before the stop was sent, so nothing was stopped.', reconnect],
@@ -9270,6 +9387,30 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d1')).toEqual({ status: 'words', text: 'Check my calendar.' });
     expect(words.read('d2')).toEqual({ status: 'words', text: 'And tomorrow? Please.' });
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
+  });
+
+  it('takes a delegation after a typed hand-off as the model reading that answer unless Dan has spoken since', () => {
+    const words = createLiveSpokenWords();
+    const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+    delegate('before', 500);
+    words.typedAnswerHandedOff('e1');
+    // Not yet acknowledged, and no input transcript at all on this session.
+    delegate('unacked', 900);
+    expect(words.onlyTypedAnswer('unacked')).toBe(true);
+    expect(words.onlyTypedAnswer('before')).toBe(false);
+    say('Book it.', 1_000);
+    words.typedAnswerHandedOff('e2');
+    words.observe({ type: 'session.thinking.appended', client_event_id: 'e2', start_ms: 3_000, end_ms: 3_100 });
+    // Said before the answer and delegated from before the append: it is his request.
+    delegate('early', 2_000);
+    expect(words.onlyTypedAnswer('early')).toBe(false);
+    delegate('reading', 4_000);
+    expect(words.onlyTypedAnswer('reading')).toBe(true);
+    say('And tell Mum.', 5_000);
+    delegate('spoken', 6_000);
+    expect(words.onlyTypedAnswer('spoken')).toBe(false);
+    expect(words.onlyTypedAnswer('unknown')).toBe(false);
   });
 
   describe('when Jarvis starts to speak inside Dan\'s sentence', () => {

@@ -2,17 +2,18 @@ import type { VoiceInputVisual } from '@jarvis/contracts';
 import type { VisualContext } from '../core/visual-context.js';
 import type { FrameShare } from '../vision/frame-store.js';
 import { mapVisionErrorReason, UNAVAILABLE_DESCRIPTION, type VoiceFrameCaptioner, type VoiceVisualReason } from './iphone-vision.js';
-import type { LiveLifecycleEvent, LiveShareSource, LiveTransport } from './live-webrtc.js';
+import { PROPOSED_RETAIN_ON, type LiveLifecycleEvent, type LiveShareSource, type LiveTransport } from './live-webrtc.js';
 
 /*
  * The picture a typed Send was made with, on a Live call. Only Live sees the video track, so the client uploads the view it shows
  * at Send to `POST /screen/frames` and names that handle in `input_text.visual`. It is captioned once, bound to the saved message,
  * and handed to the Jarvis turn as text, the Chat and Voice path. The backend takes nothing from the media track, keeps no image,
- * and never uses a frame for another message, share or call. Anything else is said as unavailable, never guessed.
+ * and never uses a frame for another message. Anything else is said as unavailable, never guessed.
  *
- * Each share generation has a server-made `shareId`, sent as `jarvis.live.share.bound` and named by the upload. Stop, switch,
- * revoke, reconnect and the end of the call abort it, so an upload, caption or description of an ended share is withdrawn up to the
- * handoff to the Jarvis turn.
+ * Each share generation has a server-made `shareId`, sent as `jarvis.live.share.bound` and named by the upload. Stop, switch and
+ * revoke abort it, so an upload, caption or description of an ended share is withdrawn up to the handoff to the Jarvis turn. A lost
+ * call also ends it, but a frame already uploaded stays until it expires for the identical press retried on the returning call,
+ * unless Dan stops that source or ends the call first.
  */
 
 const CAPTION_TIMEOUT_MS = 14_000;
@@ -37,6 +38,8 @@ export interface LiveTypedShareBound {
 
 export interface LiveTypedVisuals {
   lifecycle(event: LiveLifecycleEvent): void;
+  /** The grant ends. A lost call keeps its uploaded frames for the same press on the call that returns to it. */
+  close(lost: boolean): void;
   /** Captions the frame once for the saved message. Never rejects: an unusable frame or share is an explicit unavailable context. */
   resolve(turn: LiveTypedVisualTurn): Promise<VisualContext>;
   /** The last look, at the handoff: a description from `resolve` whose share ended since, or that is withheld, becomes unavailable. */
@@ -62,9 +65,25 @@ export function createLiveTypedVisuals(options: {
   const now = options.now ?? Date.now;
   const shares = new Map<LiveShareSource, FrameShare>();
   const confirmations = new WeakMap<VisualContext, (withheld?: boolean) => VisualContext>();
-  const end = (source: LiveShareSource) => {
-    shares.get(source)?.end();
+  // Aborted when Dan stops that source, so a picture kept from a lost call is withdrawn like a running share's.
+  const stops = new Map<LiveShareSource, AbortController>();
+  const stopOf = (source: LiveShareSource) => {
+    const controller = stops.get(source) ?? new AbortController();
+    stops.set(source, controller);
+    return controller.signal;
+  };
+  const end = (source: LiveShareSource, lost = false) => {
+    if (lost) shares.get(source)?.lose();
+    else shares.get(source)?.end();
     shares.delete(source);
+  };
+  const forget = (source?: LiveShareSource) => {
+    options.captioner.forgetLost?.({ ownerObjectId: options.ownerObjectId, sessionId: options.sessionId }, source);
+    for (const [stopped, controller] of [...stops]) {
+      if (source !== undefined && stopped !== source) continue;
+      controller.abort();
+      stops.delete(stopped);
+    }
   };
   options.signal.addEventListener('abort', () => { for (const source of [...shares.keys()]) end(source); }, { once: true });
 
@@ -72,11 +91,14 @@ export function createLiveTypedVisuals(options: {
     lifecycle(event) {
       // An epoch ends without a share event for what it was sharing.
       if (event.kind === 'ended') {
-        for (const [source, share] of [...shares]) if (share.epoch === event.epoch) end(source);
+        const lost = PROPOSED_RETAIN_ON.has(event.reason);
+        for (const [source, share] of [...shares]) if (share.epoch === event.epoch) end(source, lost);
+        if (event.reason === 'hangup' || event.reason === 'revoked' || event.reason === 'content') forget();
         return;
       }
       if (event.kind !== 'share') return;
       end(event.source);
+      if (event.state !== 'started') forget(event.source);
       if (event.state !== 'started' || options.signal.aborted) return;
       const { ownerObjectId, sessionId, grantId } = options;
       const share = options.captioner.openShare?.(
@@ -85,6 +107,11 @@ export function createLiveTypedVisuals(options: {
       shares.set(event.source, share);
       options.announce({ type: 'jarvis.live.share.bound', jarvisSessionId: sessionId, grantId,
         epoch: event.epoch, source: event.source, shareId: share.shareId });
+    },
+
+    close(lost) {
+      for (const source of [...shares.keys()]) end(source, lost);
+      if (!lost) forget();
     },
 
     confirm(context, withheld) {
@@ -99,12 +126,17 @@ export function createLiveTypedVisuals(options: {
         frameId: visual.frameId,
         turnId: visual.turnId,
       };
+      // Dan's retry of a Send the lost call never took still names the picture he saw, from a share that no longer runs.
+      const lostShareId = options.captioner.lostShare?.(visual.frameId, identity, visual.source);
+      const withdrawn = lostShareId === undefined ? share?.signal : stopOf(visual.source);
+      const shareId = lostShareId ?? share?.shareId;
       const running = () => {
         const view = options.snapshot();
-        return !options.signal.aborted && share !== undefined && !share.signal.aborted &&
-          share.grantId === grantId && share.epoch === epoch &&
+        return !options.signal.aborted && withdrawn !== undefined && !withdrawn.aborted &&
           view !== undefined && !view.revoked && view.epoch === epoch && view.grantId === grantId &&
-          (view.phase === 'live' || view.phase === 'degraded') && view.sharing.includes(visual.source);
+          (view.phase === 'live' || view.phase === 'degraded') &&
+          (lostShareId !== undefined ||
+            (share?.grantId === grantId && share.epoch === epoch && view.sharing.includes(visual.source)));
       };
       const record = async (context: VisualContext, reason: VoiceVisualReason) => {
         try {
@@ -126,7 +158,7 @@ export function createLiveTypedVisuals(options: {
         await record(context, reason);
         return context;
       };
-      if (!share || !running()) return unavailable('frame_unavailable');
+      if (withdrawn === undefined || shareId === undefined || !running()) return unavailable('frame_unavailable');
       const question = Array.from(text).slice(0, MAX_QUESTION_CHARACTERS).join('').trim();
       const timeout = AbortSignal.timeout(CAPTION_TIMEOUT_MS);
       let caption: { readonly description: string; readonly capturedAt: string; readonly captionMs: number };
@@ -136,11 +168,11 @@ export function createLiveTypedVisuals(options: {
           messageId,
           ...(question ? { question } : {}),
           capturedAt: new Date(visual.capturedAt),
-          shareId: share.shareId,
-          signal: AbortSignal.any([options.signal, share.signal, timeout]),
+          shareId,
+          signal: AbortSignal.any([options.signal, withdrawn, timeout]),
         });
       } catch (error) {
-        return unavailable(share.signal.aborted ? 'frame_unavailable' : timeout.aborted ? 'timeout' : mapVisionErrorReason(error));
+        return unavailable(withdrawn.aborted ? 'frame_unavailable' : timeout.aborted ? 'timeout' : mapVisionErrorReason(error));
       }
       // Stop, switch or revoke while the frame was being read, or while it was being recorded, withdraws it.
       if (!running()) return unavailable('frame_unavailable');

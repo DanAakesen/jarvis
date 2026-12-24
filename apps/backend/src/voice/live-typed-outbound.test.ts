@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createTypedClient, type TypedClient } from './live-typed-client.testkit.js';
 import { startFakeFoundry, until, fakeTrialSessionConfig, manualClock, type FakeFoundryService, type ManualClock, FAKE_API_KEY, FAKE_API_KEY_HEADER } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
-import { answeredFromTransport, createLiveTypedInput, type LiveTypedBinding, type LiveTypedInput, type LiveTypedOutcome, type LiveTypedStoredReply, type LiveTypedStoreResult } from './live-typed-input.js';
+import { answeredFromTransport, createLiveTypedInput, liveTypedReplyAloud, type LiveTypedBinding, type LiveTypedInput, type LiveTypedOutcome, type LiveTypedStoredReply, type LiveTypedStoreResult } from './live-typed-input.js';
 import { createLiveTransport, PROPOSED_LIVE_BOUNDS, type LiveTransport } from './live-webrtc.js';
 import { voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
 
@@ -23,6 +23,10 @@ const UNAVAILABLE = 'jarvis.voice.reply.unavailable';
 const ID = (n: number) => `5b0e7a11-3c2d-4f10-9a01-6d2c8b1e${String(n).padStart(4, '0')}`;
 const sdp = (kinds: readonly string[]) => `${['v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', ...kinds.map(kind => (kind === 'application' ? 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel' : `m=${kind} 9 UDP/TLS/RTP/SAVPF 111`))].join('\r\n')}\r\n`;
 const input = (n: number, text: string): Frame => ({ type: TYPED, clientMessageId: ID(n), text });
+// The one frame a typed message's stored answer becomes: quiet-channel context for the whole session, asking the model to say it.
+const typedAppend = (text: string, answer: string, eventId = 'say-1'): Frame => ({
+  type: 'session.thinking.append', event_id: eventId, delegation_id: null, content: liveTypedReplyAloud(text, answer),
+});
 const clone = (frame: Frame): Frame => JSON.parse(JSON.stringify(frame)) as Frame;
 // A short real window for a frame that should NOT arrive: only a real socket makes this necessary.
 const quiet = () => new Promise<void>(resolve => setTimeout(resolve, 25));
@@ -247,7 +251,7 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
 }
 
 describe('typed handoff wired to the real broker (offline, loopback)', () => {
-  it('saves, receipts, asks the existing Jarvis turn once, stores the answer, then writes it to the same session as commentary, and nothing says it was spoken', async () => {
+  it('saves, receipts, asks the existing Jarvis turn once, stores the answer, then writes it to the same session as one reply-aloud append, and nothing says it was spoken', async () => {
     const rig = await createRig();
     await rig.connect();
     expect(rig.hostFrames[0]).toEqual({ frame: { type: READY, maxChars: 4000, interruptResponse: false }, binding: BINDING(1) });
@@ -266,12 +270,15 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     expect(rig.stored).toEqual([{
       answerKey: 'typed-answer:message-1', clientMessageId: ID(1), messageId: 'message-1', text: 'Red it is.', jarvisSessionId: 'js-1', epoch: 1, grantId: 'grant-1',
     }]);
-    expect(rig.appended()).toEqual([{ type: 'session.commentary.append', event_id: 'say-1', delegation_id: null, content: 'Red it is.' }]);
-    // Never a user turn, a response request or quiet context: a second inference or an item Live does not document would show here.
-    expect(rig.fromFoundry().slice(before).map(frame => frame.type)).toEqual(['session.commentary.append']);
+    expect(rig.appended()).toEqual([{
+      type: 'session.thinking.append', event_id: 'say-1', delegation_id: null,
+      content: 'The caller typed "Only the red one.". Jarvis answered "Red it is.". Say that answer aloud now.',
+    }]);
+    // Never a user turn, a response request or commentary: a second inference or a second spoken path would show here.
+    expect(rig.fromFoundry().slice(before).map(frame => frame.type)).toEqual(['session.thinking.append']);
     expect(rig.host.snapshot().turns[0]).toMatchObject({ state: 'saved', reply: 'stored', replyMessageId: 'reply-1', handoff: 'sent', speech: 'unknown', noReplyFrame: 'none' });
 
-    rig.service.emit(rig.sid(), { type: 'session.commentary.appended', client_event_id: 'say-1' });
+    rig.service.emit(rig.sid(), { type: 'session.thinking.appended', client_event_id: 'say-1' });
     await until(() => rig.host.snapshot().turns[0]?.handoff === 'acknowledged', 'the acknowledgement');
     expect(rig.host.snapshot().turns[0]).toMatchObject({ reply: 'stored', handoff: 'acknowledged', speech: 'unknown' });
   });
@@ -300,8 +307,8 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
 
     rig.finish('typed_message-1', 'Red it is.');
     await until(() => rig.appended().length === 1, 'the answer');
-    expect(rig.appended()).toEqual([{ type: 'session.commentary.append', event_id: 'say-1', delegation_id: null, content: 'Red it is.' }]);
-    expect(rig.fromFoundry().some(frame => frame.type === 'session.thinking.append')).toBe(false);
+    expect(rig.appended()).toEqual([typedAppend('Only the red one.', 'Red it is.')]);
+    expect(rig.fromFoundry().some(frame => frame.type === 'session.commentary.append')).toBe(false);
   });
 
   it('a Stop of all work is applied in the same call even while a slow lookup holds the lane: it never waits for the lookup, and stops the typed turn queued behind it before it starts', async () => {
@@ -338,13 +345,13 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     expect(rig.appended()).toEqual([]);
   });
 
-  it('a refusal of the commentary is shown and never retried, and the stored answer stays in the conversation', async () => {
+  it('a refusal of the append is shown and never retried, and the stored answer stays in the conversation', async () => {
     const rig = await createRig();
     await rig.connect();
     rig.host.receive(input(1, 'Is it open?'));
     await until(() => rig.typedStarted(1), 'the typed turn');
     rig.finish('typed_message-1', 'Yes, until nine.');
-    await until(() => rig.appended().length === 1, 'the commentary');
+    await until(() => rig.appended().length === 1, 'the append');
     rig.service.emit(rig.sid(), { type: 'error', error: { client_event_id: 'say-1', code: 'invalid_request' } });
     await until(() => rig.host.snapshot().turns[0]?.handoff === 'refused', 'the refusal');
     await quiet();
@@ -363,7 +370,7 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     ]);
   });
 
-  it('Dan\'s typed answer reaches Live as one null-delegation commentary, and a model that stays silent after Foundry accepted it is recorded as such', async () => {
+  it('Dan\'s typed answer reaches Live as one null-delegation reply-aloud append, and a model that stays silent after Foundry accepted it is recorded as such', async () => {
     const rig = await createRig();
     await rig.connect();
     // The model has spoken once on this call, so its speech does reach the sideband.
@@ -372,9 +379,9 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     await until(() => rig.typedStarted(1), 'the typed turn');
     rig.finish('typed_message-1', 'Red it is.');
     await until(() => rig.appended().length === 1, 'the answer');
-    // Exactly the frame Dan's real call sent: session-level context with no delegation, and nothing that asks Live for a response.
-    expect(rig.appended()).toEqual([{ type: 'session.commentary.append', event_id: 'say-1', delegation_id: null, content: 'Red it is.' }]);
-    rig.service.emit(rig.sid(), { type: 'session.commentary.appended', client_event_id: 'say-1' });
+    // Session-level context with no delegation, and nothing that asks Live for a response.
+    expect(rig.appended()).toEqual([typedAppend('Only the red one.', 'Red it is.')]);
+    rig.service.emit(rig.sid(), { type: 'session.thinking.appended', client_event_id: 'say-1' });
     await until(() => rig.host.snapshot().turns[0]?.handoff === 'acknowledged', 'the acknowledgement');
     expect(rig.host.snapshot().turns[0]).toMatchObject({ handoff: 'acknowledged', speech: 'unknown' });
 
@@ -390,7 +397,7 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     ]);
     // One Jarvis turn, one append, no response or item request of the host's own: nothing ran twice.
     expect(rig.started.filter(entry => entry.typed)).toHaveLength(1);
-    expect(rig.fromFoundry().filter(frame => frame.type === 'response.create' || frame.type === 'response.item.create' || frame.type === 'session.thinking.append')).toEqual([]);
+    expect(rig.fromFoundry().filter(frame => frame.type === 'response.create' || frame.type === 'response.item.create' || frame.type === 'session.commentary.append')).toEqual([]);
     expect(rig.stored).toHaveLength(1);
   });
 
@@ -403,7 +410,7 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     await until(() => rig.appended().length === 1, 'the answer');
     // Speech that arrived before the acknowledgement is not this append's.
     rig.service.emit(rig.sid(), transcript('model', 'Earlier words.'));
-    rig.service.emit(rig.sid(), { type: 'session.commentary.appended', client_event_id: 'say-1' });
+    rig.service.emit(rig.sid(), { type: 'session.thinking.appended', client_event_id: 'say-1' });
     await until(() => rig.host.snapshot().turns[0]?.handoff === 'acknowledged', 'the acknowledgement');
     expect(rig.host.snapshot().turns[0]).toMatchObject({ speech: 'unknown' });
 
@@ -424,7 +431,7 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     await until(() => rig.typedStarted(1), 'the typed turn');
     rig.finish('typed_message-1', 'Yes, until nine.');
     await until(() => rig.appended().length === 1, 'the answer');
-    rig.service.emit(rig.sid(), { type: 'session.commentary.appended', client_event_id: 'say-1' });
+    rig.service.emit(rig.sid(), { type: 'session.thinking.appended', client_event_id: 'say-1' });
     await until(() => rig.host.snapshot().turns[0]?.handoff === 'acknowledged', 'the acknowledgement');
 
     expect(rig.hangup()).toMatchObject({ status: 'applied' });
@@ -611,7 +618,7 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     expect(rig.toClient.filter(frame => frame.type === RECEIPT).map(frame => frame.messageId)).toEqual(['message-1', 'message-1', 'message-1']);
 
     rig.finish('typed_message-1', 'Done.');
-    await until(() => rig.appended().length === 1, 'the commentary');
+    await until(() => rig.appended().length === 1, 'the append');
     // A duplicate after the answer is acknowledged again and starts, stores and speaks nothing.
     rig.host.receive(input(1, 'Only the red one.'));
     await quiet();
@@ -795,7 +802,7 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     await until(() => rig.appended(id).length === 1, 'the queued answer');
     expect(rig.host.snapshot().turns[0]).toMatchObject({ handoff: 'sent', speech: 'unknown' });
     await quiet();
-    expect(rig.appended(id)).toEqual([{ type: 'session.commentary.append', event_id: 'say-1', delegation_id: null, content: 'Yes, until nine.' }]);
+    expect(rig.appended(id)).toEqual([typedAppend('Is it open?', 'Yes, until nine.')]);
     expect(rig.stored).toHaveLength(1);
   });
 

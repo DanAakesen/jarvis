@@ -500,10 +500,15 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
+    typedAnswerHandedOff: (epoch, eventId) => { wordsIn(epoch).typedAnswerHandedOff(eventId); },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;
       const turnId = liveTurnId(call.epoch, delegationId);
       turnEpochs.set(turnId, call.epoch);
+      if (wordsIn(call.epoch).onlyTypedAnswer(delegationId)) {
+        app.log.info({ outcome: 'refused', epoch: call.epoch }, 'voice.live_entry.typed_delegation');
+        return { kind: 'typed_answer' };
+      }
       const stored = spoken.get(turnId);
       let words: SpokenRequest;
       if (stored) words = await stored;
