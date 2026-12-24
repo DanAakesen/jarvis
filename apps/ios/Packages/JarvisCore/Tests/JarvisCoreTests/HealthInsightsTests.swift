@@ -135,6 +135,37 @@ final class HealthInsightsTests: XCTestCase {
         )
     }
 
+    func testAGenericStrengthLabelNeedsTraditionalStrengthEvidence() {
+        let unknown = JarvisHealthLocalization.string(.workoutUnverifiedStrength, language: .en)
+        for label in ["gym", "strength", "Strength_Training", "strenght_training", "weight_training",
+                      "weightlifting", "gym_workout", "Gym Session"] {
+            for identifier in [nil, "", "gym", "9999"] as [String?] {
+                XCTAssertEqual(JarvisHealthLogic.workoutKind(label, activityIdentifier: identifier), .other, label)
+                XCTAssertTrue(JarvisHealthLogic.isUnverifiedStrength(label, activityIdentifier: identifier), label)
+            }
+            for identifier in ["traditional_strength_training", "Traditional Strength Training", "50",
+                               "HKWorkoutActivityType(rawValue: 50)"] {
+                XCTAssertEqual(JarvisHealthLogic.workoutKind(label, activityIdentifier: identifier), .gym, label)
+                XCTAssertFalse(JarvisHealthLogic.isUnverifiedStrength(label, activityIdentifier: identifier), label)
+            }
+            // Another known Apple activity settles it: not a gym session, a run or an open question.
+            for identifier in ["20", "functional_strength_training", "walking", "37"] {
+                XCTAssertEqual(JarvisHealthLogic.workoutKind(label, activityIdentifier: identifier), .other, label)
+                XCTAssertFalse(JarvisHealthLogic.isUnverifiedStrength(label, activityIdentifier: identifier), label)
+            }
+        }
+        XCTAssertTrue(JarvisHealthLogic.isUnverifiedStrength("other", activityIdentifier: "weightlifting"))
+        for type in ["walking", "other", "running", "functional_strength_training", "traditional_strength_training", ""] {
+            XCTAssertFalse(JarvisHealthLogic.isUnverifiedStrength(type), type)
+        }
+        // A title is a guess, so it neither counts a synced row nor changes what is unknown about it.
+        let titled: [String: JSONValue] = [
+            "workout_type": .string("other"), "title": .string("Traditional Strength Training"),
+        ]
+        XCTAssertEqual(JarvisHealthLogic.workoutKind(row: titled), .other)
+        XCTAssertEqual(WatchTraining.name(["workout_type": .string("gym"), "healthkit_id": .string("hk")]), unknown)
+    }
+
     func testLiftRecordsMarkGainOverEarlierBestAndStrengthComparesNinetyDaysBack() throws {
         func lift(_ id: String, _ day: String, _ kg: Double, _ reps: Int) -> JarvisLiftEntry {
             JarvisLiftEntry(id: id, exercise: "Bench press", day: day, weightKg: kg, reps: reps, sets: 3)

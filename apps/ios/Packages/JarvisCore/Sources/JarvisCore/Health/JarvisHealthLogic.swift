@@ -138,14 +138,43 @@ public enum JarvisHealthLogic {
     private static let manualGymDestinationPattern =
         #"(?:^|[^\p{L}\p{N}])(?:to|from|til|fra)\s+(?:the\s+)?gym(?:$|[^\p{L}\p{N}])"#
 
+    /// Labels that name no Apple activity, so alone they cannot prove Traditional Strength Training.
+    static let genericStrengthLabels: Set<String> = [
+        "gym", "gymworkout", "gymsession", "strength", "strengthtraining", "weighttraining", "weightlifting"
+    ]
+
     public static func workoutKind(_ value: String?, activityIdentifier: String? = nil) -> WorkoutKind {
         let normalized = normalizedWorkoutType(value)
         let direct = directWorkoutKind(normalized)
         if direct.isCountedWorkout { return direct }
-        if fallbackAppleWorkoutTypes.contains(normalized), let activityIdentifier {
-            return directWorkoutKind(normalizedWorkoutType(activityIdentifier))
+        guard let activityIdentifier else { return .other }
+        let fallback = directWorkoutKind(normalizedWorkoutType(activityIdentifier))
+        if fallbackAppleWorkoutTypes.contains(normalized) { return fallback }
+        // Beside a generic label only the source's own Traditional Strength Training identity counts.
+        return genericStrengthLabels.contains(normalized) && fallback == .gym ? .gym : .other
+    }
+
+    /// A workout known only by a generic strength label. Its Apple type is unknown, so it is not counted.
+    public static func isUnverifiedStrength(_ value: String?, activityIdentifier: String? = nil) -> Bool {
+        guard !isCountedWorkout(value, activityIdentifier: activityIdentifier) else { return false }
+        let type = normalizedWorkoutType(value)
+        let identifier = normalizedWorkoutType(activityIdentifier)
+        // An identifier that names an Apple activity settles what the workout was.
+        if !genericStrengthLabels.contains(identifier),
+           JarvisHealthLocalization.workoutName(activityIdentifier, language: .en)
+            != JarvisHealthLocalization.string(.workout, language: .en) {
+            return false
         }
-        return .other
+        return genericStrengthLabels.contains(type)
+            || (fallbackAppleWorkoutTypes.contains(type) && genericStrengthLabels.contains(identifier))
+    }
+
+    public static func isUnverifiedStrength(row: [String: JSONValue]) -> Bool {
+        func text(_ key: String) -> String? {
+            guard case .string(let string)? = row[key] else { return nil }
+            return string
+        }
+        return isUnverifiedStrength(text("workout_type"), activityIdentifier: text("activity_identifier"))
     }
 
     private static func directWorkoutKind(_ normalized: String) -> WorkoutKind {

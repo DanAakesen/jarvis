@@ -145,6 +145,9 @@ enum JarvisHealthSeries {
                 return type.title(language: language)
             }
         }
+        if JarvisHealthLogic.isUnverifiedStrength(row: row) {
+            return JarvisHealthLocalization.string(.workoutUnverifiedStrength, language: language)
+        }
         let localized = JarvisHealthLocalization.workoutName(raw, language: language)
         if localized != JarvisHealthLocalization.string(.workout, language: language) { return localized }
         if kind.isCountedWorkout, let identifier = row["activity_identifier"]?.stringValue {

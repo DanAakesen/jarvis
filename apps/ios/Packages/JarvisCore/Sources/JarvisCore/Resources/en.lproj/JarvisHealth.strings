@@ -90,6 +90,7 @@
 "health.workoutType.legsCore" = "Legs + core";
 "health.workoutType.cardio" = "Cardio";
 "health.workoutType.other" = "Other";
+"health.workoutType.unverifiedStrength" = "Gym · type unknown";
 "health.deepSleep" = "Deep";
 "health.remSleep" = "REM";
 "health.lightSleep" = "Light";

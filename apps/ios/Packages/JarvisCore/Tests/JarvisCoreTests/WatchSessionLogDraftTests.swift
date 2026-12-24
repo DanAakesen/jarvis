@@ -44,7 +44,7 @@ final class WatchSessionLogDraftTests: XCTestCase {
     func testMinutesFromAnEarlierVersionAreKeptOnlyForAPendingRetry() async throws {
         func restore(_ phase: String) throws -> WatchSessionLogDraft {
             try WatchSessionLogDraft.restore(from: JSONSerialization.data(withJSONObject: [
-                "idempotencyKey": UUID().uuidString, "muscleGroups": ["back"], "durationMinutes": 45,
+                "idempotencyKey": UUID().uuidString, "muscleGroups": ["Back"], "durationMinutes": 45,
                 "startedAt": firstSave.timeIntervalSinceReferenceDate, "phase": phase,
             ] as [String: Any]))
         }

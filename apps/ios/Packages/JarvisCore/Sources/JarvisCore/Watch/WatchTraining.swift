@@ -150,7 +150,15 @@ public struct WatchTraining: Sendable {
                 rows.append(row)
                 continue
             }
-            guard log(row) != nil else { continue }
+            guard log(row) != nil else {
+                // A later source that knows the Apple activity replaces a kept generic label.
+                if JarvisHealthLogic.isUnverifiedStrength(row: rows[index]),
+                   !JarvisHealthLogic.isUnverifiedStrength(row: row) {
+                    rows[index]["workout_type"] = row["workout_type"]
+                    rows[index]["activity_identifier"] = row["activity_identifier"]
+                }
+                continue
+            }
             let apple = rows[index]
             var joined = apple.merging(row) { _, new in new }
             joined["healthkit_id"] = apple["healthkit_id"]
@@ -197,6 +205,9 @@ public struct WatchTraining: Sendable {
         if text(row, "healthkit_id") == nil {
             if let title = text(row, "title") { return title }
             if !joined.isEmpty { return joined }
+        }
+        if JarvisHealthLogic.isUnverifiedStrength(row: row) {
+            return JarvisHealthLocalization.string(.workoutUnverifiedStrength, language: .en)
         }
         return JarvisHealthLocalization.workoutName(text(row, "workout_type"), language: .en)
     }

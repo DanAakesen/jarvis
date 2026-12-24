@@ -99,6 +99,30 @@ final class WatchTrainingTests: XCTestCase {
         XCTAssertNil(rows.last?["muscle_groups"])
     }
 
+    func testALateAppleHealthReadingReplacesAKeptGenericStrengthRow() async throws {
+        let generic = apple("hk-gym", "gym", hoursAgo: 8)
+        let muscles = log("m1", hoursAgo: 1)
+        let before = try await reading(saved: [muscles], synced: Store(items: [generic]))
+        XCTAssertEqual(counts(before.entries), [0, 0])
+        let kept = WatchTraining.rows(before.entries)
+        XCTAssertEqual(kept.map { $0["id"] }, [.string("m1"), .string("hk-gym")])
+
+        let strength = apple("hk-gym", "traditional_strength_training", hoursAgo: 8)
+        let late = try await reading(saved: [muscles], device: Store(items: [strength]),
+                                     synced: JarvisUnavailableGymLogStore())
+        let shown = WatchTraining.keeping(kept, adding: WatchTraining.rows(late.entries), since: ago(168))
+        XCTAssertEqual(shown.map { $0["id"] }, [.string("hk-gym")])
+        XCTAssertEqual(shown.first?["workout_type"], .string("traditional_strength_training"))
+        XCTAssertNotNil(shown.first?["muscle_groups"])
+
+        // Once confirmed, the generic label does not take the workout back, and it counts once.
+        let both = try await read(saved: [muscles], device: [strength], synced: [generic])
+        XCTAssertEqual(counts(both), [1, 0])
+        let stale = try await reading(saved: [muscles], device: JarvisUnavailableGymLogStore(),
+                                      synced: Store(items: [generic]))
+        XCTAssertEqual(WatchTraining.keeping(shown, adding: WatchTraining.rows(stale.entries), since: ago(168)), shown)
+    }
+
     func testTheDayIsCopenhagensAcrossMidnight() async throws {
         // Log at 00:30 on 15 January, workout at 23:30 on 14 January: an hour apart but not the same day.
         let apart = try await read(saved: [log("m1", hoursAgo: 8.5)],

@@ -728,6 +728,11 @@ struct JarvisHealthArea: View {
             }
             if let index = matchedIndex {
                 if let id = entry.healthKitID { data.workouts.items[index]["healthkit_id"] = .string(id) }
+                // The device knows the Apple activity behind a saved row that only carries a generic label.
+                if let activity = entry.healthActivity,
+                   JarvisHealthLogic.isUnverifiedStrength(row: data.workouts.items[index]) {
+                    data.workouts.items[index]["workout_type"] = .string(activity)
+                }
                 if data.workouts.items[index]["duration_seconds"]?.numberValue == nil, entry.durationMinutes > 0 {
                     data.workouts.items[index]["duration_seconds"] = .number(entry.durationMinutes * 60)
                 }
