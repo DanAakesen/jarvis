@@ -27,6 +27,7 @@ const shortcutHints: Record<string, readonly string[]> = {
   code: ['Ctrl+P opens Quick Open', 'Ctrl+Shift+P opens the command palette'],
   spotify: ['Ctrl+L focuses Spotify search'],
   chrome: ['Ctrl+L focuses the address and search bar', 'Ctrl+F finds text on the page'],
+  notepad: ['Ctrl+T opens a new blank tab'],
 };
 
 export function commonShortcutsFor(application: string): readonly string[] {

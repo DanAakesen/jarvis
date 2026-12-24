@@ -19,6 +19,7 @@ import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { createDecisionResolver, microsoftDecisionDeployment } from './decision-provider.js';
 import { coreModule } from './index.js';
+import { keySequencesFor } from './keyboard-actions.js';
 import { createJevReflexClassifier, pcAppTerminal, startWindowsVoiceFastPath, type ReflexClassifier } from './reflex.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
 import type { RegisteredTool } from './tool-registry.js';
@@ -1429,7 +1430,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       const tools = createPcModule({
         pcActPlanner: options.pcActPlanner ?? { decide: async () => null },
       }).tools.map((tool) => ({ ...tool, moduleId: 'pc' }));
-      const h = createHarness({ ...options, extraTools: tools });
+      const h = createHarness({ ...options, extraTools: [...tools, ...(options.extraTools ?? [])] });
       const pc = new FakePc(h.app.workspaceCommands.desktopPc, { owner: h.owner, client: options.pcClient ?? h.lease });
       pc.attach();
       h.publishV2Snapshot();
@@ -2349,6 +2350,101 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(decisions).toHaveLength(1);
       expect(launches(h)).toBe(1);
     });
+
+    it.each([
+      ['Chat', 'Open Notepad and write my calendar for next week in a new blank tab',
+        'Mon 09:00 Standup; Wed 13:00 Dentist'],
+      ['Chat', 'Åbn Notepad og skriv mine opgaver fra vaulten i en ny tom fane',
+        'Ring til tandlægen; Skriv rapporten'],
+      ['Live Voice', 'Åbn Notepad og skriv min kalender for næste uge i en ny tom fane',
+        'Man 09:00 Standup; Ons 13:00 Tandlæge'],
+      ['Live Voice', 'Open Notepad and write my vault tasks in a new blank tab', 'Call the dentist; Finish the report'],
+    ] as const)(
+      'opens Notepad at once in %s for "%s", reads meanwhile, and writes once when both are ready',
+      async (channel, message, content) => {
+        const goal = `In Notepad, open a new blank tab with Ctrl+T, then type "${content}" into the text editor`;
+        const ctrlT = keySequencesFor('notepad', goal).findIndex((keys) => keys.join() === 'Ctrl+T');
+        let finishRead = () => {};
+        const read = new Promise<void>((resolve) => { finishRead = resolve; });
+        let reading = false;
+        const readTool: RegisteredTool = {
+          name: 'dan_read', moduleId: 'test-extra', description: 'Stands in for the calendar or Vault task read',
+          inputSchema: { type: 'object' },
+          execute: async () => { reading = true; await read; return { content }; },
+        };
+        const notes: unknown[] = [];
+        const written: unknown[] = [];
+        const work = async (call: (name: string, payload: Record<string, unknown>) => Promise<unknown>) => {
+          await call('dan_read', {});
+          written.push(await call('pc_act', { goal }));
+        };
+        const h = pcHarness({
+          extraTools: [readTool],
+          onDecision: alsoOpens('Notepad'),
+          pcActPlanner: scriptedPcAct([
+            { operation: 'keys', key_sequence: `keys_${ctrlT}` },
+            { operation: 'type_focused', text_value: 'value_0' },
+            { operation: 'done' },
+          ]),
+          async *piStream(input, { callTool }) {
+            notes.push(input.fastPathNote);
+            await work(async (name, payload) => (await callTool(name, payload)).body);
+            yield 'Written.';
+          },
+        });
+        const release = heldReceipts(h);
+        // Production stores the spoken message before PI runs; pc_act verifies it.
+        if (channel === 'Live Voice') {
+          h.messages.push({ id: '4711', sessionId: '101', role: 'dan', text: message, model: null, at: new Date() });
+        }
+
+        const turn = channel === 'Chat'
+          ? h.sendChat(message)
+          : handOffToPi(createVoiceToolExecutor({
+            ...liveHost(h, []),
+            piTurns: createPiVoiceTurns({
+              agent: {
+                async *stream(input) {
+                  notes.push(input.fastPathNote);
+                  await work(async (name, payload) => (await h.app.inject({
+                    method: 'POST', url: `/tools/${name}`, payload,
+                    headers: {
+                      authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                      'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711',
+                    },
+                  })).json());
+                  yield 'Written.';
+                },
+              },
+              signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+            }),
+          })).execute({
+            request: {
+              tool: VOICE_TOOL_ASK_JARVIS, callId: 'call-1', turnId: 'turn-1', text: message,
+              messageId: '4711', sessionId: '101', carPlay: false, typed: false,
+              windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+            },
+            signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+          });
+
+        // The launch is sent and the read is running, although neither has answered.
+        await vi.waitFor(() => expect(reading).toBe(true), { timeout: 10_000 });
+        expect(h.pc.commands).toEqual([{ command: 'open_app', arguments: { app: 'Notepad' } }]);
+        expect(notes).toEqual([expect.stringContaining('Opening Notepad for this message now.')]);
+        finishRead();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(h.pc.commands).toHaveLength(1);
+        expect(h.pc.typed).toEqual([]);
+        release();
+        await turn;
+
+        expect(written).toMatchObject([{ outcome: 'ok' }]);
+        expect(h.pc.typed).toEqual([content]);
+        const inputs = h.pc.commands.filter(({ command }) => command === 'uia_act').map(({ arguments: args }) => args);
+        expect(inputs).toMatchObject([{ action: 'keys', keys: ['Ctrl+T'] }, { action: 'type_focused', text: content }]);
+        expect(launches(h)).toBe(1);
+      },
+    );
 
     it('leaves an app Decision cannot name to PI, which can still open it on the same computer', async () => {
       let receipt: Record<string, unknown> | undefined;
