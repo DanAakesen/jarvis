@@ -70,6 +70,12 @@ describe('the background priority call', () => {
     expect(scorer.consecutiveFailures()).toBe(0);
   });
 
+  it('records another model\'s answer under its own name, unpriced', async () => {
+    await expect(setup(async () => reply(ranking, { model: 'gpt-6-luna' })).score()).resolves.toMatchObject({
+      failure: 'invalid', usage: { model: 'gpt-6-luna', pricingUnverified: true, inputTokens: 900, outputTokens: 60 },
+    });
+  });
+
   it('charges a request that may have been billed, and not one that never left or was rejected', async () => {
     const unsent = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
     await expect(setup(async () => { throw unsent; }).score()).resolves.toEqual({ scores: [], failure: 'unavailable' });

@@ -1,6 +1,6 @@
 import type { FoundryModelUsage } from '../core/usage.js';
 import {
-  budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost,
+  budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateUsageCost,
 } from '../proactive/budget.js';
 import type { FindingsStoredContext } from '../proactive/types.js';
 import type { ProactiveStore } from '../proactive/store.js';
@@ -135,7 +135,7 @@ export function createInboxNudgeHook(options: {
         let input = 0;
         let output = 0;
         for (const usage of used) {
-          const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
+          const cost = estimateUsageCost(usage);
           dkk += cost.estimatedDkk; input += usage.inputTokens; output += usage.outputTokens;
           try {
             await options.store.spend.record({

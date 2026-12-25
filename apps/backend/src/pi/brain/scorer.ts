@@ -1,3 +1,4 @@
+import { servedModelName } from '../../core/usage-pricing.js';
 import { FOUNDRY_AGENT_SCOPE } from '../../core/chat-agent.js';
 import { readFoundryObject } from '../../core/managed-target-reader.js';
 import {
@@ -94,7 +95,11 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         const reply = await readFoundryObject(response, signal).catch(() => { throw new InvalidModelOutput(); });
         const output: readonly unknown[] = Array.isArray(reply.output) ? reply.output : [];
         record(responseUsage(reply.usage) ?? estimate(JSON.stringify(output).length));
-        if (reply.status !== 'completed' || !servedSelectedModel(chosen, reply.model) || refused(output)) throw new InvalidModelOutput();
+        const served = servedSelectedModel(chosen, reply.model);
+        if (!served && (typeof reply.model === 'string' || reply.status === 'completed')) {
+          usage = { ...usage!, model: servedModelName(reply.model, chosen.model), pricingUnverified: true };
+        }
+        if (reply.status !== 'completed' || !served || refused(output)) throw new InvalidModelOutput();
         let decoded: unknown;
         try { decoded = JSON.parse(finalText(output)); } catch { throw new InvalidModelOutput(); }
         return { scores: parseScorerOutput(decoded), usage: usage! };

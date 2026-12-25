@@ -59,8 +59,11 @@ export type PiEvent =
   | { readonly kind: 'round_start'; readonly round: number; readonly answered: number }
   /** Calls already answered by the harness. PI normally has its built-ins disabled. */
   | { readonly kind: 'round_calls'; readonly native: number }
-  /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
-  | { readonly kind: 'round_done'; readonly usage: PiUsage; readonly servedModel?: string }
+  /**
+   * One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these.
+   * `otherModel` names a model other than the selected one that served it, so its tokens are not priced as that one's.
+   */
+  | { readonly kind: 'round_done'; readonly usage: PiUsage; readonly servedModel?: string; readonly otherModel?: string }
   | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number; readonly final?: PiFinal; readonly servedModel?: string };
 
 /**
@@ -2175,6 +2178,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     };
     let grant: PiTurnGrant | undefined;
     let usage: PiUsage | undefined;
+    // A round another model answered is recorded under that model, apart from PI's own.
+    let matchedUsage: PiUsage | undefined;
+    let otherModel: { readonly name: string; readonly usage: PiUsage } | undefined;
     let rounds: number | undefined;
     let firstTextMs: number | null = null;
     let outcome: PiTurnRecord['outcome'];
@@ -2253,7 +2259,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           firstTextMs ??= Math.round(performance.now() - started);
           text += event.text;
         } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
-        else if (event.kind === 'round_done' && event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
+        else if (event.kind === 'round_done') {
+          if (event.otherModel) otherModel = { name: event.otherModel, usage: event.usage };
+          else matchedUsage = addResponseUsage(matchedUsage, event.usage);
+          if (event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
+        }
       }
       trace.stage = 'complete';
       outcome = 'ok';
@@ -2281,7 +2291,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
     const billed = usage ?? spend.estimate();
     const estimated = billed !== undefined && (usage === undefined || billed.estimatedInput === true);
-    const verifiedCost = billed ? verifiedPiCostDkk(billed, turnSelection.underlyingModel) : 0;
+    const verifiedCost = billed ? (otherModel ? null : verifiedPiCostDkk(billed, turnSelection.underlyingModel)) : 0;
     const costVerified = verifiedCost !== null;
     const costDkk = verifiedCost ?? 0;
     if (assessment && grant && outcome === 'ok') {
@@ -2311,7 +2321,14 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             : grant.actions.count > 0 ? 'action' : 'silence'
           : 'failed',
       } : {}),
-    }, billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel ?? null, costVerified);
+    }, otherModel ? matchedUsage : billed, `pi:brain:${input.runId}`, turnSelection.underlyingModel ?? null,
+    otherModel ? matchedUsage !== undefined && verifiedPiCostDkk(matchedUsage, turnSelection.underlyingModel) !== null : costVerified);
+    if (!rehearsal && otherModel) {
+      await options.recordUsage?.({
+        model: otherModel.name, inputTokens: otherModel.usage.inputTokens, outputTokens: otherModel.usage.outputTokens,
+        eventId: `pi:brain:${input.runId}:other-model`, pricingUnverified: true,
+      }).catch(() => log('pi.usage_record_failed', { kind: 'brain' }));
+    }
     const fields = {
       configuredModel: turnSelection.model, configuredEffort: turnSelection.effort, ...(servedModel ? { servedModel } : {}),
       stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,

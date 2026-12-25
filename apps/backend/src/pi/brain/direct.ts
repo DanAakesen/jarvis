@@ -1,6 +1,6 @@
 import { FOUNDRY_AGENT_SCOPE } from '../../core/chat-agent.js';
 import { readFoundryObject } from '../../core/managed-target-reader.js';
-import { inputCache } from '../../core/usage-pricing.js';
+import { inputCache, servedModelName } from '../../core/usage-pricing.js';
 import { normalizeFoundryProjectEndpoint } from '../../voice/realtime-protocol.js';
 import { PI_MCP_SERVER_LABEL } from '../definition.js';
 import { PiGatewayError } from '../errors.js';
@@ -254,15 +254,18 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
         const output: readonly unknown[] = Array.isArray(reply.output) ? reply.output : [];
         const usage = responseUsage(reply.usage) ?? estimatedUsage(body.length, JSON.stringify(output).length);
         total = addResponseUsage(total, usage);
+        const served = servedSelectedModel(selection, reply.model);
+        // Another model's tokens are never counted as PI's. Only an unfinished reply may leave its model out.
+        const other = !served && (typeof reply.model === 'string' || reply.status === 'completed')
+          ? { otherModel: servedModelName(reply.model, selection.model) } : {};
         if (reply.status !== 'completed') {
-          yield { kind: 'round_done', usage };
+          yield { kind: 'round_done', usage, ...other };
           throw unfinished(reply);
         }
         // Before any call is announced or run: an answer from another model, or one that refuses, changes nothing.
-        const rejected = !servedSelectedModel(selection, reply.model) ? 'served_model_mismatch'
-          : refused(output) ? 'refused' : undefined;
+        const rejected = !served ? 'served_model_mismatch' : refused(output) ? 'refused' : undefined;
         if (rejected) {
-          yield { kind: 'round_done', usage, ...(typeof reply.model === 'string' ? { servedModel: reply.model } : {}) };
+          yield { kind: 'round_done', usage, ...other, ...(typeof reply.model === 'string' ? { servedModel: reply.model } : {}) };
           throw new PiGatewayError('pi_failed', 'cut_off', { detail: rejected });
         }
         const calls = output.filter((item): item is Record<string, unknown> => isRecord(item) && item.type === 'function_call');

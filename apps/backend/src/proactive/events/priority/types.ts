@@ -89,6 +89,8 @@ export interface ScorerUsage {
   readonly model: string;
   readonly inputTokens: number;
   readonly outputTokens: number;
+  /** Another model answered, so the count is priced at the highest verified rate. */
+  readonly pricingUnverified?: boolean;
 }
 
 export interface ScorerAnswer {

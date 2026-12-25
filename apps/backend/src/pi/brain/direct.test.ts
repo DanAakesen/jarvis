@@ -16,7 +16,7 @@ import { createPiActivationService } from '../activation.js';
 import { createPiArea } from '../area.js';
 import { PI_BACKGROUND_MODEL_KEY } from '../background-settings.js';
 import { createPiGateway, type PiBrainSelection, type PiGateway } from '../gateway.js';
-import { verifiedPiWakePreflightDkk } from '../pricing.js';
+import { conservativeUnverifiedPiCapDkk, verifiedPiWakePreflightDkk } from '../pricing.js';
 import { createPiRoutes } from '../routes.js';
 import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
 import { createMemoryPiStore } from '../store.js';
@@ -242,6 +242,27 @@ describe('the direct background route', () => {
     expect((await t.wake()).error?.detail).toBe('served_model_mismatch');
     expect(t.brainLog()).toMatchObject({ mcpRequests: 0, servedModel: 'gpt-6.1-sol-2026-06-01', errorDetail: 'served_model_mismatch' });
     expect(t.store.turns).toMatchObject([{ outcome: 'failed', inputTokens: 1000, outputTokens: 100 }]);
+  });
+
+  it.each([
+    ['a whole answer', {}, 'gpt-6-luna'],
+    ['an unfinished one', { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }, 'gpt-6-luna'],
+    ['one naming no model', { model: undefined }, 'gpt-6.1-terra'],
+  ] as const)('never prices another model’s tokens as PI’s: %s', async (_name, extra, recorded) => {
+    const t = await setup([
+      () => answered([call('find_tools', { query: 'probe' })]),
+      () => answered([say('Half')], { model: 'gpt-6-luna', ...extra }),
+    ]);
+    const result = await t.wake({ runId: 'run-mixed' });
+    expect(result).toMatchObject({ ok: false, costStatus: 'unverified', costDkk: 0 });
+    expect(result.capAccountedDkk).toBe(conservativeUnverifiedPiCapDkk({ inputTokens: 2000, outputTokens: 200 }));
+    expect(t.store.turns).toMatchObject([{ inputTokens: 2000, costDkk: 0, costStatus: 'unverified' }]);
+    // The round PI's own model answered stays priced; the other one is recorded under its own name, unpriced.
+    expect(t.usage).toMatchObject([
+      { model: 'gpt-6.1-terra', inputTokens: 1000, outputTokens: 100, eventId: 'pi:brain:run-mixed' },
+      { model: recorded, inputTokens: 1000, outputTokens: 100, eventId: 'pi:brain:run-mixed:other-model', pricingUnverified: true },
+    ]);
+    expect(t.usage[0]).not.toHaveProperty('pricingUnverified');
   });
 
   it('accepts the requested deployment or the model it is mapped to, dated or not, and nothing else', () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { FoundryModelUsage } from '../core/usage.js';
+import { estimateCost } from '../proactive/budget.js';
 import type { FindingsStoredContext } from '../proactive/types.js';
 import { createMemoryProactiveStore, type FindingInput } from '../proactive/store.js';
 import { VaultWriteConflictError, type VaultFile, type VaultTreeFile } from '../vault/github-client.js';
@@ -373,6 +374,17 @@ describe('inbox nudge hook', () => {
     expect(context.facts).toMatchObject([{ source: 'notes', kind: 'note' }]);
     expect(spend).toMatchObject([{ runId: 'e1', inputTokens: 12_000, outputTokens: 1_000 }]);
     expect((spend[0] as { estimatedDkk: number }).estimatedDkk).toBeGreaterThan(0);
+  });
+
+  it('counts a judgment another model answered at the highest verified rate', async () => {
+    const { store, spend, context } = proactive();
+    const usage: FoundryModelUsage[] = [];
+    const run = vi.fn(async () => {
+      usage.push({ role: 'chat', model: 'gpt-6-luna', inputTokens: 12_000, outputTokens: 1_000, eventId: 'e2', pricingUnverified: true });
+    });
+    await createInboxNudgeHook({ pass: () => ({ run }) as never, store: store as never, takeUsage: () => usage.splice(0), now: () => now })(context);
+    expect((spend[0] as { estimatedDkk: number }).estimatedDkk)
+      .toBeCloseTo(estimateCost('unknown', 12_000, 1_000).estimatedDkk, 8);
   });
 
   it('reuses one card across review days and keeps a dismissed nudge out of the push candidates', async () => {

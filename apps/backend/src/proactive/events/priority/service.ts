@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { canRunWithinBudget, estimateCost } from '../../budget.js';
+import { canRunWithinBudget, estimateUsageCost } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { BrainRoute } from '../../../pi/brain/route.js';
 import type { ProactiveSpendStore } from '../../store.js';
@@ -233,7 +233,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       answer = { scores: [], failure: 'unavailable' };
     }
     if (answer.usage) {
-      const { estimatedDkk } = estimateCost(answer.usage.model, answer.usage.inputTokens, answer.usage.outputTokens);
+      const { estimatedDkk } = estimateUsageCost(answer.usage);
       unflushed.push({
         runId: newRunId(), month, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens,
         estimatedDkk, createdAt: now, kind: 'scoring',

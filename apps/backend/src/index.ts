@@ -187,7 +187,7 @@ import { createInboxStatusRoute } from './inbox/status.js';
 import { createMissedCaptureAudit } from './inbox/audit.js';
 import { NUDGE_STYLE_KEY } from './inbox/ops.js';
 import { createInboxOpsStore } from './database/inbox-ops-store.js';
-import { estimateCost } from './proactive/budget.js';
+import { estimateCost, estimateUsageCost } from './proactive/budget.js';
 import { dayKey, monthKey } from './proactive/time.js';
 import { effectiveDailyOutreachLimit, proactiveSettingsRevision } from './proactive/preferences.js';
 import { createInboxCapture } from './inbox/capture.js';
@@ -2490,7 +2490,7 @@ try {
       } finally {
         if (admitted) {
           const estimatedDkk = attempted && !usage.length ? reservedDkk :
-            usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens, item.cache).estimatedDkk, 0);
+            usage.reduce((sum, item) => sum + estimateUsageCost(item).estimatedDkk, 0);
           await proactiveStore.spend.record({
             runId, wake, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),

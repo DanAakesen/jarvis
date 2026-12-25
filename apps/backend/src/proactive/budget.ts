@@ -24,6 +24,14 @@ export function estimateCost(model: string, inputTokens: number, outputTokens: n
   };
 }
 
+/** Usage whose price cannot be trusted, such as another model's answer, counts at the highest verified rate. */
+export function estimateUsageCost(usage: {
+  readonly model: string; readonly inputTokens: number; readonly outputTokens: number;
+  readonly cache?: InputCache; readonly pricingUnverified?: boolean;
+}): ReturnType<typeof estimateCost> {
+  return estimateCost(usage.pricingUnverified ? 'unknown' : usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
+}
+
 export function budgetState(monthlyLimitDkk: number, estimatedSpendDkk: number): BudgetState {
   if (!Number.isFinite(monthlyLimitDkk) || monthlyLimitDkk < 0 ||
       !Number.isFinite(estimatedSpendDkk) || estimatedSpendDkk < 0) {

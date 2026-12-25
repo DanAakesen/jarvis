@@ -541,6 +541,18 @@ describe('on the background route', () => {
     expect((await queue.explain({ limit: 1 }))[0]).toMatchObject({ id: mail, processedAt: null });
   });
 
+  it('counts another model\'s scoring tokens at the highest verified rate, never at that model\'s own lower one', async () => {
+    const usage = { model: 'gpt-6-luna', inputTokens: 500, outputTokens: 50, pricingUnverified: true as const };
+    const pi = createFakeScorer({ answer: () => ({ scores: [], failure: 'invalid', usage }) });
+    const { queue, screen, store } = setup({ pi: { model, scorer: pi } });
+    await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+
+    await screen(NOW, 100, 30, 'direct');
+
+    expect(await store.spend.monthTotalOfKind(monthKey(NOW), 'scoring'))
+      .toBeCloseTo(estimateCost('unknown', 500, 50).estimatedDkk, 8);
+  });
+
   it('never asks the legacy scorer, wakes rather than closes when PI\'s cannot be used, and backs each off on its own', async () => {
     const failing = createFakeScorer({ answer: () => ({ scores: [], failure: 'unavailable' }) });
     for (const pi of [undefined, { model, scorer: failing }]) {

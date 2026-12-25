@@ -1,4 +1,4 @@
-import { inputCache } from './usage-pricing.js';
+import { inputCache, servedModelName } from './usage-pricing.js';
 import { randomUUID } from 'node:crypto';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import type { ApprovalModelPort, ApprovalModelPrompt } from './approval-interpreter.js';
@@ -218,9 +218,11 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
       reportFailure('missing_usage', { model: selected.model });
       return undefined;
     }
+    const otherModelAnswered = selected.servedBy ? !selected.servedBy(result.model) : false;
     await options.recordUsage({
       role: 'chat',
-      model: selected.pricingModel ?? selected.model,
+      ...(otherModelAnswered ? { model: servedModelName(result.model, selected.model), pricingUnverified: true }
+        : { model: selected.pricingModel ?? selected.model }),
       ...inputCache(tokens.prompt_tokens_details, tokens.prompt_tokens),
       inputTokens: tokens.prompt_tokens,
       outputTokens: tokens.completion_tokens,
@@ -228,7 +230,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     });
     signal.throwIfAborted();
 
-    if (selected.servedBy && !selected.servedBy(result.model)) {
+    if (otherModelAnswered) {
       reportFailure('served_model_mismatch', { model: selected.model });
       return undefined;
     }

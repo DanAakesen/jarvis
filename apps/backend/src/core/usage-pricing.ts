@@ -157,6 +157,11 @@ export function recordedTokenCosts(model: string, input: number, output: number,
   return foundryTokenCosts(model, input, output, breakdown, cache);
 }
 
+/** The name to record a reply under when another model than the requested one served it, so its tokens are not priced as that one's. */
+export function servedModelName(served: unknown, requested: string): string {
+  return typeof served === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(served) ? served : requested;
+}
+
 export function highestFoundryTokenCosts(inputTokens: number, outputTokens: number) {
   const costs = [...ratesDkkPerMillionTokens.keys()].map((model) => foundryTokenCosts(model, inputTokens, outputTokens)!);
   return {
