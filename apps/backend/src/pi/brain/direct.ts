@@ -120,6 +120,18 @@ const parts = (item: unknown): readonly Record<string, unknown>[] =>
 
 export const refused = (output: readonly unknown[]) => output.some((item) => parts(item).some((part) => part.type === 'refusal'));
 
+/**
+ * Whether the answer came from the model PI's deployment is mapped to. Azure may name the requested deployment or the
+ * model it serves, which usually carries its version date. Without a mapping or a reported name, nothing is compatible.
+ */
+export function servedSelectedModel(selection: PiBrainSelection, served: unknown): boolean {
+  const underlying = selection.underlyingModel?.trim().toLowerCase();
+  if (!underlying || typeof served !== 'string') return false;
+  const name = served.trim().toLowerCase();
+  return name === selection.model.trim().toLowerCase() || name === underlying ||
+    name.replace(/-\d{4}-\d{2}-\d{2}$/u, '') === underlying;
+}
+
 export const finalText = (output: readonly unknown[]) => output
   .filter((item) => !(isRecord(item) && item.phase === 'commentary'))
   .flatMap((item) => parts(item).flatMap((part) => part.type === 'output_text' && typeof part.text === 'string' ? [part.text] : []))
@@ -246,12 +258,19 @@ export function createDirectBrain(options: DirectBrainOptions): PiBrainTransport
           yield { kind: 'round_done', usage };
           throw unfinished(reply);
         }
+        // Before any call is announced or run: an answer from another model, or one that refuses, changes nothing.
+        const rejected = !servedSelectedModel(selection, reply.model) ? 'served_model_mismatch'
+          : refused(output) ? 'refused' : undefined;
+        if (rejected) {
+          yield { kind: 'round_done', usage, ...(typeof reply.model === 'string' ? { servedModel: reply.model } : {}) };
+          throw new PiGatewayError('pi_failed', 'cut_off', { detail: rejected });
+        }
         const calls = output.filter((item): item is Record<string, unknown> => isRecord(item) && item.type === 'function_call');
         if (calls.length === 0) {
           const text = finalText(output);
-          if (refused(output) || !text) {
+          if (!text) {
             yield { kind: 'round_done', usage };
-            throw new PiGatewayError('pi_failed', 'cut_off', { detail: refused(output) ? 'refused' : 'empty_response' });
+            throw new PiGatewayError('pi_failed', 'cut_off', { detail: 'empty_response' });
           }
           onStage?.('stream', round);
           yield { kind: 'delta', text };

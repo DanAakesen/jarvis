@@ -60,7 +60,7 @@ export type PiEvent =
   /** Calls already answered by the harness. PI normally has its built-ins disabled. */
   | { readonly kind: 'round_calls'; readonly native: number }
   /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
-  | { readonly kind: 'round_done'; readonly usage: PiUsage }
+  | { readonly kind: 'round_done'; readonly usage: PiUsage; readonly servedModel?: string }
   | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number; readonly final?: PiFinal; readonly servedModel?: string };
 
 /**
@@ -2250,6 +2250,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           firstTextMs ??= Math.round(performance.now() - started);
           text += event.text;
         } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; servedModel = event.servedModel; }
+        else if (event.kind === 'round_done' && event.servedModel) servedModel = event.servedModel; // a rejected answer's, for the log
       }
       trace.stage = 'complete';
       outcome = 'ok';

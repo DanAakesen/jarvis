@@ -401,6 +401,7 @@ The direct route's model transport and scorer exist but are not wired into the r
 
 - [`direct.ts`](../apps/backend/src/pi/brain/direct.ts) sends the wake to the Foundry Responses API on PI's own deployment (`store: false`), with no agent, conversation or Chat model. PI reaches the same `/pi/mcp` tools in process, so grants, effects and receipts are unchanged.
 - [`scorer.ts`](../apps/backend/src/pi/brain/scorer.ts) screens waiting events on that model instead of `gpt-6-luna`. Only the model's own score closes an event, age and bursts never do, and a failed or unusable answer leaves the event queued and reports degraded health.
+- Both use an answer only when the model it reports is PI's deployment or the model ARM maps to it (with or without a version date). A wake answer from another model, or one that refuses, runs none of its tool calls and counts as a failed assessment.
 
 PI's model is `pi.background_model.v1`, separate from Chat's serving agent. `GET/PATCH /settings/pi/background` reads and saves it, with a version that includes the route epoch. On the legacy route the GET answers `{available: false}` and the PATCH 409, so iPhone and Windows show nothing new. `/settings/pi` stays Chat's; after a route change its version gains `.e<epoch>`, so a version read before a switch or rollback cannot write.
 

@@ -22,8 +22,9 @@ import { createPiTurnRegistry } from '../turns.js';
 import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
-import { createDirectBrain } from './direct.js';
+import { createDirectBrain, servedSelectedModel } from './direct.js';
 import type { PiDoorFactory } from './door.js';
+import { brainHealth } from './health.js';
 import { createBrainRouteGate } from './route.js';
 import { MIN_WAKE_GAP_MS, createBrain } from './runner.js';
 import { createPiPriorityScorer } from './scorer.js';
@@ -229,6 +230,24 @@ describe('the direct background route', () => {
     expect(t.runtime).not.toHaveBeenCalled();
   });
 
+  it('runs nothing from another model’s answer, and names that model in the log', async () => {
+    const t = await setup([() => answered([call('find_tools', { query: 'probe' })], { model: 'gpt-6.1-sol-2026-06-01' })]);
+    expect((await t.wake()).error?.detail).toBe('served_model_mismatch');
+    expect(t.brainLog()).toMatchObject({ mcpRequests: 0, servedModel: 'gpt-6.1-sol-2026-06-01', errorDetail: 'served_model_mismatch' });
+    expect(t.store.turns).toMatchObject([{ outcome: 'failed', inputTokens: 1000, outputTokens: 100 }]);
+  });
+
+  it('accepts the requested deployment or the model it is mapped to, dated or not, and nothing else', () => {
+    const alias: PiBrainSelection = { model: 'pi-background', underlyingModel: 'gpt-6.1-terra', effort: 'low' };
+    for (const served of ['pi-background', 'gpt-6.1-terra', 'GPT-6.1-Terra-2026-06-01']) {
+      expect(servedSelectedModel(alias, served)).toBe(true);
+    }
+    for (const served of ['gpt-6.1-sol', 'gpt-6.1-terra-mini-2026-06-01', 'gpt-6.1', undefined]) {
+      expect(servedSelectedModel(alias, served)).toBe(false);
+    }
+    expect(servedSelectedModel({ model: 'pi-background', effort: 'low' }, 'pi-background')).toBe(false);
+  });
+
   it('prices and names PI’s model only, and reports none without a selection', async () => {
     expect((await setup()).gateway.brainPricingModel?.()).toBe('gpt-6.1-terra');
     expect((await setup([], { selection: undefined })).gateway.brainPricingModel?.()).toBeNull();
@@ -337,6 +356,25 @@ describe('the whole dormant path, from a queued change to Dan', () => {
     expect(t.sent).toHaveLength(4);
     expect(t.ran).toHaveLength(1);
     expect(t.toDan()).toHaveLength(1);
+  });
+
+  it('runs nothing from an answer that refuses and calls tools, and keeps the change waiting', async () => {
+    const refusal = { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'no' }] };
+    const t = await dormantPath([
+      scored,
+      () => answered([refusal, call('find_tools', { query: 'probe' }), call('call_tool', { name: 'create_issue', arguments: {} })]),
+    ]);
+    await expect((await t.start()).tick(signal())).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
+    expect(t.sent).toHaveLength(2);
+    expect(t.ran).toEqual([]);
+    expect(t.brainLog()).toMatchObject({ mcpRequests: 0, errorDetail: 'refused' });
+    expect(t.usage).toMatchObject([{ model: 'gpt-6.1-terra', inputTokens: 1000, outputTokens: 100 }]);
+    expect(t.store.turns).toMatchObject([{ outcome: 'failed', inputTokens: 1000, outputTokens: 100 }]);
+    expect(t.store.turns[0]!.costDkk).toBeGreaterThan(0);
+    expect(await t.queue.explain({ limit: 10 })).toEqual([expect.objectContaining({ processedAt: null })]);
+    expect(t.toDan()).toEqual([]);
+    expect(brainHealth(await t.store.recentTurns(10, ['brain'], signal()), terra, true))
+      .toMatchObject({ status: 'degraded', reason: 'failures' });
   });
 
   it('keeps a change it could not assess and judges it after a restart, without asking Chat', async () => {

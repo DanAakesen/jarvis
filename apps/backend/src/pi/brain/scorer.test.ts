@@ -53,15 +53,16 @@ describe('the background priority call', () => {
     }
   });
 
-  it('treats an incomplete, refused or unreadable answer as invalid, records its cost, and counts failures until one is usable', async () => {
+  it('treats an incomplete, refused, unreadable or other-model answer as invalid, records its cost, and counts failures until one is usable', async () => {
     const replies = [
       reply(ranking, { status: 'incomplete' }),
       reply('', { output: [{ type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'no' }] }] }),
       reply('not json'),
+      reply(ranking, { model: 'gpt-6.1-sol-2026-06-01' }),
       reply(ranking),
     ];
     const { score, scorer } = setup(async () => replies.shift()!);
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
       await expect(score()).resolves.toMatchObject({ scores: [], failure: 'invalid', usage: { inputTokens: 900, outputTokens: 60 } });
       expect(scorer.consecutiveFailures()).toBe(attempt);
     }

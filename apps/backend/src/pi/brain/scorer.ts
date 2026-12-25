@@ -8,7 +8,7 @@ import { cancellable, InvalidModelOutput } from '../../proactive/model.js';
 import { normalizeFoundryProjectEndpoint } from '../../voice/realtime-protocol.js';
 import type { PiBrainSelection } from '../gateway.js';
 import { hasVerifiedPiPricing } from '../pricing.js';
-import { finalText, mayHaveBeenSent, refused, responseUsage } from './direct.js';
+import { finalText, mayHaveBeenSent, refused, responseUsage, servedSelectedModel } from './direct.js';
 
 /**
  * The background route's priority call: direct Responses on PI's own model, so a score that can close or hold an event is
@@ -94,7 +94,7 @@ export function createPiPriorityScorer(options: PiPriorityScorerOptions): PiPrio
         const reply = await readFoundryObject(response, signal).catch(() => { throw new InvalidModelOutput(); });
         const output: readonly unknown[] = Array.isArray(reply.output) ? reply.output : [];
         record(responseUsage(reply.usage) ?? estimate(JSON.stringify(output).length));
-        if (reply.status !== 'completed' || refused(output)) throw new InvalidModelOutput();
+        if (reply.status !== 'completed' || !servedSelectedModel(chosen, reply.model) || refused(output)) throw new InvalidModelOutput();
         let decoded: unknown;
         try { decoded = JSON.parse(finalText(output)); } catch { throw new InvalidModelOutput(); }
         return { scores: parseScorerOutput(decoded), usage: usage! };
