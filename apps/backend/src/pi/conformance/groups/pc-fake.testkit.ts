@@ -293,7 +293,11 @@ export class FakePc {
       case 'uia_act': return this.uiaAct(args);
       case 'window_capture': {
         const front = this.observed(args);
-        return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png: onePixelPng };
+        // A painted window's picture changes when what it shows does.
+        const png = this.painted?.application === front.application
+          ? Buffer.concat([Buffer.from(onePixelPng, 'base64'), Buffer.from(JSON.stringify(this.painted.labels))]).toString('base64')
+          : onePixelPng;
+        return { snapshotId: snapshotIdFor('capture', front.application), application: front.application, width: 1280, height: 720, png };
       }
       case 'window_text': {
         const front = this.observed(args);

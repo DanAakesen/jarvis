@@ -1924,8 +1924,8 @@ describe('pc_act clicking from pictures of the window', () => {
     };
     const decide = vi.fn(async () => ({ operation: 'done', confidence: 1 }));
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never, pcPointModel: model, ...extra });
-    const act = (goal = 'Click five then equals', turn = '401') => withConfirmationTurn(turn, () =>
-      tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, heard, live()) as Promise<unknown>);
+    const act = (goal = 'Click five then equals', turn = '401', signal = live()) => withConfirmationTurn(turn, () =>
+      tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, heard, signal) as Promise<unknown>);
     const fromJarvis = (turn?: string, goal?: string) => {
       Object.assign(front, { windowId: jarvis, title: 'Jarvis', application: 'jarvis' });
       return windowsTurn.run({ ownerId: 'owner', clientId: client, surface: 'desktop' }, () => act(goal, turn));
@@ -1981,6 +1981,16 @@ describe('pc_act clicking from pictures of the window', () => {
 
     expect((await rejection(act())).message).toContain('did not click and will not retry');
     expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('clicks nothing once Stop arrives while the model is reading the picture', async () => {
+    const stop = new AbortController();
+    const { act, of } = start([], {
+      pcPointModel: { next: async () => { stop.abort(); return point(10, 20, 'Five'); } },
+    });
+
+    expect((await rejection(act(undefined, undefined, stop.signal))).message).toBe('PC task stopped before completion.');
+    expect(of('click_point')).toEqual([]);
   });
 
   it('clicks no further once another window takes the front', async () => {

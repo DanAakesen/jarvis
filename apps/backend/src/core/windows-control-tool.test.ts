@@ -9,6 +9,7 @@ import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { createJevPcActPlanner, newDocumentWrite, writeRequest, type PcActPlanner, type PcActStop, type PcActVisionModel } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer, pcTurn } from '../pc/pc-tools.js';
+import type { PcPointModel } from '../pc/vision-act.js';
 import { FakePc, snapshotIdFor, type PaintedWindow } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { isSameApp } from './app-launch.js';
 import { createPiVoiceTurns, type PiVoiceTurn, type PiVoiceTurnLog } from '../voice/pi-voice.js';
@@ -1436,12 +1437,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     function pcHarness(
       options: Parameters<typeof createHarness>[0] & {
         pcActPlanner?: PcActPlanner; pcClient?: string; onPcActStop?: (stop: PcActStop) => void;
-        pcActVisionModel?: PcActVisionModel;
+        pcActVisionModel?: PcActVisionModel; pcPointModel?: PcPointModel;
       },
     ) {
       const tools = createPcModule({
         pcActPlanner: options.pcActPlanner ?? { decide: async () => null },
         ...(options.pcActVisionModel ? { pcActVisionModel: options.pcActVisionModel } : {}),
+        ...(options.pcPointModel ? { pcPointModel: options.pcPointModel } : {}),
         ...(options.onPcActStop ? { onPcActStop: options.onPcActStop } : {}),
       }).tools.map((tool) => ({ ...tool, moduleId: 'pc' }));
       const h = createHarness({ ...options, extraTools: [...tools, ...(options.extraTools ?? [])] });
@@ -3211,7 +3213,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
       readonly vision?: PcActVisionModel; readonly movesOnAt?: string; readonly listed?: FakePc['listed'];
-      readonly goal?: string; readonly words?: string; readonly planner?: PcActPlanner;
+      readonly goal?: string; readonly words?: string; readonly planner?: PcActPlanner; readonly points?: PcPointModel;
     }) {
       const { goal = 'Click "Start demo"', words = 'Klik på Start demo' } = options;
       const results: unknown[] = [];
@@ -3219,6 +3221,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         onDecision: pcDecision('pc_app_act'),
         pcActPlanner: options.planner ?? startDemo,
         ...(options.vision ? { pcActVisionModel: options.vision } : {}),
+        ...(options.points ? { pcPointModel: options.points } : {}),
         async *piStream(_input, { callTool }) {
           for (let call = 0; call < (options.calls ?? 1); call += 1) {
             results.push((await callTool('pc_act', { goal })).body);
@@ -3232,38 +3235,80 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       h.pc.switchTo('jarvis');
       if (options.movesOnAt) movesOn(h, options.movesOnAt);
       let reply: unknown;
+      // The voice model asking `ask_jarvis` too, for the utterance it has already asked about.
+      let askAgain = async (): Promise<unknown> => undefined;
       if (channel === 'Chat') await h.sendChat(words);
       else {
         h.messages.push({ id: '4711', sessionId: '101', role: 'dan', text: words, model: null, at: new Date() });
-        reply = await handOffToPi(createVoiceToolExecutor({
+        const executor = handOffToPi(createVoiceToolExecutor({
           ...liveHost(h, []),
           piTurns: createPiVoiceTurns({
             agent: {
               async *stream(input) {
-                results.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
-                  method: 'POST', url: '/tools/pc_act', payload: { goal },
-                  headers: {
-                    authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
-                    'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711',
-                  },
-                }))).json());
+                for (let call = 0; call < (options.calls ?? 1); call += 1) {
+                  results.push((await pcTurn.run(input.pcTurn!, async () => h.app.inject({
+                    method: 'POST', url: '/tools/pc_act', payload: { goal },
+                    headers: {
+                      authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                      'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4711', 'x-jarvis-pi-channel': 'voice',
+                    },
+                  }))).json());
+                }
                 yield 'Done.';
               },
             },
             signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
           }),
-        })).execute({
+        }));
+        const ask = (tool: string, callId: string) => executor.execute({
           request: {
-            tool: channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS,
-            callId: 'call-1', turnId: 'turn-1', text: words, messageId: '4711', sessionId: '101',
+            tool, callId, turnId: 'turn-1', text: words, messageId: '4711', sessionId: '101',
             carPlay: false, typed: false, windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
           },
           signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
         });
+        reply = await ask(channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS, 'call-1');
+        askAgain = () => ask(VOICE_TOOL_ASK_JARVIS, 'call-2');
       }
       const sent = (command: string) => h.pc.commands.filter((entry) => entry.command === command);
-      return { h, results, sent, reply };
+      return { h, results, sent, reply, askAgain };
     }
+
+    it.each(['Chat', 'Live control_windows', 'Live ask_jarvis'] as const)(
+      'behind Jarvis with nothing shared, %s clicks once from a picture of Dan\'s window', async (channel) => {
+        const next = vi.fn<PcPointModel['next']>()
+          .mockResolvedValueOnce({ kind: 'click', x: 430, y: 310, target: 'Start demo', step: 1, steps: 1 })
+          .mockResolvedValueOnce({ kind: 'done' })
+          // Asked again for the same message, the model finds the button somewhere else.
+          .mockResolvedValueOnce({ kind: 'click', x: 620, y: 500, target: 'Start demo', step: 1, steps: 1 })
+          .mockResolvedValue({ kind: 'done' });
+        const { h, results, sent, askAgain } = await clickDemo(channel, {
+          painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, points: { next }, calls: 2,
+        });
+        const repeated = await askAgain();
+
+        expect(sent('click_point').map(({ arguments: args }) => args)).toEqual([
+          { snapshotId: snapshotIdFor('capture', 'vscode'), x: 430, y: 310, confirmed: false },
+        ]);
+        expect(h.pc.clicked).toEqual(['Start demo']);
+        expect([...sent('window_text'), ...sent('uia_act')]).toEqual([]);
+        // A voice model asking again for the same sentence is turned away before anything reaches the PC.
+        if (channel === 'Chat') expect(repeated).toBeUndefined();
+        else expect(repeated).toMatchObject({ output: {
+          ok: false, status: channel === 'Live ask_jarvis' ? 'already_executed' : 'refused_ambiguous',
+        } });
+        // PI calling pc_act twice for one message meets the ledger both surfaces share, wherever the button now is.
+        // control_windows runs pc_act itself, so PI is never called.
+        expect(next).toHaveBeenCalledTimes(channel === 'Live control_windows' ? 2 : 3);
+        if (channel === 'Live control_windows') expect(results).toEqual([]);
+        else {
+          expect(results).toEqual([
+            expect.objectContaining({ result: expect.objectContaining({ status: 'completed' }) }),
+            expect.objectContaining({ outcome: 'refused' }),
+          ]);
+          expect(JSON.stringify(results[1])).toContain('did not click again');
+        }
+      });
 
     it.each([
       ['Chat', undefined],
