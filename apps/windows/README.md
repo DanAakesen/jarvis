@@ -121,8 +121,32 @@ mark replaces that one component.
 In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.tsx`); there are no separate edit pages.
 
 - **Notes** lists unsaved drafts, pinned notes and all notes, filtered by the folder chips or the search. A note opens
-  in the widget: back to the list, a switch between reading and Markdown, pin, delete, the folder, the text, and
-  buttons that insert a task line, a heading, a list item, a note link or bold. **New note** is at the bottom.
+  in the widget as the same document you type in as on the Notes page (below), with the formatting toolbar at the foot
+  (it wraps to a second row at the widget's width), back to the list, pin, delete and the folder. With the Vault
+  connected, edits wait for Save (Ctrl+Enter) or Discard; a new note has Cancel and Save. The browser preview runs on
+  sample data, where edits apply at once and nothing reaches a Vault. There is no switch between reading and Markdown.
+  **New note** is at the bottom.
+- **The Notes page, the widget Notes tab, the Home note overlay and the Chat side panel** share one document you type in
+  (`src/library/NoteEditor.tsx`, `NoteToolbar.tsx`, `NoteTableControls.tsx`, `src/library/note-doc/`). There is no
+  Edit or Read switch and no Markdown to write: headings, bold, italic, strikethrough, links, lists, tasks, quotes, code and
+  real tables show as formatted text and are edited where they are. Hovering a row or column boundary of a table shows a
+  small **+** that inserts there; the same buttons are reached with Shift+Tab from the first cell and by keyboard
+  (Alt+Shift+Down or Right adds a row or column), Tab and Shift+Tab move between cells (Tab in the last cell adds a
+  row), and Ctrl+Z and Ctrl+Y undo and redo. Opening a note converts nothing: `parse.mjs` keeps the source text of every
+  block and `serialize.mjs` writes an untouched block back exactly, so front matter (kept by `shared/vault-note.mjs`),
+  wikilinks, embeds, HTML, footnotes, reference links, escaped pipes and anything unknown are saved as they were; only
+  edited blocks are written again, and a table in iPhone's form (`| a | b |`, `\|` for a pipe, `| --- |` divider). If a
+  note cannot be read back exactly, it opens as one block of plain text. Ticking a task box in the text (or its row in
+  "Tasks in this note") asks the Vault to complete or reopen the task, like the Tasks list, so a repeating task adds its
+  next date and reopening removes only its done date; the change is merged into the open document in place and
+  unsaved table edits, the cursor and undo steps stay. A plain task whose line you edited is flipped as text, and a
+  repeating one asks you to save first, also in a new note, a queued one and a note made with **Keep my edits as a new
+  note**, which opens as a saved note after Save. The Vault lists tasks only from Personal and Work notes (and a root
+  `tasks.md`), so a repeating task anywhere else cannot be ticked with its next date kept: it says so, moving the note
+  there is the way out, and nothing changes in the text (`inTaskFolder` only chooses that wording, the Vault decides).
+  Tests: `note-doc`, `note-editing`, `note-tasks`; the manual Electron check `scripts/check-note-tick.cjs` (needs
+  `npm run dev`) drives the real page and widget note against a fake vault: ticks, the hover **+** inserts, save and
+  reopen, a note outside the task folders, and new, queued and conflict-copy notes through Save.
 - **Tasks** groups open tasks by date, filtered by Work and Personal or the search. A task opens inside the list with
   its date and time, priority, scope, source note, notes, delete and **Done**. **Add a task** is at the bottom.
 - Save with the Save button or Ctrl+Enter. Closing the widget, switching tabs and expanding the window preserve a draft.
