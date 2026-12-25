@@ -268,6 +268,27 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Theory]
+    [InlineData("closed")]
+    [InlineData("untitled")]
+    [InlineData("reused")]
+    public async Task PreviousWindow_TakesNoOlderOneForTheOneThatIsGone(string gone)
+    {
+        var (executor, _, mail, editor) = InFrontOfJarvis();
+        var from = await ActiveWindow(executor);
+        if (gone == "closed") _desktop.Close(editor);
+        // The real host describes no window without a title.
+        else if (gone == "untitled") _desktop.Unseen.Add(editor);
+        else _desktop.Add(5, "Other", "other", processId: 77);
+        var looked = new List<IntPtr>();
+        _desktop.Described = window => looked.Add(window.Identity.Handle);
+
+        Assert.Equal("not_found", await Refused(executor, "previous_window", new { from }));
+
+        Assert.DoesNotContain(mail, looked);
+        Assert.Empty(_desktop.Activations);
+    }
+
+    [Theory]
     [InlineData("before the window is picked")]
     [InlineData("before it is raised")]
     [InlineData("while it is being raised")]
@@ -2840,6 +2861,8 @@ public sealed partial class WindowSwitcherTests
         public IntPtr RootOwner(IntPtr handle) => Owners.GetValueOrDefault(handle, handle);
         public HashSet<IntPtr> NotWork { get; } = [];
         public bool IsWorkWindow(IntPtr handle) => !NotWork.Contains(handle);
+        // Windows that are there but cannot be described, such as one without a title.
+        public HashSet<IntPtr> Unseen { get; } = [];
 
         public IReadOnlyList<IntPtr> Windows()
         {
@@ -2849,7 +2872,7 @@ public sealed partial class WindowSwitcherTests
 
         public DesktopWindow? Describe(IntPtr handle)
         {
-            var window = _windows.GetValueOrDefault(handle);
+            var window = Unseen.Contains(handle) ? null : _windows.GetValueOrDefault(handle);
             if (window is not null) Described?.Invoke(window);
             return window;
         }

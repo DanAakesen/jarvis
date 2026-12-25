@@ -1459,12 +1459,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     {
         if (_switcher.FindById(arguments.GetProperty("from").GetString()!) is not { } from || !IsJarvisInFront(from))
             throw new CommandRefusedException("taken");
-        var last = _trail.Latest(window => !IsSameProcess(window, from) &&
-            _windows.Describe(window.Handle)?.Identity == window);
-        // One that cannot be worked in now, such as a minimised one, is not swapped for an older one.
-        var previous = last is { IsVerifiable: true } found && _windows.IsWorkWindow(found.Handle)
-            ? _windows.Describe(found.Handle)
-            : null;
+        // What he was last in outside Jarvis is picked first and checked after: one that has since closed, lost its
+        // title or changed hands, or cannot be worked in (minimised, say), is never swapped for an older one.
+        var last = _trail.Latest(window => !IsSameProcess(window, from));
+        var previous = last is { IsVerifiable: true } found && _windows.IsWorkWindow(found.Handle) &&
+            _windows.Describe(found.Handle) is { } now && now.Identity == found
+                ? now
+                : null;
         if (previous is null || _switcher.Remember(previous.Identity) is not { } windowId)
             throw new CommandRefusedException("not_found");
         return new { windowId, application = previous.ProcessName };

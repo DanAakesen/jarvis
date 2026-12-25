@@ -176,6 +176,13 @@ export class FakePc {
     this.bringToFront(this.app(application).application);
   }
 
+  /** Dan closes a window behind the one in front, which stays in front. */
+  closeBehind(application: string): void {
+    const front = this.front.application;
+    this.windows.splice(this.windows.indexOf(application), 1);
+    this.foreground = this.windows.indexOf(front);
+  }
+
   /** Brings the fake in line with the dependency tokens a case asks to fail. Called before every tool runs. */
   sync(down: ReadonlySet<string>): void {
     if (down.has('pc')) { this.detach(); return; }
@@ -257,9 +264,10 @@ export class FakePc {
       case 'active_window': return { title: this.front.title, windowId: snapshotIdFor('window', this.front.application) };
       case 'previous_window': {
         this.stillAskingFrom(args.from);
+        // As the PC app does: the last one Dan had in front outside Jarvis, or none; never an older one instead.
         const previous = this.recent.find((application) =>
-          application !== this.front.application && application !== 'jarvis' && this.windows.includes(application));
-        if (!previous) throw new Refused('not_found');
+          application !== this.front.application && application !== 'jarvis');
+        if (!previous || !this.windows.includes(previous)) throw new Refused('not_found');
         return { windowId: snapshotIdFor('window', previous), application: previous };
       }
       case 'focus_window': {

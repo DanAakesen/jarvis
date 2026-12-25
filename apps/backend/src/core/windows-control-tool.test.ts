@@ -3092,6 +3092,29 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.pc.typed).toEqual([]);
     });
 
+    it('takes no older window once the one Dan left for Jarvis is gone', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'), pcActPlanner: startDemo,
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_act', { goal: 'Click "Start demo"' })).body);
+          yield 'Done.';
+        },
+      });
+      h.pc.painted = { application: 'vscode', labels: [demoButton], after: demoStarted };
+      h.pc.switchTo('vscode');
+      h.pc.switchTo('spotify');
+      h.pc.switchTo('jarvis');
+      h.pc.closeBehind('spotify');
+
+      await h.sendChat('Klik på Start demo');
+
+      expect(results).toMatchObject([{ outcome: 'refused' }]);
+      expect(h.pc.commands.filter(({ command }) =>
+        ['focus_window', 'window_text', 'uia_act', 'click_point'].includes(command))).toEqual([]);
+      expect(h.pc.clicked).toEqual([]);
+    });
+
     // Dan asks with Jarvis in front of the window; its button is painted beside controls accessibility lists.
     async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
