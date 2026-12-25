@@ -25,6 +25,8 @@ import "../design/settings.css";
 
 const modelSections=["Models","Model deployments"];
 const modelTabs=["Assignments","Foundry"];
+// PI has its own model, so the Chat card is the primary one and PI is no longer.
+const SPLIT_MODELS_TEXT=categories.Models.text!.replace("PI is primary.","Chat is primary.");
 const demo:SettingsReport={
   settings:{identity:{description:""},aboutMe:{text:""},personality:{responseStyle:"concise"},homeBrief:{instruction:"",maxVisibleLines:3},homeBriefing:{instruction:""},presentation:{showWork:true},voice:{minimizeWindowsOnVoiceStart:false,sharedViewInstruction:""},memory:{automaticCapture:true,searchTopK:6,similarityThreshold:0.7,graphTextSimilarityThreshold:0.8},decisions:{provider:"jev"},global:{maxParallelTasks:1,maxCheckAttempts:3,screenShareDailyFrameCap:300,visionDailyBudgetUsd:1,conversationSummaryDailyLimit:24},newProjects:{owner:"",defaultBranch:"main",visibility:"private",templatesRepository:"",defaultAgent:"codex",policy:"deliver_pr",maxParallelTasks:1}},
   options:{personalityResponseStyles:["concise","balanced","detailed"],decisionProviders:["jev","microsoft"],projectVisibilities:["private","public"],projectAgents:["codex","copilot"],projectPolicies:["deliver_pr","complete_without_deployment"]},credentials:[]
@@ -133,11 +135,18 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
   const draft=controller.drafts.settings;
   const fallbackPiDraft=useMemo(()=>settingsDraft<PiSettingsDraft>({}),[account]);
   const piDraft=controller.drafts.pi??fallbackPiDraft;
+  const fallbackPiBackgroundDraft=useMemo(()=>settingsDraft<PiSettingsDraft>({}),[account]);
+  const piBackgroundDraft=controller.drafts.piBackground??fallbackPiBackgroundDraft;
+  // What this account's server answered: Chat's selection loaded, and PI has a model of its own.
+  const [chatReadFor,setChatReadFor]=useState<string|null>();
+  const [splitFor,setSplitFor]=useState<string|null>();
   const fallbackVoiceDraft=useMemo(()=>settingsDraft<VoiceSettingsDraft>({}),[account]);
   const voiceDraft=controller.drafts.voice??fallbackVoiceDraft;
   const edits=useSyncExternalStore(draft.subscribe,draft.get), setEdits=draft.set;
   const piEdits=useSyncExternalStore(piDraft.subscribe,piDraft.get);
-  const piDirty=Object.keys(piEdits).length>0;
+  const piBackgroundEdits=useSyncExternalStore(piBackgroundDraft.subscribe,piBackgroundDraft.get);
+  const piChanges=[piEdits,piBackgroundEdits].filter(staged=>Object.keys(staged).length>0).length;
+  const piDirty=piChanges>0;
   const training=useSyncExternalStore((controller.drafts.training??noDraft).subscribe,(controller.drafts.training??noDraft).get);
   const nutrition=useSyncExternalStore((controller.drafts.nutrition??noDraft).subscribe,(controller.drafts.nutrition??noDraft).get);
   const look=useSyncExternalStore((controller.drafts.appearance??noDraft).subscribe,(controller.drafts.appearance??noDraft).get);
@@ -148,7 +157,11 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
     const refresh=()=>{setReceipt(null);remote.refresh();setPiRefresh(n=>n+1);setVoiceRefresh(n=>n+1);};
     const closed=(e:Event)=>{if(e.target instanceof HTMLElement&&e.target.matches("dialog.attention-sheet"))refresh();};
     document.addEventListener("close",closed,true);
-    const off=window.jarvisWindow?.onWorkspaceEvent?.(e=>{if(e.type==="settings_changed")refresh();});
+    const off=window.jarvisWindow?.onWorkspaceEvent?.(e=>{
+      if(e.type==="settings_changed")refresh();
+      // A reconnect may have missed a change to PI's model selections.
+      else if(e.type==="ready")setPiRefresh(n=>n+1);
+    });
     return ()=>{off?.();document.removeEventListener("close",closed,true);};
   },[account]);
   const source=receipt??remote.data;
@@ -163,7 +176,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
   const allFields=Object.values(groups).flat();
   const health=["Training targets","Nutrition targets"], extras=["Windows","Model deployments","Saved memories",...health,"Chart goals","Location","Account","Appearance"];
   const matches=(f:Field)=>f.label.toLowerCase().includes(search);
-  const piSearchText="models assignments pi decisions codex copilot vision image embedding voice transcription model reasoning effort chat legacy handoffs proactive";
+  const piSearchText="models assignments pi decisions codex copilot vision image embedding voice transcription model reasoning effort chat legacy handoffs proactive background";
   const matchesPi=!search||piSearchText.includes(search);
   const voiceSearchText="voice model live realtime english cedar marin speed pause eagerness noise reduction interrupt greeting volume captions microphone speaker dictation wake word transcription minimize";
   const shown=(name:string)=>(!!groups[name]||name==="Voice"||extras.includes(name))&&(name.toLowerCase().includes(search)||(name==="Voice"&&voiceSearchText.includes(search))||!!groups[name]?.some(matches));
@@ -348,7 +361,12 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
           {value!==undefined&&<button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={busy} onClick={()=>resolve(false)}>Keep mine</button>}
         </section>;
       })}
-      {visible==="Models"&&matchesPi&&<PiModelSettings account={account} draft={piDraft} refreshToken={piRefresh}/>}
+      {visible==="Models"&&matchesPi&&<>
+        <PiModelSettings account={account} draft={piDraft} refreshToken={piRefresh} split={splitFor===account}
+          onRead={()=>setChatReadFor(account)}/>
+        <PiModelSettings background account={account} draft={piBackgroundDraft} refreshToken={piRefresh} chatRead={chatReadFor===account}
+          onRead={present=>setSplitFor(present?account:undefined)}/>
+      </>}
       {visible==="Voice"&&<VoiceServerSettings account={account} draft={voiceDraft} refreshToken={voiceRefresh} onModel={setVoiceModel}/>}
       <fieldset className="jv-setfields settings-fields" disabled={busy}>{fieldLists()}</fieldset>
       {homeFixed?.format.length?<Rules title="Home format rules" note="Fixed text included in the relevant briefing prompt." lines={homeFixed.format}/>:null}
@@ -376,7 +394,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
         <nav aria-label="Settings categories">{menu.map(part=><div key={part.group} role="group" aria-label={part.group}>
           <div className="jv-menu-head" aria-hidden="true">{part.group}</div>
           {part.items.map(name=>{
-            const Icon=categories[name]?.icon, changes=name==="Models"?waiting(name)+waiting("Role models")+(piDirty?1:0):waiting(name);
+            const Icon=categories[name]?.icon, changes=name==="Models"?waiting(name)+waiting("Role models")+piChanges:waiting(name);
             return <button type="button" className={"jv-menu-row"+(active===name?" is-active":"")} key={name} aria-current={active===name?"page":undefined}
               data-count={changes||undefined} title={changes?changes+" unsaved "+(changes===1?"change":"changes"):undefined}
               onClick={()=>setGroup(name)}>{Icon&&<Icon/>}<span className="jv-grow">{name}</span></button>;
@@ -386,7 +404,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
       </aside>
       <div key={visible} className="jv-settings__pane settings-content" data-settings-category={visible??""} data-filtered={search?"yes":undefined}>
         {(remote.error||error)&&<p className="jv-setalert" role="alert"><WarningCircle/>{error||remote.error}</p>}
-        <PaneHead.Provider value={visible?{title:active,navigation:modelNavigation,stored:categories[visible]?.stored,text:categories[visible]?.text??""}:null}>{category()}</PaneHead.Provider>
+        <PaneHead.Provider value={visible?{title:active,navigation:modelNavigation,stored:categories[visible]?.stored,text:(visible==="Models"&&splitFor===account?SPLIT_MODELS_TEXT:categories[visible]?.text)??""}:null}>{category()}</PaneHead.Provider>
       </div>
     </div>
   </div>;

@@ -278,7 +278,13 @@ test("PI settings use dedicated owner GET and PATCH routes with strict paired pa
     {...body,expectedVersion:"v4\n"},
   ]) {
     assert.throws(()=>workspaceRequest("savePiSettings",invalid),/Invalid PI model settings/);
+    assert.throws(()=>workspaceRequest("savePiBackgroundSettings",invalid),/Invalid PI model settings/);
   }
+  assert.deepEqual(workspaceRequest("piBackgroundSettings",{}),{method:"GET",path:"/settings/pi/background"});
+  assert.deepEqual(workspaceRequest("piBackgroundSettings",{fresh:true}),{
+    method:"GET",path:"/settings/pi/background",headers:{"Cache-Control":"no-cache"},
+  });
+  assert.deepEqual(workspaceRequest("savePiBackgroundSettings",body),{method:"PATCH",path:"/settings/pi/background",body});
 });
 
 test("Voice settings v2 adds the version query and englishStyle only for version 2; v1 stays exact",()=>{

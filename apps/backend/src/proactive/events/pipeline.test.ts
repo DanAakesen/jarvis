@@ -3,6 +3,7 @@ import { createMemoryProactiveStore } from '../store.js';
 import type { ProactiveSource } from '../types.js';
 import { createNowCardChannel, createPushChannel } from './channels.js';
 import { createMemoryEventQueueStore, type EventQueueStore } from './event-queue.js';
+import { claimsHeld, holdingClaims } from './lease-guard.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
 import { createEventPath } from './wiring.js';
 import { createEventPipeline, MAX_MODEL_BATCHES_PER_DAY, MAX_PUSHES_PER_DAY } from './pipeline.js';
@@ -216,6 +217,78 @@ describe('queue', () => {
     expect(await queue.claim(at, 10, 60_000)).toHaveLength(1);
     expect(await queue.claim(at, 10, 60_000)).toHaveLength(0);
     expect(await queue.claim(new Date(at.getTime() + 61_000), 10, 60_000)).toMatchObject([{ attempts: 2 }]);
+  });
+  it('lets a worker whose claim ran out change nothing of the claim its successor took', async () => {
+    const queue = createMemoryEventQueueStore();
+    await queue.enqueue(event(), at);
+    const stale = holdingClaims(queue);
+    const successor = holdingClaims(queue);
+    const [first] = await stale.claim(at, 10, 60_000);
+    const later = new Date(at.getTime() + 61_000);
+    const [second] = await successor.claim(later, 10, 60_000);
+    expect([claimsHeld([first!], later), claimsHeld([second!], later)]).toEqual([false, true]);
+    // Neither a late settle nor a late release frees or closes the successor's claim.
+    await stale.settle([{ id: first!.id, outcome: 'quiet' }], later);
+    await stale.retryLater([first!.id], later);
+    expect(await queue.claim(later, 10, 60_000)).toEqual([]);
+    await successor.retryLater([second!.id], later);
+    expect(await queue.claim(later, 10, 60_000)).toMatchObject([{ id: first!.id }]);
+  });
+  it('lets a caller that only read a row close it only while no claim holds it', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    await queue.claim(at, 10, 60_000);
+    const screen = (when: Date) => queue.settle([{ id, outcome: 'rule: screened' }], when, new Map([[id, null]]));
+    await screen(at);
+    expect(await queue.claim(new Date(at.getTime() + 61_000), 10, 60_000)).toHaveLength(1);
+    await screen(new Date(at.getTime() + 122_000));
+    expect(await queue.claim(new Date(at.getTime() + 200_000), 10, 60_000)).toEqual([]);
+  });
+  it('changes a claimed row only for a caller that names its claim', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    const reader = holdingClaims(queue);
+    await reader.peekDue(at, 10);
+    const [claimed] = await queue.claim(at, 10, 60_000);
+    // Neither a run that only read the row nor a caller that names nothing closes or releases it.
+    await reader.settle([{ id, outcome: 'source changed' }], at);
+    await reader.retryLater([id], at);
+    await queue.settle([{ id, outcome: 'late' }], at);
+    await queue.retryLater([id], at);
+    expect(await queue.explain({ limit: 1 })).toMatchObject([{ processedAt: null }]);
+    expect(await queue.claim(at, 10, 60_000)).toEqual([]);
+    await queue.settle([{ id, outcome: 'quiet' }], at, new Map([[id, claimed!.leaseToken!]]));
+    expect(await queue.explain({ limit: 1 })).toMatchObject([{ outcome: 'quiet' }]);
+  });
+  it('lets a reader of a row whose claim ran out still put it off', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    await queue.claim(at, 10, 60_000);
+    const later = new Date(at.getTime() + 61_000);
+    const reader = holdingClaims(queue);
+    await reader.peekDue(later, 10);
+    const retryAt = new Date(later.getTime() + 300_000);
+    await reader.retryLater([id], retryAt);
+    expect(await queue.claim(later, 10, 60_000)).toEqual([]);
+    expect(await queue.claim(new Date(retryAt.getTime() + 1), 10, 60_000)).toHaveLength(1);
+  });
+  it('lets writes from a peek taken before another worker’s claim neither release nor close that claim', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    await queue.peekDue(at, 10);
+    const successor = holdingClaims(queue);
+    await successor.claim(at, 10, 60_000);
+    const unheld = new Map([[id, null]]);
+    const later = new Date(at.getTime() + 1_000);
+    await queue.retryLater([id], new Date(at.getTime() + 300_000), undefined, undefined, undefined, unheld, later);
+    await queue.settle([{ id, outcome: 'source changed' }], later, unheld);
+    expect(await queue.explain({ limit: 1 })).toMatchObject([{ processedAt: null }]);
+    expect(await queue.claim(later, 10, 60_000)).toEqual([]);
+    // Once that claim has run out, the same write lands.
+    const expired = new Date(at.getTime() + 61_000);
+    await queue.retryLater([id], new Date(expired.getTime() + 300_000), undefined, undefined, undefined, unheld, expired);
+    expect(await queue.claim(expired, 10, 60_000)).toEqual([]);
+    expect(await queue.claim(new Date(expired.getTime() + 300_000), 10, 60_000)).toHaveLength(1);
   });
   it('rejects a malformed source or an empty summary', async () => {
     const queue = createMemoryEventQueueStore();

@@ -5,7 +5,10 @@ import { estimateCost } from '../../budget.js';
 import { createMemoryProactiveStore, type ProactiveSpendStore } from '../../store.js';
 import { monthKey } from '../../time.js';
 import type { EventQueueStore } from '../event-queue.js';
-import { createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE, SCREEN_WINDOW } from './service.js';
+import { holdingClaims } from '../lease-guard.js';
+import {
+  createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE, SCREEN_WINDOW, type PriorityServiceOptions,
+} from './service.js';
 import type { PriorityPolicyStore } from './policy.js';
 import {
   arrive, createFakeScorer, eventInput, memoryQueue, minutesAfter, minutesBefore, NOW, readRankingContext, sampleRanking, type FakeScorer,
@@ -22,6 +25,8 @@ function setup(options: {
   clock?: () => number;
   maxScreenMs?: number;
   turns?: () => Promise<boolean>;
+  pi?: PriorityServiceOptions['pi'];
+  sourceInputs?: PriorityServiceOptions['sourceInputs'];
 } = {}) {
   const queue = options.queue ?? memoryQueue();
   const store = createMemoryProactiveStore();
@@ -31,11 +36,13 @@ function setup(options: {
     queue, context: sampleRanking, policies: options.policies ?? store.priorities, scorer, spend: options.spend ?? store.spend,
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.maxScreenMs ? { maxScreenMs: options.maxScreenMs } : {}),
+    ...(options.pi ? { pi: options.pi } : {}),
+    ...(options.sourceInputs ? { sourceInputs: options.sourceInputs } : {}),
     log: (level, fields) => logs.push({ level, fields: { ...fields } }),
   });
   const turns = options.turns ?? (async () => true);
-  const screen = (now: Date = NOW, budgetDkk = 100, limit = 30) => service.screen({
-    now, limit, budgetDkk, signal: new AbortController().signal, turnsAvailable: turns,
+  const screen = (now: Date = NOW, budgetDkk = 100, limit = 30, route?: 'legacy' | 'direct') => service.screen({
+    now, limit, budgetDkk, signal: new AbortController().signal, turnsAvailable: turns, ...(route ? { route } : {}),
   });
   const explain = async () => new Map((await queue.explain({ limit: 500 })).map((record) => [record.id, record]));
   return { queue, store, scorer, service, screen, explain, logs };
@@ -127,8 +134,9 @@ describe('closing and collapsing', () => {
     expect(await screen(late)).toMatchObject({ closed: 0, ordered: [expect.objectContaining({ id: lead.id })] });
     expect((await explain()).get(lead.id)?.processedAt).toBeNull();
 
-    await queue.claimIds(late, [lead.id], 60_000);
-    await queue.retryLater([lead.id], new Date(late.getTime() + 60_000));
+    const claims = holdingClaims(queue);
+    await claims.claimIds(late, [lead.id], 60_000);
+    await claims.retryLater([lead.id], new Date(late.getTime() + 60_000));
     expect(await screen(minutesAfter(120 + 4 * 360 + 2))).toMatchObject({ closed: 1 });
     expect((await explain()).get(lead.id)?.outcome).toBe('below priority floor');
   });
@@ -500,3 +508,71 @@ it('rescans a low score from an older writer before cutting a 501-row window, ev
   expect(result.scoredByModel).toBe(1);
   expect(result.ordered.find(row => row.id === id)?.priority?.score).toBe(original.score);
 });
+
+describe('on the background route', () => {
+  const model = () => 'gpt-6.1-terra';
+  const background = () => createFakeScorer({
+    answer: ({ context, inputs }) => ({
+      scores: inputs.map((input) => ({ ref: input.ref, ...readRankingContext(context, input) })),
+      usage: { model: 'gpt-6.1-terra', inputTokens: 500, outputTokens: 50 },
+    }),
+  });
+
+  it('screens only with PI\'s scorer, and rescores whenever the route or the background model changes', async () => {
+    const pi = background();
+    let selected = 'gpt-6.1-terra';
+    const { queue, screen, scorer, store } = setup({ pi: { model: () => selected, scorer: pi } });
+    const mail = await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+
+    await screen(NOW, 100, 30, 'direct');
+    await screen(NOW, 100, 30, 'direct');
+    expect(pi.calls).toHaveLength(1);
+    expect(asFake(scorer).calls).toHaveLength(0);
+    expect(await store.spend.monthTotalOfKind(monthKey(NOW), 'scoring'))
+      .toBeCloseTo(estimateCost('gpt-6.1-terra', 500, 50).estimatedDkk, 8);
+
+    selected = 'gpt-6.1-sol';
+    await screen(NOW, 100, 30, 'direct');
+    expect(pi.calls).toHaveLength(2);
+    await screen();
+    expect(asFake(scorer).calls).toHaveLength(1);
+    await screen(NOW, 100, 30, 'direct');
+    expect(pi.calls).toHaveLength(3);
+    expect((await queue.explain({ limit: 1 }))[0]).toMatchObject({ id: mail, processedAt: null });
+  });
+
+  it('never asks the legacy scorer, wakes rather than closes when PI\'s cannot be used, and backs each off on its own', async () => {
+    const failing = createFakeScorer({ answer: () => ({ scores: [], failure: 'unavailable' }) });
+    for (const pi of [undefined, { model, scorer: failing }]) {
+      const { queue, screen, scorer } = setup(pi ? { pi } : {});
+      await arrive(queue, minutesBefore(10), 'github', 'push.commits');
+      const result = await screen(NOW, 100, 30, 'direct');
+      expect(result).toMatchObject({ closed: 0, collapsed: 0, wake: 1, wait: 0, scoredByFallback: 1 });
+      await screen(NOW, 100, 30, 'direct');
+      expect(asFake(scorer).calls).toHaveLength(0);
+      await screen();
+      expect(asFake(scorer).calls).toHaveLength(1);
+    }
+    expect(failing.calls).toHaveLength(1);
+  });
+
+  it('closes an already delivered event without paying for a score, and never closes one by age', async () => {
+    const pi = background();
+    let delivered = '';
+    const { queue, screen, explain } = setup({
+      pi: { model, scorer: pi },
+      sourceInputs: async (events) => new Map(events.filter(({ id }) => id === delivered)
+        .map(({ id }) => [id, { receipt: 'x:inbox_only' as const }])),
+    });
+    delivered = await arrive(queue, minutesBefore(10), 'x', 'watch.matched');
+    const todo = await arrive(queue, minutesBefore(20), 'todos', 'observation.changed');
+
+    await screen(NOW, 100, 30, 'direct');
+    expect(pi.calls[0]!.inputs.map(({ signature }) => signature)).toEqual(['todos:observation.changed']);
+    expect((await explain()).get(delivered)?.outcome).toBe('x:inbox_only');
+
+    const later = await screen(minutesAfter(120 + 2 * 360), 100, 30, 'direct');
+    expect(later).toMatchObject({ closed: 0, ordered: [expect.objectContaining({ id: todo })] });
+  });
+});
+

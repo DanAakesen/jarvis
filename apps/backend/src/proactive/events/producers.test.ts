@@ -3,6 +3,7 @@ import type { GithubWebhookMapping } from '../../github/webhook-mapping.js';
 import type { ProactiveSource, SourceFact } from '../types.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
 import { contentField, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
+import { holdingClaims } from './lease-guard.js';
 import { groupKey } from './priority/signals.js';
 import { alertEvent, clashEvents, factEvent, githubEvent, workerEvent } from './producers.js';
 import { createCostSpikeProducer, createSourceChangePoller, detectCostSpike } from './scheduled-producers.js';
@@ -298,9 +299,10 @@ describe('cost spike producer', () => {
     const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
     const fire = () => createCostSpikeProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire();
     await fire();
-    const initial = await queue.claim(now, 10, 1000);
+    const claims = holdingClaims(queue);
+    const initial = await claims.claim(now, 10, 1000);
     expect(initial.filter(event => event.kind === 'spike.daily')).toHaveLength(1);
-    await queue.settle(initial.map(event => ({ id: event.id, outcome: 'silence' })), now);
+    await claims.settle(initial.map(event => ({ id: event.id, outcome: 'silence' })), now);
     now = new Date(NOW.getTime() + 6 * 3_600_000);
     cost = 60;
     await Promise.all([fire(), fire()]);
@@ -465,10 +467,11 @@ describe('mail and calendar change poller', () => {
       settings: async () => settings,
     });
     await poller.poll();
-    const target = (await queue.claim(NOW, 2, 60_000))
+    const claims = holdingClaims(queue);
+    const target = (await claims.claim(NOW, 2, 60_000))
       .find(({ identity }) => identity === 'mail:gmail:again');
     expect(target).toBeDefined();
-    await queue.settle([{ id: target!.id, outcome: 'source disabled', reopenable: true }], NOW);
+    await claims.settle([{ id: target!.id, outcome: 'source disabled', reopenable: true }], NOW);
     settings.sources.mail = false;
     await poller.poll();
     settings.sources.mail = true;
@@ -665,8 +668,9 @@ describe('event identity and scheduling', () => {
       summary: 'Mail', occurredAt: NOW,
     } as const;
     const delivered = await queue.enqueue(deliveredInput, NOW);
-    await queue.claim(NOW, 1, 60_000);
-    await queue.settle([{ id: delivered.id, outcome: 'delivered' }], NOW);
+    const claims = holdingClaims(queue);
+    await claims.claim(NOW, 1, 60_000);
+    await claims.settle([{ id: delivered.id, outcome: 'delivered' }], NOW);
     expect(await queue.enqueue(deliveredInput, new Date(NOW.getTime() + 1)))
       .toEqual({ id: delivered.id, inserted: false });
 
@@ -676,8 +680,8 @@ describe('event identity and scheduling', () => {
       dedupeKey: 'mail:invalidated:v1',
     };
     const invalidated = await queue.enqueue(invalidatedInput, NOW);
-    await queue.claim(NOW, 1, 60_000);
-    await queue.settle([{
+    await claims.claim(NOW, 1, 60_000);
+    await claims.settle([{
       id: invalidated.id,
       outcome: 'source disabled',
       reopenable: true,
@@ -743,9 +747,10 @@ describe('event identity and scheduling', () => {
     };
     const first = await queue.enqueue(original, NOW);
     const updated = await queue.enqueue(changed, new Date(NOW.getTime() + 1));
-    const claimed = await queue.claim(NOW, 10, 60_000);
+    const claims = holdingClaims(queue);
+    const claimed = await claims.claim(NOW, 10, 60_000);
     expect(claimed).toMatchObject([{ id: updated.id }]);
-    await queue.settle([{ id: updated.id, outcome: 'delivered' }], new Date(NOW.getTime() + 2));
+    await claims.settle([{ id: updated.id, outcome: 'delivered' }], new Date(NOW.getTime() + 2));
     const reopened = await queue.enqueue(original, new Date(NOW.getTime() + 3));
     expect(reopened).toMatchObject({ inserted: true });
     expect(reopened.id).not.toBe(first.id);

@@ -386,6 +386,48 @@ The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) uses t
 
 The six-hourly spend check compares ledger totals for today and the previous seven complete Copenhagen days. It can queue one cost alert per local day when both thresholds are met.
 
+### Route fencing and PI's direct route (built, not activated)
+
+The internal setting `pi.brain_route.v1` holds `{route: "legacy" | "direct", epoch}`. Absent means `legacy` at epoch 0, which production runs. This build can run only `legacy`: the [route gate](../apps/backend/src/pi/brain/route.ts) gets that one supported route, so a stored `direct` route or an unreadable value claims no work and logs `route_unsupported` or `route_unreadable`.
+
+These fences also apply on the current route:
+
+- A run keeps the route and epoch it was claimed under. A switch or rollback ends its authority: it starts no further effect and returns undecided changes without spending an attempt.
+- A claim is named by its `claimed_until`, and each run names only the claims it took or read. Settle and retry change a claimed row only for that name. Without a name, settle changes only a row with no live claim and retry only an unclaimed one. When priority screening fails and the wake reads rows without claiming them, both its writes say they hold nothing and give the actual time, so they land on a free or run-out row and never on one claimed again meanwhile. Priority screening closes only rows no claim holds.
+- Within 30 seconds of a claim running out, the wake starts no further effect, publishes no briefing and sends no server notice. That check reads the claim's own expiry, not the database, so claim fencing alone does not fence effects. Revisions built before these fences write without them.
+- Startup recovery fails only runs whose lease has expired, so a new revision cannot end a live run in the old one. A refused claim marks a scheduled slot handled only once that slot's own row is finished and not released. An orphaned run can show `running` until that lease expires (10 minutes).
+- A blocked route (unsupported or unreadable) delays a check instead of spending it. A scheduled slot is not claimed, and Check now answers 503 before a run exists. A run that finds the route blocked after its claim is released (`skipped`, `route_blocked`): it uses no manual allowance, and the same slot row is claimed again once the route allows. A release the database did not take is [held in memory](../apps/backend/src/proactive/released-runs.ts), shared by the sweeps and Check now, and only that write, fenced to its claim, is repeated: after 1 s doubling to 30 s, before the next scheduled claim or Check now, and once more at shutdown. That write starts in the app's connection drain, before anything waits for in-flight work, and each later close point writes again whatever is still pending. Each tries at most twice and, once its write ends, ends the waits still held by older writes that never answered. All waits share two deadlines counted from the first close point: a wait still open after 2 s ends then, and a release reported later gets its own write, waited for until 4 s at the latest (the shutdown has 5 s). Ending a wait cancels no query, so closing the database still waits for one in flight. Once the shutdown has begun, no sweep or check is claimed. If the write has still not landed when the process dies, or when a later claim finds the lease run out, the run ends and counts like any interrupted one.
+
+[`composePiBrain`](../apps/backend/src/pi/brain/composition.ts) builds the route. Production passes only `legacy`, so no direct transport, scorer or tool door is built, and no identity token is requested or model called for them. A build that also passes `direct`, with a Foundry project, identity and PI's settings, composes:
+
+- [`direct.ts`](../apps/backend/src/pi/brain/direct.ts) sends the wake to the Foundry Responses API on PI's own deployment (`store: false`), with no agent, conversation or Chat model. PI reaches the same `/pi/mcp` tools in process, so grants, effects and receipts are unchanged.
+- [`scorer.ts`](../apps/backend/src/pi/brain/scorer.ts) screens waiting events on that model instead of `gpt-6-luna`. Only the model's own score closes an event, age and bursts never do, and a failed or unusable answer leaves the event queued and reports degraded health.
+- Both use an answer only when the model it reports is PI's deployment or the model ARM maps to it (with or without a version date). A wake answer from another model, or one that refuses, runs none of its tool calls and counts as a failed assessment.
+- The route re-reads PI's deployment before each direct claim. Instructions come from PI's served agent version and skill text from the image; a served skill the image lacks sends nothing.
+- Reflection and the inbox review have no direct-route support; they still ask a non-PI model. On the direct route reflection is deferred with its cursor unmoved, while each sweep's inbox review is skipped, writes nothing and logs nothing.
+
+PI's model is `pi.background_model.v1`, separate from Chat's serving agent. `GET/PATCH /settings/pi/background` reads and saves it, with a version that includes the route epoch. On the legacy route the GET answers `{available: false}` and the PATCH 409, so iPhone and Windows show nothing new. The controls exist only in a process that composes and runs the direct worker; a stored `direct` route without one answers 503 on both. A save lands only while the model's version, the route and the epoch still match, checked and written in one transaction. `/settings/pi` stays Chat's; after a route change its version gains `.e<epoch>`, so a version read before a switch or rollback cannot write.
+
+Not covered by the direct route:
+
+- Other models still answer for the Home briefing and brief, Apple Watch task and dictation parsing, inbox capture triage, approval interpretation, health text and photos, mail reply suggestions, and tools with their own model (browser, vision, images).
+- Rehearsals use the legacy scorer and price, and a manual Check now is priced on the legacy model. The old one-shot pipeline (off in production) ignores the route.
+- Rule-based notices (X reset alerts, reminders, cost reports, recovered action receipts) send without PI judging them, and receipt recovery is not fenced by route.
+- A wake with no event claim (a due watch alone) is fenced by route and epoch only.
+
+Client gaps: after a direct save, a model deployment lists the raw role `pi-background` and stays in use after a rollback. No voice or text tool changes PI's model (`set_jarvis_model` sets the Chat role). The web client is unchanged.
+
+Activation is a later change and needs: `direct` added to the supported routes and a writer for `pi.brain_route.v1` (none exists); every older revision drained (they ignore the fences); two-backend, timeout and restart proof on Azure SQL (the claim SQL has run only on a local SQL Server); a live check of the Responses reply and the model name it reports; and a decision on the paths above.
+
+Cutover gates still open in the code, to close before activation:
+
+- **Reflection and inbox review.** PI must keep both, so both need direct-route support first; losing either is not an accepted trade-off. Production, given a stored `direct` route today, runs neither: no sweep slot is claimed, the reflection cursor does not move, and both run again once the route is `legacy`. Waiting still has the limits of any outage: a sweep slot is dropped after 12 hours, the missed-capture audit reads only the last 24 hours of messages, and the weekly inbox review runs only on Sundays.
+- **Dispatch ownership.** Claim, route and source switches are checked before a write's receipt and job handle are prepared; after that only cancellation is checked before it is sent.
+- **Expired heartbeat.** The heartbeat renews a `running` run whose lease has run out, until another claim marks it `lease_lost`.
+- **Restart dedup.** Apart from already-delivered X posts and action notices, a message is deduped only on the same run and text, or the same text that day. Write-ahead receipts are reused only within one wake, and only Vault task and mail-booking jobs leave a resume handle. So a change judged again after a restart can be told or written again.
+- **Valid outcomes and health.** A completed reply with any text counts as a successful assessment, even one that decides nothing about its changes (they stay queued). Health reads ledger turns by deployment name, and backoff and scorer failures are in memory per instance; none of these is per route or epoch.
+- **Pinned pricing and usage.** The wake's budget check and the model call read PI's model separately, so a save between them can reserve at one model's price and record the cost at another's.
+
 ## Reply push and reminders
 
 The delivery ticker saves each due task reminder and its everyday Chat message in one SQL transaction. The finding ID identifies the occurrence across retries and links the message to its task details. A committed message wakes connected chat clients. APNs and web push retain their existing delivery receipts.

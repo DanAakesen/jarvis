@@ -1401,8 +1401,95 @@ describe('scheduler failures: where they happen, what was thrown, and what still
   });
 });
 
+describe('two processes on one store: a restart never takes a run another revision still holds', () => {
+  type Run = NonNullable<Parameters<typeof createProactiveScheduler>[0]['run']>;
+  const SLOT_TIME = new Date('2026-11-15T06:00:30.000Z');
+  const minutes = (count: number) => new Date(SLOT_TIME.getTime() + count * 60_000);
+
+  it('leaves a valid lease alone at startup, keeps the slot open while it is held and claims it afterwards', async () => {
+    let now = SLOT_TIME;
+    const store = createMemoryProactiveStore(OWNER, () => now);
+    const held = (await store.runs.claim({ trigger: 'manual', slot: null, now }))!;
+    const run = vi.fn<Run>(async () => undefined);
+    const scheduler = createProactiveScheduler({ store, now: () => now, run, logger: { warn: vi.fn() } });
+    await scheduler.start();
+    expect(await store.runs.latest()).toMatchObject({ id: held.run.id, status: 'running' });
+    expect(run).not.toHaveBeenCalled();
+    now = minutes(1);
+    await scheduler.tick();
+    expect(run).not.toHaveBeenCalled();
+    expect(await store.runs.finish(held.run.id, held.generation, 'done', null, 0, now)).toBe(true);
+    now = minutes(2);
+    await scheduler.tick();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    expect(run.mock.calls[0]![0]).toMatchObject({ run: { trigger: 'scheduled', status: 'running' } });
+    await scheduler.stop();
+  });
+
+  it('takes over an abandoned lease once it expires, and the old holder can no longer finish it', async () => {
+    let now = SLOT_TIME;
+    const store = createMemoryProactiveStore(OWNER, () => now);
+    const orphan = (await store.runs.claim({ trigger: 'manual', slot: null, now }))!;
+    const run = vi.fn<Run>(async () => undefined);
+    const scheduler = createProactiveScheduler({ store, now: () => now, run, logger: { warn: vi.fn() } });
+    await scheduler.start();
+    expect(run).not.toHaveBeenCalled();
+    now = minutes(11);
+    await scheduler.tick();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    expect(run.mock.calls[0]![0]).toMatchObject({ run: { trigger: 'catchup' } });
+    expect((await store.runs.list(5)).find(entry => entry.id === orphan.run.id))
+      .toMatchObject({ status: 'failed', reason: 'lease_lost' });
+    expect(await store.runs.finish(orphan.run.id, orphan.generation, 'done', null, 0, now)).toBe(false);
+    await scheduler.stop();
+  });
+
+  it('runs a slot whose claim was refused by a run that finished before anyone looked, and leaves a settled one alone', async () => {
+    const store = createMemoryProactiveStore(OWNER, () => SLOT_TIME);
+    const held = (await store.runs.claim({ trigger: 'manual', slot: null, now: SLOT_TIME }))!;
+    const claim = store.runs.claim.bind(store.runs);
+    let busy = true;
+    const claims = vi.fn(async (input: Parameters<typeof claim>[0]) => {
+      const taken = await claim(input);
+      if (busy) {
+        busy = false;
+        await store.runs.finish(held.run.id, held.generation, 'done', null, 0, SLOT_TIME);
+      }
+      return taken;
+    });
+    store.runs.claim = claims;
+    const run = vi.fn<Run>(async (taken) => {
+      await store.runs.finish(taken.run.id, taken.generation, 'done', null, 0, SLOT_TIME);
+    });
+    const scheduler = () => createProactiveScheduler({ store, now: () => SLOT_TIME, run, logger: { warn: vi.fn() } });
+    const first = scheduler();
+    await first.tick();
+    expect(run).not.toHaveBeenCalled();
+    await first.tick();
+    await vi.waitFor(async () => expect(await store.runs.list(5))
+      .toContainEqual(expect.objectContaining({ slot: '2026-11-15T07:00', status: 'done' })));
+    await first.stop();
+
+    const restarted = scheduler();
+    claims.mockClear();
+    await restarted.tick();
+    await restarted.tick();
+    expect(claims).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    await restarted.stop();
+  });
+
+  it('fails only expired leases at startup', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    const claim = (await store.runs.claim({ trigger: 'manual', slot: null, now: SLOT_TIME }))!;
+    expect(await store.runs.markInterruptedOnStartup(minutes(9))).toBe(0);
+    expect(await store.runs.markInterruptedOnStartup(minutes(10))).toBe(1);
+    expect(await store.runs.latest()).toMatchObject({ id: claim.run.id, status: 'failed', reason: 'interrupted_by_restart' });
+  });
+});
+
 describe('a manual check that fails', () => {
-  async function manual(options: { run: () => Promise<void>; breakFinish?: boolean }) {
+  async function manual(options: { run: () => Promise<void>; breakFinish?: boolean; canRun?: () => Promise<boolean> }) {
     const app = Fastify();
     app.decorateRequest('principal', null);
     app.addHook('onRequest', async (request) => { (request as unknown as { principal: unknown }).principal = { objectId: OWNER }; });
@@ -1412,6 +1499,7 @@ describe('a manual check that fails', () => {
     registerProactiveRoutes(app as never, {
       store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
       databaseAvailable: false, registerItemDetail: true, now: () => NOW, run: options.run,
+      ...(options.canRun ? { canRun: options.canRun } : {}),
     });
     await app.ready();
     return { app, store, warn };
@@ -1430,6 +1518,17 @@ describe('a manual check that fails', () => {
     expect((await app.inject({ method: 'POST', url: '/proactive/runs' })).statusCode).toBe(202);
     await vi.waitFor(() => expect(warn).toHaveBeenCalledWith({ reason: 'internal_error', stage: 'manual_run_finish', errorClass: 'Error' }, 'proactive.failed'));
     expect(JSON.stringify(warn.mock.calls)).not.toContain('private');
+    await app.close();
+  });
+
+  it('is refused before it claims a run while the route blocks new work', async () => {
+    const run = vi.fn(async () => {});
+    const { app, store } = await manual({ run, canRun: async () => false });
+    const response = await app.inject({ method: 'POST', url: '/proactive/runs' });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ error: 'not_available' });
+    expect(await store.runs.list(1)).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
     await app.close();
   });
 });

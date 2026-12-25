@@ -325,7 +325,7 @@ export function scriptedGateway(
     wakes,
     async runBrain(input) {
       const run: PiBrainRun = {
-        runId: input.runId, sent: [], actions: [], wrote: [], looked: [], startJob: input.startJob,
+        runId: input.runId, sent: [], actions: [], wrote: [], looked: [], startJob: input.startJob, holdsLease: input.holdsLease,
         basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
         evidence: input.evidence ? [...input.evidence] : [],
       };

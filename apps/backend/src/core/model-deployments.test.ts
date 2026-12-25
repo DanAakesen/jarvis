@@ -2440,5 +2440,21 @@ describe('Model deployment create, update, approval, stale guard and async readb
     const solOption = degradedOptions.deployments.find((d) => d.name === 'gpt-6.2-sol');
     expect(solOption?.activeRoles).toBeUndefined();
     expect(solOption?.inUse).toBeUndefined();
+
+    // PI's own saved model keeps its deployment protected even though no role or agent points there.
+    livePiModel = 'gpt-6.1-terra';
+    const ownModelWorkflow = createModelDeploymentWorkflow({
+      catalogue,
+      settings: { ...settingsStore, readInternal: async () => JSON.stringify({ model: 'gpt-6.2-sol', reasoningEffort: 'low' }) },
+      client,
+      readActivePiModel: async () => livePiModel,
+      confirm: async (_kind, _summary, action) => action(),
+      sleep: async () => {},
+    });
+    const protectedOptions = await ownModelWorkflow.readDeploymentOptions({ fresh: true });
+    expect(protectedOptions.deployments.find((d) => d.name === 'gpt-6.2-sol'))
+      .toMatchObject({ activeRoles: ['pi-background'], inUse: true });
+    await expect(ownModelWorkflow.delete('gpt-6.2-sol')).rejects.toMatchObject({ statusCode: 409, code: 'conflict' });
+    expect(state.writes.filter((w) => w.method === 'DELETE')).toHaveLength(0);
   });
 });

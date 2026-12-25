@@ -558,6 +558,87 @@ final class JarvisPiSettingsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testBackgroundSelectionUsesItsOwnRouteBeforeAnythingIsChosen() async throws {
+        let transport = PiSettingsFakeTransport([
+            .response(jsonResponse(status: 200, body: backgroundBody(
+                model: NSNull(), effort: NSNull(), version: "bg-v1.e1",
+                health: ["status": "degraded", "reason": "no_model", "consecutiveFailures": 0]
+            ))),
+            .response(jsonResponse(status: 200, body: backgroundBody(
+                model: "m1", effort: "low", version: "bg-v2.e1",
+                health: ["status": "unknown", "consecutiveFailures": 0]
+            ))),
+        ])
+        let api = JarvisSettingsClient(
+            client: try makeClient(transport: transport, tokenStore: PiSettingsTokenStore(token: "js.fixture"))
+        )
+        let model = JarvisPiSettingsModel.background(client: api)
+
+        await model.load()
+        XCTAssertEqual(model.saved?.model, "")
+        XCTAssertFalse(model.canSave)
+        model.selectModel("m1")
+        XCTAssertEqual(model.stagedReasoningEffort, "low")
+        await model.save()
+
+        XCTAssertEqual(model.saved?.model, "m1")
+        XCTAssertEqual(model.saved?.health?.status, "unknown")
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.get, .patch])
+        XCTAssertEqual(requests.map(\.url.path), ["/api/settings/pi/background", "/api/settings/pi/background"])
+    }
+
+    @MainActor
+    func testBackgroundRollbackHidesTheSelectionAndReportsADroppedChange() async throws {
+        let available = backgroundBody(
+            model: "m1", effort: "low", version: "bg-v1.e1", health: ["status": "ok", "consecutiveFailures": 0]
+        )
+        let transport = PiSettingsFakeTransport([
+            .response(jsonResponse(status: 200, body: available)),
+            .response(jsonResponse(status: 200, body: ["available": false])),
+            .response(jsonResponse(status: 200, body: available)),
+        ])
+        let api = JarvisSettingsClient(
+            client: try makeClient(transport: transport, tokenStore: PiSettingsTokenStore(token: "js.fixture"))
+        )
+        let model = JarvisPiSettingsModel.background(client: api)
+        await model.load()
+        model.selectReasoningEffort("medium")
+
+        await model.load(force: true)
+        XCTAssertEqual(model.loadState, .unsupported)
+        XCTAssertNil(model.saved)
+        XCTAssertTrue(model.droppedStagedChange)
+
+        await model.load(force: true)
+        XCTAssertEqual(model.saved?.model, "m1")
+        XCTAssertFalse(model.droppedStagedChange)
+        XCTAssertFalse(model.hasStagedChanges)
+    }
+
+    func testBackgroundHealthSaysWhatIsWrong() {
+        func describe(_ health: JarvisPiBackgroundHealth, hasModel: Bool = true) -> String {
+            JarvisPiSettingsLogic.healthDescription(health, hasModel: hasModel, time: { _ in "T" })
+        }
+        let noModel = JarvisPiBackgroundHealth(status: "degraded", reason: "no_model")
+        XCTAssertEqual(describe(noModel, hasModel: false), JarvisSettingsLocalization.string(.piHealthNoModel))
+        XCTAssertEqual(describe(noModel), JarvisSettingsLocalization.string(.piHealthNotOffered))
+        XCTAssertEqual(
+            describe(JarvisPiBackgroundHealth(
+                status: "degraded", reason: "failures", consecutiveFailures: 2, lastFailureAt: "x"
+            )),
+            "2 attempts in a row have failed. Waiting changes are kept. Last failure T."
+        )
+        XCTAssertEqual(
+            describe(JarvisPiBackgroundHealth(status: "ok", lastSuccessAt: "x")),
+            "Last answer T."
+        )
+        XCTAssertEqual(JarvisPiSettingsLogic.formattedHealthTime("not a time"), "not a time")
+        let timestamp = "2026-12-25T06:00:00.000Z"
+        XCTAssertNotEqual(JarvisPiSettingsLogic.formattedHealthTime(timestamp), timestamp)
+    }
+
     func testPiLocalizationKeysResolveAndUnrelatedSettingsRolesRemainIntact() async throws {
         let keys: [JarvisSettingsLocalizationKey] = [
             .minimal,
@@ -587,6 +668,28 @@ final class JarvisPiSettingsTests: XCTestCase {
             .piUnknownEffectUnverified,
             .piSaveRejected,
             .piRefreshFailed,
+            .piChatNote,
+            .piBackgroundNote,
+            .piNotChosen,
+            .piChooseModel,
+            .piChooseEffort,
+            .piChooseModelFirst,
+            .piDroppedChange,
+            .piHealthTitle,
+            .piHealthStatusOk,
+            .piHealthStatusDegraded,
+            .piHealthStatusUnknown,
+            .piHealthStatusOff,
+            .piHealthNoModel,
+            .piHealthNotOffered,
+            .piHealthNotPriced,
+            .piHealthOneFailure,
+            .piHealthFailures,
+            .piHealthLastFailure,
+            .piHealthLastAnswer,
+            .piHealthNoProblems,
+            .piHealthNoAnswer,
+            .piHealthOff,
         ]
         for key in keys {
             let localized = JarvisSettingsLocalization.string(key)
@@ -943,6 +1046,18 @@ final class JarvisPiSettingsTests: XCTestCase {
             models: models,
             reasoningEffortsByModel: efforts
         )
+    }
+
+    private func backgroundBody(model: Any, effort: Any, version: String, health: [String: Any]) -> [String: Any] {
+        [
+            "available": true,
+            "model": model,
+            "reasoningEffort": effort,
+            "version": version,
+            "models": ["m1"],
+            "reasoningEffortsByModel": ["m1": ["low", "medium"]],
+            "health": health,
+        ]
     }
 
     private func makeClient(
