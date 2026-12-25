@@ -404,7 +404,7 @@ These fences also apply on the current route:
 - [`scorer.ts`](../apps/backend/src/pi/brain/scorer.ts) screens waiting events on that model instead of `gpt-6-luna`. Only the model's own score closes an event, age and bursts never do, and a failed or unusable answer leaves the event queued and reports degraded health.
 - Both use an answer only when the model it reports is PI's deployment or the model ARM maps to it (with or without a version date). A wake answer from another model, or one that refuses, runs none of its tool calls and counts as a failed assessment.
 - The route re-reads PI's deployment before each direct claim. Instructions come from PI's served agent version and skill text from the image; a served skill the image lacks sends nothing.
-- Reflection and the inbox review still ask a non-PI model, so they are held on the direct route.
+- Reflection and the inbox review have no direct-route support; they still ask a non-PI model. On the direct route reflection is deferred with its cursor unmoved, while each sweep's inbox review is skipped, writes nothing and logs nothing.
 
 PI's model is `pi.background_model.v1`, separate from Chat's serving agent. `GET/PATCH /settings/pi/background` reads and saves it, with a version that includes the route epoch. On the legacy route the GET answers `{available: false}` and the PATCH 409, so iPhone and Windows show nothing new. The controls exist only in a process that composes and runs the direct worker; a stored `direct` route without one answers 503 on both. A save lands only while the model's version, the route and the epoch still match, checked and written in one transaction. `/settings/pi` stays Chat's; after a route change its version gains `.e<epoch>`, so a version read before a switch or rollback cannot write.
 
@@ -421,6 +421,7 @@ Activation is a later change and needs: `direct` added to the supported routes a
 
 Cutover gates still open in the code, to close before activation:
 
+- **Reflection and inbox review.** PI must keep both, so both need direct-route support first; losing either is not an accepted trade-off. Production, given a stored `direct` route today, runs neither: no sweep slot is claimed, the reflection cursor does not move, and both run again once the route is `legacy`. Waiting still has the limits of any outage: a sweep slot is dropped after 12 hours, the missed-capture audit reads only the last 24 hours of messages, and the weekly inbox review runs only on Sundays.
 - **Dispatch ownership.** Claim, route and source switches are checked before a write's receipt and job handle are prepared; after that only cancellation is checked before it is sent.
 - **Expired heartbeat.** The heartbeat renews a `running` run whose lease has run out, until another claim marks it `lease_lost`.
 - **Restart dedup.** Apart from already-delivered X posts and action notices, a message is deduped only on the same run and text, or the same text that day. Write-ahead receipts are reused only within one wake, and only Vault task and mail-booking jobs leave a resume handle. So a change judged again after a restart can be told or written again.

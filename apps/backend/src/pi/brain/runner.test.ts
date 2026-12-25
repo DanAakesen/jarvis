@@ -36,6 +36,9 @@ import { createDecisionLog } from './decision-log.js';
 import { holdWhileRehearsing } from './rehearsal.js';
 import { MIN_WAKE_GAP_MS, createBrain, heldEventNotice, type BrainOptions } from './runner.js';
 import { createBrainRouteGate } from './route.js';
+import { composePiBrain } from './composition.js';
+import { createProfileReflectionJob } from './reflection.js';
+import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import { parseMorningCheckIn, MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import { GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
@@ -330,6 +333,55 @@ describe('the brain route fence', () => {
     await vi.waitFor(async () => { await sweeps.tick(); expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done' }); });
     expect(t.gateway.wakes).toHaveLength(1);
     expect(await t.proactive.runs.list(10)).toHaveLength(1);
+  });
+
+  it('keeps reflection and the inbox review waiting under a direct route this build cannot run, then runs both on legacy', async () => {
+    let stored = moved('direct', 1);
+    const piBrain = composePiBrain({
+      supported: ['legacy'], settingsStore: { read: async () => ({}), write: async () => {}, readInternal: async () => stored },
+      modelCatalogue: { read: async () => { throw new Error('unused'); } },
+    });
+    const message = { id: '3', text: 'I run at the lake before work.', at: new Date('2026-11-16T09:00:00Z') };
+    const cursor = createMemoryProfileReflectionCursorStore('2');
+    const generate = vi.fn(async () => JSON.stringify({ aboutMe: null, memories: [], vaultMap: null }));
+    const reflection = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true }),
+      messages: { readAfter: async (after) => (BigInt(message.id) > BigInt(after) ? [message] : []) }, cursor,
+      profile: { read: async () => '', write: async () => {} },
+      memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
+      embeddingModel: 'fixture', generate, now: () => new Date('2026-11-16T20:00:00Z'),
+    });
+    const review = vi.fn(async () => {});
+    const logs = captureLogs();
+    const t = setup({
+      route: piBrain.route, start: '2026-11-16T17:00:30Z', logger: logs.logger,
+      runReflection: piBrain.legacyModelWork(async (): Promise<'done' | 'idle' | 'deferred'> =>
+        (await reflection.run(signal())).outcome === 'completed' ? 'done' : 'idle', 'deferred'),
+      afterScheduledWake: piBrain.legacyModelWork(review, undefined),
+    });
+    const brain = holdWhileRehearsing(t.brain, () => false);
+    const scheduler = createProactiveScheduler({
+      store: t.proactive, now: t.now, run: brain.runScheduled, deferSlot: brain.deferScheduledSlot, onTick: brain.tick,
+    });
+    await t.ready;
+    await t.enqueue(failedReminder);
+    await scheduler.tick(); // the 18:00 sweep
+    t.advance(3 * 60 * 60_000); // 21:00, when reflection is due
+    await scheduler.tick();
+    expect(await t.proactive.runs.list(10)).toEqual([]);
+    expect([t.gateway.wakes.length, review.mock.calls.length, generate.mock.calls.length]).toEqual([0, 0, 0]);
+    expect(await cursor.read()).toBe('2');
+    expect(logs.named('pi.brain')).toEqual([{ level: 'warn', message: 'pi.brain', data: { reason: 'route_unsupported' } }]);
+
+    stored = moved('legacy', 2);
+    await scheduler.tick();
+    await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1));
+    await scheduler.stop();
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done' });
+    expect(t.gateway.wakes[0]?.body).toContain(failedReminder.summary);
+    t.advance(MIN_WAKE_GAP_MS);
+    await expect(brain.tick(signal())).resolves.toMatchObject({ outcome: 'reflected' });
+    expect(await cursor.read()).toBe('3');
   });
 });
 
