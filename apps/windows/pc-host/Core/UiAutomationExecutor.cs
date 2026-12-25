@@ -49,6 +49,9 @@ public interface IUiAutomationProvider
     // The reading input is bound to. It also holds the window's selected tabs, such as the Chrome tab.
     UiAutomationView? ObserveForInput(CancellationToken cancellationToken) => Observe(cancellationToken);
 
+    // Whether the control is an editor that already has text, which setting its value would replace.
+    bool HoldsText(UiAutomationControl control) => false;
+
     // Acts only while the target window is still in front. stillTargeted runs right before the effect and throws
     // when the window no longer shows what was named.
     void Act(
@@ -271,7 +274,15 @@ public sealed class UiAutomationExecutor
             return false;
 
         cancellationToken.ThrowIfCancellationRequested();
-        _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken, stillTargeted);
+        var atInput = stillTargeted;
+        // Text Dan has in Notepad is only replaced when he asked to overwrite it, whatever named the editor.
+        if (action == UiAutomationAction.Type && !confirmed && snapshot.View.Application == "notepad")
+            atInput = () =>
+            {
+                stillTargeted?.Invoke();
+                if (_provider.HoldsText(current)) throw new UiAutomationRefusedException("has_text");
+            };
+        _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken, atInput);
         _snapshot = null;
         return true;
     }

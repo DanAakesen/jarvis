@@ -46,6 +46,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private readonly ConcurrentDictionary<string, NewDocument> _newDocuments = new(StringComparer.OrdinalIgnoreCase);
     // Apps started and not yet answered.
     private readonly ConcurrentDictionary<string, bool> _opening = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ForegroundTrail _trail = new();
     // The window each kind of observation named, so input based on it is held to the same target.
     private string? _observedWindow, _capturedWindow;
 
@@ -99,7 +100,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "open_file" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
                 expectFile: true, command.WindowIdentity, cancellationToken).ConfigureAwait(false),
             "active_window" => ReadActiveWindow(command.WindowIdentity),
-            "previous_window" => ReadPreviousWindow(),
+            "previous_window" => ReadPreviousWindow(command.Arguments),
             "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, cancellationToken)
                 .ConfigureAwait(false),
             "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken)),
@@ -1035,6 +1036,17 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         !IsIconic(handle) && (GetWindowLong(handle, -20) & (0x8 | 0x80 | 0x08000000)) == 0 &&
         !(DwmGetWindowAttribute(handle, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0);
 
+    bool IWindowSystem.IsShellSurface(IntPtr handle) => ProcessName(handle) switch
+    {
+        "startmenuexperiencehost" or "searchhost" or "searchapp" or "shellexperiencehost" or "textinputhost" or
+            "lockapp" or "logonui" => true,
+        // The taskbar, desktop and Alt+Tab are Explorer's; its folder windows and dialogs are worked in.
+        "explorer" => ((IPointDesktop)this).ClassName(handle) is not ("CabinetWClass" or "#32770"),
+        _ => false,
+    };
+
+    WindowIdentity? IWindowSystem.Identify(IntPtr handle) => Identify(handle);
+
     DesktopWindow? IWindowSystem.Describe(IntPtr handle)
     {
         if (!IsWindow(handle) || !IsWindowVisible(handle)) return null;
@@ -1424,19 +1436,35 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     public static string ReadActiveWindowTitle() => ReadTitle(GetForegroundWindow());
 
-    // Dan types in Jarvis, so the window he worked in before is the first one of another process behind the front one.
-    private object ReadPreviousWindow()
+    // Another window took the foreground. Called on the UI thread, so it touches nothing commands own.
+    internal void NoteForeground(IntPtr handle)
     {
-        var front = _windows.Describe(_windows.Foreground) ?? throw new CommandRefusedException("not_found");
-        var previous = _windows.Windows()
-            .Where(_windows.IsWorkWindow)
-            .Select(_windows.Describe)
-            .OfType<DesktopWindow>()
-            .FirstOrDefault(window => window.Identity.ProcessId != front.Identity.ProcessId &&
-                window.Identity.IsVerifiable) ?? throw new CommandRefusedException("not_found");
-        var windowId = _switcher.Remember(previous.Identity) ?? throw new CommandRefusedException("not_found");
+        if (!_windows.IsShellSurface(handle) && _windows.Identify(handle) is { } window) _trail.Note(window);
+    }
+
+    // Dan types in Jarvis, so "here" is the window he last had in front before it, which the stacking order alone
+    // does not tell. Only while he is still in the Jarvis window he asked from.
+    private object ReadPreviousWindow(JsonElement arguments)
+    {
+        if (_switcher.FindById(arguments.GetProperty("from").GetString()!) is not { } from || !IsJarvisInFront(from))
+            throw new CommandRefusedException("taken");
+        var last = _trail.Latest(window => !IsSameProcess(window, from) &&
+            _windows.Describe(window.Handle)?.Identity == window);
+        // One that cannot be worked in now, such as a minimised one, is not swapped for an older one.
+        var previous = last is { IsVerifiable: true } found && _windows.IsWorkWindow(found.Handle)
+            ? _windows.Describe(found.Handle)
+            : null;
+        if (previous is null || _switcher.Remember(previous.Identity) is not { } windowId)
+            throw new CommandRefusedException("not_found");
         return new { windowId, application = previous.ProcessName };
     }
+
+    private bool IsJarvisInFront(WindowIdentity from) =>
+        _windows.Describe(_windows.Foreground) is { ProcessName: "jarvis" } front &&
+        IsSameProcess(front.Identity, from);
+
+    private static bool IsSameProcess(WindowIdentity one, WindowIdentity other) =>
+        one.ProcessId == other.ProcessId && one.ProcessStartTicks == other.ProcessStartTicks;
 
     private async Task<object> FocusWindowAsync(
         JsonElement arguments, bool windowIdentity, CancellationToken cancellationToken)
@@ -1446,9 +1474,19 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             ? _switcher.FindById(requested)
             : _switcher.FindByTitle(arguments.GetProperty("title").GetString()!)) ??
             throw new CommandRefusedException("not_found");
+        // From is the Jarvis window Dan asked from: the target is raised only while he is still there or in it.
+        Func<bool>? mayActivate = null;
+        if (arguments.TryGetProperty("from", out var asked))
+        {
+            var from = _switcher.FindById(asked.GetString()!);
+            mayActivate = () => _windows.Foreground == window.Handle ||
+                _windows.RootOwner(_windows.Foreground) == window.Handle ||
+                from is { } jarvis && IsJarvisInFront(jarvis);
+            if (!mayActivate()) throw new CommandRefusedException("taken");
+        }
         InvalidateSnapshots();
-        var windowId = await _switcher.FocusAsync(window, cancellationToken).ConfigureAwait(false) ??
-            throw new CommandRefusedException("failed");
+        var windowId = await _switcher.FocusAsync(window, cancellationToken, mayActivate).ConfigureAwait(false) ??
+            throw new CommandRefusedException(mayActivate?.Invoke() == false ? "taken" : "failed");
         // Raising the window can change what it shows.
         if (requested is not null && _switcher.FindById(requested) is null)
             throw new CommandRefusedException("not_found");

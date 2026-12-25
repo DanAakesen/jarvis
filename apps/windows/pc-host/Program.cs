@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Jarvis.PcHost.Core;
@@ -61,6 +62,8 @@ sealed class HostContext : ApplicationContext
     private WakeWordListener? _wake;
     private CancellationTokenSource? _wakeStopping;
     private bool _lastExtension, _lastWake;
+    private readonly WinEventProc _foregroundChanged;
+    private readonly IntPtr _foregroundHook;
 
     public HostContext()
     {
@@ -72,6 +75,14 @@ sealed class HostContext : ApplicationContext
             extensionPort: _extension, keyboardExecutor: keyboard,
             focusedWindow: WindowsCommandExecutor.IdentifyForeground);
         _commands = new WindowsCommandExecutor(keyboard, _dispatcher);
+        // Which windows Dan had in front, noted as it happens (EVENT_SYSTEM_FOREGROUND), starting with this one.
+        _foregroundChanged = (_, _, window, _, _, _, _) =>
+        {
+            try { _commands.NoteForeground(window); }
+            catch (Exception exception) when (exception is not OutOfMemoryException) { }
+        };
+        _foregroundHook = SetWinEventHook(3, 3, IntPtr.Zero, _foregroundChanged, 0, 0, 0);
+        _commands.NoteForeground(GetForegroundWindow());
         _ = Task.Run(_commands.WarmInstalledApps);
         _ = Task.Run(ReadAsync);
         _ = Task.Run(WorkAsync);
@@ -83,10 +94,24 @@ sealed class HostContext : ApplicationContext
         _stopping.Cancel();
         _wakeStopping?.Cancel();
         try { _extension.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(1)); } catch { }
+        if (_foregroundHook != IntPtr.Zero) _ = UnhookWinEvent(_foregroundHook);
         _browser.Dispose();
         _dispatcher.Dispose();
         base.ExitThreadCore();
     }
+
+    private delegate void WinEventProc(
+        IntPtr hook, uint eventType, IntPtr window, int objectId, int childId, uint thread, uint time);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr module, WinEventProc callback,
+        uint processId, uint threadId, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(IntPtr hook);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     // The app closing its end of stdin is the signal to stop: this program never outlives the app.
     private async Task ReadAsync()

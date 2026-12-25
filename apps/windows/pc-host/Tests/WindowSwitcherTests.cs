@@ -243,31 +243,90 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
-    public async Task PreviousWindow_IsTheFirstWorkWindowBehindTheFrontProgram()
+    public async Task PreviousWindow_IsTheOneDanLeftForJarvis()
     {
-        var overlay = _desktop.Add(2, "Jarvis Live", "jarvis", processId: 50);
+        var (executor, jarvis, mail, editor) = InFrontOfJarvis();
+        var from = await ActiveWindow(executor);
+
+        // Mail is higher in the stacking order; the editor is where Dan was.
+        var previous = await Run(executor, "previous_window", new { from });
+
+        Assert.Equal("editor", previous.GetProperty("application").GetString());
+        var windowId = previous.GetProperty("windowId").GetString();
+        Assert.True((await Run(executor, "focus_window", new { windowId, from })).GetProperty("activated").GetBoolean());
+        Assert.Equal(editor, _desktop.Foreground);
+        // Asking again while already there raises nothing.
+        await Run(executor, "focus_window", new { windowId, from });
+        Assert.Equal([editor], _desktop.Activations);
+
+        _desktop.Foreground = jarvis;
+        _desktop.NotWork.Add(editor);
+        // One he can no longer work in is not swapped for an older one.
+        Assert.Equal("not_found", await Refused(executor, "previous_window", new { from }));
+        Assert.Equal("taken", await Refused(executor, "previous_window", new { from = windowId }));
+        Assert.Equal("not_allowed", await Refused(executor, "previous_window", new { }));
+    }
+
+    [Theory]
+    [InlineData("before the window is picked")]
+    [InlineData("before it is raised")]
+    [InlineData("while it is being raised")]
+    public async Task PreviousWindow_TakesNothingBackOnceDanMovesOn(string moved)
+    {
+        var (executor, _, mail, editor) = InFrontOfJarvis();
+        var from = await ActiveWindow(executor);
+        if (moved == "before the window is picked")
+        {
+            _desktop.Foreground = mail;
+            Assert.Equal("taken", await Refused(executor, "previous_window", new { from }));
+            Assert.Empty(_desktop.Activations);
+            return;
+        }
+        var windowId = (await Run(executor, "previous_window", new { from })).GetProperty("windowId").GetString();
+        if (moved == "before it is raised") _desktop.Foreground = mail;
+        // Windows gives Dan's own switch the foreground while the raise is retried.
+        else _desktop.Activated = _ => _desktop.Foreground = mail;
+
+        Assert.Equal("taken", await Refused(executor, "focus_window", new { windowId, from }));
+
+        Assert.Equal(mail, _desktop.Foreground);
+        Assert.Equal(moved == "before it is raised" ? [] : [editor], _desktop.Activations);
+    }
+
+    [Fact]
+    public async Task PreviousWindow_IsUnknownBeforeDanHasBeenAnywhereElse()
+    {
         var jarvis = _desktop.Add(3, "Jarvis", "jarvis", processId: 50);
-        _desktop.NotWork.Add(_desktop.Add(4, "Tucked away", "notes"));
+        _desktop.Add(5, "Draft - Editor", "editor");
+        _desktop.Foreground = jarvis;
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        executor.NoteForeground(jarvis);
+
+        Assert.Equal("not_found",
+            await Refused(executor, "previous_window", new { from = await ActiveWindow(executor) }));
+    }
+
+    // Dan was in the editor and is now in Jarvis; mail lies above the editor behind Jarvis.
+    private (WindowsCommandExecutor, IntPtr Jarvis, IntPtr Mail, IntPtr Editor) InFrontOfJarvis()
+    {
+        var jarvis = _desktop.Add(3, "Jarvis", "jarvis", processId: 50);
+        var mail = _desktop.Add(4, "Inbox", "mail");
         var editor = _desktop.Add(5, "Draft - Editor", "editor");
         _desktop.Foreground = jarvis;
         var executor = new WindowsCommandExecutor(null, null, _desktop);
-        async Task<JsonElement> Run(string command) => JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
-            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(new { }), true),
-            CancellationToken.None));
-
-        _desktop.Close(_chat);
-        var previous = await Run("previous_window");
-
-        Assert.Equal("editor", previous.GetProperty("application").GetString());
-        _desktop.Foreground = editor;
-        Assert.Equal((await Run("active_window")).GetProperty("windowId").GetString(),
-            previous.GetProperty("windowId").GetString());
-        Assert.Empty(_desktop.Activations);
-        _desktop.NotWork.Add(editor);
-        _desktop.Foreground = overlay;
-        Assert.Equal("not_found",
-            (await Assert.ThrowsAsync<CommandRefusedException>(() => Run("previous_window"))).Code);
+        foreach (var window in new[] { mail, editor, jarvis }) executor.NoteForeground(window);
+        return (executor, jarvis, mail, editor);
     }
+
+    private static async Task<JsonElement> Run(WindowsCommandExecutor executor, string command, object arguments) =>
+        JsonSerializer.SerializeToElement(await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+            JsonSerializer.SerializeToElement(arguments), true), CancellationToken.None));
+
+    private static async Task<string> Refused(WindowsCommandExecutor executor, string command, object arguments) =>
+        (await Assert.ThrowsAsync<CommandRefusedException>(() => Run(executor, command, arguments))).Code;
+
+    private static async Task<string> ActiveWindow(WindowsCommandExecutor executor) =>
+        (await Run(executor, "active_window", new { })).GetProperty("windowId").GetString()!;
 
     [Fact]
     public async Task Observe_BoundToAWindow_IsRefusedWhenItLosesTheForeground()

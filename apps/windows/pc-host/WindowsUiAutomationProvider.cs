@@ -78,14 +78,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         public void Press(AutomationElement element) =>
             ((InvokePattern)element.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
 
-        public bool IsEmpty(AutomationElement element)
-        {
-            // An empty rich text editor still reports its last paragraph mark.
-            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
-                return ((TextPattern)text).DocumentRange.GetText(3) is "" or "\r" or "\n" or "\r\n";
-            return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) &&
-                ((ValuePattern)value).Current.Value.Length == 0;
-        }
+        public bool IsEmpty(AutomationElement element) => IsEmptyEditor(element);
 
         public bool HasFocus(AutomationElement element) => element.Current.HasKeyboardFocus;
 
@@ -213,6 +206,19 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         // Finding the pattern calls into the app, so the window and the cancellation are checked after it.
         InputGuard.Run(target, GetForegroundWindow, WindowsCommandExecutor.Identify, effect, cancellationToken,
             stillTargeted);
+    }
+
+    public bool HoldsText(UiAutomationControl control) =>
+        control.NativeElement is AutomationElement element &&
+        element.Current.ControlType == ControlType.Document && !IsEmptyEditor(element);
+
+    private static bool IsEmptyEditor(AutomationElement element)
+    {
+        // An empty rich text editor still reports its last paragraph mark.
+        if (element.TryGetCurrentPattern(TextPattern.Pattern, out var text))
+            return ((TextPattern)text).DocumentRange.GetText(3) is "" or "\r" or "\n" or "\r\n";
+        return element.TryGetCurrentPattern(ValuePattern.Pattern, out var value) &&
+            ((ValuePattern)value).Current.Value.Length == 0;
     }
 
     private void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)

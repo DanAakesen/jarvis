@@ -8357,32 +8357,43 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
 
     it.each([
-      { window: 'an untitled window', before: '', after: '', typed: false },
-      { window: 'the same window, now showing another document,', before: 'draft', after: 'other', typed: false },
-      { window: 'the same window still showing the same document', before: 'draft', after: 'draft', typed: true },
-    ])('after a faster command acts while it decides, types into $window: $typed', async ({ before, after, typed }) => {
-      let decide: (() => void) | undefined;
+      { window: 'an untitled window', app: 'Notepad++', before: '', after: '', typed: false },
+      { window: 'the same window, now showing another document,', app: 'Notepad++', before: 'draft', after: 'other', typed: false },
+      { window: 'the same window still showing the same document', app: 'Notepad++', before: 'draft', after: 'draft', typed: true },
+      // Notepad takes the words in a new tab without asking for a decision, so its first look is held instead.
+      { window: 'a Notepad now showing another document', app: 'Notepad', before: 'draft', after: 'other', typed: false },
+      { window: 'a Notepad still showing the same document', app: 'Notepad', before: 'draft', after: 'draft', typed: true },
+    ])('after a faster command acts before it types, types into $window: $typed', async ({ app, before, after, typed }) => {
+      let proceed: (() => void) | undefined;
       const { pc, provider, say, outputs, tool } = await spokenPcCall({
         decide: async (choice, signal) => {
-          if (choice.previousActions.length === 0) await new Promise<void>(resolve => { decide = resolve; });
+          if (app !== 'Notepad' && choice.previousActions.length === 0) {
+            await new Promise<void>(resolve => { proceed = resolve; });
+          }
           return typesQuoted.decide(choice, signal);
         },
       }, {
         classify: async (text, targets) => {
           const found = targets.find(({ choice }) => choice === 'pc_app_open');
           return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
-            target: found ? { ...found, arguments: { ...found.arguments, value: 'Notepad' } } : null };
+            target: found ? { ...found, arguments: { ...found.arguments, value: app } } : null };
         },
       });
       const fake = pc as unknown as {
         execute: (command: string, args: Record<string, unknown>) => Record<string, unknown>;
         bringToFront: (application: string) => void;
+        receive: (session: string, message: { command: string }) => void;
       };
       const execute = fake.execute.bind(pc);
       let title = before;
       fake.execute = (command, args) => command !== 'active_window' ? execute(command, args)
         : title ? { ...execute(command, args), title } : { title };
-      fake.bringToFront('notepad');
+      const receive = fake.receive.bind(pc);
+      fake.receive = (session, message) => {
+        if (app !== 'Notepad' || message.command !== 'uia_snapshot' || proceed) return receive(session, message);
+        proceed = () => receive(session, message);
+      };
+      fake.bringToFront(app.toLowerCase());
 
       say(1, 1_000, 'What is new today?');
       await until(() => provider.runs.length === 1, 'the first PI turn');
@@ -8390,16 +8401,16 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       provider.runs[0]!.finish('Nothing much.');
       await until(() => provider.runs.length === 2, 'the queued words');
       const typing = tool(provider.runs[1]!, 'pc_act', { goal: 'Type "hello"' });
-      await until(() => decide !== undefined, 'the decision');
-      say(3, 9_000, 'Open a new Notepad.', 'control_windows');
+      await until(() => proceed !== undefined, 'the look or decision');
+      say(3, 9_000, `Open a new ${app}.`, 'control_windows');
       await until(() => outputs().length === 2, 'the faster command');
       title = after;
-      decide!();
+      proceed!();
 
       if (typed) expect(await typing).toMatchObject({ outcome: 'ok' });
       else expectOvertaken(await typing);
       expect(pc.typed).toEqual(typed ? ['hello'] : []);
-      provider.runs[1]!.finish('Another Notepad was opened meanwhile.');
+      provider.runs[1]!.finish(`Another ${app} was opened meanwhile.`);
     });
 
     it.each(['PI', 'the quick control'])(
@@ -8617,7 +8628,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const receive = fake.receive.bind(pc);
       let answerOpen: (() => void) | undefined;
       fake.receive = (session, message) => {
-        if (message.command === 'open_app' && message.arguments.app === 'Notepad') answerOpen = () => receive(session, message);
+        // Only the open Dan asked for: the words then open a tab of their own.
+        if (message.command === 'open_app' && message.arguments.app === 'Notepad' && !answerOpen)
+          answerOpen = () => receive(session, message);
         else receive(session, message);
       };
       const status = (turn: number) => {
@@ -8652,8 +8665,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       pc.mode = 'healthy';
       await until(() => status(4) !== undefined, 'the waiting words');
       expect(status(4)).toBe(into.length === 2 ? 'completed' : 'refused');
-      expect(typedInto).toEqual(into);
+      // Notepad takes the words in a new tab of what was opened, which asks no decision.
+      expect(typedInto).toEqual(into.filter(app => app !== 'notepad'));
       expect(pc.typed).toEqual(into.length === 2 ? ['milk', 'hello'] : ['milk']);
+      expect(pc.commands.filter(({ command, arguments: args }) => command === 'open_app' && args.newDocument)
+        .map(({ arguments: args }) => args)).toEqual(into.includes('notepad') ? [{ app: 'Notepad', newDocument: true }] : []);
       await piOpen;
       if (by === 'PI') provider.runs[0]!.finish('Notepad is open.');
     });

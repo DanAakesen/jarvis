@@ -214,6 +214,10 @@ export class FakePc {
 
   private app(application: string): DesktopApp { return installed.find((entry) => entry.application === application)!; }
   private get front(): DesktopApp { return this.app(this.windows[this.foreground] ?? 'vscode'); }
+  /** As the PC app does: a switch asked from Jarvis is refused once that window is no longer in front. */
+  private stillAskingFrom(from: unknown): void {
+    if (this.front.application !== 'jarvis' || from !== snapshotIdFor('window', 'jarvis')) throw new Refused('taken');
+  }
   /** A read that names a window is refused once that window is no longer in front. */
   private observed(args: Args): DesktopApp {
     const front = this.front;
@@ -246,6 +250,7 @@ export class FakePc {
       }
       case 'active_window': return { title: this.front.title, windowId: snapshotIdFor('window', this.front.application) };
       case 'previous_window': {
+        this.stillAskingFrom(args.from);
         const previous = this.recent.find((application) =>
           application !== this.front.application && application !== 'jarvis' && this.windows.includes(application));
         if (!previous) throw new Refused('not_found');
@@ -257,6 +262,7 @@ export class FakePc {
           ? this.app(application).title === asString(args.title)
           : snapshotIdFor('window', application) === args.windowId || document?.application === application);
         if (!match) throw new Refused('not_found');
+        if (args.from !== undefined && match !== this.front.application) this.stillAskingFrom(args.from);
         this.bringToFront(match);
         return { activated: true, windowId: document ? args.windowId : snapshotIdFor('window', match) };
       }

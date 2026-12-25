@@ -21,6 +21,10 @@ public interface IWindowSystem
     DesktopWindow? Describe(IntPtr handle);
     // False for windows the user does not work in: minimised, on another desktop, always on top or tool windows.
     bool IsWorkWindow(IntPtr handle) => true;
+    // True for the taskbar, Start and the like, which only pass the foreground along.
+    bool IsShellSurface(IntPtr handle) => false;
+    // Null when the handle is no longer a window.
+    WindowIdentity? Identify(IntPtr handle) => Describe(handle)?.Identity;
     void Activate(IntPtr handle);
     // Asks the window to close; false when the request could not be delivered.
     bool RequestClose(IntPtr handle);
@@ -109,11 +113,13 @@ public sealed class WindowSwitcher(IWindowSystem system)
 
     /// <summary>
     /// Returns the window's id once it is in front, or null when Windows did not put it there. A handle that
-    /// another window has taken over since it was found is left alone.
+    /// another window has taken over since it was found is left alone, and <paramref name="mayActivate"/> is
+    /// asked right before each attempt to raise it.
     /// </summary>
-    public async Task<string?> FocusAsync(WindowIdentity window, CancellationToken cancellationToken)
+    public async Task<string?> FocusAsync(
+        WindowIdentity window, CancellationToken cancellationToken, Func<bool>? mayActivate = null)
     {
-        var result = await SwitchAsync(() => window, _ => true, FocusTimeout, cancellationToken)
+        var result = await SwitchAsync(() => window, _ => true, FocusTimeout, cancellationToken, mayActivate)
             .ConfigureAwait(false);
         return result.InFront ? result.WindowId : null;
     }

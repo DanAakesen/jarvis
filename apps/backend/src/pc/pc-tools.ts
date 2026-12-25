@@ -69,6 +69,8 @@ const appWindowMoved = (app: string): string =>
   `Jarvis could not confirm that the window this request opened is in front, so it stopped. pc_open target window with value "${app}" returns to that same window; check it before continuing.`;
 const startedWindowMoved = 'Jarvis could not confirm that the window this task started in is in front, so it stopped. Check it before continuing.';
 const carriedWindowMoved = 'Jarvis could not confirm that the window it last used for Dan is in front, so nothing was clicked or typed. If he means another window, switch to it with pc_open target window first; otherwise ask him.';
+const takenOver = 'Dan moved to another window while this ran, so nothing was clicked or typed. Tell him, and ask which window he means if it is unclear.';
+const notepadHoldsText = 'That Notepad tab already holds text, so nothing was typed or replaced. Open a new empty tab and write there.';
 const applicationChanged = 'The foreground Windows application changed. Observe it again before acting.';
 const tabChanged = 'The page this task started on is no longer showing, so Jarvis stopped. Check it before continuing.';
 const unprovenWindow = 'This PC app did not identify the window, so Jarvis stopped before another step. Updating the Jarvis Windows app may help.';
@@ -220,8 +222,9 @@ export type PcCommand =
   | { name: 'open_folder'; arguments: { relativePath: string } }
   | { name: 'open_file'; arguments: { relativePath: string } }
   | { name: 'active_window'; arguments: Record<string, never> }
-  | { name: 'previous_window'; arguments: Record<string, never> }
-  | { name: 'focus_window'; arguments: { title: string } | { windowId: string } }
+  // `from` is the Jarvis window Dan asked from; the PC refuses once he has moved on from it.
+  | { name: 'previous_window'; arguments: { from: string } }
+  | { name: 'focus_window'; arguments: { title: string } | { windowId: string; from?: string } }
   | { name: 'uia_snapshot'; arguments: Record<string, never> | { windowId: string } }
   | {
     name: 'uia_act';
@@ -542,6 +545,8 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
         : 'That browser element is stale. Take a new snapshot before acting.',
     );
     if (error === 'covered') throw new ToolRefusal('That browser element is covered by another page element; it was not activated.');
+    if (error === 'taken') throw new ToolRefusal(takenOver);
+    if (error === 'has_text') throw new ToolRefusal(notepadHoldsText);
     if (error === 'not_found' && name.startsWith('browser_')) throw new ToolRefusal('Chrome or the requested local tab is unavailable.');
     if (error === 'not_found' && name === 'close_app') throw new ToolRefusal('No open window of that app was found; nothing was closed.');
     if (error === 'not_found' && name === 'open_app') throw new ToolRefusal('No installed app matched that name; nothing was launched.');
@@ -1145,27 +1150,31 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             const turn = pcTurn.getStore();
             if (turn) turn.wrote = { app: application, text };
           };
-          // Dan types or speaks to Jarvis, so "here" is the window he worked in behind it.
-          let behind = false;
+          // Dan types or speaks to Jarvis, so "here" is the window he worked in behind it. This is the Jarvis window
+          // he asked from, once this run went back to that window.
+          let askedFrom: string | undefined;
           const behindJarvis = async (commandSignal: AbortSignal): Promise<unknown> => {
-            if (!windowsTurn.getStore() || isOvertaken() || !pc.servesDesktop('previous_window') ||
+            const from = guarded.usedWindow();
+            if (!from || !windowsTurn.getStore() || isOvertaken() || !pc.servesDesktop('previous_window') ||
                 /(?<!\p{L})(?:in|on|inside|i|på)\s+(?:the\s+)?jarvis(?!\p{L})/iu.test(goal) ||
                 (held && !held.carried) ||
                 (held?.windowId !== undefined && typedWindows.has(`${turnId} ${held.windowId}`))) return undefined;
             let windowId: string;
             try {
-              const previous = await pc.execute({ name: 'previous_window', arguments: {} }, commandSignal, request.log);
+              const previous = await pc.execute(
+                { name: 'previous_window', arguments: { from } }, commandSignal, request.log);
               windowId = previous.windowId as string;
-              await pc.execute({ name: 'focus_window', arguments: { windowId } }, commandSignal, request.log);
+              await pc.execute({ name: 'focus_window', arguments: { windowId, from } }, commandSignal, request.log);
             } catch (error) {
-              if (commandSignal.aborted || !(error instanceof ToolRefusal || error instanceof ToolFailure)) throw error;
+              if (commandSignal.aborted || !(error instanceof ToolRefusal || error instanceof ToolFailure) ||
+                  error.message === takenOver) throw error;
               return undefined;
             }
             // The carried window keeps its document check.
             guarded = guardedPcActBridge(
               pc, request.log, windowId === held?.windowId ? held : { windowId }, carriedWindowMoved);
             switched = undefined;
-            behind = true;
+            askedFrom = from;
             return guarded.observe(commandSignal);
           };
           let probed: Promise<unknown> | undefined;
@@ -1323,8 +1332,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               unconfirmed: writing?.text === 'unconfirmed', switched: Boolean(switched),
             }));
           };
-          // A write meant for Notepad goes into a new tab where it would otherwise be refused, or would replace a tab
-          // this request only just opened. A write that already has its place keeps going there.
+          // A write meant for Notepad goes into a new tab: typing into a tab replaces what is there, and where the
+          // write would otherwise be refused a new tab takes it. A write that already has its place keeps going there.
           const write = !newTab && windowsTurn.getStore() && !inBlankDocument && !lacked && turnId &&
               pc.servesDesktop('open_app') && !documents.some((entry) => isSameApp(entry.app, noteEditor)) &&
               !(pcTurn.getStore()?.wrote && isSameApp(pcTurn.getStore()!.wrote!.app, noteEditor))
@@ -1334,16 +1343,27 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             probed = bridge.observe(signal);
             const unseen: unknown = await probed.then(() => undefined, (error: unknown) => error);
             const jarvisOnly = unseen instanceof ToolRefusal && unseen.message === jarvisInFront;
-            // Several lines stay refused outside a document the caller asked to be new.
-            const justOpened = openedApp !== undefined && isSameApp(openedApp, noteEditor) &&
-              !/[\r\n]/u.test(write.text ?? '');
+            // Several lines stay refused outside a document the caller asked to be new, or one behind Jarvis.
             const needsTab = (unseen === undefined || jarvisOnly) &&
-              (write.text === undefined || behind || jarvisOnly || justOpened) &&
+              (write.text === undefined || !/[\r\n]/u.test(write.text) || askedFrom !== undefined || jarvisOnly) &&
               (write.namesNotepad || (!jarvisOnly && !switched && isSameApp(application, noteEditor)));
             const text = needsTab ? write.text ?? await dictatedWords(request, signal) : undefined;
             if (text !== undefined) {
               const retyped = { goal: `Type ${JSON.stringify(text)} into the text editor` };
               checkPcActGoal(retyped, request, true);
+              // The new tab comes to the front, so not once Dan, or a later request, has moved on from what this run
+              // looked at.
+              const seen = guarded.usedWindow();
+              const front = seen
+                ? await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log) : undefined;
+              if (front && front.windowId !== seen && front.windowId !== askedFrom) {
+                reportStop();
+                throw new ToolRefusal(isOvertaken() ? overtakenRequest : takenOver);
+              }
+              await guarded.refuseOvertaken(signal).catch((error: unknown) => {
+                reportStop();
+                throw error;
+              });
               const opened = await open(
                 { target: 'app', value: noteEditor, newDocument: true }, signal, request.log);
               if (opened.newDocument !== true) {
@@ -1587,7 +1607,13 @@ async function raiseFromJarvis(pc: PcDispatcher, windowId: string, signal: Abort
     if (!isWindowId(front.windowId) || typeof front.title !== 'string' || !/^Jarvis(?: |$)/u.test(front.title)) return false;
     const shown = await pc.execute({ name: 'uia_snapshot', arguments: { windowId: front.windowId } }, signal, logger);
     if (typeof shown.application !== 'string' || shown.application.toLowerCase() !== jarvisApplication) return false;
-    await pc.execute({ name: 'focus_window', arguments: { windowId } }, signal, logger);
+    try {
+      await pc.execute({ name: 'focus_window', arguments: { windowId, from: front.windowId } }, signal, logger);
+    } catch (error) {
+      // An older PC app takes no `from` and raises the window as before.
+      if (!(error instanceof ToolRefusal && error.message === pcRefused)) throw error;
+      await pc.execute({ name: 'focus_window', arguments: { windowId } }, signal, logger);
+    }
     return true;
   } catch (error) {
     // A closed window or a lost focus race leaves the caller's own refusal standing.
@@ -1607,6 +1633,7 @@ function guardedPcActBridge(
   captureWindow: (signal: AbortSignal) => Promise<Record<string, unknown>>;
   captureText: (signal: AbortSignal) => Promise<Record<string, unknown>>;
   sendInput: (command: PcCommand, signal: AbortSignal) => Promise<Record<string, unknown>>;
+  refuseOvertaken: (signal: AbortSignal) => Promise<void>;
   usedWindow: () => string | undefined;
   usedDocument: (signal: AbortSignal) => Promise<PcDocument | undefined>;
   boundTab: () => PcDocument | undefined;
@@ -1670,6 +1697,13 @@ function guardedPcActBridge(
     // One Chrome window shows many tabs, so the tab this run started on has to still be showing.
     if (strict() && tab !== startTab) throw new ToolRefusal(tabChanged);
   };
+  // The front window this run bound may still be acted on after a later request, while it shows the same thing.
+  const refuseOvertaken = async (signal: AbortSignal) => {
+    if (isPinned(target) || !isOvertaken()) return;
+    const front = boundTitle ? await activeWindow(signal) : undefined;
+    if (!front || front.windowId !== windowId || documentTitle(front.title) !== boundTitle)
+      throw new ToolRefusal(sent ? overtakenRun : overtakenRequest);
+  };
   const sendInput = async (command: PcCommand, signal: AbortSignal) => {
     // The PC ties each input to the window of its snapshot. A further one also needs proof that it is the same
     // target as before: the window's id, or else the one Chrome tab that can be in front.
@@ -1677,12 +1711,7 @@ function guardedPcActBridge(
     const evidence = windowId ?? (inChrome ? loneTab : undefined);
     if (sent && strict() && (!evidence || evidence !== sent.evidence))
       throw new ToolRefusal(inChrome ? unprovenTab : unprovenWindow);
-    // The front window this run bound may still take input after a later request, while it shows the same thing.
-    if (!isPinned(target) && isOvertaken()) {
-      const front = boundTitle ? await activeWindow(signal) : undefined;
-      if (!front || front.windowId !== windowId || documentTitle(front.title) !== boundTitle)
-        throw new ToolRefusal(sent ? overtakenRun : overtakenRequest);
-    }
+    await refuseOvertaken(signal);
     signal.throwIfAborted();
     try {
       const result = await pc.execute(command, signal, logger);
@@ -1697,6 +1726,7 @@ function guardedPcActBridge(
   return {
     usedWindow: () => windowId,
     sent: () => sent !== undefined,
+    refuseOvertaken,
     boundTab: () => !expected || sent ? tabDocument() : undefined,
     usedDocument: async (signal) => {
       if (expected && !sent) return expected;

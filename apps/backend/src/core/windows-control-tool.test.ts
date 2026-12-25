@@ -1818,7 +1818,6 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       'carries one PC journey from %s: switch app, click, type, scroll, stop and return', async (input) => {
         const steps = [
           { operation: 'click', target: 'element_0' }, { operation: 'done' },
-          { operation: 'type', target: 'element_0', text_value: 'value_0' }, { operation: 'done' },
           { operation: 'scroll_down', target: 'element_0' }, { operation: 'done' },
           { operation: 'scroll_down', target: 'element_0' },
         ];
@@ -1843,10 +1842,15 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         let hold = false;
         vi.spyOn(channel, 'receipt').mockImplementation((...args) =>
           !(hold && h.pc.commands.at(-1)?.command === 'uia_act') && receipt(...args));
-        const run = (text: string, signal = new AbortController().signal) => input === 'voice'
-          ? startWindowsVoiceFastPath(voiceRequest(h), classifier, text, randomUUID(),
-              { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, signal)
-          : h.sendChat(text);
+        let spoken = 9_000;
+        const run = (text: string, signal = new AbortController().signal) => {
+          if (input === 'chat') return h.sendChat(text);
+          // Live stores what Dan said under a numeric id, which binds the turn's one write.
+          const id = String(spoken += 1);
+          h.messages.push({ id, sessionId: '101', role: 'dan', text, model: null, at: new Date() });
+          return startWindowsVoiceFastPath(voiceRequest(h), classifier, text, id,
+            { ownerId: h.owner, clientId: h.lease, surface: 'desktop' }, signal);
+        };
 
         for (const text of [
           'Open Notepad', 'Click the text editor', 'Type "buy milk tomorrow" into the text editor', 'Scroll down',
@@ -1876,12 +1880,13 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         hold = false;
         await run('Go back to Visual Studio Code');
 
+        // The quoted write goes into a new tab, so what the open tab already holds stays.
         expect(h.pc.commands
           .filter(({ command }) => command === 'open_app' || command === 'uia_act')
           .map(({ command, arguments: args }) => [command, args.action ?? args.app]))
           .toEqual([
-            ['open_app', 'Notepad'], ['uia_act', 'click'], ['uia_act', 'type'], ['uia_act', 'scroll_down'],
-            ['uia_act', 'scroll_down'], ['open_app', 'Visual Studio Code'],
+            ['open_app', 'Notepad'], ['uia_act', 'click'], ['open_app', 'Notepad'], ['uia_act', 'type_focused'],
+            ['uia_act', 'scroll_down'], ['uia_act', 'scroll_down'], ['open_app', 'Visual Studio Code'],
           ]);
         expect(h.pc.typed).toEqual(['buy milk tomorrow']);
       });
@@ -2962,8 +2967,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(launches(h)).toBe(1);
       expect(h.pc.typed).toEqual(typed);
       expect(inputs(h)).toHaveLength(typed.length);
+      const from = snapshotIdFor('window', 'jarvis');
       expect(h.pc.commands.filter(({ command }) => command === 'focus_window').map(({ arguments: args }) => args))
-        .toEqual(typed.length ? [{ windowId: tab }] : []);
+        .toEqual(typed.length ? [{ windowId: tab, from }] : []);
       expect(h.messages.at(-1)!.text).toContain(typed.length ? 'Typed it' : 'Nothing was typed');
     });
 
@@ -3035,8 +3041,9 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         const followUp = h.pc.commands.slice(before);
         const sent = (command: string) =>
           followUp.filter((entry) => entry.command === command).map(({ arguments: args }) => args);
-        expect(sent('previous_window')).toHaveLength(1);
-        expect(sent('focus_window')[0]).toEqual({ windowId: snapshotIdFor('window', 'notepad') });
+        const from = snapshotIdFor('window', 'jarvis');
+        expect(sent('previous_window')).toEqual([{ from }]);
+        expect(sent('focus_window')[0]).toEqual({ windowId: snapshotIdFor('window', 'notepad'), from });
         expect(sent('open_app')).toEqual(typed.length ? [{ app: 'Notepad', newDocument: true }] : []);
         // One line is typed at the cursor of the proven empty tab, which the PC checks.
         expect(sent('uia_act')).toMatchObject(typed.map((text) => ({ action: 'type_focused', text })));
@@ -3055,10 +3062,40 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
     const demoButton = ['Start demo', 400, 300] as const;
     const demoStarted = [['Demo running', 400, 300]] as const;
 
+    // Dan moves to another app as the PC takes this command.
+    function movesOn(h: ReturnType<typeof pcHarness>, command: string, after?: string): void {
+      const record = h.pc.commands.push.bind(h.pc.commands);
+      h.pc.commands.push = (...sent) => {
+        if (sent[0]?.command === command && (!after || h.pc.commands.some((entry) => entry.command === after)))
+          h.pc.switchTo('spotify');
+        return record(...sent);
+      };
+    }
+
+    it('opens no tab and types nothing once Dan moves on after his window was raised', async () => {
+      const results: unknown[] = [];
+      const h = pcHarness({
+        onDecision: pcDecision('pc_app_act'),
+        async *piStream(_input, { callTool }) {
+          results.push((await callTool('pc_act', { goal: 'Type "hej Dan" into Notepad' })).body);
+          yield 'Done.';
+        },
+      });
+      h.pc.switchTo('notepad');
+      h.pc.switchTo('jarvis');
+      movesOn(h, 'active_window', 'focus_window');
+
+      await h.sendChat('Skriv "hej Dan"');
+
+      expect(results).toMatchObject([{ outcome: 'refused', result: { refused: expect.stringContaining('moved to another') } }]);
+      expect(h.pc.commands.filter(({ command }) => command === 'open_app' || command === 'uia_act')).toEqual([]);
+      expect(h.pc.typed).toEqual([]);
+    });
+
     // Dan asks with Jarvis in front of the window; its button is painted beside controls accessibility lists.
     async function clickDemo(channel: 'Chat' | 'Live control_windows' | 'Live ask_jarvis', options: {
       readonly painted?: PaintedWindow; readonly front?: string; readonly calls?: number;
-      readonly vision?: PcActVisionModel;
+      readonly vision?: PcActVisionModel; readonly movesOnAt?: string;
     }) {
       const goal = 'Click "Start demo"';
       const words = 'Klik på Start demo';
@@ -3077,6 +3114,7 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       if (options.painted) h.pc.painted = options.painted;
       h.pc.switchTo(options.front ?? 'vscode');
       h.pc.switchTo('jarvis');
+      if (options.movesOnAt) movesOn(h, options.movesOnAt);
       let reply: unknown;
       if (channel === 'Chat') await h.sendChat(words);
       else {
@@ -3124,7 +3162,8 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
 
         if (said) expect(reply).toMatchObject({ output: said });
         else expect(results).toMatchObject([{ outcome: 'ok', result: { status: 'completed' } }]);
-        expect(sent('focus_window')[0]!.arguments).toEqual({ windowId: snapshotIdFor('window', 'vscode') });
+        expect(sent('focus_window')[0]!.arguments)
+          .toEqual({ windowId: snapshotIdFor('window', 'vscode'), from: snapshotIdFor('window', 'jarvis') });
         expect(h.pc.clicked).toEqual(['Start demo']);
         expect(sent('window_capture')).toEqual([]);
       },
@@ -3140,6 +3179,21 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         { outcome: 'refused', result: { refused: expect.stringContaining('already clicked') } },
       ]);
       expect(h.pc.clicked).toEqual(['Start demo']);
+    });
+
+    it.each([
+      ['before the PC picks the window', 'previous_window'],
+      ['before the PC raises it', 'focus_window'],
+    ])('takes nothing once Dan moves from Jarvis to another app %s', async (_case, movesOnAt) => {
+      const { h, results, sent } = await clickDemo('Chat', {
+        painted: { application: 'vscode', labels: [demoButton], after: demoStarted }, movesOnAt,
+      });
+
+      expect(results).toMatchObject([{ outcome: 'refused', result: { refused: expect.stringContaining('moved to another') } }]);
+      expect(h.pc.clicked).toEqual([]);
+      expect([...sent('click_point'), ...sent('uia_act')]).toEqual([]);
+      // Nothing is sent to the app he moved to.
+      expect(sent('window_text')).toEqual([]);
     });
 
     it.each([

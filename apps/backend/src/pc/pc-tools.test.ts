@@ -802,6 +802,8 @@ describe('a pc_act run keeps to the window it started in', () => {
       tab: undefined as string | undefined,
       // Chrome had shown no window when the page was opened; or an app open left it in the background.
       noWindow: false, background: false,
+      // How the PC refuses a switch asked from the Jarvis window.
+      fromRefusal: undefined as 'taken' | 'not_allowed' | undefined,
     };
     const after: { snapshot?: () => void; input?: () => void; wait?: () => void; decide?: () => void; focus?: () => void } = {};
     const lateReceipts: (() => void)[] = [];
@@ -827,7 +829,7 @@ describe('a pc_act run keeps to the window it started in', () => {
       const named = front.tab ? { tab: front.tab } : {};
       if (command === 'focus_window') {
         focused.push(args);
-        after.focus?.();
+        if (!('from' in args && front.fromRefusal)) after.focus?.();
         return { activated: true, windowId: args.windowId ?? front.windowId, ...named };
       }
       if (command === 'open_app') {
@@ -859,9 +861,11 @@ describe('a pc_act run keeps to the window it started in', () => {
         // Opt in: as the real host does, refuse a read bound to a window that is not in front.
         const elsewhere = front.bindsReads && !!args.windowId && args.windowId !== front.windowId;
         const hidden = command === 'uia_snapshot' && (front.unreadable || elsewhere);
+        const refused = command !== 'focus_window' ? undefined
+          : front.refusesFocus ? 'not_found' : 'from' in args ? front.fromRefusal : undefined;
         channel.receipt('owner', session, id,
-          hidden || (front.refusesFocus && command === 'focus_window')
-            ? { type: 'error', error: 'not_found' }
+          hidden || refused
+            ? { type: 'error', error: refused ?? 'not_found' }
             : { type: 'result', result });
       };
       if (front.holdsFocus && command === 'focus_window') lateReceipts.push(send);
@@ -913,14 +917,35 @@ describe('a pc_act run keeps to the window it started in', () => {
 
     it.each(['Jarvis', 'Jarvis Widget', 'Jarvis — Windows widget'])(
       'raises the window this request opened from "%s" and clicks there', async (title) => {
-        const { pc, target, show, act } = await openedBehindJarvis('click', 'done');
+        const { pc, target, jarvis, show, act } = await openedBehindJarvis('click', 'done');
         show(title, 'Jarvis');
 
         expect(await act()).toMatchObject({ status: 'completed' });
 
-        expect(pc.focused).toEqual([{ windowId: target }]);
+        expect(pc.focused).toEqual([{ windowId: target, from: jarvis }]);
         expect(pc.inputs()).toBe(1);
       });
+
+    it('takes nothing back once Dan has moved on from Jarvis', async () => {
+      const { pc, show, act } = await openedBehindJarvis('click', 'done');
+      show('Jarvis', 'Jarvis');
+      pc.front.fromRefusal = 'taken';
+
+      expect((await rejection(act())).message).toContain('moved to another window');
+
+      expect(pc.inputs()).toBe(0);
+    });
+
+    it('raises the window on a PC app that cannot say where it was asked from', async () => {
+      const { pc, target, jarvis, show, act } = await openedBehindJarvis('click', 'done');
+      show('Jarvis', 'Jarvis');
+      pc.front.fromRefusal = 'not_allowed';
+
+      expect(await act()).toMatchObject({ status: 'completed' });
+
+      expect(pc.focused).toEqual([{ windowId: target, from: jarvis }, { windowId: target }]);
+      expect(pc.inputs()).toBe(1);
+    });
 
     it.each([
       ['another app', 'Calculator', 'calculator'],
@@ -940,14 +965,14 @@ describe('a pc_act run keeps to the window it started in', () => {
       ['the window has closed', (pc) => { pc.front.refusesFocus = true; }],
       ['another window wins the race', (pc, show) => { pc.after.focus = () => { show('Mail', 'mail', randomUUID()); }; }],
     ])('types nothing when %s', async (_case, spoil) => {
-      const { pc, target, show, act } = await openedBehindJarvis('click', 'done');
+      const { pc, target, jarvis, show, act } = await openedBehindJarvis('click', 'done');
       spoil(pc, show);
 
       const refused = await rejection(act());
 
       expect(refused.message).toContain('could not confirm');
       expect(refused).not.toHaveProperty('outcomeUnknown', true);
-      expect(pc.focused).toEqual([{ windowId: target }]);
+      expect(pc.focused).toEqual([{ windowId: target, from: jarvis }]);
       expect(pc.inputs()).toBe(0);
     });
 

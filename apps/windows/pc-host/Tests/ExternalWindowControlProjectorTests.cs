@@ -518,6 +518,30 @@ public sealed class ExternalWindowControlProjectorTests
             executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None)).Code);
     }
 
+    [Theory]
+    [InlineData("notepad", false, true, "has_text")]
+    [InlineData("notepad", false, false, null)]
+    [InlineData("notepad", true, true, null)]
+    [InlineData("vscode", false, true, null)]
+    public void LegacyUiAutomationExecutor_KeepsNotepadTextUnlessOverwritingWasAsked(
+        string application, bool confirmed, bool holdsText, string? refusal)
+    {
+        var provider = new SyntheticUiAutomationProvider(View(
+            application, "9009", Control("1", "edit", "Text editor", canClick: false, canType: true)))
+        {
+            HasText = holdsText,
+        };
+        var executor = new UiAutomationExecutor(provider);
+        var snapshot = executor.Observe(CancellationToken.None);
+        void Write() => executor.Act(
+            snapshot.SnapshotId, 0, UiAutomationAction.Type, "hej Dan", confirmed, CancellationToken.None);
+
+        if (refusal is null) Write();
+        else Assert.Equal(refusal, Assert.Throws<UiAutomationRefusedException>(Write).Code);
+
+        Assert.Equal(refusal is null ? 1 : 0, provider.ActCalls);
+    }
+
     private static UiAutomationView View(string application, string windowId, params UiAutomationControl[] controls) =>
         new(application, windowId, controls);
 
@@ -550,6 +574,9 @@ public sealed class ExternalWindowControlProjectorTests
         public int ObserveCalls { get; private set; }
         public int ActCalls { get; private set; }
         public WindowIdentity Target { get; private set; }
+        public bool HasText { get; set; }
+
+        public bool HoldsText(UiAutomationControl control) => HasText;
 
         public UiAutomationView? Observe(CancellationToken cancellationToken)
         {
@@ -570,6 +597,7 @@ public sealed class ExternalWindowControlProjectorTests
             Action? stillTargeted = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            stillTargeted?.Invoke();
             Target = target;
             ActCalls++;
         }

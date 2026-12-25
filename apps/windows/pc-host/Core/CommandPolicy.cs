@@ -39,12 +39,16 @@ public static class CommandPolicy
                 arguments.TryGetProperty("relativePath", out var file) &&
                 file.ValueKind == JsonValueKind.String &&
                 TryNormalizeRepoPath(file.GetString(), out _),
-            "active_window" or "previous_window" => !arguments.EnumerateObject().Any(),
+            "active_window" => !arguments.EnumerateObject().Any(),
+            // From is the Jarvis window Dan asked from: nothing behind it is chosen or raised once he has left it.
+            "previous_window" => HasOnly(arguments, "from") && IsId(arguments, "from"),
             "focus_window" => HasOnly(arguments, "title") &&
                 arguments.TryGetProperty("title", out var title) &&
                 title.ValueKind == JsonValueKind.String &&
                 IsWindowTitle(title.GetString()) ||
-                IsWindowReference(arguments),
+                IsWindowReference(arguments) ||
+                HasOnly(arguments, new[] { "windowId", "from" }) && IsId(arguments, "windowId") &&
+                IsId(arguments, "from"),
             "browser_tabs" => !arguments.EnumerateObject().Any() ||
                 (HasOnly(arguments, "offset") &&
                  arguments.TryGetProperty("offset", out var offset) &&
@@ -79,10 +83,12 @@ public static class CommandPolicy
         Encoding.UTF8.GetByteCount(value) <= MaxClipboardTextBytes;
 
     private static bool IsWindowReference(JsonElement arguments) =>
-        HasOnly(arguments, "windowId") &&
-        arguments.TryGetProperty("windowId", out var windowId) &&
-        windowId.ValueKind == JsonValueKind.String &&
-        Guid.TryParseExact(windowId.GetString(), "D", out _);
+        HasOnly(arguments, "windowId") && IsId(arguments, "windowId");
+
+    private static bool IsId(JsonElement arguments, string property) =>
+        arguments.TryGetProperty(property, out var id) &&
+        id.ValueKind == JsonValueKind.String &&
+        Guid.TryParseExact(id.GetString(), "D", out _);
 
     private static bool IsPointAction(JsonElement arguments, string action)
     {
