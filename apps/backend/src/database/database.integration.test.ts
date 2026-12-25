@@ -589,6 +589,39 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  it('reopens a released proactive slot on its one row, fences the old holder and counts no released manual run', async () => {
+    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
+    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
+    for (const file of files) await pool.request().batch(await migration(file));
+    try {
+      const owner = randomUUID();
+      const at = new Date('2026-11-16T17:00:00.000Z');
+      const after = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
+      const runs = createProactiveStore(pool, owner).runs;
+      const first = (await runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: at }))!;
+      expect(await runs.finish(first.run.id, first.generation, 'skipped', 'route_blocked', 0, after(1))).toBe(true);
+      const claims = await Promise.all([runs, createProactiveStore(pool, owner).runs]
+        .map((store) => store.claim({ trigger: 'catchup', slot: '2026-11-16T18:00', now: after(2) })));
+      const reopened = claims.filter((claim) => claim !== null);
+      expect(reopened).toEqual([{ generation: first.generation + 1,
+        run: expect.objectContaining({ id: first.run.id, status: 'running', trigger: 'catchup', reason: null, finishedAt: null }) }]);
+      expect(await runs.finish(first.run.id, first.generation, 'failed', 'internal_error', 0, after(3))).toBe(false);
+      expect(await runs.finish(first.run.id, reopened[0]!.generation, 'done', null, 0, after(3))).toBe(true);
+      expect(await runs.claim({ trigger: 'catchup', slot: '2026-11-16T18:00', now: after(4) })).toBeNull();
+      expect(await runs.list(10)).toHaveLength(1);
+
+      const manual = (await runs.claim({ trigger: 'manual', slot: null, now: after(5) }))!;
+      expect(await runs.finish(manual.run.id, manual.generation, 'skipped', 'route_blocked', 0, after(5))).toBe(true);
+      expect(await runs.countManualSince(at)).toBe(0);
+      // Inside the five-minute limit, so only the released run lets this one through.
+      expect(await runs.claim({ trigger: 'manual', slot: null, now: after(6) })).not.toBeNull();
+      expect(await runs.countManualSince(at)).toBe(1);
+    } finally {
+      await pool.request().batch('DELETE dbo.proactive_runs;');
+      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+    }
+  });
+
   it('counts an X post once per UTC day and shares estimated cost across overlapping watches', async () => {
     const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
     await pool.request().batch(await readFile(migrationPath, 'utf8'));

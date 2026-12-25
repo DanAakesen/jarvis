@@ -23,8 +23,8 @@ import {
   type ProactiveStore,
 } from '../proactive/store.js';
 import {
-  findingCategories, sourceIds, type FindingCategory, type Item, type ProactiveSettings, type RunSummary, type SourceId,
-  type SourceStatus, type SuggestionScope,
+  findingCategories, RELEASED_RUN_REASON, sourceIds, type FindingCategory, type Item, type ProactiveSettings,
+  type RunSummary, type SourceId, type SourceStatus, type SuggestionScope,
 } from '../proactive/types.js';
 import { findingAllowed, itemAllowed } from '../proactive/policy.js';
 import {
@@ -760,7 +760,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('id', sql.UniqueIdentifier, randomUUID())
             .input('now', sql.DateTime2, now)
             .input('dayStart', sql.DateTime2, copenhagenDayStart(now))
-            .input('lease', sql.DateTime2, new Date(now.getTime() + 10 * 60_000));
+            .input('lease', sql.DateTime2, new Date(now.getTime() + 10 * 60_000))
+            .input('released', sql.NVarChar(64), RELEASED_RUN_REASON);
           const { recordset } = await request.query<RunRow>(`DECLARE @lockResult int;
             DECLARE @lockResource nvarchar(255) = CONCAT(N'jarvis.proactive.runs:', LOWER(CONVERT(nvarchar(36), @owner)));
             EXEC @lockResult = sys.sp_getapplock @Resource = @lockResource, @LockMode = 'Exclusive',
@@ -778,17 +779,29 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 CAST(NULL AS datetime2) AS finished_at, CAST(NULL AS int) AS finding_count,
                 CAST(NULL AS bigint) AS claim_generation;
             ELSE IF @slot IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
-              WHERE owner_object_id = @owner AND (slot_key = @slot OR (@slotAlt IS NOT NULL AND slot_key = @slotAlt)))
+              WHERE owner_object_id = @owner AND (slot_key = @slot OR (@slotAlt IS NOT NULL AND slot_key = @slotAlt))
+                AND NOT (status = N'skipped' AND ISNULL(reason, N'') = @released))
               SELECT CAST(NULL AS uniqueidentifier) AS id, CAST(NULL AS nvarchar(16)) AS [trigger],
                 CAST(NULL AS nvarchar(16)) AS slot_key, CAST(NULL AS nvarchar(16)) AS status,
                 CAST(NULL AS nvarchar(64)) AS reason, CAST(NULL AS datetime2) AS started_at,
                 CAST(NULL AS datetime2) AS finished_at, CAST(NULL AS int) AS finding_count,
                 CAST(NULL AS bigint) AS claim_generation;
+            -- Only released rows are left for this slot: write one again, because a slot has one row for good.
+            ELSE IF @slot IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_runs WITH (UPDLOCK, HOLDLOCK)
+              WHERE owner_object_id = @owner AND (slot_key = @slot OR (@slotAlt IS NOT NULL AND slot_key = @slotAlt)))
+              UPDATE TOP (1) dbo.proactive_runs SET [trigger] = @trigger, status = N'running', reason = NULL,
+                started_at = @now, finished_at = NULL, finding_count = 0, lease_until = @lease,
+                claim_generation = claim_generation + 1
+              OUTPUT inserted.id, inserted.[trigger], inserted.slot_key, inserted.status, inserted.reason,
+                inserted.started_at, inserted.finished_at, inserted.finding_count, inserted.claim_generation
+              WHERE owner_object_id = @owner AND (slot_key = @slot OR (@slotAlt IS NOT NULL AND slot_key = @slotAlt));
             ELSE IF @trigger = N'manual' AND (
               EXISTS (SELECT 1 FROM dbo.proactive_runs WHERE owner_object_id = @owner
-                AND [trigger] = N'manual' AND started_at > DATEADD(minute, -5, @now))
+                AND [trigger] = N'manual' AND started_at > DATEADD(minute, -5, @now)
+                AND NOT (status = N'skipped' AND ISNULL(reason, N'') = @released))
               OR (SELECT COUNT(*) FROM dbo.proactive_runs WHERE owner_object_id = @owner
-                AND [trigger] = N'manual' AND started_at >= @dayStart) >= 6)
+                AND [trigger] = N'manual' AND started_at >= @dayStart
+                AND NOT (status = N'skipped' AND ISNULL(reason, N'') = @released)) >= 6)
               SELECT CAST(NULL AS uniqueidentifier) AS id, CAST(NULL AS nvarchar(16)) AS [trigger],
                 CAST(NULL AS nvarchar(16)) AS slot_key, CAST(NULL AS nvarchar(16)) AS status,
                 CAST(NULL AS nvarchar(64)) AS reason, CAST(NULL AS datetime2) AS started_at,
@@ -864,8 +877,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
         const { recordset } = await databaseReadRequest(pool)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('since', sql.DateTime2, since)
+          .input('released', sql.NVarChar(64), RELEASED_RUN_REASON)
           .query<{ count: number }>(`SELECT COUNT(*) AS count FROM dbo.proactive_runs
-            WHERE owner_object_id = @owner AND [trigger] = N'manual' AND started_at >= @since;`);
+            WHERE owner_object_id = @owner AND [trigger] = N'manual' AND started_at >= @since
+              AND NOT (status = N'skipped' AND ISNULL(reason, N'') = @released);`);
         return recordset[0]?.count ?? 0;
       },
       async markInterruptedOnStartup(now = new Date()) {

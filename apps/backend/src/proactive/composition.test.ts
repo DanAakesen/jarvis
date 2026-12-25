@@ -1,6 +1,14 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { InternalSettingConflict } from '../core/settings.js';
+import { createPiArea } from '../pi/area.js';
+import { memoryConversations, memoryVault, scriptedGateway } from '../pi/brain/brain.testkit.js';
+import { createBrainComms } from '../pi/brain/comms.js';
+import { createDecisionLog } from '../pi/brain/decision-log.js';
+import { holdWhileRehearsing } from '../pi/brain/rehearsal.js';
+import { createBrainRouteGate } from '../pi/brain/route.js';
+import { createBrain } from '../pi/brain/runner.js';
+import { createMemoryPiStore } from '../pi/store.js';
 import { registerProactive } from './composition.js';
 import { createMemoryProactiveStore } from './store.js';
 import type { EventConsumer } from './events/wiring.js';
@@ -35,6 +43,77 @@ async function build(options: {
 
 const brainWith = (runScheduled: (claim: SweepClaim) => Promise<void>): EventConsumer => ({
   wake() {}, async start() {}, async tick() {}, runScheduled,
+});
+
+/** The composition `index.ts` uses: the real brain, held while a rehearsal runs, behind the real route gate. */
+async function buildHeldBrain(readRoute: () => Promise<string | undefined>, now = () => SLOT_TIME) {
+  const app = Fastify();
+  app.decorateRequest('principal', null);
+  app.addHook('onRequest', async (request) => { (request as unknown as { principal: unknown }).principal = { objectId: OWNER }; });
+  const store = createMemoryProactiveStore(OWNER);
+  const piStore = createMemoryPiStore(now);
+  await piStore.writeBrainSwitch(OWNER, true, SLOT_TIME, new AbortController().signal);
+  const comms = createBrainComms({
+    conversations: memoryConversations().store, ownerObjectId: OWNER, push: () => {}, announce: () => {}, now,
+  });
+  registerProactive(app as never, {
+    enabled: true, ownerObjectId: OWNER, store, now,
+    brain: (queue) => holdWhileRehearsing(createBrain({
+      queue, gateway: scriptedGateway(async () => ({ text: '{"message":"Good morning.","quiet":{}}' })), proactive: store, piStore, comms,
+      decisionLog: createDecisionLog({ area: createPiArea({ vault: memoryVault() }) }), owner: OWNER, timeZone: 'Europe/Copenhagen', now,
+      route: createBrainRouteGate({ readInternal: readRoute }, ['legacy']),
+    }), () => false),
+  });
+  await app.ready();
+  const checkNow = () => app.inject({ method: 'POST', url: '/proactive/runs' });
+  const manualRuns = async () => (await store.runs.list(10)).filter((run) => run.trigger === 'manual');
+  return { app, store, checkNow, manualRuns };
+}
+
+describe('proactive composition: Check now while PI\'s route is blocked', () => {
+  it.each([
+    ['unreadable', async (): Promise<string> => { throw new Error('database unavailable'); }],
+    ['unsupported', async (): Promise<string> => JSON.stringify({ route: 'direct', epoch: 1 })],
+  ])('answers 503 while the route is %s, with no run and no allowance used, then runs once it is back', async (_name, blocked) => {
+    let read: () => Promise<string | undefined> = blocked;
+    const { app, store, checkNow, manualRuns } = await buildHeldBrain(() => read());
+    const refused = await checkNow();
+    expect(refused.statusCode).toBe(503);
+    expect(refused.json()).toEqual({ error: 'not_available' });
+    expect(await store.runs.list(10)).toEqual([]);
+    expect(await store.runs.countManualSince(new Date(0))).toBe(0);
+
+    read = async () => undefined;
+    expect((await checkNow()).statusCode).toBe(202);
+    await vi.waitFor(async () => expect(await manualRuns()).toEqual([expect.objectContaining({ status: 'done' })]));
+    await app.close();
+  });
+
+  it('releases an accepted check whose own route read fails, even when the run cannot write it, and takes the next one', async () => {
+    let time = SLOT_TIME.getTime();
+    let reads = 0;
+    let failingRead = 0;
+    const { app, store, checkNow, manualRuns } = await buildHeldBrain(async () => {
+      reads += 1;
+      if (reads === failingRead) throw new Error('database unavailable');
+      return undefined;
+    }, () => new Date(time));
+    await vi.waitFor(async () => expect(await store.runs.latest()).toMatchObject({ slot: '2026-11-16T07:00', status: 'done' }));
+    // The route handler's check is read one and succeeds; the run's own read is read two and fails, and so does its write.
+    failingRead = reads + 2;
+    vi.spyOn(store.runs, 'finish').mockRejectedValueOnce(new Error('database unavailable'));
+    expect((await checkNow()).statusCode).toBe(202);
+    await vi.waitFor(async () => expect(await manualRuns()).toEqual([
+      expect.objectContaining({ status: 'skipped', reason: 'route_blocked' }),
+    ]));
+    expect(await store.runs.countManualSince(new Date(0))).toBe(0);
+
+    time += 60 * 60_000; // past PI's minimum gap after the morning sweep
+    expect((await checkNow()).statusCode).toBe(202);
+    await vi.waitFor(async () => expect((await manualRuns()).map((run) => run.status).sort()).toEqual(['done', 'skipped']));
+    expect(await store.runs.countManualSince(new Date(0))).toBe(1);
+    await app.close();
+  });
 });
 
 describe('proactive composition: the brain is the only scheduled path', () => {

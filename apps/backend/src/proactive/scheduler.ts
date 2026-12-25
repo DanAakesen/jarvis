@@ -1,7 +1,7 @@
 import { errorClassName } from '../logging.js';
 import type { ProactiveStore } from './store.js';
 import { canonicalBriefingSlotIdentity, latestSlotAtOrBefore } from './time.js';
-import type { RunSummary } from './types.js';
+import { RELEASED_RUN_REASON, type RunSummary, type ScheduledRunResult } from './types.js';
 
 /** Where the scheduler failed: what `proactive.failed` says besides `internal_error`. */
 type FailureStage = 'startup' | 'slot' | 'run' | 'run_finish' | 'event_tick';
@@ -10,7 +10,7 @@ export interface ProactiveSchedulerOptions {
   store: ProactiveStore;
   now: () => Date;
   /** What a 07:00 or 18:00 slot starts. Without it only the event tick runs, so no slot is ever claimed. */
-  run?: ((claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<void>) | undefined;
+  run?: ((claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<ScheduledRunResult>) | undefined;
   /** Temporarily defer a slot before its durable one-per-slot claim (for example while wake spacing expires). */
   deferSlot?: ((slot: string, now: Date) => Promise<boolean>) | undefined;
   logger?: { warn: (fields: object, message: string) => void } | undefined;
@@ -26,6 +26,16 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
   let active: { controller: AbortController; task: Promise<void> } | undefined;
   const shutdown = new AbortController();
   const handledSlots = new Set<string>();
+  /** A run that stopped before doing anything: its release is written again and its slot is looked at again. */
+  let released: { id: string; generation: number; slot: string } | undefined;
+
+  async function release(now: Date) {
+    if (!released) return;
+    // Only a row that is still running moves, so this is a no-op when the run's own write got through.
+    await options.store.runs.finish(released.id, released.generation, 'skipped', RELEASED_RUN_REASON, 0, now);
+    handledSlots.delete(released.slot);
+    released = undefined;
+  }
 
   /** One `proactive.failed` line: where it failed and the class of what was thrown, never its message. */
   function warn(stage: FailureStage, error: unknown) {
@@ -38,6 +48,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
     if (stopped || !options.run) return;
     const now = options.now();
     if (active) return;
+    await release(now);
     const settings = await options.store.settings.read();
     if (stopped) return;
     const slot = latestSlotAtOrBefore(now, settings.schedule);
@@ -72,7 +83,9 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
         if (controller.signal.aborted) {
           await options.store.runs.finish(claim.run.id, claim.generation, 'cancelled',
             'interrupted_by_restart', 0, options.now());
-        } else await options.run!(claim, controller.signal);
+        } else if (await options.run!(claim, controller.signal) === RELEASED_RUN_REASON) {
+          released = { id: claim.run.id, generation: claim.generation, slot: slotIdentity };
+        }
       } catch (error) {
         const aborted = controller.signal.aborted;
         if (!aborted) warn('run', error);
@@ -126,6 +139,8 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
       await Promise.allSettled([startup, ticking]);
       active?.controller.abort('interrupted_by_restart');
       await active?.task;
+      // A release still waiting gets one more write, so the next process can take the slot again.
+      await release(options.now()).catch((error) => warn('run_finish', error));
     },
     tick,
   };

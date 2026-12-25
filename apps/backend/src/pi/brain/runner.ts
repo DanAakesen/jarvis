@@ -28,7 +28,7 @@ import {
   dayKey, effectiveProactiveSchedule, isMorningSlotKey, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import type { ProactiveSchedule } from '../../proactive/types.js';
-import { sourceIds, type FindingsStoredContext, type SourceId } from '../../proactive/types.js';
+import { RELEASED_RUN_REASON, sourceIds, type FindingsStoredContext, type ScheduledRunResult, type SourceId } from '../../proactive/types.js';
 import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
 import {
   verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
@@ -1497,7 +1497,7 @@ export function createBrain(options: BrainOptions) {
     }).catch(() => log('warn', { reason: 'inbox_review_failed' }));
   }
 
-  async function runScheduledOnce(claim: SweepClaim, signal: AbortSignal = new AbortController().signal): Promise<void> {
+  async function runScheduledOnce(claim: SweepClaim, signal: AbortSignal = new AbortController().signal): Promise<ScheduledRunResult> {
     queue = holdingClaims(options.queue);
     const state = await options.piStore.readBrainSwitch(options.owner, signal);
     if (!state.enabled) { await finishWithoutWake(claim, 'skipped', 'background_off'); return; }
@@ -1508,7 +1508,11 @@ export function createBrain(options: BrainOptions) {
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const sweep = Boolean(claim.run.slot) && claim.run.trigger !== 'manual';
     const pin = await claimableRoute();
-    if (!pin) { await finishWithoutWake(claim, 'skipped', 'route_blocked'); return; }
+    if (!pin) {
+      // Nothing has happened yet, so the run is released rather than spent. A write that fails here is made again by the caller.
+      await finishWithoutWake(claim, 'skipped', RELEASED_RUN_REASON).catch(() => false);
+      return RELEASED_RUN_REASON;
+    }
     const slot = await slots.status();
     if (slot.used >= slot.allowed) { await finishWithoutWake(claim, 'skipped', 'daily_cap'); return; }
     const wakePricingModel = pricingModelFor(pin.route);
@@ -1773,13 +1777,13 @@ export function createBrain(options: BrainOptions) {
     });
   }
 
-  async function runScheduled(claim: SweepClaim, signal: AbortSignal = new AbortController().signal): Promise<void> {
+  async function runScheduled(claim: SweepClaim, signal: AbortSignal = new AbortController().signal): Promise<ScheduledRunResult> {
     if (running || scheduledActive) {
       await finishWithoutWake(claim, 'skipped', 'satisfied_by_active_activation');
       return;
     }
     scheduledActive = true;
-    try { await calendarDiscovery.run({}, runScheduledOnce, claim, signal); }
+    try { return await calendarDiscovery.run({}, runScheduledOnce, claim, signal); }
     finally { scheduledActive = false; }
   }
 

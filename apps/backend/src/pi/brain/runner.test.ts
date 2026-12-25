@@ -23,6 +23,7 @@ import { readEventRankingContext } from '../watch/store.js';
 import { createPriorityService, type PriorityServiceOptions } from '../../proactive/events/priority/service.js';
 import { createFakeScorer, type FakeScorer } from '../../proactive/events/priority/priority.testkit.js';
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
+import { createProactiveScheduler } from '../../proactive/scheduler.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
 import { createLiveXContext } from '../../proactive/x-live-context.js';
 import { createPiArea } from '../area.js';
@@ -32,6 +33,7 @@ import { createMemoryPiStore } from '../store.js';
 import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway, type MemoryActionReceipts } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
+import { holdWhileRehearsing } from './rehearsal.js';
 import { MIN_WAKE_GAP_MS, createBrain, heldEventNotice, type BrainOptions } from './runner.js';
 import { createBrainRouteGate } from './route.js';
 import { parseMorningCheckIn, MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
@@ -260,6 +262,74 @@ describe('the brain route fence', () => {
     } finally {
       await door.close();
     }
+  });
+
+  /** The scheduler over the real brain held as production composes it, at the 18:00 slot; `readRoute` is the stored route. */
+  function looks(readRoute: (read: number) => string | undefined) {
+    let reads = 0;
+    const route = createBrainRouteGate({ readInternal: async () => readRoute(reads += 1) }, ['legacy']);
+    const t = setup({ route, start: '2026-11-16T17:00:30Z' });
+    const held = holdWhileRehearsing(t.brain, () => false);
+    const scheduler = () => createProactiveScheduler({ store: t.proactive, now: t.now, run: held.runScheduled, deferSlot: held.deferScheduledSlot });
+    return { t, scheduler };
+  }
+  // Read one is the slot check, read two is the claimed run's own.
+  const secondReadFails = (read: number) => { if (read === 2) throw new Error('database unavailable'); return undefined; };
+
+  it('releases a look whose own route read fails, even when that write fails too, and runs it once on the same row', async () => {
+    const { t, scheduler } = looks(secondReadFails);
+    await t.ready;
+    const claim = vi.spyOn(t.proactive.runs, 'claim');
+    vi.spyOn(t.proactive.runs, 'finish').mockRejectedValueOnce(new Error('database unavailable'));
+    const sweeps = scheduler();
+    await vi.waitFor(async () => { await sweeps.tick(); expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done' }); });
+    await sweeps.tick();
+    t.advance(MIN_WAKE_GAP_MS);
+    await scheduler().tick(); // a restart tries the finished slot and is refused
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(await t.proactive.runs.list(10)).toHaveLength(1);
+    expect(claim).toHaveBeenCalledTimes(3);
+    const [first, second, afterRestart] = await Promise.all(claim.mock.results.map((result) => result.value));
+    expect(second).toMatchObject({ run: { id: first!.run.id }, generation: first!.generation + 1 });
+    expect(afterRestart).toBeNull();
+  });
+
+  it('writes a release still pending when it stops, so the next process runs the slot', async () => {
+    const { t, scheduler } = looks(secondReadFails);
+    await t.ready;
+    const finish = vi.spyOn(t.proactive.runs, 'finish').mockRejectedValueOnce(new Error('database unavailable'));
+    const before = scheduler();
+    await before.tick();
+    await vi.waitFor(() => expect(finish).toHaveBeenCalled());
+    await before.stop();
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'skipped', reason: 'route_blocked' });
+    expect(t.gateway.wakes).toEqual([]);
+
+    const after = scheduler();
+    await after.start();
+    await vi.waitFor(async () => expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done' }));
+    await after.stop();
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(await t.proactive.runs.list(10)).toHaveLength(1);
+  });
+
+  it('releases a look when the route moves after the claim, and claims nothing again until it is back', async () => {
+    let stored: string | undefined;
+    const { t, scheduler } = looks((read) => { if (read === 2) stored = moved('direct', 1); return stored; });
+    await t.ready;
+    const claim = vi.spyOn(t.proactive.runs, 'claim');
+    const sweeps = scheduler();
+    await sweeps.tick();
+    await vi.waitFor(async () => expect(await t.proactive.runs.latest()).toMatchObject({ status: 'skipped', reason: 'route_blocked' }));
+    await sweeps.tick();
+    await sweeps.tick();
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(t.gateway.wakes).toEqual([]);
+
+    stored = moved('legacy', 2);
+    await vi.waitFor(async () => { await sweeps.tick(); expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done' }); });
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(await t.proactive.runs.list(10)).toHaveLength(1);
   });
 });
 

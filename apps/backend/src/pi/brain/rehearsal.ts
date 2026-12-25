@@ -570,6 +570,8 @@ export function holdWhileRehearsing(brain: EventConsumer, rehearsing: () => bool
     tick: (signal) => turn(() => brain.tick(signal)),
     ...(brain.enabled ? { enabled: brain.enabled.bind(brain) } : {}),
     ...(brain.deferScheduledSlot ? { deferScheduledSlot: brain.deferScheduledSlot.bind(brain) } : {}),
+    // A route read, not a turn: a manual check must be refused while blocked, so it is not held.
+    ...(brain.canClaim ? { canClaim: brain.canClaim.bind(brain) } : {}),
     ...(brain.runScheduled ? { runScheduled: (claim, signal) => turn(() => brain.runScheduled!(claim, signal)) } : {}),
   } satisfies EventConsumer & { readonly busy: boolean };
 }

@@ -9,8 +9,9 @@ import {
   ProactiveSettingsConflictError,
 } from './preferences.js';
 import {
-  findingCategories, sourceIds, type FindingCategory, type Item, type ProactiveSchedule, type ProactiveSettings,
-  type RunSummary, type SourceId, type SourceStatus, type SuggestionScope, type SuggestionScopePreference,
+  findingCategories, RELEASED_RUN_REASON, sourceIds, type FindingCategory, type Item, type ProactiveSchedule,
+  type ProactiveSettings, type RunSummary, type SourceId, type SourceStatus, type SuggestionScope,
+  type SuggestionScopePreference,
 } from './types.js';
 import { findingAllowed, itemAllowed } from './policy.js';
 import { wakeLogEntry, type WakeFacts, type WakeLogEntry } from './wake-log.js';
@@ -177,6 +178,11 @@ function copyItem(item: Item): Item {
     evidence: item.evidence.map((fact) => ({ ...fact })),
     ...(item.relatedCategories === undefined ? {} : { relatedCategories: [...item.relatedCategories] }),
   };
+}
+
+/** A run that was released before doing anything: it keeps its slot open and uses no manual allowance. */
+function isReleased(run: RunSummary) {
+  return run.status === 'skipped' && run.reason === RELEASED_RUN_REASON;
 }
 
 function runSummary(run: RunSummary & { generation: number; leaseUntil: number }): RunSummary {
@@ -458,11 +464,23 @@ export function createMemoryProactiveStore(
         }
         const active = runs.some((run) => run.status === 'running' && run.leaseUntil > now.getTime());
         const slotKeys = slot === null ? null : new Set(briefingSlotAliases(slot));
-        if (active || (slotKeys !== null && runs.some((run) => run.slot !== null && slotKeys.has(run.slot)))) return null;
+        const slotRuns = slotKeys === null ? [] : runs.filter((run) => run.slot !== null && slotKeys.has(run.slot));
+        if (active || slotRuns.some((run) => !isReleased(run))) return null;
         if (trigger === 'manual') {
-          const manual = runs.filter((run) => run.trigger === 'manual');
+          const manual = runs.filter((run) => run.trigger === 'manual' && !isReleased(run));
           if (manual.some((run) => Date.parse(run.startedAt) > now.getTime() - 5 * 60_000) ||
               manual.filter((run) => Date.parse(run.startedAt) >= copenhagenDayStart(now).getTime()).length >= 6) return null;
+        }
+        const startedAt = now.toISOString();
+        const leaseUntil = now.getTime() + 10 * 60_000;
+        // A released slot run is written again, because a slot has one row for good.
+        const reopened = slotRuns[0];
+        if (reopened) {
+          Object.assign(reopened, {
+            trigger, status: 'running', reason: null, startedAt, finishedAt: null, findingCount: 0,
+            generation: reopened.generation + 1, leaseUntil,
+          });
+          return { run: runSummary(reopened), generation: reopened.generation };
         }
         const run: RunSummary & { generation: number; leaseUntil: number } = {
           id: randomUUID(),
@@ -470,11 +488,11 @@ export function createMemoryProactiveStore(
           slot,
           status: 'running',
           reason: null,
-          startedAt: now.toISOString(),
+          startedAt,
           finishedAt: null,
           findingCount: 0,
           generation: 1,
-          leaseUntil: now.getTime() + 10 * 60_000,
+          leaseUntil,
         };
         runs.push(run);
         return { run: runSummary(run), generation: run.generation };
@@ -503,7 +521,7 @@ export function createMemoryProactiveStore(
         return [...runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, limit).map(runSummary);
       },
       async countManualSince(since) {
-        return runs.filter((run) => run.trigger === 'manual' && Date.parse(run.startedAt) >= since.getTime()).length;
+        return runs.filter((run) => run.trigger === 'manual' && !isReleased(run) && Date.parse(run.startedAt) >= since.getTime()).length;
       },
       async markInterruptedOnStartup(now = new Date()) {
         let changed = 0;

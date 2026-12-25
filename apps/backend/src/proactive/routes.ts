@@ -27,7 +27,8 @@ import type { OwnerReminderStore } from './owner-reminder-store.js';
 import { createOwnerReminderHandlers } from './owner-reminders-http.js';
 import { withoutRefusalCode } from './events/event-queue.js';
 import {
-  findingCategories, sourceIds, type Item, type RunSummary, type SourceId, type SourceStatus,
+  findingCategories, RELEASED_RUN_REASON, sourceIds,
+  type Item, type RunSummary, type ScheduledRunResult, type SourceId, type SourceStatus,
 } from './types.js';
 import {
   sourceLabels,
@@ -56,7 +57,7 @@ export interface ProactiveRouteOptions {
   databaseAvailable: boolean;
   registerItemDetail: boolean;
   now: () => Date;
-  run?: (claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<void>;
+  run?: (claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<ScheduledRunResult>;
   /** False while PI's route blocks new work; a manual run is then refused before it claims anything. */
   canRun?: () => Promise<boolean>;
   worstCaseDkk?: () => number | null | Promise<number | null>;
@@ -549,7 +550,11 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         }
         void reply.code(202).send({ run: claim.run });
         const controller = new AbortController();
-        const task = Promise.resolve().then(() => options.run!(claim, controller.signal)).catch(async (error) => {
+        const task = Promise.resolve().then(() => options.run!(claim, controller.signal)).then(async (result) => {
+          if (result === RELEASED_RUN_REASON) {
+            await options.store.runs.finish(claim.run.id, claim.generation, 'skipped', RELEASED_RUN_REASON, 0, options.now());
+          }
+        }, async (error) => {
           app.log.warn({ reason: 'internal_error', stage: 'manual_run', errorClass: errorClassName(error) }, 'proactive.failed');
           await options.store.runs.finish(claim.run.id, claim.generation, 'failed', 'internal_error', 0, options.now());
         }).catch((error) => {
