@@ -1,5 +1,5 @@
 import { usePageState, usePageTopic } from "../design/PageMemory";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { ArrowClockwise, Barbell, Check, Plus } from "@phosphor-icons/react";
 import { LayoutTools, PanelGrid, usePageLayout } from "../design/PanelLayout";
 import { ChartEditing } from "../design/charts";
@@ -9,8 +9,9 @@ import { clock, Fresh } from "../design/Widget";
 import { refreshLine } from "../design/Loading";
 import { useGuidedView } from "../control/useGuidedView";
 import { resolveHealthGuide, windowBounds } from "../health/guided-health.mjs";
-import { addDays } from "../home/home-data.mjs";
-import { HealthContext, healthStore, reportKey, rowsKey, useHealth, useMetric, WORKOUT_LOG_PARAMS, type Rows, type Span, type WorkoutLogReport } from "../health/health-read";
+import { addDays, trainingDay } from "../home/home-data.mjs";
+import { PageReadContext } from "../ui/useWorkspaceRead";
+import { HealthContext, reportKey, rowsKey, useHealth, useMetric, WORKOUT_LOG_PARAMS, type Rows, type Span, type WorkoutLogReport } from "../health/health-read";
 import { Stepper, dayText, useMusclePick, useTraining, useWindow } from "../health/HealthParts";
 import { ProgressPanels } from "../health/ProgressPanels";
 import { Recovery } from "../health/RecoveryPanel";
@@ -57,12 +58,12 @@ function useSessionTopic(tab: "overview" | "training", sessions: ReturnType<type
 
 /** Overview: the briefing and progress first; the selected day drives the Day figures and the Session. */
 function Overview({ today, training, onDay }: { today: string; training: () => void; onDay: (day: string) => void }) {
-  const { sessions } = useTraining(), [day, setDay] = usePageState("day", today), [session, setSession] = usePageState<string | undefined>("overviewSession", undefined);
+  const { sessions } = useTraining(), [chosen, setDay] = usePageState("day", ""), day = chosen || today, [session, setSession] = usePageState<string | undefined>("overviewSession", undefined);
   useSessionTopic("overview", sessions, session, day);
   const view = useWindow(), from = view.from, to = view.to;
   // A day or session outside the period that is shown gives way to the period's latest day and session.
   useEffect(() => {
-    setDay(now => now < from || now > to ? to : now);
+    setDay(now => (now || today) < from || (now || today) > to ? (to === today ? "" : to) : now);
     setSession(now => {
       const at = sessions.find(s => s.id === now)?.day;
       return now && (!at || at < from || at > to) ? undefined : now;
@@ -70,8 +71,8 @@ function Overview({ today, training, onDay }: { today: string; training: () => v
   }, [from, to, sessions]);
   function pick(next: string) {
     // The selected day again: back to the period's latest day and session.
-    if (next === day) { setDay(to); setSession(undefined); return; }
-    setDay(next);
+    if (next === day) { setDay(to === today ? "" : to); setSession(undefined); return; }
+    setDay(next === today ? "" : next);
     setSession(sessions.filter(s => s.synced && s.day === next).at(-1)?.id ?? session);
   }
   return <>
@@ -110,7 +111,7 @@ function HealthGuidedViews({ root, tab, setTab, span, setSpan, sessionFilter, se
     setMuscle: (next: string) => setMuscle(next, false),
     setSessionFilter,
     readWorkouts: () => store.get<Rows>(rowsKey(account, today, "daily.health.workouts")),
-    readWorkoutLog: () => store.get<WorkoutLogReport>(reportKey(account, "workoutLog", WORKOUT_LOG_PARAMS)),
+    readWorkoutLog: () => store.get<WorkoutLogReport>(reportKey(account, "workoutLog", WORKOUT_LOG_PARAMS, today)),
     readSleep: () => store.get<Rows>(rowsKey(account, today, "daily.health.sleep")),
     readSteps: () => store.get<Rows>(rowsKey(account, today, "daily.health.metrics", { metric: "step_count" })),
     findPanel: (title: string) => root.current?.querySelector<HTMLElement>(`[data-layout-panel="${title}"]`) ?? null,
@@ -127,18 +128,43 @@ export function DesktopHealth({ account, notes, open, initial }: { initial?: Hea
   usePageTopic(tab === "overview" || tab === "training" ? null : topic(tab, span));
   const [capture, setCapture] = useState<Capture | null>(null), [editing, setEditing] = useState<Workout | Lift | null>(null), [receipt, setReceipt] = useState("");
   const root = useRef<HTMLDivElement>(null);
-  const store = useMemo(() => healthStore(account), [account]), today = useMemo(() => localDate(new Date()), []);
-  const [day, setDay] = usePageState("periodDay", today, !!initial);
+  const store = useContext(PageReadContext).health;
+  const [today, setToday] = useState(() => trainingDay(new Date().toISOString()));
+  const [selectedDay, selectDay] = usePageState("periodDay", "", !!initial);
+  const day = selectedDay || today;
+  const setDay = (next: string) => selectDay(next === today ? "" : next);
+  useEffect(() => {
+    const resume = (event?: Event) => {
+      if (document.hidden) return;
+      const date = trainingDay(new Date().toISOString());
+      if (date !== today) setToday(date);
+      else if (event) store.checkVisible();
+    };
+    // Check on the minute boundary, including Copenhagen midnight when travelling.
+    let timer: number;
+    const tick = () => {
+      resume();
+      timer = window.setTimeout(tick, 60_000 - Date.now() % 60_000);
+    };
+    tick();
+    window.addEventListener("focus", resume);
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [store, today]);
   const scope = useMemo(() => ({ store, account, today, span, day }), [store, account, today, span, day]);
   const layout = usePageLayout("Health", tab);
-  // Coming back checks today's figures behind what is shown, so one line under the heading says so.
+  // One line under the heading covers all background checks.
   const revalidating = useSyncExternalStore(store.subscribe, store.revalidating);
   // The confirmation of a save goes away by itself.
   useEffect(() => { if (!receipt) return; const timer = window.setTimeout(() => setReceipt(""), 3000); return () => window.clearTimeout(timer); }, [receipt]);
   function saved(message: string, next?: Tab) {
     setCapture(null); setEditing(null); setReceipt(message);
     if (next) setTab(next);
-    store.refresh();
+    window.dispatchEvent(new Event("jarvis-health-changed"));
   }
   const log = (kind: Capture, primary?: boolean) => <button type="button" key={kind} className={"jv-btn" + (primary ? " jv-btn--primary" : "")} aria-pressed={capture === kind}
     onClick={() => { setReceipt(""); setEditing(null); setCapture(capture === kind ? null : kind); }}>{primary ? <Barbell size={15} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}{kind === "workout" ? "Log muscles" : "Log " + kind}</button>;

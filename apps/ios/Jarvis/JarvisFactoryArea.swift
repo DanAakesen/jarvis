@@ -120,6 +120,7 @@ struct JarvisFactoryArea: View {
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
     @State private var refreshVersion = 0
+    @State private var changedContexts = Set<String>()
     @State private var searchText = ""
     @State private var searching = false
     @State private var selectedAgent = ""
@@ -566,6 +567,9 @@ struct JarvisFactoryArea: View {
         let projectID = selectedProjectID
         let loadsReleases = isReleases
         let context = contentContext
+        let version = refreshVersion
+        let check = force || contentErrors.contains(context) || changedContexts.contains(context)
+            || (!loadsReleases && lastAvailableOverviews.contains(projectID))
         contentLoading = true
         contentErrors.remove(context)
         defer { if contentRequest == request { contentLoading = false } }
@@ -574,7 +578,7 @@ struct JarvisFactoryArea: View {
                 let repository: JarvisRepository<FactoryReleaseView> = await JarvisAppCache.repository(.factory, scope: "releases:\(projectID)") { _ in
                     .modified(try await client.releases(projectId: projectID), validator: nil)
                 }
-                for await update in repository.updates(force: force || refreshVersion > 0) {
+                for await update in repository.updates(force: check) {
                     guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
                     switch update {
                     case .cached(let result, _): releaseViews[projectID] = result
@@ -589,7 +593,7 @@ struct JarvisFactoryArea: View {
                 let repository = await JarvisAppCache.repository(.factory, scope: projectID) {
                     try await client.fetchBoard(projectId: projectID, validator: $0)
                 }
-                for await update in repository.updates(force: force || refreshVersion > 0) {
+                for await update in repository.updates(force: check) {
                     guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
                     switch update {
                     case .cached(let value, _), .fresh(let value): boards[projectID] = value
@@ -603,9 +607,12 @@ struct JarvisFactoryArea: View {
                 ? .offline : previewState == .reconnecting ? .reconnecting : .connected
             if !loadsReleases {
                 await loadOverview(
-                    client: client, projectID: projectID, force: force || refreshVersion > 0,
+                    client: client, projectID: projectID, force: check,
                     request: request, context: context
                 )
+            }
+            if !Task.isCancelled, contentRequest == request, version == refreshVersion {
+                changedContexts.remove(context)
             }
         } catch {
             guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
@@ -661,23 +668,34 @@ struct JarvisFactoryArea: View {
         refreshing = false
     }
 
+    private func markProjectChanged(_ id: String) {
+        changedContexts.insert("\(id)|board")
+        changedContexts.insert("\(id)|releases")
+    }
+
     private func watchBoardUpdates() async {
         guard liveUpdatesEnabled, let client else { return }
+        var reconnecting = false
         while !Task.isCancelled {
             do {
+                let recovering = reconnecting
                 try await client.listenForBoardUpdates(onConnected: {
                     await MainActor.run {
                         guard !Task.isCancelled else { return }
+                        if recovering {
+                            for project in projects { markProjectChanged(project.id) }
+                            refreshVersion += 1
+                        }
                         boardEventFailures = 0
                         boardRetrySeconds = 1
                         streamConnected = true
                         connection = .connected
                     }
                 }) { update in
-                    guard update.projectId == selectedProjectID else { return }
                     await MainActor.run {
-                        guard !Task.isCancelled, update.projectId == selectedProjectID else { return }
-                        refreshVersion += 1
+                        guard !Task.isCancelled else { return }
+                        markProjectChanged(update.projectId)
+                        if update.projectId == selectedProjectID { refreshVersion += 1 }
                     }
                 }
             } catch {
@@ -689,6 +707,7 @@ struct JarvisFactoryArea: View {
                 connection = failedOffline ? .offline : .reconnecting
             }
             streamConnected = false
+            reconnecting = true
             do {
                 try await Task.sleep(for: .seconds(boardRetrySeconds))
             } catch {

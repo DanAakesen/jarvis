@@ -715,6 +715,7 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
     public func refreshEvents() -> AsyncThrowingStream<Void, any Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                var reconnecting = false
                 var retryDelay: Duration = .seconds(1)
                 do {
                     while !Task.isCancelled {
@@ -727,6 +728,8 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
                                   response.header("Content-Type")?.lowercased().contains("text/event-stream") == true else {
                                 throw JarvisHealthClientError.invalidStream
                             }
+                            // A commit while disconnected has no replay on this stream.
+                            if reconnecting { continuation.yield(()) }
                             retryDelay = .seconds(1)
                             var parser = SSEParser()
                             var bytesRead = 0
@@ -760,6 +763,7 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
                         } catch {
                             try Task.checkCancellation()
                         }
+                        reconnecting = true
                         try await Task.sleep(for: retryDelay)
                         retryDelay = min(retryDelay * 2, .seconds(30))
                     }

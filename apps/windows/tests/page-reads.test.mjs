@@ -118,3 +118,56 @@ test("after a call ends, Usage is read again and a response from before the end 
   hold.resolve(4);
   assert.equal(await next,4);
 });
+
+test("Factory reuses only complete recent results for this account and project, and retries a failed panel",async()=>{
+  let now=0;
+  const reads=new PageReads("owner",()=>now);
+  const a=reads.key("owner","factoryBoard",'{"project":"a"}'), b=reads.key("owner","factoryBoard",'{"project":"b"}');
+  const ok=value=>!!value?.project;
+  await reads.read(a,async()=>({project:"a"}),ok);
+  assert.equal(reads.recent(a,ok).project,"a");
+  assert.equal(reads.recent(b,ok),undefined);
+  assert.equal(reads.recent(reads.key("other","factoryBoard",'{"project":"a"}'),ok),undefined);
+  await reads.read(b,async()=>({project:"b",stale:true}),ok);
+  assert.equal(reads.recent(b,ok),undefined);
+  await assert.rejects(reads.read(a,async()=>{throw Error("offline")},ok));
+  assert.equal(reads.recent(a,ok),undefined);
+  assert.equal(reads.peek(a,ok).project,"a");
+  await reads.read(a,async()=>({project:"a"}),ok);
+  now=30001;
+  assert.equal(reads.recent(a,ok),undefined);
+  const status=reads.key("owner","factoryTaskStatus","task");
+  await reads.read(status,async()=>1,valid);
+  assert.equal(reads.recent(status,valid),undefined,"actions require a status check on this visit");
+});
+
+test("a workspace change detaches pending Factory reads and expires hidden reports",async()=>{
+  const reads=new PageReads("owner");
+  const board=reads.key("owner","factoryBoard","a"), releases=reads.key("owner","factoryReleases","b");
+  await reads.read(releases,async()=>2,valid);
+  const delayed=Promise.withResolvers();
+  const old=reads.read(board,()=>delayed.promise,valid);
+  reads.invalidateFactory();
+  assert.equal(reads.recent(releases,valid),undefined);
+  assert.equal(reads.peek(releases,valid),2);
+  await reads.read(board,async()=>3,valid);
+  delayed.resolve(1);
+  await old;
+  assert.equal(reads.recent(board,valid),3);
+});
+
+test("Floor and selected task share a status started this visit, never a delayed check from before it",async()=>{
+  const reads=new PageReads("owner");
+  const key=reads.key("owner","factoryTaskStatus","task");
+  const slow=Promise.withResolvers();
+  const prior=reads.read(key,()=>slow.promise,valid);
+  const visit=reads.sequence;
+  assert.equal(reads.statusSince(key,valid,visit),undefined);
+  const current=reads.read(key,async()=>2,valid,false,visit);
+  assert.equal(reads.read(key,()=>assert.fail("duplicate"),valid,false,visit),current);
+  await current;
+  slow.resolve(1);
+  await prior;
+  assert.equal(reads.statusSince(key,valid,visit),2);
+  assert.equal(reads.statusSince(key,valid,reads.sequence),undefined);
+});

@@ -21,12 +21,13 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
   const [selected, setSelected] = useState(""), [evidence, setEvidence] = useState<"diff" | "reviews" | "log" | null>(null), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<{ kind: "merge" | "rerun"; headSha: string; runId?: number } | null>(null);
   const preview = useCallback(() => previewDelivery(id), [id]);
-  const read = useLastAvailable(useWorkspaceRead<Delivery>(account, "factoryTaskStatus", { id }, preview, validStatus));
+  const valid = useCallback((value: Delivery) => validStatus(value) && value.taskId === id, [id]);
+  const read = useLastAvailable(useWorkspaceRead<Delivery>(account, "factoryTaskStatus", { id }, preview, valid));
   useFactoryRefresh(read.refresh);
   useEffect(() => { if (read.data || read.error) onStatus?.(read.data ?? null); }, [read.data, read.error]);
   const status = read.data, stages = status?.flowStages?.length ? status.flowStages : fallbackStages(status?.flowStep ?? "queued");
   // A kept copy that has not been read again on this visit, or could not be, is shown but not acted on.
-  const unread = read.revalidating || !!read.error;
+  const unread = read.loading || !!read.error;
   const current = stages.find(s => s.id === status?.flowStep) ?? stages.find(s => s.state === "current") ?? stages[0];
   const active = stages.find(s => s.id === selected) ?? current;
   const pull = status?.pullRequest;
@@ -37,7 +38,7 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
     setBusy(true); setError("");
     try {
       await window.jarvisWindow!.workspace("factoryPullRequestAction", { id, kind, headSha: confirm.headSha, confirmed: true, ...(kind === "rerun" ? { runId: confirm.runId } : {}) });
-      setConfirm(null); read.refresh();
+      setConfirm(null); window.dispatchEvent(new Event("jarvis-factory-changed"));
     } catch (e) { setError(message(e)); read.refresh(); }
     finally { setBusy(false); }
   }
@@ -83,7 +84,7 @@ export function FactoryDelivery({ account, id, decision, onStatus }: { account: 
           {pull && <span className="jv-sub">Pull request #{pull.number} {pull.state ?? "state unknown"}</span>}
           {status.branch && <span className="jv-sub">Branch <code className="jv-mono">{status.branch.name}</code> {status.branch.exists === null ? "state unknown" : status.branch.exists ? "exists" : "deleted"}</span>}</div>
         <GitHubActions taskId={id} actions={knownActions(status.githubActions)} target={{ issue: status.issue?.number ?? null, pull: pull?.number ?? null, branch: status.branch?.name ?? null }}
-          onDone={() => { read.refresh(); window.dispatchEvent(new Event("jarvis-factory-changed")); }} />
+          onDone={() => { window.dispatchEvent(new Event("jarvis-factory-changed")); }} />
       </div>}
     </>}
   </section>;

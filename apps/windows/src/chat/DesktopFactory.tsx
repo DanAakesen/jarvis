@@ -7,12 +7,12 @@ import { factoryLanding, type FactoryLocation } from "./factory-navigation";
 import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { ArrowClockwise, ArrowUpRight, CaretLeft, GitBranch, GitPullRequest, Kanban, MagnifyingGlass, Plus, Warning, X } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { columns, sampleJobs, sampleProjects, sampleReleases, states, titleCase, validProjects, validReleases, validTasks } from "./factory-data";
+import { columns, sampleJobs, sampleProjects, states, titleCase, validProjects, validTasks } from "./factory-data";
 import type { Project, Releases } from "./factory-data";
 import { tone } from "./FactoryDelivery";
 import { agentRunning, calm } from "../factory/delivery";
 import { needsTest, toneNames } from "../factory/overview";
-import { FactoryState, useFactoryRefresh, useLastAvailable, useTick } from "./FactoryReadStatus";
+import { FactoryState, useFactoryRefresh, useLastAvailable, useProjectReleases, useTick } from "./FactoryReadStatus";
 import { FactoryCreate, FactoryDetail, stateName, stateTone } from "./FactoryTask";
 import { FloorView } from "../factory/FloorView";
 import { CleanupView } from "../factory/CleanupView";
@@ -84,7 +84,8 @@ function BoardView({ account, project, query, tick, onOpen }: ViewProps) {
 function TaskList({ account, project, tick, onOpen }: ViewProps) {
   const [offset, setOffset] = usePageState("offset", 0), [state, setState] = usePageState("state", ""), [agent, setAgent] = usePageState("agent", "");
   const preview = useCallback(() => ({ ...sampleJobs(), offset, tasks: sampleJobs().tasks.filter(t => (!agent || agent === t.agent) && (!state || state === t.state)).slice(offset, offset + 50) }), [state, agent, offset]);
-  const read = useLastAvailable(useWorkspaceRead(account, "factoryTasks", { projectId: project.id, offset: String(offset), limit: "50", state, agent }, preview, validTasks));
+  const valid = useCallback((page: ReturnType<typeof sampleJobs>) => validTasks(page) && page.tasks.every(task => task.projectId === project.id), [project.id]);
+  const read = useLastAvailable(useWorkspaceRead(account, "factoryTasks", { projectId: project.id, offset: String(offset), limit: "50", state, agent }, preview, valid));
   useFactoryRefresh(read.refresh);
   useTick(tick, read.refresh);
   const tasks = read.data?.tasks;
@@ -124,7 +125,7 @@ const runTone = (run: { status: string; conclusion?: string }) => run.conclusion
 const releaseTone = (status: string) => tone(status) === "idle" ? "caution" : tone(status);
 
 function ReleaseView({ layout, account, project, query, tick, onOpen }: ViewProps & { layout: PageLayout }) {
-  const read = useLastAvailable(useWorkspaceRead(account, "factoryReleases", { projectId: project.id }, sampleReleases, validReleases));
+  const read = useProjectReleases(account, project.id);
   useFactoryRefresh(read.refresh);
   useTick(tick, read.refresh);
   const [openRelease, setOpenRelease] = usePageState("release", ""), [openCommit, setOpenCommit] = usePageState("commit", "");
@@ -192,6 +193,7 @@ const finds: Record<View, string> = { Floor: "Find a task or #", Board: "Find an
 
 export function DesktopFactory({ account, incoming, consume }: { account: string | null; incoming?: FactoryLocation; consume?: (value: undefined) => void }) {
   const projects = useWorkspaceRead(account, "factoryProjects", {}, sampleProjects, validProjects);
+  useFactoryRefresh(projects.refresh);
   const [selected, setSelected] = usePageState("project", ""), [view, setView] = usePageState<View>("view", "Floor"), [detail, setDetail] = usePageState("task", ""), [creating, setCreating] = useState(false);
   const [query, setQuery] = usePageState("query", ""), [tick, setTick] = useState(0);
   const project = projects.data?.find(p => p.id === selected) ?? projects.data?.[0];
@@ -227,10 +229,14 @@ export function DesktopFactory({ account, incoming, consume }: { account: string
       {find && !layout.editing && <label className="jv-field jv-fac-find"><MagnifyingGlass size={14} aria-hidden="true" /><input type="search" aria-label={find} placeholder={find} value={query} maxLength={200} onChange={e => setQuery(e.target.value)}
         onKeyDown={e => { if (e.key === "Escape" && query) { e.stopPropagation(); setQuery(""); } }} />
         {query && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Clear search" onClick={() => setQuery("")}><X size={12} aria-hidden="true" /></button>}</label>}
-      {project && !inner && !layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh Factory" title="Refresh" onClick={() => setTick(n => n + 1)}><ArrowClockwise size={16} aria-hidden="true" /></button>}
+      {project && !inner && !layout.editing && <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh Factory" title="Refresh" onClick={() => {
+        if (view === "Floor") window.dispatchEvent(new Event("jarvis-factory-changed"));
+        else { projects.refresh(); setTick(n => n + 1); }
+      }}><ArrowClockwise size={16} aria-hidden="true" /></button>}
       {project && !inner && dashboard && <LayoutTools layout={layout} />}
       {project && !inner && !layout.editing && <button type="button" className="jv-btn jv-btn--primary" onClick={() => setCreating(true)}><Plus size={14} weight="bold" aria-hidden="true" />New task</button>}
     </header>
+    {projects.data && projects.error && <FactoryState read={projects} what="the Factory projects" />}
     {!projects.data && <section className="jv-panel jv-fac-fill"><FactoryState read={projects} what="the Factory projects" /></section>}
     {projects.data && !project && <section className="jv-panel jv-fac-fill"><div className="jv-empty"><Kanban aria-hidden="true" /><strong>No projects available</strong><span>Factory projects show here once one is set up.</span></div></section>}
     {project && shared && <>
@@ -240,7 +246,7 @@ export function DesktopFactory({ account, incoming, consume }: { account: string
         {projects.data!.length > 1 && <><span className="jv-filters__sep" /><span className="jv-sub">Project</span><div className="jv-row" role="group" aria-label="Project" data-control="choice">{projects.data!.map(p => <button type="button" key={p.id} className="jv-chip" aria-pressed={p.id === project.id}
           onClick={() => { setTarget(undefined); setSelected(p.id); setDetail(""); setCreating(false); setQuery(""); }}>{p.name}</button>)}</div></>}
       </div>
-      {creating ? <div className="jv-fac-view"><FactoryCreate project={project} account={account} onPolicySaved={projects.refresh} onCreated={id => { setCreating(false); setDetail(id); }} /></div>
+      {creating ? <div className="jv-fac-view"><FactoryCreate project={project} account={account} onPolicySaved={projects.refresh} onCreated={id => { window.dispatchEvent(new Event("jarvis-factory-changed")); setCreating(false); setDetail(id); }} /></div>
         : detail ? <div className="jv-fac-view"><FactoryDetail key={detail} id={detail} account={account} /></div>
         : <div className="jv-fac-view" key={project.id + view}>{view === "Floor" ? <FloorView describe={setFloorTask} layout={layout} {...shared} onReleases={() => { setTarget(undefined); setView("Releases"); setQuery(""); }} />
           : view === "Board" ? <BoardView key={target?.commandId} {...shared} /> : view === "Tasks" ? <TaskList {...shared} /> : view === "Clean-up" ? <CleanupView {...shared} /> : <ReleaseView layout={layout} {...shared} />}</div>}

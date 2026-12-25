@@ -54,6 +54,7 @@ export function HealthTargets({account,training,draft}:{account:string|null;trai
       const result=api?await api.workspace<Target>(training?"saveTrainingTargets":"saveNutritionTargets",updates)
         :(preview[kind]={...shared,targets:{...shared.targets,...updates}});
       if(!validate(result))throw Error("Could not verify the save. Your edits are still here.");
+      window.dispatchEvent(new Event("jarvis-health-changed"));
       setSaved(result);
       const remaining=changed.filter(k=>result.targets[k]!==value(edits[k].text));
       if(draft.get()===edits)draft.set(Object.fromEntries(remaining.map(k=>[k,edits[k]])));

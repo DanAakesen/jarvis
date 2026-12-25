@@ -58,7 +58,7 @@ export function CleanupView({ account, project, tick, onOpen }: { account: strin
     }
     setResult({ bad: failed.length > 0, text: (window.jarvisWindow ? bulkLabel(kind, list.length) + ": " + done + " of " + list.length + " done." : "Sample data: nothing was changed.") + (failed.length ? " " + failed.join(" · ") : "") });
     hold.current = false; setBusy(false); setAsk(null); setChosen([]);
-    read.refresh(); window.dispatchEvent(new Event("jarvis-factory-changed"));
+    window.dispatchEvent(new Event("jarvis-factory-changed"));
   }
   return <section className="jv-panel jv-fac-fill jv-clean" aria-label="Clean-up">
     <header className={"jv-panel__head" + (read.loading && data ? refreshLine : "")}><h3>Clean-up</h3><span className="jv-sub">stopped tasks that left something open on GitHub</span><span className="jv-grow" />
@@ -89,7 +89,7 @@ export function CleanupView({ account, project, tick, onOpen }: { account: strin
           {item.pullRequestOpen && item.pullRequest && <span className="jv-status jv-status--caution"><i className="jv-led" />Pull request #{item.pullRequest.number} open</span>}
           {item.branchExists && item.branch && <span className="jv-status jv-status--caution"><i className="jv-led" />Branch <code className="jv-mono">{item.branch}</code> exists</span>}</div>
         <GitHubActions taskId={item.taskId} actions={knownActions(item.githubActions)} target={targetOf(item)}
-          onDone={() => { read.refresh(); window.dispatchEvent(new Event("jarvis-factory-changed")); }} />
+          onDone={() => { window.dispatchEvent(new Event("jarvis-factory-changed")); }} />
       </article>)}
       {!data.items.length && <div className="jv-empty"><Broom aria-hidden="true" /><strong>{data.partial ? "Nothing found in what could be checked" : "Nothing to clean up"}</strong><span>A stopped task shows here while its issue or pull request is open or its branch exists.</span></div>}
     </div>}

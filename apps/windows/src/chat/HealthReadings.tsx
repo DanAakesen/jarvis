@@ -1,7 +1,7 @@
 import { Columns } from "../design/Columns";
 import { Loading, refreshDim } from "../design/Loading";
 import { useState } from "react";
-import { pending, reportKey, useStored } from "../health/health-read";
+import { pending, reportKey, useHealth, useStored } from "../health/health-read";
 import { type Row, sources, dayKey, localDate, number, type Metric, type QueryPage } from "./health-data";
 
 const qty = (v: unknown, unit: string) => typeof v === "number" ? number(v) + (unit ? " " + unit : "") : "–";
@@ -30,7 +30,7 @@ export function HealthReadings({ account, metric, month, from, through }: { acco
     if (answer.status !== "available" && answer.status !== "empty" && !answer.items.length) throw new Error("This data source is " + answer.status + ".");
     return answer;
   }
-  const first = useStored(reportKey(account, "healthEntries", { metric, startDate, through: through ?? "" }), () => page());
+  const first = useStored(reportKey(account, "healthEntries", { metric, startDate, through: through ?? "" }, useHealth().today), () => page());
   // Later pages belong to the first page they followed; a newer first page starts again.
   const [later, setLater] = useState<{ after: unknown; rows: Row[]; next: unknown }>(), [busy, setBusy] = useState(false), [failed, setFailed] = useState<{ after: unknown; text: string }>();
   const after = first.data, extra = later?.after === after ? later : undefined;

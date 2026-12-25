@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import {PageReads,endsWithCall} from "./page-reads";
 import {onCallEnd} from "./call-end";
+export const FloorVisit=createContext<number|undefined>(undefined);
 export const PageReadContext=createContext(new PageReads(null));
 
 type State<T> = { key: string; data?: T; loading: boolean; error?: string };
@@ -15,6 +16,7 @@ export function useWorkspaceRead<T>(
   const key = JSON.stringify([account, operation, serialized]);
   const [version, setVersion] = useState(0);
   const reads=useContext(PageReadContext);
+  const visit=useContext(FloorVisit);
   const slot=enabled&&window.jarvisWindow?reads.key(account,operation,serialized):"";
   // A call that ends while this page is open books its usage, so the read is repeated. The older response is dropped like any superseded one.
   useEffect(()=>enabled&&endsWithCall(operation)?onCallEnd(()=>setVersion(n=>n+1)):undefined,[enabled,operation]);
@@ -22,22 +24,27 @@ export function useWorkspaceRead<T>(
   useEffect(() => {
     if (!enabled) return;
     let current = true;
+    const revision = reads.factoryRevision;
+    const relevant = () => current && (!slot.startsWith("factory") || reads.factoryRevision === revision);
     const api = window.jarvisWindow;
     setStored(previous => ({key, loading:true, data:previous.key === key ? previous.data : reads.peek(slot,validate,maxAge)}));
     async function read() {
       if (api && !account) throw new Error("Sign in to load your workspace.");
       const params=JSON.parse(serialized);
       if(version>0&&(operation==="models"||operation==="settings"||operation==="piSettings"||operation==="voiceSettings"))params.fresh=true;
-      const kept = maxAge && version===0 ? reads.peek(slot,validate,maxAge) : undefined;
-      const data = kept ?? (api ? await reads.read(slot,()=>api.workspace<T>(operation, params),validate,version>0) : preview());
+      const statusVisit = operation === "factoryTaskStatus" ? visit : undefined;
+      const kept = version > 0 ? undefined
+        : statusVisit !== undefined ? reads.statusSince(slot,validate,statusVisit)
+        : maxAge ? reads.peek(slot,validate,maxAge) : reads.recent(slot,validate);
+      const data = kept ?? (api ? await reads.read(slot,()=>api.workspace<T>(operation, params),validate,version>0,statusVisit) : preview());
       if (!validate(data)) throw new Error("Jarvis returned an incomplete report. Refresh to try again.");
-      if (current) setStored({key, loading:false, data});
+      if (relevant()) setStored({key, loading:false, data});
     }
     void read().catch(e => {
-      if (current) setStored(previous => ({...previous, loading:false, error:e instanceof Error ? e.message : "Could not read the workspace."}));
+      if (relevant()) setStored(previous => ({...previous, loading:false, error:e instanceof Error ? e.message : "Could not read the workspace."}));
     });
     return () => {current = false;};
-  }, [reads,slot,key, version, account, operation, serialized, preview, validate, enabled, maxAge]);
+  }, [reads,visit,slot,key, version, account, operation, serialized, preview, validate, enabled, maxAge]);
   const result = enabled && stored.key === key ? stored : {key,loading:enabled,data:undefined,error:undefined};
   // True while the copy from an earlier visit is read again, which is not a change Dan asked for.
   return {...result, revalidating:result.loading&&result.data!==undefined&&version===0, refresh:() => setVersion(n => n + 1)};
