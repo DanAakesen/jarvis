@@ -285,7 +285,10 @@ export function confirmToolCall(
     }
     if (tool.startsWith('mail_')) {
       const action = result as { status?: unknown; summary?: unknown; detail?: unknown; replayed?: unknown } | null;
-      if (action?.replayed === true) return 'Already handled; nothing was changed.';
+      // A repeat of an unconfirmed write must not sound like nothing happened.
+      if (action?.replayed === true && action.status !== 'unverified' && action.status !== 'partial') {
+        return 'Already handled; nothing was changed.';
+      }
       if (action?.status === 'awaiting_confirmation') {
         return 'Awaiting your approval; no Gmail change has been made.';
       }
@@ -297,7 +300,9 @@ export function confirmToolCall(
     }
     if (tool.startsWith('calendar_')) {
       const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown; travel?: unknown } | null;
-      if (change?.replayed === true) return 'Already handled; nothing was changed.';
+      if (change?.replayed === true && change.status !== 'unverified' && change.status !== 'partial') {
+        return 'Already handled; nothing was changed.';
+      }
       if (change?.status === 'conflict') return 'The calendar change was not made because of a conflict. Nothing was changed.';
       if (change?.status === 'completed' && change.changed === false &&
           typeof change.detail === 'string' && change.detail.length <= 1_000) {

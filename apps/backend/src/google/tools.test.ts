@@ -55,6 +55,7 @@ function scriptedGoogle(options: {
   fail?: (call: Call, nth: number) => GoogleApiError | undefined;
   onRequest?: (call: Call, signal?: AbortSignal) => Promise<void> | void;
   normalizeCalendarWrite?: (event: Json) => Json;
+  sent?: Json;
 } = {}) {
   const events = options.events ?? [];
   const calls: Call[] = [];
@@ -86,6 +87,7 @@ function scriptedGoogle(options: {
         if (index >= 0) events[index] = { ...events[index], ...(call.body as Json), etag: '"written-v2"' };
         return events[index] ?? { id: 'written' };
       }
+      if (options.sent && call.path === '/users/me/messages/send') return options.sent;
       if (method !== 'GET') return { id: 'written' };
       if (call.path === '/calendars/primary/events') return options.calendarPage?.(new URLSearchParams(path.split('?')[1])) ?? { items: events };
       if (call.path === '/users/me/labels') return { labels: [{ id: 'Label_1', name: 'Travel' }] };
@@ -955,7 +957,7 @@ describe('repeating a write', () => {
       outcome: 'ok',
       result: { ...(first.result as Record<string, unknown>), replayed: true },
     });
-    expect(confirmToolCall('calendar_create_events', 'ok', replay.result)).toBe('Already handled; nothing was changed.');
+    expect(confirmToolCall('calendar_create_events', 'ok', replay.result)).toBe((first.result as Json).detail);
     expect(writes(calls)).toHaveLength(1);
   });
 
@@ -968,19 +970,137 @@ describe('repeating a write', () => {
       outcome: 'ok',
       result: { ...(first.result as Record<string, unknown>), replayed: true },
     });
-    expect(confirmToolCall('calendar_create_events', 'ok', replay.result)).toBe('Already handled; nothing was changed.');
+    expect(confirmToolCall('calendar_create_events', 'ok', replay.result)).toBe((first.result as Json).detail);
     expect(writes(calls)).toHaveLength(2);
   });
 
   it('says plainly when too many changes were made in the last ten minutes', async () => {
     const { call } = tools();
+    const booking = (index: number) => ({
+      subject: `Booking ${index}`,
+      startDateTime: new Date(Date.UTC(2026, 11, 1 + index, 10)).toISOString(),
+      endDateTime: new Date(Date.UTC(2026, 11, 1 + index, 11)).toISOString(),
+    });
     for (let index = 0; index < 50; index += 1) {
-      expect(await call('calendar_create_event', { ...create, subject: `Booking ${index}` })).toMatchObject({ outcome: 'ok' });
+      expect(await call('calendar_create_event', booking(index))).toMatchObject({ outcome: 'ok' });
     }
-    expect(await call('calendar_create_event', { ...create, subject: 'One too many' })).toMatchObject({
+    expect(await call('calendar_create_event', booking(50))).toMatchObject({
       outcome: 'refused',
       result: { refused: 'Too many calendar and mail changes were requested in the last 10 minutes (the limit is 50). Wait a few minutes and try again.' },
     });
+  });
+
+  // SQL settings rows outlive the module, as across a restart or the two revisions of a deploy.
+  const sqlStore = (broken = () => false) => {
+    const values = new Map<string, string>();
+    return {
+      read: async () => ({}),
+      readInternal: async (key: string) => values.get(key),
+      compareAndWriteInternal: async (key: string, expected: string | undefined, value: string) => {
+        if (broken()) throw new Error('offline');
+        if (values.get(key) !== expected) return { ok: false as const, current: values.get(key) };
+        values.set(key, value);
+        return { ok: true as const };
+      },
+    } as unknown as SettingsStore;
+  };
+  const lunch = { to: ['maria.jensen@example.com'], subject: 'Lunch', body: 'See you at one.' };
+  const effects = [
+    { name: 'mail_send', input: lunch, reworded: { ...lunch, body: 'See you at 13:00.' }, place: 'Check Gmail Sent' },
+    { name: 'calendar_create_event', input: create, reworded: { ...create, subject: 'Dentist appointment' }, place: 'Check Google Calendar' },
+  ];
+  const nextMessage = { ...danMessage, id: '102' };
+
+  it.each(effects)('$name writes once when the same and a reworded call arrive together, also at a second instance',
+    async ({ name, input, reworded }) => {
+      const store = sqlStore();
+      const first = tools({}, store);
+      const second = tools({}, store);
+      const [, , other] = await Promise.all([first.call(name, input), second.call(name, input), first.call(name, reworded)]);
+      expect([...writes(first.calls), ...writes(second.calls)]).toHaveLength(1);
+      expect(other).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('for this request') } });
+    });
+
+  it.each(effects)('$name is written once across a restart, and again only when Dan asks in a new message',
+    async ({ name, input, reworded }) => {
+      const store = sqlStore();
+      const before = tools({}, store);
+      const first = await before.call(name, input);
+      const { call, calls } = tools({}, store);
+      const replay = await call(name, input);
+      expect(replay).toEqual({ outcome: 'ok', result: { ...(first.result as Json), replayed: true } });
+      expect(confirmToolCall(name, 'ok', replay.result)).toBe('Already handled; nothing was changed.');
+      expect(await call(name, reworded)).toMatchObject({ outcome: 'refused' });
+      expect(writes(calls)).toHaveLength(0);
+      expect(await call(name, input, nextMessage)).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+      expect(writes(calls)).toHaveLength(1);
+    });
+
+  it.each(effects)('$name is never resent after a lost answer, and says that nobody knows',
+    async ({ name, input, reworded, place }) => {
+      const store = sqlStore();
+      const lost = tools({ fail: (item) => item.method === 'POST' ? new GoogleApiError('uncertain', 500) : undefined }, store);
+      expect((await lost.call(name, input)).outcome).toBe('error');
+      const { call, calls } = tools({}, store);
+      const again = await call(name, input);
+      expect(again).toMatchObject({ outcome: 'ok', result: { status: 'unverified', replayed: true } });
+      expect(confirmToolCall(name, 'ok', again.result)).toContain(place);
+      expect(receiptOutcome(declared(name), input, again.result).kind).toBe('unconfirmed');
+      expect(await call(name, reworded)).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(place) } });
+      expect(writes(calls)).toHaveLength(0);
+    });
+
+  it.each(effects)('$name may be tried again after Google refused it, also in other words',
+    async ({ name, input, reworded }) => {
+      const store = sqlStore();
+      const refused = tools({ fail: (item) => item.method === 'POST' ? throttled() : undefined }, store);
+      expect((await refused.call(name, input)).outcome).toBe('error');
+      const { call, calls } = tools({}, store);
+      expect(await call(name, reworded)).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+      expect(writes(calls)).toHaveLength(1);
+    });
+
+  it.each(effects)('$name does nothing while it cannot be recorded, and works once it can', async ({ name, input }) => {
+    let offline = true;
+    const { call, calls } = tools({}, sqlStore(() => offline));
+    expect(await call(name, input)).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('did not send or create') } });
+    expect(writes(calls)).toHaveLength(0);
+    offline = false;
+    expect(await call(name, input)).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('does not call a mail sent when Gmail gives no message id', async () => {
+    const store = sqlStore();
+    const first = await tools({ sent: {} }, store).call('mail_send', lunch);
+    expect(first).toMatchObject({ outcome: 'ok', result: { status: 'unverified' } });
+    const { call, calls } = tools({}, store);
+    const again = await call('mail_send', lunch);
+    expect(again).toMatchObject({ result: { status: 'unverified', replayed: true } });
+    expect(confirmToolCall('mail_send', 'ok', again.result)).toContain('Check Gmail Sent');
+    expect(writes(calls)).toHaveLength(0);
+  });
+
+  it('adds only the new event of a batch, so a second event at one time can still be asked for', async () => {
+    const store = sqlStore();
+    const second = { ...create, subject: 'School pickup' };
+    await tools({}, store).call('calendar_create_event', create);
+    const { call, calls } = tools({}, store);
+    expect(await call('calendar_create_event', second)).toMatchObject({ outcome: 'refused' });
+    expect(await call('calendar_create_events', { events: [create, second] }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(writes(calls)).toEqual([expect.objectContaining({ body: expect.objectContaining({ summary: 'School pickup' }) })]);
+  });
+
+  it('completes an interrupted batch without repeating an event whose outcome is unknown', async () => {
+    const store = sqlStore();
+    await tools({ fail: (item) => item.method === 'POST' ? new GoogleApiError('uncertain', 500) : undefined }, store)
+      .call('calendar_create_events', batch);
+    const { call, calls } = tools({}, store);
+    expect(await call('calendar_create_events', batch)).toMatchObject({
+      result: { status: 'partial', items: [{ status: 'unverified' }, { status: 'completed' }] },
+    });
+    expect(writes(calls)).toEqual([expect.objectContaining({ body: expect.objectContaining({ summary: 'Dinner with Lars' }) })]);
   });
 });
 
