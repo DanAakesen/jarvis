@@ -386,6 +386,25 @@ The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) uses t
 
 The six-hourly spend check compares ledger totals for today and the previous seven complete Copenhagen days. It can queue one cost alert per local day when both thresholds are met.
 
+### Route fencing and PI's direct route (built, not activated)
+
+The internal setting `pi.brain_route.v1` holds `{route: "legacy" | "direct", epoch}`. Absent means `legacy` at epoch 0, which production runs. This build can run only `legacy`: the [route gate](../apps/backend/src/pi/brain/route.ts) gets that one supported route, so a stored `direct` route or an unreadable value claims no work and logs `route_unsupported` or `route_unreadable`.
+
+These fences also apply on the current route:
+
+- A run keeps the route and epoch it was claimed under. A switch or rollback ends its authority: it starts no further effect and returns undecided changes without spending an attempt.
+- A claim carries its lease token. Settle and retry change a row only while that claim holds it, and priority screening closes only rows no claim holds. Within 30 seconds of a claim running out, the wake starts no further effect, publishes no briefing and sends no server notice.
+- Startup recovery fails only runs whose lease has expired, so a new revision cannot end a live run in the old one, and a scheduled slot is not marked handled while another run holds its lease. An orphaned run can show `running` until that lease expires (10 minutes).
+
+The direct route's model transport and scorer exist but are not wired into the running server:
+
+- [`direct.ts`](../apps/backend/src/pi/brain/direct.ts) sends the wake to the Foundry Responses API on PI's own deployment (`store: false`), with no agent, conversation or Chat model. PI reaches the same `/pi/mcp` tools in process, so grants, effects and receipts are unchanged.
+- [`scorer.ts`](../apps/backend/src/pi/brain/scorer.ts) screens waiting events on that model instead of `gpt-6-luna`. Only the model's own score closes an event, age and bursts never do, and a failed or unusable answer leaves the event queued and reports degraded health.
+
+PI's model is `pi.background_model.v1`, separate from Chat's serving agent. `GET/PATCH /settings/pi/background` reads and saves it, with a version that includes the route epoch. On the legacy route the GET answers `{available: false}` and the PATCH 409, so iPhone and Windows show nothing new. `/settings/pi` stays Chat's; after a route change its version gains `.e<epoch>`, so a version read before a switch or rollback cannot write.
+
+Before activation this still needs that wiring, SQL race, timeout and restart proof, a drain of older revisions (they ignore the fences) and live evidence.
+
 ## Reply push and reminders
 
 The delivery ticker saves each due task reminder and its everyday Chat message in one SQL transaction. The finding ID identifies the occurrence across retries and links the message to its task details. A committed message wakes connected chat clients. APNs and web push retain their existing delivery receipts.
