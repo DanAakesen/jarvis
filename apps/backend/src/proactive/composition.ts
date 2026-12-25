@@ -23,6 +23,7 @@ import { buildSourceRegistry } from './sources/registry.js';
 import { createTodosSource } from './sources/todos.js';
 import { registerProactiveRoutes, type ProactiveRouteOptions } from './routes.js';
 import { createProactiveScheduler } from './scheduler.js';
+import { createReleasedRuns } from './released-runs.js';
 import { createReminderTicker } from './reminder-ticker.js';
 import { createVaultPushReminderPass } from './vault-push-reminders.js';
 import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
@@ -224,10 +225,13 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
       }, 'proactive.reminder_plan');
     } catch { /* Logging cannot change webhook handling. */ }
   }));
+  // One for the sweeps and Check now, so either writes a release the other is still waiting to write.
+  const releases = createReleasedRuns({ runs: store.runs, now, logger: options.logger });
   // The 07:00 and 18:00 sweeps, Check now and the event tick are the PI brain's. Without it there is nothing to claim a slot for.
   const scheduler = events
     ? createProactiveScheduler({
-      store, now, run: events.runScheduled, onTick: events.tick, ...(options.logger ? { logger: options.logger } : {}),
+      store, now, run: events.runScheduled, onTick: events.tick, releases,
+      ...(options.logger ? { logger: options.logger } : {}),
       ...(events.deferScheduledSlot ? { deferSlot: events.deferScheduledSlot } : {}),
     })
     : undefined;
@@ -237,15 +241,17 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     await reminderTicker?.start();
     eventAlertPlanner?.start();
   });
+  // In preClose, because the database closes before this file's onClose runs and the last run states must still be written.
+  app.addHook('preClose', async () => { await scheduler?.stop(); });
   app.addHook('onClose', async () => {
     await eventAlertPlanner?.stop();
     await vaultPushReminderPass?.stop();
     await reminderTicker?.stop();
-    await scheduler?.stop();
     await events?.stop();
   });
   registerProactiveRoutes(app, {
     store,
+    releases,
     ownerObjectId: options.ownerObjectId,
     todoWritesEnabled: false,
     alertsEnabled: alertsReady,

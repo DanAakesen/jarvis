@@ -46,29 +46,218 @@ const brainWith = (runScheduled: (claim: SweepClaim) => Promise<void>): EventCon
 });
 
 /** The composition `index.ts` uses: the real brain, held while a rehearsal runs, behind the real route gate. */
-async function buildHeldBrain(readRoute: () => Promise<string | undefined>, now = () => SLOT_TIME) {
+async function buildHeldBrain(
+  readRoute: () => Promise<string | undefined>, now = () => SLOT_TIME,
+  prepare?: (store: ReturnType<typeof createMemoryProactiveStore>) => void,
+) {
   const app = Fastify();
   app.decorateRequest('principal', null);
   app.addHook('onRequest', async (request) => { (request as unknown as { principal: unknown }).principal = { objectId: OWNER }; });
   const store = createMemoryProactiveStore(OWNER);
+  prepare?.(store);
   const piStore = createMemoryPiStore(now);
   await piStore.writeBrainSwitch(OWNER, true, SLOT_TIME, new AbortController().signal);
   const comms = createBrainComms({
     conversations: memoryConversations().store, ownerObjectId: OWNER, push: () => {}, announce: () => {}, now,
   });
+  const gateway = scriptedGateway(async () => ({ text: '{"message":"Good morning.","quiet":{}}' }));
   registerProactive(app as never, {
     enabled: true, ownerObjectId: OWNER, store, now,
     brain: (queue) => holdWhileRehearsing(createBrain({
-      queue, gateway: scriptedGateway(async () => ({ text: '{"message":"Good morning.","quiet":{}}' })), proactive: store, piStore, comms,
+      queue, gateway, proactive: store, piStore, comms,
       decisionLog: createDecisionLog({ area: createPiArea({ vault: memoryVault() }) }), owner: OWNER, timeZone: 'Europe/Copenhagen', now,
       route: createBrainRouteGate({ readInternal: readRoute }, ['legacy']),
     }), () => false),
   });
+  // `index.ts` registers the database's close after this composition; Fastify runs close hooks last registered first.
+  const database = { closed: false };
+  app.addHook('onClose', async () => { database.closed = true; });
   await app.ready();
   const checkNow = () => app.inject({ method: 'POST', url: '/proactive/runs' });
   const manualRuns = async () => (await store.runs.list(10)).filter((run) => run.trigger === 'manual');
-  return { app, store, checkNow, manualRuns };
+  return { app, store, checkNow, manualRuns, database, wakes: gateway.wakes };
 }
+
+/**
+ * Check now whose run cannot read the route after the claim, while neither the run nor the route can write its release.
+ * `recover` is the database answering again.
+ */
+async function lostRelease() {
+  const clock = { time: SLOT_TIME.getTime() };
+  let reads = 0;
+  let failingRead = 0;
+  const built = await buildHeldBrain(async () => {
+    reads += 1;
+    if (reads === failingRead) throw new Error('database unavailable');
+    return undefined;
+  }, () => new Date(clock.time));
+  const { store, checkNow, manualRuns, wakes } = built;
+  await vi.waitFor(async () => expect(await store.runs.latest()).toMatchObject({ slot: '2026-11-16T07:00', status: 'done' }));
+  clock.time += 60 * 60_000; // past PI's minimum gap after the morning sweep
+  const write = store.runs.finish.bind(store.runs);
+  const database = { up: false, write };
+  const finish = vi.spyOn(store.runs, 'finish').mockImplementation(async (...args) => {
+    if (!database.up) throw new Error('database unavailable');
+    return write(...args);
+  });
+  const wakesBefore = wakes.length;
+  failingRead = reads + 2;
+  expect((await checkNow()).statusCode).toBe(202);
+  await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(2)); // the run's own write, then the route's
+  expect(wakes).toHaveLength(wakesBefore);
+  const [refused] = await manualRuns();
+  expect(refused).toMatchObject({ status: 'running' });
+  return { ...built, clock, finish, refused: refused!, wakesBefore, recover: () => { database.up = true; } };
+}
+
+describe('proactive composition: a release the database did not take', () => {
+  it('is written before the next check, which costs no allowance and runs at once', async () => {
+    const { app, store, checkNow, manualRuns, wakes, wakesBefore, finish, refused, recover } = await lostRelease();
+    recover();
+    expect((await checkNow()).statusCode).toBe(202);
+    await vi.waitFor(async () => expect((await manualRuns()).map((run) => run.status).sort()).toEqual(['done', 'skipped']));
+    expect(await manualRuns()).toContainEqual(expect.objectContaining({ id: refused.id, status: 'skipped', reason: 'route_blocked' }));
+    expect(finish.mock.calls.filter(([id]) => id === refused.id).map(([, generation, status]) => [generation, status]))
+      .toEqual([[1, 'skipped'], [1, 'skipped'], [1, 'skipped']]);
+    expect(wakes).toHaveLength(wakesBefore + 1);
+    expect(await store.runs.countManualSince(new Date(0))).toBe(1);
+    await app.close();
+  });
+
+  it('is retried by itself, with a longer wait each time, and stops once written', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { app, store, manualRuns, finish, recover } = await lostRelease();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(finish).toHaveBeenCalledTimes(3);
+      recover();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(finish).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(finish).toHaveBeenCalledTimes(4);
+      expect(await manualRuns()).toEqual([expect.objectContaining({ status: 'skipped', reason: 'route_blocked' })]);
+      expect(await store.runs.countManualSince(new Date(0))).toBe(0);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(finish.mock.calls.length).toBe(4);
+      await app.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never moves a run that another holder has taken over meanwhile', async () => {
+    const { app, store, checkNow, manualRuns, clock, refused, recover } = await lostRelease();
+    clock.time += 11 * 60_000; // the lease ran out
+    const successor = (await store.runs.claim({ trigger: 'manual', slot: null, now: new Date(clock.time) }))!;
+    recover();
+    expect((await checkNow()).json()).toMatchObject({ error: 'already_running', run: { id: successor.run.id } });
+    expect(await manualRuns()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: refused.id, status: 'failed', reason: 'lease_lost' }),
+      expect.objectContaining({ id: successor.run.id, status: 'running' }),
+    ]));
+    await app.close();
+  });
+
+  it.each([
+    ['answers again, writing it while it is still open', true, 'skipped'],
+    ['never answers, without holding the close', false, 'running'],
+  ])('gets one last write at shutdown when the database %s', async (_name, answers, status) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { app, manualRuns, database, finish, recover } = await lostRelease();
+      if (answers) {
+        recover();
+        const write = finish.getMockImplementation()!;
+        finish.mockImplementation(async (...args) => {
+          if (database.closed) throw new Error('connection closed');
+          return write(...args);
+        });
+      } else {
+        finish.mockImplementation(() => new Promise<boolean>(() => {}));
+      }
+      const closing = app.close();
+      await vi.waitFor(() => expect(finish.mock.calls.length).toBeGreaterThan(2));
+      await vi.advanceTimersByTimeAsync(2_000);
+      await closing;
+      expect(await manualRuns()).toEqual([expect.objectContaining({ status })]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for a Check now that releases long after the shutdown began', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const clock = { time: SLOT_TIME.getTime() };
+      let reads = 0;
+      let heldRead = 0;
+      let fail!: (error: Error) => void;
+      const held = new Promise<never>((_resolve, reject) => { fail = reject; });
+      const { app, store, checkNow, manualRuns, database } = await buildHeldBrain(async () => {
+        reads += 1;
+        return reads === heldRead ? held : undefined;
+      }, () => new Date(clock.time));
+      await vi.waitFor(async () => expect(await store.runs.latest()).toMatchObject({ status: 'done' }));
+      clock.time += 60 * 60_000;
+      const write = store.runs.finish.bind(store.runs);
+      // The run's own write is refused; the route's is answered, but not at once.
+      const finish = vi.spyOn(store.runs, 'finish')
+        .mockImplementation(async (...args) => {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          if (database.closed) throw new Error('connection closed');
+          return write(...args);
+        })
+        .mockRejectedValueOnce(new Error('database unavailable'));
+      heldRead = reads + 2;
+      expect((await checkNow()).statusCode).toBe(202);
+      await vi.waitFor(() => expect(reads).toBe(heldRead));
+      const closing = app.close();
+      await vi.advanceTimersByTimeAsync(3_000);
+      fail(new Error('database unavailable'));
+      await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(2));
+      await vi.advanceTimersByTimeAsync(2_000);
+      await closing;
+      expect(await manualRuns()).toEqual([expect.objectContaining({ status: 'skipped', reason: 'route_blocked' })]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['the next check', 'shutdown'])('from a morning sweep is written by %s', async (next) => {
+    let claimed = false;
+    let up = false;
+    let writes = 0;
+    // Replaced by the built app's flag below; a sweep's write can happen before the build returns.
+    let database = { closed: false };
+    const built = await buildHeldBrain(async () => {
+      if (!up && claimed) throw new Error('database unavailable');
+      return undefined;
+    }, () => SLOT_TIME, (store) => {
+      const claim = store.runs.claim.bind(store.runs);
+      store.runs.claim = async (input) => { const taken = await claim(input); claimed = true; return taken; };
+      const finish = store.runs.finish.bind(store.runs);
+      store.runs.finish = async (...args) => {
+        writes += 1;
+        if (!up || database.closed) throw new Error('database unavailable');
+        return finish(...args);
+      };
+    });
+    database = built.database;
+    const { app, store, checkNow, manualRuns, wakes } = built;
+    await vi.waitFor(() => expect(writes).toBe(2));
+    expect(wakes).toEqual([]);
+    up = true;
+    if (next === 'shutdown') {
+      await app.close();
+    } else {
+      expect((await checkNow()).statusCode).toBe(202);
+      await vi.waitFor(async () => expect(await manualRuns()).toEqual([expect.objectContaining({ status: 'done' })]));
+    }
+    expect((await store.runs.list(10)).find((run) => run.slot !== null))
+      .toMatchObject({ status: 'skipped', reason: 'route_blocked' });
+    if (next !== 'shutdown') await app.close();
+  });
+});
 
 describe('proactive composition: Check now while PI\'s route is blocked', () => {
   it.each([

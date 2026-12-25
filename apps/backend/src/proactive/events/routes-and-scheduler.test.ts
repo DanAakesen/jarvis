@@ -1444,6 +1444,41 @@ describe('two processes on one store: a restart never takes a run another revisi
     await scheduler.stop();
   });
 
+  it('runs a slot whose claim was refused by a run that finished before anyone looked, and leaves a settled one alone', async () => {
+    const store = createMemoryProactiveStore(OWNER, () => SLOT_TIME);
+    const held = (await store.runs.claim({ trigger: 'manual', slot: null, now: SLOT_TIME }))!;
+    const claim = store.runs.claim.bind(store.runs);
+    let busy = true;
+    const claims = vi.fn(async (input: Parameters<typeof claim>[0]) => {
+      const taken = await claim(input);
+      if (busy) {
+        busy = false;
+        await store.runs.finish(held.run.id, held.generation, 'done', null, 0, SLOT_TIME);
+      }
+      return taken;
+    });
+    store.runs.claim = claims;
+    const run = vi.fn<Run>(async (taken) => {
+      await store.runs.finish(taken.run.id, taken.generation, 'done', null, 0, SLOT_TIME);
+    });
+    const scheduler = () => createProactiveScheduler({ store, now: () => SLOT_TIME, run, logger: { warn: vi.fn() } });
+    const first = scheduler();
+    await first.tick();
+    expect(run).not.toHaveBeenCalled();
+    await first.tick();
+    await vi.waitFor(async () => expect(await store.runs.list(5))
+      .toContainEqual(expect.objectContaining({ slot: '2026-11-15T07:00', status: 'done' })));
+    await first.stop();
+
+    const restarted = scheduler();
+    claims.mockClear();
+    await restarted.tick();
+    await restarted.tick();
+    expect(claims).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    await restarted.stop();
+  });
+
   it('fails only expired leases at startup', async () => {
     const store = createMemoryProactiveStore(OWNER);
     const claim = (await store.runs.claim({ trigger: 'manual', slot: null, now: SLOT_TIME }))!;

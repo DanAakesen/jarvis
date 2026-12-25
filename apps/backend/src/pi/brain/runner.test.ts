@@ -300,10 +300,12 @@ describe('the brain route fence', () => {
   it('writes a release still pending when it stops, so the next process runs the slot', async () => {
     const { t, scheduler } = looks(secondReadFails);
     await t.ready;
-    const finish = vi.spyOn(t.proactive.runs, 'finish').mockRejectedValueOnce(new Error('database unavailable'));
+    const finish = vi.spyOn(t.proactive.runs, 'finish')
+      .mockRejectedValueOnce(new Error('database unavailable'))
+      .mockRejectedValueOnce(new Error('database unavailable'));
     const before = scheduler();
     await before.tick();
-    await vi.waitFor(() => expect(finish).toHaveBeenCalled());
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledTimes(2));
     await before.stop();
     expect(await t.proactive.runs.latest()).toMatchObject({ status: 'skipped', reason: 'route_blocked' });
     expect(t.gateway.wakes).toEqual([]);

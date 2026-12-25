@@ -181,7 +181,7 @@ function copyItem(item: Item): Item {
 }
 
 /** A run that was released before doing anything: it keeps its slot open and uses no manual allowance. */
-function isReleased(run: RunSummary) {
+export function isReleased(run: RunSummary) {
   return run.status === 'skipped' && run.reason === RELEASED_RUN_REASON;
 }
 
