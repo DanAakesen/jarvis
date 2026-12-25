@@ -301,8 +301,9 @@ type SweepClaim = { run: { id: string; slot: string | null; trigger: 'scheduled'
  */
 export function createBrain(options: BrainOptions) {
   const { proactive, now } = options;
-  // Settles and retries name the claim they act on, so a run whose claim ran out changes nothing of a later worker's.
-  const queue = holdingClaims(options.queue);
+  // Settles and retries name the claim they act on. Each run takes its own wrapper, so a run whose claim ran out, or whose
+  // job closes late, changes nothing a later run or worker holds.
+  let queue = holdingClaims(options.queue);
   const emit = (level: 'info' | 'warn', message: 'pi.brain' | 'pi.brain_tick' | 'pi.brain_state' | 'pi.unbacked_action_claim', data: LogFields) => {
     try { options.logger?.[level]?.(data, message); } catch { /* Logging cannot change a wake. */ }
   };
@@ -339,7 +340,7 @@ export function createBrain(options: BrainOptions) {
   };
   const reflectionDue = (at: Date) => Boolean(options.runReflection) &&
     at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00';
-  const slots = options.slots ?? createPiBackgroundSlotService({ queue, proactive: options.proactive, now });
+  const slots = options.slots ?? createPiBackgroundSlotService({ queue: options.queue, proactive: options.proactive, now });
   const pendingLogs: DecisionRecord[] = [];
   const notified = new Set<string>();
 
@@ -1196,7 +1197,7 @@ export function createBrain(options: BrainOptions) {
   }
 
   async function runTick(signal: AbortSignal): Promise<RanTick> {
-    queue.releaseHeld();
+    queue = holdingClaims(options.queue);
     const current = now();
     const reflectionReady = reflectionDue(current);
     if (reflectionReady) reflectionRetryAfter = current.getTime() + MIN_WAKE_GAP_MS;
@@ -1497,7 +1498,7 @@ export function createBrain(options: BrainOptions) {
   }
 
   async function runScheduledOnce(claim: SweepClaim, signal: AbortSignal = new AbortController().signal): Promise<void> {
-    queue.releaseHeld();
+    queue = holdingClaims(options.queue);
     const state = await options.piStore.readBrainSwitch(options.owner, signal);
     if (!state.enabled) { await finishWithoutWake(claim, 'skipped', 'background_off'); return; }
     const settings = await options.proactive.settings.read();

@@ -393,7 +393,8 @@ The internal setting `pi.brain_route.v1` holds `{route: "legacy" | "direct", epo
 These fences also apply on the current route:
 
 - A run keeps the route and epoch it was claimed under. A switch or rollback ends its authority: it starts no further effect and returns undecided changes without spending an attempt.
-- A claim carries its lease token. Settle and retry change a row only while that claim holds it, and priority screening closes only rows no claim holds. Within 30 seconds of a claim running out, the wake starts no further effect, publishes no briefing and sends no server notice.
+- A claim is named by its `claimed_until`, and each run names only the claims it took or read. Settle and retry change a claimed row only for that name. Without a name, settle changes only a row with no live claim and retry only an unclaimed one. Priority screening closes only rows no claim holds.
+- Within 30 seconds of a claim running out, the wake starts no further effect, publishes no briefing and sends no server notice. That check reads the claim's own expiry, not the database, so claim fencing alone does not fence effects. Revisions built before these fences write without them.
 - Startup recovery fails only runs whose lease has expired, so a new revision cannot end a live run in the old one, and a scheduled slot is not marked handled while another run holds its lease. An orphaned run can show `running` until that lease expires (10 minutes).
 
 The direct route's model transport and scorer exist but are not wired into the running server:

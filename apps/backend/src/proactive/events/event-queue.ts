@@ -322,12 +322,15 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   /**
-   * An event listed in `leases` (its claim's `leaseToken`) is changed only while that claim still holds it, so a worker whose
-   * claim expired and was taken again cannot settle or release its successor's work. `null` is for a caller that only read
-   * the event: it is changed only while no claim holds it.
+   * A claimed event is changed only for a caller that names its claim (its `leaseToken`) in `leases`, so neither a stale
+   * worker nor one that only read the event can close or release another's work. Without a name (absent or `null`) only an
+   * event no live claim holds is changed.
    */
   settle(settlements: readonly EventSettlement[], now: Date, leases?: ReadonlyMap<string, Date | null>): Promise<void>;
-  /** Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the waiting row. */
+  /**
+   * Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the
+   * waiting row. It names claims as `settle` does; having no clock, without a name it changes only an unclaimed event.
+   */
   retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string,
     leases?: ReadonlyMap<string, Date>): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
@@ -490,10 +493,10 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     (row.notBeforeAt == null || row.notBeforeAt <= (digestBefore ?? now)) &&
     (row.retryAt === null || row.retryAt <= now) && (row.claimedUntil === null || row.claimedUntil <= now);
   const claimedView = (row: MemoryRow): QueuedEvent => ({ ...view(row), leaseToken: row.claimedUntil! });
-  /** True when the caller names a claim that no longer holds the row, or only read a row another claim holds. */
-  const lostLease = (row: MemoryRow, token: Date | null | undefined, now: Date) => token === null
-    ? row.claimedUntil !== null && row.claimedUntil > now
-    : token !== undefined && row.claimedUntil?.getTime() !== token.getTime();
+  /** True when the caller names a claim that no longer holds the row, or names none while one does. */
+  const lostLease = (row: MemoryRow, token: Date | null | undefined, now?: Date) => token
+    ? row.claimedUntil?.getTime() !== token.getTime()
+    : row.claimedUntil !== null && (!now || row.claimedUntil > now);
   return {
     /** Memory only: marks a row as protected, as SQL marks rows waiting before migration 0131. The PI rehearsal copies the flag. */
     protect(id: string) {
@@ -607,7 +610,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     },
     async peekDue(now, limit, digestBefore) {
       return [...rows.values()].filter(row => due(row, now, digestBefore))
-        .sort(compareEventsForClaim).slice(0, limit).map(view);
+        .sort(compareEventsForClaim).slice(0, limit).map(row => row.claimedUntil ? claimedView(row) : view(row));
     },
     async claim(now, limit, leaseMs, digestBefore) {
       const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
@@ -706,7 +709,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     async retryLater(ids, retryAt, reason, held, _noticeWakeId, leases) {
       for (const id of ids) {
         const row = rows.get(id);
-        if (!row || row.processedAt || lostLease(row, leases?.get(id), retryAt)) continue;
+        if (!row || row.processedAt || lostLease(row, leases?.get(id))) continue;
         if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
         if (held !== undefined) row.outcome = held.slice(0, 400);
         row.claimedUntil = null;

@@ -682,7 +682,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
         .input('limit', sql.Int, limit).input('digestBefore', sql.DateTime2, digestBefore ?? null)
         .query<EventRow>(`SELECT TOP (@limit) id, source, kind, dedupe_key, summary, detail_json, occurred_at,
-          received_at, attempts, identity_key, material_hash, not_before_at, outcome FROM dbo.proactive_events
+          received_at, attempts, identity_key, material_hash, not_before_at, outcome, claimed_until FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND ${dueForReview(digestBefore)} ORDER BY ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapRow);
     },
@@ -736,12 +736,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('reopenable', sql.Bit, reopenable === true)
           .input('collapsedInto', sql.UniqueIdentifier, collapsedInto ?? null)
           .input('lease', sql.DateTime2, leases?.get(id) ?? null)
-          .input('unheld', sql.Bit, leases?.get(id) === null)
           .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
               outcome = @outcome, batch_id = @batch, reopenable = @reopenable, collapsed_into = @collapsedInto,
               notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
-            WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL AND (@lease IS NULL OR claimed_until = @lease)
-              AND (@unheld = 0 OR claimed_until IS NULL OR claimed_until <= @now);`);
+            WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
+              AND (claimed_until = @lease OR (@lease IS NULL AND (claimed_until IS NULL OR claimed_until <= @now)));`);
         if (!collapsedInto || (rowsAffected[0] ?? 0) === 0) continue;
         await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
@@ -950,7 +949,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('lease', sql.DateTime2, leases?.get(id) ?? null)
           .query(`UPDATE dbo.proactive_events SET attempts = CASE WHEN @deferred=1 AND claimed_until IS NOT NULL AND attempts>0 THEN attempts-1 ELSE attempts END,
             claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome), notice_wake_id = COALESCE(@noticeWake, notice_wake_id)
-            WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL AND (@lease IS NULL OR claimed_until = @lease);`);
+            WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL
+              AND (claimed_until = @lease OR (@lease IS NULL AND claimed_until IS NULL));`);
       }
     },
 

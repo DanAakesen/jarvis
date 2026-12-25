@@ -9,32 +9,29 @@ export const claimsHeld = (events: readonly QueuedEvent[], now: Date): boolean =
   events.every(event => !event.leaseToken || event.leaseToken.getTime() - now.getTime() > CLAIM_MARGIN_MS);
 
 /**
- * Names each claim on its later settle and retry, so a worker whose claim expired and was taken again changes nothing of its
- * successor's. Call `releaseHeld` when a new run starts and no earlier claim is still in use.
+ * Names, on every settle and retry, the claim this worker saw on the row: the one it took, or the run-out one it read. The
+ * store changes a claimed row only for that name, so a worker whose claim was taken again changes nothing of its successor's.
+ * Use one per run: a call that lands after its run ended must not learn a later run's claims.
  */
-export function holdingClaims(queue: EventQueueStore): EventQueueStore & { releaseHeld(): void } {
+export function holdingClaims(queue: EventQueueStore): EventQueueStore {
   const held = new Map<string, Date>();
   const remember = (events: QueuedEvent[]) => {
     for (const event of events) if (event.leaseToken) held.set(event.id, event.leaseToken);
     return events;
   };
-  const leases = (ids: readonly string[]) => {
-    const named = new Map(ids.flatMap(id => held.has(id) ? [[id, held.get(id)!] as const] : []));
-    return named.size ? named : undefined;
-  };
-  const guarded: Pick<EventQueueStore, 'claim' | 'claimIds' | 'settle' | 'retryLater'> & { releaseHeld(): void } = {
-    releaseHeld: () => held.clear(),
+  const leases = (ids: readonly string[]) => new Map(ids.flatMap(id => held.has(id) ? [[id, held.get(id)!] as const] : []));
+  const guarded: Pick<EventQueueStore, 'peekDue' | 'claim' | 'claimIds' | 'settle' | 'retryLater'> = {
+    peekDue: async (...args) => {
+      const events = await queue.peekDue(...args);
+      // Reading never replaces the name of a claim this worker took itself.
+      remember(events.filter(event => !held.has(event.id)));
+      return events;
+    },
     claim: async (...args) => remember(await queue.claim(...args)),
     claimIds: async (...args) => remember(await queue.claimIds(...args)),
-    settle: (settlements, now, given) => {
-      const named = given ?? leases(settlements.map(({ id }) => id));
-      return named ? queue.settle(settlements, now, named) : queue.settle(settlements, now);
-    },
-    retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given) => {
-      const named = given ?? leases(ids);
-      return named ? queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, named)
-        : queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId);
-    },
+    settle: (settlements, now, given) => queue.settle(settlements, now, given ?? leases(settlements.map(({ id }) => id))),
+    retryLater: (ids, retryAt, reason, receipt, noticeWakeId, given) =>
+      queue.retryLater(ids, retryAt, reason, receipt, noticeWakeId, given ?? leases(ids)),
   };
   // Every other method stays the store's own.
   return Object.assign(Object.create(queue) as EventQueueStore, guarded);

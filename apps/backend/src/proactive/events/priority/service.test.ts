@@ -5,6 +5,7 @@ import { estimateCost } from '../../budget.js';
 import { createMemoryProactiveStore, type ProactiveSpendStore } from '../../store.js';
 import { monthKey } from '../../time.js';
 import type { EventQueueStore } from '../event-queue.js';
+import { holdingClaims } from '../lease-guard.js';
 import {
   createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE, SCREEN_WINDOW, type PriorityServiceOptions,
 } from './service.js';
@@ -133,8 +134,9 @@ describe('closing and collapsing', () => {
     expect(await screen(late)).toMatchObject({ closed: 0, ordered: [expect.objectContaining({ id: lead.id })] });
     expect((await explain()).get(lead.id)?.processedAt).toBeNull();
 
-    await queue.claimIds(late, [lead.id], 60_000);
-    await queue.retryLater([lead.id], new Date(late.getTime() + 60_000));
+    const claims = holdingClaims(queue);
+    await claims.claimIds(late, [lead.id], 60_000);
+    await claims.retryLater([lead.id], new Date(late.getTime() + 60_000));
     expect(await screen(minutesAfter(120 + 4 * 360 + 2))).toMatchObject({ closed: 1 });
     expect((await explain()).get(lead.id)?.outcome).toBe('below priority floor');
   });

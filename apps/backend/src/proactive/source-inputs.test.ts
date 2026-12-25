@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { defaultTiboResetWatch, type PrioritizedXWatch } from '@jarvis/contracts';
 import { createXPostStore } from '../database/x-post-store.js';
 import { newsDetail, newsEvidence } from './events/news-evidence.js';
+import { holdingClaims } from './events/lease-guard.js';
 import { groupKey } from './events/priority/signals.js';
 import { rankingPrefix, scoreStamp } from './events/priority/stamp.js';
 import { createInboxStore } from '../inbox/store.js';
@@ -373,8 +374,9 @@ it('queues a story once across repeated polls, a restart and a second feed, and 
   expect(rest).toEqual([]);
   expect(only?.detail.feedKeys).toHaveLength(2);
 
-  await t.queue.claimIds(now, [only!.id], 1000);
-  await t.queue.settle([{ id: only!.id, outcome: 'done' }], now);
+  const claims = holdingClaims(t.queue);
+  await claims.claimIds(now, [only!.id], 1000);
+  await claims.settle([{ id: only!.id, outcome: 'done' }], now);
   await t.make().poll();
   await poller.poll();
   expect(await t.queue.peekDue(now, 10)).toEqual([]);
@@ -385,8 +387,9 @@ it('recovers a story that was closed as stale after a restart while it is still 
   await t.ready;
   await t.make().poll();
   const [row] = await t.queue.peekDue(now, 10);
-  await t.queue.claimIds(now, [row!.id], 1000);
-  await t.queue.settle([{ id: row!.id, outcome: 'stale', reopenable: true }], now);
+  const claims = holdingClaims(t.queue);
+  await claims.claimIds(now, [row!.id], 1000);
+  await claims.settle([{ id: row!.id, outcome: 'stale', reopenable: true }], now);
   expect(await t.queue.peekDue(now, 10)).toEqual([]);
   const restarted = t.make();
   await restarted.poll();

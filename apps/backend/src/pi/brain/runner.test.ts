@@ -14,6 +14,7 @@ import { createPiRoutes } from '../routes.js';
 import { createPiTurnRegistry } from '../turns.js';
 import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/events/digest.js';
 import { newsDetail } from '../../proactive/events/news-evidence.js';
+import { holdingClaims } from '../../proactive/events/lease-guard.js';
 import { groupKey } from '../../proactive/events/priority/signals.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
@@ -259,6 +260,61 @@ describe('the brain route fence', () => {
     } finally {
       await door.close();
     }
+  });
+});
+
+describe('runs that overlap, and calls that land late', () => {
+  const quietAll = (body: string) => ({
+    text: JSON.stringify({ quiet: Object.fromEntries([...body.matchAll(/^- ([\da-f-]{36}) \|/gmu)].map(m => [m[1], 'no_action'])) }),
+  });
+  const held = () => {
+    let answer!: () => void;
+    const thinking = new Promise<void>((resolve) => { answer = resolve; });
+    return { answer, decide: async ({ body }: { body: string }) => { await thinking; return quietAll(body); } };
+  };
+
+  it('runs one at a time: a look during a tick is satisfied by it, and a tick during a look stands down', async () => {
+    const first = held();
+    const t = setup({ decide: first.decide });
+    await t.enqueue(failedReminder);
+    const tick = t.tick();
+    await vi.waitFor(() => expect(t.gateway.wakes).toHaveLength(1));
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T12:00', now: t.now() }))!, signal());
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'skipped', reason: 'satisfied_by_active_activation' });
+    first.answer();
+    await tick;
+    expect(t.gateway.wakes).toHaveLength(1);
+
+    const second = held();
+    const u = setup({ decide: second.decide });
+    await u.ready;
+    await u.enqueue(failedReminder);
+    const claim = (await u.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T12:00', now: u.now() }))!;
+    const look = u.brain.runScheduled(claim, signal());
+    await vi.waitFor(() => expect(u.gateway.wakes).toHaveLength(1));
+    await expect(u.tick()).resolves.toMatchObject({ outcome: 'active_activation' });
+    second.answer();
+    await look;
+    expect(u.gateway.wakes).toHaveLength(1);
+  });
+
+  it('lets a job close that lands after its run ended leave a later run\'s claim alone', async () => {
+    let close: (() => Promise<string>) | undefined;
+    const t = setup({ decide: async ({ run, body }) => {
+      if (close) await close();
+      // The first run starts a durable job whose close has not landed when that run ends.
+      else close = await run.startJob!({ key: 'late', tool: 'calendar_create_event', item: 1,
+        basis: { source: 'calendar', identity: 'meeting:1', version: '1', verifiedAt: t.now().toISOString() } });
+      return quietAll(body);
+    } });
+    await t.enqueue(failedReminder);
+    await t.tick();
+    t.advance(16 * 60_000);
+    t.brain.wake();
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect((await t.queue.explain({ limit: 5 })).find(row => row.source === 'action'))
+      .toMatchObject({ processedAt: null, outcome: 'action pending' });
   });
 });
 
@@ -1214,9 +1270,10 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.proactive.settings.patch({ sources: { x: true } });
     const row = await t.queue.enqueue({ ...event(607, 'x'), kind: 'watch.matched',
       detail: { postId: '607', delivery: 'push', watchIds: ['removed'] } }, t.now());
+    const claims = holdingClaims(t.queue);
     for (let i = 0; i < 4; i++) {
-      await t.queue.claimIds(t.now(), [row.id], 1000);
-      await t.queue.retryLater([row.id], t.now(), undefined, 'background_outreach:held:delivery_error:delivery_failed');
+      await claims.claimIds(t.now(), [row.id], 1000);
+      await claims.retryLater([row.id], t.now(), undefined, 'background_outreach:held:delivery_error:delivery_failed');
     }
     t.brain.wake();
     await t.tick();
@@ -1248,9 +1305,10 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.proactive.settings.patch({ newsFeedItems: [{ url, priority: 'high' }] });
     const row = await t.queue.enqueue({ ...event(611, 'news'), kind: 'observation.changed',
       detail: { feedKeys: ['gone', groupKey('news-feed', url)], content: 'Unattributed' } }, t.now());
+    const claims = holdingClaims(t.queue);
     for (let i = 0; i < 4; i++) {
-      await t.queue.claimIds(t.now(), [row.id], 1000);
-      await t.queue.retryLater([row.id], t.now(), undefined, 'background_outreach:held:delivery_error:delivery_failed');
+      await claims.claimIds(t.now(), [row.id], 1000);
+      await claims.retryLater([row.id], t.now(), undefined, 'background_outreach:held:delivery_error:delivery_failed');
     }
     t.brain.wake();
     await t.tick();
@@ -2490,8 +2548,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       await t.ready;
       // An owner mail whose wake failed is retried 15 minutes from now.
       await t.enqueue(mail(1, t.now()));
-      const [failed] = await t.queue.claim(t.now(), 1, 60_000);
-      await t.queue.retryLater([failed!.id], new Date(t.now().getTime() + 15 * 60_000));
+      const claims = holdingClaims(t.queue);
+      const [failed] = await claims.claim(t.now(), 1, 60_000);
+      await claims.retryLater([failed!.id], new Date(t.now().getTime() + 15 * 60_000));
       expect((await t.tick()).outcome).toBe('empty');
       // At +11 minutes a repository event arrives. Background only, with no allowance today, so it is refused.
       t.advance(11 * 60_000);

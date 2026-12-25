@@ -3,6 +3,7 @@ import { MAX_WAKE_EVENTS } from '../../../pi/brain/wake.js';
 import { createMemoryProactiveStore } from '../../store.js';
 import { monthKey } from '../../time.js';
 import { backgroundOutreachReceipt, type EventQueueStore } from '../event-queue.js';
+import { holdingClaims } from '../lease-guard.js';
 import { explainEvents, type DecisionState } from './explain.js';
 import { arrive, createFakeScorer, memoryQueue, minutesAfter, minutesBefore, NOW, sampleP0 } from './priority.testkit.js';
 import { createPriorityService } from './service.js';
@@ -55,23 +56,25 @@ type World = Awaited<ReturnType<typeof morning>>;
 
 /** What the brain does per wake: screen, claim what screening returned, settle it as a quiet turn, repeat until nothing is left. */
 async function wakeUntilEmpty({ queue, service }: World): Promise<string[][]> {
+  const claims = holdingClaims(queue);
   const turns: string[][] = [];
   for (let guard = 0; guard < 20; guard += 1) {
     const { ordered } = await service.screen(screenInput(MAX_WAKE_EVENTS));
     if (ordered.length === 0) break;
-    const claimed = await queue.claimIds(NOW, ordered.map(({ id }) => id), LEASE_MS);
-    await queue.settle(claimed.map(({ id }) => ({ id, outcome: backgroundOutreachReceipt('quiet') })), NOW);
+    const claimed = await claims.claimIds(NOW, ordered.map(({ id }) => id), LEASE_MS);
+    await claims.settle(claimed.map(({ id }) => ({ id, outcome: backgroundOutreachReceipt('quiet') })), NOW);
     turns.push(claimed.map(({ id }) => id));
   }
   return turns;
 }
 
 async function arrivalOrderTurns(queue: EventQueueStore): Promise<string[][]> {
+  const claims = holdingClaims(queue);
   const turns: string[][] = [];
   for (let guard = 0; guard < 20; guard += 1) {
-    const claimed = await queue.claim(NOW, MAX_WAKE_EVENTS, LEASE_MS);
+    const claimed = await claims.claim(NOW, MAX_WAKE_EVENTS, LEASE_MS);
     if (claimed.length === 0) break;
-    await queue.settle(claimed.map(({ id }) => ({ id, outcome: backgroundOutreachReceipt('quiet') })), NOW);
+    await claims.settle(claimed.map(({ id }) => ({ id, outcome: backgroundOutreachReceipt('quiet') })), NOW);
     turns.push(claimed.map(({ id }) => id));
   }
   return turns;

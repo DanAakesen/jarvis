@@ -244,6 +244,34 @@ describe('queue', () => {
     await screen(new Date(at.getTime() + 122_000));
     expect(await queue.claim(new Date(at.getTime() + 200_000), 10, 60_000)).toEqual([]);
   });
+  it('changes a claimed row only for a caller that names its claim', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    const reader = holdingClaims(queue);
+    await reader.peekDue(at, 10);
+    const [claimed] = await queue.claim(at, 10, 60_000);
+    // Neither a run that only read the row nor a caller that names nothing closes or releases it.
+    await reader.settle([{ id, outcome: 'source changed' }], at);
+    await reader.retryLater([id], at);
+    await queue.settle([{ id, outcome: 'late' }], at);
+    await queue.retryLater([id], at);
+    expect(await queue.explain({ limit: 1 })).toMatchObject([{ processedAt: null }]);
+    expect(await queue.claim(at, 10, 60_000)).toEqual([]);
+    await queue.settle([{ id, outcome: 'quiet' }], at, new Map([[id, claimed!.leaseToken!]]));
+    expect(await queue.explain({ limit: 1 })).toMatchObject([{ outcome: 'quiet' }]);
+  });
+  it('lets a reader of a row whose claim ran out still put it off', async () => {
+    const queue = createMemoryEventQueueStore();
+    const { id } = await queue.enqueue(event(), at);
+    await queue.claim(at, 10, 60_000);
+    const later = new Date(at.getTime() + 61_000);
+    const reader = holdingClaims(queue);
+    await reader.peekDue(later, 10);
+    const retryAt = new Date(later.getTime() + 300_000);
+    await reader.retryLater([id], retryAt);
+    expect(await queue.claim(later, 10, 60_000)).toEqual([]);
+    expect(await queue.claim(new Date(retryAt.getTime() + 1), 10, 60_000)).toHaveLength(1);
+  });
   it('rejects a malformed source or an empty summary', async () => {
     const queue = createMemoryEventQueueStore();
     await expect(queue.enqueue(event({ source: 'Bad Source' }), at)).rejects.toThrow('source');
