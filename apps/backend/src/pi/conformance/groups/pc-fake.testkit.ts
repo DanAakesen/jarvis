@@ -113,6 +113,8 @@ export class FakePc {
   private observedId: unknown;
   private readonly windows: string[] = [...running];
   private foreground = 0;
+  /** Windows Dan has had in front, most recent first. */
+  private recent: string[] = [...running];
   private nextTab = 104;
   private close: (() => void) | undefined;
   private readonly owner: string;
@@ -201,6 +203,7 @@ export class FakePc {
   private bringToFront(application: string): void {
     if (!this.windows.includes(application)) this.windows.push(application);
     this.foreground = this.windows.indexOf(application);
+    this.recent = [application, ...this.recent.filter((entry) => entry !== application)];
   }
 
   private execute(command: string, args: Args): Result {
@@ -221,6 +224,12 @@ export class FakePc {
         return { opened: true, windowId: snapshotIdFor('window', 'vscode') };
       }
       case 'active_window': return { title: this.front.title, windowId: snapshotIdFor('window', this.front.application) };
+      case 'previous_window': {
+        const previous = this.recent.find((application) =>
+          application !== this.front.application && application !== 'jarvis' && this.windows.includes(application));
+        if (!previous) throw new Refused('not_found');
+        return { windowId: snapshotIdFor('window', previous), application: previous };
+      }
       case 'focus_window': {
         const document = this.documents.get(args.windowId as string);
         const match = this.windows.find((application) => args.windowId === undefined

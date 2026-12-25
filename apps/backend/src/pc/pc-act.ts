@@ -284,6 +284,31 @@ const writeWords = new Set((
   'teksteditor teksteditoren'
 ).split(' '));
 
+const writeVerbs = new Set('write type insert skriv skrive indtast indsæt'.split(' '));
+// Words that only say where the cursor already is.
+const placeWords = new Set((
+  'of app application program open active current focused window area field then click focus tap ' +
+  'vindue vinduet åbn åbne aktive nuværende appen felt tekstfelt så klik'
+).split(' '));
+const namesNotepad = /(?<![\p{L}\p{N}])(?:notepad|notesblok(?:ken)?)(?![\p{L}\p{N}])/iu;
+
+/**
+ * A goal that asks only to write text, for a plain-text editor. `text` is its one quoted value; unset, the words are
+ * somewhere in Dan's own message.
+ */
+export function writeRequest(goal: string): { text: string | undefined; namesNotepad: boolean } | undefined {
+  const tokens = goal.match(quotedToken) ?? [];
+  const rest = goal.replace(quotedToken, ' ').replace(notSaving, ' ').toLowerCase();
+  const words = rest.match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (!words.some(word => writeVerbs.has(word))) return undefined;
+  const named = namesNotepad.test(rest);
+  if (!tokens.length) return { text: undefined, namesNotepad: named };
+  const [text] = quotedValues(goal, true);
+  return tokens.length === 1 && text &&
+    words.every(word => writeWords.has(word) || writeVerbs.has(word) || placeWords.has(word))
+    ? { text, namesNotepad: named } : undefined;
+}
+
 /** Each line of `text` stands in Dan's own message, as whole words and in the same order. */
 function saidByOwner(text: string, ownerText: string): boolean {
   const said = ownerText.replace(lineBreak, '\n');

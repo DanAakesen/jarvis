@@ -41,6 +41,7 @@ export const pcCommandTools = {
   close_app: 'pc_close',
   media: 'pc_media',
   active_window: 'pc_active_window',
+  previous_window: 'pc_act',
   uia_snapshot: 'pc_act',
   uia_act: 'pc_act',
   window_capture: 'pc_act',

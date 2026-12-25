@@ -28,7 +28,7 @@ export const pcCapabilityGroups = {
   apps: ['open_app', 'close_app', 'open_folder', 'open_file', 'focus_window'],
   media: ['media'],
   clipboard: ['clipboard_read', 'clipboard_write'],
-  windows: ['active_window', 'uia_snapshot', 'uia_act', 'window_capture', 'click_point', 'scroll_point'],
+  windows: ['active_window', 'previous_window', 'uia_snapshot', 'uia_act', 'window_capture', 'click_point', 'scroll_point'],
   chrome: ['open_url', 'browser_tabs', 'browser_snapshot', 'browser_act'],
 } as const;
 export type PcCapability = keyof typeof pcCapabilityGroups;

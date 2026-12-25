@@ -99,6 +99,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "open_file" => await OpenRepoPathAsync(command.Arguments.GetProperty("relativePath").GetString()!,
                 expectFile: true, command.WindowIdentity, cancellationToken).ConfigureAwait(false),
             "active_window" => ReadActiveWindow(command.WindowIdentity),
+            "previous_window" => ReadPreviousWindow(),
             "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, cancellationToken)
                 .ConfigureAwait(false),
             "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken)),
@@ -935,6 +936,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return windows;
     }
 
+    bool IWindowSystem.IsWorkWindow(IntPtr handle) =>
+        // WS_EX_TOPMOST, WS_EX_TOOLWINDOW and WS_EX_NOACTIVATE mark overlays such as the Jarvis Live window.
+        !IsIconic(handle) && (GetWindowLong(handle, -20) & (0x8 | 0x80 | 0x08000000)) == 0 &&
+        !(DwmGetWindowAttribute(handle, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0);
+
     DesktopWindow? IWindowSystem.Describe(IntPtr handle)
     {
         if (!IsWindow(handle) || !IsWindowVisible(handle)) return null;
@@ -1324,6 +1330,20 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     public static string ReadActiveWindowTitle() => ReadTitle(GetForegroundWindow());
 
+    // Dan types in Jarvis, so the window he worked in before is the first one of another process behind the front one.
+    private object ReadPreviousWindow()
+    {
+        var front = _windows.Describe(_windows.Foreground) ?? throw new CommandRefusedException("not_found");
+        var previous = _windows.Windows()
+            .Where(_windows.IsWorkWindow)
+            .Select(_windows.Describe)
+            .OfType<DesktopWindow>()
+            .FirstOrDefault(window => window.Identity.ProcessId != front.Identity.ProcessId &&
+                window.Identity.IsVerifiable) ?? throw new CommandRefusedException("not_found");
+        var windowId = _switcher.Remember(previous.Identity) ?? throw new CommandRefusedException("not_found");
+        return new { windowId, application = previous.ProcessName };
+    }
+
     private async Task<object> FocusWindowAsync(
         JsonElement arguments, bool windowIdentity, CancellationToken cancellationToken)
     {
@@ -1504,6 +1524,12 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsIconic(IntPtr handle);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr handle, int index);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr handle, uint attribute, out int value, int size);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);

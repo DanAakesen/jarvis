@@ -241,6 +241,33 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
+    public async Task PreviousWindow_IsTheFirstWorkWindowBehindTheFrontProgram()
+    {
+        var overlay = _desktop.Add(2, "Jarvis Live", "jarvis", processId: 50);
+        var jarvis = _desktop.Add(3, "Jarvis", "jarvis", processId: 50);
+        _desktop.NotWork.Add(_desktop.Add(4, "Tucked away", "notes"));
+        var editor = _desktop.Add(5, "Draft - Editor", "editor");
+        _desktop.Foreground = jarvis;
+        var executor = new WindowsCommandExecutor(null, null, _desktop);
+        async Task<JsonElement> Run(string command) => JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(new { }), true),
+            CancellationToken.None));
+
+        _desktop.Close(_chat);
+        var previous = await Run("previous_window");
+
+        Assert.Equal("editor", previous.GetProperty("application").GetString());
+        _desktop.Foreground = editor;
+        Assert.Equal((await Run("active_window")).GetProperty("windowId").GetString(),
+            previous.GetProperty("windowId").GetString());
+        Assert.Empty(_desktop.Activations);
+        _desktop.NotWork.Add(editor);
+        _desktop.Foreground = overlay;
+        Assert.Equal("not_found",
+            (await Assert.ThrowsAsync<CommandRefusedException>(() => Run("previous_window"))).Code);
+    }
+
+    [Fact]
     public async Task Observe_BoundToAWindow_IsRefusedWhenItLosesTheForeground()
     {
         _desktop.Foreground = _desktop.Add(2, "Draft - Editor", "editor");
@@ -808,6 +835,16 @@ public sealed partial class WindowSwitcherTests
 
         Assert.True(opened.InFront);
         Assert.Equal([3], _desktop.Activations);
+    }
+
+    [Fact]
+    public void DanishNotepadName_FindsNotepadAndNothingElse()
+    {
+        InstalledApp notepad = new("Notepad", "Microsoft.WindowsNotepad_x!App", true);
+        InstalledApp[] installed = [new("Notepad++", "Notepad++.lnk"), notepad];
+
+        Assert.Equal(notepad, Assert.Single(InstalledAppMatcher.FindBestMatches("Notesblok", installed)));
+        Assert.Empty(InstalledAppMatcher.FindBestMatches("Notesblok", [new("Notes", "Notes.lnk")]));
     }
 
     [Fact]
@@ -2619,6 +2656,8 @@ public sealed partial class WindowSwitcherTests
         public void After(int milliseconds, Action run) => _events.Add((Now + milliseconds, run));
 
         public IntPtr RootOwner(IntPtr handle) => Owners.GetValueOrDefault(handle, handle);
+        public HashSet<IntPtr> NotWork { get; } = [];
+        public bool IsWorkWindow(IntPtr handle) => !NotWork.Contains(handle);
 
         public IReadOnlyList<IntPtr> Windows()
         {

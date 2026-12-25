@@ -19,6 +19,8 @@ public interface IWindowSystem
     IReadOnlyList<IntPtr> Windows();
     // Null when the handle is no longer a titled window on screen.
     DesktopWindow? Describe(IntPtr handle);
+    // False for windows the user does not work in: minimised, on another desktop, always on top or tool windows.
+    bool IsWorkWindow(IntPtr handle) => true;
     void Activate(IntPtr handle);
     // Asks the window to close; false when the request could not be delivered.
     bool RequestClose(IntPtr handle);

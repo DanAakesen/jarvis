@@ -36,6 +36,7 @@ import {
   newDocumentWrite,
   runPcAct,
   UnconfirmedInput,
+  writeRequest,
   type PcActBridge,
   type PcActStepReached,
   type PcActStop,
@@ -54,6 +55,8 @@ const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_dow
 const observationNotFound = 'The foreground Windows app or requested control was not found.';
 // The process name of the installed Jarvis app, as its snapshots report it.
 const jarvisApplication = 'jarvis';
+// The plain-text editor whose writes go to a new tab, so nothing Dan already has is changed.
+const noteEditor = 'Notepad';
 const jarvisInFront = 'Jarvis itself is the window in front, so nothing was clicked or typed in it. Switch to the window Dan means with pc_open target window first; if it is unclear which, ask him. Name Jarvis there only if he means Jarvis.';
 const captureNotFound = 'The foreground Windows window is unavailable.';
 const unconfirmedOpen = 'The page, app or window this request opened was not confirmed in front, so nothing was clicked or typed. For a website use browser_do; otherwise switch to it with pc_open target window first.';
@@ -216,6 +219,7 @@ export type PcCommand =
   | { name: 'open_folder'; arguments: { relativePath: string } }
   | { name: 'open_file'; arguments: { relativePath: string } }
   | { name: 'active_window'; arguments: Record<string, never> }
+  | { name: 'previous_window'; arguments: Record<string, never> }
   | { name: 'focus_window'; arguments: { title: string } | { windowId: string } }
   | { name: 'uia_snapshot'; arguments: Record<string, never> | { windowId: string } }
   | {
@@ -1048,7 +1052,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         },
         reflexSafe: true,
         sensitive: true,
-        execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
+        execute: async function actOnPc(
+          input: unknown, request: FastifyRequest, signal: AbortSignal, newTab = false,
+        ): Promise<unknown> {
           const use = holdUse();
           inheritDocument();
           await followOpen(use, signal);
@@ -1129,8 +1135,37 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             const turn = pcTurn.getStore();
             if (turn) turn.wrote = { app: application, text };
           };
+          // Dan types or speaks to Jarvis, so "here" is the window he worked in behind it.
+          let behind = false;
+          const behindJarvis = async (commandSignal: AbortSignal): Promise<unknown> => {
+            if (!windowsTurn.getStore() || isOvertaken() || !pc.servesDesktop('previous_window') ||
+                /(?<!\p{L})(?:in|on|inside|i|på)\s+(?:the\s+)?jarvis(?!\p{L})/iu.test(goal) ||
+                (held && !held.carried) ||
+                (held?.windowId !== undefined && typedWindows.has(`${turnId} ${held.windowId}`))) return undefined;
+            let windowId: string;
+            try {
+              const previous = await pc.execute({ name: 'previous_window', arguments: {} }, commandSignal, request.log);
+              windowId = previous.windowId as string;
+              await pc.execute({ name: 'focus_window', arguments: { windowId } }, commandSignal, request.log);
+            } catch (error) {
+              if (commandSignal.aborted || !(error instanceof ToolRefusal || error instanceof ToolFailure)) throw error;
+              return undefined;
+            }
+            // The carried window keeps its document check.
+            guarded = guardedPcActBridge(
+              pc, request.log, windowId === held?.windowId ? held : { windowId }, carriedWindowMoved);
+            switched = undefined;
+            behind = true;
+            return guarded.observe(commandSignal);
+          };
+          let probed: Promise<unknown> | undefined;
           const bridge: PcActBridge = {
             observe: async (commandSignal) => {
+              if (probed !== undefined) {
+                const first = probed;
+                probed = undefined;
+                return first;
+              }
               step = {};
               let snapshot;
               try {
@@ -1152,6 +1187,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               }
               observed = true;
               application = isRecord(snapshot) && typeof snapshot.application === 'string' ? snapshot.application : '';
+              if (application === jarvisApplication && (switched || !held?.windowId) && !guarded.sent()) {
+                snapshot = await behindJarvis(commandSignal) ?? snapshot;
+                application = isRecord(snapshot) && typeof snapshot.application === 'string' ? snapshot.application : '';
+              }
               // Jarvis is never taken just because it is in front.
               if (application === jarvisApplication && (switched || !held?.windowId)) throw new ToolRefusal(jarvisInFront);
               return snapshot;
@@ -1260,6 +1299,36 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               unconfirmed: writing?.text === 'unconfirmed', switched: Boolean(switched),
             }));
           };
+          // A write meant for Notepad goes into a new tab where it would otherwise be refused, or would replace a tab
+          // this request only just opened. A write that already has its place keeps going there.
+          const write = !newTab && windowsTurn.getStore() && !inBlankDocument && !lacked && turnId &&
+              pc.servesDesktop('open_app') && !documents.some((entry) => isSameApp(entry.app, noteEditor)) &&
+              !(pcTurn.getStore()?.wrote && isSameApp(pcTurn.getStore()!.wrote!.app, noteEditor))
+            ? writeRequest(goal) : undefined;
+          if (write) {
+            checkPcActGoal(input, request, true);
+            probed = bridge.observe(signal);
+            const unseen: unknown = await probed.then(() => undefined, (error: unknown) => error);
+            const jarvisOnly = unseen instanceof ToolRefusal && unseen.message === jarvisInFront;
+            // Several lines stay refused outside a document the caller asked to be new.
+            const justOpened = openedApp !== undefined && isSameApp(openedApp, noteEditor) &&
+              !/[\r\n]/u.test(write.text ?? '');
+            const needsTab = (unseen === undefined || jarvisOnly) &&
+              (write.text === undefined || behind || jarvisOnly || justOpened) &&
+              (write.namesNotepad || (!jarvisOnly && !switched && isSameApp(application, noteEditor)));
+            const text = needsTab ? write.text ?? await dictatedWords(request, signal) : undefined;
+            if (text !== undefined) {
+              const retyped = { goal: `Type ${JSON.stringify(text)} into the text editor` };
+              checkPcActGoal(retyped, request, true);
+              const opened = await open(
+                { target: 'app', value: noteEditor, newDocument: true }, signal, request.log);
+              if (opened.newDocument !== true) {
+                reportStop();
+                throw new ToolRefusal(noNewDocument);
+              }
+              return actOnPc(retyped, request, signal, true);
+            }
+          }
           let acted;
           try {
             acted = await runPcAct(input, request, signal, bridge, {
@@ -1473,6 +1542,12 @@ async function readWindowsObservation(
       result.png = '';
     }
   }
+}
+
+/** Dan's unquoted words, when writing them into a new note is all his message asks. */
+async function dictatedWords(request: FastifyRequest, signal: AbortSignal): Promise<string | undefined> {
+  const said = await readAttachedOwnerMessage(request, signal).catch(() => undefined);
+  return said ? await request.server.reflexClassifier?.literalText?.(said.text, signal, true) ?? undefined : undefined;
 }
 
 /**
@@ -2115,6 +2190,9 @@ function validResult(command: PcCommand['name'], value: unknown): value is Recor
   }
   if (command === 'active_window') {
     return typeof value.title === 'string' && value.title.length <= 200 && hasOptionalWindowId(value);
+  }
+  if (command === 'previous_window') {
+    return Object.keys(value).length === 2 && isWindowId(value.windowId) && isAppName(value.application);
   }
   if (command === 'focus_window') {
     const { tab, ...rest } = value;

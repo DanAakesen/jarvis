@@ -39,7 +39,7 @@ public static class CommandPolicy
                 arguments.TryGetProperty("relativePath", out var file) &&
                 file.ValueKind == JsonValueKind.String &&
                 TryNormalizeRepoPath(file.GetString(), out _),
-            "active_window" => !arguments.EnumerateObject().Any(),
+            "active_window" or "previous_window" => !arguments.EnumerateObject().Any(),
             "focus_window" => HasOnly(arguments, "title") &&
                 arguments.TryGetProperty("title", out var title) &&
                 title.ValueKind == JsonValueKind.String &&

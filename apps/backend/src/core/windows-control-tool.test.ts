@@ -7,7 +7,7 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import { createJevPcActPlanner, newDocumentWrite, type PcActPlanner, type PcActStop } from '../pc/pc-act.js';
+import { createJevPcActPlanner, newDocumentWrite, writeRequest, type PcActPlanner, type PcActStop } from '../pc/pc-act.js';
 import { createPcModule, pcNotOriginComputer, pcTurn } from '../pc/pc-tools.js';
 import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
 import { isSameApp } from './app-launch.js';
@@ -2960,6 +2960,83 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(h.messages.at(-1)!.text).toContain(typed.length ? 'Typed it' : 'Nothing was typed');
     });
 
+    // Dan's own order: open Notepad, then ask for the words while Jarvis holds the focus.
+    it.each([
+      ['types once in a new tab, in Chat', 'Chat', ['hej Dan']],
+      ['types once in a new tab, in Live control_windows', 'Live control_windows', ['hej Dan']],
+      ['types once in a new tab, in Live ask_jarvis', 'Live ask_jarvis', ['hej Dan']],
+      ['makes no tab when Decision says it asks for more, in Live control_windows', 'Live control_windows', []],
+    ] as const)(
+      'behind Jarvis, "Skriv hej Dan" %s', async (_case, channel, typed) => {
+        const words = 'Skriv hej Dan';
+        const goal = 'Type "hej Dan" into Notepad';
+        const h = pcHarness({
+          onDecision: async (body) => {
+            const state = (body as { state: { text: string; tokens?: readonly string[] } }).state;
+            if (state.tokens) {
+              return decisionResponse(body, {
+                literal_lines: choice('count_1', 0.99), literal_in_order: noul(0.99),
+                literal_only_write: noul(typed.length ? 0.99 : 0.02),
+                literal_at_0: choice('none', 0.99), literal_at_1: choice('line_start', 0.99),
+                literal_at_2: choice('line_next', 0.99),
+              });
+            }
+            return state.text.includes('Notesblok')
+              ? alsoOpens('Notesblok', { only: true })(body) : pcDecision('pc_app_act')(body);
+          },
+          async *piStream(_input, { callTool }) {
+            await callTool('pc_act', { goal });
+            yield 'Written.';
+          },
+        });
+        const live = createVoiceToolExecutor({
+          ...liveHost(h, []),
+          piTurns: createPiVoiceTurns({
+            agent: {
+              async *stream() {
+                await h.app.inject({
+                  method: 'POST', url: '/tools/pc_act', payload: { goal },
+                  headers: {
+                    authorization: `Bearer ${h.piToken}`, 'content-type': 'application/json',
+                    'x-jarvis-pi': 'turn', 'x-jarvis-message-id': '4712',
+                  },
+                });
+                yield 'Written.';
+              },
+            },
+            signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {},
+          }),
+        });
+        const say = async (text: string, id: string, tool: string) => {
+          if (channel === 'Chat') return h.sendChat(text);
+          h.messages.push({ id, sessionId: '101', role: 'dan', text, model: null, at: new Date() });
+          return handOffToPi(live).execute({
+            request: {
+              tool: tool as typeof VOICE_TOOL_ASK_JARVIS, callId: `call-${id}`, turnId: `turn-${id}`, text,
+              messageId: id, sessionId: '101', carPlay: false, typed: false,
+              windowsOrigin: { ownerId: h.owner, clientId: h.lease, surface: 'desktop' },
+            },
+            signal: new AbortController().signal, isCurrent: () => true, dispatched: () => {},
+          });
+        };
+
+        await say('Åbn Notesblok', '4711', VOICE_TOOL_CONTROL_WINDOWS);
+        h.pc.switchTo('jarvis');
+        const before = h.pc.commands.length;
+        await say(words, '4712', channel === 'Live ask_jarvis' ? VOICE_TOOL_ASK_JARVIS : VOICE_TOOL_CONTROL_WINDOWS);
+
+        const followUp = h.pc.commands.slice(before);
+        const sent = (command: string) =>
+          followUp.filter((entry) => entry.command === command).map(({ arguments: args }) => args);
+        expect(sent('previous_window')).toHaveLength(1);
+        expect(sent('focus_window')[0]).toEqual({ windowId: snapshotIdFor('window', 'notepad') });
+        expect(sent('open_app')).toEqual(typed.length ? [{ app: 'Notepad', newDocument: true }] : []);
+        // One line is typed at the cursor of the proven empty tab, which the PC checks.
+        expect(sent('uia_act')).toMatchObject(typed.map((text) => ({ action: 'type_focused', text })));
+        expect(h.pc.typed).toEqual(typed);
+      },
+    );
+
     it.each(literalChannels)(
       'hands %s to PI when Decision is unsure of the words, keeping the one open', async (channel) => {
         const { h, run, piNotes, piResults } = literalTurn(channel, literalDecision({ unsureWords: true }));
@@ -3116,6 +3193,17 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       expect(newDocumentWrite(goal, message, { snapshotId: 'snapshot', application: 'notepad', elements }))
         .toStrictEqual(targetIndex === undefined
           ? undefined : { operation: 'type', targetIndex, text: twoLines, confidence: 1, final: true });
+    });
+
+    it.each([
+      ['Dan\'s unquoted words', 'Skriv hej Dan', { text: undefined, namesNotepad: false }],
+      ['a quoted text in Notepad', 'Skriv "hej Dan" i Notesblok', { text: 'hej Dan', namesNotepad: true }],
+      ['a quoted text for the editor', 'Type "hej Dan" into the text editor', { text: 'hej Dan', namesNotepad: false }],
+      ['a write that also asks for Enter', 'Type "hej Dan" in the search field and press Enter', undefined],
+      ['two quoted values', 'Write "hej" and "Dan"', undefined],
+      ['no write at all', 'Click the Save button', undefined],
+    ])('takes only a plain write as one for Notepad: %s', (_case, goal, request) => {
+      expect(writeRequest(goal)).toStrictEqual(request);
     });
 
     it.each([

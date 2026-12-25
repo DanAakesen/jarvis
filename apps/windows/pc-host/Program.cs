@@ -8,7 +8,7 @@ namespace Jarvis.PcHost;
 // The part of the Jarvis desktop app that acts on the PC. The executors beside this file started as the PC
 // bridge's; this file replaces the bridge's own connection to the backend. The Electron main
 // process starts this program and talks to it in JSON lines on stdin and stdout:
-//   in   {"type":"command","id","command","arguments"}   one of the 18 PC commands; they take effect in arrival
+//   in   {"type":"command","id","command","arguments"}   one of the 19 PC commands; they take effect in arrival
 //                                                        order, except that app opens and web pages start
 //                                                        together, and clipboard and volume do not wait for them.
 //                                                        "windowIdentity": true asks for window ids in results
