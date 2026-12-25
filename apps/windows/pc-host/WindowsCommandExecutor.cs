@@ -342,9 +342,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
                 () =>
                 {
-                    using var graphics = Graphics.FromImage(picture);
-                    graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(width, height),
-                        CopyPixelOperation.SourceCopy);
+                    using (var graphics = Graphics.FromImage(picture))
+                        graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, new Size(width, height),
+                            CopyPixelOperation.SourceCopy);
+                    var covered = JarvisAbove(handle, rect);
+                    if (covered.Count == 0) return;
+                    using var own = OwnDrawing(handle, width, height);
+                    OverlayMask.Blank(picture, own, covered);
                 });
             return (handle, rect, lastInput, picture, sameTabs);
         }
@@ -353,6 +357,47 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             picture.Dispose();
             throw;
         }
+    }
+
+    // Where Jarvis's windows lie above this one, in the picture's coordinates.
+    private List<Rectangle> JarvisAbove(IntPtr target, NativeRect rect)
+    {
+        var shown = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        var covered = new List<Rectangle>();
+        // EnumWindows goes from the top of the stack down.
+        EnumWindows((handle, parameter) =>
+        {
+            if (handle == target) return false;
+            if (!IsWindowVisible(handle) || IsIconic(handle) || !GetWindowRect(handle, out var above) ||
+                (DwmGetWindowAttribute(handle, 14, out var cloaked, sizeof(int)) == 0 && cloaked != 0))
+                return true;
+            var overlap = Rectangle.Intersect(shown,
+                Rectangle.FromLTRB(above.Left, above.Top, above.Right, above.Bottom));
+            if (overlap.IsEmpty) return true;
+            _ = GetWindowThreadProcessId(handle, out var processId);
+            if (_processes.Get(processId).Name != "jarvis") return true;
+            overlap.Offset(-shown.Left, -shown.Top);
+            covered.Add(overlap);
+            return true;
+        }, IntPtr.Zero);
+        return covered;
+    }
+
+    // The window as it draws itself, whatever covers it; null when it cannot say.
+    private static Bitmap? OwnDrawing(IntPtr handle, int width, int height)
+    {
+        if (IsHungAppWindow(handle)) return null;
+        var picture = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        bool drawn;
+        using (var graphics = Graphics.FromImage(picture))
+        {
+            var context = graphics.GetHdc();
+            drawn = PrintWindow(handle, context, 0x2); // PW_RENDERFULLCONTENT
+            graphics.ReleaseHdc(context);
+        }
+        if (drawn) return picture;
+        picture.Dispose();
+        return null;
     }
 
     // The size click_point's coordinates are given in.
@@ -1593,6 +1638,14 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
 
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(NativePoint point);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PrintWindow(IntPtr handle, IntPtr context, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsHungAppWindow(IntPtr handle);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetWindow(IntPtr handle, uint command);

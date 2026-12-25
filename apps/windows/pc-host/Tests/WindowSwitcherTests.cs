@@ -2440,6 +2440,40 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
+    public void WhatJarvisDrawsOverTheWindow_IsNotReadWhileItsSeeThroughPartsAre()
+    {
+        using var font = new Font("Segoe UI", 34, GraphicsUnit.Pixel);
+        Bitmap Drawn(params (string Text, int X, int Y)[] labels)
+        {
+            var picture = new Bitmap(800, 450, PixelFormat.Format32bppArgb);
+            using var graphics = Graphics.FromImage(picture);
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            foreach (var label in labels) graphics.DrawString(label.Text, font, Brushes.Black, label.X, label.Y);
+            return picture;
+        }
+        using var own = Drawn(("Start demo", 450, 320), ("Annuller", 450, 80));
+        // The widget's window spans both, but paints only a panel with Dan's words over the upper label.
+        using var picture = Drawn(("Start demo", 450, 320));
+        using (var graphics = Graphics.FromImage(picture))
+        {
+            graphics.FillRectangle(Brushes.White, 420, 40, 340, 120);
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            graphics.DrawString("Klik på Gem kladde", font, Brushes.Black, 430, 80);
+        }
+
+        OverlayMask.Blank(picture, own, [new Rectangle(380, 0, 420, 450)]);
+        var words = WindowsTextRecognizer.Read(picture, 800, 450, CancellationToken.None)
+            .Select(word => word.Text).ToList();
+
+        Assert.Contains("demo", words);
+        Assert.DoesNotContain(words, word => word is "Klik" or "Gem" or "kladde" or "Annuller");
+        // Nothing the window drew itself is known: the whole covered part is left unread.
+        OverlayMask.Blank(picture, null, [new Rectangle(380, 0, 420, 450)]);
+        Assert.Empty(WindowsTextRecognizer.Read(picture, 800, 450, CancellationToken.None));
+    }
+
+    [Fact]
     public void WindowText_IsAskedForAndPausedLikeAPicture()
     {
         static bool Valid(object arguments) =>
