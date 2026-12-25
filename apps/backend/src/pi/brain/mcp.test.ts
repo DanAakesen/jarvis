@@ -715,6 +715,18 @@ describe('GitHub through the Jarvis door', () => {
     expect(called).toEqual(['gh_issue_write:{"title":"x"}', 'gh_issue_write:{"title":"x"}']);
   });
 
+  it('sends no GitHub write when the claim is lost after the first check, while it is being recorded', async () => {
+    const { github, called } = bridge();
+    const { tool, wake } = setup(github);
+    const grant = wake();
+    const holdsLease = vi.fn(async () => false).mockResolvedValueOnce(true);
+    Object.assign(grant.brain!, { holdsLease });
+    await tool('find_tools', { turn: grant.turn, query: 'github issue write' });
+    expect((await tool('call_tool', { turn: grant.turn, name: 'gh_issue_write', arguments: {} })).outcome).toBe('refused');
+    expect(called).toEqual([]);
+    expect(grant.brain!.actions ?? []).toEqual([]);
+  });
+
   it('routes each remote tool to its own server by prefix', async () => {
     const calls: string[] = [];
     const make = (prefix: string, name: string): RemoteMcpBridge => ({
@@ -1003,6 +1015,57 @@ describe('background delivery after durable actions', () => {
     expect(backedByPrior.result).not.toHaveProperty('unconfirmedActionClaim');
     expect(conversations.messages.at(-1)?.text).toBe("I've added your appointment and the travel time.");
     expect(conversations.messages.at(-1)?.text).not.toContain('no confirmed action receipt');
+  }, 15_000);
+
+  it('sends nothing from message_dan when the claim is lost while it prepares the message', async () => {
+    let lost = false;
+    const { tool, wake, pushes, conversations } = setupWith({
+      actionReceipts: { discard: async () => {}, hasRecentSucceeded: async () => { lost = true; return false; } },
+    }, []);
+    const grant = wake();
+    Object.assign(grant.brain!, { holdsLease: async () => !lost });
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'I updated the calendar for the deploy window.', category: 'status', suggestionScope: 'unknown',
+        evidenceSources: ['factory'], evidence: [{ source: 'factory', ref: 'github:workflow_run:42', identity: 'github:workflow_run:42',
+          label: 'Deploy 42', observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z' }],
+      },
+    });
+    expect(result).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('no longer holds its work') } });
+    expect(pushes).toEqual([]);
+    expect(conversations.addMessageInputs).toEqual([]);
+  }, 15_000);
+
+  it('writes no watch finding once the claim is gone, and sends nothing when it is lost during that write', async () => {
+    let lost = false;
+    const deliverXFinding = vi.fn(async () => {
+      lost = true;
+      return { id: 'a'.repeat(32), path: 'Inbox/Watch finding.md', title: 'Desktop handoffs', text: 'Desktop handoffs are available.', inboxOnly: false };
+    });
+    const { tool, wake, pushes, conversations, proactive } = setupWith({ deliverXFinding }, []);
+    await proactive.settings.patch({ sources: { x: true } });
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'x', ref: 'post:100', identity: 'post:100', label: 'Watched post',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event', xDelivery: 'push',
+    }];
+    Object.assign(grant.brain!, { holdsLease: async () => !lost });
+    grant.discovered.add('message_dan');
+    const message = () => tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Desktop handoffs are available.', category: 'news', suggestionScope: 'personal', evidenceSources: ['x'], eventIds: ['post:100'],
+      },
+    });
+    await expect(message()).resolves.toMatchObject({ outcome: 'refused' });
+    expect(deliverXFinding).toHaveBeenCalledTimes(1);
+
+    Object.assign(grant.brain!, { holdsLease: vi.fn(async () => false).mockResolvedValueOnce(true) });
+    deliverXFinding.mockClear();
+    await expect(message()).resolves.toMatchObject({ outcome: 'refused' });
+    expect(deliverXFinding).not.toHaveBeenCalled();
+    expect(pushes).toEqual([]);
+    expect(conversations.addMessageInputs).toEqual([]);
   }, 15_000);
 
   it.each(['queued', 'failed'] as const)('tells the model not to resend message_dan when push state is %s', async (pushResult) => {

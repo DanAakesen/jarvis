@@ -605,6 +605,8 @@ describe('real SQL Server migration contract', () => {
       // A starting revision must leave the lease the serving revision still holds.
       expect(await starting.markInterruptedOnStartup(after(1))).toBe(0);
       expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(1))).toBe(true);
+      // An expired lease stays expired: its holder cannot revive it.
+      expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(11))).toBe(false);
       expect(await starting.markInterruptedOnStartup(after(12))).toBe(1);
       expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(12))).toBe(false);
       expect(await serving.finish(claim!.run.id, claim!.generation, 'done', null, 0, after(12))).toBe(false);

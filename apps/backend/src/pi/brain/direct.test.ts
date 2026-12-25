@@ -323,29 +323,36 @@ describe('composing the background route', () => {
     // The legacy build keeps every other model choice and price exactly as it was, and reads nothing for it.
     const work = vi.fn(async () => 'done');
     expect(composed.judgmentWork(work, 'deferred')).toBe(work);
-    await expect(composed.judgment('gpt-5.6-luna')).resolves.toEqual({ model: 'gpt-5.6-luna' });
     await expect(composed.wakePreflightDkk(() => 'gpt-5.6-luna')).resolves.toBe(verifiedPiWakePreflightDkk('gpt-5.6-luna'));
     await expect(composed.wakePreflightDkk(() => null)).resolves.toBeNull();
     for (const source of [getToken, readServingInstructions, fetcher, readCatalogue]) expect(source).not.toHaveBeenCalled();
+    // Reflection and the inbox review choose their model from the catalogue only when they run.
+    await expect(composed.judgment('gpt-6.1-terra'))
+      .resolves.toEqual({ model: 'gpt-6.1-terra', reasoningEffort: 'low', maxCompletionTokens: 1_024 });
+    expect(readCatalogue).toHaveBeenCalledOnce();
   });
 
   it('moves every PI judgment to PI’s saved deployment on the direct route, and holds it without one', async () => {
     const settingsStore = settingsInMemory();
+    // The routine model both Chat Completions judgments use on the legacy route.
+    const chat = { ...catalogue.deployments[0]!, name: 'gpt-6-luna', model: 'gpt-6-luna' };
+    let live: ModelCatalogue = { source: 'arm', deployments: [...catalogue.deployments, chat] };
     const composed = composePiBrain({
-      supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => catalogue }, projectEndpoint: project,
+      supported: ['legacy', 'direct'], settingsStore, modelCatalogue: { read: async () => live }, projectEndpoint: project,
       getToken: async () => 'token', piSettings: { readServingInstructions: vi.fn() },
     });
     const work = vi.fn(async () => 'done');
     const held = composed.judgmentWork(work, 'deferred');
-    const chatPrice = () => 'gpt-5.6-luna';
+    const chatPrice = () => 'gpt-6-luna';
+    const chosen = { model: 'gpt-6-luna', reasoningEffort: 'low', maxCompletionTokens: 1_024 };
     await composed.route.claimable();
     expect(composed.priority!.model()).toBeUndefined();
-    await expect(composed.judgment('gpt-5.6-luna')).resolves.toEqual({ model: 'gpt-5.6-luna' });
-    await expect(composed.wakePreflightDkk(chatPrice)).resolves.toBe(verifiedPiWakePreflightDkk('gpt-5.6-luna'));
+    await expect(composed.judgment('gpt-6-luna')).resolves.toEqual(chosen);
+    await expect(composed.wakePreflightDkk(chatPrice)).resolves.toBe(verifiedPiWakePreflightDkk('gpt-6-luna'));
     await expect(held()).resolves.toBe('done');
 
     await storeRoute(settingsStore, { route: 'direct', epoch: 1 });
-    await expect(composed.judgment('gpt-5.6-luna')).resolves.toBeUndefined();
+    await expect(composed.judgment('gpt-6-luna')).resolves.toBeUndefined();
     await expect(composed.wakePreflightDkk(chatPrice)).resolves.toBeNull();
     await expect(held()).resolves.toBe('deferred');
 
@@ -354,11 +361,41 @@ describe('composing the background route', () => {
     );
     await expect(composed.route.claimable()).resolves.toEqual({ pin: { route: 'direct', epoch: 1 } });
     expect(composed.priority!.model()).toBe('gpt-6.1-terra');
-    await expect(composed.judgment('gpt-5.6-luna'))
-      .resolves.toEqual({ model: 'gpt-6.1-terra', pricingModel: 'gpt-6.1-terra' });
+    const judgment = await composed.judgment('gpt-6-luna');
+    // The lowest supported effort, as on the legacy route, whatever effort PI has saved.
+    expect(judgment).toMatchObject({ model: 'gpt-6.1-terra', pricingModel: 'gpt-6.1-terra', reasoningEffort: 'low' });
+    expect([judgment!.servedBy!('gpt-6.1-terra-2026-10-26'), judgment!.servedBy!('gpt-6-luna'), judgment!.servedBy!(undefined)])
+      .toEqual([true, false, false]);
     await expect(composed.wakePreflightDkk(chatPrice)).resolves.toBe(verifiedPiWakePreflightDkk('gpt-6.1-terra'));
     await expect(held()).resolves.toBe('done');
     expect(work).toHaveBeenCalledTimes(2);
+
+    // PI's model must be confirmed live for Chat Completions. Otherwise PI holds: the configured model never stands in.
+    const offline = live;
+    for (const unconfirmed of [
+      { source: 'fallback', deployments: offline.deployments, reason: 'Foundry ARM is unavailable' },
+      { source: 'arm', deployments: [{ ...catalogue.deployments[0]!, capabilities: ['responses'] }, chat] },
+    ] satisfies ModelCatalogue[]) {
+      live = unconfirmed;
+      await expect(composed.judgment('gpt-6-luna')).resolves.toBeUndefined();
+      await expect(held()).resolves.toBe('deferred');
+    }
+    expect(work).toHaveBeenCalledTimes(2);
+  });
+
+  it('records a deployment alias under the model it is priced as', async () => {
+    const settingsStore = settingsInMemory();
+    await storeRoute(settingsStore, { route: 'direct', epoch: 1 });
+    await settingsStore.compareAndWriteInternal(
+      PI_BACKGROUND_MODEL_KEY, undefined, JSON.stringify({ model: 'pi-background', reasoningEffort: 'low' }),
+    );
+    const composed = composePiBrain({
+      supported: ['legacy', 'direct'], settingsStore, projectEndpoint: project, getToken: async () => 'token',
+      modelCatalogue: { read: async () => ({ source: 'arm', deployments: [{ ...catalogue.deployments[0]!, name: 'pi-background' }] }) },
+      piSettings: { readServingInstructions: vi.fn() },
+    });
+    await expect(composed.judgment('gpt-6-luna'))
+      .resolves.toMatchObject({ model: 'pi-background', pricingModel: 'gpt-6.1-terra' });
   });
 });
 
@@ -561,14 +598,20 @@ describe('the whole dormant path, from a queued change to Dan', () => {
 
   describe('moving the background route', () => {
     type Path = Awaited<ReturnType<typeof dormantPath>>;
-    const moveTo = (t: Path, to: BrainRoute, extra: Partial<Parameters<typeof switchBrainRoute>[0]> = {}) => switchBrainRoute({
+    const moveTo = (
+      t: Path, to: BrainRoute, extra: Partial<Parameters<typeof switchBrainRoute>[0]> = {}, abort = AbortSignal.timeout(10_000),
+    ) => switchBrainRoute({
       settingsStore: t.settingsStore, to, background: t.background, seed: { model: 'gpt-6.1-terra', reasoningEffort: 'low' },
       queue: t.queue, runs: t.proactive.runs, busy: t.busy, now: t.now,
       wait: () => new Promise((resolve) => setTimeout(resolve, 1)), ...extra,
-    }, AbortSignal.timeout(10_000));
+    }, abort);
     const saveModel = async (t: Path, model: string, reasoningEffort = 'low') => t.settingsStore.compareAndWriteInternal(
       PI_BACKGROUND_MODEL_KEY, await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY), JSON.stringify({ model, reasoningEffort }),
     );
+    const pause = async (t: Path, from: BrainRoute, epoch: number) => t.settingsStore.compareAndWriteInternal(
+      BRAIN_ROUTE_KEY, await t.routeRaw(), JSON.stringify({ route: 'paused', from, epoch, id: randomUUID() }),
+    );
+    const aborted = { name: 'AbortError' };
     const luna = 'gpt-6-luna';
     const onLuna = (output: unknown[]) => answered(output, { model: `${luna}-2026-06-01` });
 
@@ -673,6 +716,58 @@ describe('the whole dormant path, from a queued change to Dan', () => {
       expect(await t.background.read()).toMatchObject({ reasoningEffort: 'medium' });
     });
 
+    it('never replaces a model that was saved while it was about to seed one', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      let saved = false;
+      const settingsStore: Path['settingsStore'] = {
+        ...t.settingsStore,
+        readInternal: async (key) => {
+          const value = await t.settingsStore.readInternal(key);
+          if (key === PI_BACKGROUND_MODEL_KEY && !saved) { saved = true; await saveModel(t, luna, 'medium'); }
+          return value;
+        },
+      };
+      await expect(moveTo(t, 'direct', { settingsStore })).resolves.toEqual({ outcome: 'conflict' });
+      expect(await t.routeRaw()).toBeUndefined();
+      expect(await t.background.read()).toMatchObject({ model: luna, reasoningEffort: 'medium' });
+    });
+
+    it('changes nothing for a switch that is already called off, and never flips one called off on the way', async () => {
+      const t = await dormantPath([], { route: null, unsetModel: true });
+      await expect(moveTo(t, 'direct', {}, AbortSignal.abort())).rejects.toMatchObject(aborted);
+      expect(await t.routeRaw()).toBeUndefined();
+      expect(await t.settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY)).toBeUndefined();
+
+      const beforePause = new AbortController();
+      const background = { ...t.background, refresh: async () => { beforePause.abort(); return t.background.refresh(); } };
+      await expect(moveTo(t, 'direct', { background }, beforePause.signal)).rejects.toMatchObject(aborted);
+      expect(await t.routeRaw()).toBeUndefined();
+
+      // Nothing to drain, so only the check right before the flip can stop this one.
+      const beforeFlip = new AbortController();
+      await expect(moveTo(t, 'direct', { busy: () => { beforeFlip.abort(); return false; } }, beforeFlip.signal))
+        .rejects.toMatchObject(aborted);
+      expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'legacy', epoch: 0 });
+    });
+
+    it('lifts only a pause it made itself', async () => {
+      const t = await dormantPath([], { route: null });
+      const [event] = await t.queue.explain({ limit: 1 });
+      await t.queue.claimIds(t.now(), [event!.id], 6 * 60_000);
+      await pause(t, 'legacy', 0);
+      const stopped = await t.routeRaw();
+      const wait = async (ms: number) => { t.advance(ms); };
+
+      await expect(moveTo(t, 'direct', { wait, drainTimeoutMs: 60_000 })).resolves.toEqual({ outcome: 'not_drained' });
+      expect(await t.routeRaw()).toBe(stopped);
+      const abort = new AbortController();
+      await expect(moveTo(t, 'direct', { wait: async () => { abort.abort(); } }, abort.signal)).rejects.toMatchObject(aborted);
+      expect(await t.routeRaw()).toBe(stopped);
+      await expect(moveTo(t, 'legacy', {}, AbortSignal.abort())).rejects.toMatchObject(aborted);
+      expect(await t.routeRaw()).toBe(stopped);
+      await expect(moveTo(t, 'legacy')).resolves.toEqual({ outcome: 'resumed', pin: { route: 'legacy', epoch: 0 } });
+    });
+
     it('moves once when two switches race', async () => {
       const t = await dormantPath([], { route: null });
       const results = await Promise.all([moveTo(t, 'direct'), moveTo(t, 'direct')]);
@@ -698,16 +793,13 @@ describe('the whole dormant path, from a queued change to Dan', () => {
 
     it('blocks new claims while paused but not started work, and a re-run finishes or cancels a stopped switch', async () => {
       const t = await dormantPath([], { route: null });
-      const pause = async (from: BrainRoute, epoch: number) => t.settingsStore.compareAndWriteInternal(
-        BRAIN_ROUTE_KEY, await t.routeRaw(), JSON.stringify({ route: 'paused', from, epoch, id: randomUUID() }),
-      );
-      await pause('legacy', 0);
+      await pause(t, 'legacy', 0);
       const gate = createBrainRouteGate(t.settingsStore, ['legacy']);
       await expect(gate.claimable()).resolves.toEqual({ blocked: 'route_paused' });
       await expect(gate.holds({ route: 'legacy', epoch: 0 })).resolves.toBe(true);
       await expect(gate.holds({ route: 'legacy', epoch: 1 })).resolves.toBe(false);
       await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'switched', pin: { route: 'direct', epoch: 1 } });
-      await pause('direct', 1);
+      await pause(t, 'direct', 1);
       await expect(moveTo(t, 'direct')).resolves.toEqual({ outcome: 'resumed', pin: { route: 'direct', epoch: 1 } });
       expect(parseBrainRoute(await t.routeRaw())).toEqual({ route: 'direct', epoch: 1 });
     });

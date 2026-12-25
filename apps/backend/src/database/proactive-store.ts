@@ -829,7 +829,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('now', sql.DateTime2, now)
           .input('lease', sql.DateTime2, new Date(now.getTime() + 10 * 60_000))
           .query(`UPDATE dbo.proactive_runs SET lease_until = @lease
-            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation;`);
+            WHERE owner_object_id = @owner AND id = @id AND status = N'running' AND claim_generation = @generation
+              AND lease_until > @now;`);
         return (rowsAffected[0] ?? 0) === 1;
       },
       async finish(id, generation, status, reason, findingCount, finishedAt) {

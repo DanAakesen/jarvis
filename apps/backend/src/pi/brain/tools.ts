@@ -223,6 +223,12 @@ export function createBrainTools(options: {
         throw new ToolRefusal('The morning check-in is delivered from your final answer; do not call message_dan for this slot.');
       }
       const brain = grant.brain!;
+      // Preparing a message takes time, so the claim is checked again right before anything is written or sent.
+      const stillOwned = async () => {
+        if (brain.holdsLease && !await brain.holdsLease().catch(() => false)) {
+          throw new ToolRefusal('This background wake no longer holds its work, so a later wake handles it. Nothing was sent.');
+        }
+      };
       // The hold describes the latest call: a retry that succeeds must leave nothing held.
       delete brain.outreachHeld;
       delete brain.holdCode;
@@ -503,6 +509,7 @@ export function createBrainTools(options: {
         if (watches.length) {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
+          await stillOwned();
           const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
           if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
           if (item.inboxOnly) {
@@ -590,6 +597,7 @@ export function createBrainTools(options: {
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
         // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
+        await stillOwned();
         const sent = await comms.send({
           text: body,
           ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),

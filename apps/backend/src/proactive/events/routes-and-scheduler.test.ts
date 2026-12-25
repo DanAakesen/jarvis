@@ -1486,6 +1486,14 @@ describe('two processes on one store: a restart never takes a run another revisi
     expect(await store.runs.markInterruptedOnStartup(minutes(10))).toBe(1);
     expect(await store.runs.latest()).toMatchObject({ id: claim.run.id, status: 'failed', reason: 'interrupted_by_restart' });
   });
+
+  it('renews a live run lease but never revives an expired one', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    const claim = (await store.runs.claim({ trigger: 'manual', slot: null, now: SLOT_TIME }))!;
+    expect(await store.runs.heartbeat(claim.run.id, claim.generation, minutes(9))).toBe(true);
+    expect(await store.runs.heartbeat(claim.run.id, claim.generation, minutes(19))).toBe(false);
+    expect(await store.runs.running(minutes(19))).toBeNull();
+  });
 });
 
 describe('a manual check that fails', () => {

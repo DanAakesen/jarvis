@@ -1593,6 +1593,8 @@ export function createBrain(options: BrainOptions) {
     // Each effect also renews this look's run; once another process has taken the run over, this one starts nothing more.
     const holdsLease = async () => claimsHeld(folded, now()) && await route.holds(pin) &&
       proactive.runs.heartbeat(claim.run.id, claim.generation, now()).catch(() => false);
+    // Preparation spends the same ten-minute lease, so renew it for the wake itself. A lapsed lease stays lapsed.
+    await proactive.runs.heartbeat(claim.run.id, claim.generation, now()).catch(() => false);
     const outcome = await options.gateway.runBrain({
       route: pin.route, directSelection,
       briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
@@ -1715,7 +1717,10 @@ export function createBrain(options: BrainOptions) {
               if (!check.ok) throw new Error(check.reason);
             }
           }
-          if (withActions) {
+          // The checks above take time, so the claim is checked again right before the check-in is sent.
+          const held = await holdsLease();
+          if (!held) morningFailure = await route.holds(pin) ? 'claim_lost' : 'route_changed';
+          else if (withActions) {
             try {
               await options.comms.send(withActions, outcome.run, signal);
               rememberDelivered(actions);
@@ -1730,7 +1735,7 @@ export function createBrain(options: BrainOptions) {
           } else {
             await options.comms.send(baseMessage, outcome.run, signal);
           }
-          morningMessageSent = true;
+          morningMessageSent = held;
         } catch { morningFailure = 'morning_delivery_failed'; }
       } else morningFailure = 'morning_message_missing';
     } else if (morningCheckIn) {

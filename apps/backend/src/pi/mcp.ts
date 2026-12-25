@@ -691,6 +691,12 @@ export function createPiMcpRoutes(options: {
       const ahead = grant.brain && remoteEffect !== 'read'
         ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked)
         : undefined;
+      // Storing the write-ahead takes time, so the claim is checked again before anything is sent.
+      const moved = ahead ? await claimLost(grant, name) : undefined;
+      if (moved) {
+        await ahead?.discard();
+        return moved;
+      }
       if (signal.aborted) {
         await ahead?.discard();
         grant.results.push({ tool: name, outcome: 'error' });
@@ -1022,6 +1028,12 @@ export function createPiMcpRoutes(options: {
             ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked, job)
             : undefined;
         } catch { return failed(false); }
+        // Storing the write-ahead takes time, so the claim is checked again before dispatch. A job keeps its resume handle.
+        const moved = ahead ? await claimLost(grant, tool.name) : undefined;
+        if (moved) {
+          await ahead?.discard();
+          return moved;
+        }
         // Cancellation during the write-ahead is still before dispatch. After inject starts, keep the uncertainty.
         if (abort.aborted) {
           await ahead?.discard();

@@ -30,6 +30,10 @@ export interface ApprovalModelSelection {
   readonly model: string;
   readonly reasoningEffort: string;
   readonly maxCompletionTokens: number;
+  /** The priced model behind `model`, recorded with the usage so a deployment name never loses its price. */
+  readonly pricingModel?: string;
+  /** Whether a reply came from the chosen model. A reply from another model is billed, recorded and never used. */
+  readonly servedBy?: (model: unknown) => boolean;
 }
 
 export const foundryJsonCompletionFailureReasons = [
@@ -41,6 +45,7 @@ export const foundryJsonCompletionFailureReasons = [
   'redirected',
   'invalid_response',
   'missing_usage',
+  'served_model_mismatch',
   'invalid_choice',
 ] as const;
 
@@ -136,9 +141,9 @@ function safeStatusCode(value: number): number | undefined {
 
 /**
  * One tool-free, bounded chat completion. It returns the model's text only: the interpreter validates the verdict, so a
- * model that ignores its instructions, refuses, is cut off or is filtered can only ever produce 'neither'. Usage is
- * recorded under the chat role before the output is judged, so a billed but rejected call is still accounted for.
- * No message text, proposal text or token reaches a log or an error.
+ * model that ignores its instructions, refuses, is cut off or is filtered, or a reply from a model other than the chosen
+ * one, can only ever produce 'neither'. Usage is recorded under the chat role before the output is judged, so a billed but
+ * rejected call is still accounted for. No message text, proposal text or token reaches a log or an error.
  */
 export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions): ApprovalModelPort {
   const fetcher = options.fetcher ?? fetch;
@@ -215,7 +220,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     }
     await options.recordUsage({
       role: 'chat',
-      model: selected.model,
+      model: selected.pricingModel ?? selected.model,
       ...inputCache(tokens.prompt_tokens_details, tokens.prompt_tokens),
       inputTokens: tokens.prompt_tokens,
       outputTokens: tokens.completion_tokens,
@@ -223,6 +228,10 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     });
     signal.throwIfAborted();
 
+    if (selected.servedBy && !selected.servedBy(result.model)) {
+      reportFailure('served_model_mismatch', { model: selected.model });
+      return undefined;
+    }
     if (!Array.isArray(result.choices) || result.choices.length !== 1) {
       reportFailure('invalid_choice', { model: selected.model });
       return undefined;

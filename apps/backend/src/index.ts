@@ -2339,9 +2339,7 @@ try {
           return token.token;
         },
         selectModel: async () => {
-          const judgment = await piBrain.judgment(routineModel);
-          if (!judgment) return undefined;
-          const selected = chooseApprovalModel(await modelCatalogue.read(), judgment.model);
+          const selected = await piBrain.judgment(routineModel);
           return selected ? { ...selected, maxCompletionTokens: 4096 } : undefined;
         },
         recordUsage: async (usage) => { inboxUsage.push(usage); await usageStore.recordFoundryUsage!(usage); },
@@ -2437,12 +2435,11 @@ try {
           }),
           now: () => new Date(),
           generate: async (prompt, requestSignal) => {
-            const judgment = await piBrain.judgment(routineModel);
-            const selected = judgment && chooseApprovalModel(await modelCatalogue.read(), judgment.model);
-            if (!judgment || !selected) throw new Error('The reflection model is unavailable');
+            const selected = await piBrain.judgment(routineModel);
+            if (!selected) throw new Error('The reflection model is unavailable');
             // PI's own deployment reserves its verified price; the legacy route keeps the flat estimate.
-            const preflightDkk = judgment.pricingModel === undefined
-              ? PI_WAKE_PREFLIGHT_DKK : verifiedPiWakePreflightDkk(judgment.pricingModel);
+            const preflightDkk = selected.pricingModel === undefined
+              ? PI_WAKE_PREFLIGHT_DKK : verifiedPiWakePreflightDkk(selected.pricingModel);
             if (preflightDkk === null) throw new Error('The reflection model is unavailable');
             reservedDkk = preflightDkk;
             const reservation = await slots.reserve({

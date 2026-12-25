@@ -43,6 +43,9 @@ export function parsePiBackgroundSelection(raw: string | undefined): StoredSelec
 
 const revision = (raw: string | undefined): string => createHash('sha256').update(raw ?? '').digest('hex');
 
+/** The version of a choice nobody has saved: a save against it fails once one exists. */
+export const UNSAVED_PI_MODEL_VERSION = revision(undefined);
+
 const unavailable = (message: string) => new PiSettingsError(503, 'unavailable', message);
 const conflict = () => new PiSettingsError(409, 'conflict', 'PI settings changed. Refresh and try again.');
 

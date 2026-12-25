@@ -517,6 +517,46 @@ describe('autonomous durable action receipts', () => {
     }
   });
 
+  it('dispatches no write when the claim is lost while its write-ahead receipt is stored', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const externalWrite = vi.fn();
+    const door = await durableDoor(receipts, externalWrite);
+    try {
+      let lost = false;
+      const record = receipts.record.bind(receipts);
+      const recorded = vi.spyOn(receipts, 'record').mockImplementation(async (action) => { await record(action); lost = true; });
+      await expect(door.rename(uuid(21), 'Weekly sync', async () => !lost)).resolves.toMatchObject({ outcome: 'refused' });
+      expect(recorded).toHaveBeenCalledTimes(1);
+      expect(externalWrite).not.toHaveBeenCalled();
+      expect(receipts.pending()).toEqual([]);
+    } finally {
+      await door.close();
+    }
+  });
+
+  it.each([
+    ['its run lease lapsed', 'claim_lost'],
+    ['the route moved', 'route_changed'],
+  ] as const)('sends no morning check-in when, while it is prepared, %s', async (change, reason) => {
+    let stored: string | undefined;
+    const route = createBrainRouteGate({ readInternal: async () => stored }, ['legacy']);
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T06:00:00Z'));
+    const t = setup({ route, receipts, start: '2026-11-16T06:00:00Z', decide: async () => ({
+      text: JSON.stringify({ title: 'Morning', message: 'Good morning. I added the event to your calendar.' }),
+    }) });
+    // The claim of an added event is checked against the receipts after the first ownership check.
+    const checked = vi.spyOn(receipts, 'hasRecentSucceeded').mockImplementation(async () => {
+      if (change === 'the route moved') stored = JSON.stringify({ route: 'direct', epoch: 1 });
+      else t.advance(11 * 60_000);
+      return false;
+    });
+    await t.ready;
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(checked).toHaveBeenCalled();
+    expect(sentToDan(t)).toHaveLength(0);
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'failed', reason });
+  });
+
   it('recovers a successful external write after a restart: nothing runs the action again and no model turn starts', async () => {
     const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
     const externalWrite = vi.fn();
@@ -2296,6 +2336,21 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(scorer.calls).toHaveLength(1);
     expect(JSON.stringify(scorer.calls)).not.toContain('LEGACY_ONLY');
     expect(context).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['starts no effect once preparation has outlived the run lease', 11, 0, { status: 'failed', reason: 'claim_lost' }],
+    ['renews the run lease after slow preparation, for the wake itself', 9, 1, { status: 'done' }],
+  ])('%s', async (_name, prepareMinutes, sent, run) => {
+    const t = setup({
+      readWakeSources: async () => { t.advance(prepareMinutes * 60_000); return []; },
+      decide: async () => { t.advance(3 * 60_000); return { text: JSON.stringify({ title: 'Morning', message: 'Good morning.' }) }; },
+    });
+    await t.ready;
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(sentToDan(t)).toHaveLength(sent);
+    expect(await t.proactive.runs.latest()).toMatchObject(run);
   });
 
   it('runs a scheduled sweep with category and scope policy and the current owner profile', async () => {

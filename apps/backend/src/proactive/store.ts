@@ -125,6 +125,7 @@ export interface ProactiveItemsStore {
 }
 export interface ProactiveRunsStore {
   claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date }): Promise<{ run: RunSummary; generation: number } | null>;
+  /** Extends a live lease only. An expired run counts as finished everywhere, so its holder cannot revive it. */
   heartbeat(id: string, generation: number, now: Date): Promise<boolean>;
   finish(id: string, generation: number, status: Exclude<RunSummary['status'], 'running'>, reason: string | null, findingCount: number, finishedAt: Date): Promise<boolean>;
   latest(): Promise<RunSummary | null>;
@@ -498,7 +499,8 @@ export function createMemoryProactiveStore(
         return { run: runSummary(run), generation: run.generation };
       },
       async heartbeat(id, generation, now) {
-        const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation);
+        const run = runs.find((entry) => entry.id === id && entry.status === 'running' && entry.generation === generation &&
+          entry.leaseUntil > now.getTime());
         if (!run) return false;
         run.leaseUntil = now.getTime() + 10 * 60_000;
         return true;

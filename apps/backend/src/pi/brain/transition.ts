@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { SettingsStore } from '../../core/settings.js';
 import type { EventQueueStore } from '../../proactive/events/event-queue.js';
 import type { ProactiveStore } from '../../proactive/store.js';
-import { PI_BACKGROUND_MODEL_KEY, type PiBackgroundSettingsService } from '../background-settings.js';
+import { PI_BACKGROUND_MODEL_KEY, UNSAVED_PI_MODEL_VERSION, type PiBackgroundSettingsService } from '../background-settings.js';
 import { verifiedPiWakePreflightDkk } from '../pricing.js';
 import { PiSettingsError } from '../settings.js';
 import { BRAIN_ROUTE_KEY, parseBrainRoute, type BrainRoute, type BrainRoutePin } from './route.js';
@@ -16,7 +16,7 @@ export interface BrainRouteSwitchOptions {
   readonly settingsStore: Required<Pick<SettingsStore, 'readInternal' | 'compareAndWriteInternal'>>;
   readonly to: BrainRoute;
   /** Only a build that composes the direct route has PI's own model. */
-  readonly background?: Pick<PiBackgroundSettingsService, 'read' | 'refresh' | 'update'> | undefined;
+  readonly background?: Pick<PiBackgroundSettingsService, 'refresh' | 'update'> | undefined;
   /** Chat's current model, saved as PI's only when PI has none. */
   readonly seed?: { readonly model: string; readonly reasoningEffort: string } | undefined;
   readonly queue: Pick<EventQueueStore, 'recovery'>;
@@ -40,7 +40,8 @@ const refused = (reason: Extract<BrainRouteSwitchResult, { outcome: 'refused' }>
 /**
  * Moves PI's background judgment to either route at a newer epoch: pause new claims, let claimed work finish, then flip
  * once. Nothing is replayed or moved; unclaimed events wait in the queue. Every write is a compare-and-set, and running
- * it again finishes or cancels a switch that stopped part-way. Nothing in production calls it yet.
+ * it again finishes or cancels a switch that stopped part-way. A called-off run writes nothing more than lifting its own
+ * pause: a pause an earlier run left behind stays until a run finishes or cancels it. Nothing in production calls it yet.
  */
 export async function switchBrainRoute(
   options: BrainRouteSwitchOptions,
@@ -59,6 +60,7 @@ export async function switchBrainRoute(
   const from: BrainRoutePin = { route: record.route, epoch: record.epoch };
   if (record.route === to) {
     if (!record.paused) return { outcome: 'unchanged', pin: from };
+    signal?.throwIfAborted();
     return await write(raw, from) ? { outcome: 'resumed', pin: from } : { outcome: 'conflict' };
   }
 
@@ -67,8 +69,10 @@ export async function switchBrainRoute(
     const { background, seed } = options;
     if (!background) return refused('route_unsupported');
     if (seed && await settingsStore.readInternal(PI_BACKGROUND_MODEL_KEY) === undefined) {
+      signal?.throwIfAborted();
       try {
-        await background.update({ ...seed, expectedVersion: (await background.read()).version }, from);
+        // Saved only while PI still has no model. One saved meanwhile is a conflict, never overwritten.
+        await background.update({ ...seed, expectedVersion: UNSAVED_PI_MODEL_VERSION }, from);
       } catch (error) {
         if (!(error instanceof PiSettingsError)) throw error;
         return error.statusCode === 409 ? { outcome: 'conflict' } : refused('model_unavailable');
@@ -81,12 +85,14 @@ export async function switchBrainRoute(
   }
 
   let paused = raw!;
-  if (!record.paused) {
+  const ownsPause = !record.paused;
+  if (ownsPause) {
+    signal?.throwIfAborted();
     paused = JSON.stringify({ route: 'paused', from: from.route, epoch: from.epoch, id: randomUUID() });
     const { ok } = await settingsStore.compareAndWriteInternal(BRAIN_ROUTE_KEY, raw, paused);
     if (!ok) return { outcome: 'conflict' };
   }
-  const restore = () => write(paused, from);
+  const restore = async () => !ownsPause || write(paused, from);
   const pin: BrainRoutePin = { route: to, epoch: from.epoch + 1 };
   try {
     const deadline = now().getTime() + (options.drainTimeoutMs ?? DRAIN_TIMEOUT_MS);
@@ -96,6 +102,8 @@ export async function switchBrainRoute(
       await wait(DRAIN_POLL_MS, signal);
       signal?.throwIfAborted();
     }
+    // Idle queues never enter the loop, so the flip has its own check.
+    signal?.throwIfAborted();
     if (!await write(paused, pin, to === 'direct' ? [{ key: PI_BACKGROUND_MODEL_KEY, expected: model }] : [])) {
       await restore();
       return { outcome: 'conflict' };

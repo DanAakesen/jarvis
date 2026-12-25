@@ -1,13 +1,14 @@
 import { readFile } from 'node:fs/promises';
+import { type ApprovalModelSelection, chooseApprovalModel } from '../../core/approval-interpreter-foundry.js';
 import type { ModelCatalogueReader } from '../../core/model-catalog.js';
 import type { SettingsStore } from '../../core/settings.js';
 import type { PriorityServiceOptions } from '../../proactive/events/priority/service.js';
 import { createPiBackgroundSettings, type PiBackgroundSettingsService } from '../background-settings.js';
-import type { PiBrainTransport } from '../gateway.js';
+import type { PiBrainSelection, PiBrainTransport } from '../gateway.js';
 import { verifiedPiWakePreflightDkk } from '../pricing.js';
 import type { PiSettingsService } from '../settings.js';
 import type { PiStore } from '../store.js';
-import { createDirectBrain, type PiBrainSkill } from './direct.js';
+import { createDirectBrain, servedSelectedModel, type PiBrainSkill } from './direct.js';
 import type { PiDoorFactory } from './door.js';
 import { createBrainRouteGate, readBrainRoute, type BrainRoute, type BrainRouteGate } from './route.js';
 import { createPiPriorityScorer } from './scorer.js';
@@ -38,10 +39,11 @@ export interface PiBrainComposition {
   readonly onDoor: ((door: PiDoorFactory) => void) | undefined;
   readonly priority: PriorityServiceOptions['pi'];
   /**
-   * The model for PI's other judgments (reflection, the inbox review): `configured` on the legacy route, PI's own
-   * priced deployment on the direct route. Undefined means PI holds the work; another model never stands in.
+   * The Chat Completions model for PI's other judgments (reflection, the inbox review): `configured` on the legacy
+   * route; on the direct route PI's own priced deployment, confirmed by the live catalogue, whose replies must come from
+   * that model. Both run at the model's lowest effort. Undefined means PI holds the work; another model never stands in.
    */
-  judgment(configured: string): Promise<{ readonly model: string; readonly pricingModel?: string | null } | undefined>;
+  judgment(configured: string): Promise<ApprovalModelSelection | undefined>;
   /** Runs work that needs `judgment`, or gives `held` while PI has none. */
   judgmentWork<A extends unknown[], R>(run: (...args: A) => Promise<R>, held: R): (...args: A) => Promise<R>;
   /** The worst case of one PI wake on the active route; `legacyModel` names what prices it on the legacy route. */
@@ -72,7 +74,7 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
       directBrain: undefined,
       onDoor: undefined,
       priority: undefined,
-      judgment: async (configured) => ({ model: configured }),
+      judgment: async (configured) => chooseApprovalModel(await modelCatalogue.read(), configured),
       judgmentWork: (run) => run,
       wakePreflightDkk: async (legacyModel) => verifiedPiWakePreflightDkk(legacyModel()),
     };
@@ -91,7 +93,18 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
     const record = await readBrainRoute(settingsStore);
     if (record?.route === 'legacy') return null;
     const selected = record && await background.refresh();
-    return selected && verifiedPiWakePreflightDkk(selected.underlyingModel ?? null) !== null ? selected : undefined;
+    const underlyingModel = selected?.underlyingModel;
+    return selected && underlyingModel && verifiedPiWakePreflightDkk(underlyingModel) !== null
+      ? { ...selected, underlyingModel } : undefined;
+  };
+  /** PI's deployment as a Chat Completions model. Only the live catalogue counts: the static list cannot confirm it. */
+  const completionModel = async (selected: PiBrainSelection & { readonly underlyingModel: string }) => {
+    const catalogue = await modelCatalogue.read();
+    const chosen = catalogue.source === 'arm' ? chooseApprovalModel(catalogue, selected.model) : undefined;
+    return chosen && {
+      ...chosen, pricingModel: selected.underlyingModel,
+      servedBy: (served: unknown) => servedSelectedModel(selected, served),
+    };
   };
   return {
     background,
@@ -118,14 +131,17 @@ export function composePiBrain(sources: PiBrainCompositionSources): PiBrainCompo
     priority: { model: () => selection()?.model, scorer },
     async judgment(configured) {
       const selected = await piDeployment();
-      return selected === null ? { model: configured }
-        : selected && { model: selected.model, pricingModel: selected.underlyingModel ?? null };
+      if (selected === null) return chooseApprovalModel(await modelCatalogue.read(), configured);
+      return selected && completionModel(selected);
     },
-    judgmentWork: (run, held) => async (...args) => await piDeployment() === undefined ? held : run(...args),
+    judgmentWork: (run, held) => async (...args) => {
+      const selected = await piDeployment();
+      return selected === null || (selected && await completionModel(selected)) ? run(...args) : held;
+    },
     async wakePreflightDkk(legacyModel) {
       const selected = await piDeployment();
       if (selected === null) return verifiedPiWakePreflightDkk(legacyModel());
-      return selected ? verifiedPiWakePreflightDkk(selected.underlyingModel ?? null) : null;
+      return selected ? verifiedPiWakePreflightDkk(selected.underlyingModel) : null;
     },
   };
 }
