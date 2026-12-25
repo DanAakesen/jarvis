@@ -1290,7 +1290,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     for (const key of ['appIntent', 'appIndependent', 'appTogether', 'appOnly', 'appCount', 'appLiteral']) {
       if (appGateBands.has(String(input[key]))) fields[key] = input[key];
     }
-    for (const key of ['appsCounted', 'appsNamed', 'appsUnsure', 'appsHeld', 'appSteps']) {
+    for (const key of ['appsCounted', 'appsNamed', 'appsUnsure', 'appsSplit', 'appsHeld', 'appSteps']) {
       const value = input[key];
       if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 255) fields[key] = value;
     }

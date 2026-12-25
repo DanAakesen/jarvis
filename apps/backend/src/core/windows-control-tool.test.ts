@@ -1987,6 +1987,59 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       };
     }
 
+    /**
+     * The same answers as Jev sends them when it is less sure of a name: a probability for every choice, and a
+     * confidence of (n·p−1)/(n−1) from the largest. `spread` gives each name its own share and the share of "none".
+     */
+    function spread(
+      decide: (body: DecisionBody) => Promise<Response>, shares: Readonly<Record<string, readonly [number, number]>>,
+    ) {
+      return async (body: DecisionBody) => {
+        const { answers } = await (await decide(body)).json() as { answers: Record<string, { choice?: string }> };
+        for (const [key, { criteria }] of Object.entries(body.questions ?? {})) {
+          const id = answers[key]?.choice ?? '';
+          const share = key.startsWith('app_at_')
+            ? Object.entries(shares).find(([name]) => criteria?.[id] === JSON.stringify(name))?.[1] : undefined;
+          if (!share) continue;
+          const [chosen, none] = share;
+          const options = Object.keys(criteria!);
+          const others = options.filter((option) => option !== id && option !== 'none');
+          const probabilities = Object.fromEntries([
+            [id, chosen], ['none', others.length ? none : 1 - chosen],
+            ...others.map((option) => [option, (1 - chosen - none) / others.length]),
+          ]);
+          Object.assign(answers[key]!, {
+            probabilities, confidence: (options.length * chosen - 1) / (options.length - 1),
+          });
+        }
+        return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+    }
+
+    it.each([
+      // The real message: both names counted, neither choice reached confidence 0.9, so PI started them after 11 s.
+      ['both names surely start where Jev says, under confidence 0.9', { Spotify: [0.86, 0.04], Chrome: [0.93, 0.07] },
+        ['Spotify', 'Chrome'], { appsNamed: 2, appsUnsure: 0, appsSplit: 0 }],
+      ['where one name ends is split', { Spotify: [0.6, 0.02], Chrome: [0.93, 0.07] },
+        ['Chrome'], { appsNamed: 1, appsUnsure: 1, appsSplit: 1 }],
+      ['it is not sure that any name starts there', { Spotify: [0.8, 0.2], Chrome: [0.85, 0.15] },
+        [], { appsNamed: 0, appsUnsure: 2, appsSplit: 0 }],
+    ] as const)('names apps from every choice\'s probability when %s', async (_case, shares, sent, logged) => {
+      const lines: string[] = [];
+      const h = pcHarness({
+        onDecision: spread(alsoOpens(['Spotify', 'Chrome'], { only: true }), shares),
+        onLog: (line) => { lines.push(line); },
+        async *piStream() { yield 'On it.'; },
+      });
+
+      await h.sendChat('Åbn Spotify og Chrome');
+
+      expect(opened(h)).toEqual(sent);
+      expect(h.piInputs).toHaveLength(sent.length === 2 ? 0 : 1);
+      expect(JSON.parse(lines.find((line) => line.includes('"reflex.decision"'))!))
+        .toMatchObject({ ...logged, appsCounted: 2 });
+    });
+
     function heldReceipts(h: ReturnType<typeof pcHarness>) {
       const channel = h.app.workspaceCommands.desktopPc;
       const receipt = channel.receipt.bind(channel);
@@ -2822,8 +2875,11 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
       + 'Havbrise på anden linje. Gem ikke dokumentet.';
 
     /** `alsoOpens` for that message, plus Decision's labels when the lines are asked for. */
-    function literalDecision(options: { literal?: boolean; unsureWords?: boolean; unsureName?: boolean } = {}) {
-      const opens = alsoOpens('Notesblok', { newDocument: 'Notesblok' });
+    function literalDecision(
+      options: { literal?: boolean; unsureWords?: boolean; unsureName?: boolean; splitName?: boolean } = {},
+    ) {
+      const sure = alsoOpens('Notesblok', { newDocument: 'Notesblok' });
+      const opens = options.splitName ? spread(sure, { Notesblok: [0.85, 0.05] }) : sure;
       return async (body: DecisionBody) => {
         const tokens = (body as { state?: { tokens?: readonly string[] } }).state?.tokens;
         if (tokens) {
@@ -2934,6 +2990,17 @@ describe('Chat direct-to-PI routing and explicit control_windows tool (#2600)', 
         }
       },
     );
+
+    it('writes once without PI when Jev is surely right about the name but under confidence 0.9', async () => {
+      const { h, run, piNotes, step } = literalTurn('Chat', literalDecision({ splitName: true }));
+
+      await run();
+
+      expect(piNotes).toEqual([]);
+      expect(step).not.toHaveBeenCalled();
+      expect(launches(h)).toBe(1);
+      expect(h.pc.typed).toEqual(['Fyrtårn\nHavbrise']);
+    });
 
     // Chat has the focus when the new tab is first looked at, or Dan has gone on to another app.
     it.each([
