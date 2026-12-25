@@ -23,10 +23,23 @@ import {
   keySequencesFor,
   type KeySequence,
 } from '../core/keyboard-actions.js';
+import {
+  blockedMessage,
+  describeInput,
+  labelKey,
+  maxPcRepeats,
+  nameEdges,
+  PcInputLedger,
+  type PcInput,
+  type PcInputClaim,
+} from './input-ledger.js';
 
 const maxGoalLength = 4_000;
 const maxSteps = 20;
 const maxRunMs = 30_000;
+export const recheckMs = 5_000;
+// The index of each is one less than how often it asks for.
+const countChoices = ['once', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'until'];
 const requestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
 const minActionableElements = 3;
@@ -81,10 +94,16 @@ export interface PcActDecision {
   readonly label?: string;
   /** The run ends once this action is done, without asking for a next one. */
   readonly final?: true;
+  /** How often the request asks for this input; once when absent. */
+  readonly times?: number;
+  /** Nothing more of the request is left after this input, so no further input follows it. */
+  readonly completes?: true;
 }
 
 export interface PcActDecisionInput {
   readonly goal: string;
+  /** Dan's own message of this turn, which says how often and whether anything follows. */
+  readonly ownerMessage?: string;
   readonly step: number;
   readonly previousActions: readonly string[];
   readonly snapshot: PcActSnapshot;
@@ -156,8 +175,11 @@ export interface PcActOptions {
   readonly newDocument?: boolean;
   /** The target is a document Jarvis made, so saving it opens Save As, which is Dan's to answer. */
   readonly stopAfterSave?: boolean;
-  /** `app|label` of each visual control already clicked for this request; it is not clicked again unless asked. */
-  readonly visualClicks?: Set<string>;
+  /** Every input already sent for this turn's request, so a later call cannot send one again. */
+  readonly ledger?: PcInputLedger;
+  readonly ownerMessage?: string | undefined;
+  /** True for a stop because the target is no longer what Jarvis was working in, which has its own way back. */
+  readonly targetChanged?: (error: unknown) => boolean;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -414,13 +436,16 @@ export class UnconfirmedInput extends ToolFailure {
 /** The PC no longer takes a click for this snapshot: the window changed, or the mouse or keyboard was used. */
 export const staleControl = 'That Windows control is stale. Take a new snapshot before acting.';
 
+/** A refused or unreadable reply means the PC did not act. */
+export const notActed = (error: unknown): boolean =>
+  error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown);
+
 /** Once input reached the app, a later stop must not read as "nothing happened": a repeat could send twice. */
 export function afterInput(error: unknown, usedApp: boolean): unknown {
-  if (!usedApp || !(error instanceof ToolRefusal || (error instanceof ToolFailure && !error.outcomeUnknown))) {
-    return error;
-  }
+  if (!usedApp || !notActed(error)) return error;
   const note = 'Jarvis had already sent typing or a press to the app, so check it before trying again.';
-  return new ToolFailure(`${error.message.slice(0, 499 - note.length)} ${note}`, { outcomeUnknown: true });
+  return new ToolFailure(
+    `${(error as Error).message.slice(0, 499 - note.length)} ${note}`, { outcomeUnknown: true });
 }
 
 function hasLuhnCardNumber(value: string): boolean {
@@ -452,7 +477,7 @@ function sensitiveLabel(value: string): boolean {
     hasLuhnCardNumber(text);
 }
 
-function sensitiveGoal(value: string): boolean {
+export function sensitiveGoal(value: string): boolean {
   return sensitiveLabel(value) || sensitiveNumericPattern.test(value);
 }
 
@@ -595,8 +620,6 @@ const positionWords = new Set((
   'left right top bottom upper lower first second third last ' +
   'venstre højre øverste nederste øverst nederst første anden tredje sidste'
 ).split(' '));
-export const repeatRequest =
-  /(?<!\p{L})(?:twice|again|times|gange|igen|until|indtil)(?!\p{L})|(?<![\p{L}\p{N}])\d+\s*x(?!\p{L})/iu;
 
 /** Whether the goal asks only to click something, so a label read from the screen may answer it. */
 function asksToClick(goal: string): boolean {
@@ -606,12 +629,6 @@ function asksToClick(goal: string): boolean {
 
 const shownName = (name: string): string =>
   name.replace(/[^\p{L}\p{N} .,:'/-]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 80);
-
-const nameEdges = /^[\s.,:;!?"'“”‘’]+|[\s.,:;!?"'“”‘’]+$/gu;
-// Only formatting may differ between two spellings of one name: case, spacing, end punctuation and a shortcut hint.
-const labelKey = (name: string): string => name.normalize('NFKC').toLowerCase()
-  .replace(/\s*\((?:(?:ctrl|control|alt|shift|win|cmd)\+[^()]*|f\d{1,2})\)\s*$/u, '')
-  .replace(/\s+/gu, ' ').replace(nameEdges, '');
 
 /** The quoted name the click verb takes directly, as in 'Click the "Start demo" button', not one that only places it. */
 function quotedClickName(goal: string): string | undefined {
@@ -967,10 +984,13 @@ export function createJevPcActPlanner(
       const keyboardOptions = keySequencesFor(input.snapshot.application, input.goal, input.newDocument);
       const closeIntent = closeIntentFor(input.goal);
       const names = asksToClick(input.goal) ? writtenNames(input.goal) : [];
+      const dans = input.ownerMessage && !sensitiveGoal(input.ownerMessage)
+        ? input.ownerMessage.slice(0, maxGoalLength) : undefined;
       const body = JSON.stringify({
         model,
         state: {
           goal: input.goal,
+          ...(dans ? { request: dans } : {}),
           step: input.step,
           previousActions: input.previousActions,
           application: input.snapshot.application,
@@ -1039,6 +1059,20 @@ export function createJevPcActPlanner(
               ...values.map((value, index) => [`value_${index}`, `Exact user-provided value "${value}".`]),
             ]),
           } } : {}),
+          times: {
+            type: 'choice',
+            instructions: 'For a click, keys or typing: how often does the request ask for exactly this input? ' +
+              'Judge from state.request, else state.goal. A number that names a control or belongs to text to enter is not a count.',
+            criteria: Object.fromEntries(countChoices.map((choice, index) => [choice,
+              choice === 'once' ? 'Once, or it does not say.'
+                : choice === 'until' ? 'Again and again until something happens.' : `${index + 1} times.`])),
+          },
+          completes: {
+            type: 'choice',
+            instructions: 'For a click, keys or typing: judged from state.request, else state.goal, is this input, made as ' +
+              'often as it asks, the last thing it asks for?',
+            criteria: { no: 'Something else it asks for comes after this input.', yes: 'Nothing else it asks for remains after it.' },
+          },
         },
       });
       if (Buffer.byteLength(body) > 512 * 1024) return null;
@@ -1094,7 +1128,16 @@ export function createJevPcActPlanner(
       if (selected === 'done' || selected === 'blocked' || selected === 'wait') {
         return { operation: selected, confidence };
       }
-
+      // Only a sure answer may repeat an input or say the request ends with it.
+      const sureChoice = (answer: unknown): string | undefined => {
+        const read = readChoice(answer);
+        return read && read.confidence >= jevChoiceConfidenceThreshold ? read.choice : undefined;
+      };
+      const times = Math.min(countChoices.indexOf(sureChoice(answers.times) ?? 'once') + 1, maxPcRepeats);
+      const extent = {
+        ...(times > 1 ? { times } : {}),
+        ...(sureChoice(answers.completes) === 'yes' ? { completes: true as const } : {}),
+      };
       if (selected === 'keys') {
         const keysChoice = readChoice(answers.key_sequence);
         if (!keysChoice) return { failure: 'invalid_answer' };
@@ -1108,6 +1151,7 @@ export function createJevPcActPlanner(
           operation: selected,
           confidence: Math.min(confidence, keysChoice.confidence),
           keys,
+          ...extent,
         };
       }
 
@@ -1124,6 +1168,7 @@ export function createJevPcActPlanner(
           operation: selected,
           confidence: Math.min(confidence, textChoice.confidence),
           text,
+          ...extent,
         };
       }
 
@@ -1139,7 +1184,9 @@ export function createJevPcActPlanner(
       }
 
       if (selected !== 'type') {
-        return { operation: selected, confidence: Math.min(confidence, target.confidence), targetIndex, ...labelled };
+        return {
+          operation: selected, confidence: Math.min(confidence, target.confidence), targetIndex, ...labelled, ...extent,
+        };
       }
       const textChoice = readChoice(answers.text_value);
       if (!textChoice) return { failure: 'invalid_answer' };
@@ -1158,6 +1205,7 @@ export function createJevPcActPlanner(
         confidence: Math.min(confidence, target.confidence, textChoice.confidence),
         targetIndex,
         text,
+        ...extent,
       };
     }
   };
@@ -1240,6 +1288,26 @@ function visualClickResult(
   };
 }
 
+/** What one decided operation sends to the PC, for the ledger; scrolling sends nothing that can be doubled. */
+function pcInput(
+  operation: PcActOperation, snapshot: PcActSnapshot, target: PcActElement | undefined, decision: PcActDecision,
+  after: string | undefined,
+): PcInput | undefined {
+  const app = snapshot.application;
+  if (operation === 'keys') return { kind: 'keys', app, keys: decision.keys!.join(' '), after };
+  if (operation === 'type_focused') return { kind: 'text', app, text: decision.text! };
+  if (operation === 'type') {
+    const element = `${target!.role}|${labelKey(target!.name) || `#${target!.index}`}`;
+    return { kind: 'text', app, text: decision.text!, element };
+  }
+  if (operation !== 'click') return undefined;
+  if (snapshot.visual) {
+    const point = visualCenter(target!, snapshot.visual.width, snapshot.visual.height);
+    return { kind: 'point', app, label: target!.name, x: point?.x ?? 0, y: point?.y ?? 0, after };
+  }
+  return { kind: 'control', app, role: target!.role, name: target!.name, index: target!.index, after };
+}
+
 export async function runPcAct(
   input: unknown,
   request: FastifyRequest,
@@ -1252,16 +1320,38 @@ export async function runPcAct(
     (async (_summary, action, actionSignal) => { actionSignal.throwIfAborted(); return action(); });
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(maxRunMs)]);
   const goal = input.goal.trim();
-  const previousActions: string[] = [];
+  const ledger = options.ledger ?? new PcInputLedger();
+  // Inputs of this turn already sent come first, so a later call moves on instead of repeating them.
+  const previousActions: string[] = ledger.history();
+  const asked = options.ownerMessage ? { ownerMessage: options.ownerMessage } : {};
   let textEntered = false;
+  let typed: string | undefined;
   let pressed = false;
   let pressedSinceTyping = false;
   let maySend = false;
-  const clicked = options.visualClicks ?? new Set<string>();
   // Said of a click in the picture that nothing proved; the run cannot end as completed after it.
   let unproven: string | undefined;
-  const settle = (result: PcActResult): PcActResult => unproven === undefined ? result : {
-    ...result, status: 'unverified', result: result.textEntered ? `${unproven} ${result.result}` : unproven,
+  const settle = (result: PcActResult): PcActResult => {
+    if (unproven !== undefined) ledger.lock();
+    const proven: PcActResult = unproven === undefined ? result : {
+      ...result, status: 'unverified', result: result.textEntered ? `${unproven} ${result.result}` : unproven,
+    };
+    return !ledger.uncertain || proven.status !== 'completed' ? proven : {
+      ...proven, status: 'unverified',
+      result: `${proven.result} An earlier input of this request was not confirmed, so check the app.`,
+    };
+  };
+  // One read of the window, sending nothing, may show that an unanswered press did land.
+  const looksDone = async (step: number): Promise<boolean> => {
+    const bounded = AbortSignal.any([deadline, AbortSignal.timeout(recheckMs)]);
+    try {
+      const snapshot = await observeForInput(bridge, bounded);
+      const decision = await options.planner.decide({ goal, step, previousActions, snapshot, ...asked }, bounded);
+      return decision !== null && !isJevFailure(decision) && decision.operation === 'done' &&
+        decision.confidence >= jevChoiceConfidenceThreshold;
+    } catch {
+      return false;
+    }
   };
   for (let step = 1; step <= maxSteps; step += 1) {
     if (deadline.aborted) break;
@@ -1320,7 +1410,7 @@ export async function runPcAct(
       const decide = async (from: PcActSnapshot): Promise<PcActDecision | null> => {
         const startedAt = performance.now();
         const result = await options.planner.decide({
-          goal, step, previousActions, snapshot: from, ...(options.newDocument ? { newDocument: true } : {}),
+          goal, step, previousActions, snapshot: from, ...asked, ...(options.newDocument ? { newDocument: true } : {}),
         }, deadline);
         if (isJevFailure(result)) {
           logJevFailure(request, reflexSourceForRequest(request), startedAt, result.failure, result.provider);
@@ -1420,21 +1510,38 @@ export async function runPcAct(
       if (snapshot.visual && ['type', 'type_focused', 'keys'].includes(operation)) {
         throw new ToolRefusal('Visual fallback cannot safely type or send keyboard input to an unidentified target.');
       }
-      // A control found in the picture is clicked once per request unless it asks for more.
-      const clickKey = snapshot.visual && operation === 'click'
-        ? `${snapshot.application}|${goalWords(target!.name).join(' ')}` : undefined;
-      if (clickKey && clicked.has(clickKey) && !repeatRequest.test(goal)) {
-        const name = shownName(target!.name);
-        if (!pressed) throw new ToolRefusal(`Jarvis already clicked "${name}" for this request and did not click it again.`);
-        return {
-          status: 'unverified',
-          steps: step,
-          textEntered,
-          submission: 'unverified',
-          result: `Jarvis clicked "${name}" once and did not click it again; check that it did what you meant.`,
-        };
+      // One requested input has one effect, so it is claimed before it can leave.
+      const effect = pcInput(operation, snapshot, target, decision, typed);
+      let claim: PcInputClaim | undefined;
+      if (effect) {
+        const claimed = ledger.claim(effect, goal, {
+          times: decision.times, completes: decision.completes, wholeRequest: options.ownerMessage !== undefined,
+        });
+        if (typeof claimed === 'string') {
+          const blocked = blockedMessage(effect, claimed);
+          if (!pressed && !textEntered) throw new ToolRefusal(`${blocked} Check the app. Do not try it another way.`);
+          return {
+            status: 'unverified',
+            steps: step,
+            textEntered,
+            submission: maySend || pressedSinceTyping ? 'unverified' : 'not_attempted',
+            result: `${blocked} It cannot verify the outcome; check the app.`,
+          };
+        }
+        claim = claimed;
       }
 
+      let sent = false;
+      // A reply that the PC refused means it did not act, so the input may be sent again.
+      const send = async (call: () => Promise<unknown>): Promise<unknown> => {
+        sent = true;
+        try {
+          return await call();
+        } catch (error) {
+          if (notActed(error)) sent = false;
+          throw error;
+        }
+      };
       const action = async (confirmed: boolean): Promise<void> => {
         if (deadline.aborted) throw deadline.reason;
         if (snapshot.visual &&
@@ -1444,24 +1551,18 @@ export async function runPcAct(
               (operation !== 'click' && operation !== 'scroll_up' && operation !== 'scroll_down')) {
             throw new ToolFailure('The visual Windows control action could not be safely applied.');
           }
-          const result = await bridge.actPoint({
+          const pointAction = operation;
+          const result = await send(() => bridge.actPoint!({
             snapshotId: snapshot.snapshotId,
             ...point,
-            action: operation,
-            ...(operation === 'click' ? { confirmed } : {}),
-          }, deadline).catch((error: unknown) => {
-            // An unanswered click may have landed.
-            if (clickKey && error instanceof UnconfirmedInput) clicked.add(clickKey);
-            throw error;
-          });
-          if (validActed(result, operation)) {
-            if (clickKey) clicked.add(clickKey);
-            return;
-          }
+            action: pointAction,
+            ...(pointAction === 'click' ? { confirmed } : {}),
+          }, deadline));
+          if (validActed(result, operation)) return;
           throw new ToolFailure('The visual Windows control action did not complete.');
         }
-        const result = operation === 'keys'
-          ? await bridge.act({
+        const result = await send(() => operation === 'keys'
+          ? bridge.act({
             snapshotId: snapshot.snapshotId,
             action: 'keys',
             keys: decision.keys!,
@@ -1469,22 +1570,23 @@ export async function runPcAct(
             closeIntent: closeIntentFor(goal),
           }, deadline)
           : operation === 'type_focused'
-            ? await bridge.act({
+            ? bridge.act({
               snapshotId: snapshot.snapshotId,
               action: 'type_focused',
               text: decision.text!,
             }, deadline)
-            : await bridge.act({
+            : bridge.act({
               snapshotId: snapshot.snapshotId,
               elementIndex: target!.index,
               action: operation as 'click' | 'type' | 'scroll_up' | 'scroll_down',
               ...(operation === 'click' || operation === 'type' ? { confirmed } : {}),
               ...(operation === 'type' ? { text: decision.text } : {}),
-            }, deadline);
+            }, deadline));
         if (validActed(result, operation)) return;
         if (isRecord(result) && Object.keys(result).length === 3 &&
             result.confirmationRequired === true && result.actionKind === 'computer_use' &&
             typeof result.summary === 'string' && result.summary.length <= 300) {
+          sent = false;
           throw new ConfirmationNeeded(operation === 'click' || operation === 'type'
             ? approvalSummary(operation, snapshot.application, target!)
             : `Send an irreversible keyboard action in ${snapshot.application}.`);
@@ -1493,30 +1595,54 @@ export async function runPcAct(
       };
 
       try {
-        if ((operation === 'click' || operation === 'type') &&
-            needsApproval(operation, goal, target!, options.confirmOverwrites !== false)) {
-          await runRequested(
-            approvalSummary(operation, snapshot.application, target!),
-            () => action(true),
-            deadline,
-          );
-        } else if (operation === 'keys' &&
-            (isIrreversibleKeySequence(decision.keys!) || irreversibleActionPattern.test(goal))) {
-          await runRequested(
-            `Send an irreversible keyboard action in ${snapshot.application}.`,
-            () => action(true),
-            deadline,
-          );
-        } else {
-          await action(false);
+        try {
+          if ((operation === 'click' || operation === 'type') &&
+              needsApproval(operation, goal, target!, options.confirmOverwrites !== false)) {
+            await runRequested(
+              approvalSummary(operation, snapshot.application, target!),
+              () => action(true),
+              deadline,
+            );
+          } else if (operation === 'keys' &&
+              (isIrreversibleKeySequence(decision.keys!) || irreversibleActionPattern.test(goal))) {
+            await runRequested(
+              `Send an irreversible keyboard action in ${snapshot.application}.`,
+              () => action(true),
+              deadline,
+            );
+          } else {
+            await action(false);
+          }
+        } catch (error) {
+          if (!(error instanceof ConfirmationNeeded)) throw error;
+          await runRequested(error.summary, () => action(true), deadline);
         }
       } catch (error) {
-        if (!(error instanceof ConfirmationNeeded)) throw error;
-        await runRequested(error.summary, () => action(true), deadline);
+        if (!sent) claim?.release();
+        else if (claim) ledger.lock();
+        if (!sent || !claim || !(error instanceof UnconfirmedInput)) throw error;
+        claim.unconfirmed();
+        if (deadline.aborted) throw error;
+        // Typed text cannot be read back, so only an unanswered press with no typing may be checked.
+        previousActions.push(`${describeInput(effect!)} (not confirmed)`);
+        if (!textEntered && (operation === 'click' || operation === 'keys') && await looksDone(step + 1)) {
+          logStep(options.onStep, step, operation, 'error');
+          return {
+            status: 'unverified',
+            steps: step,
+            textEntered,
+            submission: 'unverified',
+            result: 'The PC did not confirm the input, so Jarvis did not send it again. ' +
+              'The window now looks as asked; check it.',
+          };
+        }
+        if (deadline.aborted) throw error;
+        throw new UnconfirmedInput(`${error.message.slice(0, 440)} Jarvis did not send it again.`);
       }
 
       if (operation === 'type' || operation === 'type_focused') {
         textEntered = true;
+        typed = decision.text;
         pressedSinceTyping = false;
       } else if (operation === 'click' || operation === 'keys') {
         pressed = true;
@@ -1529,7 +1655,8 @@ export async function runPcAct(
       logStep(options.onStep, step, operation, 'completed');
       // For a click request, one click in the picture ends the run, whether the words or the vision model found it.
       if (clicks && snapshot.visual && operation === 'click') {
-        return visualClickResult(step, textEntered, target!.name, changed, asksMore(goal, target!.name));
+        if (!changed) ledger.lock();
+        return settle(visualClickResult(step, textEntered, target!.name, changed, asksMore(goal, target!.name)));
       }
       if (snapshot.visual && operation === 'click' && !changed) {
         unproven ??= `Jarvis clicked "${shownName(target!.name)}" once ` +
@@ -1547,15 +1674,12 @@ export async function runPcAct(
         };
       }
       if (decision.final) return settle(pcActResult(step, textEntered, maySend, pressedSinceTyping));
-      previousActions.push(operation === 'type' || operation === 'type_focused'
-        ? 'entered the user-provided text'
-        : operation === 'keys'
-          ? 'sent keyboard input'
-          : `${operation} on observed ${target!.role}`);
+      previousActions.push(effect ? describeInput(effect) : `${operation} on observed ${target!.role}`);
     } catch (error) {
       logStep(options.onStep, step, operation, error instanceof ToolRefusal ? 'refused' : 'error');
       // Scrolling sends nothing, so only an unanswered type or press leaves the outcome open.
       const unconfirmed = error instanceof UnconfirmedInput && !operation.startsWith('scroll');
+      if ((textEntered || pressed) && (deadline.aborted || !options.targetChanged?.(error))) ledger.lock();
       throw afterInput(
         signal.aborted ? new ToolRefusal('PC task stopped before completion.')
           : deadline.aborted ? new ToolRefusal('PC task reached its 30-second time limit before completion.')
@@ -1565,6 +1689,7 @@ export async function runPcAct(
     }
   }
 
+  if (textEntered || pressed) ledger.lock();
   throw afterInput(new ToolRefusal(
     signal.aborted ? 'PC task stopped before completion.'
       : deadline.aborted ? 'PC task reached its 30-second time limit before completion.'

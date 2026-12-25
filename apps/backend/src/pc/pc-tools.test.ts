@@ -1222,7 +1222,7 @@ describe('a pc_act run keeps to the window it started in', () => {
     expect(turn.used).toEqual({ windowId, document });
 
     const followUp: PcTurn = { target: { windowId, document, carried: true } };
-    expect(await pcTurn.run(followUp, () => pc.call('pc_act', { goal: 'Type "hello"' })))
+    expect(await pcTurn.run(followUp, () => pc.call('pc_act', { goal: 'Type "hello"' }, live(), '302')))
       .toMatchObject({ status: 'completed' });
     expect(pc.inputs()).toBe(2);
   });
@@ -1585,7 +1585,8 @@ describe('a pc_act run keeps to the window it started in', () => {
 
     if (when === 'before') change(pc.front);
     else pc.after.decide = () => change(pc.front);
-    const followUp = pcTurn.run({ target: { windowId, document: used.document!, carried: true } }, pc.run);
+    const followUp = pcTurn.run({ target: { windowId, document: used.document!, carried: true } },
+      () => pc.call('pc_act', { goal: 'Click the note' }, live(), '302'));
 
     if (proceeds) {
       expect(await followUp).toMatchObject({ status: 'completed' });
@@ -1647,7 +1648,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it('keeps going in Chrome without a window id while only one tab can be the one in front', async () => {
-    const pc = scripted('click', 'click', 'done');
+    const pc = scripted('click', 'scroll_down', 'done');
     pc.front.application = 'chrome';
     await pc.named();
 
@@ -1656,7 +1657,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it('sends one input in Chrome when another tab could be the one in front', async () => {
-    const pc = scripted('click', 'click', 'done');
+    const pc = scripted('click', 'scroll_down', 'done');
     Object.assign(pc.front, { application: 'chrome', tabs: ['tab-1', 'tab-2'] });
     await pc.named();
 
@@ -1667,7 +1668,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it('keeps an older PC app going through Chrome steps, since none of its answers can show the tab', async () => {
-    const pc = scripted('click', 'click', 'done');
+    const pc = scripted('click', 'scroll_down', 'done');
     Object.assign(pc.front, { application: 'chrome', tabs: ['tab-1', 'tab-2'] });
 
     expect(await pc.run()).toMatchObject({ status: 'completed' });
@@ -1697,7 +1698,7 @@ describe('a pc_act run keeps to the window it started in', () => {
   });
 
   it('holds a window that gets its id before anything was sent', async () => {
-    const pc = scripted('wait', 'click', 'click', 'done');
+    const pc = scripted('wait', 'click', 'scroll_down', 'done');
     pc.after.wait = () => { pc.front.windowId = randomUUID(); };
 
     expect(await pc.run()).toMatchObject({ status: 'completed' });
@@ -1860,16 +1861,20 @@ describe('what pc_act and codex_prompt can say about typing and sending', () => 
 describe('pc_act clicking from pictures of the window', () => {
   // The last byte says how often the window has redrawn, so each test sees which picture was asked about.
   const picture = (view: number) => Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, view]).toString('base64');
-  const point = (x: number, y: number, target: string): PcPoint => ({ kind: 'click', x, y, target });
+  const point = (x: number, y: number, target: string, step = 1, steps = 1) =>
+    ({ kind: 'click' as const, x, y, target, step, steps });
   const finished: PcPoint = { kind: 'done' };
 
-  function start(points: PcPoint[], extra: Partial<Parameters<typeof createPcModule>[0]> = {}) {
+  function start(points: PcPoint[], extra: Partial<Parameters<typeof createPcModule>[0]> = {}, said?: string) {
+    // What Dan himself wrote for turn 401, which Chat attaches to every tool call of it.
+    const heard = said === undefined ? request
+      : { ...request, jarvisConversationMessage: { id: '401', role: 'dan', text: said } } as unknown as FastifyRequest;
     const target = randomUUID();
     const jarvis = randomUUID();
     const calculator = { windowId: target, title: 'Calculator', application: 'applicationframehost' };
     const front = { ...calculator };
     let view = 0;
-    const pc = { onClick: () => { view += 1; }, stale: false };
+    const pc = { onClick: () => { view += 1; }, stale: false, failed: false };
     const sent: { command: string; args: Record<string, unknown> }[] = [];
     const taken: string[] = [];
     const respond = (command: string, args: Record<string, unknown>): Record<string, unknown> | string => {
@@ -1882,7 +1887,8 @@ describe('pc_act clicking from pictures of the window', () => {
       if (command === 'click_point') {
         if (pc.stale) return 'stale';
         pc.onClick();
-        return { acted: true, action: 'click' };
+        // The desktop host also answers `failed` when something broke after the click went out.
+        return pc.failed ? 'failed' : { acted: true, action: 'click' };
       }
       if (args.windowId && args.windowId !== front.windowId) return 'not_found';
       if (command === 'uia_snapshot') {
@@ -1919,17 +1925,18 @@ describe('pc_act clicking from pictures of the window', () => {
     const decide = vi.fn(async () => ({ operation: 'done', confidence: 1 }));
     const { tools } = createPcModule({ desktop: channel, pcActPlanner: { decide } as never, pcPointModel: model, ...extra });
     const act = (goal = 'Click five then equals', turn = '401') => withConfirmationTurn(turn, () =>
-      tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, request, live()) as Promise<unknown>);
+      tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, heard, live()) as Promise<unknown>);
     const fromJarvis = (turn?: string, goal?: string) => {
       Object.assign(front, { windowId: jarvis, title: 'Jarvis', application: 'jarvis' });
       return windowsTurn.run({ ownerId: 'owner', clientId: client, surface: 'desktop' }, () => act(goal, turn));
     };
     const of = (command: string) => sent.filter((entry) => entry.command === command).map((entry) => entry.args);
-    return { act, fromJarvis, front, pc, asked, taken, of, decide, target, jarvis };
+    return { act, fromJarvis, front, pc, asked, taken, sent, of, decide, target, jarvis };
   }
 
   it('clicks each point read from the target window until the request looks done', async () => {
-    const { act, asked, taken, of, decide, target } = start([point(10, 20, 'Five'), point(30, 40, '='), finished]);
+    const { act, asked, taken, of, decide, target } = start(
+      [point(10, 20, 'Five', 1, 2), point(30, 40, '=', 2, 2), finished]);
 
     expect(await act()).toEqual({
       status: 'completed', steps: 3, textEntered: false, submission: 'unverified',
@@ -2011,6 +2018,50 @@ describe('pc_act clicking from pictures of the window', () => {
     expect(of('click_point')).toHaveLength(1);
   });
 
+  // The Calculator failure: the display redraws after the press, so neither an unchanged picture nor the spot of the
+  // click gives a second press away.
+  it.each([
+    ['names the same step again, under another name and a few pixels off', point(13, 22, 'Three', 1, 1)],
+    ['claims a further step it did not count at first', point(60, 70, 'Tre', 2, 2)],
+  ])('presses once for one requested press when the model %s', async (_, again) => {
+    const { act, asked, sent, of } = start([point(10, 20, '3'), again], {}, 'Klik nu på 3');
+
+    expect(await act('Klik nu på 3')).toMatchObject({
+      status: 'unverified', result: 'Jarvis clicked "3". It did not click that again; check what it did.',
+    });
+
+    expect(asked.map((entry) => entry.view)).toEqual([0, 1]);
+    expect(of('click_point')).toEqual([expect.objectContaining({ x: 10, y: 20 })]);
+    const after = sent.map((entry) => entry.command)
+      .slice(sent.findIndex((entry) => entry.command === 'click_point') + 1);
+    expect(after).toContain('window_capture');
+    expect(after.filter((command) => !['active_window', 'uia_snapshot', 'window_capture'].includes(command)))
+      .toEqual([]);
+  });
+
+  it('adds no press from a later call of the turn, however it words the goal and names the key', async () => {
+    const { act, of } = start([point(10, 20, '3'), finished, point(13, 22, 'Three')], {}, 'Klik nu på 3');
+
+    expect(await act('Klik nu på 3')).toMatchObject({ status: 'completed' });
+    expect((await rejection(act('Press three'))).message).toContain('did not click again');
+    expect(of('click_point')).toHaveLength(1);
+  });
+
+  it('presses every requested step of a sequence, the same key twice and across two calls', async () => {
+    const five = (step: number) => ({ ...point(10, 20, '5', step, 4), times: 2 });
+    const { act, asked, of } = start([
+      five(1), point(40, 20, '+', 2, 4), finished,
+      five(3), { ...point(70, 70, '=', 4, 4), completes: true }, finished,
+    ], {}, 'Tast 5 + 5 =');
+
+    expect(await act('Tast 5 +')).toMatchObject({ status: 'completed' });
+    expect(await act('Tast 5 =')).toMatchObject({ status: 'completed' });
+
+    expect(of('click_point').map(({ x, y }) => [x, y])).toEqual([[10, 20], [40, 20], [10, 20], [70, 70]]);
+    // The second call can only number on from the first because it is told what that one clicked.
+    expect(asked[3]!.clicked).toEqual(['5', '+']);
+  });
+
   it('brings back the window behind Jarvis and pictures only that window', async () => {
     const { fromJarvis, of, target, jarvis } = start([point(10, 20, 'Five'), finished]);
 
@@ -2037,11 +2088,210 @@ describe('pc_act clicking from pictures of the window', () => {
     expect(of('window_capture').every((args) => args.windowId === target)).toBe(true);
   });
 
+  it('does not click again when the PC says a click it made failed', async () => {
+    const { act, pc, of } = start([point(10, 20, 'Five'), finished, point(10, 20, 'Five')]);
+    pc.failed = true;
+
+    expect(await act('Click five')).toMatchObject({
+      status: 'unverified', result: expect.stringContaining('did not click again'),
+    });
+    expect((await rejection(act('Click five'))).message).toContain('did not click again');
+    expect(of('click_point')).toHaveLength(1);
+  });
+
   it('takes a point only inside the picture, and a stated doubt over a point', () => {
     const read = (answer: string) => readPoint(answer, 100, 80);
     expect(read('{"x":99,"y":79,"target":"Five"}')).toEqual({ kind: 'click', x: 99, y: 79, target: 'Five' });
+    expect(read('{"x":1,"y":2,"target":"Five","step":2,"steps":3,"times":2,"completes":false}'))
+      .toEqual({ kind: 'click', x: 1, y: 2, target: 'Five', step: 2, steps: 3, times: 2 });
     expect(read('{"x":1,"y":2,"target":"Five","none":"not sure"}')).toEqual({ kind: 'none' });
     for (const answer of ['{"x":100,"y":2}', '{"x":1.5,"y":2}', 'click five', '[]'])
       expect(() => read(answer)).toThrow(ToolFailure);
+  });
+});
+
+describe('one requested input has one effect, even when nothing shows it', () => {
+  const button = (index: number, name: string) => ({ index, role: 'button', name });
+  const click = (targetIndex: number, declared: { times?: number; completes?: boolean } = {}) =>
+    ({ operation: 'click', confidence: 1, targetIndex, ...declared });
+  const type = (text: string) => ({ operation: 'type', confidence: 1, targetIndex: 0, text });
+  const enter = { operation: 'keys', confidence: 1, keys: ['Enter'] };
+  const done = { operation: 'done', confidence: 1 };
+
+  /** An app whose window never shows what a press did. `broken` answers a command with an error, or never (null). */
+  function start(plan: () => object, options: {
+    broken?: (command: string, count: number) => string | null | undefined;
+    elements?: { index: number; role: string; name: string }[];
+    pcPointModel?: PcPointModel;
+  } = {}) {
+    const channel = new DesktopPcChannel(50);
+    const session = randomUUID();
+    const sent: { command: string; args: Record<string, unknown> }[] = [];
+    const of = (command: string) => sent.filter((entry) => entry.command === command).map((entry) => entry.args);
+    const elements = options.elements ?? [button(0, 'Alpha'), button(1, 'Beta')];
+    const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+    const respond = (command: string, args: Record<string, unknown>): Record<string, unknown> => {
+      if (command === 'active_window') return { title: 'Widget' };
+      if (command === 'uia_snapshot') return { snapshotId: randomUUID(), application: 'widget', elements };
+      if (command === 'window_capture')
+        return { snapshotId: randomUUID(), application: 'widget', width: 1, height: 1, png };
+      return { acted: true, action: args.action ?? 'click' };
+    };
+    channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-command') return true;
+      const { id, command, arguments: args } = frame.data as {
+        id: string; command: string; arguments: Record<string, unknown>;
+      };
+      sent.push({ command, args });
+      const error = command === 'window_text' ? 'not_allowed' : options.broken?.(command, of(command).length);
+      if (error !== null) queueMicrotask(() => channel.receipt('owner', session, id,
+        error === undefined ? { type: 'result', result: respond(command, args) } : { type: 'error', error }));
+      return true;
+    });
+    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows'] });
+    const { tools } = createPcModule({
+      desktop: channel, pcActPlanner: { decide: async () => plan() } as never,
+      ...(options.pcPointModel ? { pcPointModel: options.pcPointModel } : {}),
+    });
+    const act = (goal = 'Click Alpha', turn = '501') => withConfirmationTurn(turn, () =>
+      tools.find((tool) => tool.name === 'pc_act')!.execute({ goal }, request, live()) as Promise<unknown>);
+    return { act, of, sent };
+  }
+
+  it('presses once however often the planner and repeated calls ask', async () => {
+    const { act, of } = start(() => click(0));
+
+    expect(await act()).toMatchObject({ status: 'unverified', result: expect.stringContaining('did not click again') });
+    expect((await rejection(act('Press Alpha'))).message).toContain('did not click again');
+    expect(of('uia_act')).toHaveLength(1);
+
+    await act('Click Alpha', '502');
+    expect(of('uia_act')).toHaveLength(2);
+  });
+
+  it('sends nothing more, by key or otherwise, once what it sent cannot be verified', async () => {
+    let next: object = click(0);
+    const { act, of } = start(() => next);
+
+    await act();
+    for (const other of [enter, click(1)]) {
+      next = other;
+      expect((await rejection(act('Try it another way'))).message).toContain('could not verify');
+    }
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('sends nothing more after a press when the run then fails', async () => {
+    const steps: object[] = [click(0), { operation: 'blocked', confidence: 1 }];
+    const { act, of } = start(() => steps.shift() ?? enter);
+
+    await rejection(act());
+    expect((await rejection(act('Try it another way'))).message).toContain('could not verify');
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('sends nothing another way after a click in the picture changed nothing', async () => {
+    const points: PcPoint[] = [{ kind: 'click', x: 0, y: 0, target: 'Three' }, { kind: 'done' }, { kind: 'other' }];
+    const { act, of } = start(() => enter, { pcPointModel: { next: async () => points.shift()! } });
+
+    expect(await act()).toMatchObject({ status: 'unverified' });
+    expect((await rejection(act('Try it another way'))).message).toContain('could not verify');
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('uia_act')).toEqual([]);
+  });
+
+  it('presses once when calls run side by side', async () => {
+    const { act, of } = start(() => click(0));
+
+    await Promise.allSettled([act(), act()]);
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('presses as often as the request is judged to ask for', async () => {
+    const { act, of } = start(() => click(0, { times: 2 }));
+
+    await act('Click Alpha twice');
+    expect(of('uia_act')).toHaveLength(2);
+  });
+
+  it('still presses each different control asked for, in one call or the next', async () => {
+    const steps = [click(0), done, click(1), done];
+    const { act, of } = start(() => steps.shift()!);
+
+    await act('Click Alpha');
+    await act('Click Beta');
+    expect(of('uia_act').map((args) => args.elementIndex)).toEqual([0, 1]);
+  });
+
+  it('lets nothing follow a press judged to finish the request', async () => {
+    const steps = [click(0, { completes: true }), enter];
+    const { act, of } = start(() => steps.shift()!);
+
+    expect(await act()).toMatchObject({
+      status: 'unverified', result: expect.stringContaining('did not send keys again'),
+    });
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('sends the same key after each different text', async () => {
+    const steps = [type('one'), enter, type('two'), enter, done];
+    const { act, of } = start(() => steps.shift()!, { elements: [{ index: 0, role: 'edit', name: 'Message' }] });
+
+    await act('Type "one" and press Enter, then type "two" and press Enter');
+    expect(of('uia_act').map((args) => args.action)).toEqual(['type', 'keys', 'type', 'keys']);
+  });
+
+  it('never resends an unanswered press, and only reads the window afterwards', async () => {
+    const { act, of, sent } = start(() => click(0), {
+      broken: (command) => command === 'uia_act' ? null : undefined,
+    });
+
+    expect((await rejection(act())).message).toContain('did not send it again');
+    const afterwards = sent.map((entry) => entry.command)
+      .slice(sent.findIndex((entry) => entry.command === 'uia_act') + 1);
+    expect(afterwards).toContain('uia_snapshot');
+    expect((await rejection(act())).message).toContain('did not click again');
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('says so when the window looks as asked after an unanswered press', async () => {
+    const steps = [click(0), done];
+    const { act, of } = start(() => steps.shift()!, {
+      broken: (command) => command === 'uia_act' ? null : undefined,
+    });
+
+    expect(await act()).toMatchObject({ status: 'unverified', result: expect.stringContaining('looks as asked') });
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('never resends a press the PC answered with a general failure', async () => {
+    const { act, of } = start(() => click(0), {
+      broken: (command) => command === 'uia_act' ? 'failed' : undefined,
+    });
+
+    expect((await rejection(act())).message).toContain('did not send it again');
+    expect((await rejection(act())).message).toContain('did not click again');
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('may still press after a check before the press got no answer', async () => {
+    const { act, of } = start(() => click(0), {
+      broken: (command, count) => command === 'window_capture' && count === 1 ? null : undefined,
+    });
+
+    expect((await rejection(act())).message).toContain('did not answer in time');
+    expect(of('uia_act')).toEqual([]);
+    await act();
+    expect(of('uia_act')).toHaveLength(1);
+  });
+
+  it('does not press by control what it already clicked in the picture', async () => {
+    const points: PcPoint[] = [{ kind: 'click', x: 0, y: 0, target: 'Alpha' }, { kind: 'done' }, { kind: 'other' }];
+    const { act, of } = start(() => click(0), { pcPointModel: { next: async () => points.shift()! } });
+
+    await act();
+    expect((await rejection(act())).message).toContain('did not click again');
+    expect(of('click_point')).toHaveLength(1);
+    expect(of('uia_act')).toEqual([]);
   });
 });

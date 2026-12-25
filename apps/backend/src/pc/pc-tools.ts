@@ -28,6 +28,7 @@ import {
   isSafeKeySequence,
   type KeySequence,
 } from '../core/keyboard-actions.js';
+import { PcInputLedger } from './input-ledger.js';
 import {
   checkPcActGoal,
   describePcActStop,
@@ -81,6 +82,13 @@ const unprovenWindow = 'This PC app did not identify the window, so Jarvis stopp
 const unprovenTab = 'Jarvis cannot tell which Chrome tab is in front, so it stopped before another step.';
 const documentMoved = 'The window now shows another tab or document than the one Jarvis was using for Dan, or it cannot be verified, so nothing was clicked or typed. If he means what is showing now, switch to that window with pc_open target window first; otherwise ask him.';
 const unconfirmedInput = 'The PC did not confirm an input, so it may or may not have happened.';
+// Stops because the target is no longer what Jarvis was working in. Each has its own way back, so they alone do not
+// leave the turn's sent input unverified.
+const targetStops = new Set([
+  observationNotFound, captureNotFound, openedWindowMoved, startedWindowMoved, carriedWindowMoved, takenOver,
+  overtakenRequest, overtakenRun, applicationChanged, tabChanged, unprovenWindow, unprovenTab, documentMoved,
+  staleControl,
+]);
 const documentMismatch = 'The new document does not show exactly the requested text. Check it before trying again.';
 const codexMoved = 'Codex is no longer in front, so Jarvis stopped. Check Codex before sending the prompt again.';
 // The PC matches app names loosely, so only the name in its receipt says that this is Codex.
@@ -570,6 +578,12 @@ export function readPcReply(command: PcCommand, response: unknown): Record<strin
           ? observationNotFound
           : 'The requested app, folder, or window was not found.',
     );
+    // The desktop host also answers this when something failed after its click or keys went out.
+    if (name === 'uia_act' || name === 'click_point' || name === 'scroll_point') {
+      throw new ToolFailure(
+        'The PC could not complete that command, so it may or may not have happened.', mayHaveHappened,
+      );
+    }
     throw new ToolFailure(pcCommandFailed);
   }
   if (response.type !== 'result' || !validResult(name, response.result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
@@ -612,13 +626,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     return unconfirmed ? writtenDocument.unconfirmed : noNewDocument;
   };
   const turnDocuments = new Map<string, TurnDocument[]>();
-  // Visual controls each request has clicked, so a repeated call does not click one again.
-  const turnClicks = new Map<string, Set<string>>();
-  const clicksOf = (turn: string): Set<string> => {
-    const clicks = turnClicks.get(turn) ?? new Set<string>();
-    turnClicks.set(turn, clicks);
-    if (turnClicks.size > maxTurnTargets) turnClicks.delete(turnClicks.keys().next().value!);
-    return clicks;
+  // What each request has sent to the PC, so no later call in it sends the same thing again.
+  const turnLedgers = new Map<string, PcInputLedger>();
+  const ledgerOf = (turn: string): PcInputLedger => {
+    const ledger = turnLedgers.get(turn) ?? new PcInputLedger();
+    turnLedgers.set(turn, ledger);
+    if (turnLedgers.size > maxTurnTargets) turnLedgers.delete(turnLedgers.keys().next().value!);
+    return ledger;
   };
   const documentsOf = (turn: string): TurnDocument[] => {
     const documents = turnDocuments.get(turn) ?? [];
@@ -1271,7 +1285,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             },
             actPoint: async (action, commandSignal) => {
               step.input = true;
-              await guarded.checkWindow(commandSignal, 'uia_snapshot');
+              await guarded.checkWindow(commandSignal, 'uia_snapshot').catch(notYetSent);
               return guarded.sendInput(
               action.action === 'click'
                 ? {
@@ -1296,14 +1310,15 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               );
             },
           };
+          // Both click paths, and every call of this request, share what it has already sent.
+          const ledger = turnId ? ledgerOf(turnId) : new PcInputLedger();
+          const ownerMessage = (await readAttachedOwnerMessage(request, signal).catch(() => undefined))?.text;
           let stoppedIn: string | undefined;
           const planner: PcActPlanner = {
             decide: async (choice, commandSignal) => {
               step = { asked: choice };
               const bound = writing && !writing.text && !guarded.sent() && choice.step === 1
-                ? newDocumentWrite(choice.goal,
-                  (await readAttachedOwnerMessage(request, commandSignal).catch(() => undefined))?.text,
-                  choice.snapshot)
+                ? newDocumentWrite(choice.goal, ownerMessage, choice.snapshot)
                 : undefined;
               const decision = bound ?? await options.pcActPlanner!.decide(choice, commandSignal);
               step.decision = decision;
@@ -1386,6 +1401,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             }
           }
           let acted: PcActResult | undefined;
+          const targetChanged = (error: unknown): boolean =>
+            error instanceof ToolRefusal && (targetStops.has(error.message) || error.message === heldMoved);
           try {
             // Clicking goes straight from pictures of the window. A document Jarvis made needs typing or keys.
             if (options.pcPointModel && !inBlankDocument && !ownDocument &&
@@ -1400,7 +1417,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
                   stoppedIn = unmadeHere.app;
                   throw new ToolRefusal(noDocument(unmadeHere.app, documents));
                 },
-                ...(turnId ? { visualClicks: clicksOf(turnId) } : {}),
+                ledger,
+                ownerMessage,
+                targetChanged,
                 ...(options.runRequested ? { runRequested: options.runRequested } : {}),
                 ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
               });
@@ -1411,7 +1430,9 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               visionDeployment: settings.roles.vision.model,
               ...(inBlankDocument ? { newDocument: true } : {}),
               ...(ownDocument ? { stopAfterSave: true } : {}),
-              ...(turnId ? { visualClicks: clicksOf(turnId) } : {}),
+              ledger,
+              ownerMessage,
+              targetChanged,
               ...(options.runRequested ? { runRequested: options.runRequested } : {}),
               ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
             });
@@ -1469,7 +1490,8 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
         sensitive: true,
         execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
           holdUse();
-          return runCodexPrompt(pc, open, input, request, signal, options);
+          const turnId = currentConfirmationTurn();
+          return runCodexPrompt(pc, open, input, request, signal, options, turnId ? ledgerOf(turnId) : undefined);
         },
       }] : []),
     ] as BackendModule['tools']).map(bound),
@@ -1655,6 +1677,12 @@ async function raiseFromJarvis(pc: PcDispatcher, windowId: string, signal: Abort
   }
 }
 
+/** The checks before an input only read the PC, so their failure never leaves that input's outcome open. */
+function notYetSent(error: unknown): never {
+  if (error instanceof ToolFailure && error.outcomeUnknown) throw new ToolFailure(error.message);
+  throw error;
+}
+
 function guardedPcActBridge(
   pc: PcDispatcher,
   logger: PcTimingLogger,
@@ -1743,7 +1771,7 @@ function guardedPcActBridge(
     const evidence = windowId ?? (inChrome ? loneTab : undefined);
     if (sent && strict() && (!evidence || evidence !== sent.evidence))
       throw new ToolRefusal(inChrome ? unprovenTab : unprovenWindow);
-    await refuseOvertaken(signal);
+    await refuseOvertaken(signal).catch(notYetSent);
     signal.throwIfAborted();
     try {
       const result = await pc.execute(command, signal, logger);
@@ -1807,7 +1835,7 @@ function guardedPcActBridge(
     },
     browserContext: (signal) => readBrowserTarget(pc, undefined, signal, logger),
     act: async (action, signal) => {
-      await checkWindow(signal);
+      await checkWindow(signal).catch(notYetSent);
       return sendInput({ name: 'uia_act', arguments: action }, signal);
     },
   };
@@ -2079,6 +2107,7 @@ async function runCodexPrompt(
   request: FastifyRequest,
   signal: AbortSignal,
   options: PcModuleOptions,
+  ledger: PcInputLedger | undefined,
 ): Promise<Record<string, unknown>> {
   const use = pcTurn.getStore()?.used;
   if (!isRecord(input) || Object.keys(input).length !== 1 ||
@@ -2122,6 +2151,7 @@ async function runCodexPrompt(
   const result = await runPcAct({ goal }, request, signal, bridge, {
     planner: options.pcActPlanner!,
     confirmOverwrites: false,
+    ...(ledger ? { ledger } : {}),
     ...(options.runRequested ? { runRequested: options.runRequested } : {}),
     ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
   });
