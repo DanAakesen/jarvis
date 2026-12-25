@@ -5,6 +5,7 @@ import {
 } from '../nutrition/targets.js';
 import type { NutritionTargetsAccess } from '../nutrition/targets-store.js';
 import { resolveHealthOwner } from '../owner.js';
+import { nutritionTargetsReadout } from './health-readouts.js';
 
 const targetProperties = Object.fromEntries(nutritionTargetFields.map((field) => {
   const range = nutritionTargetBounds[field];
@@ -65,6 +66,7 @@ export function healthNutritionTargetsTool(targets: NutritionTargetsAccess): Jar
     bodyLimit: 2 * 1024,
     sensitive: true,
     denyOnPhone: true,
+    readout: nutritionTargetsReadout,
     wakeRefusal: (input) => (input?.operation === 'read' ? undefined : 'Nutrition targets can only be changed when Dan asks directly in Chat. Nothing was changed.'),
     execute: async (raw, request, signal) => {
       const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
