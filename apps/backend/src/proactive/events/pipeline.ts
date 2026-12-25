@@ -10,6 +10,7 @@ import { sourceIds, type ProactiveSettings, type ProactiveSource, type SourceId 
 import { deliverThroughChannels } from './channels.js';
 import type { FeedbackLine } from './event-prompt.js';
 import type { EventQueueStore } from './event-queue.js';
+import { holdingClaims } from './lease-guard.js';
 import type { OutreachStore } from './outreach-store.js';
 import type { EventReasoner } from './reasoner.js';
 import { applyRules } from './rules.js';
@@ -84,6 +85,8 @@ export function createEventPipeline(options: EventPipelineOptions) {
   }
 
   async function runTick(signal: AbortSignal): Promise<TickResult> {
+    // Claimed rows change only for a caller that names the claim.
+    const queue = holdingClaims(options.queue);
     const current = now();
     const result = (outcome: string, claimed = 0, dropped = 0, outreachCount = 0): TickResult =>
       ({ outcome, claimed, dropped, outreach: outreachCount });

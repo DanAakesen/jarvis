@@ -9,7 +9,7 @@ import { createProactiveEventStore } from '../../database/proactive-event-store.
 import { createProactiveOutreachStore } from '../../database/proactive-outreach-store.js';
 import type { SystemPushOutcome, SystemPushRequest } from '../push-delivery.js';
 import type { ProactiveStore } from '../store.js';
-import type { ProactiveSource } from '../types.js';
+import type { ProactiveSource, ScheduledRunResult } from '../types.js';
 import { createNowCardChannel, createPushChannel } from './channels.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
 import { createMemoryOutreachStore, type OutreachStore } from './outreach-store.js';
@@ -35,8 +35,10 @@ export interface EventConsumer {
   runScheduled?(
     claim: { run: { id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }; generation: number },
     signal?: AbortSignal,
-  ): Promise<void>;
+  ): Promise<ScheduledRunResult>;
   deferScheduledSlot?(slot: string, now: Date): Promise<boolean>;
+  /** False while new work may not be claimed, so a manual run is refused before it exists. */
+  canClaim?(): Promise<boolean>;
 }
 
 export interface EventPathOptions {
@@ -73,9 +75,13 @@ export interface EventPath {
   stop(): Promise<void>;
   runScheduled?: EventConsumer['runScheduled'];
   deferScheduledSlot?: EventConsumer['deferScheduledSlot'];
+  canClaim?: EventConsumer['canClaim'];
   /** Why events were late or dropped, from their stored scores. */
   explain: (query: EventExplainQuery) => Promise<DecisionExplanation[]>;
 }
+
+/** How often deduplicated inputs are reported, so an unchanged source polled every tick does not log every tick. */
+const DUPLICATE_REPORT_MS = 15 * 60_000;
 
 /** The queue, rules, reasoner, tiers and producers, assembled. Undefined when switched off or not configured. */
 export function createEventPath(options: EventPathOptions): EventPath | undefined {
@@ -120,6 +126,16 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     });
   }
   options.situation?.attachEvents(queue, () => pipeline.wake());
+  // Inputs the queue already held unchanged, reported apart from the assessments PI admits.
+  let duplicates = 0;
+  let duplicatesReportedAt = 0;
+  const reportDuplicates = () => {
+    const at = options.now().getTime();
+    if (duplicates === 0 || at - duplicatesReportedAt < DUPLICATE_REPORT_MS) return;
+    options.logger?.info({ reason: 'duplicate_inputs', count: duplicates }, 'proactive.events');
+    duplicates = 0;
+    duplicatesReportedAt = at;
+  };
   // The queue's one entrance. An event is not queued while a Proactive source it rests on is switched off: the one its own
   // source follows (GitHub and Worker results follow Factory) or one it declares as evidence (a failed reminder follows
   // Todos). One already queued when the switch goes off is settled by the reader.
@@ -134,6 +150,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
         if (event.source === 'github' && repositoryEvents !== true) return;
       }
       const result = await queue.enqueue(event, options.now());
+      if (!result.inserted && !result.updated) duplicates += 1;
       if (result.updated || (result.inserted && event.baseline !== true)) pipeline.wake();
       return result;
     },
@@ -182,6 +199,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
+    canClaim: pipeline.canClaim,
     explain: async (query) => {
       const now = options.now();
       const { schedule } = await options.store.settings.read();
@@ -191,6 +209,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       });
     },
     tick: async (signal) => {
+      reportDuplicates();
       if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {
         const reconciled = await options.situation?.synchronizeFollowUps(AbortSignal.any([signal, AbortSignal.timeout(5_000)]));

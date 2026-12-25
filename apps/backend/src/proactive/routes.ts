@@ -27,7 +27,8 @@ import type { OwnerReminderStore } from './owner-reminder-store.js';
 import { createOwnerReminderHandlers } from './owner-reminders-http.js';
 import { withoutRefusalCode } from './events/event-queue.js';
 import {
-  findingCategories, sourceIds, type Item, type RunSummary, type SourceId, type SourceStatus,
+  findingCategories, RELEASED_RUN_REASON, sourceIds,
+  type Item, type RunSummary, type ScheduledRunResult, type SourceId, type SourceStatus,
 } from './types.js';
 import {
   sourceLabels,
@@ -40,6 +41,7 @@ import {
   resolveProactivePreferenceIntent,
   proactiveSettingsRevision, understoodProactivePreferences, ProactiveSettingsConflictError,
 } from './preferences.js';
+import { createReleasedRuns, type ReleasedRuns } from './released-runs.js';
 import type { BrainControl } from '../pi/brain/control.js';
 import { LOCATION_FRESHNESS_MS } from './sources/location.js';
 import type { DecisionExplanation } from './events/priority/explain.js';
@@ -56,7 +58,11 @@ export interface ProactiveRouteOptions {
   databaseAvailable: boolean;
   registerItemDetail: boolean;
   now: () => Date;
-  run?: (claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<void>;
+  run?: (claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<ScheduledRunResult>;
+  /** False while PI's route blocks new work; a manual run is then refused before it claims anything. */
+  canRun?: () => Promise<boolean>;
+  /** Releases still waiting for the database; shared with the scheduler, so a check also writes a sweep's. */
+  releases?: ReleasedRuns;
   worstCaseDkk?: () => number | null | Promise<number | null>;
   /** Present when the event-driven path is on. */
   outreach?: OutreachStore;
@@ -367,9 +373,14 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
   return async (app) => {
     let manualAdmission: Promise<void> = Promise.resolve();
     const pendingRuns = new Map<Promise<void>, AbortController>();
+    const releases = options.releases
+      ?? createReleasedRuns({ runs: options.store.runs, now: options.now, logger: app.log });
     app.addHook('onClose', async () => {
       for (const controller of pendingRuns.values()) controller.abort('interrupted_by_restart');
+      // Before the wait below: a check may itself be waiting on an older write that never answers.
+      const released = releases.close();
       await Promise.all(pendingRuns.keys());
+      await released;
     });
     function owner(request: FastifyRequest, reply: FastifyReply): boolean {
       const caller = request.principal?.objectId;
@@ -525,6 +536,8 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (budgetLimit === 0 || !canRunWithinBudget(budgetLimit, spent, worstCase)) {
           return reply.code(409).send({ error: 'budget_exhausted' });
         }
+        // First, or a run whose release the database did not take still looks like one in progress.
+        await releases.flush();
         const latest = await options.store.runs.running(now);
         if (latest?.status === 'running') return reply.code(409).send({ error: 'already_running', run: latest });
         const [recent, today] = await Promise.all([
@@ -532,7 +545,9 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           options.store.runs.countManualSince(copenhagenDayStart(now)),
         ]);
         if (recent > 0 || today >= 6) return reply.code(429).send({ error: 'rate_limited' });
-        if (!options.run) return reply.code(503).send({ error: 'not_available' });
+        if (!options.run || options.canRun && !await options.canRun()) return reply.code(503).send({ error: 'not_available' });
+        // A check still waiting here when the shutdown began claims nothing: an interrupted run would cost allowance.
+        if (releases.closing) return reply.code(503).send({ error: 'not_available' });
         const claim = await options.store.runs.claim({ trigger: 'manual', slot: null, now });
         if (!claim) {
           const latest = await options.store.runs.running(now);
@@ -547,7 +562,9 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         }
         void reply.code(202).send({ run: claim.run });
         const controller = new AbortController();
-        const task = Promise.resolve().then(() => options.run!(claim, controller.signal)).catch(async (error) => {
+        const task = Promise.resolve().then(() => options.run!(claim, controller.signal)).then(async (result) => {
+          if (result === RELEASED_RUN_REASON) await releases.release(claim.run.id, claim.generation);
+        }, async (error) => {
           app.log.warn({ reason: 'internal_error', stage: 'manual_run', errorClass: errorClassName(error) }, 'proactive.failed');
           await options.store.runs.finish(claim.run.id, claim.generation, 'failed', 'internal_error', 0, options.now());
         }).catch((error) => {

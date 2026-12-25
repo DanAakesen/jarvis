@@ -20,6 +20,11 @@ export type RunSummary = {
   findingCount: number;
 };
 
+/** A run that stopped before doing anything (unreadable or unsupported route). Its slot can be claimed again and it uses no manual allowance. */
+export const RELEASED_RUN_REASON = 'route_blocked';
+/** What a claimed run reports back. For a released run the caller writes the release again, in case the run's own write failed. */
+export type ScheduledRunResult = typeof RELEASED_RUN_REASON | void;
+
 export type SourceStatus = {
   id: SourceId;
   label: string;

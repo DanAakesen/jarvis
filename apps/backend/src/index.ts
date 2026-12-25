@@ -151,6 +151,7 @@ import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, buildPi
 import { createPiGateway } from './pi/gateway.js';
 import { chatTurnKinds } from './pi/store.js';
 import { createPiBudgetSettings } from './pi/budget-settings.js';
+import { composePiBrain } from './pi/brain/composition.js';
 import { createPiSettingsService, handlePiFoundryActivation } from './pi/settings.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
@@ -792,6 +793,24 @@ try {
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
     })
     : undefined;
+  // Production runs PI's legacy route only, so nothing below builds or reads anything for the direct route. Adding 'direct'
+  // to `supported` is the activation step; a stored direct route is refused until then.
+  const piBrain = composePiBrain({
+    supported: ['legacy'],
+    settingsStore: config.pi ? settingsStore : undefined,
+    modelCatalogue,
+    turns: piStore,
+    onSettingsChanged: () => {
+      nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+    },
+    projectEndpoint: config.foundryProjectEndpoint,
+    getToken: credential ? async (scope, signal) => {
+      const token = await credential.getToken(scope, { abortSignal: signal });
+      if (!token) throw new Error('PI identity unavailable');
+      return token.token;
+    } : undefined,
+    piSettings,
+  });
   const piGateway = config.pi && config.foundryProjectEndpoint && credential && piStore && settingsStore && piActivations
     ? createPiGateway({
       environment: piEnvironment,
@@ -801,6 +820,7 @@ try {
       timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       store: piStore, registry: piRegistry, activations: piActivations,
       ...(piSettings ? { activeSelection: () => piSettings.activeSelection() } : {}),
+      ...(piBrain.directBrain ? { directBrain: piBrain.directBrain } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('PI identity unavailable');
@@ -1468,6 +1488,10 @@ try {
       } : {}),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
+  // PI's brain worker is built exactly when this holds, and PI's own model controls exist only with that worker, on top of
+  // the composition offering them only where the direct route can run.
+  const runsBrain = config.proactiveEnabled && piGateway && piStore && brainComms && piArea && proactiveStore;
+  const piBackgroundSettings = runsBrain ? piBrain.background : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
   const picture = piArea && piStore && proactiveStore ? createPicture({
     unreadable: () => logger.warn({ reason: 'picture_unreadable' }, 'pi.watches'),
@@ -1600,6 +1624,7 @@ try {
     ],
     registerRoutes: createPiRoutes({
       gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, budgetSettings: piBudgetSettings, brain: brainControl,
+      ...(piBrain.onDoor ? { onDoor: piBrain.onDoor } : {}),
       situation: piSituationService,
       actionReceipts: piActionReceipts,
       picture,
@@ -2178,6 +2203,7 @@ try {
       },
     }) } : {}),
     ...(piSettings ? { piSettings } : {}),
+    ...(piBackgroundSettings ? { piBackgroundSettings } : {}),
     ...(modelDeploymentWorkflow ? { modelDeploymentWorkflow } : {}),
     ...(approvalInterpreter ? { approvalInterpreter } : {}),
     ...(decisionsAvailable ? { reflexClassifier } : {}),
@@ -2656,7 +2682,7 @@ try {
     } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
-    ...(inboxNudgeHook ? { reviewInbox: inboxNudgeHook } : {}),
+    ...(inboxNudgeHook ? { reviewInbox: piBrain.legacyModelWork(inboxNudgeHook, undefined) } : {}),
     healthEnabled: config.healthEnabled === true,
     ...(nativeProactive ? { hasNativeRecipients: nativeProactive.hasRecipients } : {}),
     ...(memoryStore ? { memoryStore } : {}),
@@ -2686,12 +2712,14 @@ try {
     pollWatches: picture?.poll,
     registerEventSink: (sink: ProactiveEventSink) => { proactiveEventSink = sink; },
     // PI reads the event queue instead of the old one-shot pipeline; the Proactive Background PI switch decides whether it wakes.
-    ...(piGateway && piStore && brainComms && piArea && proactiveStore ? {
+    ...(runsBrain ? {
       brain: (queue, afterScheduledWake) => {
         brainHandle = createBrain({
           briefing, afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
+          // Any stored route this build cannot run, or an unreadable one, claims nothing.
+          route: piBrain.route,
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
-          ...(runReflection ? { runReflection } : {}),
+          ...(runReflection ? { runReflection: piBrain.legacyModelWork(runReflection, 'deferred') } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
           ...brainContext,
           isLiveSourceTextUnavailable: (event) =>
@@ -2709,6 +2737,7 @@ try {
           priority: createPriorityService({
             queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,
             scorer: priorityScorer, context: rankingContext,
+            ...(piBrain.priority ? { pi: piBrain.priority } : {}),
             sourceInputs,
             log: (level, fields) => logger[level](fields, 'pi.priority'),
           }),

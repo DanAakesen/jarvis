@@ -60,7 +60,7 @@ function timeOf(value: string | undefined | null): number {
 // says why nothing is going out now, so an older delivery or digest no longer answers "why quiet?".
 const budgetTickOutcomes = new Set(['budget_exhausted', 'budget']);
 const delayedTickOutcomes = new Set(['spaced', 'daily_budget', 'daily_cap', 'waiting', 'quiet_hours', 'slots', 'busy']);
-const failedTickOutcomes = new Set(['failed', 'error']);
+const failedTickOutcomes = new Set(['failed', 'error', 'route_blocked']);
 const tickSupersedesDelivery = new Set(['off', 'paused', 'no_sources', 'policy_changed', ...budgetTickOutcomes, ...delayedTickOutcomes, ...failedTickOutcomes]);
 
 function delayedSummary(input: BrainQuietInput): string {

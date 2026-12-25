@@ -8,19 +8,23 @@ public struct JarvisPiSettingsResponse: Codable, Equatable, Sendable {
     public let version: String
     public let models: [String]
     public let reasoningEffortsByModel: [String: [String]]
+    /// Only PI's own model on its direct route reports health.
+    public let health: JarvisPiBackgroundHealth?
 
     public init(
         model: String,
         reasoningEffort: String,
         version: String,
         models: [String],
-        reasoningEffortsByModel: [String: [String]]
+        reasoningEffortsByModel: [String: [String]],
+        health: JarvisPiBackgroundHealth? = nil
     ) {
         self.model = model
         self.reasoningEffort = reasoningEffort
         self.version = version
         self.models = models
         self.reasoningEffortsByModel = reasoningEffortsByModel
+        self.health = health
     }
 
     /// Server-advertised models in server order with duplicates removed. Never invents fallback options.
@@ -48,7 +52,41 @@ public struct JarvisPiSettingsResponse: Codable, Equatable, Sendable {
     }
 }
 
-/// Request payload for `PATCH /settings/pi`.
+/// Health of PI's own model on its direct route.
+public struct JarvisPiBackgroundHealth: Codable, Equatable, Sendable {
+    public let status: String
+    public let reason: String?
+    public let consecutiveFailures: Int
+    public let lastSuccessAt: String?
+    public let lastFailureAt: String?
+
+    public init(
+        status: String,
+        reason: String? = nil,
+        consecutiveFailures: Int = 0,
+        lastSuccessAt: String? = nil,
+        lastFailureAt: String? = nil
+    ) {
+        self.status = status
+        self.reason = reason
+        self.consecutiveFailures = consecutiveFailures
+        self.lastSuccessAt = lastSuccessAt
+        self.lastFailureAt = lastFailureAt
+    }
+}
+
+/// `GET` and `PATCH /settings/pi/background`: PI's own model, or `available: false` while the server has none.
+public struct JarvisPiBackgroundSettingsResponse: Decodable, Sendable {
+    public let available: Bool
+    public let model: String?
+    public let reasoningEffort: String?
+    public let version: String?
+    public let models: [String]?
+    public let reasoningEffortsByModel: [String: [String]]?
+    public let health: JarvisPiBackgroundHealth?
+}
+
+/// Request payload for `PATCH /settings/pi` and `PATCH /settings/pi/background`.
 public struct JarvisPiSettingsPatch: Codable, Equatable, Sendable {
     public let model: String
     public let reasoningEffort: String
@@ -62,9 +100,13 @@ public struct JarvisPiSettingsPatch: Codable, Equatable, Sendable {
 }
 
 public enum JarvisPiSettingsLogic {
-    public static func validateResponse(_ response: JarvisPiSettingsResponse) throws {
-        guard validToken(response.model, maximumLength: 128),
-              validToken(response.reasoningEffort, maximumLength: 64),
+    /// `allowsUnchosen` accepts an empty model or effort: PI's own model before the owner picks one.
+    public static func validateResponse(_ response: JarvisPiSettingsResponse, allowsUnchosen: Bool = false) throws {
+        func chosen(_ value: String, _ maximumLength: Int) -> Bool {
+            (allowsUnchosen && value.isEmpty) || validToken(value, maximumLength: maximumLength)
+        }
+        guard chosen(response.model, 128),
+              chosen(response.reasoningEffort, 64),
               validToken(response.version, maximumLength: 128) else {
             throw JarvisSettingsClientError.invalidResponse
         }
@@ -77,6 +119,67 @@ public enum JarvisPiSettingsLogic {
                 throw JarvisSettingsClientError.invalidResponse
             }
         }
+    }
+
+    /// PI's own model as an ordinary selection. `.notFound` while the server has none (current route or rollback),
+    /// so it is handled like the missing route of an older server.
+    public static func backgroundSelection(_ response: JarvisPiBackgroundSettingsResponse) throws -> JarvisPiSettingsResponse {
+        guard response.available else { throw JarvisSettingsClientError.notFound }
+        guard let version = response.version,
+              let models = response.models,
+              let efforts = response.reasoningEffortsByModel,
+              let health = response.health else {
+            throw JarvisSettingsClientError.invalidResponse
+        }
+        let selection = JarvisPiSettingsResponse(
+            model: response.model ?? "",
+            reasoningEffort: response.reasoningEffort ?? "",
+            version: version,
+            models: models,
+            reasoningEffortsByModel: efforts,
+            health: health
+        )
+        try validateResponse(selection, allowsUnchosen: true)
+        return selection
+    }
+
+    /// The health line under PI's own model; `time` formats the server's ISO timestamps.
+    public static func healthDescription(
+        _ health: JarvisPiBackgroundHealth,
+        hasModel: Bool,
+        language: JarvisAppLanguage = .default,
+        time: ((String) -> String)? = nil
+    ) -> String {
+        func copy(_ key: JarvisSettingsLocalizationKey) -> String {
+            JarvisSettingsLocalization.string(key, language: language)
+        }
+        func at(_ key: JarvisSettingsLocalizationKey, _ value: String) -> String {
+            let formatted = time?(value) ?? formattedHealthTime(value, language: language)
+            return copy(key).replacingOccurrences(of: "%@", with: formatted)
+        }
+        switch health.status {
+        case "degraded":
+            if health.reason == "no_model" { return copy(hasModel ? .piHealthNotOffered : .piHealthNoModel) }
+            if health.reason == "model_not_priced" { return copy(.piHealthNotPriced) }
+            let count = health.consecutiveFailures
+            let failed = count == 1 ? copy(.piHealthOneFailure) : String(format: copy(.piHealthFailures), count)
+            guard let last = health.lastFailureAt else { return failed }
+            return "\(failed) \(at(.piHealthLastFailure, last))"
+        case "ok":
+            guard let last = health.lastSuccessAt else { return copy(.piHealthNoProblems) }
+            return at(.piHealthLastAnswer, last)
+        case "unknown":
+            return copy(.piHealthNoAnswer)
+        default:
+            return copy(.piHealthOff)
+        }
+    }
+
+    public static func formattedHealthTime(_ value: String, language: JarvisAppLanguage = .default) -> String {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions.insert(.withFractionalSeconds)
+        guard let date = fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value) else { return value }
+        return date.formatted(.dateTime.day().month(.abbreviated).hour().minute().locale(language.locale))
     }
 
     public static func validatePatch(_ patch: JarvisPiSettingsPatch) throws {
@@ -239,6 +342,8 @@ public final class JarvisPiSettingsModel {
     public private(set) var needsRefresh = false
     public private(set) var refreshError: JarvisSettingsClientError?
     public private(set) var saveOutcome: SaveOutcome = .none
+    /// A staged change was discarded because the server stopped offering this selection.
+    public private(set) var droppedStagedChange = false
 
     @ObservationIgnored private let loader: Loader?
     @ObservationIgnored private let saver: Saver?
@@ -277,6 +382,30 @@ public final class JarvisPiSettingsModel {
         self.onFailure = onFailure
         self.onSaved = onSaved
         self.now = now
+    }
+
+    /// PI's own model on its direct route. Reads `.unsupported` while the server has none.
+    public static func background(
+        client: JarvisSettingsClient?,
+        onFailure: @escaping @MainActor (Error) -> Void = { _ in }
+    ) -> JarvisPiSettingsModel {
+        guard let client else { return JarvisPiSettingsModel(loader: nil, saver: nil, onFailure: onFailure) }
+        return JarvisPiSettingsModel(
+            loader: { try await client.loadPiBackgroundSettings() },
+            saver: { patch in try await client.savePiBackgroundSettings(patch) },
+            onFailure: onFailure
+        )
+    }
+
+    private func dropSelection() {
+        droppedStagedChange = droppedStagedChange || hasStagedChanges
+        saved = nil
+        stagedModel = ""
+        stagedReasoningEffort = ""
+        needsRefresh = false
+        refreshError = nil
+        loadState = .unsupported
+        saveOutcome = .unsupported
     }
 
     public var availableModels: [String] {
@@ -358,6 +487,7 @@ public final class JarvisPiSettingsModel {
             readOnly = false
             needsRefresh = false
             refreshError = nil
+            droppedStagedChange = false
             if shouldSyncDraft {
                 stagedModel = fresh.model
                 stagedReasoningEffort = fresh.reasoningEffort
@@ -388,13 +518,7 @@ public final class JarvisPiSettingsModel {
             } else if saved == nil
                 ? JarvisPiSettingsLogic.isUnsupportedOnLoad(settingsError)
                 : JarvisPiSettingsLogic.isMissingRouteStatus(settingsError) {
-                saved = nil
-                stagedModel = ""
-                stagedReasoningEffort = ""
-                needsRefresh = false
-                refreshError = nil
-                loadState = .unsupported
-                saveOutcome = .unsupported
+                dropSelection()
             } else {
                 if saved == nil {
                     loadState = .failed(settingsError)
@@ -486,13 +610,7 @@ public final class JarvisPiSettingsModel {
                 saveOutcome = .readOnly
                 onFailure(settingsError)
             } else if JarvisPiSettingsLogic.isUnsupportedOnSave(settingsError) {
-                saved = nil
-                stagedModel = ""
-                stagedReasoningEffort = ""
-                needsRefresh = false
-                refreshError = nil
-                loadState = .unsupported
-                saveOutcome = .unsupported
+                dropSelection()
             } else if JarvisPiSettingsLogic.isConflict(settingsError) {
                 await reconcileAfterConflict(attempted: patch)
             } else if JarvisPiSettingsLogic.isDefiniteRejection(settingsError) {
@@ -533,13 +651,7 @@ public final class JarvisPiSettingsModel {
                 saveOutcome = .readOnly
                 onFailure(readbackError)
             } else if JarvisPiSettingsLogic.isMissingRouteStatus(readbackError) {
-                saved = nil
-                stagedModel = ""
-                stagedReasoningEffort = ""
-                needsRefresh = false
-                refreshError = nil
-                loadState = .unsupported
-                saveOutcome = .unsupported
+                dropSelection()
             } else {
                 needsRefresh = true
                 refreshError = readbackError
@@ -591,13 +703,7 @@ public final class JarvisPiSettingsModel {
                 saveOutcome = .readOnly
                 onFailure(readbackError)
             } else if JarvisPiSettingsLogic.isMissingRouteStatus(readbackError) {
-                saved = nil
-                stagedModel = ""
-                stagedReasoningEffort = ""
-                needsRefresh = false
-                refreshError = nil
-                loadState = .unsupported
-                saveOutcome = .unsupported
+                dropSelection()
             } else {
                 needsRefresh = true
                 refreshError = readbackError

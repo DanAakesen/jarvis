@@ -5,6 +5,7 @@ import { loadConfig } from '../../config.js';
 import { coreModule } from '../../core/index.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
+import { holdingClaims } from '../../proactive/events/lease-guard.js';
 import { createMemoryPriorityPolicyStore } from '../../proactive/events/priority/policy.js';
 import { createFakeScorer, sampleP0, sampleRanking } from '../../proactive/events/priority/priority.testkit.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
@@ -42,8 +43,9 @@ describe('PI rehearsal', () => {
         signals: { ownerDirect: true },
       }, minutes(-30 + index));
     }
-    const [handled] = await live.claim(at, 1, 60_000);
-    await live.settle([{ id: handled!.id, outcome: 'background_outreach:quiet' }], at);
+    const claims = holdingClaims(live);
+    const [handled] = await claims.claim(at, 1, 60_000);
+    await claims.settle([{ id: handled!.id, outcome: 'background_outreach:quiet' }], at);
     const waiting = await live.peekDue(at, 10);
     const recorded = [
       { event: handled!, processedAt: at, outcome: 'background_outreach:quiet' },

@@ -565,6 +565,89 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  it('writes a guarded setting only while every guard still holds, also against a change committing meanwhile', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const route = { key: 'pi.brain_route.v1', expected: '{"route":"direct","epoch":1}' };
+      const model = 'pi.background_model.v1';
+      const [first, late] = ['{"model":"first"}', '{"model":"late"}'];
+      await store.writeInternal!(route.key, route.expected);
+      expect(await store.compareAndWriteInternal!(model, undefined, first, [route])).toEqual({ ok: true });
+      // A route switch still committing when the write starts must be seen by the write.
+      const switching = new sql.Transaction(pool);
+      await switching.begin();
+      await switching.request().input('key', sql.NVarChar(128), route.key)
+        .query(`UPDATE dbo.settings SET value=N'{"route":"direct","epoch":2}' WHERE scope=N'global' AND [key]=@key;`);
+      const write = store.compareAndWriteInternal!(model, first, late, [route]);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await switching.commit();
+      expect(await write).toEqual({ ok: false, current: first });
+      expect(await store.readInternal!(model)).toBe(first);
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
+    }
+  });
+
+  it('fails only an expired proactive run lease at startup and fences out the old holder', async () => {
+    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
+    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
+    for (const file of files) await pool.request().batch(await migration(file));
+    try {
+      const owner = randomUUID();
+      const at = new Date('2026-11-15T07:00:00.000Z');
+      const after = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
+      const serving = createProactiveStore(pool, owner).runs;
+      const starting = createProactiveStore(pool, owner).runs;
+      const claim = await serving.claim({ trigger: 'scheduled', slot: '2026-11-15#morn', now: at });
+      // A starting revision must leave the lease the serving revision still holds.
+      expect(await starting.markInterruptedOnStartup(after(1))).toBe(0);
+      expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(1))).toBe(true);
+      expect(await starting.markInterruptedOnStartup(after(12))).toBe(1);
+      expect(await serving.heartbeat(claim!.run.id, claim!.generation, after(12))).toBe(false);
+      expect(await serving.finish(claim!.run.id, claim!.generation, 'done', null, 0, after(12))).toBe(false);
+    } finally {
+      // 0145 cannot be rolled back while a run has one of its slot names.
+      await pool.request().batch('DELETE dbo.proactive_runs;');
+      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+    }
+  });
+
+  it('reopens a released proactive slot on its one row, fences the old holder and counts no released manual run', async () => {
+    const files = ['0054_proactive_push.sql', '0055_proactive_foundation.sql', '0145_proactive_schedule.sql'];
+    const migration = (path: string) => readFile(new URL('../../../../db/migrations/' + path, import.meta.url), 'utf8');
+    for (const file of files) await pool.request().batch(await migration(file));
+    try {
+      const owner = randomUUID();
+      const at = new Date('2026-11-16T17:00:00.000Z');
+      const after = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
+      const runs = createProactiveStore(pool, owner).runs;
+      const first = (await runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: at }))!;
+      expect(await runs.finish(first.run.id, first.generation, 'skipped', 'route_blocked', 0, after(1))).toBe(true);
+      const claims = await Promise.all([runs, createProactiveStore(pool, owner).runs]
+        .map((store) => store.claim({ trigger: 'catchup', slot: '2026-11-16T18:00', now: after(2) })));
+      const reopened = claims.filter((claim) => claim !== null);
+      expect(reopened).toEqual([{ generation: first.generation + 1,
+        run: expect.objectContaining({ id: first.run.id, status: 'running', trigger: 'catchup', reason: null, finishedAt: null }) }]);
+      expect(await runs.finish(first.run.id, first.generation, 'failed', 'internal_error', 0, after(3))).toBe(false);
+      expect(await runs.finish(first.run.id, reopened[0]!.generation, 'done', null, 0, after(3))).toBe(true);
+      expect(await runs.claim({ trigger: 'catchup', slot: '2026-11-16T18:00', now: after(4) })).toBeNull();
+      expect(await runs.list(10)).toHaveLength(1);
+
+      const manual = (await runs.claim({ trigger: 'manual', slot: null, now: after(5) }))!;
+      expect(await runs.finish(manual.run.id, manual.generation, 'skipped', 'route_blocked', 0, after(5))).toBe(true);
+      expect(await runs.countManualSince(at)).toBe(0);
+      // Inside the five-minute limit, so only the released run lets this one through.
+      expect(await runs.claim({ trigger: 'manual', slot: null, now: after(6) })).not.toBeNull();
+      expect(await runs.countManualSince(at)).toBe(1);
+    } finally {
+      await pool.request().batch('DELETE dbo.proactive_runs;');
+      for (const file of [...files].reverse()) await pool.request().batch(await migration('down/' + file));
+    }
+  });
+
   it('counts an X post once per UTC day and shares estimated cost across overlapping watches', async () => {
     const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
     await pool.request().batch(await readFile(migrationPath, 'utf8'));

@@ -47,6 +47,9 @@ actor JarvisSettingsFixtureTransport: HTTPTransport {
                 "items": items, "count": items.count, "limit": 50, "offset": 0, "hasMore": false,
             ]))
         }
+        if request.url.path == "/api/settings/pi/background", request.method == .get {
+            return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: ["available": false]))
+        }
         if request.url.path == "/api/settings/pi" {
             if request.method == .patch {
                 guard let data = request.body,
